@@ -22,13 +22,14 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = [
-    "nikgob-core/fake",
+# The full phone player (runtime, audio engine, library, mesh, streaming, web
+# covers, shared eframe shell): shared by `nikgob-phone` on the PC and the
+# native Android library (`nikgob-android`).
+host = [
     "dep:eframe",
-    "dep:env_logger",
-    "dep:directories",
     "dep:serde_json",
-    "dep:image",
+    "dep:reqwest",
+    "dep:tokio",
     "dep:nikgob-runtime",
     "dep:nikgob-playback",
     "dep:nikgob-library",
@@ -38,6 +39,13 @@ desktop = [
     "dep:nikgob-recs",
     "dep:nikgob-youtube",
     "dep:nikgob-deezer",
+]
+desktop = [
+    "host",
+    "nikgob-core/fake",
+    "dep:env_logger",
+    "dep:directories",
+    "dep:image",
     "dep:fastframe-fonts",
 ]
 
@@ -49,12 +57,16 @@ nikgob-motion.workspace = true
 nikgob-shapes.workspace = true
 egui.workspace = true
 log.workspace = true
+serde = { version = "1", features = ["derive"] }
 
-# nikgob-phone only.
+# Shared phone host (PC `nikgob-phone` + Android).
 eframe = { workspace = true, optional = true }
+serde_json = { version = "1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
+# PC `nikgob-phone` only.
 env_logger = { workspace = true, optional = true }
 directories = { version = "6", optional = true }
-serde_json = { version = "1", optional = true }
 # The demo library's covers (the app's demo seed).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"], optional = true }
 # The phone's player: no mimalloc (the runtime's default feature), no

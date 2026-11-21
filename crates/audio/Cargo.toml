@@ -39,6 +39,11 @@ fastframe-audio = { git = "https://github.com/crmne/fastframe", rev = "bb79dbdde
 # asked for by its name (`alsa_output.…`) rather than its description.
 cpal = { version = "0.18.2", default-features = false, features = ["pulseaudio"] }
 
+# Native Android AAudio via cpal's ndk backend, joining the real-time audio
+# thread class so background UI or mesh work cannot starve playback.
+[target.'cfg(target_os = "android")'.dependencies]
+cpal = { version = "0.18.2", default-features = false, features = ["realtime"] }
+
 [dev-dependencies]
 hound = "3.5"
 tempfile = "3"

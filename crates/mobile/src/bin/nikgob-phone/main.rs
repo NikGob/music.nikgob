@@ -17,7 +17,6 @@
 #[allow(dead_code, clippy::all)]
 #[path = "../../../../app/src/demo.rs"]
 mod demo;
-mod host;
 mod shot;
 #[allow(dead_code, clippy::all)]
 #[path = "../../../../app/src/shot_fakes.rs"]
@@ -27,6 +26,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use egui::{Color32, Id, LayerId, Order, Rect, Stroke, pos2, vec2};
+use nikgob_core::streaming::{FakeService, Service, StreamService};
+use nikgob_mobile::host::{PhoneConfig, PhoneHost};
 use nikgob_mobile::{MobileEnv, MobileUi, SafeInsets};
 use nikgob_view::Command;
 
@@ -39,13 +40,21 @@ const GESTURE_BAR: f32 = 24.0;
 /// A keyboard's height.
 const KEYBOARD: f32 = 300.0;
 
+#[derive(Default)]
+struct CliOptions {
+    data: Option<PathBuf>,
+    demo: bool,
+    name: Option<String>,
+    no_mesh: bool,
+}
+
 fn usage(problem: &str) -> ! {
     eprintln!("nikgob-phone: {problem}\nusage: nikgob-phone [--data <dir>] [--demo] [--name <name>] [--no-mesh]");
     std::process::exit(2);
 }
 
-fn options() -> host::Options {
-    let mut o = host::Options { demo: std::env::var_os("NIKGOB_DEMO").is_some(), ..host::Options::default() };
+fn options() -> CliOptions {
+    let mut o = CliOptions { demo: std::env::var_os("NIKGOB_DEMO").is_some(), ..CliOptions::default() };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -63,8 +72,49 @@ fn options() -> host::Options {
     o
 }
 
+/// The phone's own desktop data dir: never the desktop player's.
+fn default_data() -> PathBuf {
+    directories::ProjectDirs::from("dev", "nikgob", "music.nikgob-phone")
+        .map_or_else(|| PathBuf::from("nikgob-phone"), |d| d.data_dir().to_owned())
+}
+
+/// The demo's fake YouTube Music and Deezer (their new singles for Главная).
+fn demo_streams() -> Vec<Arc<dyn StreamService>> {
+    let yt = FakeService::new(Service::Youtube)
+        .with_new_release("utada", "kaze", "風の歌", 23)
+        .with_new_release("bjork", "aurora", "Aurora", 9);
+    let dz = FakeService::new(Service::Deezer).with_new_release("daft", "voyager2", "Voyager 2", 12);
+    yt.set_audio_secs(180.0);
+    dz.set_audio_secs(180.0);
+    vec![Arc::new(yt) as Arc<dyn StreamService>, Arc::new(dz) as Arc<dyn StreamService>]
+}
+
+fn build_config(opts: &CliOptions) -> Result<PhoneConfig, String> {
+    let data = match (&opts.data, opts.demo) {
+        (Some(d), _) => d.clone(),
+        (None, true) => std::env::temp_dir().join("nikgob-phone-demo"),
+        (None, false) => default_data(),
+    };
+    if opts.demo && opts.data.is_none() && !data.join(demo::VERSION).exists() {
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).map_err(|e| format!("{}: {e}", data.display()))?;
+        let _ = std::fs::write(data.join(demo::VERSION), b"");
+    }
+    let mut cfg = PhoneConfig::new(data);
+    cfg.device_name = opts.name.clone();
+    // A demo shows up among the owner's devices only when asked.
+    cfg.enable_mesh = !opts.no_mesh && (!opts.demo || std::env::var_os("NIKGOB_MESH").is_some());
+    cfg.offline = opts.demo || std::env::var_os("NIKGOB_OFFLINE").is_some();
+    cfg.no_audio = std::env::var_os("NIKGOB_NO_AUDIO").is_some();
+    if opts.demo {
+        cfg.streams = Some(demo_streams());
+        cfg.seed_library = Some(Box::new(|lib, music| demo::seed(lib, music)));
+    }
+    Ok(cfg)
+}
+
 struct Phone {
-    host: Arc<host::Host>,
+    host: Arc<PhoneHost>,
     ui: MobileUi,
     commands: Vec<Command>,
     /// F2: the cut-out and the gesture bar; F3: the keyboard; a screenshot
@@ -117,19 +167,25 @@ impl eframe::App for Phone {
             bands,
             reduced_motion: false,
         };
-        {
+        let clip_text = {
             let state = self.host.runtime.state();
             // A screenshot run may lay states the demo cannot reach over it.
             let faked = self.shot.as_ref().and_then(|s| s.overlay(&state));
             let shown: &nikgob_view::ViewState = faked.as_ref().unwrap_or(&*state);
-            self.ui.frame(ui, &env, shown, &mut self.commands);
-            if let Some(c) = state.clipboard.as_ref().filter(|c| c.id != self.copied) {
-                self.copied = c.id;
-                ctx.copy_text(c.text.clone());
-            }
+            let _out = self.ui.frame_out(ui, &env, shown, &mut self.commands);
+            let clip = state
+                .clipboard
+                .as_ref()
+                .filter(|c| c.id != self.copied)
+                .map(|c| (c.id, c.text.clone()));
             if let Some(s) = self.shot.as_mut() {
                 s.frame(&ctx, &mut self.ui, shown, &mut self.commands, &mut self.knobs);
             }
+            clip
+        };
+        if let Some((id, text)) = clip_text {
+            self.copied = id;
+            ctx.copy_text(text);
         }
         self.host.runtime.send_all(self.commands.drain(..));
         let screen = ctx.content_rect();
@@ -166,30 +222,18 @@ fn paint_keyboard(ctx: &egui::Context, screen: Rect) {
     }
 }
 
-/// Installed faces for the scripts Roboto Flex does not draw (CJK,
-/// Arabic, ...), behind every family, so Japanese titles are not boxes.
-fn add_system_fallbacks(fonts: &mut egui::FontDefinitions) {
-    for f in fastframe_fonts::system::fallbacks() {
-        let mut data = egui::FontData::from_static(&f.bytes);
-        data.index = f.index;
-        data.tweak.scale = f.scale;
-        data.tweak.y_offset_factor = f.y_offset_factor;
-        fonts.font_data.insert(f.name.clone(), Arc::new(data));
-        for family in fonts.families.values_mut() {
-            family.push(f.name.clone());
-        }
-    }
-}
-
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    // The fallback faces are found while the player starts (the window's
-    // creator waits for them if need be).
-    let _ = std::thread::Builder::new().name("fallback-fonts".into()).spawn(|| {
-        fastframe_fonts::system::fallbacks();
-    });
+    nikgob_mobile::fonts::warm_up();
     let opts = options();
-    let host = match host::Host::start(&opts) {
+    let cfg = match build_config(&opts) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nikgob-phone: {e}");
+            std::process::exit(1);
+        }
+    };
+    let host = match PhoneHost::start(cfg) {
         Ok(h) => Arc::new(h),
         Err(e) => {
             eprintln!("nikgob-phone: {e}");
@@ -212,14 +256,7 @@ fn main() -> eframe::Result {
         "nikgob-phone",
         eframe::NativeOptions { viewport, ..Default::default() },
         Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            let mut fonts = egui::FontDefinitions::default();
-            nikgob_md3e::typography::install_fonts(&mut fonts);
-            add_system_fallbacks(&mut fonts);
-            ctx.set_fonts(fonts);
-            nikgob_md3e::icons::install(&ctx);
-            nikgob_md3e::Theme::new(nikgob_md3e::ColorScheme::baseline(true), true).install(&ctx);
-            let _ = app_host.window.set(ctx);
+            app_host.install_ui(&cc.egui_ctx);
             Ok(Box::new(Phone {
                 host: app_host,
                 ui: MobileUi::new(),

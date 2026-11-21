@@ -1,0 +1,480 @@
+//! The running phone player shared by `nikgob-phone` (PC) and the native
+//! Android library (`nikgob-android`): its library, prefs, audio engine,
+//! runtime (without heavy background analysis passes), local API, home-network
+//! mesh (as a [`MeshKind::Phone`]), web cover cache and OS media-notice
+//! publisher.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Instant;
+
+use nikgob_core::i18n::mobile_in;
+use nikgob_core::streaming::StreamService;
+use nikgob_runtime::{NullPlayback, Playback, Runtime, RuntimeConfig, RuntimeHandle, RuntimeOptions, StreamSchedule};
+use nikgob_view::{Command, MeshKind, Prefs, ViewState};
+
+use crate::bridge::{MediaNotice, NoticeTracker, RuntimeDispatch, SystemBridge};
+
+/// Callback invoked whenever the OS media session (notification / lock screen /
+/// Bluetooth AVRCP) should be updated. Runs on a dedicated background thread
+/// so track advances keep updating even when the screen is off.
+pub type NoticeSink = Arc<dyn Fn(&MediaNotice) + Send + Sync>;
+
+/// Optional callback invoked right after the library DB opens, before the
+/// runtime starts (used by `nikgob-phone --demo` to seed sample albums).
+pub type LibrarySeed = Box<dyn FnOnce(&nikgob_library::Library, &Path) + Send>;
+
+/// How a phone player is configured to start.
+pub struct PhoneConfig {
+    /// Private data directory (`library.sqlite`, `prefs.json`, `settings.toml`,
+    /// stream & cover caches, mesh keys).
+    pub data_dir: PathBuf,
+    /// Where local music files live; defaults to `<data_dir>/Music`.
+    pub music_dir: Option<PathBuf>,
+    /// Friendly name shown to the owner's other devices on the mesh
+    /// (e.g. Android `Build.MODEL` or `--name`).
+    pub device_name: Option<String>,
+    /// Join the owner's home-network mesh as a phone.
+    pub enable_mesh: bool,
+    /// Run the local in-process API (required for mesh tunneling).
+    pub enable_api: bool,
+    /// Disable online lyrics, cover and metadata lookups.
+    pub offline: bool,
+    /// Run without opening an audio output device (headless / screenshot runs).
+    pub no_audio: bool,
+    /// Override streaming services (None = real YouTube Music + Deezer).
+    pub streams: Option<Vec<Arc<dyn StreamService>>>,
+    /// Optional one-shot hook to populate an empty library before startup.
+    pub seed_library: Option<LibrarySeed>,
+}
+
+impl PhoneConfig {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            music_dir: None,
+            device_name: None,
+            enable_mesh: true,
+            enable_api: true,
+            offline: false,
+            no_audio: false,
+            streams: None,
+            seed_library: None,
+        }
+    }
+}
+
+struct Paths {
+    data: PathBuf,
+    db: PathBuf,
+    prefs: PathBuf,
+    settings: PathBuf,
+    music: PathBuf,
+    covers_cache: PathBuf,
+}
+
+impl Paths {
+    fn of(data: PathBuf, music_override: Option<PathBuf>) -> Self {
+        let music = music_override.unwrap_or_else(|| data.join("Music"));
+        Self {
+            db: data.join("library.sqlite"),
+            prefs: data.join("prefs.json"),
+            settings: data.join("settings.toml"),
+            covers_cache: data.join("cache").join("covers"),
+            music,
+            data,
+        }
+    }
+}
+
+struct HandleDispatch(RuntimeHandle);
+
+impl RuntimeDispatch for HandleDispatch {
+    fn snapshot(&self) -> ViewState {
+        self.0.state().clone()
+    }
+
+    fn send_all(&self, commands: Vec<Command>) {
+        self.0.send_all(commands);
+    }
+}
+
+#[derive(Default)]
+struct NoticeState {
+    seq: u64,
+    force: bool,
+    stop: bool,
+    sink: Option<NoticeSink>,
+}
+
+struct NoticeSignal {
+    state: Mutex<NoticeState>,
+    cv: Condvar,
+}
+
+impl NoticeSignal {
+    fn new() -> Self {
+        Self { state: Mutex::new(NoticeState::default()), cv: Condvar::new() }
+    }
+
+    fn bump(&self) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.seq = g.seq.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn set_sink(&self, sink: Option<NoticeSink>) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.sink = sink;
+        g.force = true;
+        g.seq = g.seq.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn republish(&self) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.force = true;
+        g.seq = g.seq.wrapping_add(1);
+        self.cv.notify_one();
+    }
+
+    fn stop(&self) {
+        let mut g = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        g.stop = true;
+        self.cv.notify_all();
+    }
+}
+
+/// The running phone player and its background services.
+pub struct PhoneHost {
+    pub runtime: Runtime,
+    pub library: nikgob_library::Library,
+    pub bridge: Arc<SystemBridge>,
+    pub analyzer: Option<nikgob_playback::AnalyzerSlot>,
+    /// The active UI context, updated whenever a window / Android surface binds.
+    pub window: Arc<Mutex<Option<egui::Context>>>,
+    pub covers_cache_dir: PathBuf,
+    api: Mutex<Option<nikgob_api::ApiHandle>>,
+    mesh: Mutex<Option<nikgob_mesh::MeshHandle>>,
+    notice: Arc<NoticeSignal>,
+    notice_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl PhoneHost {
+    pub fn start(mut cfg: PhoneConfig) -> Result<Self, String> {
+        let paths = Paths::of(cfg.data_dir, cfg.music_dir);
+        for dir in [&paths.data, &paths.music] {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        log::info!("phone data in {}", paths.data.display());
+
+        let library = nikgob_library::Library::open(&paths.db)
+            .map_err(|e| format!("cannot open the library at {}: {e}", paths.db.display()))?;
+        if let Some(seed) = cfg.seed_library.take()
+            && library.count_tracks(nikgob_library::TrackFilter::All).unwrap_or(0) == 0
+        {
+            seed(&library, &paths.music);
+        }
+
+        let settings = nikgob_core::settings::Settings::load(&paths.settings).unwrap_or_else(|e| {
+            log::info!("{e}; using defaults");
+            nikgob_core::settings::Settings::default()
+        });
+        let mut prefs = read_prefs(&paths.prefs);
+        prefs.library_dir = paths.music.clone();
+        if prefs.inbox_dir.as_os_str().is_empty() {
+            prefs.inbox_dir = paths.data.join("Inbox");
+        }
+        if prefs.masters_dir.as_os_str().is_empty() {
+            prefs.masters_dir = paths.music.join(".musiclib").join("masters");
+        }
+        prefs.output_devices = nikgob_audio::output_device_names().unwrap_or_default();
+
+        let streams = cfg.streams.unwrap_or_else(|| real_streams(&paths.data));
+        let (backend, links): (Box<dyn Playback>, _) = if cfg.no_audio {
+            (Box::new(NullPlayback), None)
+        } else {
+            let device = prefs.output_device.clone().filter(|d| prefs.output_devices.contains(d));
+            match nikgob_playback::Engine::start(device, streams.clone(), nikgob_playback::LivePlayers::default()) {
+                Ok((engine, links)) => (Box::new(engine), Some(links)),
+                Err(e) => {
+                    log::error!("the audio engine did not start: {e}");
+                    (Box::new(nikgob_runtime::NoAudio), None)
+                }
+            }
+        };
+
+        let window: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+        let api_wake = nikgob_api::Wake::new();
+        let notice = Arc::new(NoticeSignal::new());
+        let repaint_only: Arc<dyn Fn() + Send + Sync> = {
+            let w = Arc::clone(&window);
+            Arc::new(move || {
+                if let Some(ctx) = w.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                    ctx.request_repaint();
+                }
+            })
+        };
+        let wake = {
+            let w = Arc::clone(&window);
+            let a = api_wake.clone();
+            let n = Arc::clone(&notice);
+            move || {
+                if let Some(ctx) = w.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                    ctx.request_repaint();
+                }
+                a.wake();
+                n.bump();
+            }
+        };
+
+        let import = import_setup(&paths, &prefs, &settings, cfg.offline);
+        let phone_loc = prefs.resolved_locale();
+        let runtime = Runtime::start_with(
+            RuntimeConfig {
+                library: library.clone(),
+                library_dir: prefs.library_dir.clone(),
+                prefs,
+                prefs_path: Some(paths.prefs.clone()),
+                settings_path: Some(paths.settings.clone()),
+                import: Some(import),
+                streams,
+            },
+            backend,
+            Arc::new(wake),
+            StreamSchedule::default(),
+            RuntimeOptions {
+                // Heavy sound analysis, alignment and file integrity scans come
+                // pre-computed from the desktop or Raspberry Pi over mesh.
+                background_compute: false,
+                userdata_export: false,
+            },
+        );
+        if let Some(l) = &links {
+            l.connect(runtime.playback_sender());
+        }
+
+        let bridge = Arc::new(SystemBridge::new());
+        bridge.set_wake(repaint_only);
+        bridge.attach_runtime(Arc::new(HandleDispatch(runtime.handle())));
+
+        let api = if cfg.enable_api {
+            match nikgob_api::start(nikgob_api::ApiContext {
+                runtime: runtime.handle(),
+                library: library.clone(),
+                wake: api_wake.clone(),
+                media_roots: Vec::new(),
+            }) {
+                Ok(a) => Some(a),
+                Err(e) => {
+                    log::error!("the API did not start: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let mesh = if cfg.enable_mesh {
+            let ctx = nikgob_mesh::MeshContext {
+                data_dir: paths.data.clone(),
+                device_name: cfg
+                    .device_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| mobile_in(phone_loc).phone_device_name.to_owned()),
+                kind: MeshKind::Phone,
+                runtime: runtime.handle(),
+                api: api.as_ref().map(nikgob_api::ApiHandle::local),
+                wake: api_wake,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+                headless: false,
+                library: Some(library.clone()),
+            };
+            match nikgob_mesh::start(ctx) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    log::error!("the mesh did not start: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let notice_thread = spawn_notice_watcher(runtime.handle(), Arc::clone(&notice));
+
+        Ok(Self {
+            runtime,
+            library,
+            bridge,
+            analyzer: links.map(|l| l.analyzer),
+            window,
+            covers_cache_dir: paths.covers_cache,
+            api: Mutex::new(api),
+            mesh: Mutex::new(mesh),
+            notice,
+            notice_thread: Mutex::new(notice_thread),
+        })
+    }
+
+    /// Installs fonts, icons, streaming cover loader and initial theme on `ctx`
+    /// and connects runtime wakes to it. Safe to call again when Android
+    /// recreates an Activity surface over the same running player.
+    pub fn install_ui(&self, ctx: &egui::Context) {
+        crate::fonts::install(ctx);
+        nikgob_md3e::icons::install(ctx);
+        let w = Arc::clone(&self.window);
+        crate::web_images::WebImages::install(
+            ctx,
+            self.covers_cache_dir.clone(),
+            Arc::new(move || {
+                if let Some(c) = w.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                    c.request_repaint();
+                }
+            }),
+        );
+        nikgob_md3e::Theme::new(nikgob_md3e::ColorScheme::baseline(true), true).install(ctx);
+        *self.window.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx.clone());
+    }
+
+    /// Detaches the UI context when a surface is destroyed while background
+    /// playback stays alive.
+    pub fn detach_ui(&self) {
+        *self.window.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Registers a sink receiving deduplicated [`MediaNotice`] updates whenever
+    /// playback state, metadata, artwork or seek position changes — including
+    /// while the UI surface is suspended in the background.
+    pub fn set_notice_sink(&self, sink: Option<NoticeSink>) {
+        self.notice.set_sink(sink);
+    }
+
+    /// Forces the current [`MediaNotice`] to be re-emitted (e.g. when Android
+    /// binds or restarts its foreground media service).
+    pub fn republish_notice(&self) {
+        self.notice.republish();
+    }
+
+    /// Stops the notice watcher, mesh, API and player runtime (saving session
+    /// and prefs cleanly).
+    pub fn shutdown(&self) {
+        self.notice.stop();
+        if let Some(t) = self.notice_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = t.join();
+        }
+        if let Some(m) = self.mesh.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            m.stop();
+        }
+        if let Some(a) = self.api.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            a.stop();
+        }
+        self.runtime.shutdown();
+    }
+
+    /// Live bass energy and spectrum bands for the currently playing track.
+    pub fn levels(&self) -> (f32, Vec<f32>) {
+        let Some(slot) = &self.analyzer else { return (0.0, Vec::new()) };
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(a) => {
+                a.update();
+                (a.bass_energy(), a.bands().to_vec())
+            }
+            None => (0.0, Vec::new()),
+        }
+    }
+}
+
+fn spawn_notice_watcher(
+    handle: RuntimeHandle,
+    signal: Arc<NoticeSignal>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("mobile-media-notice".into())
+        .spawn(move || {
+            let mut tracker = NoticeTracker::default();
+            let mut seen_seq = 0u64;
+            loop {
+                let (sink, force) = {
+                    let mut g = signal.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !g.stop && g.seq == seen_seq {
+                        g = signal.cv.wait(g).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if g.stop {
+                        return;
+                    }
+                    seen_seq = g.seq;
+                    let force = std::mem::take(&mut g.force);
+                    (g.sink.clone(), force)
+                };
+                let Some(sink) = sink else { continue };
+                if force {
+                    tracker.invalidate();
+                }
+                let maybe_notice = {
+                    let state = handle.state();
+                    tracker.update(&state, Instant::now())
+                };
+                if let Some(notice) = maybe_notice {
+                    sink(&notice);
+                }
+            }
+        })
+        .map_err(|e| log::warn!("mobile-media-notice thread failed: {e}"))
+        .ok()
+}
+
+fn read_prefs(path: &Path) -> Prefs {
+    let Ok(bytes) = std::fs::read(path) else { return Prefs::first_start() };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .and_then(Prefs::from_json_lenient)
+        .unwrap_or_else(|e| {
+            log::warn!("{}: {e}; using first-start prefs", path.display());
+            Prefs::first_start()
+        })
+}
+
+fn import_setup(
+    paths: &Paths,
+    prefs: &Prefs,
+    settings: &nikgob_core::settings::Settings,
+    offline: bool,
+) -> nikgob_runtime::ImportSetup {
+    let mut cfg = nikgob_runtime::ImportConfig::new(
+        prefs.library_dir.clone(),
+        prefs.inbox_dir.clone(),
+        paths.data.join("Downloads"),
+        paths.data.join("Trash"),
+    );
+    cfg.masters_dir = prefs.masters_dir.clone();
+    cfg.fetch_lyrics = !offline;
+    cfg.fetch_cover_online = !offline;
+    nikgob_runtime::ImportSetup {
+        config: cfg,
+        metadata: (!offline).then(|| nikgob_runtime::MetadataConfig::new(settings.metadata.contact.clone())),
+        watch_inbox: false,
+        torrent_state_dir: paths.data.join("torrents"),
+        torrent_offline: true,
+        models_dir: None,
+    }
+}
+
+/// Real streaming services for the phone: YouTube Music (its own sign-in) and
+/// the Deezer catalogue.
+pub fn real_streams(data: &Path) -> Vec<Arc<dyn StreamService>> {
+    let mut out: Vec<Arc<dyn StreamService>> = Vec::new();
+    let cache = data.join("cache").join("streams");
+    match nikgob_youtube::Youtube::new(nikgob_youtube::YoutubeConfig::new(data.join("youtube"))) {
+        Ok(yt) => {
+            yt.warm_up();
+            out.push(yt.with_audio_cache(cache.join("youtube")));
+        }
+        Err(e) => log::error!("YouTube Music did not start: {e}"),
+    }
+    match nikgob_deezer::Deezer::new(nikgob_deezer::DeezerConfig::default()) {
+        Ok(dz) => out.push(dz),
+        Err(e) => log::error!("Deezer did not start: {e}"),
+    }
+    out
+}

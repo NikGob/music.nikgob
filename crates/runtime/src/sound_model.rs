@@ -84,6 +84,7 @@ pub(crate) fn choose(probe: Probe, now: Option<Device>) -> Device {
 /// `(instance, utilization %)`: each engine's (`luid_…_phys_…_eng_…`) sum
 /// over the processes but `own` (this one's work on it), the busiest one
 /// as a share.
+#[cfg(any(windows, test))]
 fn engine_load<'a>(items: impl IntoIterator<Item = (&'a str, f64)>, own: u32) -> f32 {
     let own = format!("pid_{own}_");
     let mut engines: std::collections::HashMap<&str, f64> = std::collections::HashMap::new();

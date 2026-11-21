@@ -13,7 +13,7 @@ publish.workspace = true
 [dependencies]
 nikgob-core.workspace = true
 nikgob-view.workspace = true
-nikgob-runtime = { path = "../runtime" }
+nikgob-runtime = { path = "../runtime", default-features = false }
 nikgob-api = { path = "../api" }
 nikgob-library = { path = "../library" }
 # Where a pulled file goes: the library's own layout, never over a file.

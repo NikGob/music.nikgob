@@ -1,0 +1,148 @@
+//! Wire codes and payload encoding shared between `NativeBridge.kt` and
+//! `crates/android`. Kept pure and platform-independent so every mapping is
+//! verified by `cargo test` on the desktop.
+
+use std::time::Duration;
+
+use nikgob_mobile::SafeInsets;
+use nikgob_mobile::bridge::{MediaNotice, SystemEvent};
+
+pub const ACTION_PLAY: i32 = 1;
+pub const ACTION_PAUSE: i32 = 2;
+pub const ACTION_TOGGLE_PLAY: i32 = 3;
+pub const ACTION_STOP: i32 = 4;
+pub const ACTION_NEXT: i32 = 5;
+pub const ACTION_PREVIOUS: i32 = 6;
+pub const ACTION_TOGGLE_LIKE: i32 = 7;
+pub const ACTION_CYCLE_REPEAT: i32 = 8;
+
+pub const FOCUS_GAIN: i32 = 1;
+pub const FOCUS_LOSS: i32 = 2;
+pub const FOCUS_LOSS_TRANSIENT: i32 = 3;
+pub const FOCUS_LOSS_TRANSIENT_CAN_DUCK: i32 = 4;
+
+/// Decodes a media button / notification action code from `NativeBridge.kt`.
+pub fn decode_media_action(code: i32) -> Option<SystemEvent> {
+    match code {
+        ACTION_PLAY => Some(SystemEvent::Play),
+        ACTION_PAUSE => Some(SystemEvent::Pause),
+        ACTION_TOGGLE_PLAY => Some(SystemEvent::TogglePlay),
+        ACTION_STOP => Some(SystemEvent::Stop),
+        ACTION_NEXT => Some(SystemEvent::Next),
+        ACTION_PREVIOUS => Some(SystemEvent::Previous),
+        ACTION_TOGGLE_LIKE => Some(SystemEvent::ToggleLike),
+        ACTION_CYCLE_REPEAT => Some(SystemEvent::CycleRepeat),
+        _ => None,
+    }
+}
+
+/// Decodes an Android `AudioManager` focus change code from `NativeBridge.kt`.
+pub fn decode_audio_focus(code: i32) -> Option<SystemEvent> {
+    match code {
+        FOCUS_GAIN => Some(SystemEvent::AudioFocusGained),
+        FOCUS_LOSS => Some(SystemEvent::AudioFocusLost { transient: false, can_duck: false }),
+        FOCUS_LOSS_TRANSIENT => Some(SystemEvent::AudioFocusLost { transient: true, can_duck: false }),
+        FOCUS_LOSS_TRANSIENT_CAN_DUCK => Some(SystemEvent::AudioFocusLost { transient: true, can_duck: true }),
+        _ => None,
+    }
+}
+
+/// Decodes a seek position in milliseconds (clamped to non-negative).
+pub fn decode_seek_ms(position_ms: i64) -> SystemEvent {
+    let clamped = position_ms.max(0) as u64;
+    SystemEvent::SeekTo(Duration::from_millis(clamped))
+}
+
+/// Sanitizes window insets reported by Android `WindowInsetsCompat` (in dp).
+pub fn decode_insets(top_dp: f32, bottom_dp: f32, ime_bottom_dp: f32) -> SafeInsets {
+    let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    SafeInsets {
+        top: clean(top_dp),
+        bottom: clean(bottom_dp),
+        ime_bottom: clean(ime_bottom_dp),
+    }
+}
+
+/// Serializes a [`MediaNotice`] to the JSON object consumed by
+/// `MediaPlaybackService.applyNoticeJson`.
+pub fn encode_media_notice(notice: &MediaNotice) -> Option<String> {
+    serde_json::to_string(notice).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_action_codes_round_trip() {
+        assert_eq!(decode_media_action(ACTION_PLAY), Some(SystemEvent::Play));
+        assert_eq!(decode_media_action(ACTION_PAUSE), Some(SystemEvent::Pause));
+        assert_eq!(decode_media_action(ACTION_TOGGLE_PLAY), Some(SystemEvent::TogglePlay));
+        assert_eq!(decode_media_action(ACTION_STOP), Some(SystemEvent::Stop));
+        assert_eq!(decode_media_action(ACTION_NEXT), Some(SystemEvent::Next));
+        assert_eq!(decode_media_action(ACTION_PREVIOUS), Some(SystemEvent::Previous));
+        assert_eq!(decode_media_action(ACTION_TOGGLE_LIKE), Some(SystemEvent::ToggleLike));
+        assert_eq!(decode_media_action(ACTION_CYCLE_REPEAT), Some(SystemEvent::CycleRepeat));
+        assert_eq!(decode_media_action(999), None);
+    }
+
+    #[test]
+    fn audio_focus_codes_map_precisely() {
+        assert_eq!(decode_audio_focus(FOCUS_GAIN), Some(SystemEvent::AudioFocusGained));
+        assert_eq!(
+            decode_audio_focus(FOCUS_LOSS),
+            Some(SystemEvent::AudioFocusLost { transient: false, can_duck: false })
+        );
+        assert_eq!(
+            decode_audio_focus(FOCUS_LOSS_TRANSIENT),
+            Some(SystemEvent::AudioFocusLost { transient: true, can_duck: false })
+        );
+        assert_eq!(
+            decode_audio_focus(FOCUS_LOSS_TRANSIENT_CAN_DUCK),
+            Some(SystemEvent::AudioFocusLost { transient: true, can_duck: true })
+        );
+        assert_eq!(decode_audio_focus(0), None);
+    }
+
+    #[test]
+    fn insets_and_seek_sanitize_invalid_values() {
+        assert_eq!(decode_seek_ms(-500), SystemEvent::SeekTo(Duration::ZERO));
+        assert_eq!(decode_seek_ms(12_345), SystemEvent::SeekTo(Duration::from_millis(12_345)));
+        assert_eq!(
+            decode_insets(28.0, -4.0, f32::NAN),
+            SafeInsets { top: 28.0, bottom: 0.0, ime_bottom: 0.0 }
+        );
+    }
+
+    #[test]
+    fn media_notice_encodes_expected_json_fields() {
+        let notice = MediaNotice {
+            active: true,
+            playing: true,
+            buffering: false,
+            track_id: Some("t1".into()),
+            title: "Группа крови".into(),
+            artist: "Кино".into(),
+            album: "Группа крови".into(),
+            duration_ms: 284_000,
+            position_ms: 15_000,
+            speed: 1.0,
+            can_prev: true,
+            can_next: true,
+            can_seek: true,
+            liked: true,
+            art_path: Some("/data/user/0/dev.nikgob.music/files/cover.jpg".into()),
+            art_url: None,
+        };
+        let raw = encode_media_notice(&notice).expect("serialize");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
+        assert_eq!(parsed["active"], true);
+        assert_eq!(parsed["playing"], true);
+        assert_eq!(parsed["title"], "Группа крови");
+        assert_eq!(parsed["artist"], "Кино");
+        assert_eq!(parsed["duration_ms"], 284_000);
+        assert_eq!(parsed["position_ms"], 15_000);
+        assert_eq!(parsed["can_next"], true);
+        assert_eq!(parsed["art_path"], "/data/user/0/dev.nikgob.music/files/cover.jpg");
+    }
+}

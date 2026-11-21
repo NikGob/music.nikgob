@@ -13,9 +13,15 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "host")]
+pub mod app;
+pub mod bridge;
 mod detail;
+pub mod fonts;
 mod gesture;
 mod home;
+#[cfg(feature = "host")]
+pub mod host;
 mod library;
 mod menu;
 mod nav;
@@ -27,13 +33,15 @@ mod rows;
 mod search;
 mod settings;
 mod text;
+#[cfg(feature = "host")]
+pub mod web_images;
 mod worlds;
 
 use egui::{Context, Pos2, Rect, Ui, UiBuilder, pos2, vec2};
 use nikgob_md3e::components::{NavBar, NavBarItem, anim};
 use nikgob_md3e::screens::phone::{self, PhonePages};
 use nikgob_md3e::{Icon, Theme};
-use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, Route, TrackRow, ViewState};
+use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, Route, Status, TrackRow, ViewState};
 
 pub use nav::Tab;
 use nav::{Nav, Opened};
@@ -47,6 +55,24 @@ pub struct SafeInsets {
     pub top: f32,
     pub bottom: f32,
     pub ime_bottom: f32,
+}
+
+/// What the interface asks the mobile OS shell to mirror after drawing a frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameOut {
+    /// True only when the system back button/gesture was pressed at the root
+    /// Главная page with every sheet and player closed (Android should move
+    /// the task to the background rather than terminating playback).
+    pub back_unhandled: bool,
+    /// True while a back gesture can close an overlay, pop a page or return to
+    /// Главная (used by Android 14+ predictive back).
+    pub can_go_back: bool,
+    /// True while an editable field has focus and the soft keyboard should show.
+    pub wants_keyboard: bool,
+    /// True while the active surface is light (status & nav bar icons should be dark).
+    pub light_status_bar: bool,
+    /// True while the full player is showing synced lyrics during active playback.
+    pub keep_screen_on: bool,
 }
 
 /// What the host tells the interface each frame.
@@ -173,12 +199,54 @@ impl MobileUi {
         }
     }
 
+    /// True while a back gesture can close a sheet, collapse the player, pop a
+    /// page or return from another tab to Главная.
+    pub fn can_go_back(&self) -> bool {
+        self.menu.is_open()
+            || self.output.is_open()
+            || self.queue.is_open()
+            || self.player.is_open()
+            || self.search_shown()
+            || self.nav.depth() > 0
+            || self.nav.tab() != Tab::Home
+    }
+
     /// One step back on the page: Поиск closes, else the stack pops.
-    fn page_back(&mut self, now: f64) {
+    /// Returns true if something handled the back action.
+    fn page_back(&mut self, now: f64) -> bool {
         if self.search_shown() {
             self.close_search(now);
+            true
         } else {
-            self.nav.back(now);
+            self.nav.back(now)
+        }
+    }
+
+    /// Consumes a back gesture through the full mobile overlay and navigation
+    /// hierarchy. Returns true when handled inside the app, false when already
+    /// at root Главная (the OS should background the activity).
+    fn handle_back(&mut self, ctx: Option<&Context>, now: f64, state: &ViewState, out: &mut Vec<Command>) -> bool {
+        if self.menu.is_open() {
+            self.menu.close();
+            true
+        } else if self.output.is_open() {
+            self.output.close();
+            true
+        } else if self.queue.is_open() {
+            if let Some(c) = ctx {
+                self.queue.close(c);
+            }
+            true
+        } else if self.player.is_open() {
+            self.player.close(now, state);
+            true
+        } else if self.page_back(now) {
+            true
+        } else if self.nav.tab() != Tab::Home {
+            self.select(Tab::Home, now, out);
+            true
+        } else {
+            false
         }
     }
 
@@ -324,6 +392,12 @@ impl MobileUi {
     /// Draws one frame over the whole of `ui` (the phone's screen) and
     /// pushes what the user asked for to `out`.
     pub fn frame(&mut self, ui: &mut Ui, env: &MobileEnv, state: &ViewState, out: &mut Vec<Command>) {
+        let _ = self.frame_out(ui, env, state, out);
+    }
+
+    /// Draws one frame over the whole of `ui` and returns what the mobile OS
+    /// shell should mirror (IME, status-bar tint, wake lock, predictive back).
+    pub fn frame_out(&mut self, ui: &mut Ui, env: &MobileEnv, state: &ViewState, out: &mut Vec<Command>) -> FrameOut {
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
         self.shell.set_system_reduced_motion(env.reduced_motion);
@@ -469,19 +543,17 @@ impl MobileUi {
             self.go(r, now, out);
         }
         let back = self.shell.take_go_back() || env.back_pressed;
-        if back {
-            // The topmost thing open closes first.
-            if self.menu.is_open() {
-                self.menu.close();
-            } else if self.output.is_open() {
-                self.output.close();
-            } else if self.queue.is_open() {
-                self.queue.close(&ctx);
-            } else if self.player.is_open() {
-                self.player.close(now, state);
-            } else {
-                self.page_back(now);
-            }
+        let back_unhandled = if back {
+            !self.handle_back(Some(&ctx), now, state, out)
+        } else {
+            false
+        };
+        FrameOut {
+            back_unhandled,
+            can_go_back: self.can_go_back(),
+            wants_keyboard: ctx.egui_wants_keyboard_input(),
+            light_status_bar: !Theme::get(&ctx).dark,
+            keep_screen_on: self.player.is_open() && self.player.lyrics && state.player.status == Status::Playing,
         }
     }
 
@@ -569,6 +641,29 @@ impl MobileUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nikgob_view::{ArtistLinks, ReleaseId, TrackId};
+
+    fn dummy_track() -> TrackRow {
+        TrackRow {
+            id: TrackId::new(),
+            title: "Test".into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
 
     #[test]
     fn the_bar_keeps_its_height_while_shown_and_the_inset_while_hidden() {
@@ -577,5 +672,54 @@ mod tests {
         assert_eq!(bar_room(0.0, 1.0), NAV_H);
         // Half-way there the room is half the bar's height above the inset.
         assert_eq!(bar_room(16.0, 0.5), NAV_H * 0.5 + 16.0);
+    }
+
+    #[test]
+    fn back_unwinds_overlays_pages_and_tabs_before_leaving_app() {
+        let mut ui = MobileUi::new();
+        let state = ViewState::default();
+        let mut out = Vec::new();
+
+        // At root Главная: nothing to unwind -> unhandled (background app).
+        assert!(!ui.can_go_back());
+        assert!(!ui.handle_back(None, 0.0, &state, &mut out));
+
+        // Open Library tab -> push album -> open search -> open player -> open output -> open menu.
+        ui.select(Tab::Library, 0.1, &mut out);
+        ui.go(Route::Release(ReleaseId::new()), 0.2, &mut out);
+        ui.open_search(0.3);
+        ui.player.open(0.4, &state);
+        ui.output.open();
+        ui.menu.open(dummy_track(), Route::Home);
+        assert!(ui.can_go_back());
+
+        // 1. Menu closes first.
+        assert!(ui.handle_back(None, 0.5, &state, &mut out));
+        assert!(!ui.menu.is_open() && ui.output.is_open());
+
+        // 2. Output sheet closes next.
+        assert!(ui.handle_back(None, 0.6, &state, &mut out));
+        assert!(!ui.output.is_open() && ui.player.is_open());
+
+        // 3. Player collapses to capsule.
+        assert!(ui.handle_back(None, 0.7, &state, &mut out));
+        assert!(!ui.player.is_open() && ui.search_shown());
+
+        // 4. Search closes.
+        assert!(ui.handle_back(None, 0.8, &state, &mut out));
+        assert!(!ui.search_shown() && ui.nav.depth() == 1);
+
+        // 5. Album pops off Library stack.
+        assert!(ui.handle_back(None, 0.9, &state, &mut out));
+        assert_eq!(ui.nav.depth(), 0);
+        assert_eq!(ui.tab(), Tab::Library);
+
+        // 6. Back from Library root returns to Home tab.
+        assert!(ui.handle_back(None, 1.0, &state, &mut out));
+        assert_eq!(ui.tab(), Tab::Home);
+        assert!(!ui.can_go_back());
+
+        // 7. Back at Home root returns false -> OS moves task to back.
+        assert!(!ui.handle_back(None, 1.1, &state, &mut out));
     }
 }

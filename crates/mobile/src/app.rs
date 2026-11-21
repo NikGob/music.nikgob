@@ -1,0 +1,148 @@
+//! Shared [`eframe::App`] shell for the native phone app (Android and
+//! lightweight desktop hosts).
+//!
+//! Connects [`PhoneHost`], [`SystemBridge`] and [`MobileUi`], deduplicating
+//! every OS UI state transition (soft keyboard, status-bar icon tint, screen
+//! wake lock, predictive back) so platform hooks are only called when a value
+//! actually changes.
+
+use std::sync::Arc;
+
+use nikgob_view::Command;
+
+use crate::host::PhoneHost;
+use crate::{FrameOut, MobileEnv, MobileUi};
+
+/// Platform-specific UI hooks mirrored from Rust to the host OS shell.
+/// Every boolean callback is deduplicated by [`MobileApp`] and fires only on
+/// transitions.
+pub trait PlatformHooks {
+    fn on_wants_keyboard(&mut self, _wants: bool) {}
+    fn on_light_status_bar(&mut self, _light: bool) {}
+    fn on_keep_screen_on(&mut self, _keep: bool) {}
+    fn on_can_go_back(&mut self, _can: bool) {}
+    /// Called when the user pressed Back on root Главная with nothing open.
+    /// On Android, call `moveTaskToBack(true)` so audio keeps playing.
+    fn on_back_unhandled(&mut self) {}
+    /// Copies `text` to the system clipboard.
+    fn on_copy_text(&mut self, ctx: &egui::Context, text: &str) {
+        ctx.copy_text(text.to_owned());
+    }
+}
+
+/// Default no-op hooks for hosts that need no custom OS integration.
+#[derive(Default)]
+pub struct NoopHooks;
+
+impl PlatformHooks for NoopHooks {}
+
+/// Complete [`eframe::App`] driving [`MobileUi`] over a [`PhoneHost`].
+pub struct MobileApp<H: PlatformHooks = NoopHooks> {
+    host: Arc<PhoneHost>,
+    ui: MobileUi,
+    hooks: H,
+    commands: Vec<Command>,
+    copied_id: u64,
+    last_keyboard: Option<bool>,
+    last_light_bar: Option<bool>,
+    last_keep_screen: Option<bool>,
+    last_can_back: Option<bool>,
+    clear: [f32; 4],
+}
+
+impl<H: PlatformHooks> MobileApp<H> {
+    pub fn new(host: Arc<PhoneHost>, hooks: H) -> Self {
+        Self {
+            host,
+            ui: MobileUi::new(),
+            hooks,
+            commands: Vec::new(),
+            copied_id: 0,
+            last_keyboard: None,
+            last_light_bar: None,
+            last_keep_screen: None,
+            last_can_back: None,
+            clear: nikgob_md3e::ColorScheme::baseline(true)
+                .surface
+                .to_normalized_gamma_f32(),
+        }
+    }
+
+    fn sync_hooks(&mut self, out: FrameOut) {
+        if self.last_keyboard != Some(out.wants_keyboard) {
+            self.last_keyboard = Some(out.wants_keyboard);
+            self.hooks.on_wants_keyboard(out.wants_keyboard);
+        }
+        if self.last_light_bar != Some(out.light_status_bar) {
+            self.last_light_bar = Some(out.light_status_bar);
+            self.hooks.on_light_status_bar(out.light_status_bar);
+        }
+        if self.last_keep_screen != Some(out.keep_screen_on) {
+            self.last_keep_screen = Some(out.keep_screen_on);
+            self.hooks.on_keep_screen_on(out.keep_screen_on);
+        }
+        if self.last_can_back != Some(out.can_go_back) {
+            self.last_can_back = Some(out.can_go_back);
+            self.hooks.on_can_go_back(out.can_go_back);
+        }
+        if out.back_unhandled {
+            self.hooks.on_back_unhandled();
+        }
+    }
+}
+
+impl<H: PlatformHooks> eframe::App for MobileApp<H> {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.clear
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Keep the glyph atlas within mobile GLES texture limits.
+        raw_input.max_texture_side = Some(raw_input.max_texture_side.unwrap_or(4096).min(4096));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ev = self.host.bridge.take_ui_events();
+        if ev.trim_memory {
+            nikgob_md3e::covers::trim_to_current(&ctx);
+        }
+        let (bass, bands) = if ev.foreground {
+            self.host.levels()
+        } else {
+            (0.0, Vec::new())
+        };
+        let env = MobileEnv {
+            insets: ev.insets,
+            back_pressed: ev.back_pressed,
+            bass,
+            bands,
+            reduced_motion: ev.reduced_motion,
+        };
+
+        let (frame_out, clip_text) = {
+            let state = self.host.runtime.state();
+            let out = self.ui.frame_out(ui, &env, &state, &mut self.commands);
+            let clip = state
+                .clipboard
+                .as_ref()
+                .filter(|c| c.id != self.copied_id)
+                .map(|c| (c.id, c.text.clone()));
+            (out, clip)
+        };
+
+        self.clear = nikgob_md3e::Theme::get(&ctx)
+            .scheme
+            .surface
+            .to_normalized_gamma_f32();
+
+        if !self.commands.is_empty() {
+            self.host.runtime.send_all(self.commands.drain(..));
+        }
+        if let Some((id, text)) = clip_text {
+            self.copied_id = id;
+            self.hooks.on_copy_text(&ctx, &text);
+        }
+        self.sync_hooks(frame_out);
+    }
+}
