@@ -134,6 +134,7 @@ fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(
     if (release) {
         args += "--release"
     }
+    outputs.upToDateWhen { false }
     commandLine(listOf("cargo") + args)
     doLast {
         // Keep only our entry shared library; drop stray intermediate .so files.
@@ -148,7 +149,10 @@ fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(
                 jniLibsDir.asFile.walkTopDown()
                     .filter { it.isFile && it.name == "libnikgob_android.so" }
                     .forEach { so ->
-                        exec { commandLine(strip.absolutePath, "--strip-unneeded", so.absolutePath) }
+                        val proc = ProcessBuilder(strip.absolutePath, "--strip-unneeded", so.absolutePath)
+                            .inheritIO()
+                            .start()
+                        check(proc.waitFor() == 0) { "llvm-strip failed for ${so.name}" }
                     }
             }
         }
