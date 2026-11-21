@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use android_activity::AndroidApp;
-use jni::objects::{Global, JClass, JClassLoader, JObject, JString, JValue};
+use jni::objects::{Global, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
 use nikgob_mobile::app::{MobileApp, PlatformHooks};
@@ -54,7 +54,7 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
                 &[JValue::Object(&name)],
             )?
             .l()?;
-        let cls = env.cast_local::<JClass>(cls_obj)?;
+        let cls = env.cast_local::<JClass<'_>>(cls_obj)?;
         env.new_global_ref(cls)
     });
     match res {
@@ -116,7 +116,7 @@ fn query_device_model() -> Option<String> {
                     &[],
                 )?
                 .l()?;
-            let jstr = env.cast_local::<JString>(obj)?;
+            let jstr = env.cast_local::<JString<'_>>(obj)?;
             Ok(jstr.try_to_string(env)?)
         })
         .ok()
@@ -146,7 +146,7 @@ impl PlatformHooks for AndroidHooks {
         call_void(jni_str!("moveTaskToBack"));
     }
 
-    fn on_copy_text(&mut self, _ctx: &egui::Context, text: &str) {
+    fn on_copy_text(&mut self, _ctx: &eframe::egui::Context, text: &str) {
         call_string(jni_str!("copyToClipboard"), text);
     }
 }
@@ -276,7 +276,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onAppForeground(
     _class: JClass<'_>,
     foreground: jboolean,
 ) {
-    push_event(SystemEvent::AppForeground(foreground != 0));
+    push_event(SystemEvent::AppForeground(foreground));
 }
 
 #[unsafe(no_mangle)]
@@ -285,7 +285,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onReducedMotion(
     _class: JClass<'_>,
     reduced: jboolean,
 ) {
-    push_event(SystemEvent::ReducedMotion(reduced != 0));
+    push_event(SystemEvent::ReducedMotion(reduced));
 }
 
 #[unsafe(no_mangle)]

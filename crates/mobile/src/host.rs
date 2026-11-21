@@ -162,6 +162,7 @@ pub struct PhoneHost {
 
 impl PhoneHost {
     pub fn start(mut cfg: PhoneConfig) -> Result<Self, String> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let paths = Paths::of(cfg.data_dir, cfg.music_dir);
         for dir in [&paths.data, &paths.music] {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

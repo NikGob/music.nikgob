@@ -1,5 +1,5 @@
 <resources>
-    <style name="Theme.Nikgob" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+    <style name="Theme.Nikgob" parent="Theme.AppCompat.NoActionBar">
         <item name="android:windowBackground">#FF141218</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

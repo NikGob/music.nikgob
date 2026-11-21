@@ -42,6 +42,9 @@ configurations.configureEach {
 android {
     namespace = "dev.nikgob.music"
     compileSdk = 35
+    System.getenv("ANDROID_NDK_HOME")?.let(::File)?.name?.takeIf { it.firstOrNull()?.isDigit() == true }?.let {
+        ndkVersion = it
+    }
 
     defaultConfig {
         applicationId = "dev.nikgob.music"
@@ -92,10 +95,11 @@ android {
 }
 
 dependencies {
+    implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.games:games-activity:3.0.5")
     implementation("androidx.media:media:1.7.0")
-    implementation("rustls:rustls-platform-verifier")
+    implementation("org.rustls:rustls-platform-verifier")
 }
 
 val cargoRoot = rootProject.projectDir.parentFile
@@ -108,6 +112,20 @@ val rustAbiTargets = (findProperty("rustTargets") as String?)
 
 fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(name) {
     workingDir = cargoRoot
+    val ndkDir = System.getenv("ANDROID_NDK_HOME")?.let(::File)
+        ?: android.ndkDirectory
+    val clangInclude = fileTree(File(ndkDir, "toolchains/llvm/prebuilt")) {
+        include("**/lib/clang/*/include/stdbool.h")
+    }.files.firstOrNull()?.parentFile
+    if (clangInclude != null && System.getenv("C_INCLUDE_PATH").isNullOrEmpty()) {
+        environment("C_INCLUDE_PATH", clangInclude.absolutePath)
+    }
+    if (System.getenv("LIBCLANG_PATH").isNullOrEmpty()) {
+        val defaultLlvm = File("C:/Program Files/LLVM/bin")
+        if (File(defaultLlvm, "libclang.dll").exists()) {
+            environment("LIBCLANG_PATH", defaultLlvm.absolutePath)
+        }
+    }
     val args = mutableListOf("ndk", "-P", "26")
     for (abi in rustAbiTargets) {
         args += listOf("-t", abi)
@@ -117,9 +135,27 @@ fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(
         args += "--release"
     }
     commandLine(listOf("cargo") + args)
+    doLast {
+        // Keep only our entry shared library; drop stray intermediate .so files.
+        jniLibsDir.asFile.walkTopDown()
+            .filter { it.isFile && it.extension == "so" && it.name != "libnikgob_android.so" }
+            .forEach { it.delete() }
+        if (release) {
+            val strip = fileTree(File(ndkDir, "toolchains/llvm/prebuilt")) {
+                include("**/bin/llvm-strip", "**/bin/llvm-strip.exe")
+            }.files.firstOrNull()
+            if (strip != null) {
+                jniLibsDir.asFile.walkTopDown()
+                    .filter { it.isFile && it.name == "libnikgob_android.so" }
+                    .forEach { so ->
+                        exec { commandLine(strip.absolutePath, "--strip-unneeded", so.absolutePath) }
+                    }
+            }
+        }
+    }
 }
 
-val buildRustDebug = registerCargoNdkTask("buildRustDebug", release = false)
+val buildRustDebug = registerCargoNdkTask("buildRustDebug", release = project.hasProperty("rustRelease"))
 val buildRustRelease = registerCargoNdkTask("buildRustRelease", release = true)
 
 if (!project.hasProperty("skipRustBuild")) {

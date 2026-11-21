@@ -21,15 +21,23 @@ Almost the entire Android app runs in native Rust:
 
 ```sh
 cd android
-gradle assembleDebug
+./gradlew assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+For an optimized, stripped, compact APK ready to sideload directly onto a phone:
+
+```sh
+cd android
+./gradlew assembleDebug -PrustRelease
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 Gradle automatically runs `cargo ndk -t arm64-v8a` for `nikgob-android`, packs `libnikgob_android.so` into the APK, and matches the `rustls-platform-verifier` Android bridge version directly against the workspace `Cargo.lock`.
 
-For a release build:
+For a signed Play/production release build:
 
 ```sh
 cd android
-gradle assembleRelease
+./gradlew assembleRelease
 ```

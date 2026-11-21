@@ -29,6 +29,7 @@ host = [
     "dep:eframe",
     "dep:serde_json",
     "dep:reqwest",
+    "dep:rustls",
     "dep:tokio",
     "dep:nikgob-runtime",
     "dep:nikgob-playback",
@@ -63,6 +64,9 @@ serde = { version = "1", features = ["derive"] }
 eframe = { workspace = true, optional = true }
 serde_json = { version = "1", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+# iroh + rustypipe enable ring next to reqwest 0.13's aws-lc-rs: pick ring as
+# the process-default rustls crypto provider at phone startup.
+rustls = { version = "0.23", default-features = false, features = ["ring"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"], optional = true }
 # PC `nikgob-phone` only.
 env_logger = { workspace = true, optional = true }
