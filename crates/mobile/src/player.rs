@@ -156,7 +156,35 @@ impl Player {
     }
 
     pub fn close(&mut self, now: f64, state: &ViewState) {
+        self.drag = None;
         self.expand.go(0.0, spring(state), now);
+    }
+
+    /// Cancels any active touch drag (for example when Android intercepts a
+    /// swipe-up gesture for Home/Recents or sends the activity to background),
+    /// settling the sheet cleanly back to its resting end.
+    pub fn cancel_drag(&mut self, now: f64, state: &ViewState) {
+        if let Some(d) = self.drag.take() {
+            if d.from > 0.5 {
+                self.expand.go(1.0, spring(state), now);
+            } else {
+                self.expand.go(0.0, spring(state), now);
+            }
+        }
+    }
+
+    /// Guarantees that whenever no touch is currently held down, the player
+    /// sheet never remains stranded at an intermediate expansion value.
+    pub fn settle_if_idle(&mut self, ctx: &egui::Context, now: f64, state: &ViewState) {
+        if ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        if self.drag.is_some() {
+            self.cancel_drag(now, state);
+        } else if self.expand.target() > 0.001 && self.expand.target() < 0.999 {
+            let dst = if self.expand.value(now) > 0.5 { 1.0 } else { 0.0 };
+            self.expand.go(dst, spring(state), now);
+        }
     }
 
     /// A finger let go at `k` moving at `v` (dp/s, toward open positive)
@@ -167,21 +195,27 @@ impl Player {
     }
 
     /// The capsule over the navigation bar, at `rect`; `span`: how far it
-    /// travels to the top of the screen.
-    pub fn mini(&mut self, ui: &mut Ui, rect: Rect, span: f32, state: &ViewState, out: &mut Vec<Command>) {
+    /// travels to the top of the screen; `gesture_floor`: y-coordinate below
+    /// which drags belong to the OS home/recents gesture and are ignored.
+    pub fn mini(&mut self, ui: &mut Ui, rect: Rect, span: f32, gesture_floor: f32, state: &ViewState, out: &mut Vec<Command>) {
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
         let Some(t) = state.player.current.as_ref() else { return };
         let k = self.expand.value(now).clamp(0.0, 1.0);
-        let fade = 1.0 - (k / 0.25).clamp(0.0, 1.0);
+        let fade = 1.0 - (k / 0.35).clamp(0.0, 1.0);
         let id = Id::new("phone-mini");
         let body = ui.interact(rect, id, Sense::click_and_drag());
-        // The drag: up opens, sideways changes the song.
+        // The drag: up opens, sideways changes the song. Ignore touches that
+        // began inside the OS bottom gesture bar so slow Home/Recents swipes
+        // never partially yank the player sheet open.
         let mut side = None;
         if body.drag_started() {
-            self.drag = Some(Drag { from: k, axis: None, on_cover: false });
+            let from_os_edge = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| p.y >= gesture_floor);
+            if !from_os_edge {
+                self.drag = Some(Drag { from: k, axis: None, on_cover: false });
+            }
         }
         if let Some(mut d) = self.drag.filter(|_| body.dragged())
             && let Some(delta) = body.total_drag_delta()
@@ -212,6 +246,10 @@ impl Player {
                 }
                 None => {}
             }
+        } else if self.drag.is_some() && !body.dragged() && !ctx.input(|i| i.pointer.any_down()) {
+            // Touch was cancelled by the OS (e.g. Android intercepted a slow
+            // swipe-up into Recents): settle back smoothly instead of freezing.
+            self.cancel_drag(now, state);
         }
         let tapped = body.clicked();
         if fade <= 0.01 {
@@ -290,8 +328,11 @@ impl Player {
         ui.set_clip_rect(container);
         let radius = MINI_RADIUS * (1.0 - kc);
         paint::container(ui.painter(), container, Radii::all(radius), lerp_color(s.surface_container, s.surface, kc), Stroke::NONE);
-        let content_alpha = ((kc - 0.25) / 0.75).clamp(0.0, 1.0);
+        let content_alpha = ((kc - 0.12) / 0.48).clamp(0.0, 1.0);
         if content_alpha <= 0.0 {
+            if self.drag.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+                self.cancel_drag(now, state);
+            }
             return o;
         }
         let Some(t) = state.player.current.clone() else {
@@ -314,8 +355,12 @@ impl Player {
         let span = (screen.height() - from.top().min(screen.bottom())).max(screen.height() * 0.5);
         let mut side_dx = None;
         if bg.drag_started() {
-            let on_cover = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| big.contains(p) && lyr < 0.5);
-            self.drag = Some(Drag { from: kc, axis: None, on_cover });
+            let gesture_floor = screen.bottom() - ins.bottom.max(16.0);
+            let origin = ctx.input(|i| i.pointer.press_origin());
+            if !origin.is_some_and(|p| p.y >= gesture_floor) {
+                let on_cover = origin.is_some_and(|p| big.contains(p) && lyr < 0.5);
+                self.drag = Some(Drag { from: kc, axis: None, on_cover });
+            }
         }
         if let Some(mut d) = self.drag.filter(|_| bg.dragged())
             && let Some(delta) = bg.total_drag_delta()
@@ -350,6 +395,8 @@ impl Player {
                 }
                 _ => {}
             }
+        } else if self.drag.is_some() && !bg.dragged() && !ctx.input(|i| i.pointer.any_down()) {
+            self.cancel_drag(now, state);
         }
 
         // The header: ⌄, where the music comes from, where it plays.
@@ -1057,5 +1104,18 @@ mod tests {
             assert!(c.progress.top() >= c.meta.bottom() && c.transport.top() >= c.progress.bottom());
             assert!(c.bottom.top() >= c.transport.bottom());
         }
+    }
+
+    #[test]
+    fn cancelling_a_partial_drag_settles_back_to_rest() {
+        let state = ViewState::default();
+        let mut p = Player::default();
+        p.drag = Some(Drag { from: 0.0, axis: Some(Axis::Up), on_cover: false });
+        p.expand.hold(0.24, 1.0);
+        assert!((p.expand(1.0) - 0.24).abs() < 1e-4);
+        p.cancel_drag(1.0, &state);
+        assert!(p.drag.is_none());
+        assert_eq!(p.expand.target(), 0.0);
+        assert!(p.expand(4.0).abs() < 1e-3);
     }
 }

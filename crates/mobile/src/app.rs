@@ -47,6 +47,7 @@ pub struct MobileApp<H: PlatformHooks = NoopHooks> {
     last_light_bar: Option<bool>,
     last_keep_screen: Option<bool>,
     last_can_back: Option<bool>,
+    was_foreground: bool,
     clear: [f32; 4],
 }
 
@@ -62,6 +63,7 @@ impl<H: PlatformHooks> MobileApp<H> {
             last_light_bar: None,
             last_keep_screen: None,
             last_can_back: None,
+            was_foreground: true,
             clear: nikgob_md3e::ColorScheme::baseline(true)
                 .surface
                 .to_normalized_gamma_f32(),
@@ -99,6 +101,13 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // Keep the glyph atlas within mobile GLES texture limits.
         raw_input.max_texture_side = Some(raw_input.max_texture_side.unwrap_or(4096).min(4096));
+        let fg = self.host.bridge.is_foreground();
+        if !fg && self.was_foreground {
+            // System gesture / Recents / focus loss: release any in-flight pointer
+            // state cleanly so drags and sheets never stay frozen mid-air.
+            raw_input.events.push(egui::Event::PointerGone);
+        }
+        self.was_foreground = fg;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -122,6 +131,9 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
 
         let (frame_out, clip_text) = {
             let state = self.host.runtime.state();
+            if !ev.foreground {
+                self.ui.cancel_gestures(&ctx, &state);
+            }
             let out = self.ui.frame_out(ui, &env, &state, &mut self.commands);
             let clip = state
                 .clipboard

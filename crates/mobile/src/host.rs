@@ -15,6 +15,10 @@ use nikgob_view::{Command, MeshKind, Prefs, ViewState};
 
 use crate::bridge::{MediaNotice, NoticeTracker, RuntimeDispatch, SystemBridge};
 
+pub use nikgob_mesh::{rebind_sockets, set_socket_binder};
+pub use nikgob_runtime::{WebLogin, WebLoginError};
+pub use nikgob_core::streaming::Service;
+
 /// Callback invoked whenever the OS media session (notification / lock screen /
 /// Bluetooth AVRCP) should be updated. Runs on a dedicated background thread
 /// so track advances keep updating even when the screen is off.
@@ -342,6 +346,12 @@ impl PhoneHost {
     /// playback stays alive.
     pub fn detach_ui(&self) {
         *self.window.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Registers an interactive sign-in window handler (for example Android's
+    /// in-app WebView for YouTube Music Google sign-in).
+    pub fn set_web_login(&self, service: Service, login: Arc<dyn WebLogin>) {
+        self.runtime.set_web_login(service, login);
     }
 
     /// Registers a sink receiving deduplicated [`MediaNotice`] updates whenever

@@ -860,6 +860,13 @@ impl Shared {
             }
         }
         let node = Arc::new(Node { ep, mdns, announced: Mutex::new(None), said: Mutex::new(Vec::new()), stop: watch::channel(false).0, port });
+        let mut bound_ports: Vec<u16> = sockets.iter().map(SocketAddr::port).collect();
+        if node.mdns.is_some() {
+            bound_ports.push(crate::MDNS_PORT);
+        }
+        bound_ports.sort_unstable();
+        bound_ports.dedup();
+        crate::record_bound_ports(bound_ports);
         {
             let mut s = self.state.lock();
             s.running = true;

@@ -15,6 +15,7 @@ name = "nikgob_android"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+nikgob-core.workspace = true
 nikgob-mobile = { path = "../mobile", default-features = false, features = ["host"] }
 log.workspace = true
 serde_json = "1"
@@ -23,6 +24,7 @@ serde_json = "1"
 eframe = { workspace = true, features = ["android-game-activity"] }
 android-activity = { version = "0.6", features = ["game-activity"] }
 jni = "0.22"
+libc = "0.2"
 rustls-platform-verifier = "0.7"
 
 [lints]

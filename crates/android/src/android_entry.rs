@@ -1,19 +1,24 @@
-//! Android `GameActivity` entry point and JNI shims to `NativeBridge.kt`.
+//! Android `GameActivity` entry point, JNI shims to `NativeBridge.kt`,
+//! in-app YouTube Music Google sign-in bridge, and lifecycle coordination.
 
 #![allow(unsafe_code)]
 
+use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use android_activity::AndroidApp;
 use jni::objects::{Global, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
+use nikgob_core::i18n::Locale;
 use nikgob_mobile::app::{MobileApp, PlatformHooks};
 use nikgob_mobile::bridge::SystemEvent;
-use nikgob_mobile::host::{PhoneConfig, PhoneHost};
+use nikgob_mobile::host::{PhoneConfig, PhoneHost, Service, WebLogin, WebLoginError};
 
-use crate::protocol;
+use crate::{protocol, wifi_bind};
 
 /// Cached JVM handle + resolved `dev.nikgob.music.NativeBridge` class reference.
 /// Caching the class via the Activity's class loader guarantees JNI calls from
@@ -24,9 +29,26 @@ struct JvmBridge {
 }
 
 static JVM: OnceLock<JvmBridge> = OnceLock::new();
-/// Process-wide player instance: survives Android Activity destruction and
-/// recreation so audio playback and Mesh stay uninterrupted.
+/// Process-wide player instance.
 static HOST: OnceLock<Arc<PhoneHost>> = OnceLock::new();
+/// Set to true once `android_main` returns (so `MainActivity` knows `winit`'s
+/// one-shot `EventLoop` has already been consumed in this process).
+static NATIVE_EXITED: AtomicBool = AtomicBool::new(false);
+
+/// Pending YouTube Music WebView login completion slot.
+struct LoginWait {
+    result: Mutex<Option<Result<String, WebLoginError>>>,
+    cv: Condvar,
+}
+
+static YT_LOGIN: OnceLock<LoginWait> = OnceLock::new();
+
+fn yt_login_wait() -> &'static LoginWait {
+    YT_LOGIN.get_or_init(|| LoginWait {
+        result: Mutex::new(None),
+        cv: Condvar::new(),
+    })
+}
 
 fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
     if let Some(existing) = JVM.get() {
@@ -37,13 +59,15 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
     let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
     let activity_ptr = app.activity_as_ptr();
     let res: jni::errors::Result<Global<JClass<'static>>> = vm.attach_current_thread(|env| {
-        let activity = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
-        if let Err(e) = rustls_platform_verifier::android::init_with_env(env, activity) {
+        // Borrow GameActivity's global reference without taking ownership so we
+        // never call DeleteLocalRef on GameActivity's pointer.
+        let borrowed = ManuallyDrop::new(unsafe { JObject::from_raw(env, activity_ptr.cast()) });
+        let local_for_tls = env.new_local_ref(&*borrowed)?;
+        if let Err(e) = rustls_platform_verifier::android::init_with_env(env, local_for_tls) {
             log::warn!("rustls-platform-verifier init failed: {e}");
         }
-        let activity_ref = unsafe { JObject::from_raw(env, activity_ptr.cast()) };
         let loader = env
-            .call_method(&activity_ref, jni_str!("getClassLoader"), jni_sig!(() -> JClassLoader), &[])?
+            .call_method(&*borrowed, jni_str!("getClassLoader"), jni_sig!(() -> JClassLoader), &[])?
             .l()?;
         let name = env.new_string("dev.nikgob.music.NativeBridge")?;
         let cls_obj = env
@@ -59,11 +83,12 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
     });
     match res {
         Ok(bridge_class) => {
+            log::info!("android-jni: cached NativeBridge class");
             let _ = JVM.set(JvmBridge { vm, bridge_class });
             JVM.get()
         }
         Err(e) => {
-            log::error!("failed to cache NativeBridge JNI class: {e}");
+            log::error!("android-jni: failed to cache NativeBridge class: {e}");
             None
         }
     }
@@ -71,7 +96,7 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
 
 fn call_bool(method: &jni::strings::JNIStr, value: bool) {
     let Some(jvm) = JVM.get() else { return };
-    let _ = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+    if let Err(e) = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let _ = env.call_static_method(
             &jvm.bridge_class,
             method,
@@ -79,20 +104,24 @@ fn call_bool(method: &jni::strings::JNIStr, value: bool) {
             &[JValue::Bool(value)],
         )?;
         Ok(())
-    });
+    }) {
+        log::error!("android-jni: call_bool({method:?}) failed: {e}");
+    }
 }
 
 fn call_void(method: &jni::strings::JNIStr) {
     let Some(jvm) = JVM.get() else { return };
-    let _ = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+    if let Err(e) = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let _ = env.call_static_method(&jvm.bridge_class, method, jni_sig!(() -> void), &[])?;
         Ok(())
-    });
+    }) {
+        log::error!("android-jni: call_void({method:?}) failed: {e}");
+    }
 }
 
 fn call_string(method: &jni::strings::JNIStr, value: &str) {
     let Some(jvm) = JVM.get() else { return };
-    let _ = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+    if let Err(e) = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let jstr = env.new_string(value)?;
         let _ = env.call_static_method(
             &jvm.bridge_class,
@@ -101,7 +130,9 @@ fn call_string(method: &jni::strings::JNIStr, value: &str) {
             &[JValue::Object(&jstr)],
         )?;
         Ok(())
-    });
+    }) {
+        log::error!("android-jni: call_string({method:?}) failed: {e}");
+    }
 }
 
 fn query_device_model() -> Option<String> {
@@ -121,6 +152,42 @@ fn query_device_model() -> Option<String> {
         })
         .ok()
         .filter(|s| !s.trim().is_empty())
+}
+
+struct AndroidYoutubeLogin;
+
+impl WebLogin for AndroidYoutubeLogin {
+    fn sign_in(&self, cancel: &AtomicBool, _loc: Locale) -> Result<String, WebLoginError> {
+        let wait = yt_login_wait();
+        {
+            let mut g = wait.result.lock().unwrap_or_else(PoisonError::into_inner);
+            *g = None;
+        }
+        call_void(jni_str!("openYoutubeLogin"));
+        let deadline = Instant::now() + Duration::from_secs(10 * 60);
+        let mut g = wait.result.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(res) = g.take() {
+                return res;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                call_void(jni_str!("closeYoutubeLogin"));
+                return Err(WebLoginError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                call_void(jni_str!("closeYoutubeLogin"));
+                return Err(WebLoginError::TimedOut);
+            }
+            let step = (deadline - now).min(Duration::from_millis(250));
+            let (next, _) = wait.cv.wait_timeout(g, step).unwrap_or_else(PoisonError::into_inner);
+            g = next;
+        }
+    }
+
+    fn forget(&self) {
+        call_void(jni_str!("clearYoutubeCookies"));
+    }
 }
 
 struct AndroidHooks;
@@ -155,12 +222,17 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
     if let Some(existing) = HOST.get() {
         return Ok(Arc::clone(existing));
     }
+    // Bind home-network mesh UDP sockets directly to physical Wi-Fi before
+    // PhoneHost starts iroh + mDNS, while streaming stays on the default route.
+    nikgob_mobile::host::set_socket_binder(Arc::new(wifi_bind::bind_ports));
+
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/nikgob"));
     let mut cfg = PhoneConfig::new(data_dir);
     cfg.device_name = query_device_model();
     let host = Arc::new(PhoneHost::start(cfg)?);
+    host.set_web_login(Service::Youtube, Arc::new(AndroidYoutubeLogin));
     host.set_notice_sink(Some(Arc::new(|notice| {
         if let Some(json) = protocol::encode_media_notice(notice) {
             call_string(jni_str!("onMediaNotice"), &json);
@@ -173,12 +245,17 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     crate::logcat::init();
+    if NATIVE_EXITED.load(Ordering::Acquire) {
+        log::warn!("android-lifecycle: ignoring android_main after exit while process restarts");
+        return;
+    }
     init_jvm(&app);
 
     let host = match host_for(&app) {
         Ok(h) => h,
         Err(e) => {
             log::error!("music.nikgob failed to start: {e}");
+            NATIVE_EXITED.store(true, Ordering::Release);
             return;
         }
     };
@@ -198,8 +275,8 @@ pub fn android_main(app: AndroidApp) {
     ) {
         log::error!("eframe exited with error: {e}");
     }
-    // Activity surface ended; keep the player running for MediaPlaybackService.
     host.detach_ui();
+    NATIVE_EXITED.store(true, Ordering::Release);
 }
 
 fn push_event(event: SystemEvent) {
@@ -209,11 +286,66 @@ fn push_event(event: SystemEvent) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_hasNativeExited(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jboolean {
+    NATIVE_EXITED.load(Ordering::Acquire)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_shutdownHost(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) {
+    if let Some(host) = HOST.get() {
+        log::info!("android-lifecycle: shutting down PhoneHost cleanly");
+        host.shutdown();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onWifiNetwork(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    network_handle: jlong,
+) {
+    wifi_bind::set_wifi_network(network_handle as u64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onYoutubeLoginResult(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    status: jint,
+    cookies: JString<'_>,
+) {
+    let raw: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            Ok(Some(cookies.try_to_string(env)?))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    let outcome = match status {
+        protocol::LOGIN_OK => match raw.as_deref().and_then(protocol::cookie_header_to_netscape) {
+            Some(netscape) => Ok(netscape),
+            None => Err(WebLoginError::NoCookies),
+        },
+        protocol::LOGIN_CLOSED => Err(WebLoginError::Closed),
+        protocol::LOGIN_REFUSED => Err(WebLoginError::Refused),
+        _ => Err(WebLoginError::NoWebView),
+    };
+    let wait = yt_login_wait();
+    *wait.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
+    wait.cv.notify_all();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onMediaAction(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
     code: jint,
 ) {
+    log::info!("android-media: action code={code}");
     if let Some(ev) = protocol::decode_media_action(code) {
         push_event(ev);
     }
@@ -234,6 +366,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onAudioFocus(
     _class: JClass<'_>,
     code: jint,
 ) {
+    log::info!("android-audio: focus code={code}");
     if let Some(ev) = protocol::decode_audio_focus(code) {
         push_event(ev);
     }
@@ -244,6 +377,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onAudioBecomingNoisy(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
 ) {
+    log::info!("android-audio: becoming noisy -> pause");
     push_event(SystemEvent::AudioBecomingNoisy);
 }
 

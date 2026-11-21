@@ -21,10 +21,12 @@ import android.os.IBinder
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import org.json.JSONObject
+import kotlin.system.exitProcess
 
 /**
  * Background playback anchor required by Android:
@@ -32,12 +34,15 @@ import org.json.JSONObject
  * - Publishes lock-screen / Bluetooth AVRCP controls via MediaSessionCompat
  * - Coordinates AudioFocus (ducking/pausing on calls & prompts) and headphone unplug
  * - Holds a Wi-Fi MulticastLock so mDNS discovers the PC & Raspberry Pi on LAN
+ * - Cleanly shuts down when the user explicitly swipes the app away from Recents
  */
 class MediaPlaybackService : Service() {
 
     companion object {
+        private const val TAG = "nikgob"
         private const val CHANNEL_ID = "nikgob_playback"
         private const val NOTIFICATION_ID = 4721
+        private const val ACTION_MEDIA_CTRL = "dev.nikgob.music.MEDIA_CTRL"
         private const val EXTRA_ACTION = "dev.nikgob.music.ACTION"
     }
 
@@ -48,6 +53,7 @@ class MediaPlaybackService : Service() {
     private var hasFocus = false
     private var inForeground = false
     private var noisyRegistered = false
+    private var ctrlRegistered = false
     private var cachedArtPath: String? = null
     private var cachedArtBitmap: Bitmap? = null
 
@@ -78,6 +84,20 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    // Broadcast-based notification buttons work reliably in the background and
+    // on Android 12-16 even when the service is paused (not foreground).
+    private val mediaCtrlReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != ACTION_MEDIA_CTRL) return
+            val code = intent.getIntExtra(EXTRA_ACTION, 0)
+            if (code != 0) {
+                Log.i(TAG, "media-service: notification action=$code")
+                NativeBridge.onMediaAction(code)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
@@ -94,16 +114,43 @@ class MediaPlaybackService : Service() {
             .build()
 
         mediaSession = MediaSessionCompat(this, "music.nikgob").apply {
+            setFlags(
+                MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
+                    MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS
+            )
             setCallback(object : MediaSessionCompat.Callback() {
-                override fun onPlay() = NativeBridge.onMediaAction(NativeBridge.ACTION_PLAY)
-                override fun onPause() = NativeBridge.onMediaAction(NativeBridge.ACTION_PAUSE)
-                override fun onStop() = NativeBridge.onMediaAction(NativeBridge.ACTION_STOP)
-                override fun onSkipToNext() = NativeBridge.onMediaAction(NativeBridge.ACTION_NEXT)
-                override fun onSkipToPrevious() = NativeBridge.onMediaAction(NativeBridge.ACTION_PREVIOUS)
-                override fun onSeekTo(pos: Long) = NativeBridge.onSeekTo(pos)
+                override fun onPlay() {
+                    Log.i(TAG, "media-session: onPlay")
+                    NativeBridge.onMediaAction(NativeBridge.ACTION_PLAY)
+                }
+
+                override fun onPause() {
+                    Log.i(TAG, "media-session: onPause")
+                    NativeBridge.onMediaAction(NativeBridge.ACTION_PAUSE)
+                }
+
+                override fun onStop() {
+                    Log.i(TAG, "media-session: onStop")
+                    NativeBridge.onMediaAction(NativeBridge.ACTION_STOP)
+                }
+
+                override fun onSkipToNext() {
+                    Log.i(TAG, "media-session: onSkipToNext")
+                    NativeBridge.onMediaAction(NativeBridge.ACTION_NEXT)
+                }
+
+                override fun onSkipToPrevious() {
+                    Log.i(TAG, "media-session: onSkipToPrevious")
+                    NativeBridge.onMediaAction(NativeBridge.ACTION_PREVIOUS)
+                }
+
+                override fun onSeekTo(pos: Long) {
+                    NativeBridge.onSeekTo(pos)
+                }
             })
         }
 
+        registerCtrlReceiver()
         acquireMulticastLock()
         NativeBridge.attachService(this)
         NativeBridge.requestMediaNotice()
@@ -114,13 +161,30 @@ class MediaPlaybackService : Service() {
         if (actionCode != 0) {
             NativeBridge.onMediaAction(actionCode)
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // User explicitly swiped the app away from Recents: stop playback
+        // cleanly and exit the process so reopening always starts fresh.
+        Log.i(TAG, "media-service: task removed -> stopping playback and exiting")
+        NativeBridge.onMediaAction(NativeBridge.ACTION_STOP)
+        if (inForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            inForeground = false
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.cancel(NOTIFICATION_ID)
+        NativeBridge.shutdownHost()
+        stopSelf()
+        exitProcess(0)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
         NativeBridge.attachService(null)
+        unregisterCtrlReceiver()
         setNoisyReceiver(false)
         abandonFocus()
         releaseMulticastLock()
@@ -149,6 +213,8 @@ class MediaPlaybackService : Service() {
         val canSeek = obj.optBoolean("can_seek", false)
         val artPath = obj.optString("art_path", "").ifEmpty { null }
 
+        Log.i(TAG, "media-service: notice active=$active playing=$playing title=$title")
+
         if (playing || buffering) {
             requestFocus()
             setNoisyReceiver(true)
@@ -172,10 +238,12 @@ class MediaPlaybackService : Service() {
                 .build()
         )
 
-        var actions = PlaybackStateCompat.ACTION_PLAY or
-            PlaybackStateCompat.ACTION_PAUSE or
-            PlaybackStateCompat.ACTION_PLAY_PAUSE or
-            PlaybackStateCompat.ACTION_STOP
+        var actions = PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_STOP
+        actions = actions or if (playing || buffering) {
+            PlaybackStateCompat.ACTION_PAUSE
+        } else {
+            PlaybackStateCompat.ACTION_PLAY
+        }
         if (canPrev) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
         if (canNext) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
         if (canSeek) actions = actions or PlaybackStateCompat.ACTION_SEEK_TO
@@ -201,7 +269,7 @@ class MediaPlaybackService : Service() {
             return
         }
 
-        val notification = buildNotification(title, artist, album, playing, canPrev, canNext, art)
+        val notification = buildNotification(title, artist, album, playing || buffering, canPrev, canNext, art)
         if (playing || buffering) {
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
@@ -249,7 +317,7 @@ class MediaPlaybackService : Service() {
             .setOnlyAlertOnce(true)
             .setLargeIcon(art)
 
-        var compactIndices = mutableListOf<Int>()
+        val compactIndices = mutableListOf<Int>()
         var idx = 0
         if (canPrev) {
             builder.addAction(
@@ -262,7 +330,7 @@ class MediaPlaybackService : Service() {
         builder.addAction(
             if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
             getString(if (playing) R.string.action_pause else R.string.action_play),
-            actionIntent(NativeBridge.ACTION_TOGGLE_PLAY, 102),
+            actionIntent(if (playing) NativeBridge.ACTION_PAUSE else NativeBridge.ACTION_PLAY, 102),
         )
         compactIndices.add(idx++)
         if (canNext) {
@@ -283,13 +351,35 @@ class MediaPlaybackService : Service() {
     }
 
     private fun actionIntent(code: Int, reqCode: Int): PendingIntent {
-        val intent = Intent(this, MediaPlaybackService::class.java).putExtra(EXTRA_ACTION, code)
-        return PendingIntent.getService(
+        val intent = Intent(ACTION_MEDIA_CTRL)
+            .setPackage(packageName)
+            .putExtra(EXTRA_ACTION, code)
+        return PendingIntent.getBroadcast(
             this,
             reqCode,
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+    }
+
+    private fun registerCtrlReceiver() {
+        if (ctrlRegistered) return
+        val filter = IntentFilter(ACTION_MEDIA_CTRL)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(mediaCtrlReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(mediaCtrlReceiver, filter)
+        }
+        ctrlRegistered = true
+    }
+
+    private fun unregisterCtrlReceiver() {
+        if (!ctrlRegistered) return
+        try {
+            unregisterReceiver(mediaCtrlReceiver)
+        } catch (_: Throwable) {
+        }
+        ctrlRegistered = false
     }
 
     private fun loadArtBitmap(path: String?): Bitmap? {
@@ -329,7 +419,10 @@ class MediaPlaybackService : Service() {
             }
             noisyRegistered = true
         } else if (!register && noisyRegistered) {
-            unregisterReceiver(noisyReceiver)
+            try {
+                unregisterReceiver(noisyReceiver)
+            } catch (_: Throwable) {
+            }
             noisyRegistered = false
         }
     }
@@ -342,7 +435,6 @@ class MediaPlaybackService : Service() {
             lock.acquire()
             multicastLock = lock
         } catch (_: Throwable) {
-            // Mesh still works over direct iroh addresses if multicast is unavailable.
         }
     }
 

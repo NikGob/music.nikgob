@@ -44,6 +44,45 @@ pub const ALPN_HTTP: &[u8] = b"nikgob/http/1";
 /// The UDP port the endpoint tries first (another one is taken when it is
 /// busy: a second instance on the same computer).
 pub const MESH_PORT: u16 = 47220;
+/// Standard mDNS UDP port used by LAN discovery.
+pub const MDNS_PORT: u16 = 5353;
+
+/// Platform callback invoked with the active local UDP ports (QUIC + mDNS)
+/// right after the mesh binds sockets or when the host asks to rebind them
+/// (e.g. Android binding LAN sockets directly to physical Wi-Fi while a VPN is active).
+pub type SocketBinder = Arc<dyn Fn(&[u16]) + Send + Sync>;
+
+static SOCKET_BINDER: std::sync::Mutex<Option<SocketBinder>> = std::sync::Mutex::new(None);
+static ACTIVE_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+/// Registers a platform socket binder and invokes it immediately if mesh
+/// sockets are already open.
+pub fn set_socket_binder(binder: SocketBinder) {
+    *SOCKET_BINDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(binder);
+    rebind_sockets();
+}
+
+/// Re-invokes the registered socket binder on the currently open mesh UDP ports.
+pub fn rebind_sockets() {
+    let binder = SOCKET_BINDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let ports = ACTIVE_PORTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(f) = binder
+        && !ports.is_empty()
+    {
+        f(&ports);
+    }
+}
+
+pub(crate) fn record_bound_ports(ports: Vec<u16>) {
+    *ACTIVE_PORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ports;
+    rebind_sockets();
+}
 
 /// What the mesh needs of its host.
 pub struct MeshContext {

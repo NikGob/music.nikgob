@@ -1,8 +1,10 @@
 package dev.nikgob.music
 
+import android.content.Intent
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
 import java.lang.ref.WeakReference
 
 /**
@@ -24,9 +26,16 @@ object NativeBridge {
     const val FOCUS_LOSS_TRANSIENT = 3
     const val FOCUS_LOSS_TRANSIENT_CAN_DUCK = 4
 
+    const val LOGIN_OK = 0
+    const val LOGIN_CLOSED = 1
+    const val LOGIN_REFUSED = 2
+    const val LOGIN_ERROR = 3
+
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var activityRef: WeakReference<MainActivity> = WeakReference(null)
+    @Volatile
+    private var loginRef: WeakReference<YoutubeLoginActivity> = WeakReference(null)
     @Volatile
     private var serviceRef: WeakReference<MediaPlaybackService> = WeakReference(null)
     @Volatile
@@ -40,6 +49,10 @@ object NativeBridge {
         activityRef = WeakReference(activity)
     }
 
+    fun attachLoginActivity(activity: YoutubeLoginActivity?) {
+        loginRef = WeakReference(activity)
+    }
+
     fun attachService(service: MediaPlaybackService?) {
         serviceRef = WeakReference(service)
         val cached = lastNoticeJson
@@ -49,6 +62,10 @@ object NativeBridge {
     }
 
     // --- Kotlin -> Rust ---
+    @JvmStatic external fun hasNativeExited(): Boolean
+    @JvmStatic external fun shutdownHost()
+    @JvmStatic external fun onWifiNetwork(networkHandle: Long)
+    @JvmStatic external fun onYoutubeLoginResult(status: Int, cookies: String)
     @JvmStatic external fun onMediaAction(code: Int)
     @JvmStatic external fun onSeekTo(positionMs: Long)
     @JvmStatic external fun onAudioFocus(code: Int)
@@ -89,6 +106,8 @@ object NativeBridge {
 
     @JvmStatic
     fun setCanGoBack(can: Boolean) {
+        // MainActivity keeps its OnBackPressedCallback always enabled so Back
+        // at root moves the task to background instead of destroying Activity.
         mainHandler.post { activityRef.get()?.applyCanGoBack(can) }
     }
 
@@ -100,5 +119,34 @@ object NativeBridge {
     @JvmStatic
     fun copyToClipboard(text: String) {
         mainHandler.post { activityRef.get()?.applyCopyToClipboard(text) }
+    }
+
+    @JvmStatic
+    fun openYoutubeLogin() {
+        mainHandler.post {
+            val act = activityRef.get()
+            if (act == null) {
+                onYoutubeLoginResult(LOGIN_ERROR, "")
+                return@post
+            }
+            act.startActivity(Intent(act, YoutubeLoginActivity::class.java))
+        }
+    }
+
+    @JvmStatic
+    fun closeYoutubeLogin() {
+        mainHandler.post { loginRef.get()?.finish() }
+    }
+
+    @JvmStatic
+    fun clearYoutubeCookies() {
+        mainHandler.post {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            } catch (_: Throwable) {
+            }
+        }
     }
 }

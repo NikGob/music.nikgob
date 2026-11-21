@@ -199,6 +199,12 @@ impl MobileUi {
         }
     }
 
+    /// Cancels any active touch gesture (e.g. when Android sends the activity
+    /// into Recents / background mid-swipe) so no sheet stays stuck mid-air.
+    pub fn cancel_gestures(&mut self, ctx: &Context, state: &ViewState) {
+        self.player.cancel_drag(anim::now(ctx), state);
+    }
+
     /// True while a back gesture can close a sheet, collapse the player, pop a
     /// page or return from another tab to Главная.
     pub fn can_go_back(&self) -> bool {
@@ -489,7 +495,8 @@ impl MobileUi {
                     self.select(Tab::ALL[i], now, out);
                 }
                 if has_track {
-                    self.player.mini(ui, mini, mini.top() - full.top(), state, out);
+                    let gesture_floor = full.bottom() - ins.bottom.max(16.0);
+                    self.player.mini(ui, mini, mini.top() - full.top(), gesture_floor, state, out);
                 }
             }
         }
@@ -497,6 +504,7 @@ impl MobileUi {
             self.player.open(now, state);
         }
         let po = self.player.full(ui, full, mini, env, state, out);
+        self.player.settle_if_idle(&ctx, now, state);
         let here = state.player.context_page.clone().unwrap_or(Route::Home);
         if po.queue {
             self.queue.open(&ctx);

@@ -2,6 +2,7 @@
 //! `crates/android`. Kept pure and platform-independent so every mapping is
 //! verified by `cargo test` on the desktop.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use nikgob_mobile::SafeInsets;
@@ -20,6 +21,11 @@ pub const FOCUS_GAIN: i32 = 1;
 pub const FOCUS_LOSS: i32 = 2;
 pub const FOCUS_LOSS_TRANSIENT: i32 = 3;
 pub const FOCUS_LOSS_TRANSIENT_CAN_DUCK: i32 = 4;
+
+pub const LOGIN_OK: i32 = 0;
+pub const LOGIN_CLOSED: i32 = 1;
+pub const LOGIN_REFUSED: i32 = 2;
+pub const LOGIN_ERROR: i32 = 3;
 
 /// Decodes a media button / notification action code from `NativeBridge.kt`.
 pub fn decode_media_action(code: i32) -> Option<SystemEvent> {
@@ -67,6 +73,52 @@ pub fn decode_insets(top_dp: f32, bottom_dp: f32, ime_bottom_dp: f32) -> SafeIns
 /// `MediaPlaybackService.applyNoticeJson`.
 pub fn encode_media_notice(notice: &MediaNotice) -> Option<String> {
     serde_json::to_string(notice).ok()
+}
+
+/// Converts an Android `CookieManager.getCookie("https://music.youtube.com/")`
+/// header (`name=value; name2=value2`) into a Netscape `cookies.txt` accepted
+/// by `nikgob-youtube`. Returns `None` unless both `SAPISID` and `LOGIN_INFO`
+/// are present.
+pub fn cookie_header_to_netscape(header: &str) -> Option<String> {
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut has_sapisid = false;
+    let mut has_login_info = false;
+
+    for raw in header.split(';') {
+        let Some((k, v)) = raw.split_once('=') else { continue };
+        let name = k.trim();
+        let value = v.trim();
+        if name.is_empty()
+            || name.contains(['\t', '\n', '\r'])
+            || value.contains(['\t', '\n', '\r'])
+            || !seen.insert(name)
+        {
+            continue;
+        }
+        if name == "SAPISID" && !value.is_empty() {
+            has_sapisid = true;
+        } else if name == "LOGIN_INFO" && !value.is_empty() {
+            has_login_info = true;
+        }
+        pairs.push((name, value));
+    }
+
+    if !has_sapisid || !has_login_info {
+        return None;
+    }
+
+    let mut out = String::from(
+        "# Netscape HTTP Cookie File\n# Written by music.nikgob Android sign-in. Secret: do not share.\n\n",
+    );
+    for (name, value) in pairs {
+        out.push_str(".youtube.com\tTRUE\t/\tTRUE\t0\t");
+        out.push_str(name);
+        out.push('\t');
+        out.push_str(value);
+        out.push('\n');
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -144,5 +196,18 @@ mod tests {
         assert_eq!(parsed["position_ms"], 15_000);
         assert_eq!(parsed["can_next"], true);
         assert_eq!(parsed["art_path"], "/data/user/0/dev.nikgob.music/files/cover.jpg");
+    }
+
+    #[test]
+    fn cookie_header_requires_auth_cookies_and_formats_netscape() {
+        assert!(cookie_header_to_netscape("PREF=tz=Europe.Moscow").is_none());
+        assert!(cookie_header_to_netscape("SAPISID=abc").is_none());
+
+        let header = "PREF=hl=ru; SAPISID=123/xyz; LOGIN_INFO=AFmmF2sw; SAPISID=dup";
+        let netscape = cookie_header_to_netscape(header).expect("valid auth cookies");
+        assert!(netscape.starts_with("# Netscape HTTP Cookie File\n"));
+        assert!(netscape.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t123/xyz\n"));
+        assert!(netscape.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tAFmmF2sw\n"));
+        assert_eq!(netscape.matches("\tSAPISID\t").count(), 1, "deduplicated");
     }
 }

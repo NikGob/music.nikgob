@@ -3,9 +3,14 @@ package dev.nikgob.music
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
@@ -18,25 +23,44 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.androidgamesdk.GameActivity
+import kotlin.system.exitProcess
 
 /**
  * Minimal Activity host for the native Rust UI (eframe / egui / OpenGL ES).
- * Only bridges Android window insets, IME, system bar icon contrast, clipboard,
- * predictive back and foreground lifecycle to Rust.
+ * Bridges Android window insets, IME, system bar contrast, clipboard, back
+ * gesture (moving task to background at root instead of destroying Activity),
+ * physical Wi-Fi tracking for LAN mesh over VPN, and foreground lifecycle.
  */
 class MainActivity : GameActivity() {
 
-    private val backCallback = object : OnBackPressedCallback(false) {
+    // Always enabled so pressing Back on root Главная asks Rust to move the
+    // task to background instead of finishing MainActivity.
+    private val backCallback = object : OnBackPressedCallback(true) {
         override fun handleOnBackPressed() {
             NativeBridge.onBackPressed()
         }
     }
 
+    private var wifiCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeWifi: Network? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // winit's EventLoop can only be created once per Linux process. If
+        // Android destroyed a previous MainActivity while the process stayed
+        // alive, cleanly restart into a fresh process before GameActivity starts.
+        if (NativeBridge.hasNativeExited()) {
+            super.onCreate(null)
+            NativeBridge.shutdownHost()
+            val restart = Intent.makeRestartActivityTask(ComponentName(this, MainActivity::class.java))
+            startActivity(restart)
+            exitProcess(0)
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         super.onCreate(savedInstanceState)
 
         NativeBridge.attachActivity(this)
+        registerPhysicalWifiTracker()
         startService(Intent(this, MediaPlaybackService::class.java))
         requestNotificationPermissionIfNeeded()
 
@@ -57,7 +81,13 @@ class MainActivity : GameActivity() {
         super.onPause()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        NativeBridge.onAppForeground(hasFocus)
+    }
+
     override fun onDestroy() {
+        unregisterPhysicalWifiTracker()
         NativeBridge.attachActivity(null)
         super.onDestroy()
     }
@@ -66,6 +96,47 @@ class MainActivity : GameActivity() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_UI_HIDDEN) {
             NativeBridge.onLowMemory()
+        }
+    }
+
+    /**
+     * Tracks the physical Wi-Fi network (explicitly excluding VPN transports)
+     * so Rust can bind only local LAN mesh UDP sockets to Wi-Fi while leaving
+     * YouTube Music / Deezer / web traffic inside an active VPN tunnel.
+     */
+    private fun registerPhysicalWifiTracker() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                activeWifi = network
+                NativeBridge.onWifiNetwork(network.networkHandle)
+            }
+
+            override fun onLost(network: Network) {
+                if (activeWifi == network) {
+                    activeWifi = null
+                    NativeBridge.onWifiNetwork(0L)
+                }
+            }
+        }
+        try {
+            cm.registerNetworkCallback(req, cb)
+            wifiCallback = cb
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterPhysicalWifiTracker() {
+        val cb = wifiCallback ?: return
+        wifiCallback = null
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        try {
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
         }
     }
 
@@ -129,8 +200,10 @@ class MainActivity : GameActivity() {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     fun applyCanGoBack(can: Boolean) {
-        backCallback.isEnabled = can
+        // Kept enabled so root Back calls moveTaskToBack(true) via Rust.
+        backCallback.isEnabled = true
     }
 
     fun applyCopyToClipboard(text: String) {
