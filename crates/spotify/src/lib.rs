@@ -307,6 +307,8 @@ fn default_opener() -> auth::Opener {
 
 /// The default size limit of the encrypted audio cache.
 pub const DEFAULT_CACHE_LIMIT: u64 = 500 * 1024 * 1024;
+/// Maximum playlist access entries kept in memory.
+const ACCESS_MAX: usize = 2_000;
 
 /// Bytes in a folder and its subfolders.
 /// The audio cache only changes while songs stream: it is measured again
@@ -942,6 +944,14 @@ impl Spotify {
         }
     }
 
+    fn set_access(&self, id: String, access: Access) {
+        let mut map = lock(&self.access);
+        if map.len() >= ACCESS_MAX && !map.contains_key(&id) {
+            map.clear();
+        }
+        map.insert(id, access);
+    }
+
     fn access_of(&self, playlist: &str) -> Access {
         lock(&self.access)
             .get(playlist)
@@ -960,7 +970,7 @@ impl Spotify {
         } else {
             Access::Unknown
         };
-        lock(&self.access).insert(p.id.clone(), access);
+        self.set_access(p.id.clone(), access);
     }
 
     /// The playback credential, with the session generation read together
@@ -1842,7 +1852,7 @@ impl StreamService for Spotify {
             if p.id.is_empty() {
                 return Err(StreamError::Parse("created playlist without id".into()));
             }
-            lock(&self.access).insert(p.id.clone(), Access::Owned);
+            self.set_access(p.id.clone(), Access::Owned);
             Ok(p.id)
         })
     }

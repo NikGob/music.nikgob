@@ -1198,11 +1198,24 @@ impl DiscoverInput {
     /// the keys of the discoveries among them ([`Worker::discover_shown`]).
     pub(crate) fn rows(&self, lib: &Library) -> (Vec<v::StreamTrackRow>, Vec<v::StreamAlbumCard>, Vec<String>) {
         let disliked = |kind: &str, id: &str| lib.is_rec_disliked(kind, id).unwrap_or(false);
+        let artist_name_banned = |a: &ArtistId| {
+            lib.get_artist(*a)
+                .ok()
+                .flatten()
+                .is_some_and(|x| disliked(ARTIST_NAME, &artist_key(&x.name)))
+        };
         let tracks: Vec<&StreamTrack> = self
             .tracks
             .iter()
             .filter(|t| {
+                let lib_artist_banned = lib.track_for_stream(t).ok().flatten().is_some_and(|tid| {
+                    lib.get_track(tid)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|tr| tr.artist_credit.artist_ids().any(|aid| disliked("artist", &aid.to_string())))
+                });
                 !disliked(SONG, &stream_song_key(t))
+                    && !lib_artist_banned
                     && !t.artists.iter().any(|a| disliked(ARTIST_NAME, &artist_key(&a.name)))
             })
             .take(self.limit)
@@ -1218,7 +1231,7 @@ impl DiscoverInput {
         let albums = self
             .releases
             .iter()
-            .filter(|(a, _, _)| !disliked("artist", &a.to_string()) && !note(a))
+            .filter(|(a, _, _)| !disliked("artist", &a.to_string()) && !artist_name_banned(a) && !note(a))
             .map(|(_, album, theirs)| crate::streams::album_card_of(lib, album, *theirs))
             .collect();
         (rows, albums, shown)

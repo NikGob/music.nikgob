@@ -231,15 +231,33 @@ impl Worker {
 
     // ------------------------------------------------------------- download without a like
 
-    /// An item that waits, found nothing or was dismissed starts again.
+    /// An item that waits, found nothing, was dismissed, or is backed off starts again now.
     fn start_again(&mut self, item: &WishlistItem) -> Wished {
         match item.status {
             WishlistStatus::Waiting
             | WishlistStatus::NoTorrent
             | WishlistStatus::Failed
             | WishlistStatus::Dismissed => {
+                self.streaming.wish.later.remove(&item.id);
+                self.streaming.wish.retry_only.remove(&item.id);
+                self.streaming.wish.tries.forget(item.id);
+                self.save_backoff();
                 self.set_item(item.id, |i| {
                     i.status = WishlistStatus::New;
+                    i.next_try_at = None;
+                });
+                Wished::Started
+            }
+            WishlistStatus::New
+                if item.next_try_at.is_some()
+                    || self.streaming.wish.later.contains_key(&item.id)
+                    || self.streaming.wish.retry_only.contains_key(&item.id) =>
+            {
+                self.streaming.wish.later.remove(&item.id);
+                self.streaming.wish.retry_only.remove(&item.id);
+                self.streaming.wish.tries.forget(item.id);
+                self.save_backoff();
+                self.set_item(item.id, |i| {
                     i.next_try_at = None;
                 });
                 Wished::Started
@@ -264,7 +282,7 @@ impl Worker {
         }
         let release = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id);
         if let Some(r) = release
-            && self.lib.wishlist_for_release(r).unwrap_or_default().iter().any(|i| {
+            && let Some(album_item) = self.lib.wishlist_for_release(r).unwrap_or_default().into_iter().find(|i| {
                 i.scope == WishlistScope::Album
                     && matches!(
                         i.status,
@@ -272,6 +290,13 @@ impl Worker {
                     )
             })
         {
+            if album_item.status == WishlistStatus::New
+                && (album_item.next_try_at.is_some()
+                    || self.streaming.wish.later.contains_key(&album_item.id)
+                    || self.streaming.wish.retry_only.contains_key(&album_item.id))
+            {
+                return self.start_again(&album_item);
+            }
             return Wished::Already;
         }
         let Some(mut item) = self.item_for(Some(track), release) else { return Wished::Nothing };

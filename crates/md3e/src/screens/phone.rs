@@ -12,6 +12,7 @@ use nikgob_view::{Command, MeshKind, Route, TrackId, TrackRow, ViewState, World}
 use super::pages;
 use crate::{Icon, Theme, components::anim};
 
+pub use super::lyrics::PHONE_FULLSCREEN_SCALE;
 pub use super::now_playing::{Outline, cover_shape};
 pub use pages::TrackAct;
 
@@ -32,6 +33,10 @@ pub struct PhonePages {
     pages: pages::PageState,
     scheme: super::SchemeAnim,
     reduced_motion: bool,
+    /// The `refetch_covers` counter seen on the last frame.
+    refetch_seen: Option<u64>,
+    /// Whether Главная's name question is up over the app this frame.
+    name_asked: bool,
 }
 
 impl Default for PhonePages {
@@ -42,7 +47,13 @@ impl Default for PhonePages {
 
 impl PhonePages {
     pub fn new() -> Self {
-        Self { pages: pages::PageState::default(), scheme: super::SchemeAnim::default(), reduced_motion: false }
+        Self {
+            pages: pages::PageState::default(),
+            scheme: super::SchemeAnim::default(),
+            reduced_motion: false,
+            refetch_seen: None,
+            name_asked: false,
+        }
     }
 
     /// The system asks for less motion (the phone's accessibility setting).
@@ -88,6 +99,7 @@ impl PhonePages {
             ctx.data_mut(|d| d.insert_temp(pinned_id, state.revision));
             let pinned: Vec<String> = (state.player.current.iter())
                 .chain(state.queue.next.iter().take(NEXT_COVERS).map(|e| &e.track))
+                .chain(state.queue.prev.last().map(|e| &e.track))
                 .filter_map(|t| t.cover.as_ref().map(|c| c.uri()))
                 .collect();
             crate::covers::pin(ctx, pinned.iter().map(String::as_str));
@@ -101,6 +113,18 @@ impl PhonePages {
             }
         }
         crate::covers::set_real_covers(ctx, &state.real_covers);
+        // Web covers asked anew («Обновить обложку» of a service's album):
+        // every url of the new batch is fetched again.
+        if self.refetch_seen != Some(state.refetch_covers.0) {
+            let was_seen = self.refetch_seen.is_some();
+            self.refetch_seen = Some(state.refetch_covers.0);
+            if was_seen || state.refetch_covers.0 > 0 {
+                for url in &state.refetch_covers.1 {
+                    crate::covers::refetch(ctx, url);
+                }
+            }
+        }
+        self.name_asked = pages::name_dialog_open(prefs);
         let thumbnails = crate::covers::take_thumbnails(ctx);
         if !thumbnails.is_empty() {
             out.push(Command::RealCovers(thumbnails));
@@ -131,6 +155,27 @@ impl PhonePages {
         super::artist_links::chooser(ctx)
     }
 
+    /// True while a modal overlay the shell draws over the app is up (the
+    /// sound panel, the track-info window, a playlist picker, an ask or a
+    /// delete dialog, the artist chooser, the name question): pointer
+    /// gestures and Back go to it first.
+    pub fn has_overlay(&self, ctx: &Context) -> bool {
+        self.name_asked || self.pages.has_modal_overlay(ctx)
+    }
+
+    /// Closes the topmost shell overlay. True when one was closed.
+    pub fn close_overlay(&mut self, ctx: &Context, out: &mut Vec<Command>) -> bool {
+        if self.pages.close_modal_overlay(ctx, out) {
+            return true;
+        }
+        if self.name_asked {
+            out.push(Command::SetPref(nikgob_view::PrefPatch::NamePrompt(false)));
+            self.name_asked = false;
+            return true;
+        }
+        false
+    }
+
     /// A page asked for the player (the card of Главная).
     pub fn take_open_now_playing(&mut self) -> bool {
         std::mem::take(&mut self.pages.open_now_playing)
@@ -146,10 +191,9 @@ impl PhonePages {
         self.pages.pending_nav.take()
     }
 
-    /// The items of `track`'s menu, as the desktop's menu has them (the
-    /// settings' places, nothing that cannot work for this track), the
-    /// submenus laid out flat; without what leads back to `here`.
-    pub fn track_menu(&self, ctx: &Context, track: &TrackRow, here: &Route, state: &ViewState) -> Vec<TrackMenuEntry> {
+    /// The items of `track`'s menu grouped by `Row::Divider` and `Row::Sub`
+    /// boundaries, preserving non-empty sections for mobile action sheets.
+    pub fn track_menu_grouped(&self, ctx: &Context, track: &TrackRow, here: &Route, state: &ViewState) -> Vec<Vec<TrackMenuEntry>> {
         let wish = pages::widgets::WishIndex::of(ctx, &state.downloads.wishlist);
         let rows = pages::library_track_rows(track, pages::LibraryRowsOf::of(state, track, &wish));
         let rows = pages::with_speed_row(rows, &state.speeds, pages::is_playing(state, track.id));
@@ -157,8 +201,15 @@ impl PhonePages {
         let rows = pages::Here::of(here).trim(rows, track, also, Some);
         let rows = pages::placed(rows, &state.prefs.track_menu, |a| a.menu_item(track.has_local && !track.temporary));
         let mut out = Vec::new();
-        flatten(rows, &mut out);
+        group_rows(rows, &mut out);
         out
+    }
+
+    /// The items of `track`'s menu, as the desktop's menu has them (the
+    /// settings' places, nothing that cannot work for this track), the
+    /// submenus laid out flat; without what leads back to `here`.
+    pub fn track_menu(&self, ctx: &Context, track: &TrackRow, here: &Route, state: &ViewState) -> Vec<TrackMenuEntry> {
+        self.track_menu_grouped(ctx, track, here, state).into_iter().flatten().collect()
     }
 
     /// Does `act` of a track's menu. Returns the page it leads to.
@@ -174,14 +225,28 @@ impl PhonePages {
     }
 }
 
-fn flatten(rows: Vec<pages::widgets::Row<TrackAct>>, out: &mut Vec<TrackMenuEntry>) {
+fn group_rows(rows: Vec<pages::widgets::Row<TrackAct>>, out: &mut Vec<Vec<TrackMenuEntry>>) {
     use pages::widgets::Row;
+    let mut cur = Vec::new();
     for r in rows {
         match r {
-            Row::Item(act, item) => out.push(TrackMenuEntry { label: item.label, icon: item.icon, act }),
-            Row::Sub(_, _, inner) => flatten(inner, out),
-            Row::Divider | Row::Label(_) => {}
+            Row::Item(act, item) => cur.push(TrackMenuEntry { label: item.label, icon: item.icon, act }),
+            Row::Divider => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            Row::Sub(_, _, inner) => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                group_rows(inner, out);
+            }
+            Row::Label(_) => {}
         }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
     }
 }
 
@@ -190,6 +255,52 @@ fn flatten(rows: Vec<pages::widgets::Row<TrackAct>>, out: &mut Vec<TrackMenuEntr
 /// `ui`. `bass`: the level of what plays.
 pub fn lyrics(ui: &mut Ui, state: &ViewState, bass: f32, out: &mut Vec<Command>) -> bool {
     super::lyrics::show(ui, state, bass, false, out)
+}
+
+/// Phone lyrics canvas without the desktop source bar, scaled by `extra_scale`
+/// (e.g. `1.0` in normal mode, `1.14` in fullscreen mode).
+pub fn lyrics_phone(ui: &mut Ui, state: &ViewState, bass: f32, extra_scale: f32, out: &mut Vec<Command>) {
+    super::lyrics::show_phone(ui, state, bass, extra_scale, out);
+}
+
+pub fn lyrics_source_name(l: &nikgob_view::LyricsView, source: nikgob_view::LyricsSource) -> &'static str {
+    super::lyrics_ui::source_name(l, source)
+}
+
+pub fn lyrics_source_state(l: &nikgob_view::LyricsView, source: nikgob_view::LyricsSource) -> String {
+    super::lyrics_ui::source_state(l, source)
+}
+
+pub fn lyrics_shows(state: &ViewState) -> Vec<(nikgob_view::LyricsSync, &'static str)> {
+    super::lyrics_ui::shows(state)
+}
+
+pub fn lyrics_seen(l: &nikgob_view::LyricsView) -> nikgob_view::LyricsSync {
+    super::lyrics_ui::seen(l)
+}
+
+pub fn lyrics_show_as(state: &ViewState, sync: nikgob_view::LyricsSync, out: &mut Vec<Command>) {
+    super::lyrics_ui::show_as(state, sync, out);
+}
+
+pub fn lyrics_save_label(state: &ViewState) -> &'static str {
+    super::lyrics_ui::save_label(state)
+}
+
+pub fn lyrics_save(state: &ViewState, out: &mut Vec<Command>) {
+    super::lyrics_ui::save(state, out);
+}
+
+pub fn lyrics_has_own(l: &nikgob_view::LyricsView) -> bool {
+    super::lyrics_ui::has_own(l)
+}
+
+pub fn sleep_menu_label() -> &'static str {
+    super::sleep_ui::menu_label()
+}
+
+pub fn sleep_choice_label(choice: nikgob_view::SleepChoice, context: nikgob_view::SleepContext) -> String {
+    super::sleep_ui::choice_label(choice, context)
 }
 
 /// The ambient light of Now Playing over `rect`, as the settings ask.
@@ -247,4 +358,77 @@ pub fn world_play(w: &World) -> Command {
 /// Draws a new random outline for the playing cover.
 pub fn reroll_cover_shape(ctx: &Context) {
     super::now_playing::reroll_shape(ctx);
+}
+
+/// Cycles or rerolls the playing cover shape (double-tap fallback when cover
+/// seek/like gestures are disabled).
+pub fn change_cover_shape(ctx: &Context, prefs: &nikgob_view::Prefs, out: &mut Vec<Command>) {
+    super::now_playing::change_shape(ctx, prefs, out);
+}
+
+/// Advances the cover outline's continuous spin angle while playing.
+pub fn cover_turn(ui: &Ui, id: egui::Id, playing: bool, bass: f32, period: f32, ccw: bool) -> f32 {
+    super::now_playing::cover_turn(ui, id, playing, bass, period, ccw)
+}
+
+/// Computes the outline rotation angle for the cover morph so the rounded
+/// square always lands upright on pause and resumes spinning cleanly once
+/// the playing shape is reached.
+pub fn cover_angle(
+    ui: &Ui,
+    id: egui::Id,
+    shape: Option<nikgob_shapes::MaterialShape>,
+    spin: f32,
+    morph: f32,
+    toward: bool,
+) -> f32 {
+    super::now_playing::cover_angle(ui, id, shape, spin, morph, toward)
+}
+
+/// Smoothly morphs between cover shapes when the active shape changes while
+/// playing (random shape change or double-tap).
+pub fn cover_shape_swap(
+    ctx: &Context,
+    shape: Option<nikgob_shapes::MaterialShape>,
+    live: bool,
+    reduced: bool,
+) -> Option<(nikgob_shapes::MaterialShape, nikgob_shapes::MaterialShape, f32)> {
+    super::now_playing::shape_swap(ctx, &super::stage::Stage::REAL, shape, live, reduced)
+}
+
+/// Formats an album's release date according to the user's preference.
+pub fn fmt_album_date(
+    released: Option<nikgob_view::ReleaseDay>,
+    year: Option<i32>,
+    style: nikgob_view::AlbumDate,
+) -> Option<String> {
+    super::common::fmt_album_date(released, year, style)
+}
+
+/// Paints a 2×2 mosaic of covers (up to 4) clipped to `radius`.
+pub fn paint_mosaic(ui: &Ui, rect: Rect, covers: &[String], radius: f32) {
+    pages::cards::mosaic(ui, rect, covers, radius, 2.0, 1.0);
+}
+
+/// Remembers whether the user switched a partial album to «Весь альбом»
+/// during the current visit.
+pub fn visit_whole(ctx: &Context, id: nikgob_view::ReleaseId) -> Option<bool> {
+    pages::widgets::visit_whole(ctx, id)
+}
+
+/// Switches a partial album between «Мои треки» and «Весь альбом» for the
+/// current visit.
+pub fn show_whole(ctx: &Context, id: nikgob_view::ReleaseId, whole: bool) {
+    pages::widgets::show_whole(ctx, id, whole);
+}
+
+/// True when YouTube Music is available to play non-playable rows from other
+/// services.
+pub fn youtube_plays(state: &ViewState) -> bool {
+    pages::streams::youtube_plays(state)
+}
+
+/// True when a streaming track row can be played right now.
+pub fn stream_row_plays(t: &nikgob_view::StreamTrackRow, youtube: bool) -> bool {
+    pages::streams::row_plays(t, youtube)
 }

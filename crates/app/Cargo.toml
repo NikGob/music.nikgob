@@ -27,6 +27,7 @@ mimalloc = { version = "0.1", default-features = false }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 nikgob-core.workspace = true
 nikgob-md3e.workspace = true
+nikgob-mobile = { path = "../mobile", default-features = false }
 nikgob-view.workspace = true
 nikgob-runtime = { path = "../runtime" }
 nikgob-api = { path = "../api" }

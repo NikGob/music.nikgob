@@ -1191,18 +1191,25 @@ fn album_tracks(f: &Facts) -> HashMap<ReleaseId, Vec<(u32, TrackId)>> {
 }
 
 /// What «Автовоспроизведение» plays after `track` of an album when it
-/// continues the album's world ([`v::Prefs::autoplay_continue_world`]):
-/// the world's tracks after it in album order — the ones never heard with
-/// a file («Дослушать»), else any — of the next album that has some, none
-/// of `queued`. Empty past the world's end (a radio goes on then).
+/// continues the album's soundtrack franchise world
+/// ([`v::Prefs::autoplay_continue_world`]): the world's tracks after it in
+/// album order — the ones never heard with a file («Дослушать»), else any — of
+/// the next album that has some, none of `queued`. Regular artist discographies
+/// (`WorldKind::Artist`) are not auto-queued album-by-album so autoplay goes
+/// straight to diverse radio picks.
 pub fn world_next(lib: &Library, track: TrackId, queued: &HashSet<TrackId>, local_only: bool) -> Vec<TrackId> {
-    let f = Facts::read(lib, now_ms());
-    let Some(release) = f.rows.get(&track).and_then(|r| r.release) else { return Vec::new() };
-    let releases: Vec<ReleaseRow> = lib.releases(0, 20_000, Sort::desc(ReleaseSortKey::Added)).unwrap_or_default();
-    let usable: Vec<ReleaseRow> = releases.into_iter().filter(|r| r.local_tracks > 0 || !local_only).collect();
-    let Some(g) = group_worlds(&usable).into_iter().find(|g| g.albums.iter().any(|a| a.release.id == release)) else {
+    let Some(release) = lib.get_track(track).ok().flatten().and_then(|t| t.release_id) else {
         return Vec::new();
     };
+    let releases: Vec<ReleaseRow> = lib.releases(0, 20_000, Sort::desc(ReleaseSortKey::Added)).unwrap_or_default();
+    let usable: Vec<ReleaseRow> = releases.into_iter().filter(|r| r.local_tracks > 0 || !local_only).collect();
+    let Some(g) = group_worlds(&usable)
+        .into_iter()
+        .find(|g| g.kind == v::WorldKind::Soundtrack && g.albums.iter().any(|a| a.release.id == release))
+    else {
+        return Vec::new();
+    };
+    let f = Facts::read(lib, now_ms());
     let tracks_of = album_tracks(&f);
     let order: Vec<(ReleaseId, TrackId)> = g
         .albums
@@ -1693,6 +1700,29 @@ mod tests {
         let queued: HashSet<TrackId> = first.iter().copied().chain(ids[1].iter().copied()).collect();
         assert_eq!(world_next(&lib, ids[1][2], &queued, false), ids[2]);
         assert!(world_next(&lib, ids[2][2], &HashSet::new(), false).is_empty(), "the world's end");
+
+        // A regular artist's discography (WorldKind::Artist) is NOT auto-queued album-by-album.
+        let pop = lib.upsert_artist(&Artist::new("nyan.mp3")).unwrap();
+        let pcredit = ArtistCredit::single("nyan.mp3", Some(pop.id));
+        let mut pop_ids = Vec::new();
+        for (k, title) in ["Single", "Album 1", "Album 2"].iter().enumerate() {
+            let mut r = Release::new(*title, pcredit.clone());
+            r.year = Some(2023 + k as i32);
+            let r = lib.upsert_release(&r).unwrap();
+            let count = if k == 0 { 1 } else { 4 };
+            let mut album = Vec::new();
+            for n in 0..count {
+                let mut t = Track::new(format!("{title} {n}"), pcredit.clone());
+                t.release_id = Some(r.id);
+                t.track_no = n + 1;
+                let t = lib.upsert_track(&t).unwrap();
+                lib.add_source(&Source::new(t.id, SourceKind::LocalFile, format!("p/{k}/{n}.opus"), Codec::Opus)).unwrap();
+                album.push(t.id);
+            }
+            pop_ids.push(album);
+        }
+        let s0: HashSet<TrackId> = pop_ids[0].iter().copied().collect();
+        assert!(world_next(&lib, pop_ids[0][0], &s0, false).is_empty(), "artist albums go straight to radio");
     }
 
     #[test]

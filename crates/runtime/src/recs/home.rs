@@ -413,6 +413,31 @@ impl HomeParts {
             .iter()
             .map(|l| l.new_rows.iter().map(|t| crate::streams::stream_row_of(&lib, t, lib.track_for_stream(t).ok().flatten())).collect())
             .collect();
+        let loc = self.locale;
+        let lane_tracks: Vec<Vec<v::TrackRow>> = lane_rows
+            .iter()
+            .map(|rows| rows.iter().map(|t| res.track_in(t, loc)).collect())
+            .collect();
+        let local_playlists = if local_only {
+            let mut keep = HashSet::new();
+            for p in lib.list_playlists().unwrap_or_default() {
+                let Some(id) = p.id else { continue };
+                if p.track_count == 0 {
+                    continue;
+                }
+                if lib
+                    .playlist_entries(id, 0, u32::MAX)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| e.track.has_local)
+                {
+                    keep.insert(id);
+                }
+            }
+            Some(keep)
+        } else {
+            None
+        };
         let mut covers = |c: Vec<CoverRef>| -> Vec<v::Cover> {
             c.into_iter()
                 .filter_map(|c| match c {
@@ -422,7 +447,6 @@ impl HomeParts {
                 .take(COVERS)
                 .collect()
         };
-        let loc = self.locale;
         let hero = self.hero.map(|(title, subtitle, c)| v::MixCard {
             id: v::MixId::Daily,
             title,
@@ -476,15 +500,40 @@ impl HomeParts {
                 covers: covers(c),
             })
             .collect();
-        let mut lane_covers: Vec<Vec<v::Cover>> = self.lanes.iter().map(|l| covers(l.covers.clone())).collect();
+        let mut lane_covers: Vec<Vec<v::Cover>> = self
+            .lanes
+            .iter()
+            .zip(&lane_tracks)
+            .map(|(l, tracks)| {
+                let mut list: Vec<v::Cover> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for c in covers(l.covers.clone()) {
+                    if seen.insert(c.uri()) {
+                        list.push(c);
+                    }
+                }
+                if list.len() < COVERS {
+                    for t in tracks {
+                        let Some(c) = &t.cover else { continue };
+                        if seen.insert(c.uri()) {
+                            list.push(c.clone());
+                            if list.len() >= COVERS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                list
+            })
+            .collect();
         distinct_leads(&mut lane_covers);
         let lanes: Vec<v::LaneCard> = self
             .lanes
             .into_iter()
             .zip(lane_covers)
-            .zip(lane_rows)
+            .zip(lane_tracks)
             .zip(lane_new)
-            .map(|(((l, covers), rows), new_tracks)| v::LaneCard {
+            .map(|(((l, covers), tracks), new_tracks)| v::LaneCard {
                 key: l.key,
                 title: l.title,
                 mix_title: l.mix_title,
@@ -493,7 +542,7 @@ impl HomeParts {
                 new_artists: l.new_artists,
                 covers,
                 new_cover: l.new_cover.map(v::Cover::web),
-                tracks: rows.iter().map(|t| res.track_in(t, loc)).collect(),
+                tracks,
                 new_tracks,
                 blend_base: l.blend_base,
                 queue: None,
@@ -518,6 +567,7 @@ impl HomeParts {
             blend_profiles,
             history,
             local_only,
+            local_playlists,
             card,
         }
     }
@@ -584,6 +634,8 @@ pub(crate) struct RecsFill {
     blend_profiles: Vec<v::BlendProfile>,
     history: bool,
     local_only: bool,
+    /// User playlists that contain at least one local track (populated when `local_only` is true).
+    local_playlists: Option<HashSet<v::PlaylistId>>,
     card: bool,
 }
 
@@ -605,7 +657,7 @@ impl RecsFill {
         home.blend_profiles = self.blend_profiles;
         home.history |= self.history;
         if self.local_only {
-            only_downloaded(home);
+            only_downloaded(home, self.local_playlists.as_ref());
         }
         dedupe_rows(home);
         if self.card {
@@ -632,7 +684,7 @@ pub(super) fn distinct_leads<T: PartialEq + Clone>(covers: &mut [Vec<T>]) {
 /// «Только скачанное» on the home: whatever would play without a file
 /// goes, the rows of new music («Новое для тебя», «Новые релизы») and
 /// albums streamed without one; the mixes are picked so already.
-pub(crate) fn only_downloaded(home: &mut v::HomeView) {
+pub(crate) fn only_downloaded(home: &mut v::HomeView, local_playlists: Option<&HashSet<v::PlaylistId>>) {
     home.discover.clear();
     home.new_releases.clear();
     home.mix.retain(|t| t.has_local);
@@ -641,7 +693,14 @@ pub(crate) fn only_downloaded(home: &mut v::HomeView) {
     home.recently_added.retain(|r| r.local_tracks > 0);
     home.listen_again.retain(|t| t.has_local);
     home.from_library.retain(|a| a.card.local_tracks > 0);
-    home.shortcuts.retain(|s| !matches!(s, v::Shortcut::Release(r) if r.local_tracks == 0));
+    home.shortcuts.retain(|s| match s {
+        v::Shortcut::Release(r) => r.local_tracks > 0,
+        v::Shortcut::Artist(a) => a.track_count > 0,
+        v::Shortcut::Playlist(p, _) => {
+            p.id == v::LIKED_PLAYLIST
+                || (p.track_count > 0 && local_playlists.is_none_or(|lp| lp.contains(&p.id)))
+        }
+    });
     for l in &mut home.lanes {
         l.tracks.retain(|t| t.has_local);
         l.new_artists.clear();
@@ -721,4 +780,139 @@ pub(crate) fn dedupe_rows(home: &mut v::HomeView) {
     keep_first(&mut home.artist_mixes, |a| a.id);
     keep_first(&mut home.long_unplayed, |r| r.id);
     keep_first(&mut home.recently_added, |r| r.id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lane_covers_backfill_from_albumless_and_missing_desktop_cover_tracks() {
+        use nikgob_core::model::{ArtistCredit, Codec, Release, Source, SourceKind, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // Release with a desktop cover path that does not exist on this device.
+        let mut r_missing = Release::new("Desktop Album", ArtistCredit::single("A", None));
+        r_missing.cover_ref = Some("A/Desktop Album/cover.jpg".into());
+        let r_missing = lib.upsert_release(&r_missing).unwrap();
+
+        let mut t1 = Track::new("Desktop Song", ArtistCredit::single("A", None));
+        t1.release_id = Some(r_missing.id);
+        let t1 = lib.upsert_track(&t1).unwrap();
+        lib.add_source(&Source::new(t1.id, SourceKind::Youtube, "vid1", Codec::Opus)).unwrap();
+
+        // Albumless YouTube single (no release_id at all).
+        let t2 = lib.upsert_track(&Track::new("Pirate Single", ArtistCredit::single("B", None))).unwrap();
+        lib.add_source(&Source::new(t2.id, SourceKind::Youtube, "vid2", Codec::Opus)).unwrap();
+
+        // Another albumless YouTube single with a distinct video id.
+        let t3 = lib.upsert_track(&Track::new("Pirate Single 2", ArtistCredit::single("B", None))).unwrap();
+        lib.add_source(&Source::new(t3.id, SourceKind::Youtube, "vid3", Codec::Opus)).unwrap();
+
+        // Duplicate video id should be deduplicated.
+        let t4 = lib.upsert_track(&Track::new("Pirate Dup", ArtistCredit::single("B", None))).unwrap();
+        lib.add_source(&Source::new(t4.id, SourceKind::Youtube, "vid2", Codec::Opus)).unwrap();
+
+        let parts = HomeParts {
+            locale: Locale::Ru,
+            hero: None,
+            mix: Vec::new(),
+            daylist: None,
+            tiles: Vec::new(),
+            moods: Vec::new(),
+            styles: Vec::new(),
+            discover: Vec::new(),
+            new_releases: Vec::new(),
+            lanes: vec![LaneParts {
+                key: v::MixKey::Daily(0),
+                title: "Mix".into(),
+                mix_title: None,
+                short: Vec::new(),
+                artists: Vec::new(),
+                new_artists: Vec::new(),
+                covers: vec![CoverRef::Release(r_missing.id)],
+                new_cover: None,
+                rows: vec![t1.id, t2.id, t3.id, t4.id],
+                new_rows: Vec::new(),
+                blend_base: None,
+                why: None,
+            }],
+            blend_profiles: Vec::new(),
+            history: true,
+            local_only: false,
+            card: false,
+        };
+        let mut res = crate::Resolver::new(lib, dir.path().to_owned());
+        let mut home = v::HomeView::default();
+        parts.apply(&mut home, &mut res);
+        let mut uris: Vec<String> = home.lanes[0].covers.iter().map(v::Cover::uri).collect();
+        uris.sort();
+        assert_eq!(
+            uris,
+            vec![
+                "https://i.ytimg.com/vi/vid1/hqdefault.jpg",
+                "https://i.ytimg.com/vi/vid2/hqdefault.jpg",
+                "https://i.ytimg.com/vi/vid3/hqdefault.jpg",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_downloaded_filters_non_local_shortcuts_except_liked_playlist() {
+        use nikgob_core::model::{ArtistCredit, Codec, PlaylistId, Source, SourceKind, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        let p_local = lib.create_playlist("Local").unwrap();
+        let p_stream = lib.create_playlist("StreamOnly").unwrap();
+
+        let t_local = lib.upsert_track(&Track::new("L", ArtistCredit::single("X", None))).unwrap();
+        lib.add_source(&Source::new(t_local.id, SourceKind::LocalFile, "l.flac", Codec::Flac)).unwrap();
+        let t_stream = lib.upsert_track(&Track::new("S", ArtistCredit::single("Y", None))).unwrap();
+        lib.add_source(&Source::new(t_stream.id, SourceKind::Youtube, "abc", Codec::Opus)).unwrap();
+
+        lib.playlist_add(p_local.id, t_local.id).unwrap();
+        lib.playlist_add(p_stream.id, t_stream.id).unwrap();
+
+        let mk_playlist = |id: PlaylistId, name: &str, count: u32| v::PlaylistCard {
+            id,
+            name: name.into(),
+            cover: None,
+            covers: Vec::new(),
+            track_count: count,
+            pinned: id == v::LIKED_PLAYLIST,
+            cover_mode: v::PlaylistCoverMode::Smart,
+            service: None,
+        };
+        let mk_artist = |name: &str, local: u32| v::ArtistCard {
+            id: ArtistId::new(),
+            name: name.into(),
+            image: None,
+            liked: false,
+            track_count: local,
+            latin: None,
+            character: false,
+        };
+
+        let mut home = v::HomeView {
+            shortcuts: vec![
+                v::Shortcut::Playlist(mk_playlist(v::LIKED_PLAYLIST, "Любимые", 0), Vec::new()),
+                v::Shortcut::Playlist(mk_playlist(p_local.id, "Local", 1), Vec::new()),
+                v::Shortcut::Playlist(mk_playlist(p_stream.id, "StreamOnly", 1), Vec::new()),
+                v::Shortcut::Artist(mk_artist("LocalArtist", 3)),
+                v::Shortcut::Artist(mk_artist("StreamArtist", 0)),
+            ],
+            ..v::HomeView::default()
+        };
+
+        let parts = HomeParts::of_in(Locale::Ru, None, Vec::new(), Vec::new(), true, false);
+        let mut res = crate::Resolver::new(lib, dir.path().to_owned());
+        parts.apply(&mut home, &mut res);
+
+        assert_eq!(home.shortcuts.len(), 3);
+        assert!(matches!(&home.shortcuts[0], v::Shortcut::Playlist(p, _) if p.id == v::LIKED_PLAYLIST));
+        assert!(matches!(&home.shortcuts[1], v::Shortcut::Playlist(p, _) if p.id == p_local.id));
+        assert!(matches!(&home.shortcuts[2], v::Shortcut::Artist(a) if a.name == "LocalArtist"));
+    }
 }

@@ -176,6 +176,46 @@
     }
 
     #[test]
+    fn the_home_button_goes_back_to_the_top_of_the_feed() {
+        use nikgob_view::LibraryTab;
+        let ctx = context();
+        let mut ui = Md3eUi::new();
+        let mut state = ViewState::default();
+        let mut out = Vec::new();
+        frame(&ctx, &mut ui, &mut state, 0.0, 1280.0, None);
+        // «Главная» of the section on screen, the feed scrolled down: its
+        // beginning, and no step back to where it was (the button is not
+        // the history's back).
+        ui.pages.scroll_now = 640.0;
+        assert!(ui.pick_destination(&ctx, Some(0), &state, &mut out));
+        assert_eq!(ui.route(), &Route::Home);
+        assert_eq!(ui.pages.scroll_target(), Some(0.0));
+        assert!(ui.past.is_empty(), "the button is not a step of the history");
+        frame(&ctx, &mut ui, &mut state, 1.0, 1280.0, None);
+        assert_eq!(ui.pages.scroll_now, 0.0, "the feed really shows its top");
+
+        // Left scrolled down, looked at another section, then «Главная»:
+        // it opens from its start again, not where it was left.
+        ui.pages.scroll_now = 900.0;
+        assert!(ui.pick_destination(&ctx, Some(1), &state, &mut out));
+        assert_eq!(ui.route(), &Route::Library(LibraryTab::All));
+        assert_eq!(ui.pages.scroll_target(), Some(0.0), "another section starts at its top too");
+        frame(&ctx, &mut ui, &mut state, 2.0, 1280.0, None);
+        assert!(ui.pick_destination(&ctx, Some(0), &state, &mut out));
+        assert_eq!(ui.route(), &Route::Home);
+        assert_eq!(ui.pages.scroll_target(), Some(0.0));
+        frame(&ctx, &mut ui, &mut state, 3.0, 1280.0, None);
+        assert_eq!(ui.pages.scroll_now, 0.0);
+
+        // Back still comes back to a page scrolled where it was.
+        assert!(ui.history_back(&ctx, &mut out));
+        assert_eq!(ui.route(), &Route::Library(LibraryTab::All));
+        assert!(ui.history_back(&ctx, &mut out));
+        assert_eq!(ui.route(), &Route::Home);
+        assert_eq!(ui.pages.scroll_target(), Some(900.0), "the history keeps the feed's place");
+    }
+
+    #[test]
     fn history_brings_a_page_back_on_its_tab_and_where_it_was_scrolled() {
         use nikgob_view::LibraryTab;
         let ctx = context();
@@ -574,4 +614,236 @@
         pointer(&ctx, &mut ui, &state, t + 0.01, p, true);
         pointer(&ctx, &mut ui, &state, t + 0.4, p, false);
         assert!(!ui.now_playing, "a click mid-open closes");
+    }
+
+    fn sample_track(title: &str) -> nikgob_view::TrackRow {
+        nikgob_view::TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: Some("Album".into()),
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(std::time::Duration::from_secs(200)),
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
+
+    fn mesh_bounds(shape: &egui::Shape) -> Option<Rect> {
+        match shape {
+            egui::Shape::Mesh(m) if !m.vertices.is_empty() => {
+                let mut r = Rect::NOTHING;
+                for v in &m.vertices {
+                    r.extend_with(v.pos);
+                }
+                Some(r)
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn sea_glass_clips_page_below_search_bar_and_emits_no_bottom_scroll_edge() {
+        for design in [nikgob_view::Design::SeaGlass, nikgob_view::Design::Glass] {
+            let ctx = context();
+            let mut ui = Md3eUi::new();
+            let mut state = ViewState::default();
+            state.prefs.design = design;
+            state.prefs.first_run = false;
+            state.prefs.name_prompt = false;
+            state.home.history = true;
+            state.home.listen_again = (0..12).map(|i| sample_track(&format!("Song {i}"))).collect();
+            state.player.current = Some(sample_track("Playing"));
+            state.player.duration = Some(std::time::Duration::from_secs(200));
+
+            let mut output = frame(&ctx, &mut ui, &mut state, 0.0, 1280.0, None);
+            for step in 1..=4 {
+                output = frame(&ctx, &mut ui, &mut state, f64::from(step) * 0.25, 1280.0, None);
+            }
+
+            // No bottom scroll_edge mesh spanning wider than the player bar in either glass mode.
+            let has_bottom_edge = output.shapes.iter().any(|cs| {
+                mesh_bounds(&cs.shape).is_some_and(|b| {
+                    b.top() > 500.0 && b.bottom() >= 895.0 && b.width() > ui.bar_rect.width() + 20.0
+                })
+            });
+            assert!(!has_bottom_edge, "{design:?}: unexpected bottom scroll_edge mesh");
+
+            let search_area = ctx
+                .memory(|m| m.area_rect(egui::Id::new("md3e-chrome-search")))
+                .expect("floating search chrome Area");
+            assert!(
+                ctx.memory(|m| m.area_rect(egui::Id::new("md3e-chrome-history"))).is_some(),
+                "{design:?}: history buttons chrome Area"
+            );
+
+            if design == nikgob_view::Design::SeaGlass {
+                assert_eq!(ui.pages.top_inset, 0.0, "Sea Glass must not run edge-to-edge behind search");
+                assert!(search_area.width() < 700.0, "Sea Glass search capsule must be balanced: {search_area:?}");
+                assert!(search_area.height() <= 48.0, "Sea Glass search capsule height: {search_area:?}");
+                let song = output.shapes.iter().find_map(|cs| match &cs.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Song 0" => Some((cs.clip_rect, t.pos)),
+                    _ => None,
+                });
+                let (clip, pos) = song.expect("Home track row drawn in Sea Glass");
+                assert!(
+                    clip.top() >= search_area.bottom() + 10.0 && pos.y >= search_area.bottom() + 12.0,
+                    "Sea Glass page must clip cleanly below search bar: clip={clip:?}, pos={pos:?}, search={search_area:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seekbar_drag_over_home_row_does_not_move_shelf() {
+        for design in [nikgob_view::Design::Md3e, nikgob_view::Design::SeaGlass, nikgob_view::Design::Glass] {
+            let ctx = context();
+            let mut ui = Md3eUi::new();
+            let mut state = ViewState::default();
+            state.prefs.design = design;
+            state.prefs.first_run = false;
+            state.prefs.name_prompt = false;
+            state.home.history = true;
+            state.home.listen_again = (0..16).map(|i| sample_track(&format!("Track {i}"))).collect();
+            state.player.current = Some(sample_track("Now Playing"));
+            state.player.duration = Some(std::time::Duration::from_secs(200));
+            state.player.position = std::time::Duration::from_secs(60);
+
+            let run = |ui: &mut Md3eUi, time: f64, events: Vec<egui::Event>| -> (Vec<Command>, egui::FullOutput) {
+                let mut commands = Vec::new();
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 360.0))),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| ui.frame(root, &state, &mut commands),
+                );
+                out.textures_delta.clear();
+                (commands, out)
+            };
+
+            // Warm up past entrance and Area sizing passes.
+            for i in 0..6 {
+                run(&mut ui, f64::from(i) * 0.25, Vec::new());
+            }
+            let bar = ui.bar_rect;
+            assert!(bar.is_positive(), "{design:?}: bar rect must be valid");
+            let start = pos2(bar.left() + bar.width() * 0.60, bar.center().y);
+            let end = pos2(bar.left() + bar.width() * 0.68, bar.center().y);
+
+            assert_eq!(
+                ctx.layer_id_at(start),
+                Some(egui::LayerId::new(egui::Order::Middle, egui::Id::new("md3e-chrome-player"))),
+                "{design:?}: player chrome Area must occlude Background at {start:?}"
+            );
+
+            let mut all_cmds = Vec::new();
+            let (c, _) = run(
+                &mut ui,
+                2.0,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+            all_cmds.extend(c);
+            for step in 1..=4 {
+                let k = step as f32 / 4.0;
+                let p = start.lerp(end, k);
+                let (c, out) = run(&mut ui, 2.0 + f64::from(step) * 0.02, vec![egui::Event::PointerMoved(p)]);
+                all_cmds.extend(c);
+                assert_ne!(
+                    out.platform_output.cursor_icon,
+                    egui::CursorIcon::Grabbing,
+                    "{design:?}: underlying Home row must not grab cursor during seekbar drag"
+                );
+            }
+            let (c, _) = run(
+                &mut ui,
+                2.12,
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            all_cmds.extend(c);
+            let (c, _) = run(&mut ui, 2.2, Vec::new());
+            all_cmds.extend(c);
+
+            assert!(
+                all_cmds.iter().any(|c| matches!(c, Command::Seek(_))),
+                "{design:?}: seekbar drag should emit Command::Seek (got {all_cmds:?})"
+            );
+            let shelf_x = anim::peek_f32(&ctx, egui::Id::new(("home-row", "again")).with("x")).unwrap_or(0.0);
+            assert!(
+                shelf_x.abs() < 0.5,
+                "{design:?}: underlying Home shelf moved to {shelf_x} during seekbar drag"
+            );
+        }
+    }
+
+    #[test]
+    fn liquid_glass_compact_rail_uses_sidebar_not_m3_fab() {
+        for (width, rail_expanded, rail_compact) in [
+            (1440.0, false, false),
+            (1440.0, true, true),
+            (960.0, true, false),
+        ] {
+            let ctx = context();
+            let mut ui = Md3eUi::new();
+            let mut state = ViewState::default();
+            state.prefs.design = nikgob_view::Design::Glass;
+            state.prefs.first_run = false;
+            state.prefs.name_prompt = false;
+            state.prefs.rail_compact = rail_compact;
+            ui.rail_expanded = rail_expanded;
+
+            for step in 0..=6 {
+                frame(&ctx, &mut ui, &mut state, f64::from(step) * 0.4, width, None);
+            }
+
+            assert!(
+                (ui.content_rect.left() - sidebar::COLLAPSED_WIDTH).abs() < 1.0,
+                "width={width} expanded={rail_expanded} compact={rail_compact}: expected Liquid compact rail width {}, got {}",
+                sidebar::COLLAPSED_WIDTH,
+                ui.content_rect.left()
+            );
+            assert!(
+                anim::peek_f32(&ctx, egui::Id::new("liquid-sidebar").with("pill-y")).is_some(),
+                "width={width} expanded={rail_expanded} compact={rail_compact}: Liquid sidebar must stay active when collapsed/compact"
+            );
+            assert!(
+                ctx.data(|d| d.get_temp::<Animated<f32>>(egui::Id::new("md3e-rail").with("fab").with("l"))).is_none(),
+                "width={width}: Liquid compact rail must not fall back to Material NavRail"
+            );
+            assert!(
+                ctx.data(|d| d.get_temp::<bool>(egui::Id::new("add-fab-menu"))).is_none(),
+                "width={width}: Liquid compact rail must not mount Material FabMenu"
+            );
+            let search_area = ctx
+                .memory(|m| m.area_rect(egui::Id::new("md3e-chrome-search")))
+                .expect("Liquid search chrome Area");
+            assert!(
+                (search_area.center().y - 35.0).abs() <= 0.5,
+                "Liquid top bar must align at y_center=35 with sidebar head: {search_area:?}"
+            );
+        }
     }

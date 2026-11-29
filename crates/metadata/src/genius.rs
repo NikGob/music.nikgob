@@ -174,7 +174,18 @@ impl Genius {
         {
             let mut best: Option<(f64, usize)> = None;
             for (i, s) in found.iter().enumerate().take(ALBUM_CHECKS) {
-                let Some(name) = self.album(s.id).await? else { continue };
+                let name = match self.album(s.id).await {
+                    Ok(Some(name)) => name,
+                    Ok(None) => continue,
+                    Err(MetadataError::RateLimited(after)) => {
+                        log::debug!("genius: album lookup for song {} rate limited ({after:?}), stopping album checks", s.id);
+                        break;
+                    }
+                    Err(e) => {
+                        log::debug!("genius: album lookup for song {} failed: {e}", s.id);
+                        continue;
+                    }
+                };
                 let sim = similarity(&album, &album_key(&name)).max(similarity(&album, &album_key(base_part(&name))));
                 if best.is_none_or(|(b, _)| sim > b) {
                     best = Some((sim, i));
@@ -235,6 +246,7 @@ fn curl(url: &Url) -> Result<Vec<u8>> {
     match status {
         200..=299 => Ok(body),
         404 => Err(MetadataError::NotFound),
+        429 => Err(MetadataError::RateLimited(None)),
         _ => Err(MetadataError::Status { status, body: String::from_utf8_lossy(&body).chars().take(200).collect() }),
     }
 }
@@ -649,6 +661,50 @@ mod tests {
         assert_eq!(credited(&["MellSher", "и ещё 1 исполнитель"]), ["MellSher", "и ещё 1 исполнитель"]);
         assert_eq!(queries(&credited(&["A", "B"]), "T"), ["A T", "A B T", "T"]);
         assert_eq!(queries(&[], "T"), ["T"]);
+    }
+
+    #[tokio::test]
+    async fn album_disambiguation_failure_does_not_abort_find() {
+        let server = server().await;
+        Mock::given(path("/api/search/multi"))
+            .and(query_param("q", "mzlff Космоцветок"))
+            .respond_with(hits(&[
+                song(1, "Космоцветок", "mzlff", "mzlff"),
+                song(2, "Космоцветок (Live)", "mzlff", "mzlff"),
+            ]))
+            .mount(&server)
+            .await;
+        // First candidate's album endpoint fails with 500; second succeeds and matches.
+        Mock::given(path("/api/songs/1"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/songs/2"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(r#"{"response":{"song":{"album":{"name":"Live Session"}}}}"#, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let g = Genius::with_base_url(http(), &server.uri()).unwrap();
+        assert_eq!(
+            g.find(&["mzlff"], "Космоцветок", Some("Live Session")).await.unwrap().as_deref(),
+            Some("text 2")
+        );
+    }
+
+    #[tokio::test]
+    async fn curl_maps_429_to_rate_limited() {
+        if std::process::Command::new("curl").arg("--version").output().is_err() {
+            return;
+        }
+        let server = MockServer::start().await;
+        Mock::given(path("/limited"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let url = build_url(&base_url(&server.uri()).unwrap(), "limited", &[]).unwrap();
+        assert!(matches!(curl(&url), Err(MetadataError::RateLimited(None))));
     }
 }
 

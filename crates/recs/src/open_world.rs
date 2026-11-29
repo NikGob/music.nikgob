@@ -853,6 +853,7 @@ fn next_ranked(
     // its rejection pushes ([`crate::session::Verdict::push`]): a skip turns
     // the picks from its sound and its artist within the cluster too.
     let mut rejected_at: Vec<(Vector, f32)> = Vec::new();
+    let mut rejected_emb: Vec<(Compact, f32)> = Vec::new();
     let mut blind_seeds: HashSet<usize> = HashSet::new();
     let mut skipped_artists: HashMap<String, f32> = HashMap::new();
     for r in turn.skipped_new.iter().filter(|_| part_on(Part::Rejected)) {
@@ -860,6 +861,9 @@ fn next_ranked(
         let ak = ArtistKey::of_new(ctx, c);
         if ak != ArtistKey::Unknown {
             *skipped_artists.entry(ak.label(String::new)).or_default() += 1.0;
+        }
+        if let Some(ce) = c.embedding {
+            rejected_emb.push((ce, 1.0));
         }
         match &c.vector {
             Some(v) => rejected_at.push((m.embed(v), 1.0)),
@@ -870,7 +874,14 @@ fn next_ranked(
         }
     }
     if part_on(Part::Rejected) {
-        rejected_at.extend(session.pushed(m).into_iter().filter_map(|(t, w)| Some((*m.embedded_at(m.position(t)?)?, w))));
+        for (t, w) in session.pushed(m) {
+            if let Some(e) = m.position(t).and_then(|i| m.embedded_at(i)) {
+                rejected_at.push((*e, w));
+            }
+            if let Some(ce) = ctx.index.and_then(|idx| idx.embedding(t)) {
+                rejected_emb.push((ce, w));
+            }
+        }
         for (ago, p) in session.tracks().rev().take(SKIP_ARTIST_WINDOW).enumerate() {
             let v = crate::session::Session::verdict(p, m);
             if !v.rejects() {
@@ -885,22 +896,70 @@ fn next_ranked(
             }
         }
     }
-    // Gaussian repulsion around rejected sounds: strong within half a median
-    // distance, tapering rapidly so genuinely different songs stay unaffected.
+    // Neural Discogs-EffNet embeddings and 400-style profiles of the active
+    // session seeds (empty when the neural model has not analysed them).
+    let mut seed_embeddings: Vec<(Compact, f32)> = Vec::new();
+    let mut seed_styles: Vec<(crate::styles::Styles, f32)> = Vec::new();
+    if let Some(idx) = ctx.index {
+        for &(i, w) in &seeds {
+            let id = m.id(i);
+            if let Some(c) = idx.embedding(id) {
+                seed_embeddings.push((c, w));
+            }
+            if let Some(st) = idx.sketch(id).and_then(|s| s.styles()) {
+                seed_styles.push((st, w));
+            }
+        }
+    }
+    let emb_w_sum: f32 = seed_embeddings.iter().map(|(_, w)| *w).sum();
+    let style_w_sum: f32 = seed_styles.iter().map(|(_, w)| *w).sum();
+    let neural_near = |c: &Compact| -> f32 {
+        if emb_w_sum <= 0.0 {
+            return 0.0;
+        }
+        let s: f32 = seed_embeddings.iter().map(|(se, w)| w * c.cosine(se).max(0.0)).sum();
+        (s / emb_w_sum).clamp(0.0, 1.0)
+    };
+    let style_near = |st: &crate::styles::Styles| -> f32 {
+        if style_w_sum <= 0.0 {
+            return 0.0;
+        }
+        let s: f32 = seed_styles.iter().map(|(ss, w)| w * st.similarity(ss)).sum();
+        (s / style_w_sum).clamp(0.0, 1.0)
+    };
+    // Gaussian repulsion around rejected sounds in bliss space, plus cosine
+    // repulsion in Discogs-EffNet embedding space when available.
     let pushed = |e: &Vector| rejected_at.iter().map(|(r, w)| w * (-(euclid(e, r) / (0.75 * scale)).powi(2)).exp()).fold(0.0f32, f32::max);
+    let neural_pushed = |c: &Compact| -> f32 {
+        rejected_emb
+            .iter()
+            .map(|(r, w)| w * ((c.cosine(r) - 0.72) / 0.28).clamp(0.0, 1.0))
+            .fold(0.0f32, f32::max)
+    };
     let pull = |i: usize| {
         let aff = (m.tracks[i].aff_long(now).max(0.0) / 3.0).tanh();
+        let hot = (m.tracks[i].aff_hot(now).max(0.0) / 2.0).tanh();
         let link = walk.get(&i).copied().unwrap_or(0.0).min(1.0);
         let near = match (m.embedded_at(i), anchor.as_ref()) {
             (Some(e), Some(a)) => (-euclid(e, a) / scale).exp(),
             _ => 0.0,
+        };
+        let n_near = if emb_w_sum > 0.0 {
+            ctx.index.and_then(|idx| idx.embedding(m.id(i))).map_or(0.0, |c| neural_near(&c))
+        } else {
+            0.0
+        };
+        let s_near = if style_w_sum > 0.0 {
+            ctx.index.and_then(|idx| idx.sketch(m.id(i))).and_then(|s| s.styles()).map_or(0.0, |st| style_near(&st))
+        } else {
+            0.0
         };
         // The graph's prior whole: faded with a song's own starts (as the
         // model's feature is, in either of two ways measured) it lifts every
         // song never played over the played ones, and «Знакомое» fills with
         // the unheard — for a played song it is mostly the user's own
         // graph's (what was listened with it), not a stranger's popularity.
-        0.6 * aff + link + 0.5 * near + 0.2 * m.graph.prior(i)
+        0.6 * aff + 0.22 * hot + link + 0.5 * near + 0.30 * n_near + 0.20 * s_near + 0.2 * m.graph.prior(i)
     };
     // The moment ([`crate::context`]): a song of this part of this weekday
     // stands higher, and one sounding as the user's music of it — unless a
@@ -921,10 +980,14 @@ fn next_ranked(
         c
     };
     let artist_damp = |load: f32| ARTIST_FATIGUE_BASE * load + ARTIST_FATIGUE_EXTRA * (load - ARTIST_FATIGUE_KNEE).max(0.0);
+    // On the pull path, apply the learned early-skip predictor (with any online
+    // attuned weights) lightly so high-skip-risk songs step back naturally.
+    let pull_skip = (!by_model).then(|| (m.moment_light(session, now), ctx.learned.copied().unwrap_or(m.weights)));
     // A song worn out now (skipped early in most of its last plays) stands
     // lower whatever its love; artist fatigue, skipped sounds/artists, dislike
-    // proximity and seeded tie-break jitter damp positive pull multiplicatively
-    // so loved artists rotate cleanly without dropping below unheard filler.
+    // proximity, predicted skip risk and seeded tie-break jitter damp positive
+    // pull multiplicatively so loved artists rotate cleanly without dropping
+    // below unheard filler.
     let pulled = |i: usize| {
         let base = pull(i) + moment(i);
         let scaled = if base > 0.0 {
@@ -932,14 +995,26 @@ fn next_ranked(
             let load = artist_load.get(ak.as_str()).copied().unwrap_or(0.0);
             let skip_art = skipped_artists.get(ak.as_str()).copied().unwrap_or(0.0);
             let fatigue_factor = 1.0 / (1.0 + fatigue_scale * artist_damp(load) + breadth * SKIP_ARTIST_PENALTY * skip_art);
-            let push_factor = m.embedded_at(i).map_or(1.0, |e| 1.0 - NEW_PUSH_LIB * pushed(e));
+            let bliss_p = m.embedded_at(i).map_or(0.0, |e| pushed(e));
+            let neural_p = if !rejected_emb.is_empty() {
+                ctx.index.and_then(|idx| idx.embedding(m.id(i))).map_or(0.0, |c| neural_pushed(&c))
+            } else {
+                0.0
+            };
+            let push_factor = 1.0 - NEW_PUSH_LIB * bliss_p.max(neural_p);
             let dislike_factor = 1.0 - 0.5 * m.taste.dislike_near_at(i);
+            let skip_factor = if let Some((mo, w)) = pull_skip.as_ref() {
+                let p_skip = m.skip_risk(i, w.skip.p(&m.skip_features(mo, i, EventContext::Radio))).clamp(0.0, 0.92);
+                (1.0 - 0.30 * p_skip).max(0.50)
+            } else {
+                1.0
+            };
             let jitter_factor = if turn.seed != 0 {
                 1.0 + PULL_JITTER * (Rng::derive(turn.seed, i as u64).f32() - 0.5)
             } else {
                 1.0
             };
-            base * fatigue_factor * push_factor * dislike_factor * jitter_factor
+            base * fatigue_factor * push_factor * dislike_factor * skip_factor * jitter_factor
         } else {
             base
         };
@@ -1021,6 +1096,11 @@ fn next_ranked(
             let near = (-euclid(e, a) / scale).exp();
             score *= 0.8 + 0.45 * near;
         }
+        if emb_w_sum > 0.0
+            && let Some(ce) = c.embedding.as_ref()
+        {
+            score *= 0.85 + 0.35 * neural_near(ce);
+        }
         // Weigh down new tracks with a high predicted early-skip risk (length,
         // interlude, acoustic jump from the previous song).
         if let Some(mo) = skip_moment.as_ref() {
@@ -1033,11 +1113,10 @@ fn next_ranked(
         if c.vector.is_none() && c.near.iter().any(|i| blind_seeds.contains(i)) {
             score *= BLIND_DAMP;
         }
-        if !rejected_at.is_empty() {
-            let at = emb.or_else(|| centroid(m, &c.near));
-            if let Some(e) = at {
-                score *= 1.0 - NEW_PUSH * pushed(&e);
-            }
+        if !rejected_at.is_empty() || !rejected_emb.is_empty() {
+            let bp = emb.or_else(|| centroid(m, &c.near)).map_or(0.0, |e| pushed(&e));
+            let np = c.embedding.as_ref().map_or(0.0, neural_pushed);
+            score *= 1.0 - NEW_PUSH * bp.max(np);
         }
         // A new song heard by its preview: how it sounds against the
         // user's music of this moment (no character chosen by hand).

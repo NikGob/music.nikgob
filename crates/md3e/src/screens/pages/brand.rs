@@ -78,7 +78,7 @@ pub fn made_by(ui: &mut Ui, page: Rangef) {
     let resp = ui
         .interact(rect, ui.id().with("made-by-nikgob"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
+    let hover = ui.ctx().animate_bool(resp.id, !crate::suppress_hover(ui.ctx()) && resp.hovered());
     let sun = Rect::from_min_size(pos2(rect.left(), rect.center().y - FOOT / 2.0), vec2(FOOT, FOOT));
     Image::new(MARK).tint(Color32::WHITE.gamma_multiply(0.85 + 0.15 * hover)).paint_at(ui, sun);
     let x = sun.right() + FOOT_GAP;

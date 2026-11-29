@@ -174,6 +174,8 @@ material_icons! {
     SpeakerGroup => "speaker_group",
     /// «Перенести сюда»: a queue moved onto another device.
     SwapHoriz => "swap_horiz",
+    /// Listening history shortcut.
+    History => "history",
 }
 
 impl Icon {

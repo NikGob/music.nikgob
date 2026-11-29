@@ -1246,8 +1246,33 @@ impl Library {
         gone: &[RemoteLike],
         seen_at: UnixMs,
     ) -> Result<(Vec<TrackId>, Vec<TrackId>)> {
+        self.take_remote_likes_ordered(liked, songs, gone, seen_at, false)
+    }
+
+    /// Like [`Self::take_remote_likes_with`], with `historical` set on the
+    /// initial pull after logging into a streaming account so newly imported
+    /// older remote likes are placed chronologically below any tracks the user
+    /// already liked locally rather than jumping above them.
+    pub fn take_remote_likes_ordered(
+        &self,
+        liked: &[StreamTrack],
+        songs: &std::collections::HashMap<String, StreamTrack>,
+        gone: &[RemoteLike],
+        seen_at: UnixMs,
+        historical: bool,
+    ) -> Result<(Vec<TrackId>, Vec<TrackId>)> {
         let device = self.device_id();
         self.write(|tx| {
+            let existing_min: Option<i64> = if historical {
+                tx.query_row(
+                    "SELECT MIN(updated_at) FROM likes WHERE target_kind = 'track' AND deleted = 0",
+                    [],
+                    |r| r.get(0),
+                )?
+            } else {
+                None
+            };
+            let mut hist_ts = existing_min.map(|m| (m - 1).max(1));
             let mut new = Vec::new();
             for t in liked {
                 let song = songs.get(&t.id.id).filter(|s| s.id.service == t.id.service);
@@ -1259,7 +1284,22 @@ impl Library {
                 }
                 let here = crate::playlists::is_liked_in(tx, nikgob_core::model::LikeTarget::Track(track))?;
                 if !here {
-                    crate::playlists::set_like_in(tx, nikgob_core::model::LikeTarget::Track(track), false, self.tick(), &device)?;
+                    // Inherit any twin recording's existing timestamp first; on
+                    // an initial historical pull into a library that already has
+                    // local likes, keep imported remote likes strictly older than
+                    // existing local likes, descending so newest remote likes stay
+                    // ahead of older ones.
+                    let twin_ts = crate::recordings::earliest_twin_like_in(tx, &track.to_string())?;
+                    let ts = if let Some(t0) = twin_ts {
+                        t0
+                    } else if let Some(h) = hist_ts.as_mut() {
+                        let out = *h;
+                        *h = (*h - 1).max(1);
+                        out
+                    } else {
+                        self.tick()
+                    };
+                    crate::playlists::set_like_in(tx, nikgob_core::model::LikeTarget::Track(track), false, ts, &device)?;
                     new.push(track);
                 }
                 put_remote_like_in(

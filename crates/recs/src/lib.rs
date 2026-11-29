@@ -69,6 +69,7 @@ pub mod profiles;
 pub mod radio;
 pub mod regions;
 pub mod rng;
+pub mod route;
 pub mod session;
 pub mod sketch;
 pub mod songtype;
@@ -103,6 +104,7 @@ pub use model::{FEATURE_VERSION, HomeProfiles, Live, Model, ModelInput, Moment, 
 pub use mood::{Axes, Mood};
 pub use pick::{Item, NewTrack, Pick, Reason, Recs};
 pub use radio::{NO_REPEAT_MS, Outcome, RadioParams, RadioSeed, RadioState, SeedFacts};
+pub use route::{DEFAULT_ROUTE_LEN, MAX_ROUTE_LEN, MIN_ROUTE_LEN, sleep_ramp, sonic_route};
 pub use session::{Ended, Familiarity, Session, TrackLookup, Verdict};
 pub use songtype::{Lang, SONGTYPE_RULES, SongInput, SongLane, SongType, SongTypes, Voice, song_types, song_types_with, work_title};
 pub use style::{StyleMix, StyleWord, style_traits, style_words_in};

@@ -12,9 +12,11 @@ use super::{
 use crate::{
     Icon, Theme, TypeRole,
     components::{
-        Button, ConnectedGroup, anim, IconButton, Leading, ListItem, LoadingIndicator, Menu, MenuItem, Size, Style, Switch,
-        TooltipExt,
+        Button, ConnectedGroup, IconButton, Leading, ListItem, LoadingIndicator, Menu, MenuItem, Size, Style, Switch,
+        TooltipExt, anim,
+        paint::{self, Radii},
     },
+    tokens::Elevation,
 };
 
 mod queue_motion;
@@ -286,6 +288,77 @@ struct ListMotion {
     seen: Vec<Seen>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DesktopDrag {
+    entry: u64,
+    from: usize,
+    to: usize,
+    grab_offset_y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LiftedKind {
+    Prev(usize),
+    Current,
+    Next(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LiftedRow {
+    idx: usize,
+    slot: Rect,
+    kind: LiftedKind,
+}
+
+/// The room between the queue's sections, measured each frame: from the
+/// last history row's slot to the playing track's, and from it to the
+/// first upcoming row's. A row dragged across a boundary displaces its
+/// neighbours by these, not by one row, so nothing overlaps the labels
+/// («Прослушано», «Сейчас играет», «Далее»).
+#[derive(Clone, Copy, Debug, Default)]
+struct SectionGaps {
+    to_current: f32,
+    to_next: f32,
+}
+
+/// The way a row at `idx` slides while `held` drags another: up into the
+/// slot of the row above it when pushed up, down into the next one's
+/// when pushed down. `up_into` is that slot's top (exact, so it carries
+/// a section's label and gaps); `down_delta` the distance down, which is
+/// one step inside a section and the gap across a boundary.
+fn drag_shift_target(held: Option<DesktopDrag>, idx: usize, step: f32, own: f32, up_into: Option<f32>, down_delta: f32) -> f32 {
+    match held {
+        Some(d) if d.from < d.to && idx > d.from && idx <= d.to => up_into.map_or(-step, |top| top - own),
+        Some(d) if d.to < d.from && idx >= d.to && idx < d.from => down_delta,
+        _ => 0.0,
+    }
+}
+
+fn drag_shift_anim(
+    ui: &Ui,
+    entry: u64,
+    held: Option<DesktopDrag>,
+    idx: usize,
+    step: f32,
+    own: f32,
+    up_into: Option<f32>,
+    down_delta: f32,
+) -> f32 {
+    let shift_id = ui.id().with(("q-drag-shift", entry));
+    let target = drag_shift_target(held, idx, step, own, up_into, down_delta);
+    let theme = Theme::get(ui.ctx());
+    let has_anim = ui.ctx().data(|d| d.get_temp::<nikgob_motion::Animated<f32>>(shift_id).is_some());
+    if held.is_none() && !has_anim {
+        return 0.0;
+    }
+    if !has_anim {
+        // The first displaced frame springs out from the row's own slot,
+        // not from the one it is being pushed into.
+        ui.ctx().data_mut(|d| d.insert_temp(shift_id, nikgob_motion::Animated::new(0.0, theme.motion.default_spatial)));
+    }
+    anim::f32(ui.ctx(), shift_id, target, theme.motion.default_spatial)
+}
+
 impl ListMotion {
     /// Lays out `add` where the cursor is, `h` tall (a guess will do for
     /// what is not a row), moved and faded as its part in a change says:
@@ -304,16 +377,32 @@ impl ListMotion {
         played: bool,
         add: impl FnOnce(&mut Ui) -> R,
     ) -> (Rect, R) {
+        self.place_shifted(ui, h, entry, rel, rank, below, played, 0.0, add)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_shifted<R>(
+        &mut self,
+        ui: &mut Ui,
+        h: f32,
+        entry: u64,
+        rel: f32,
+        rank: usize,
+        below: bool,
+        played: bool,
+        extra_dy: f32,
+        add: impl FnOnce(&mut Ui) -> R,
+    ) -> (Rect, R) {
         let slot = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h));
         let role = match self.change.as_mut() {
             Some(c) => c.role(entry, rel, rank, below, slot.intersects(self.clip)),
             None => Role::Still,
         };
         let (dy, alpha) = role.at(self.t, &self.motion);
-        let dy = (dy * self.ppp).round() / self.ppp;
+        let total_dy = ((dy + extra_dy) * self.ppp).round() / self.ppp;
         let mut child = ui.new_child(
             egui::UiBuilder::new()
-                .max_rect(slot.translate(egui::vec2(0.0, dy)))
+                .max_rect(slot.translate(egui::vec2(0.0, total_dy)))
                 .id_salt(("q-slot", entry)),
         );
         if alpha < 1.0 {
@@ -321,7 +410,7 @@ impl ListMotion {
         }
         let inner = add(&mut child);
         let painted = child.min_rect();
-        let place = painted.translate(egui::vec2(0.0, -dy));
+        let place = painted.translate(egui::vec2(0.0, -total_dy));
         ui.advance_cursor_after_rect(place);
         if alpha >= 0.5 && painted.intersects(self.clip) {
             self.seen.push(Seen { entry, y: painted.top() - self.clip.top(), played });
@@ -341,11 +430,14 @@ fn queue_rows(
     ui: &mut Ui,
     key: &str,
     entries: &[QueueEntry],
-    held: Option<u64>,
+    held: Option<DesktopDrag>,
     played: bool,
     anchor: Option<f32>,
     lm: &mut ListMotion,
     rows: &mut Vec<(u64, Rect)>,
+    lifted: &mut Option<LiftedRow>,
+    gaps: SectionGaps,
+    current_at: Option<usize>,
     mut row: impl FnMut(&mut Ui, &QueueEntry, Rect, &mut Vec<(u64, Rect)>),
 ) {
     use super::pages::widgets::{Shown, span_range};
@@ -360,10 +452,30 @@ fn queue_rows(
     let now = span_range(n, start, step, QUEUE_ROW_H, clip.top(), clip.bottom());
     let shown = Shown::of(ui.ctx(), ui.id().with(("q-rows", key)), now);
     for (i, e) in entries.iter().enumerate() {
-        if shown.contains(i) || held == Some(e.entry) {
+        let idx = rows.len();
+        if held.is_some_and(|d| d.entry == e.entry) {
+            let (_, slot) = ui.allocate_space(egui::vec2(ui.available_width(), QUEUE_ROW_H));
+            rows.push((e.entry, slot));
+            *lifted = Some(LiftedRow {
+                idx,
+                slot,
+                kind: if played { LiftedKind::Prev(i) } else { LiftedKind::Next(i) },
+            });
+            continue;
+        }
+        if shown.contains(i) {
             let slot = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), QUEUE_ROW_H));
             let rank = if below { i + 1 } else { n - i };
-            lm.place(ui, QUEUE_ROW_H, e.entry, slot.top() - anchor, rank, below, played, |ui| row(ui, e, slot, rows));
+            // Up, the row lands in the slot of the one above it, already
+            // laid out; down, in the slot of the one below, laid out only
+            // later — one step inside a section, the measured room to the
+            // playing track's section across that boundary.
+            let up_into = idx.checked_sub(1).and_then(|p| rows.get(p)).map(|(_, r)| r.top());
+            let down_delta = if current_at.is_some_and(|c| idx + 1 == c) && gaps.to_current > 1.0 { gaps.to_current } else { step };
+            let drag_dy = drag_shift_anim(ui, e.entry, held, idx, step, slot.top(), up_into, down_delta);
+            lm.place_shifted(ui, QUEUE_ROW_H, e.entry, slot.top() - anchor, rank, below, played, drag_dy, |ui| {
+                row(ui, e, slot, rows)
+            });
         } else {
             let (_, rect) = ui.allocate_space(egui::vec2(ui.available_width(), QUEUE_ROW_H));
             rows.push((e.entry, rect));
@@ -437,11 +549,18 @@ pub(super) fn queue(ui: &mut Ui, state: &ViewState, chrome: &mut Chrome, out: &m
     // The history must not push the current track out of view: it goes
     // to the top whenever it changes (and on first show), or when shuffle
     // turned on or off out of sight; not when a row is removed or moved.
-    let jump = !mo.known || mo.current != q.current_entry || (mo.shuffle != shuffle && !fresh);
+    let jump = !mo.known
+        || mo.current != q.current_entry
+        || (mo.shuffle != shuffle && !fresh)
+        || (mo.next_was_empty && !q.next.is_empty());
     let mut area = egui::ScrollArea::vertical()
         .id_salt("queue-scroll")
         .max_height(list_h)
         .auto_shrink([false, false]);
+    if !crate::is_phone(&ctx) {
+        use egui::containers::scroll_area::ScrollSource;
+        area = area.scroll_source(ScrollSource::MOUSE_WHEEL | ScrollSource::SCROLL_BAR);
+    }
     if jump {
         mo.change = None;
     } else if mo.shuffle != shuffle && q.current.is_some() {
@@ -455,6 +574,7 @@ pub(super) fn queue(ui: &mut Ui, state: &ViewState, chrome: &mut Chrome, out: &m
     mo.frame = frame;
     mo.current = q.current_entry;
     mo.shuffle = shuffle;
+    mo.next_was_empty = q.next.is_empty();
     let t = mo.change.as_ref().map_or(0.0, |c| (now - c.started) as f32);
     let ppp = ctx.pixels_per_point();
     let shift = mo.change.as_ref().map_or(0.0, |c| (c.shift_at(t) * ppp).round() / ppp);
@@ -523,13 +643,13 @@ fn queue_list(
     jump: bool,
     head: &mut f32,
 ) -> Option<f32> {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
     let q = &state.queue;
     let step = QUEUE_ROW_H + ui.spacing().item_spacing.y;
-    // The queue is a temporary playlist: every row but the current
-    // one can be removed or dragged anywhere, across the current
-    // track too (a played one back up next, an upcoming one into
-    // the history). Rows in queue order: (entry, rect).
+    // The queue is a temporary playlist: every row (including the currently
+    // playing track) can be dragged anywhere across prev/current/next without
+    // interrupting playback. Rows in queue order: (entry, unshifted slot rect).
     let mut rows: Vec<(u64, Rect)> = Vec::new();
     // Index into `rows` of the row whose handle is dragged / was released.
     let mut dragging = None;
@@ -537,9 +657,18 @@ fn queue_list(
     let mut current_pick = None;
     let mut current_link = None;
     let mut anchor = None;
-    // The row dragged last frame stays laid out wherever it is.
+    let mut lifted: Option<LiftedRow> = None;
     let drag_key = ui.id().with("q-dragged");
-    let held = ui.ctx().data(|d| d.get_temp::<u64>(drag_key));
+    let held = ui.ctx().data(|d| d.get_temp::<DesktopDrag>(drag_key));
+    if held.is_some() {
+        crate::set_control_drag(ui.ctx());
+    }
+    // The distances a row crosses between the sections, as measured on the
+    // last frame (they do not change while a drag is on): this frame's
+    // reading is stored before the next frame drags anything.
+    let gap_key = ui.id().with("q-section-gaps");
+    let gaps = ui.ctx().data(|d| d.get_temp::<SectionGaps>(gap_key)).unwrap_or_default();
+    let mut cur_top: Option<f32> = None;
     let mut row = |ui: &mut Ui, e: &QueueEntry, played: bool, slot: Rect, rows: &mut Vec<(u64, Rect)>| {
         let (rect, drag, drop) = queue_row(ui, e, played, state, chrome, out);
         debug_assert_eq!(rect.height(), QUEUE_ROW_H, "queue rows are of one height");
@@ -560,38 +689,82 @@ fn queue_list(
             common::label(ui, nikgob_core::i18n::screens().played_section, TypeRole::TitleSmall, s.on_surface_variant)
         });
         ui.add_space(4.0);
-        queue_rows(ui, "prev", &q.prev, held, true, None, lm, &mut rows, |ui, e, slot, rows| {
+        queue_rows(ui, "prev", &q.prev, held, true, None, lm, &mut rows, &mut lifted, gaps, q.current.is_some().then_some(q.prev.len()), |ui, e, slot, rows| {
             row(ui, e, true, slot, rows)
         });
         ui.add_space(PREV_GAP);
     }
+    let mut cur_dragging = None;
+    let mut cur_dropped = None;
+    let can_drag_current = q.current_entry.is_some() && (!q.prev.is_empty() || !q.next.is_empty());
     if let Some(t) = &q.current {
         let top = ui.cursor().min.y;
         anchor = Some(top);
         common::label(ui, nikgob_core::i18n::player().now_playing, TypeRole::TitleSmall, s.on_surface_variant);
         ui.add_space(4.0);
-        let (item, links) = queue_item(t, q.current_guest, "q-current");
-        let o = item.selected(true).show(ui);
-        *head = o.rect.top() - top;
-        current_link = o.link_clicked.and_then(|k| links.get(k).cloned());
-        if let Some(why) = &q.current_why {
-            o.response.clone().md3_tooltip(why, None);
-        }
-        // The player's menu (the same as the bar's ⋮). Done after
-        // the rows: they hold `chrome` and `out` meanwhile.
-        if !Menu::context_idle(&o.response, "q-ctx-current") {
-            let rows = Chrome::player_rows(ui.ctx(), t, state, &[], true, false);
-            let (menu, acts) = super::pages::widgets::menu_of("q-ctx-current", rows);
-            current_pick = menu.context_menu(&o.response).and_then(|i| acts.get(i).copied()).map(|a: PlayerAct| (a, t));
-        }
-        if let Some(entry) = q.current_entry {
-            rows.push((entry, o.rect));
-        }
-        if jump {
-            let r = Rect::from_min_max(egui::pos2(o.rect.left(), top), o.rect.max);
-            ui.scroll_to_rect(r, Some(egui::Align::TOP));
+        let cur_idx = rows.len();
+        let is_held_current = q.current_entry.is_some_and(|e| held.is_some_and(|d| d.entry == e));
+        if is_held_current
+            && let Some(entry) = q.current_entry
+        {
+            let (_, slot) = ui.allocate_space(egui::vec2(ui.available_width(), QUEUE_ROW_H));
+            *head = slot.top() - top;
+            cur_top = Some(slot.top());
+            rows.push((entry, slot));
+            lifted = Some(LiftedRow { idx: cur_idx, slot, kind: LiftedKind::Current });
+        } else {
+            let slot = Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), QUEUE_ROW_H));
+            cur_top = Some(slot.top());
+            let up_into = cur_idx.checked_sub(1).and_then(|p| rows.get(p)).map(|(_, r)| r.top());
+            let to_next = if gaps.to_next > 1.0 { gaps.to_next } else { step };
+            let drag_dy = q
+                .current_entry
+                .map_or(0.0, |entry| drag_shift_anim(ui, entry, held, cur_idx, step, slot.top(), up_into, to_next));
+            let mut cui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot.translate(egui::vec2(0.0, drag_dy)))
+                    .id_salt("q-current-slot"),
+            );
+            let (item, links) = queue_item(t, q.current_guest, "q-current");
+            let o = item.selected(true).drag_handle(can_drag_current).show(&mut cui);
+            let unshifted = o.rect.translate(egui::vec2(0.0, -drag_dy));
+            ui.advance_cursor_after_rect(unshifted);
+            *head = unshifted.top() - top;
+            current_link = o.link_clicked.and_then(|k| links.get(k).cloned());
+            if let Some(why) = &q.current_why {
+                o.response.clone().md3_tooltip(why, None);
+            }
+            // The player's menu (the same as the bar's ⋮). Done after
+            // the rows: they hold `chrome` and `out` meanwhile.
+            if !Menu::context_idle(&o.response, "q-ctx-current") {
+                let rows = Chrome::player_rows(ui.ctx(), t, state, &[], true, false);
+                let (menu, acts) = super::pages::widgets::menu_of("q-ctx-current", rows);
+                current_pick = menu.context_menu(&o.response).and_then(|i| acts.get(i).copied()).map(|a: PlayerAct| (a, t));
+            }
+            if let Some(entry) = q.current_entry {
+                if let Some(h) = o.handle.as_ref() {
+                    if h.dragged() {
+                        cur_dragging = Some(cur_idx);
+                    }
+                    if h.drag_stopped() {
+                        cur_dropped = Some(cur_idx);
+                    }
+                }
+                rows.push((entry, unshifted));
+            }
+            if jump {
+                let r = Rect::from_min_max(egui::pos2(unshifted.left(), top), unshifted.max);
+                ui.scroll_to_rect(r, Some(egui::Align::TOP));
+            }
         }
         ui.add_space(12.0);
+    }
+    // The room to the playing track's section, for the next frame's drags
+    // across it (this frame the history's rows read the last one).
+    if let Some(top) = cur_top
+        && let Some((_, last_prev)) = rows.iter().rev().find(|(_, r)| r.top() < top)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(gap_key, SectionGaps { to_current: top - last_prev.top(), ..gaps }));
     }
     let after = anchor.unwrap_or_else(|| ui.cursor().top());
     let extending = q.radio.as_ref().is_some_and(|r| r.extending);
@@ -600,10 +773,21 @@ fn queue_list(
     } else if !q.next.is_empty() {
         common::label(ui, nikgob_core::i18n::screens().next_section, TypeRole::TitleSmall, s.on_surface_variant);
         ui.add_space(4.0);
-        queue_rows(ui, "next", &q.next, held, false, Some(after), lm, &mut rows, |ui, e, slot, rows| {
+        // And the room from the playing track's row to the first upcoming
+        // one, past the «Далее» label.
+        if let Some(top) = cur_top {
+            let first_next = ui.cursor().top();
+            let mut measured = ui.ctx().data(|d| d.get_temp::<SectionGaps>(gap_key)).unwrap_or_default();
+            measured.to_next = first_next - top;
+            ui.ctx().data_mut(|d| d.insert_temp(gap_key, measured));
+        }
+        queue_rows(ui, "next", &q.next, held, false, Some(after), lm, &mut rows, &mut lifted, gaps, None, |ui, e, slot, rows| {
             row(ui, e, false, slot, rows)
         });
     }
+    drop(row);
+    dragging = dragging.or(cur_dragging);
+    dropped = dropped.or(cur_dropped);
     // The radio is looking for the next tracks (said where they will
     // appear), or the queue ends and autoplay follows: one part, moved
     // with the rows.
@@ -632,6 +816,100 @@ fn queue_list(
         c.ghost_at = c.ghosts.iter().map(|g| find(g.entry)).collect();
     }
     queue_ghosts(ui, q, lm, anchor);
+    if rows.is_empty() {
+        ui.ctx().data_mut(|d| d.remove::<DesktopDrag>(drag_key));
+        if let Some(r) = current_link {
+            chrome.nav = Some(r);
+        }
+        if let Some((act, t)) = current_pick {
+            let at = Rect::from_center_size(ui.ctx().pointer_latest_pos().unwrap_or_default(), egui::vec2(1.0, 1.0));
+            chrome.pick(&ui.ctx().clone(), act, t, state, at, Where::Bar, out);
+        }
+        return anchor;
+    }
+
+    // The row under the pointer is where the dragged one lands:
+    // after it when dragged down, before it when dragged up.
+    let last = rows.len() - 1;
+    let target_at = |y: f32| rows.iter().position(|(_, r)| y < r.bottom()).unwrap_or(last);
+    let pointer = ui.ctx().pointer_latest_pos();
+
+    // Paint the lifted dragged row last so it floats cleanly above all
+    // displaced sibling rows with MD3E Level3 elevation and soft drop highlight.
+    if let (Some(lift), Some(drag)) = (lifted, held) {
+        let center_y = pointer.map_or(lift.slot.center().y, |p| p.y - drag.grab_offset_y);
+        let to = target_at(center_y);
+        let slot_rect = rows[to].1.shrink2(egui::vec2(6.0, 2.0));
+        paint::container(
+            ui.painter(),
+            slot_rect,
+            Radii::all(12.0),
+            s.primary.gamma_multiply(if to != lift.idx { 0.10 } else { 0.05 }),
+            egui::Stroke::new(1.25, s.primary.gamma_multiply(if to != lift.idx { 0.40 } else { 0.16 })),
+        );
+
+        let min_y = lm.clip.top().min(lift.slot.top());
+        let max_y = (lm.clip.bottom() - QUEUE_ROW_H).max(min_y);
+        let float_top = (center_y - QUEUE_ROW_H * 0.5).clamp(min_y, max_y);
+        let float_rect = Rect::from_min_size(egui::pos2(lift.slot.left(), float_top), egui::vec2(lift.slot.width(), QUEUE_ROW_H));
+        let plate = float_rect.shrink2(egui::vec2(4.0, 0.0));
+        let radii = Radii::all(14.0);
+        paint::shadow(ui.painter(), plate, radii, Elevation::Level3);
+        paint::container(
+            ui.painter(),
+            plate,
+            radii,
+            s.surface_container_high,
+            egui::Stroke::new(1.0, s.primary.gamma_multiply(0.32)),
+        );
+        match lift.kind {
+            LiftedKind::Prev(i) => {
+                if let Some(e) = q.prev.get(i) {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(float_rect).id_salt(("q-slot", e.entry)));
+                    let (_, drag_on, drop_on) = queue_row(&mut child, e, true, state, chrome, out);
+                    if drag_on {
+                        dragging = Some(lift.idx);
+                    }
+                    if drop_on {
+                        dropped = Some(lift.idx);
+                    }
+                }
+            }
+            LiftedKind::Next(i) => {
+                if let Some(e) = q.next.get(i) {
+                    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(float_rect).id_salt(("q-slot", e.entry)));
+                    let (_, drag_on, drop_on) = queue_row(&mut child, e, false, state, chrome, out);
+                    if drag_on {
+                        dragging = Some(lift.idx);
+                    }
+                    if drop_on {
+                        dropped = Some(lift.idx);
+                    }
+                }
+            }
+            LiftedKind::Current => {
+                if let Some(t) = &q.current {
+                    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(float_rect).id_salt("q-current-slot"));
+                    let (item, links) = queue_item(t, q.current_guest, "q-current");
+                    let o = item.selected(true).drag_handle(true).show(&mut cui);
+                    current_link = o.link_clicked.and_then(|k| links.get(k).cloned());
+                    if let Some(h) = o.handle.as_ref() {
+                        if h.dragged() {
+                            dragging = Some(lift.idx);
+                        }
+                        if h.drag_stopped() {
+                            dropped = Some(lift.idx);
+                        }
+                    }
+                }
+            }
+        }
+        if dropped.is_none() && !ui.ctx().input(|i| i.pointer.primary_down()) {
+            dropped = Some(lift.idx);
+            dragging = None;
+        }
+    }
+
     if let Some(r) = current_link {
         chrome.nav = Some(r);
     }
@@ -639,36 +917,35 @@ fn queue_list(
         let at = Rect::from_center_size(ui.ctx().pointer_latest_pos().unwrap_or_default(), egui::vec2(1.0, 1.0));
         chrome.pick(&ui.ctx().clone(), act, t, state, at, Where::Bar, out);
     }
-    if rows.is_empty() {
-        return anchor;
-    }
-    // The row under the pointer is where the dragged one lands:
-    // after it when dragged down, before it when dragged up.
-    let last = rows.len() - 1;
-    let target_at = |y: f32| rows.iter().position(|(_, r)| y < r.bottom()).unwrap_or(last);
-    let pointer = ui.ctx().pointer_latest_pos();
-    if let (Some(from), Some(p)) = (dragging, pointer) {
-        let to = target_at(p.y);
-        if to != from {
-            let r = rows[to].1;
-            let y = if to < from { r.top() } else { r.bottom() };
-            ui.painter().rect_filled(
-                Rect::from_min_max(egui::pos2(r.left() + 16.0, y - 1.5), egui::pos2(r.right() - 16.0, y + 1.5)),
-                2,
-                s.primary,
-            );
-        }
-    }
+
+    let grab_offset_y = match (held, dragging, pointer) {
+        (Some(d), Some(from), _) if d.entry == rows[from].0 => d.grab_offset_y,
+        (_, Some(from), Some(p)) => (p.y - rows[from].1.center().y).clamp(-QUEUE_ROW_H * 0.45, QUEUE_ROW_H * 0.45),
+        (Some(d), _, _) => d.grab_offset_y,
+        _ => 0.0,
+    };
+
     match dragging {
         Some(from) => {
-            ui.ctx().data_mut(|d| d.insert_temp(drag_key, rows[from].0));
+            crate::set_control_drag(ui.ctx());
+            let to = pointer.map_or(from, |p| target_at(p.y - grab_offset_y));
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(drag_key, DesktopDrag { entry: rows[from].0, from, to, grab_offset_y });
+            });
+            ui.ctx().request_repaint();
         }
-        None => ui.ctx().data_mut(|d| d.remove::<u64>(drag_key)),
+        None => {
+            ui.ctx().data_mut(|d| d.remove::<DesktopDrag>(drag_key));
+        }
     }
     if let (Some(from), Some(p)) = (dropped, pointer) {
-        let to = target_at(p.y);
+        let to = target_at(p.y - grab_offset_y);
         if to != from {
             out.push(Command::MoveInQueue { entry: rows[from].0, anchor: rows[to].0, after: to > from });
+            // The displaced rows keep their shift springs: the runtime
+            // answers a frame later, and clearing them here would snap
+            // the list one row back before it lands. With the new order,
+            // the same springs glide every row into place.
         }
     }
     anchor

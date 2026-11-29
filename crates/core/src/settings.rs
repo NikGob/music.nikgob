@@ -49,11 +49,23 @@ pub struct MeshSettings {
     pub name: String,
     pub keep_masters: KeepMasters,
     pub pins: Vec<MeshPinsRecord>,
+    /// This device's own storage profile when chosen locally (`full`,
+    /// `library`, `favorites:<bytes>`, `sound`).
+    pub profile: Option<String>,
+    /// Unix ms when this device's own profile or pins were last changed here.
+    pub profile_updated_ms: i64,
 }
 
 impl Default for MeshSettings {
     fn default() -> Self {
-        Self { enabled: true, name: String::new(), keep_masters: KeepMasters::Always, pins: Vec::new() }
+        Self {
+            enabled: true,
+            name: String::new(),
+            keep_masters: KeepMasters::Always,
+            pins: Vec::new(),
+            profile: None,
+            profile_updated_ms: 0,
+        }
     }
 }
 
@@ -402,16 +414,24 @@ pub struct MetadataSettings {
     /// without it identification uses tags and names only.
     pub acoustid_key: Option<String>,
     /// The user's own Last.fm API key (https://www.last.fm/api/account/create):
-    /// the graph of similar music asks Last.fm only with it.
+    /// the graph of similar music and scrobbling ask Last.fm only with it.
     pub lastfm_key: Option<String>,
+    /// Last.fm API shared secret for signed desktop scrobbling auth.
+    pub lastfm_secret: Option<String>,
+    /// Last.fm user session key obtained after desktop auth.
+    pub lastfm_session_key: Option<String>,
     /// The user's own ListenBrainz token (https://listenbrainz.org/settings/):
-    /// the graph's popularity asks ListenBrainz only with it.
+    /// the graph's popularity and scrobbling ask ListenBrainz only with it.
     pub listenbrainz_token: Option<String>,
     /// The user's own MusicLink API key (https://musiclink.one/dashboard,
     /// free plan): «Поделиться» then gets a MusicLink page for every album,
     /// also one MusicLink does not know yet. Optional: songs and known
     /// albums need no key.
     pub musiclink_key: Option<String>,
+    /// Optional custom Discord application ID for Rich Presence.
+    pub discord_app_id: Option<String>,
+    /// Optional custom base URL for the universal M3E «Поделиться» web page.
+    pub share_page_url: Option<String>,
 }
 
 impl Default for MetadataSettings {
@@ -420,8 +440,12 @@ impl Default for MetadataSettings {
             contact: "music.nikgob personal player".into(),
             acoustid_key: None,
             lastfm_key: None,
+            lastfm_secret: None,
+            lastfm_session_key: None,
             listenbrainz_token: None,
             musiclink_key: None,
+            discord_app_id: None,
+            share_page_url: None,
         }
     }
 }
@@ -432,8 +456,12 @@ impl fmt::Debug for MetadataSettings {
             .field("contact", &self.contact)
             .field("acoustid_key", &self.acoustid_key.as_ref().map(|_| "<redacted>"))
             .field("lastfm_key", &self.lastfm_key.as_ref().map(|_| "<redacted>"))
+            .field("lastfm_secret", &self.lastfm_secret.as_ref().map(|_| "<redacted>"))
+            .field("lastfm_session_key", &self.lastfm_session_key.as_ref().map(|_| "<redacted>"))
             .field("listenbrainz_token", &self.listenbrainz_token.as_ref().map(|_| "<redacted>"))
             .field("musiclink_key", &self.musiclink_key.as_ref().map(|_| "<redacted>"))
+            .field("discord_app_id", &self.discord_app_id)
+            .field("share_page_url", &self.share_page_url)
             .finish()
     }
 }
@@ -588,6 +616,8 @@ mod tests {
                     liked: true,
                     playlists: vec![crate::model::PlaylistId::from_uuid(crate::model::Uuid::from_u128(7))],
                 }],
+                profile: Some("library".into()),
+                profile_updated_ms: 1_763_300_000_999,
             },
         }
     }

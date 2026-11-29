@@ -44,6 +44,10 @@ pub enum Act {
     SleepMenu,
     /// A choice of «Таймер сна».
     Sleep(nikgob_view::SleepChoice),
+    /// «Настроить таймер…»: opens the sleep timer slider & Sleep Ramp dialog.
+    SleepCustom,
+    /// «Звуковой маршрут…»: opens the A → B sonic route dialog from this track.
+    SonicRoute,
     /// «Где играть»: the output popover, where its button has no room.
     Output,
 }
@@ -177,6 +181,8 @@ impl Chrome {
                 .shortcut("Y"),
             Act::SleepMenu => MenuItem::new(super::sleep_ui::menu_label()).icon(Icon::Bedtime),
             Act::Sleep(c) => MenuItem::new(super::sleep_ui::choice_label(c, nikgob_view::SleepContext::of(&state.player))),
+            Act::SleepCustom => MenuItem::new(nikgob_core::i18n::screens().sleep_configure).icon(Icon::Tune),
+            Act::SonicRoute => MenuItem::new(nikgob_core::i18n::screens().sonic_route).icon(Icon::AutoAwesome),
         }
     }
 
@@ -196,19 +202,24 @@ impl Chrome {
         let mut rows: Vec<Row<PlayerAct>> =
             top.iter().filter_map(|&a| Self::bare_item(a, state).map(|item| Row::Item(PlayerAct::Own(a), item))).collect();
         if top.contains(&Act::SleepMenu) {
-            rows.push(super::sleep_ui::submenu(state, |c| PlayerAct::Own(Act::Sleep(c))));
+            rows.push(super::sleep_ui::submenu_with_custom(
+                state,
+                |c| PlayerAct::Own(Act::Sleep(c)),
+                PlayerAct::Own(Act::SleepCustom),
+            ));
         }
         rows
     }
 
     /// The player's ⋮ while nothing plays ([`Self::own_rows`]) on
     /// `anchor`, right-aligned.
-    pub fn own_menu(&mut self, anchor: &Response, salt: &'static str, rows: Vec<Row<PlayerAct>>, out: &mut Vec<Command>) {
+    pub fn own_menu(&mut self, anchor: &Response, salt: &'static str, rows: Vec<Row<PlayerAct>>, state: &ViewState, out: &mut Vec<Command>) {
         let (menu, picks) = super::pages::widgets::menu_of(("md3e-own-menu", salt), rows);
         match menu.align_right(true).attach(anchor).and_then(|i| picks.get(i).copied()) {
             Some(PlayerAct::Own(Act::Volume)) => self.vol.pinned = Some(anchor.rect),
             Some(PlayerAct::Own(Act::Output)) => self.output.open_at(Id::new("md3e-output-menu"), anchor.rect),
             Some(PlayerAct::Own(Act::Sleep(c))) => out.push(Command::SleepTimer(c)),
+            Some(PlayerAct::Own(Act::SleepCustom)) => super::sleep_ui::open_dialog(&anchor.ctx, state),
             _ => {}
         }
     }
@@ -234,7 +245,11 @@ impl Chrome {
             .collect();
         // «Таймер сна ▸» after the player's own rows.
         if top.contains(&Act::SleepMenu) {
-            rows.push(super::sleep_ui::submenu(state, |c| PlayerAct::Own(Act::Sleep(c))));
+            rows.push(super::sleep_ui::submenu_with_custom(
+                state,
+                |c| PlayerAct::Own(Act::Sleep(c)),
+                PlayerAct::Own(Act::SleepCustom),
+            ));
         }
         rows.push(Row::Divider);
         // The frame's index: the bar and Now Playing build these rows every
@@ -348,6 +363,8 @@ impl Chrome {
     ) {
         match act {
             PlayerAct::Own(Act::EditLyrics) => super::lyrics_ui::open_editor(ctx, state),
+            PlayerAct::Own(Act::SleepCustom) => super::sleep_ui::open_dialog(ctx, state),
+            PlayerAct::Own(Act::SonicRoute) => super::sonic_route::open(ctx, track.clone(), state, out),
             PlayerAct::Own(a) => self.apply(ctx, a, track, anchor, wh, out),
             PlayerAct::Track(a) => self.apply_track(ctx, a, track, state, anchor, wh, out),
         }
@@ -368,7 +385,7 @@ impl Chrome {
             Act::Volume => self.vol.pinned = Some(anchor),
             Act::Visualizer => self.visualizer = true,
             // Opened by the menu itself ([`Self::track_menu`]).
-            Act::EditLyrics => {}
+            Act::EditLyrics | Act::SleepCustom | Act::SonicRoute => {}
             Act::Trash => super::pages::request_delete(ctx, super::pages::Doomed::Tracks(vec![t.id]), format!("«{}»", t.title), false),
             Act::Youtube => out.push(Command::PlayFromYoutube),
             Act::Sleep(c) => out.push(Command::SleepTimer(c)),
@@ -470,6 +487,8 @@ impl Chrome {
         self.tag.show(ctx, state, out);
         self.volume_ui(ctx, state, out);
         super::output::popover(self, ctx, state, out);
+        super::sleep_ui::dialog(ctx, state, out);
+        super::sonic_route::dialog(ctx, state, out);
     }
 
     fn dialogs(&mut self, ctx: &Context, out: &mut Vec<Command>) {
@@ -508,8 +527,9 @@ impl Chrome {
         }
     }
 
-    fn send_volume(&mut self, ctx: &Context, v: f32, out: &mut Vec<Command>) {
-        let v = v.clamp(0.0, 1.0);
+    fn send_volume(&mut self, ctx: &Context, state: &ViewState, v: f32, out: &mut Vec<Command>) {
+        let max = state.prefs.volume_boost.max_volume();
+        let v = v.clamp(0.0, max);
         self.vol.shadow = Some((v, anim::now(ctx)));
         out.push(Command::SetVolume(v));
     }
@@ -617,7 +637,7 @@ impl Chrome {
             return;
         }
         let current = (self.volume_now(ctx, state) * 100.0).round();
-        self.send_volume(ctx, (current + whole) / 100.0, out);
+        self.send_volume(ctx, state, (current + whole) / 100.0, out);
     }
 
     fn volume_ui(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
@@ -681,6 +701,7 @@ impl Chrome {
         let rect = Rect::from_min_size(pos2(x, y + (1.0 - alpha) * 8.0), size);
         self.vol.popover = Some(rect);
 
+        let max_vol = state.prefs.volume_boost.max_volume();
         let volume = if state.player.muted { 0.0 } else { self.volume_now(ctx, state) };
         let mut new_value = None;
         let mut toggle_mute = false;
@@ -695,56 +716,76 @@ impl Chrome {
                 ui.set_opacity(alpha);
                 let (r, _) = ui.allocate_exact_size(size, Sense::hover());
                 let radii = Radii::all(shape::EXTRA_LARGE);
-                paint::shadow(ui.painter(), r, radii, Elevation::Level2);
-                paint::container(ui.painter(), r, radii, s.surface_container_high, Stroke::NONE);
-                ui.interact(r, Id::new("md3e-volume-bg"), Sense::click());
+                let glass = crate::glass::Glass::new(r).squircle(crate::glass::PANEL_RADIUS).materialize(alpha);
+                crate::glass::or_material(ui.painter(), glass, radii, s.surface_container_high, Elevation::Level2);
+                ui.interact(r, Id::new("md3e-volume-bg"), Sense::click_and_drag());
 
-                let label = format!("{}", (volume * 100.0).round() as i32);
-                let g = ui.painter().layout_no_wrap(
-                    label,
-                    TypeRole::LabelMedium.font_id(),
-                    s.on_surface_variant,
-                );
-                ui.painter().galley(
-                    pos2(r.center().x - g.size().x * 0.5, r.top() + 11.0),
-                    g,
-                    s.on_surface_variant,
-                );
+                let mut body = |ui: &mut Ui| {
+                    let track = Rect::from_min_max(
+                        pos2(r.center().x - 18.0, r.top() + 34.0),
+                        pos2(r.center().x + 18.0, r.bottom() - if own_mute { 50.0 } else { 14.0 }),
+                    );
+                    let resp = ui.interact(track, Id::new("md3e-volume-slider"), Sense::click_and_drag());
+                    dragging = resp.dragged();
+                    let pressed = resp.dragged() || resp.is_pointer_button_down_on();
+                    if pressed {
+                        crate::set_control_drag(ui.ctx());
+                    }
+                    if let Some(p) = resp.interact_pointer_pos()
+                        && (pressed || resp.clicked())
+                    {
+                        let frac = ((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0);
+                        new_value = Some(frac * max_vol);
+                    }
 
-                let track = Rect::from_min_max(
-                    pos2(r.center().x - 18.0, r.top() + 34.0),
-                    pos2(r.center().x + 18.0, r.bottom() - if own_mute { 50.0 } else { 14.0 }),
-                );
-                let resp = ui.interact(track, Id::new("md3e-volume-slider"), Sense::click_and_drag());
-                dragging = resp.dragged();
-                if let Some(p) = resp.interact_pointer_pos()
-                    && (resp.dragged() || resp.is_pointer_button_down_on() || resp.clicked())
-                {
-                    new_value = Some(((track.bottom() - p.y) / track.height()).clamp(0.0, 1.0));
+                    let shown_vol = new_value.unwrap_or(volume);
+                    let label = format!("{}%", (shown_vol * 100.0).round() as i32);
+                    let label_color = if shown_vol > 1.005 {
+                        s.tertiary
+                    } else if crate::glass::on(ui.ctx()) {
+                        crate::glass::label(&theme)
+                    } else {
+                        s.on_surface_variant
+                    };
+                    let g = ui.painter().layout_no_wrap(
+                        label,
+                        TypeRole::LabelMedium.font_id(),
+                        label_color,
+                    );
+                    ui.painter().galley(
+                        pos2(r.center().x - g.size().x * 0.5, r.top() + 11.0),
+                        g,
+                        label_color,
+                    );
+                    paint_vslider(ui, track, shown_vol, max_vol, pressed, resp.hovered());
+
+                    if !own_mute {
+                        return;
+                    }
+                    let btn = Rect::from_center_size(pos2(r.center().x, r.bottom() - 25.0), vec2(40.0, 40.0));
+                    let mute = ui
+                        .scope_builder(UiBuilder::new().max_rect(btn), |ui| {
+                            ui.add(
+                                IconButton::new(super::output::volume_icon(state, volume, state.player.muted))
+                                    .size(Size::S)
+                                    .tooltip(nikgob_core::i18n::screens().mute_tooltip)
+                                    .id_salt("md3e-volume-mute"),
+                            )
+                        })
+                        .inner;
+                    toggle_mute = mute.clicked();
+                };
+                if crate::glass::on(ctx) {
+                    crate::glass::with_glass_scope(ctx, || body(ui));
+                } else {
+                    body(ui);
                 }
-                paint_vslider(ui, track, new_value.unwrap_or(volume), dragging);
-
-                if !own_mute {
-                    return;
-                }
-                let btn = Rect::from_center_size(pos2(r.center().x, r.bottom() - 25.0), vec2(40.0, 40.0));
-                let mute = ui
-                    .scope_builder(UiBuilder::new().max_rect(btn), |ui| {
-                        ui.add(
-                            IconButton::new(super::output::volume_icon(state, volume, state.player.muted))
-                                .size(Size::S)
-                                .tooltip(nikgob_core::i18n::screens().mute_tooltip)
-                                .id_salt("md3e-volume-mute"),
-                        )
-                    })
-                    .inner;
-                toggle_mute = mute.clicked();
             });
         self.vol.dragging = dragging;
         if let Some(v) = new_value
             && (v - volume).abs() > 0.002
         {
-            self.send_volume(ctx, v, out);
+            self.send_volume(ctx, state, v, out);
         }
         if toggle_mute {
             out.push(Command::ToggleMute);
@@ -752,20 +793,118 @@ impl Chrome {
     }
 }
 
-/// The vertical Expressive slider: 14 wide track, 36×4 handle with 5 gaps.
-fn paint_vslider(ui: &Ui, rect: Rect, value: f32, pressed: bool) {
-    let theme = Theme::get(ui.ctx());
+/// The vertical volume slider: Expressive 14 dp track + 36×4 handle in M3E,
+/// matte 6 dp frosted track + 20×4 lozenge in Sea Glass, and sleek 4→6.5 dp
+/// vertical hairline + crystal lozenge in Liquid Glass.
+fn paint_vslider(ui: &Ui, rect: Rect, value: f32, max_vol: f32, pressed: bool, hovered: bool) {
+    let ctx = ui.ctx();
+    let theme = Theme::get(ctx);
     let s = theme.scheme;
+    let max_vol = max_vol.max(1.0);
+    let frac = (value / max_vol).clamp(0.0, 1.0);
+    let boosted = value > 1.005;
+    let cx = rect.center().x;
+    let y = rect.bottom() - frac * rect.height();
+
+    if crate::glass::liquid(ctx) {
+        let lit = hovered || pressed;
+        let hover_k = anim::fraction(ctx, Id::new("md3e-vslider-lit"), f32::from(u8::from(lit)), theme.motion.fast_effects).clamp(0.0, 1.0);
+        let drag_k = anim::fraction(ctx, Id::new("md3e-vslider-drag"), f32::from(u8::from(pressed)), theme.motion.fast_spatial);
+        let dk = drag_k.clamp(0.0, 1.0);
+        let scale = hover_k.max(dk);
+        let w = 4.0 + 2.5 * scale;
+        let label = crate::glass::label(&theme);
+        let track = label.gamma_multiply(if theme.dark { 0.22 } else { 0.16 });
+        let fill = if boosted { s.tertiary } else { label };
+        let bar = Rect::from_min_max(pos2(cx - w * 0.5, rect.top()), pos2(cx + w * 0.5, rect.bottom()));
+        paint::container(ui.painter(), bar, Radii::all(w * 0.5), track, Stroke::NONE);
+        if frac > 0.0 {
+            let active = Rect::from_min_max(pos2(bar.left(), y.min(bar.bottom() - w)), bar.max);
+            paint::container(ui.painter(), active, Radii::all(w * 0.5), fill, Stroke::NONE);
+        }
+        if max_vol > 1.01 {
+            let y100 = rect.bottom() - (1.0 / max_vol) * rect.height();
+            ui.painter().line_segment(
+                [pos2(cx - w * 0.5 - 3.0, y100), pos2(cx + w * 0.5 + 3.0, y100)],
+                Stroke::new(1.0, label.gamma_multiply(0.32)),
+            );
+        }
+        if scale > 0.01 {
+            let stretch = drag_k.clamp(0.0, 1.15);
+            let tw = (10.0 + 8.0 * stretch) * scale;
+            let th = (10.0 + 2.0 * stretch) * scale;
+            let tr = th * 0.5;
+            let thumb = Rect::from_center_size(pos2(cx, y), vec2(tw, th));
+            let mut sh = Elevation::Level1.shadow();
+            sh.color = sh.color.gamma_multiply(scale);
+            ui.painter().add(sh.as_shape(thumb, egui::CornerRadius::same(tr.round().clamp(0.0, 255.0) as u8)));
+            let crystal_a = if theme.dark { 0.86 } else { 0.94 };
+            let body_a = (1.0 - (1.0 - crystal_a) * dk) * scale;
+            let border = if theme.dark {
+                egui::Color32::WHITE.gamma_multiply((0.28 + 0.34 * dk) * scale)
+            } else {
+                egui::Color32::BLACK.gamma_multiply((0.12 + 0.04 * dk) * scale)
+            };
+            paint::container(ui.painter(), thumb, Radii::all(tr), egui::Color32::WHITE.gamma_multiply(body_a), Stroke::new(0.75, border));
+            if thumb.width() > tr * 1.4 + 2.0 {
+                let rim_a = if theme.dark { 0.72 } else { 0.95 } * scale * (0.45 + 0.55 * dk);
+                let inset = tr * 0.65;
+                ui.painter().line_segment(
+                    [pos2(thumb.left() + inset, thumb.top() + 0.75), pos2(thumb.right() - inset, thumb.top() + 0.75)],
+                    Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(rim_a)),
+                );
+            }
+        }
+        return;
+    }
+
+    if crate::glass::sea(ctx) {
+        let tokens = crate::glass::surface::slider(&theme, true);
+        let w = 6.0;
+        let gap = 4.0;
+        let active_col = if boosted { s.tertiary } else { tokens.map_or(s.primary, |t| t.active) };
+        let inactive_col = tokens.map_or(s.secondary_container, |t| t.inactive);
+        let inactive_stroke = tokens.map_or(Stroke::NONE, |t| t.inactive_stroke);
+        let handle_col = if boosted { s.tertiary } else { tokens.map_or(active_col, |t| t.handle) };
+        let handle_h = anim::f32(ctx, Id::new("md3e-volume-handle"), if pressed { 2.5 } else { 4.0 }, theme.motion.fast_spatial);
+        let handle_w = anim::f32(ctx, Id::new("md3e-volume-handle-w"), if hovered || pressed { 22.0 } else { 20.0 }, theme.motion.fast_spatial);
+        let top = Rect::from_min_max(
+            pos2(cx - w * 0.5, rect.top()),
+            pos2(cx + w * 0.5, (y - gap - handle_h * 0.5).max(rect.top())),
+        );
+        if top.height() > 0.5 {
+            paint::container(ui.painter(), top, Radii([w * 0.5, w * 0.5, 2.0, 2.0]), inactive_col, inactive_stroke);
+        }
+        let bottom = Rect::from_min_max(
+            pos2(cx - w * 0.5, (y + gap + handle_h * 0.5).min(rect.bottom())),
+            pos2(cx + w * 0.5, rect.bottom()),
+        );
+        if bottom.height() > 0.5 {
+            paint::container(ui.painter(), bottom, Radii([2.0, 2.0, w * 0.5, w * 0.5]), active_col, Stroke::NONE);
+        }
+        if max_vol > 1.01 {
+            let y100 = rect.bottom() - (1.0 / max_vol) * rect.height();
+            ui.painter().line_segment(
+                [pos2(cx - w * 0.5 - 3.0, y100), pos2(cx + w * 0.5 + 3.0, y100)],
+                Stroke::new(1.0, crate::glass::label(&theme).gamma_multiply(0.28)),
+            );
+        }
+        let handle = Rect::from_center_size(pos2(cx, y), vec2(handle_w, handle_h));
+        let sh_a = if theme.dark { 48 } else { 22 };
+        paint::container(ui.painter(), handle.translate(vec2(0.0, 1.0)), Radii::all(shape::FULL), egui::Color32::from_black_alpha(sh_a), Stroke::NONE);
+        paint::container(ui.painter(), handle, Radii::all(shape::FULL), handle_col, Stroke::NONE);
+        return;
+    }
+
     let w = 14.0;
     let gap = 5.0;
+    let fill = if boosted { s.tertiary } else { s.primary };
     let handle_h = anim::f32(
-        ui.ctx(),
+        ctx,
         Id::new("md3e-volume-handle"),
         if pressed { 2.0 } else { 4.0 },
         theme.motion.fast_spatial,
     );
-    let cx = rect.center().x;
-    let y = rect.bottom() - value.clamp(0.0, 1.0) * rect.height();
     let top = Rect::from_min_max(
         pos2(cx - w * 0.5, rect.top()),
         pos2(cx + w * 0.5, (y - gap - handle_h * 0.5).max(rect.top())),
@@ -788,15 +927,22 @@ fn paint_vslider(ui: &Ui, rect: Rect, value: f32, pressed: bool) {
             ui.painter(),
             bottom,
             Radii([2.0, 2.0, shape::FULL, shape::FULL]),
-            s.primary,
+            fill,
             Stroke::NONE,
+        );
+    }
+    if max_vol > 1.01 {
+        let y100 = rect.bottom() - (1.0 / max_vol) * rect.height();
+        ui.painter().line_segment(
+            [pos2(cx - w * 0.5 - 3.0, y100), pos2(cx + w * 0.5 + 3.0, y100)],
+            Stroke::new(1.5, s.outline_variant),
         );
     }
     paint::container(
         ui.painter(),
         Rect::from_center_size(pos2(cx, y), vec2(rect.width(), handle_h)),
         Radii::all(shape::FULL),
-        s.primary,
+        fill,
         Stroke::NONE,
     );
 }

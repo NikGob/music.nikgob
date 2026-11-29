@@ -505,6 +505,44 @@ impl Http {
         ok_body(resp).await
     }
 
+    pub(crate) async fn post_json_auth<B: serde::Serialize + ?Sized>(
+        &self,
+        service: Service,
+        url: Url,
+        auth: Option<&str>,
+        body: &B,
+    ) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(body).map_err(|e| MetadataError::Parse(e.to_string()))?;
+        let mut req = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(bytes);
+        if let Some(a) = auth {
+            req = req.header(AUTHORIZATION, a);
+        }
+        let resp = self.send(service, req).await?;
+        ok_body(resp).await
+    }
+
+    pub(crate) async fn post_form(
+        &self,
+        service: Service,
+        url: Url,
+        form: &[(&str, &str)],
+    ) -> Result<Vec<u8>> {
+        let encoded: String = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let req = self
+            .client
+            .post(url)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(encoded);
+        let resp = self.send(service, req).await?;
+        ok_body(resp).await
+    }
+
     pub(crate) async fn get_bytes(
         &self,
         service: Service,
@@ -549,6 +587,24 @@ pub(crate) async fn ok_body(resp: Response) -> Result<Vec<u8>> {
     ok_body_within(resp, MAX_BODY).await
 }
 
+/// Formats an HTTP error body for [`MetadataError::Status`].
+///
+/// Preserves valid JSON error payloads up to [`MAX_ERROR_BODY`] so callers
+/// (such as Last.fm or ListenBrainz) never lose structured error codes on
+/// verbose (>200-char) JSON errors, while truncating plain text / HTML pages
+/// to a 200-character snippet.
+fn format_error_body(body: &[u8]) -> String {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim_start();
+    if body.len() <= MAX_ERROR_BODY
+        && (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok()
+    {
+        return text.into_owned();
+    }
+    text.chars().take(200).collect()
+}
+
 /// [`ok_body`] refusing a body over `max` bytes, read chunk by chunk (one
 /// copy, and none past the limit).
 async fn ok_body_within(mut resp: Response, max: usize) -> Result<Vec<u8>> {
@@ -558,11 +614,9 @@ async fn ok_body_within(mut resp: Response, max: usize) -> Result<Vec<u8>> {
     }
     if !status.is_success() {
         let body = read_body(&mut resp, MAX_ERROR_BODY, true).await?;
-        let text = String::from_utf8_lossy(&body);
-        let snippet: String = text.chars().take(200).collect();
         return Err(MetadataError::Status {
             status: status.as_u16(),
-            body: snippet,
+            body: format_error_body(&body),
         });
     }
     if resp.content_length().is_some_and(|len| len > max as u64) {
@@ -598,11 +652,9 @@ fn status_body(status: StatusCode, body: Vec<u8>) -> Result<Vec<u8>> {
         return Err(MetadataError::NotFound);
     }
     if !status.is_success() {
-        let text = String::from_utf8_lossy(&body);
-        let snippet: String = text.chars().take(200).collect();
         return Err(MetadataError::Status {
             status: status.as_u16(),
-            body: snippet,
+            body: format_error_body(&body),
         });
     }
     Ok(body)
@@ -850,5 +902,18 @@ mod tests {
             )
         );
         assert!(!MetadataConfig::default().user_agent().contains('('));
+    }
+
+    #[test]
+    fn error_body_preserves_long_json_and_truncates_html() {
+        let long_msg = "x".repeat(300);
+        let json = format!(r#"{{"message":"{long_msg}","error":9}}"#);
+        let kept = format_error_body(json.as_bytes());
+        assert_eq!(kept, json);
+
+        let html = format!("<html><body>502 Bad Gateway {}</body></html>", "!".repeat(300));
+        let snippet = format_error_body(html.as_bytes());
+        assert_eq!(snippet.chars().count(), 200);
+        assert!(snippet.starts_with("<html>"));
     }
 }

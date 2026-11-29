@@ -185,53 +185,93 @@ impl<'a> TextField<'a> {
         let hovered = self.enabled && container.contains_pointer();
         let invalid = self.error.is_some();
         let filled_style = self.style == FieldStyle::Filled;
+        let in_glass = crate::glass::in_glass(&ctx);
+        let glass_tf = crate::glass::surface::text_field(&theme, focused, invalid, in_glass);
 
         // Colours.
-        let outline = if !self.enabled {
-            common::fade(s.on_surface, state::DISABLED_CONTAINER)
-        } else if invalid {
-            if hovered && !focused {
-                s.on_error_container
+        let (outline, label_color, text_color, icon_color, hint_color) = if let Some(tf) = glass_tf {
+            let stroke_col = if !self.enabled {
+                common::fade(tf.fg, state::DISABLED_CONTAINER)
+            } else if focused {
+                tf.stroke_focus.color
+            } else if hovered && !invalid {
+                tf.stroke_focus.color.gamma_multiply(0.55)
             } else {
+                tf.stroke.color
+            };
+            let lbl = if !self.enabled {
+                common::fade(tf.fg, state::DISABLED_CONTENT)
+            } else if invalid {
                 s.error
-            }
-        } else if focused {
-            s.primary
-        } else if hovered {
-            s.on_surface
-        } else if filled_style {
-            s.on_surface_variant
+            } else if focused {
+                tf.stroke_focus.color
+            } else {
+                tf.placeholder
+            };
+            let txt = if self.enabled {
+                tf.fg
+            } else {
+                common::fade(tf.fg, state::DISABLED_CONTENT)
+            };
+            let ic = if self.enabled {
+                tf.placeholder
+            } else {
+                common::fade(tf.placeholder, state::DISABLED_CONTENT)
+            };
+            (stroke_col, lbl, txt, ic, tf.placeholder)
         } else {
-            s.outline
-        };
-        let label_color = if !self.enabled {
-            common::fade(s.on_surface, state::DISABLED_CONTENT)
-        } else if invalid {
-            s.error
-        } else if focused {
-            s.primary
-        } else {
-            s.on_surface_variant
-        };
-        let text_color = if self.enabled {
-            s.on_surface
-        } else {
-            common::fade(s.on_surface, state::DISABLED_CONTENT)
-        };
-        let icon_color = if self.enabled {
-            s.on_surface_variant
-        } else {
-            common::fade(s.on_surface, state::DISABLED_CONTENT)
+            let outline = if !self.enabled {
+                common::fade(s.on_surface, state::DISABLED_CONTAINER)
+            } else if invalid {
+                if hovered && !focused {
+                    s.on_error_container
+                } else {
+                    s.error
+                }
+            } else if focused {
+                s.primary
+            } else if hovered {
+                s.on_surface
+            } else if filled_style {
+                s.on_surface_variant
+            } else {
+                s.outline
+            };
+            let label_color = if !self.enabled {
+                common::fade(s.on_surface, state::DISABLED_CONTENT)
+            } else if invalid {
+                s.error
+            } else if focused {
+                s.primary
+            } else {
+                s.on_surface_variant
+            };
+            let text_color = if self.enabled {
+                s.on_surface
+            } else {
+                common::fade(s.on_surface, state::DISABLED_CONTENT)
+            };
+            let icon_color = if self.enabled {
+                s.on_surface_variant
+            } else {
+                common::fade(s.on_surface, state::DISABLED_CONTENT)
+            };
+            (outline, label_color, text_color, icon_color, common::fade(s.on_surface_variant, 0.8))
         };
         let outline = anim::color(&ctx, id.with("outline"), outline, motion.fast_effects);
         let label_color = anim::color(&ctx, id.with("label-c"), label_color, motion.fast_effects);
-        let stroke_w = anim::fraction(
-            &ctx,
-            id.with("stroke"),
-            if focused { 1.0 } else { 0.0 },
-            motion.fast_effects,
-        );
-        let stroke_w = 1.0 + stroke_w.clamp(0.0, 1.0);
+        let stroke_w = if let Some(tf) = glass_tf {
+            let target_w = if focused { tf.stroke_focus.width } else { tf.stroke.width };
+            anim::f32(&ctx, id.with("stroke"), target_w, motion.fast_effects).max(0.5)
+        } else {
+            let k = anim::fraction(
+                &ctx,
+                id.with("stroke"),
+                if focused { 1.0 } else { 0.0 },
+                motion.fast_effects,
+            );
+            1.0 + k.clamp(0.0, 1.0)
+        };
 
         let floated = focused || !self.text.is_empty();
         let float = anim::fraction(
@@ -242,14 +282,41 @@ impl<'a> TextField<'a> {
         );
 
         let painter = ui.painter().clone();
-        let radii = if filled_style {
+        let radii = if let Some(tf) = glass_tf {
+            Radii::all(tf.radius)
+        } else if filled_style {
             Radii([shape::EXTRA_SMALL, shape::EXTRA_SMALL, 0.0, 0.0])
         } else {
             Radii::all(shape::EXTRA_SMALL)
         };
 
         // Container.
-        if filled_style {
+        if let Some(tf) = glass_tf {
+            let fill = if self.enabled {
+                tf.fill
+            } else {
+                common::fade(tf.fill, 0.5)
+            };
+            let inset = rect.shrink(stroke_w * 0.5);
+            paint::container(
+                &painter,
+                inset,
+                radii.shrink(stroke_w * 0.5),
+                fill,
+                Stroke::new(stroke_w, outline),
+            );
+            let layer = anim::fraction(
+                &ctx,
+                id.with("layer"),
+                if hovered && !focused {
+                    state::HOVER * 0.65
+                } else {
+                    0.0
+                },
+                motion.fast_effects,
+            );
+            paint::state_layer(&painter, rect, radii, tf.fg, layer);
+        } else if filled_style {
             let fill = if self.enabled {
                 s.surface_container_highest
             } else {
@@ -284,6 +351,7 @@ impl<'a> TextField<'a> {
         }
 
         // Label: body-large at rest, body-small floated.
+        let inner_label = filled_style || glass_tf.is_some();
         let text_left = rect.left() + if self.leading.is_some() { 52.0 } else { 16.0 };
         let trailing_icon = self
             .trailing
@@ -297,20 +365,20 @@ impl<'a> TextField<'a> {
             style.size = size;
             style.line_height = 24.0 + (16.0 - 24.0) * k;
             let galley = common::plain(&painter, &self.label, style, label_color);
-            let float_y = if filled_style {
+            let float_y = if inner_label {
                 rect.top() + 8.0 + galley.size().y * 0.5
             } else {
                 rect.top()
             };
             let cy = rect.center().y + (float_y - rect.center().y) * float;
-            let x = if filled_style || self.leading.is_none() {
+            let x = if inner_label || self.leading.is_none() {
                 text_left
             } else {
                 // An outlined label floats back above the leading icon.
                 text_left + (rect.left() + 16.0 - text_left) * k
             };
             let pos = pos2(x, cy - galley.size().y * 0.5);
-            if !filled_style && k > 0.01 {
+            if !inner_label && !in_glass && k > 0.01 {
                 // Cut the border under the floated label.
                 let bg = self.background.unwrap_or(s.surface);
                 let notch = Rect::from_min_size(
@@ -323,7 +391,7 @@ impl<'a> TextField<'a> {
         }
 
         // Editor.
-        let cy = if filled_style && !self.label.is_empty() {
+        let cy = if inner_label && !self.label.is_empty() {
             rect.center().y + 8.0
         } else {
             rect.center().y
@@ -356,8 +424,7 @@ impl<'a> TextField<'a> {
                 if float > 0.5
                     && let Some(p) = placeholder
                 {
-                    te = te
-                        .hint_text(RichText::new(p).color(common::fade(s.on_surface_variant, 0.8)));
+                    te = te.hint_text(RichText::new(p).color(hint_color));
                 }
                 te.show(ui)
             }
@@ -414,6 +481,8 @@ impl<'a> TextField<'a> {
         if let Some(t) = support {
             let color = if invalid {
                 s.error
+            } else if let Some(tf) = glass_tf {
+                tf.placeholder
             } else {
                 s.on_surface_variant
             };

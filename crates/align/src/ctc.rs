@@ -37,13 +37,23 @@ impl Emissions {
 
     /// A frame as seconds.
     pub fn secs(&self, frame: usize) -> f32 {
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            return 0.0;
+        }
         frame as f32 / self.fps
     }
 
     /// The frames from `from` to `to` (seconds) as their own emissions.
     pub fn slice(&self, from: f32, to: f32) -> (Self, usize) {
-        let a = ((from * self.fps).floor().max(0.0) as usize).min(self.frames());
-        let b = ((to * self.fps).ceil().max(0.0) as usize).clamp(a, self.frames());
+        let frames = self.frames();
+        if !self.fps.is_finite() || self.fps <= 0.0 || self.vocab == 0 || frames == 0 {
+            return (
+                Self { logp: Vec::new(), vocab: self.vocab, fps: self.fps, blank: self.blank },
+                0,
+            );
+        }
+        let a = if from.is_finite() { ((from * self.fps).floor().max(0.0) as usize).min(frames) } else { 0 };
+        let b = if to.is_finite() { ((to * self.fps).ceil().max(0.0) as usize).clamp(a, frames) } else { frames };
         (
             Self { logp: self.logp[a * self.vocab..b * self.vocab].to_vec(), vocab: self.vocab, fps: self.fps, blank: self.blank },
             a,
@@ -56,10 +66,10 @@ impl Emissions {
     /// frames), so a model with longer frames (GigaAM's 40 ms) is brought
     /// to that rate first.
     pub fn at_rate(&self, fps: f32) -> Self {
-        if fps <= 0.0 || self.fps <= 0.0 || (fps - self.fps).abs() < 1e-3 {
+        let n = self.frames();
+        if !fps.is_finite() || !self.fps.is_finite() || fps <= 0.0 || self.fps <= 0.0 || self.vocab == 0 || n == 0 || (fps - self.fps).abs() < 1e-3 {
             return self.clone();
         }
-        let n = self.frames();
         let out = ((n as f32) * fps / self.fps).round() as usize;
         let mut logp = Vec::with_capacity(out * self.vocab);
         for t in 0..out {
@@ -85,6 +95,9 @@ impl Emissions {
 
     /// Turns raw logits (`frames × vocab`) into log-probabilities in place.
     pub fn log_softmax(logits: &mut [f32], vocab: usize) {
+        if vocab == 0 {
+            return;
+        }
         for row in logits.chunks_exact_mut(vocab) {
             let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum: f32 = row.iter().map(|x| (x - max).exp()).sum();
@@ -118,6 +131,12 @@ pub fn force_align(em: &Emissions, tokens: &[i32]) -> Option<Vec<TokenSpan>> {
     if l == 0 || t_len == 0 {
         return Some(Vec::new());
     }
+    if em.vocab == 0 || em.blank >= em.vocab {
+        return None;
+    }
+    if tokens.iter().any(|&tok| tok != STAR && (tok < 0 || tok as usize >= em.vocab)) {
+        return None;
+    }
     // Repeats need a blank between them, so a frame each plus one.
     let repeats = tokens.windows(2).filter(|w| w[0] == w[1] && w[0] != STAR).count();
     if l + repeats > t_len {
@@ -139,13 +158,15 @@ pub fn force_align(em: &Emissions, tokens: &[i32]) -> Option<Vec<TokenSpan>> {
         })
         .collect();
     let star: Vec<f32> = best.iter().map(|b| b - STAR_PENALTY).collect();
+    const NEG: f32 = -1e30;
     let emit = |t: usize, s: usize| -> f32 {
+        let row = em.row(t);
         if s.is_multiple_of(2) {
-            em.row(t)[blank]
+            row.get(blank).copied().unwrap_or(NEG)
         } else {
             match tokens[s / 2] {
                 STAR => star[t],
-                tok => em.row(t)[tok as usize],
+                tok => usize::try_from(tok).ok().and_then(|id| row.get(id)).copied().unwrap_or(NEG),
             }
         }
     };
@@ -154,7 +175,6 @@ pub fn force_align(em: &Emissions, tokens: &[i32]) -> Option<Vec<TokenSpan>> {
     let skip: Vec<bool> = (0..s_len)
         .map(|s| s % 2 == 1 && s >= 3 && (tokens[s / 2] != tokens[s / 2 - 1] || tokens[s / 2] == STAR))
         .collect();
-    const NEG: f32 = -1e30;
     let mut dp = vec![NEG; s_len];
     let mut next = vec![NEG; s_len];
     let mut back = vec![0u8; t_len * s_len];
@@ -426,6 +446,9 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
     if n == 0 || t_len == 0 {
         return Some(vec![None; n]);
     }
+    if em.vocab == 0 || em.blank >= em.vocab || !em.fps.is_finite() || em.fps <= 0.0 {
+        return None;
+    }
     let all = (0, t_len - 1);
     // The graph: a blank, then each token (a hum as a chain of states)
     // and a blank after it.
@@ -437,7 +460,7 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
     let mut after = vec![0usize; n];
     let differ = |a: Tok, b: Tok| !matches!((a, b), (Tok::Letter(x), Tok::Letter(y)) if x == y && x != STAR);
     for (k, &tok) in path.toks.iter().enumerate() {
-        let band = path.bands[k].unwrap_or(all);
+        let band = path.bands.get(k).copied().flatten().unwrap_or(all);
         let blank_before = if k == 0 { 0 } else { after[k - 1] };
         // Where this token may start from: the blank before it, the token
         // before when the two differ, and past a skipped filler.
@@ -457,7 +480,13 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
         }
         let emit = match tok {
             Tok::Letter(STAR) => Emit::Star,
-            Tok::Letter(id) => Emit::Letter(id as usize),
+            Tok::Letter(id) => {
+                let Ok(id) = usize::try_from(id) else { return None };
+                if id >= em.vocab {
+                    return None;
+                }
+                Emit::Letter(id)
+            }
             Tok::Filler => Emit::Filler,
             Tok::Hum => Emit::Hum,
         };
@@ -466,7 +495,7 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
                 .similar
                 .iter()
                 .filter_map(|&(a, b)| if a == id { Some(b) } else if b == id { Some(a) } else { None })
-                .filter(|a| *a >= 0)
+                .filter(|a| *a >= 0 && (*a as usize) < em.vocab)
                 .map(|a| a as usize)
                 .collect(),
             _ => Vec::new(),
@@ -479,7 +508,7 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
         first[k] = states.len();
         let chain = if tok == Tok::Hum { HUM_FRAMES.min(band.1.saturating_sub(band.0) + 1).max(1) } else { 1 };
         for j in 0..chain {
-            let (from, at) = if j == 0 { (std::mem::take(&mut from), path.at[k]) } else { (vec![(states.len() - 1, 0.0)], None) };
+            let (from, at) = if j == 0 { (std::mem::take(&mut from), path.at.get(k).copied().flatten()) } else { (vec![(states.len() - 1, 0.0)], None) };
             let starts = j == 0 && path.starts.get(k).copied().unwrap_or(false);
             let pull = path.pull.get(k).copied().unwrap_or(PULL);
             states.push(State { emit, tok: Some(k), band, from, at, onset: j == 0 && tok == Tok::Hum, stay, starts, alts: alts.clone(), pull });
@@ -530,15 +559,17 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
         pause[a..t].iter_mut().for_each(|p| *p = t - a);
         t += 1;
     }
+    const NEG: f32 = -1e30;
     let blank = em.blank;
     let best: Vec<f32> = (0..t_len)
         .map(|t| em.row(t).iter().enumerate().filter(|(i, _)| *i != blank).map(|(_, v)| *v).fold(f32::NEG_INFINITY, f32::max))
         .collect();
     let emit = |t: usize, e: Emit| -> f32 {
         let row = em.row(t);
+        let blank_v = row.get(blank).copied().unwrap_or(NEG);
         match e {
-            Emit::Blank => row[blank],
-            Emit::Letter(id) => row[id],
+            Emit::Blank => blank_v,
+            Emit::Letter(id) => row.get(id).copied().unwrap_or(NEG),
             Emit::Star => best[t] - STAR_PENALTY,
             Emit::Filler => {
                 let lead = match voice.and_then(|v| v.backing.get(t)) {
@@ -549,13 +580,13 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
                     Some(p) if costs.fill_base + costs.fill_prominence > 0.0 => costs.fill_base + costs.fill_prominence * p,
                     _ => FILL_PENALTY,
                 };
-                (best[t] - fill - lead).max(row[blank] - FILL_BLANK)
+                (best[t] - fill - lead).max(blank_v - FILL_BLANK)
             }
             Emit::Hum => {
-                let heard = row[blank].max(best[t]);
+                let heard = blank_v.max(best[t]);
                 match voiced.map(|v| v.get(t).copied().unwrap_or(false)) {
                     Some(true) => heard + HUM_BONUS,
-                    Some(false) => row[blank] - HUM_SILENT,
+                    Some(false) => blank_v - HUM_SILENT,
                     None => heard,
                 }
             }
@@ -568,7 +599,9 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
         if !st.alts.is_empty() {
             let row = em.row(t);
             for &a in &st.alts {
-                v = v.max(row[a] - costs.vowels);
+                if let Some(&alt) = row.get(a) {
+                    v = v.max(alt - costs.vowels);
+                }
             }
         }
         let quiet = quiet[t];
@@ -592,7 +625,6 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
             Stay::Words | Stay::Comma => 0.0,
         }
     };
-    const NEG: f32 = -1e30;
     let mut dp = vec![NEG; s_len];
     let mut next = vec![NEG; s_len];
     let mut back = vec![0u8; t_len * s_len];
@@ -667,6 +699,9 @@ pub fn align_path(em: &Emissions, path: &Path, voice: Option<Voice<'_>>) -> Opti
 /// The letters the model hears on its own (best letter of each frame,
 /// repeats collapsed, blanks and `skip` left out).
 pub fn heard_letters(em: &Emissions, skip: Option<i32>) -> Vec<i32> {
+    if em.vocab == 0 || em.blank >= em.vocab {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut prev = usize::MAX;
     for t in 0..em.frames() {
@@ -947,5 +982,41 @@ mod tests {
             let sum: f32 = row.iter().map(|v| v.exp()).sum();
             assert!((sum - 1.0).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn out_of_bounds_tokens_and_invalid_fps_do_not_panic() {
+        let e = em(&[0, 1, 2, 3, 0], 0.9);
+        assert!(force_align(&e, &[1, 99]).is_none());
+        assert!(force_align(&e, &[-2]).is_none());
+
+        let mut p = path(&[Tok::Letter(1), Tok::Letter(99)]);
+        assert!(align_path(&e, &p, None).is_none());
+        p = path(&[Tok::Letter(-2)]);
+        assert!(align_path(&e, &p, None).is_none());
+
+        // Out-of-bounds similar vowel id is ignored rather than panicking.
+        let mut p_sim = path(&[Tok::Letter(1)]);
+        p_sim.similar = vec![(1, 99), (1, -5)];
+        p_sim.costs.vowels = 0.5;
+        assert!(align_path(&e, &p_sim, None).is_some());
+
+        let mut bad_blank = e.clone();
+        bad_blank.blank = bad_blank.vocab;
+        assert!(force_align(&bad_blank, &[1]).is_none());
+        assert!(align_path(&bad_blank, &path(&[Tok::Letter(1)]), None).is_none());
+        assert!(heard_letters(&bad_blank, None).is_empty());
+
+        for bad_fps in [0.0, -50.0, f32::NAN, f32::INFINITY] {
+            let mut bad = e.clone();
+            bad.fps = bad_fps;
+            assert_eq!(bad.secs(10), 0.0);
+            assert_eq!(bad.slice(0.0, 1.0).0.frames(), 0);
+            assert_eq!(bad.at_rate(50.0).frames(), bad.frames());
+            assert!(align_path(&bad, &path(&[Tok::Letter(1)]), None).is_none());
+        }
+
+        let mut empty = Vec::new();
+        Emissions::log_softmax(&mut empty, 0);
     }
 }

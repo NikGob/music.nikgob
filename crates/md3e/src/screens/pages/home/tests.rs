@@ -345,6 +345,7 @@ fn the_mixes_are_one_row() {
         id: nikgob_view::LIKED_PLAYLIST,
         name: "Любимые".into(),
         cover: None,
+        covers: Vec::new(),
         track_count: n,
         pinned: false,
         cover_mode: Default::default(),

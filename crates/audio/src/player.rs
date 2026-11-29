@@ -23,7 +23,7 @@ use crate::eq::{EQ_BANDS, EQ_MAX_DB, eq_preamp_db};
 use crate::offline::{OfflineDevice, OfflineOptions};
 use crate::pipeline::{DecCmd, DecEvent, Decoder};
 use crate::render::{CbEvent, Mark, Renderer};
-use crate::shared::{LogLimiter, ManualClock, PlayClock, Shared, volume_curve};
+use crate::shared::{LogLimiter, MAX_VOLUME, ManualClock, PlayClock, Shared, player_volume_gain};
 use crate::tap::VisualizerTap;
 use crate::types::{Event, ItemFx, ItemSource, PlayItem, SpawnError};
 
@@ -108,7 +108,12 @@ enum Command {
         gen_id: u64,
         woke: Vec<Arc<Slot>>,
     },
-    SetFx { id: u64, fx: ItemFx, gen_id: u64 },
+    SetFx {
+        id: u64,
+        fx: ItemFx,
+        gen_id: u64,
+        woke: Vec<Arc<Slot>>,
+    },
     SetGain { id: u64, gain_db: f32 },
 }
 
@@ -338,6 +343,7 @@ impl Player {
     /// seek); [`position`](Self::position) does not jump, since it is on
     /// the item's own timeline.
     pub fn set_fx(&self, id: u64, fx: ItemFx) {
+        let mut slots = self.inner.slots.lock();
         let gen_id = self.next_gen();
         let now = position_of(&self.inner.sh, &self.inner.clock, &self.inner.pending);
         // A play or a seek still on its way keeps answering for the
@@ -353,14 +359,21 @@ impl Player {
             && let Some((current, pos)) = now
             && current == id
         {
-
             self.set_pending(Some(PendingPos {
                 gen_id,
                 id,
                 pos_ns: u64::try_from(pos.as_nanos()).unwrap_or(u64::MAX),
             }));
         }
-        self.send(Command::SetFx { id, fx, gen_id });
+        // Interrupt stalled stream reads just like `seek`: the decoder ends
+        // the interruption when it takes the command.
+        let woke = slots.interrupt();
+        self.send(Command::SetFx {
+            id,
+            fx,
+            gen_id,
+            woke,
+        });
     }
 
     /// Changes the loudness correction of item `id` (the playing one, the
@@ -399,11 +412,11 @@ impl Player {
         sh.eq_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Sets the volume, 0.0 to 1.0, on a perceptual (cubic) curve. Takes
-    /// effect within a few milliseconds without zipper noise.
+    /// Sets the volume, 0.0 to 1.0 (or up to [`MAX_VOLUME`] when boost is enabled),
+    /// on a perceptual curve. Takes effect within a few milliseconds without zipper noise.
     pub fn set_volume(&self, volume: f32) {
         let v = if volume.is_finite() {
-            volume.clamp(0.0, 1.0)
+            volume.clamp(0.0, MAX_VOLUME)
         } else {
             1.0
         };
@@ -415,7 +428,7 @@ impl Player {
         self.inner
             .sh
             .volume
-            .store(volume_curve(v).to_bits(), Ordering::Relaxed);
+            .store(player_volume_gain(v).to_bits(), Ordering::Relaxed);
     }
 
     /// Fades the sound to `level` (0..1, on the same perceptual curve as
@@ -836,8 +849,18 @@ impl Control {
                 self.idle_pause_at = Some(Instant::now() + IDLE_PAUSE_DELAY);
                 self.emit(Event::Stopped);
             }
-            Command::SetFx { id, fx, gen_id } => {
-                let _ = self.dec_tx.send(DecCmd::SetFx { id, fx, gen_id });
+            Command::SetFx {
+                id,
+                fx,
+                gen_id,
+                woke,
+            } => {
+                let _ = self.dec_tx.send(DecCmd::SetFx {
+                    id,
+                    fx,
+                    gen_id,
+                    woke,
+                });
             }
             Command::SetGain { id, gain_db } => {
                 let _ = self.dec_tx.send(DecCmd::SetGain { id, gain_db });
@@ -1060,6 +1083,178 @@ impl Control {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Seek, SeekFrom};
+    use std::sync::Condvar;
+
+    use super::*;
+    use crate::types::{ByteSource, Interrupter};
+
+    fn silent_wav(secs: u32) -> Vec<u8> {
+        let rate: u32 = 48_000;
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let block_align = channels * (bits / 8);
+        let byte_rate = rate * u32::from(block_align);
+        let data_len = byte_rate * secs;
+        let mut out = Vec::with_capacity(44 + data_len as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data_len).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.resize(44 + data_len as usize, 0);
+        out
+    }
+
+    struct StallState {
+        interrupted: bool,
+        seen_true: bool,
+        seen_false_after_true: bool,
+    }
+
+    struct StallingWav {
+        data: Vec<u8>,
+        pos: usize,
+        stall_after: usize,
+        armed: AtomicBool,
+        entered: Arc<AtomicBool>,
+        gate: Arc<(Mutex<StallState>, Condvar)>,
+    }
+
+    impl Read for StallingWav {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pos >= self.stall_after && self.armed.load(Ordering::Acquire) {
+                self.entered.store(true, Ordering::Release);
+                let (mu, cv) = &*self.gate;
+                let mut st = mu.lock().unwrap_or_else(PoisonError::into_inner);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !st.interrupted {
+                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "test stall timed out"));
+                    };
+                    let (guard, _) = cv.wait_timeout(st, rem).unwrap_or_else(PoisonError::into_inner);
+                    st = guard;
+                }
+                self.armed.store(false, Ordering::Release);
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "interrupted"));
+            }
+            let avail = self.data.len().saturating_sub(self.pos);
+            let n = buf.len().min(avail);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for StallingWav {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let next = match pos {
+                SeekFrom::Start(p) => i128::from(p),
+                SeekFrom::End(d) => i128::from(self.data.len() as u64) + i128::from(d),
+                SeekFrom::Current(d) => i128::from(self.pos as u64) + i128::from(d),
+            };
+            if next < 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "seek before start"));
+            }
+            self.pos = usize::try_from(next).unwrap_or(self.data.len()).min(self.data.len());
+            Ok(self.pos as u64)
+        }
+    }
+
+    impl ByteSource for StallingWav {
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.data.len() as u64)
+        }
+
+        fn format_hint(&self) -> &str {
+            "wav"
+        }
+
+        fn interrupter(&self) -> Option<Interrupter> {
+            let gate = Arc::clone(&self.gate);
+            Some(Arc::new(move |stop| {
+                let (mu, cv) = &*gate;
+                let mut st = mu.lock().unwrap_or_else(PoisonError::into_inner);
+                st.interrupted = stop;
+                if stop {
+                    st.seen_true = true;
+                } else if st.seen_true {
+                    st.seen_false_after_true = true;
+                }
+                cv.notify_all();
+            }))
+        }
+    }
+
+    #[test]
+    fn set_fx_interrupts_stalled_stream_and_ends_interruption() {
+        let (player, events, _dev) = Player::offline(OfflineOptions::default()).unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new((
+            Mutex::new(StallState {
+                interrupted: false,
+                seen_true: false,
+                seen_false_after_true: false,
+            }),
+            Condvar::new(),
+        ));
+        let entered_src = Arc::clone(&entered);
+        let gate_src = Arc::clone(&gate);
+        let src = StallingWav {
+            data: silent_wav(4),
+            pos: 0,
+            stall_after: 64 * 1024,
+            armed: AtomicBool::new(true),
+            entered: entered_src,
+            gate: gate_src,
+        };
+        player.play(PlayItem::stream(1, Box::new(move || Ok(Box::new(src)))));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "decoder did not reach stalled read");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        player.set_fx(
+            1,
+            ItemFx {
+                speed: 1.25,
+                ..ItemFx::default()
+            },
+        );
+
+        let (mu, _) = &*gate;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = mu.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.seen_true && st.seen_false_after_true {
+                break;
+            }
+            drop(st);
+            assert!(Instant::now() < deadline, "set_fx did not interrupt and resume stream");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        for ev in events.try_iter() {
+            assert!(
+                !matches!(ev, Event::Error { .. }),
+                "unexpected error after set_fx interruption: {ev:?}"
+            );
         }
     }
 }

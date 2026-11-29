@@ -20,6 +20,7 @@ pub use toolbar::{ToolbarColor, floating_toolbar};
 
 mod common;
 pub(crate) use common::{paint_image, paint_image_shaped, paint_image_zoomed, paint_shape_avatar, paint_shape_avatar_turned};
+pub(crate) use common::{line as text_line, plain as text_plain};
 
 /// Filtering for photos drawn smaller than their file (covers, avatars):
 /// trilinear mipmaps, so a 1200 px cover at 48 dp does not alias.
@@ -71,3 +72,5 @@ pub mod split_button;
 pub use split_button::{SplitButton, SplitOutput};
 pub mod button_row;
 pub use button_row::{ButtonRow, Member, RowOutput};
+pub mod marquee;
+

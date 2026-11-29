@@ -5,6 +5,7 @@
 //! publisher.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -158,6 +159,7 @@ pub struct PhoneHost {
     /// The active UI context, updated whenever a window / Android surface binds.
     pub window: Arc<Mutex<Option<egui::Context>>>,
     pub covers_cache_dir: PathBuf,
+    offline: Arc<AtomicBool>,
     api: Mutex<Option<nikgob_api::ApiHandle>>,
     mesh: Mutex<Option<nikgob_mesh::MeshHandle>>,
     notice: Arc<NoticeSignal>,
@@ -306,7 +308,8 @@ impl PhoneHost {
             None
         };
 
-        let notice_thread = spawn_notice_watcher(runtime.handle(), Arc::clone(&notice));
+        let offline = Arc::new(AtomicBool::new(cfg.offline));
+        let notice_thread = spawn_notice_watcher(runtime.handle(), Arc::clone(&notice), paths.covers_cache.clone());
 
         Ok(Self {
             runtime,
@@ -315,6 +318,7 @@ impl PhoneHost {
             analyzer: links.map(|l| l.analyzer),
             window,
             covers_cache_dir: paths.covers_cache,
+            offline,
             api: Mutex::new(api),
             mesh: Mutex::new(mesh),
             notice,
@@ -328,7 +332,10 @@ impl PhoneHost {
     pub fn install_ui(&self, ctx: &egui::Context) {
         crate::fonts::install(ctx);
         nikgob_md3e::icons::install(ctx);
+        nikgob_md3e::covers::install(ctx);
+        nikgob_md3e::covers::set_budget(ctx, cover_texture_budget());
         let w = Arc::clone(&self.window);
+        let n = Arc::clone(&self.notice);
         crate::web_images::WebImages::install(
             ctx,
             self.covers_cache_dir.clone(),
@@ -337,6 +344,8 @@ impl PhoneHost {
                     c.request_repaint();
                 }
             }),
+            Arc::clone(&self.offline),
+            Some(Arc::new(move || n.bump())),
         );
         nikgob_md3e::Theme::new(nikgob_md3e::ColorScheme::baseline(true), true).install(ctx);
         *self.window.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx.clone());
@@ -346,6 +355,20 @@ impl PhoneHost {
     /// playback stays alive.
     pub fn detach_ui(&self) {
         *self.window.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Updates platform internet connectivity state: stops web-cover HTTP
+    /// fetches while offline, informs the runtime, and wakes the UI/media
+    /// notice publisher when connectivity returns.
+    pub fn set_network_online(&self, online: bool) {
+        let was_offline = self.offline.swap(!online, Ordering::AcqRel);
+        self.runtime.send(Command::SetNetworkOnline(online));
+        if was_offline && online {
+            if let Some(c) = self.window.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                c.request_repaint();
+            }
+            self.notice.republish();
+        }
     }
 
     /// Registers an interactive sign-in window handler (for example Android's
@@ -400,11 +423,12 @@ impl PhoneHost {
 fn spawn_notice_watcher(
     handle: RuntimeHandle,
     signal: Arc<NoticeSignal>,
+    covers_cache_dir: PathBuf,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("mobile-media-notice".into())
         .spawn(move || {
-            let mut tracker = NoticeTracker::default();
+            let mut tracker = NoticeTracker::with_covers_cache_dir(covers_cache_dir);
             let mut seen_seq = 0u64;
             loop {
                 let (sink, force) = {
@@ -436,6 +460,37 @@ fn spawn_notice_watcher(
         .ok()
 }
 
+fn cover_texture_budget() -> usize {
+    cover_texture_budget_for_ram(total_ram_bytes())
+}
+
+fn cover_texture_budget_for_ram(ram_bytes: u64) -> usize {
+    const GIB: u64 = 1u64 << 30;
+    if ram_bytes >= 7 * GIB {
+        320 << 20
+    } else if ram_bytes >= 5 * GIB {
+        224 << 20
+    } else if ram_bytes >= 3 * GIB {
+        128 << 20
+    } else {
+        96 << 20
+    }
+}
+
+fn total_ram_bytes() -> u64 {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:")
+                && let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok())
+            {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    4u64 << 30
+}
+
 fn read_prefs(path: &Path) -> Prefs {
     let Ok(bytes) = std::fs::read(path) else { return Prefs::first_start() };
     serde_json::from_slice::<serde_json::Value>(&bytes)
@@ -459,6 +514,8 @@ fn import_setup(
         paths.data.join("Trash"),
     );
     cfg.masters_dir = prefs.masters_dir.clone();
+    cfg.opus_bitrate_kbps = prefs.opus_bitrate;
+    cfg.skip_masters = prefs.phone_opus_only;
     cfg.fetch_lyrics = !offline;
     cfg.fetch_cover_online = !offline;
     nikgob_runtime::ImportSetup {
@@ -488,4 +545,18 @@ pub fn real_streams(data: &Path) -> Vec<Arc<dyn StreamService>> {
         Err(e) => log::error!("Deezer did not start: {e}"),
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cover_texture_budget_for_ram;
+
+    #[test]
+    fn cover_texture_budget_scales_with_device_ram() {
+        const GIB: u64 = 1u64 << 30;
+        assert_eq!(cover_texture_budget_for_ram(2 * GIB), 96 << 20);
+        assert_eq!(cover_texture_budget_for_ram(4 * GIB), 128 << 20);
+        assert_eq!(cover_texture_budget_for_ram(6 * GIB), 224 << 20);
+        assert_eq!(cover_texture_budget_for_ram(8 * GIB), 320 << 20);
+    }
 }

@@ -139,7 +139,7 @@ impl Dialog {
         }
         let screen = ctx.content_rect();
 
-        let scrim = common::scrim(ctx, self.id.with("scrim"), pres.alpha());
+        let scrim = scrim(ctx, self.id.with("scrim"), pres.alpha());
         if was_open && self.dismissible {
             let esc = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             if scrim.clicked() || esc {
@@ -148,85 +148,111 @@ impl Dialog {
         }
 
         let width = (screen.width() - 48.0).clamp(MIN_WIDTH, self.max_width);
+        // Glass: the frame only lays out; a glass panel goes under it, with
+        // the sheet's rounder corner.
+        let glass = theme.glass.is_some();
+        let radius = if glass { crate::glass::SHEET_RADIUS } else { 28.0 };
         let frame = Frame {
             inner_margin: Margin::same(24),
             outer_margin: Margin::ZERO,
-            corner_radius: egui::CornerRadius::same(28),
-            shadow: Elevation::Level3.shadow(),
-            fill: s.surface_container_high,
+            corner_radius: egui::CornerRadius::same(radius as u8),
+            shadow: if glass { egui::Shadow::NONE } else { Elevation::Level3.shadow() },
+            fill: if glass { egui::Color32::TRANSPARENT } else { s.surface_container_high },
             stroke: Stroke::NONE,
         };
         let centered = self.icon.is_some();
+        // On glass the labels are the glass's own monochrome ones: razor
+        // sharp in Light and Dark, in either glass style.
+        let ink = if glass { crate::glass::label(&theme) } else { s.on_surface };
+        let ink_variant = if glass { crate::glass::label_variant(&theme) } else { s.on_surface_variant };
         let alpha = pres.alpha();
+        let ime = crate::ime_bottom(ctx);
+        let center = egui::pos2(screen.center().x, screen.top() + (screen.height() - ime).max(200.0) * 0.5);
         let mut clicked = None;
         let actions = self.actions;
         let area = Area::new(self.id.with("dialog"))
             .fade_in(false)
             .order(Order::Tooltip)
-            .fixed_pos(screen.center())
+            .fixed_pos(center)
             .pivot(Align2::CENTER_CENTER)
             .constrain(false)
             .interactable(true)
             .show(ctx, |ui| {
                 ui.set_opacity(alpha);
-                frame.show(ui, |ui| {
-                    ui.set_width(width - 48.0);
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let header = if centered {
-                        Layout::top_down(Align::Center)
-                    } else {
-                        Layout::top_down(Align::Min)
-                    };
-                    ui.with_layout(header, |ui| {
-                        if let Some(icon) = self.icon {
-                            ui.add(icon.widget(false, s.secondary, 24.0));
-                            ui.add_space(16.0);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                TypeRole::HeadlineSmall
-                                    .style()
-                                    .rich_para(&self.headline, s.on_surface),
-                            )
-                            .wrap(),
-                        );
-                        if let Some(text) = &self.supporting {
-                            ui.add_space(16.0);
+                let under = glass.then(|| ui.painter().add(egui::Shape::Noop));
+                let shown = frame.show(ui, |ui| {
+                    let body = |ui: &mut Ui| {
+                        ui.set_width(width - 48.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let header = if centered {
+                            Layout::top_down(Align::Center)
+                        } else {
+                            Layout::top_down(Align::Min)
+                        };
+                        ui.with_layout(header, |ui| {
+                            if let Some(icon) = self.icon {
+                                ui.add(icon.widget(false, if glass { ink_variant } else { s.secondary }, 24.0));
+                                ui.add_space(16.0);
+                            }
                             ui.add(
                                 egui::Label::new(
-                                    TypeRole::BodyMedium
+                                    TypeRole::HeadlineSmall
                                         .style()
-                                        .rich_para(text, s.on_surface_variant),
+                                        .rich_para(&self.headline, ink),
                                 )
                                 .wrap(),
                             );
-                        }
-                    });
-                    content(ui);
-                    if !actions.is_empty() {
-                        ui.add_space(24.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            for (i, a) in actions.iter().enumerate().rev() {
-                                let r = ui.add(
-                                    Button::new(&a.label)
-                                        .style(Style::Text)
-                                        .size(Size::S)
-                                        .enabled(a.enabled)
-                                        .id_salt(("dialog-action", i)),
+                            if let Some(text) = &self.supporting {
+                                ui.add_space(16.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        TypeRole::BodyMedium
+                                            .style()
+                                            .rich_para(text, ink_variant),
+                                    )
+                                    .wrap(),
                                 );
-                                if r.clicked() && a.enabled {
-                                    clicked = Some(i);
-                                }
                             }
                         });
+                        content(ui);
+                        if !actions.is_empty() {
+                            ui.add_space(24.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                for (i, a) in actions.iter().enumerate().rev() {
+                                    let r = ui.add(
+                                        Button::new(&a.label)
+                                            .style(Style::Text)
+                                            .size(Size::S)
+                                            .enabled(a.enabled)
+                                            .id_salt(("dialog-action", i)),
+                                    );
+                                    if r.clicked() && a.enabled {
+                                        clicked = Some(i);
+                                    }
+                                }
+                            });
+                        }
+                    };
+                    if glass {
+                        crate::glass::with_glass_scope(ctx, || body(ui));
+                    } else {
+                        body(ui);
                     }
                 });
+                // It materializes with the dialog rather than fading in.
+                if let Some(at) = under {
+                    crate::glass::Glass::new(shown.response.rect)
+                        .squircle(radius)
+                        .large(true)
+                        .materialize(alpha)
+                        .paint_at(ui.painter(), at);
+                }
             });
         common::layer_scale(
             ctx,
             area.response.layer_id,
-            screen.center(),
+            center,
             0.85 + 0.15 * pres.spatial,
         );
 
@@ -319,7 +345,10 @@ impl TextInputDialog {
         open: &mut bool,
         text: &mut String,
     ) -> Option<TextInputResult> {
-        let s = Theme::get(ctx).scheme;
+        let theme = Theme::get(ctx);
+        let s = theme.scheme;
+        // The field's notch cuts its outline in the colour under it.
+        let field_bg = if theme.glass.is_some() { crate::glass::tone(&theme) } else { s.surface_container_high };
         let focus_key = self.id.with("focused");
         let first_frame = *open && !ctx.data(|d| d.get_temp::<bool>(focus_key)).unwrap_or(false);
         if *open {
@@ -353,7 +382,7 @@ impl TextInputDialog {
             ui.add_space(24.0);
             let mut field = TextField::new(text, label)
                 .outlined()
-                .background(s.surface_container_high)
+                .background(field_bg)
                 .error_opt(message)
                 .request_focus(first_frame)
                 .id_salt("text-input");
@@ -373,4 +402,27 @@ impl TextInputDialog {
             None => None,
         }
     }
+}
+
+/// A full-window scrim at `alpha`, like [`common::scrim`], but airy in
+/// Light Liquid Glass: a soft white veil, so the frosted glass panel
+/// stays luminous instead of under a heavy black fog.
+pub(crate) fn scrim(ctx: &Context, id: Id, alpha: f32) -> egui::Response {
+    let theme = Theme::get(ctx);
+    let a = alpha.clamp(0.0, 1.0);
+    let color = crate::glass::surface::scrim(&theme, a)
+        .unwrap_or_else(|| theme.scheme.scrim_overlay().gamma_multiply(a));
+    let screen = ctx.content_rect();
+    Area::new(id)
+        .fade_in(false)
+        .order(Order::Foreground)
+        .fixed_pos(screen.min)
+        .constrain(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(rect, 0.0, color);
+            resp
+        })
+        .inner
 }

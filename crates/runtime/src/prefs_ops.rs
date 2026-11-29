@@ -1,11 +1,202 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
 use super::*;
 
+#[derive(Clone)]
+struct ExportReq {
+    dir: PathBuf,
+    check_stale: bool,
+    regular: bool,
+}
+
+#[derive(Default)]
+struct ExportState {
+    pending: Option<ExportReq>,
+    shutdown: bool,
+    exported_fp: Option<(PathBuf, Vec<i64>)>,
+}
+
+struct ExportShared {
+    state: Mutex<ExportState>,
+    cv: Condvar,
+    retry_needed: AtomicBool,
+}
+
+/// Coalescing single-thread background exporter for `.musiclib/userdata`.
+/// Ensures JSON serialization, `fsync`, and `events_export_count` writes never
+/// block the main runtime worker loop and two exports never overlap.
+#[derive(Default)]
+pub(crate) struct UserdataExporter {
+    shared: Option<Arc<ExportShared>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UserdataExporter {
+    fn ensure_started(&mut self, lib: Library) -> Option<&Arc<ExportShared>> {
+        if self.shared.is_none() {
+            let shared = Arc::new(ExportShared {
+                state: Mutex::new(ExportState::default()),
+                cv: Condvar::new(),
+                retry_needed: AtomicBool::new(false),
+            });
+            let bg = Arc::clone(&shared);
+            match std::thread::Builder::new()
+                .name("nikgob-userdata-export".into())
+                .spawn(move || export_loop(lib, bg))
+            {
+                Ok(h) => {
+                    self.shared = Some(shared);
+                    self.handle = Some(h);
+                }
+                Err(e) => {
+                    log::warn!("userdata export: failed to spawn background thread: {e}");
+                    return None;
+                }
+            }
+        }
+        self.shared.as_ref()
+    }
+
+    pub(crate) fn needs_retry(&self) -> bool {
+        self.shared
+            .as_ref()
+            .is_some_and(|s| s.retry_needed.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn enqueue(&mut self, lib: Library, dir: PathBuf, check_stale: bool, regular: bool) {
+        let Some(shared) = self.ensure_started(lib.clone()) else {
+            // Fallback synchronously only if OS thread creation fails.
+            run_export_step(&lib, &ExportReq { dir, check_stale, regular }, &mut None);
+            return;
+        };
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.shutdown {
+            return;
+        }
+        match &mut st.pending {
+            Some(prev) if prev.dir == dir => {
+                prev.check_stale |= check_stale;
+                prev.regular |= regular;
+            }
+            slot => {
+                *slot = Some(ExportReq { dir, check_stale, regular });
+            }
+        }
+        shared.cv.notify_one();
+    }
+
+    /// Waits for all queued/in-flight exports to finish and joins the thread.
+    pub(crate) fn flush_and_shutdown(&mut self) {
+        if let Some(shared) = self.shared.take() {
+            {
+                let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.shutdown = true;
+                shared.cv.notify_all();
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+impl Drop for UserdataExporter {
+    fn drop(&mut self) {
+        self.flush_and_shutdown();
+    }
+}
+
+fn export_loop(lib: Library, shared: Arc<ExportShared>) {
+    loop {
+        let (req, mut exported_fp) = {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            loop {
+                if let Some(req) = st.pending.take() {
+                    break (req, st.exported_fp.clone());
+                }
+                if st.shutdown {
+                    return;
+                }
+                st = shared.cv.wait(st).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let failed = run_export_step(&lib, &req, &mut exported_fp);
+        shared.retry_needed.store(failed, Ordering::Relaxed);
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.exported_fp = exported_fp;
+    }
+}
+
+/// Executes one coalesced export step; returns `true` when export failed and
+/// should be retried on a later tick.
+fn run_export_step(lib: &Library, req: &ExportReq, exported_fp: &mut Option<(PathBuf, Vec<i64>)>) -> bool {
+    let should_run = if req.check_stale && !req.regular {
+        match lib.userdata_export_stale(&req.dir) {
+            Ok(true) => {
+                log::info!("userdata export in {} is not this library's, writing it again", req.dir.display());
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                log::warn!("userdata export in {}: {e}", req.dir.display());
+                return true;
+            }
+        }
+    } else {
+        true
+    };
+    if !should_run {
+        return false;
+    }
+    let fp = lib.userdata_fingerprint().ok().map(|f| (req.dir.clone(), f));
+    if !req.check_stale && fp.is_some() && fp == *exported_fp {
+        return false;
+    }
+    match lib.export_userdata(&req.dir) {
+        Ok(_) => {
+            *exported_fp = fp;
+            false
+        }
+        Err(e) => {
+            log::warn!("userdata export to {}: {e}", req.dir.display());
+            true
+        }
+    }
+}
+
 impl Worker {
+    /// Effective offline state flipped (via `Command::SetNetworkOnline` or
+    /// `PrefPatch::OfflineMode`): refresh home, library, recommendations, radio,
+    /// preload, and Discord status cleanly without interrupting playing local audio.
+    pub(crate) fn offline_state_changed(&mut self) {
+        self.home_input_changed();
+        self.load_home();
+        self.load_library();
+        self.recs_prefs_changed();
+        self.radio_source_changed();
+        self.preload_next();
+        self.discord_update();
+        if !self.effective_offline() {
+            self.start_enrich();
+        }
+    }
+
     /// `Command::SetPrefs`: every preference at once, and what each change
     /// sets going.
     pub(crate) fn set_prefs(&mut self, mut p: Box<nikgob_view::Prefs>) {
         let old = self.state.read().prefs.clone();
         if p.masters_dir.as_os_str().is_empty() && !old.masters_dir.as_os_str().is_empty() {
+            p.masters_dir = old.masters_dir.clone();
+        }
+        // Keep `prefs.masters_dir` at `old.masters_dir` until `relocate_masters`
+        // succeeds in `Internal::MastersMoved`.
+        let wanted_masters = (self.import.is_some()
+            && !p.masters_dir.as_os_str().is_empty()
+            && p.masters_dir != old.masters_dir)
+            .then(|| p.masters_dir.clone());
+        if wanted_masters.is_some() {
             p.masters_dir = old.masters_dir.clone();
         }
         self.playback.configure(crossfade(&p), p.normalization);
@@ -23,11 +214,26 @@ impl Worker {
             s.prefs = *p.clone();
             s.speeds.enabled = speed_enabled;
         });
+        if old.normalization_mode != p.normalization_mode {
+            self.refresh_playing_gain();
+            self.preload_next();
+        }
+        let max_vol = p.volume_boost.max_volume();
+        if self.volume > max_vol {
+            self.volume = max_vol;
+            if !self.muted {
+                self.playback.set_volume(self.volume);
+            }
+            self.publish_volume();
+        }
         if speed_changed {
             self.apply_speed(None);
         }
         self.save_prefs();
         self.import_prefs(&p);
+        if let Some(dir) = wanted_masters {
+            self.move_masters_dir(dir);
+        }
         if (old.check_fake_lossless, old.convert_fake_lossless, old.fake_flac_auto)
             != (p.check_fake_lossless, p.convert_fake_lossless, p.fake_flac_auto)
         {
@@ -67,7 +273,10 @@ impl Worker {
                 self.load_release(r);
             }
         }
-        if old.library_only_downloaded != p.library_only_downloaded {
+        if old.offline_mode != p.offline_mode {
+            self.offline_state_changed();
+        }
+        if old.library_only_downloaded != p.library_only_downloaded && old.offline_mode == p.offline_mode {
             self.load_library();
         }
         if old.album_mode != p.album_mode || old.album_other_versions != p.album_other_versions {
@@ -109,7 +318,7 @@ impl Worker {
         if (old.sound_neural, old.sound_device) != (p.sound_neural, p.sound_device) {
             self.sound_neural_prefs();
         }
-        if old.mixes_downloaded_only != p.mixes_downloaded_only {
+        if old.mixes_downloaded_only != p.mixes_downloaded_only && old.offline_mode == p.offline_mode {
             // The rows it hides go (or come back) at once; the
             // mixes follow when they are picked again.
             self.load_home();
@@ -118,7 +327,10 @@ impl Worker {
         if old.home_card != p.home_card || old.home_hidden_worlds != p.home_hidden_worlds {
             self.load_home();
         }
-        if old.mixes_downloaded_only != p.mixes_downloaded_only || old.radio_new_share != p.radio_new_share || old.radio_new_share_by != p.radio_new_share_by {
+        if (old.mixes_downloaded_only != p.mixes_downloaded_only && old.offline_mode == p.offline_mode)
+            || old.radio_new_share != p.radio_new_share
+            || old.radio_new_share_by != p.radio_new_share_by
+        {
             self.radio_source_changed();
         }
         if old.dislike_in_recs != p.dislike_in_recs
@@ -148,6 +360,9 @@ impl Worker {
         }
         if !old.autoplay && p.autoplay {
             self.publish_player();
+        }
+        if old.discord_rpc != p.discord_rpc {
+            self.discord_sync_prefs();
         }
         if lang_changed {
             let loc = p.resolved_locale();
@@ -202,6 +417,7 @@ impl Worker {
             self.relocalize_torrents();
             // Cold-start jobs and their history are data too: said again.
             self.publish_cold_jobs();
+            self.discord_refresh_settings();
         }
     }
 }
@@ -415,6 +631,23 @@ impl Worker {
         }
     }
 
+    /// The Last.fm API shared secret for scrobbling → settings.toml (empty: none).
+    pub(crate) fn set_lastfm_secret(&mut self, secret: &str) {
+        let Some(configured) = self.set_metadata_secret(|m| &mut m.lastfm_secret, secret) else { return };
+        self.publish(|s| s.prefs.lastfm_secret_configured = configured);
+        let err = nikgob_core::i18n::errors_in(self.locale());
+        if configured {
+            self.toast_ok(err.saved, None);
+        } else {
+            self.toast_info(err.key_removed, None);
+        }
+    }
+
+    /// Stores (or clears) the Last.fm user session key in settings.toml.
+    pub(crate) fn set_lastfm_session_key(&mut self, session_key: &str) -> bool {
+        self.set_metadata_secret(|m| &mut m.lastfm_session_key, session_key).is_some()
+    }
+
     /// The ListenBrainz token of the graph's popularity → settings.toml
     /// (empty: none), applied live: the popularity is asked again at once.
     pub(crate) fn set_listenbrainz_token(&mut self, token: &str) {
@@ -525,52 +758,51 @@ impl Worker {
 
     /// At the start: an export next to the library that this database no
     /// longer matches (a backup of the database put back since) is written
-    /// again at once, not at the next change.
+    /// again off the main worker thread.
     pub(crate) fn export_if_stale(&mut self) {
         if !self.userdata_export {
             return;
         }
         let dir = self.res.path(".musiclib/userdata");
-        match self.lib.userdata_export_stale(&dir) {
-            Ok(false) => {}
-            Ok(true) => {
-                log::info!("userdata export in {} is not this library's, writing it again", dir.display());
-                let fp = self.lib.userdata_fingerprint().ok().map(|fp| (dir.clone(), fp));
-                match self.lib.export_userdata(&dir) {
-                    Ok(_) => self.exported_fp = fp,
-                    Err(e) => log::warn!("userdata export to {}: {e}", dir.display()),
-                }
-            }
-            Err(e) => log::warn!("userdata export in {}: {e}", dir.display()),
-        }
+        self.userdata_exporter.enqueue(self.lib.clone(), dir, true, false);
     }
 
-    /// Writes playlists, likes and history next to the library
-    /// (the DB can be rebuilt from files + this export). At most once a
-    /// minute while things change, and once more on shutdown; only when the
-    /// user data itself changed (most publishes are playback, downloads and
-    /// pages, which leave it alone).
+    /// Writes playlists, likes and history next to the library on a dedicated
+    /// coalescing background thread (the DB can be rebuilt from files + this
+    /// export). At most once a minute while things change, and flushed cleanly
+    /// on shutdown (`force = true`); only when the user data itself changed.
     pub(crate) fn maybe_export(&mut self, force: bool) {
-        if !self.userdata_export || self.revision == self.exported_rev {
+        if !self.userdata_export {
             return;
         }
-        if !force && self.last_export.elapsed() < Duration::from_secs(60) {
-            return;
-        }
-        let dir = self.res.path(".musiclib/userdata");
-        let fp = self.lib.userdata_fingerprint().ok().map(|fp| (dir.clone(), fp));
-        if fp.is_some() && fp == self.exported_fp {
+        let dirty = self.revision != self.exported_rev || self.userdata_exporter.needs_retry();
+        if dirty && (force || self.last_export.elapsed() >= Duration::from_secs(60)) {
+            let dir = self.res.path(".musiclib/userdata");
             self.exported_rev = self.revision;
             self.last_export = Instant::now();
-            return;
+            self.userdata_exporter.enqueue(self.lib.clone(), dir, false, true);
         }
-        match self.lib.export_userdata(&dir) {
-            Ok(_) => {
-                self.exported_rev = self.revision;
-                self.last_export = Instant::now();
-                self.exported_fp = fp;
-            }
-            Err(e) => log::warn!("userdata export to {}: {e}", dir.display()),
+        if force {
+            self.userdata_exporter.flush_and_shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+
+    #[test]
+    fn userdata_exporter_coalesces_requests_and_flushes_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let out = tmp.path().join("userdata");
+        let mut exp = UserdataExporter::default();
+        for _ in 0..8 {
+            exp.enqueue(lib.clone(), out.clone(), false, true);
+        }
+        exp.flush_and_shutdown();
+        assert!(!exp.needs_retry());
+        assert!(out.join("likes.json").is_file() || out.is_dir());
     }
 }

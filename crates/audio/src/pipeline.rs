@@ -91,10 +91,13 @@ pub(crate) enum DecCmd {
         gen_id: u64,
     },
     /// New speed, tone and reverb for item `id` (playing or prepared).
+    /// `woke`: the items interrupted so the change is not stuck behind a
+    /// stalled stream read (see [`crate::cancel`]).
     SetFx {
         id: u64,
         fx: ItemFx,
         gen_id: u64,
+        woke: Vec<Arc<Slot>>,
     },
     /// A new loudness correction for item `id` (playing, prepared or
     /// opening).
@@ -1017,7 +1020,17 @@ impl Decoder {
                 self.xfade = None;
                 self.push_flush(gen_id, None);
             }
-            DecCmd::SetFx { id, fx, gen_id } => self.set_fx(id, fx, gen_id),
+            DecCmd::SetFx {
+                id,
+                fx,
+                gen_id,
+                woke,
+            } => {
+                for s in &woke {
+                    s.end_interrupt();
+                }
+                self.set_fx(id, fx, gen_id);
+            }
             DecCmd::SetGain { id, gain_db } => self.set_gain(id, gain_db),
             DecCmd::Opened { token, result } => {
                 if let Some(i) = self.released.iter().position(|t| *t == token) {

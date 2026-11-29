@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::{Align, Color32, Galley, Pos2, Ui, text::TextWrapping};
+use egui::{Align, Color32, Galley, Id, Pos2, Ui, text::TextWrapping};
 use nikgob_core::i18n::{Locale, locale, mobile::fmt_total_in, tracks_count_in};
 use nikgob_md3e::TypeStyle;
 
@@ -11,7 +11,7 @@ use nikgob_md3e::TypeStyle;
 pub fn line(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32) -> Arc<Galley> {
     let mut job = style.job(text, color);
     job.wrap = TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    ui.painter().layout_job(job)
+    nikgob_md3e::typography::layout(ui.painter(), job)
 }
 
 /// Paints `text` on one line with its top left at `at`; returns its width.
@@ -22,20 +22,54 @@ pub fn paint_line(ui: &Ui, at: Pos2, text: impl Into<String>, style: TypeStyle, 
     w
 }
 
+/// Horizontal scroll offset for a marquee line overflowing its viewport by `overflow` dp.
+/// Holds at the start, glides smoothly to the end, holds briefly, then glides back to 0.
+#[cfg(test)]
+pub fn marquee_offset(elapsed: f64, overflow: f32) -> f32 {
+    nikgob_md3e::components::marquee::offset(elapsed, overflow)
+}
+
+/// Paints `text` on one line inside `max_w`; when wider than `max_w` (and
+/// reduced motion is off), smoothly scrolls it horizontally with soft alpha
+/// fade at any clipped edge. Returns the painted visible width (capped at `max_w`).
+#[allow(dead_code)]
+pub fn paint_marquee(
+    ui: &Ui,
+    at: Pos2,
+    id: Id,
+    text: impl Into<String>,
+    style: TypeStyle,
+    color: Color32,
+    max_w: f32,
+) -> f32 {
+    nikgob_md3e::components::marquee::paint(ui, at, id, text, style, color, max_w)
+}
+
+/// Like [`paint_marquee`], with an explicit horizontal clip range `(left, right)`
+/// so sliding strips (such as the mini-player during a swipe) smoothly fade text
+/// at the strip boundaries without shifting or reflowing `max_w`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn paint_marquee_clipped(
+    ui: &Ui,
+    at: Pos2,
+    id: Id,
+    text: impl Into<String>,
+    style: TypeStyle,
+    color: Color32,
+    max_w: f32,
+    clip_x: (f32, f32),
+) -> f32 {
+    nikgob_md3e::components::marquee::paint_clipped(ui, at, id, text, style, color, max_w, Some(clip_x))
+}
+
+
 /// `text` in at most `rows` lines centred on x = 0 (paint it at the
 /// centre's x), cut with «…».
 pub fn centred(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32, rows: usize) -> Arc<Galley> {
     let mut job = egui::text::LayoutJob::single_section(text.into(), style.text_format(color));
     job.halign = Align::Center;
     job.wrap = TextWrapping { max_width: max_w.max(1.0), max_rows: rows.max(1), break_anywhere: false, overflow_character: Some('…') };
-    ui.painter().layout_job(job)
-}
-
-/// `text` in at most `rows` lines from the left, cut with «…».
-pub fn block(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32, rows: usize) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::single_section(text.into(), style.text_format(color));
-    job.wrap = TextWrapping { max_width: max_w.max(1.0), max_rows: rows.max(1), break_anywhere: false, overflow_character: Some('…') };
-    ui.painter().layout_job(job)
+    nikgob_md3e::typography::layout(ui.painter(), job)
 }
 
 /// «3:42», «1:02:05».
@@ -91,5 +125,17 @@ mod tests {
         assert_eq!(tracks(14), "14 треков");
         assert_eq!(initials("Massive Attack"), "MA");
         assert_eq!(initials("земфира"), "З");
+    }
+
+    #[test]
+    fn marquee_holds_scrolls_and_wraps_back() {
+        assert_eq!(marquee_offset(0.0, 80.0), 0.0);
+        assert_eq!(marquee_offset(1.0, 80.0), 0.0);
+        assert_eq!(marquee_offset(10.0, 0.0), 0.0);
+        let mid = marquee_offset(2.6, 100.0);
+        assert!(mid > 10.0 && mid < 100.0, "mid={mid}");
+        assert_eq!(marquee_offset(5.0, 100.0), 100.0);
+        let back = marquee_offset(6.4, 100.0);
+        assert!(back < 100.0, "back={back}");
     }
 }

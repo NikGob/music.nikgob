@@ -5,36 +5,96 @@
 //! «В плейлист» turns the same sheet into the list of playlists, with a new
 //! one at its end.
 
-use egui::{Context, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Area, Context, Id, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{BottomSheet, TextInputDialog, TextInputResult, anim};
+use nikgob_md3e::components::{TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::screens::phone::{self, PhonePages, TrackAct, TrackMenuEntry};
-use nikgob_md3e::{Icon, Theme, TypeRole};
+use nikgob_md3e::tokens::Elevation;
+use nikgob_md3e::{Icon, Theme, TypeRole, lerp_color};
 use nikgob_core::i18n::{common, mobile, nav};
 use nikgob_view::{Command, LIKED_PLAYLIST, LikeTarget, Route, ShareTarget, TrackRow, ViewState};
 
+use crate::gesture::Sprung;
 use crate::text;
 
-const HEADER_H: f32 = 88.0;
-const TILE_H: f32 = 86.0;
-const ITEM_H: f32 = 56.0;
+const HANDLE_H: f32 = 28.0;
+const HEADER_H: f32 = 84.0;
+const TILE_H: f32 = 82.0;
+const ITEM_H: f32 = 54.0;
+/// Half-height resting stop (shows album cover behind dimmed top) and expanded stop.
+const LOW: f32 = 0.54;
+const HIGH: f32 = 0.90;
 /// The gap between the members of a connected row or a grouped list.
 const JOIN: f32 = 2.0;
-/// Their ends' corners and their inner ones.
+/// Their ends' corners and their inner ones (connected tiles).
 const END: f32 = 28.0;
 const INNER: f32 = 6.0;
+/// Grouped menu section radii and gap between sections.
+const GROUP_END: f32 = 20.0;
+const GROUP_INNER: f32 = 4.0;
+const GROUP_GAP: f32 = 12.0;
 
-#[derive(Default)]
+#[derive(Clone, Copy, Debug)]
+struct SheetDrag {
+    origin: egui::Pos2,
+    from: f32,
+    in_header: bool,
+    active: bool,
+    last_y: f32,
+    last_at: f64,
+    vel_y: f32,
+}
+
 pub struct TrackMenu {
     open: bool,
+    height: Sprung,
+    drag: Option<SheetDrag>,
+    scroll_y: f32,
     track: Option<TrackRow>,
     here: Option<Route>,
+    from_player: bool,
     picker: bool,
     /// «Новый плейлист»: the dialog is up, with what is typed.
     naming: bool,
     name: String,
-    /// The items, made once each time it opens.
-    entries: Option<Vec<TrackMenuEntry>>,
+    /// The grouped items, made once each time it opens.
+    entries: Option<Vec<Vec<TrackMenuEntry>>>,
+}
+
+impl Default for TrackMenu {
+    fn default() -> Self {
+        Self {
+            open: false,
+            height: Sprung::at(0.0),
+            drag: None,
+            scroll_y: 0.0,
+            track: None,
+            here: None,
+            from_player: false,
+            picker: false,
+            naming: false,
+            name: String::new(),
+            entries: None,
+        }
+    }
+}
+
+fn menu_stop(at: f32, v: f32, high: f32) -> f32 {
+    const FLING: f32 = 0.40;
+    const AT_STOP: f32 = 0.04;
+    let low = LOW.min(high);
+    let stops = [0.0, low, high];
+    if v > FLING {
+        stops.into_iter().find(|s| *s > at + AT_STOP).unwrap_or(high)
+    } else if v < -FLING {
+        stops.into_iter().rev().find(|s| *s < at - AT_STOP).unwrap_or(0.0)
+    } else if at < low * 0.68 {
+        0.0
+    } else if (high - low) > 0.08 && at > (low + high) * 0.5 {
+        high
+    } else {
+        low
+    }
 }
 
 impl TrackMenu {
@@ -42,9 +102,18 @@ impl TrackMenu {
     pub fn open(&mut self, track: TrackRow, here: Route) {
         self.track = Some(track);
         self.here = Some(here);
+        self.from_player = false;
         self.open = true;
+        self.drag = None;
+        self.scroll_y = 0.0;
         self.picker = false;
         self.entries = None;
+    }
+
+    /// Opens the menu from the full player (includes Equalizer & Sound settings).
+    pub fn open_from_player(&mut self, track: TrackRow, here: Route) {
+        self.open(track, here);
+        self.from_player = true;
     }
 
     pub fn is_open(&self) -> bool {
@@ -60,6 +129,7 @@ impl TrackMenu {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.drag = None;
         self.naming = false;
     }
 
@@ -84,65 +154,281 @@ impl TrackMenu {
                 self.naming = false;
             }
         }
-        let Some(track) = self.track.clone() else { return None };
+        let now = anim::now(ctx);
+        let theme = Theme::get(ctx);
+        let s = theme.scheme;
+        let spring = theme.motion.default_spatial;
+        let mut track = match self.track.clone() {
+            Some(t) => t,
+            None => return None,
+        };
+        track.liked = live_liked(state, track.id, track.liked);
         let here = self.here.clone().unwrap_or(Route::Home);
-        let entries: Vec<TrackMenuEntry> = match &self.entries {
-            Some(e) => e.clone(),
+        let from_player = self.from_player;
+        let groups: Vec<Vec<TrackMenuEntry>> = match &self.entries {
+            Some(g) => g.clone(),
             None => {
-                let e: Vec<TrackMenuEntry> = shell
-                    .track_menu(ctx, &track, &here, state)
+                let mut g: Vec<Vec<TrackMenuEntry>> = shell
+                    .track_menu_grouped(ctx, &track, &here, state)
                     .into_iter()
-                    .filter(|e| !matches!(e.act, TrackAct::Next | TrackAct::Queue | TrackAct::Playlist | TrackAct::Share))
+                    .map(|group| {
+                        group
+                            .into_iter()
+                            .filter(|e| !matches!(e.act, TrackAct::Next | TrackAct::Queue | TrackAct::Playlist | TrackAct::Share))
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|group| !group.is_empty())
                     .collect();
-                self.entries = Some(e.clone());
-                e
+                if from_player && !g.iter().flatten().any(|x| x.act == TrackAct::Equalizer) {
+                    let label = match state.prefs.resolved_locale() {
+                        nikgob_view::Locale::Ru => "Эквалайзер и звук",
+                        nikgob_view::Locale::En => "Equalizer & sound",
+                    };
+                    let eq = TrackMenuEntry { label: label.to_owned(), icon: Some(Icon::Tune), act: TrackAct::Equalizer };
+                    if let Some(first) = g.first_mut() {
+                        first.insert(0, eq);
+                    } else {
+                        g.push(vec![eq]);
+                    }
+                }
+                self.entries = Some(g.clone());
+                g
             }
         };
         let playlists: Vec<(nikgob_view::PlaylistId, String)> =
             state.library.playlists.iter().filter(|p| !p.pinned && p.id != LIKED_PLAYLIST).map(|p| (p.id, p.name.clone())).collect();
         let screen = ctx.content_rect();
-        let rows = if self.picker { playlists.len() + 2 } else { entries.len() };
-        let want = 36.0 + HEADER_H + if self.picker { 0.0 } else { TILE_H + 24.0 } + rows as f32 * (ITEM_H + JOIN) + 24.0;
-        let height = want.min(screen.height() * 0.88);
+        let (rows, group_gaps) = if self.picker {
+            (playlists.len() + 2, 0.0)
+        } else {
+            let total_rows: usize = groups.iter().map(Vec::len).sum();
+            let gaps = groups.len().saturating_sub(1) as f32 * GROUP_GAP;
+            (total_rows, gaps)
+        };
+        let want = HANDLE_H + HEADER_H + if self.picker { 12.0 } else { TILE_H + 24.0 } + rows as f32 * (ITEM_H + JOIN) + group_gaps + 28.0;
+        let max_k = (want / screen.height().max(1.0)).clamp(LOW, HIGH);
+        let target_open = if self.picker { max_k } else { LOW.min(max_k) };
+        if self.open && self.drag.is_none() && self.height.target() <= 0.001 {
+            self.height.go(target_open, spring, now);
+        } else if !self.open && self.drag.is_none() && self.height.target() > 0.001 {
+            self.height.go(0.0, spring, now);
+        }
+        let k = self.height.value(now).max(0.0);
+        if !self.height.settled(now) || self.drag.is_some() {
+            ctx.request_repaint();
+        }
+        if !self.open && k <= 0.004 && self.height.settled(now) {
+            return None;
+        }
+        let h = screen.height() * k;
+        let rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), pos2(screen.right(), screen.bottom() + 40.0));
+        let shown = (k / LOW).clamp(0.0, 1.0);
+        let mut close = false;
         let mut act: Option<Act> = None;
-        BottomSheet::new("phone-track-menu").height(height).max_width(screen.width()).show(ctx, &mut self.open, |ui| {
-            act = body(ui, &track, &entries, &playlists, self.picker);
+        let scrim_id = Id::new("phone-track-menu-scrim");
+        let sheet_id = Id::new("phone-track-menu");
+        if !self.naming {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, scrim_id));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, sheet_id));
+        }
+        Area::new(scrim_id).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
+            ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.36 * 255.0 * shown) as u8));
+            if ui.interact(screen, Id::new("phone-track-menu-scrim-tap"), Sense::click()).clicked() {
+                close = true;
+            }
         });
+        Area::new(sheet_id).order(Order::Foreground).fixed_pos(rect.min).fade_in(false).constrain(false).show(ctx, |ui| {
+            let radii = Radii::top(28.0);
+            paint::shadow(ui.painter(), rect, radii, Elevation::Level1);
+            paint::container(ui.painter(), rect, radii, s.surface_container_low, Stroke::NONE);
+            ui.interact(rect, Id::new("phone-track-menu-bg"), Sense::click());
+            let strip = Rect::from_min_size(rect.min, vec2(rect.width(), HANDLE_H));
+
+            // Allow dragging the sheet from handle/header (up or down),
+            // expanding from anywhere on the body while below max_k,
+            // or pulling down on the list body when scrolled to the top.
+            let can_expand = (max_k - LOW) > 0.03 && k < max_k - 0.02;
+            let (pressed, down, press_origin, pos, latest, pvy) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.press_origin(),
+                    i.pointer.interact_pos(),
+                    i.pointer.latest_pos(),
+                    i.pointer.velocity().y,
+                )
+            });
+            if pressed
+                && let Some(origin) = press_origin
+                && rect.contains(origin)
+            {
+                let in_header = origin.y < strip.bottom() + HEADER_H;
+                if in_header || can_expand || self.scroll_y <= 1.0 {
+                    self.drag = Some(SheetDrag {
+                        origin,
+                        from: k,
+                        in_header,
+                        active: false,
+                        last_y: 0.0,
+                        last_at: now,
+                        vel_y: 0.0,
+                    });
+                }
+            }
+            let mut ended_sheet_drag = false;
+            if let Some(mut d) = self.drag {
+                let delta = pos.or(latest).map_or(vec2(0.0, d.last_y), |p| p - d.origin);
+                let mut cancelled = false;
+                if !d.active {
+                    if d.in_header && delta.y.abs() > 6.0 && delta.y.abs() >= delta.x.abs() * 0.85 {
+                        d.active = true;
+                    } else if !d.in_header && can_expand && delta.y < -10.0 && delta.y.abs() > delta.x.abs() * 1.15 {
+                        d.active = true;
+                    } else if !d.in_header && self.scroll_y <= 1.0 && delta.y > 10.0 && delta.y > delta.x.abs() * 1.15 {
+                        d.active = true;
+                    } else if !d.in_header && self.scroll_y > 1.0 && delta.y > 8.0 && delta.y > delta.x.abs() * 1.1 {
+                        // The list body is scrolled: a downward swipe
+                        // scrolls it back up, not the sheet down.
+                        cancelled = true;
+                    } else if !d.in_header && (delta.y < -10.0 || delta.x.abs() > 10.0) {
+                        cancelled = true;
+                    }
+                }
+                if d.active && !cancelled {
+                    let dt = (now - d.last_at) as f32;
+                    if dt > 1e-4 && (delta.y - d.last_y).abs() > 1e-4 {
+                        let v = (delta.y - d.last_y) / dt;
+                        d.vel_y = if dt > 0.08 { v } else { d.vel_y * 0.45 + v * 0.55 };
+                        d.last_y = delta.y;
+                        d.last_at = now;
+                    }
+                    self.height.hold((d.from - delta.y / screen.height().max(1.0)).clamp(0.0, max_k + 0.04), now);
+                    ctx.request_repaint();
+                }
+                if down && !cancelled {
+                    self.drag = Some(d);
+                } else {
+                    self.drag = None;
+                    if d.active && !cancelled {
+                        ended_sheet_drag = true;
+                        let vy = if now - d.last_at <= 0.12 && d.vel_y.abs() > pvy.abs() { d.vel_y } else { pvy };
+                        let v = -vy / screen.height().max(1.0);
+                        let at = self.height.value(now);
+                        let dst = if delta.y.abs() < 18.0 && v.abs() < 0.35 {
+                            d.from.clamp(LOW.min(max_k), max_k)
+                        } else {
+                            menu_stop(at, v, max_k)
+                        };
+                        self.height.release(at, v, dst, spring, now);
+                        if dst <= 0.001 {
+                            self.open = false;
+                        }
+                    }
+                }
+            }
+            let dragging_sheet = self.drag.is_some_and(|d| d.active);
+            let suppress_clicks = dragging_sheet || ended_sheet_drag;
+            paint::container(
+                ui.painter(),
+                Rect::from_center_size(pos2(strip.center().x, strip.top() + 14.0), vec2(36.0, 4.0)),
+                Radii::all(2.0),
+                s.on_surface_variant.gamma_multiply(if dragging_sheet { 0.9 } else { 0.4 }),
+                Stroke::NONE,
+            );
+            let content = Rect::from_min_max(pos2(rect.left() + 16.0, strip.bottom()), pos2(rect.right() - 16.0, screen.bottom()));
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content).id_salt("phone-track-menu-content"));
+            cui.set_clip_rect(content.intersect(screen));
+            let allow_list_drag = !dragging_sheet && !(can_expand && self.drag.is_some());
+            let (chosen, sy) = body(&mut cui, &track, &groups, &playlists, self.picker, from_player, allow_list_drag);
+            // While a press on the body waits for the axis it commits to,
+            // the list is pinned where it was pressed: a few undecided
+            // pixels must not read as scroll, or the body stops being
+            // able to pull the sheet down.
+            let pin_watching = self.drag.is_some_and(|d| !d.active)
+                && nikgob_md3e::drag_axis(ui.ctx()) == nikgob_md3e::DragAxis::Undecided;
+            if !pin_watching {
+                self.scroll_y = sy;
+            }
+            if !suppress_clicks {
+                act = chosen;
+            }
+        });
+        if close {
+            self.open = false;
+            self.height.go(0.0, spring, now);
+        }
         match act {
             Some(Act::Like) => {
                 out.push(Command::Like(LikeTarget::Track(track.id), !track.liked));
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
             Some(Act::Next) => {
                 out.push(Command::PlayNext(vec![track.id]));
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
             Some(Act::Queue) => {
                 out.push(Command::Enqueue(vec![track.id]));
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
-            Some(Act::Picker) => self.picker = true,
+            Some(Act::Picker) => {
+                self.picker = true;
+                // The picker's list is its own height: fit its rows now,
+                // or the sheet keeps the shorter menu height and clips
+                // the playlists until some later frame.
+                let rows = playlists.len() + 2;
+                let want = HANDLE_H + HEADER_H + 12.0 + rows as f32 * (ITEM_H + JOIN) + 28.0;
+                let picker_k = (want / screen.height().max(1.0)).clamp(LOW, HIGH);
+                self.height.go(picker_k, spring, now);
+            }
             Some(Act::Share) => {
                 out.push(Command::Share(ShareTarget::Track(track.id)));
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
             Some(Act::Into(id)) => {
                 out.push(Command::AddToPlaylist(id, vec![track.id]));
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
             Some(Act::NewPlaylist) => {
                 self.name.clear();
                 self.naming = true;
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
             Some(Act::Item(a)) => {
                 nav = shell.apply(ctx, a, &track, &here, state, out);
                 self.open = false;
+                self.height.go(0.0, spring, now);
             }
             None => {}
         }
         nav
     }
+}
+
+/// Reads the freshest `liked` state for `id` across live `ViewState` slices
+/// so the track menu heart never shows a stale snapshot from when it opened.
+fn live_liked(state: &ViewState, id: nikgob_view::TrackId, fallback: bool) -> bool {
+    if let Some(cur) = state.player.current.as_ref().filter(|t| t.id == id) {
+        return cur.liked;
+    }
+    if let Some(t) = state.library.tracks.iter().find(|t| t.id == id) {
+        return t.liked;
+    }
+    if let Some(t) = state.playlist.as_ref().and_then(|p| p.tracks.iter().find(|t| t.id == id)) {
+        return t.liked;
+    }
+    if let Some(t) = state.release.as_ref().and_then(|r| r.tracks.iter().find(|t| t.id == id)) {
+        return t.liked;
+    }
+    if let Some(e) = state.queue.next.iter().chain(&state.queue.prev).find(|e| e.track.id == id) {
+        return e.track.liked;
+    }
+    fallback
 }
 
 enum Act {
@@ -156,32 +442,45 @@ enum Act {
     Item(TrackAct),
 }
 
-fn body(ui: &mut Ui, track: &TrackRow, entries: &[TrackMenuEntry], playlists: &[(nikgob_view::PlaylistId, String)], picker: bool) -> Option<Act> {
+fn body(
+    ui: &mut Ui,
+    track: &TrackRow,
+    groups: &[Vec<TrackMenuEntry>],
+    playlists: &[(nikgob_view::PlaylistId, String)],
+    picker: bool,
+    from_player: bool,
+    scroll_drag: bool,
+) -> (Option<Act>, f32) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let full = ui.max_rect();
     let mut act = None;
-    // The song, with ♥ and «Поделиться».
+    // The song; ♥ and «Поделиться» only when opened outside the full player
+    // (the player already puts ♥ and Share right beside the title).
     let head = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     let cover = Rect::from_min_size(pos2(head.left(), head.center().y - 32.0), vec2(64.0, 64.0));
     let uri = track.cover.as_ref().map(|c| c.uri());
     phone::paint_cover(ui, cover, uri.as_deref(), 8.0);
-    let share = Rect::from_min_size(pos2(head.right() - 56.0, head.center().y - 28.0), vec2(56.0, 56.0));
-    let like = share.translate(vec2(-60.0, 0.0));
     let tx = cover.right() + 16.0;
-    let tw = like.left() - 8.0 - tx;
+    let tw = if from_player {
+        (head.right() - tx).max(24.0)
+    } else {
+        let share = Rect::from_min_size(pos2(head.right() - 56.0, head.center().y - 28.0), vec2(56.0, 56.0));
+        let like = share.translate(vec2(-60.0, 0.0));
+        let (like_id, share_id) = (ui.id().with("like"), ui.id().with("share"));
+        if big_button(ui, like, like_id, Icon::Favorite, track.liked, true) {
+            act = Some(Act::Like);
+        }
+        if big_button(ui, share, share_id, Icon::Share, false, false) {
+            act = Some(Act::Share);
+        }
+        (like.left() - 8.0 - tx).max(24.0)
+    };
     let title = TypeRole::TitleMedium.style();
     let sub = TypeRole::BodyMedium.style();
     let ty = head.center().y - (title.line_height + sub.line_height) * 0.5;
     text::paint_line(ui, pos2(tx, ty), track.title.clone(), title, s.on_surface, tw);
     text::paint_line(ui, pos2(tx, ty + title.line_height), track.artist.clone(), sub, s.on_surface_variant, tw);
-    let (like_id, share_id) = (ui.id().with("like"), ui.id().with("share"));
-    if big_button(ui, like, like_id, Icon::Favorite, track.liked, true) {
-        act = Some(Act::Like);
-    }
-    if big_button(ui, share, share_id, Icon::Share, false, false) {
-        act = Some(Act::Share);
-    }
     let mut y = head.bottom();
     if picker {
         let m = mobile();
@@ -191,14 +490,16 @@ fn body(ui: &mut Ui, track: &TrackRow, entries: &[TrackMenuEntry], playlists: &[
         let list = Rect::from_min_max(pos2(full.left(), y), full.max);
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
         let n = items.len();
-        crate::scroll("phone-menu-picker", false).show(&mut lui, |ui| {
+        let so = crate::scroll_drag(&lui, "phone-menu-picker", false, scroll_drag).show(&mut lui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (i, (icon, label, a)) in items.into_iter().enumerate() {
                 if item(ui, ("picker", i), i, n, icon, &label) {
                     act = Some(a);
                 }
             }
+            ui.add_space(16.0);
         });
-        return act;
+        return (act, so.state.offset.y);
     }
     // The three connected tiles.
     let m = mobile();
@@ -210,7 +511,7 @@ fn body(ui: &mut Ui, track: &TrackRow, entries: &[TrackMenuEntry], playlists: &[
         let resp = ui.interact(r, id, Sense::click());
         let radii = Radii::sides(if i == 0 { END } else { INNER }, if i == 2 { END } else { INNER });
         paint::container(ui.painter(), r, radii, s.secondary_container, Stroke::NONE);
-        let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+        let layer = anim::fraction(ui.ctx(), id.with("l"), if press_highlight(ui, &resp) { 0.10 } else { 0.0 }, theme.motion.fast_effects);
         paint::state_layer(ui.painter(), r, radii, s.on_secondary_container, layer);
         let style = TypeRole::TitleSmall.style();
         let block = 28.0 + 8.0 + style.line_height;
@@ -226,25 +527,43 @@ fn body(ui: &mut Ui, track: &TrackRow, entries: &[TrackMenuEntry], playlists: &[
     y += 12.0 + TILE_H + 12.0;
     let list = Rect::from_min_max(pos2(full.left(), y), full.max);
     let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
-    let n = entries.len();
-    crate::scroll("phone-menu-items", false).show(&mut lui, |ui| {
-        for (i, e) in entries.iter().enumerate() {
-            if item(ui, ("item", i), i, n, e.icon.unwrap_or(Icon::MoreHoriz), &e.label) {
-                act = Some(Act::Item(e.act));
+    let so = crate::scroll_drag(&lui, "phone-menu-items", false, scroll_drag).show(&mut lui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let mut first_group = true;
+        for (gi, group) in groups.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            if !first_group {
+                ui.add_space(GROUP_GAP - JOIN);
+            }
+            first_group = false;
+            let gn = group.len();
+            for (local_i, e) in group.iter().enumerate() {
+                if item(ui, ("item", gi, local_i), local_i, gn, e.icon.unwrap_or(Icon::MoreHoriz), &e.label) {
+                    act = Some(Act::Item(e.act));
+                }
             }
         }
+        ui.add_space(16.0);
     });
-    act
+    (act, so.state.offset.y)
 }
 
-/// A 56 dp button of the head: a circle while it toggles (on: filled
+/// A 56 dp button of the head: a circle while it toggles (on: filled red heart
 /// icon), a rounded square otherwise. True when tapped.
 fn big_button(ui: &mut Ui, rect: Rect, id: egui::Id, icon: Icon, on: bool, toggle: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let resp = ui.interact(rect, id, Sense::click());
     let radii = Radii::all(if toggle { rect.width() * 0.5 } else { 16.0 });
-    let (fill, ink) = if toggle { (s.surface_container_high, if on { s.primary } else { s.on_surface_variant }) } else { (s.secondary_container, s.on_secondary_container) };
+    let (fill, ink) = if toggle && icon == Icon::Favorite && on {
+        (lerp_color(s.surface_container_high, crate::detail::LIKE_RED, 0.22), crate::detail::LIKE_RED)
+    } else if toggle {
+        (s.surface_container_high, if on { s.primary } else { s.on_surface_variant })
+    } else {
+        (s.secondary_container, s.on_secondary_container)
+    };
     paint::container(ui.painter(), rect, radii, fill, Stroke::NONE);
     let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
     paint::state_layer(ui.painter(), rect, radii, ink, layer);
@@ -254,9 +573,36 @@ fn big_button(ui: &mut Ui, rect: Rect, id: egui::Id, icon: Icon, on: bool, toggl
 
 /// The corners of row `i` of a grouped list of `n` (Metrolist's menu).
 fn item_radii(i: usize, n: usize) -> Radii {
-    let top = if i == 0 { END } else { INNER };
-    let bottom = if i + 1 >= n { END } else { INNER };
+    let top = if i == 0 { GROUP_END } else { GROUP_INNER };
+    let bottom = if i + 1 >= n { GROUP_END } else { GROUP_INNER };
     Radii([top, top, bottom, bottom])
+}
+
+/// Returns true when a row/tile should display its pressed state layer:
+/// suppressed as soon as the pointer starts dragging or scrolling so gentle
+/// touch scrolls inside the menu never flicker rows underneath the finger.
+fn press_highlight(ui: &Ui, resp: &egui::Response) -> bool {
+    if !resp.is_pointer_button_down_on() {
+        return false;
+    }
+    let ctx = ui.ctx();
+    if nikgob_md3e::drag_axis(ctx) != nikgob_md3e::DragAxis::Undecided
+        || nikgob_md3e::scroll_speed_dp_s(ctx) > 15.0
+    {
+        return false;
+    }
+    ctx.input(|i| {
+        let moved = i
+            .pointer
+            .press_origin()
+            .zip(i.pointer.interact_pos())
+            .is_some_and(|(o, p)| (p - o).length() > 4.0);
+        let held_long_enough = i
+            .pointer
+            .press_start_time()
+            .is_none_or(|t0| i.time - t0 >= 0.045);
+        !moved && held_long_enough
+    })
 }
 
 /// One row of the sheet's grouped list: its icon and its words on the
@@ -270,7 +616,8 @@ fn item(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, i: usize, n: 
     let resp = ui.interact(r, id, Sense::click());
     let radii = item_radii(i, n);
     paint::container(ui.painter(), r, radii, s.surface_container_high, Stroke::NONE);
-    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+    let pressed = press_highlight(ui, &resp);
+    let layer = anim::fraction(ui.ctx(), id.with("l"), if pressed { 0.10 } else { 0.0 }, theme.motion.fast_effects);
     paint::state_layer(ui.painter(), r, radii, s.on_surface, layer);
     icon.widget(false, s.on_surface, 24.0).paint_at(ui, Rect::from_center_size(pos2(r.left() + 20.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
     let style = TypeRole::TitleMedium.style();
@@ -284,8 +631,182 @@ mod tests {
 
     #[test]
     fn the_list_is_round_at_its_ends() {
-        assert_eq!(item_radii(0, 4).0, [END, END, INNER, INNER]);
-        assert_eq!(item_radii(3, 4).0, [INNER, INNER, END, END]);
-        assert_eq!(item_radii(0, 1).0, [END; 4]);
+        assert_eq!(item_radii(0, 4).0, [GROUP_END, GROUP_END, GROUP_INNER, GROUP_INNER]);
+        assert_eq!(item_radii(3, 4).0, [GROUP_INNER, GROUP_INNER, GROUP_END, GROUP_END]);
+        assert_eq!(item_radii(0, 1).0, [GROUP_END; 4]);
+    }
+
+    #[test]
+    fn the_picker_fits_its_playlists() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let track = TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: Some("Album".into()),
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let mut state = ViewState::default();
+        for i in 0..24 {
+            state.library.playlists.push(nikgob_view::PlaylistCard {
+                id: nikgob_view::PlaylistId::new(),
+                name: format!("Playlist {i}"),
+                cover: None,
+                covers: Vec::new(),
+                track_count: 3,
+                pinned: false,
+                cover_mode: Default::default(),
+                service: None,
+            });
+        }
+        let mut shell = PhonePages::new();
+        let mut menu = TrackMenu::default();
+        menu.open(track, Route::Home);
+        menu.entries = Some(vec![vec![
+            TrackMenuEntry { label: "Action 0".into(), icon: Some(Icon::Tune), act: TrackAct::Equalizer },
+            TrackMenuEntry { label: "Action 1".into(), icon: Some(Icon::Share), act: TrackAct::Share },
+        ]]);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 852.0));
+        let mut t = 0.0;
+        let mut step = |menu: &mut TrackMenu, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.016;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    let _ = menu.show(ui.ctx(), &mut shell, &state, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        step(&mut menu, &mut t, Vec::new());
+        menu.height.hold(LOW, t);
+        step(&mut menu, &mut t, Vec::new());
+        let before = menu.height.target();
+
+        // The third connected tile turns the sheet into the playlists.
+        let content_top = screen.bottom() - screen.height() * LOW + HANDLE_H;
+        let tw = (screen.width() - 32.0 - JOIN * 2.0) / 3.0;
+        let tile = pos2(16.0 + 2.0 * (tw + JOIN) + tw * 0.5, content_top + HEADER_H + 12.0 + TILE_H * 0.5);
+        step(
+            &mut menu,
+            &mut t,
+            vec![
+                egui::Event::PointerMoved(tile),
+                egui::Event::PointerButton { pos: tile, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        step(
+            &mut menu,
+            &mut t,
+            vec![egui::Event::PointerButton { pos: tile, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }],
+        );
+        assert!(menu.picker, "tapping the playlist tile should open the picker");
+        assert!(
+            menu.height.target() > before + 0.1,
+            "the sheet must grow to fit the playlists: {before} -> {}",
+            menu.height.target()
+        );
+    }
+
+    #[test]
+    fn swipe_up_on_menu_list_expands_sheet_before_scrolling() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let track = TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: Some("Album".into()),
+            release_id: Some(nikgob_view::ReleaseId::new()),
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(std::time::Duration::from_secs(180)),
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let state = ViewState::default();
+        let mut shell = PhonePages::new();
+        let mut menu = TrackMenu::default();
+        menu.open(track, Route::Home);
+        menu.entries = Some(vec![
+            (0..6)
+                .map(|i| TrackMenuEntry { label: format!("Action {i}"), icon: Some(Icon::Tune), act: TrackAct::Equalizer })
+                .collect(),
+            (6..12)
+                .map(|i| TrackMenuEntry { label: format!("Action {i}"), icon: Some(Icon::Tune), act: TrackAct::Equalizer })
+                .collect(),
+        ]);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 852.0));
+        let mut t = 0.0;
+        let mut step = |menu: &mut TrackMenu, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.016;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    let _ = menu.show(ui.ctx(), &mut shell, &state, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        step(&mut menu, &mut t, Vec::new());
+        menu.height.hold(LOW, t);
+        step(&mut menu, &mut t, Vec::new());
+        let before = menu.height.value(t);
+        let start = pos2(196.0, 740.0);
+        step(
+            &mut menu,
+            &mut t,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+        );
+        step(&mut menu, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 710.0))]);
+        step(&mut menu, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 620.0))]);
+        assert!(menu.height.value(t) > before + 0.08, "sheet must expand when swiped up from list body");
+        assert!(menu.scroll_y <= 1.0, "list must not scroll while expanding sheet: {}", menu.scroll_y);
+        step(
+            &mut menu,
+            &mut t,
+            vec![
+                egui::Event::PointerButton { pos: pos2(196.0, 620.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert!(menu.height.target() > LOW + 0.1, "releasing upward drag should settle expanded, got {}", menu.height.target());
     }
 }

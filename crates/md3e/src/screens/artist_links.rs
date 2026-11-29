@@ -77,6 +77,21 @@ pub(crate) fn go_to(ctx: &Context, choices: Choices) -> Option<Route> {
     }
 }
 
+/// True while the chooser of [`go_to`] is up.
+pub(crate) fn chooser_is_open(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<(bool, Pos2, Choices)>(Id::new(CHOOSER))).is_some()
+}
+
+/// Puts the chooser away. True when it was up.
+pub(crate) fn close_chooser(ctx: &Context) -> bool {
+    let key = Id::new(CHOOSER);
+    if ctx.data(|d| d.get_temp::<(bool, Pos2, Choices)>(key)).is_none() {
+        return false;
+    }
+    ctx.data_mut(|d| d.remove::<(bool, Pos2, Choices)>(key));
+    true
+}
+
 /// The open chooser of [`go_to`]: a menu of the artists, each with its
 /// name. Call once a frame; returns the page picked.
 pub(crate) fn chooser(ctx: &Context) -> Option<Route> {

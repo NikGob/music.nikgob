@@ -266,7 +266,7 @@ const COMBOS: &[(&str, &[(&str, &str)], &[&str])] = &[
     ("lyrics-lead-early-smooth-instant-light", &[("LyricsLead", "-0.5"), ("LyricsSmooth", "1"), ("LightSpeed", "1")], &["np_lyrics"]),
     (
         "lyrics-gap-thick-wave-max-countdown",
-        &[("LyricsGap", "3"), ("LyricsGapWaves", "16"), ("LyricsGapHeight", "2"), ("LyricsGapSize", "1.5"), ("LyricsCountdown", "on")],
+        &[("LyricsGap", "3"), ("LyricsGapHeight", "2"), ("LyricsGapSize", "1.5"), ("LyricsCountdown", "on")],
         &["np_lyrics_gap", "np_lyrics_countdown"],
     ),
     (

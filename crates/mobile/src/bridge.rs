@@ -18,6 +18,7 @@
 //! steady playback never floods the OS bridge.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,7 @@ pub struct MediaNotice {
     pub active: bool,
     pub playing: bool,
     pub buffering: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub track_id: Option<String>,
     pub title: String,
     pub artist: String,
@@ -62,33 +64,96 @@ pub struct MediaNotice {
     pub can_seek: bool,
     pub liked: bool,
     /// Local cover image path on disk, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub art_path: Option<String>,
     /// Remote cover URL when playing from a streaming service without a local file.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub art_url: Option<String>,
+    /// Monotonic cover-file version (`ViewState::cover_files`) so rewritten
+    /// cover files invalidate OS notification art caches.
+    #[serde(default)]
+    pub art_version: u64,
+    /// True while this device is actively pulling library files over the mesh
+    /// (used on Android to keep a `dataSync` foreground service alive).
+    #[serde(default)]
+    pub sync_active: bool,
+    /// Bytes transferred so far in the current mesh library sync.
+    #[serde(default)]
+    pub sync_done: u64,
+    /// Total bytes planned for the current mesh library sync.
+    #[serde(default)]
+    pub sync_total: u64,
+    /// Current mesh library sync speed in bytes/sec.
+    #[serde(default)]
+    pub sync_speed: u64,
+}
+
+#[cfg(feature = "host")]
+fn cached_web_cover(cache_dir: &Path, url: &str) -> Option<PathBuf> {
+    crate::web_images::cached_file(cache_dir, url)
+}
+
+#[cfg(not(feature = "host"))]
+fn cached_web_cover(_cache_dir: &Path, _url: &str) -> Option<PathBuf> {
+    None
 }
 
 impl MediaNotice {
-    /// Builds a notice from the current runtime [`ViewState`].
-    pub fn from_view(state: &ViewState) -> Self {
+    /// Builds a notice from the current runtime [`ViewState`], resolving
+    /// upgraded real covers and checking `covers_cache_dir` for already-cached
+    /// web covers so Android notifications work offline and instantaneously.
+    pub fn from_view(state: &ViewState, covers_cache_dir: Option<&Path>) -> Self {
+        let (sync_active, sync_done, sync_total, sync_speed) = match state.mesh.this.transfer {
+            Some(t) if !t.paused && t.total > 0 => (true, t.done, t.total, t.speed),
+            _ => (false, 0, 0, 0),
+        };
         let p = &state.player;
         let Some(track) = &p.current else {
-            return Self { speed: 1.0, ..Self::default() };
+            return Self {
+                speed: 1.0,
+                sync_active,
+                sync_done,
+                sync_total,
+                sync_speed,
+                ..Self::default()
+            };
         };
         let duration_ms = p
             .duration
             .or(track.duration)
             .map_or(0, |d| d.as_millis() as u64);
         let position_ms = p.position_now().as_millis() as u64;
-        let art_path = track
+        let mut art_path = track
             .cover
             .as_ref()
             .and_then(|c| c.file())
+            .filter(|p| p.is_file())
             .map(|p| p.display().to_string());
-        let art_url = track
-            .cover
-            .as_ref()
-            .and_then(|c| c.web_url())
-            .map(str::to_owned);
+        let raw_url = track.cover.as_ref().and_then(|c| c.web_url());
+        let art_url = raw_url.map(|u| {
+            state
+                .real_covers
+                .get(u)
+                .map_or_else(|| u.to_owned(), Clone::clone)
+        });
+        if art_path.is_none()
+            && let Some(cache_dir) = covers_cache_dir
+        {
+            let cached = art_url
+                .as_deref()
+                .and_then(|u| cached_web_cover(cache_dir, u))
+                .or_else(|| {
+                    state
+                        .network_offline
+                        .then_some(raw_url)
+                        .flatten()
+                        .filter(|&raw| art_url.as_deref() != Some(raw))
+                        .and_then(|raw| cached_web_cover(cache_dir, raw))
+                });
+            if let Some(path) = cached {
+                art_path = Some(path.display().to_string());
+            }
+        }
         Self {
             active: p.status != Status::Stopped,
             playing: p.status == Status::Playing,
@@ -106,6 +171,11 @@ impl MediaNotice {
             liked: track.liked,
             art_path,
             art_url,
+            art_version: state.cover_files,
+            sync_active,
+            sync_done,
+            sync_total,
+            sync_speed,
         }
     }
 
@@ -130,6 +200,14 @@ impl MediaNotice {
             || self.liked != prev.liked
             || self.art_path != prev.art_path
             || self.art_url != prev.art_url
+            || self.art_version != prev.art_version
+            || self.sync_active != prev.sync_active
+        {
+            return true;
+        }
+        if self.sync_active
+            && elapsed >= Duration::from_secs(2)
+            && (self.sync_done != prev.sync_done || self.sync_total != prev.sync_total || self.sync_speed != prev.sync_speed)
         {
             return true;
         }
@@ -148,12 +226,19 @@ impl MediaNotice {
 #[derive(Default)]
 pub struct NoticeTracker {
     last: Option<(MediaNotice, Instant)>,
+    covers_cache_dir: Option<PathBuf>,
 }
 
 impl NoticeTracker {
+    /// Creates a tracker that also checks `covers_cache_dir` for disk-cached
+    /// web covers when building notices.
+    pub fn with_covers_cache_dir(covers_cache_dir: PathBuf) -> Self {
+        Self { last: None, covers_cache_dir: Some(covers_cache_dir) }
+    }
+
     /// Returns `Some(notice)` only when the OS media session should be updated.
     pub fn update(&mut self, state: &ViewState, now: Instant) -> Option<MediaNotice> {
-        let next = MediaNotice::from_view(state);
+        let next = MediaNotice::from_view(state, self.covers_cache_dir.as_deref());
         let should = match &self.last {
             Some((prev, at)) => next.should_publish(Some(prev), now.saturating_duration_since(*at)),
             None => true,
@@ -343,10 +428,6 @@ impl SystemBridge {
                 let mut g = lock(&self.inner);
                 if let SystemEvent::AppForeground(fg) = other {
                     g.foreground = fg;
-                    if !fg {
-                        // Trim off-screen textures once backgrounded.
-                        g.trim_memory = true;
-                    }
                 }
                 let disp = g.dispatcher.clone();
                 let wake = g.wake.clone();
@@ -513,7 +594,6 @@ fn apply_player_event(
 mod tests {
     use super::*;
     use nikgob_view::{ArtistLinks, Cover, QueueEntry, TrackId, TrackRow};
-    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn sample_track(title: &str, liked: bool) -> TrackRow {
@@ -671,9 +751,14 @@ mod tests {
 
     #[test]
     fn notice_tracker_suppresses_steady_playback_and_catches_seeks_and_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cover_file = dir.path().join("cover.jpg");
+        std::fs::write(&cover_file, b"fake-jpeg").expect("write cover");
+
         let t0 = Instant::now();
-        let track = sample_track("Группа крови", false);
-        let mut state = playing_state(track.clone());
+        let mut track = sample_track("Группа крови", false);
+        track.cover = Some(Cover { path: cover_file.clone(), seed: None, ambient: None });
+        let mut state = playing_state(track);
         state.player.at = t0;
         state.queue.next.push(QueueEntry {
             entry: 1,
@@ -685,7 +770,7 @@ mod tests {
         let mut tracker = NoticeTracker::default();
         let first = tracker.update(&state, t0).expect("initial notice");
         assert!(first.active && first.playing && first.can_next && first.can_seek);
-        assert_eq!(first.art_path.as_deref(), Some("/music/cover.jpg"));
+        assert_eq!(first.art_path.as_deref(), Some(cover_file.to_string_lossy().as_ref()));
 
         // Steady playback 500ms later: suppressed.
         state.player.position = Duration::from_millis(10_500);
@@ -700,6 +785,60 @@ mod tests {
         // Like toggled: published immediately.
         state.player.current.as_mut().unwrap().liked = true;
         assert!(tracker.update(&state, t0 + Duration::from_secs(2)).is_some());
+
+        // Cover files version bumped: published immediately.
+        state.cover_files = 4;
+        let bumped = tracker.update(&state, t0 + Duration::from_secs(3)).expect("art_version change");
+        assert_eq!(bumped.art_version, 4);
+    }
+
+    #[test]
+    fn media_notice_filters_missing_art_and_upgrades_real_covers() {
+        let mut track = sample_track("Звезда по имени Солнце", false);
+        // Nonexistent local file path is omitted so Android never tries to open it.
+        track.cover = Some(Cover { path: PathBuf::from("/nonexistent/desktop/cover.jpg"), seed: None, ambient: None });
+        let mut state = playing_state(track);
+        let notice = MediaNotice::from_view(&state, None);
+        assert_eq!(notice.art_path, None);
+        assert_eq!(notice.art_url, None);
+
+        // Video thumbnail upgrades through `real_covers` to real square art.
+        let thumb = "https://i.ytimg.com/vi/abc123/hqdefault.jpg";
+        let real = "https://lh3.googleusercontent.com/realart=w544-h544-l90-rj";
+        state.player.current.as_mut().unwrap().cover =
+            Some(Cover { path: PathBuf::from(thumb), seed: None, ambient: None });
+        state.real_covers = Arc::new(std::collections::HashMap::from([(thumb.to_owned(), real.to_owned())]));
+        let upgraded = MediaNotice::from_view(&state, None);
+        assert_eq!(upgraded.art_path, None);
+        assert_eq!(upgraded.art_url.as_deref(), Some(real));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn media_notice_uses_cached_web_cover_path_for_offline_art() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = "https://lh3.googleusercontent.com/cachedart=w1200-h1200-l90-rj";
+        let sized = crate::web_images::sized_url(url, Some(544)).expect("sized url");
+        // Write a cached .img file matching web_images' exact hash key.
+        let inner_key = {
+            const OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+            const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+            let mut h = OFFSET;
+            for b in sized.as_bytes() {
+                h ^= u128::from(*b);
+                h = h.wrapping_mul(PRIME);
+            }
+            format!("{h:032x}.img")
+        };
+        let cached_path = dir.path().join(inner_key);
+        std::fs::write(&cached_path, b"jpeg-bytes").expect("write cached art");
+
+        let mut track = sample_track("Пачка сигарет", false);
+        track.cover = Some(Cover { path: PathBuf::from(url), seed: None, ambient: None });
+        let state = playing_state(track);
+        let notice = MediaNotice::from_view(&state, Some(dir.path()));
+        assert_eq!(notice.art_url.as_deref(), Some(url));
+        assert_eq!(notice.art_path.as_deref(), Some(cached_path.to_string_lossy().as_ref()));
     }
 
     #[test]
@@ -716,7 +855,11 @@ mod tests {
         assert!(ev1.back_pressed);
         assert!(ev1.reduced_motion);
         assert!(!ev1.foreground);
-        assert!(ev1.trim_memory, "backgrounding asks for a texture trim");
+        assert!(!ev1.trim_memory, "normal backgrounding keeps cover textures warm");
+
+        bridge.push(SystemEvent::LowMemory);
+        let ev_mem = bridge.take_ui_events();
+        assert!(ev_mem.trim_memory, "explicit low-memory pressure trims textures");
 
         let ev2 = bridge.take_ui_events();
         assert_eq!(ev2.insets, insets);

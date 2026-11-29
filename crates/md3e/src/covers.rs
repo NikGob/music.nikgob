@@ -1,4 +1,4 @@
-//! Album covers: a loader that decodes `file://` JPEG/PNG covers and web
+//! Album covers: a loader that decodes `file://` JPEG/PNG/WebP covers and web
 //! covers on a few worker threads, downscaled to the size they are drawn at,
 //! and an LRU that forgets the textures of covers that have scrolled away.
 //!
@@ -50,7 +50,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use egui::load::{
@@ -59,22 +59,40 @@ use egui::load::{
 use egui::{ColorImage, Context, Id, Vec2};
 
 /// Texture bytes all covers may take before off-screen ones are forgotten.
-pub const DEFAULT_BUDGET: usize = 64 << 20;
+pub const DEFAULT_BUDGET: usize = 96 << 20;
 
 /// Longest sides of the downscaled tiers, in pixels; larger draws get the
 /// file (at most [`FULL`]). A big Now Playing cover drawn from a 3000 px
 /// file kept 48 MB of texture for 600 px on screen; 1024 is enough for it.
-const TIERS: [u32; 5] = [128, 256, 512, 1024, 2048];
+const TIERS: [u32; 7] = [128, 192, 256, 384, 512, 1024, 2048];
 
 /// [Held](hold) covers stay loaded off screen at the tiers up to this one
 /// (the small pictures of a page's tiles, not a large copy drawn elsewhere).
-pub const HELD_TIER: u32 = 256;
+pub const HELD_TIER: u32 = 512;
 
 /// The longest side a cover is decoded at, even drawn larger.
 const FULL: u32 = 4096;
 
-/// Decoding threads at most.
-const WORKERS: usize = 3;
+/// Decoding threads at most on desktop.
+const WORKERS: usize = 6;
+/// Decoding threads at most on phone (keeps CPU headroom for 90/120 Hz UI).
+const PHONE_WORKERS: usize = 3;
+/// How long an idle decode worker stays parked before exiting.
+#[cfg(not(test))]
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(test)]
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_millis(120);
+/// Per-frame GPU texture upload budgets for non-pinned covers so scrolling
+/// never stalls uploading a burst of decoded covers in one frame.
+const UPLOAD_BUDGET_SCROLL: usize = 2;
+const UPLOAD_BUDGET_PHONE_SCROLL: usize = 1;
+const UPLOAD_BUDGET_PHONE_IDLE: usize = 2;
+const UPLOAD_BUDGET_DESKTOP: usize = 8;
+/// Touch fling speed (dp/s) above which phone GPU uploads pause completely
+/// until kinetic scrolling slows down.
+const FLING_PAUSE_SPEED: f32 = 1800.0;
+/// Duration of the subtle fade-in when a cover first finishes loading (seconds).
+const FADE_DURATION_S: f64 = 0.18;
 
 /// Web cover seeds kept before the ones of covers no longer loaded go.
 const MAX_SEEDS: usize = 512;
@@ -135,6 +153,7 @@ enum Slot {
 enum Source {
     File(PathBuf),
     /// A web cover's url (its bytes loader's key) and the fetched bytes.
+    #[allow(dead_code)]
     Web(String, egui::load::Bytes),
 }
 
@@ -170,6 +189,7 @@ struct Check {
 struct Jobs {
     queue: Vec<Job>,
     workers: usize,
+    idle: usize,
     /// [`decode_cost`] of the decodes running now.
     in_flight: usize,
 }
@@ -178,6 +198,15 @@ impl Jobs {
     /// Whether a decode costing `cost` may start now.
     fn fits(&self, cost: usize) -> bool {
         self.in_flight == 0 || self.in_flight + cost <= DECODE_BUDGET
+    }
+
+    /// Whether the job just queued needs a thread of its own: more covers
+    /// wait than there are parked workers to wake, and there is room for one
+    /// more. A burst of covers enqueued in one frame is decoded by several
+    /// threads, not one after another (a woken worker has not left `idle`
+    /// yet when the next cover of the same frame arrives).
+    fn needs_worker(&self, max_workers: usize, cost: usize) -> bool {
+        self.queue.len() > self.idle && self.workers < max_workers && self.fits(cost)
     }
 }
 
@@ -214,8 +243,13 @@ struct Shared {
     /// The colour-scheme seed of each web cover decoded so far, by its url
     /// (`None`: too grey for one).
     web_seeds: Mutex<HashMap<String, Option<u32>>>,
+    /// Web cover origins whose colour-scheme seed was queried via [`web_seed`].
+    seed_wanted: Mutex<HashSet<String>>,
+    /// Web cover origins currently running a lazy background seed decode.
+    seed_pending: Mutex<HashSet<String>>,
     web_sizer: Mutex<Option<WebSizer>>,
     jobs: Mutex<Jobs>,
+    jobs_cv: Condvar,
     lru: Mutex<Lru>,
     /// The stamp of each loaded size of a cover file: by the file's URI,
     /// then by the size's URI.
@@ -233,6 +267,11 @@ struct Shared {
     /// whose first pass is discarded runs two), and moves on only at the end
     /// of a frame's last pass.
     frame: AtomicU64,
+    /// Non-pinned GPU texture uploads accepted during the current frame.
+    uploads: AtomicUsize,
+    /// UI time (`InputState::time`) when a cover origin first finished loading,
+    /// driving the subtle fade-in (`fade_alpha`).
+    ready_at: Mutex<HashMap<String, f64>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -263,8 +302,11 @@ pub fn install(ctx: &Context) {
     let shared = Arc::new(Shared {
         slots: Mutex::default(),
         web_seeds: Mutex::default(),
+        seed_wanted: Mutex::default(),
+        seed_pending: Mutex::default(),
         web_sizer: Mutex::default(),
         jobs: Mutex::default(),
+        jobs_cv: Condvar::new(),
         lru: Mutex::new(Lru {
             used: HashMap::new(),
             pinned: HashSet::new(),
@@ -278,6 +320,8 @@ pub fn install(ctx: &Context) {
         real: Mutex::default(),
         thumbnails: Mutex::default(),
         frame: AtomicU64::new(0),
+        uploads: AtomicUsize::new(0),
+        ready_at: Mutex::default(),
     });
     ctx.add_image_loader(Arc::new(CoverLoader(Arc::clone(&shared))));
     ctx.data_mut(|d| d.insert_temp(data_id(), Covers(Arc::clone(&shared))));
@@ -408,6 +452,10 @@ pub fn refetch(ctx: &Context, url: &str) {
     let held: Vec<String> = lock(&shared.lru).used.iter().filter(|(_, u)| u.origin == url).map(|(k, _)| k.clone()).collect();
     lock(&shared.stale).extend(held);
     lock(&shared.web_seeds).remove(url);
+    lock(&shared.seed_wanted).remove(url);
+    lock(&shared.seed_pending).remove(url);
+    // Asked anew: it fades in again when it comes back.
+    lock(&shared.ready_at).remove(url);
     let mut asked: Vec<String> = TIERS
         .iter()
         .map(|t| Some(*t))
@@ -424,12 +472,54 @@ pub fn refetch(ctx: &Context, url: &str) {
     ctx.request_repaint();
 }
 
-/// The colour-scheme seed of the web cover at `url`, once a size of it has
-/// been decoded; `None` before, or for a cover too grey for one.
+/// The colour-scheme seed of the web cover at `url`, computed lazily when
+/// queried (or during decode for pinned covers); `None` before it is ready or
+/// for a cover too grey for one.
 pub fn web_seed(ctx: &Context, url: &str) -> Option<u32> {
     let shared = shared(ctx)?;
     let url = shared.real_of(url).unwrap_or_else(|| url.to_owned());
-    lock(&shared.web_seeds).get(&url).copied().flatten()
+    if let Some(found) = lock(&shared.web_seeds).get(&url).copied() {
+        return found;
+    }
+    lock(&shared.seed_wanted).insert(url.clone());
+    // If a size of this cover is already uploaded (e.g. browsed earlier while
+    // not pinned and later played), derive its seed lazily from the bytes cache
+    // on a background thread without blocking the UI or starting a network fetch.
+    let cached_bytes_url = {
+        let lru = lock(&shared.lru);
+        lru.used
+            .iter()
+            .find(|(_, u)| u.bytes > 0 && u.origin == url)
+            .map(|(uri, _)| base(uri).to_owned())
+    };
+    if let Some(bytes_url) = cached_bytes_url {
+        let start = lock(&shared.seed_pending).insert(url.clone());
+        if start {
+            match ctx.try_load_bytes(&bytes_url) {
+                Ok(BytesPoll::Ready { bytes, .. }) => {
+                    let me = Arc::clone(&shared);
+                    let ctx = ctx.clone();
+                    let origin = url.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("md3e-cover-seed".into())
+                        .spawn(move || {
+                            if let Ok(img) = decode(&Source::Web(bytes_url, bytes), Some(128)) {
+                                me.seed_web_origin(&origin, &img);
+                                ctx.request_repaint();
+                            }
+                            lock(&me.seed_pending).remove(&origin);
+                        });
+                    if spawned.is_err() {
+                        lock(&shared.seed_pending).remove(&url);
+                    }
+                }
+                _ => {
+                    lock(&shared.seed_pending).remove(&url);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The real art found for video thumbnails (thumbnail url → art url): drawn
@@ -454,8 +544,19 @@ fn is_thumbnail(url: &str) -> bool {
     url.contains("i.ytimg.com/")
 }
 
+/// Texture filtering for cover uploads: linear without mipmaps on phone
+/// (avoids synchronous `glGenerateMipmap` stalls on Adreno/Mali GPUs since
+/// covers are pre-tiered to draw size), trilinear mipmaps on desktop.
+fn texture_options(ctx: &Context) -> egui::TextureOptions {
+    if crate::is_phone(ctx) {
+        egui::TextureOptions::LINEAR
+    } else {
+        crate::components::PHOTO_TEXTURE
+    }
+}
+
 fn load(ctx: &Context, uri: &str) -> Result<Option<SizedTexture>, LoadError> {
-    match ctx.try_load_texture(uri, crate::components::PHOTO_TEXTURE, SizeHint::default()) {
+    match ctx.try_load_texture(uri, texture_options(ctx), SizeHint::default()) {
         Ok(TexturePoll::Ready { texture }) => Ok(Some(texture)),
         Ok(TexturePoll::Pending { .. }) => Ok(None),
         Err(e) => Err(e),
@@ -501,15 +602,77 @@ pub fn texture(ctx: &Context, uri: &str, size: Vec2, zoom: f32) -> Option<SizedT
     sized_texture(ctx, &shared, uri, size, zoom)
 }
 
+/// Alpha in `0.0..=1.0` for fading in a cover that just finished decoding.
+/// Returns `1.0` once settled, when `reduced_motion` is active, or for covers
+/// that only upgraded to a higher resolution tier.
+pub fn fade_alpha(ctx: &Context, uri: &str) -> f32 {
+    if crate::Theme::get(ctx).reduced_motion {
+        return 1.0;
+    }
+    let Some(shared) = shared(ctx) else { return 1.0 };
+    let origin = if is_web(uri) && is_thumbnail(uri) {
+        shared.real_of(uri).unwrap_or_else(|| uri.to_owned())
+    } else {
+        base(uri).to_owned()
+    };
+    let started = { lock(&shared.ready_at).get(&origin).copied() };
+    let Some(started) = started else { return 1.0 };
+    let now = ctx.input(|i| i.time);
+    let elapsed = (now - started).max(0.0);
+    if elapsed >= FADE_DURATION_S {
+        lock(&shared.ready_at).remove(&origin);
+        return 1.0;
+    }
+    let t = (elapsed / FADE_DURATION_S) as f32;
+    let eased = 1.0 - (1.0 - t).powi(3);
+    ctx.request_repaint();
+    eased.clamp(0.0, 1.0)
+}
+
+/// Per-frame GPU texture upload budget for non-pinned covers.
+fn upload_budget(ctx: &Context) -> usize {
+    let interacting = ctx.input(|i| {
+        i.pointer.primary_down() || i.smooth_scroll_delta.length_sq() > 0.25
+    });
+    let scroll_speed = crate::scroll_speed_dp_s(ctx);
+    if crate::is_phone(ctx) {
+        if scroll_speed > FLING_PAUSE_SPEED {
+            0
+        } else if interacting || scroll_speed > 20.0 {
+            UPLOAD_BUDGET_PHONE_SCROLL
+        } else {
+            UPLOAD_BUDGET_PHONE_IDLE
+        }
+    } else if interacting || scroll_speed > 20.0 {
+        UPLOAD_BUDGET_SCROLL
+    } else {
+        UPLOAD_BUDGET_DESKTOP
+    }
+}
+
+/// Picks the decode tier for drawing into `size` dp magnified `zoom` times.
+fn pick_tier(ctx: &Context, size: Vec2, zoom: f32) -> Option<u32> {
+    let phone = crate::is_phone(ctx);
+    let px = size.max_elem() * ctx.pixels_per_point() * zoom.max(1.0);
+    // On high-DPI phones (3×–3.5×), allow a small slack so list rows pick
+    // `#192` and 2-col cards stay in `#384`/`#512` instead of jumping to `#1024`.
+    let slack = if phone { 1.10 } else { 1.0 };
+    let tier = TIERS.iter().find(|t| px <= (**t as f32) * slack).copied();
+    if phone && size.max_elem() <= 210.0 {
+        Some(tier.map_or(512, |t| t.min(512)))
+    } else {
+        tier
+    }
+}
+
 /// [`texture`] of a cover the loader handles.
 fn sized_texture(ctx: &Context, shared: &Shared, uri: &str, size: Vec2, zoom: f32) -> Option<SizedTexture> {
-    let px = size.max_elem() * ctx.pixels_per_point() * zoom.max(1.0);
-    let tier = TIERS.iter().find(|t| px <= **t as f32).copied();
+    let tier = pick_tier(ctx, size, zoom);
     let (wanted, origin) = sized(shared, uri, tier);
     let pass = shared.frame();
     match load(ctx, &wanted) {
         Ok(Some(texture)) => {
-            shared.used(&wanted, &origin, tier, pass, texture_bytes(texture.size));
+            shared.used(&wanted, &origin, tier, pass, texture_bytes(ctx, texture.size));
             Some(texture)
         }
         Ok(None) => {
@@ -518,7 +681,7 @@ fn sized_texture(ctx: &Context, shared: &Shared, uri: &str, size: Vec2, zoom: f3
             // not blink.
             let (other, other_tier) = shared.loaded_tier(&origin)?;
             let texture = load(ctx, &other).ok().flatten()?;
-            shared.used(&other, &origin, other_tier, pass, texture_bytes(texture.size));
+            shared.used(&other, &origin, other_tier, pass, texture_bytes(ctx, texture.size));
             Some(texture)
         }
         Err(_) => {
@@ -527,6 +690,70 @@ fn sized_texture(ctx: &Context, shared: &Shared, uri: &str, size: Vec2, zoom: f3
             None
         }
     }
+}
+
+/// Kicks off background decode into `Slot::Ready` for `uri` at its appropriate
+/// tier for `size_dp` without forcing an immediate GPU texture upload this
+/// frame (zero GL thread cost for scroll-ahead prefetching).
+pub fn prefetch(ctx: &Context, uri: &str, size_dp: Vec2) {
+    let Some(shared) = shared(ctx) else { return };
+    if parse(uri).is_none() {
+        return;
+    }
+    let target = if is_web(uri) && is_thumbnail(uri) {
+        match shared.real_of(uri) {
+            Some(real) => real,
+            None => {
+                shared.thumbnail_drawn(uri, shared.frame());
+                uri.to_owned()
+            }
+        }
+    } else {
+        uri.to_owned()
+    };
+    let tier = pick_tier(ctx, size_dp, 1.0);
+    let (wanted, origin) = sized(&shared, &target, tier);
+    let pass = shared.frame();
+    {
+        let mut lru = lock(&shared.lru);
+        if let Some(u) = lru.used.get_mut(&wanted) {
+            u.last = pass;
+            if u.bytes > 0 {
+                return;
+            }
+        } else {
+            lru.used.insert(
+                wanted.clone(),
+                Use { origin: origin.clone(), tier, last: pass, bytes: 0 },
+            );
+        }
+    }
+    let Some((parsed, parsed_tier)) = parse(&wanted) else { return };
+    let file = matches!(parsed, Parsed::File(_));
+    let mut slots = lock(&shared.slots);
+    if file && matches!(slots.get(&wanted), Some(Slot::Failed(_, at)) if at.elapsed() >= FAILED_RETRY) {
+        slots.remove(&wanted);
+    }
+    if slots.contains_key(&wanted) {
+        return;
+    }
+    let source = match parsed {
+        Parsed::File(path) => Source::File(path),
+        Parsed::Web(url) => {
+            drop(slots);
+            let Ok(BytesPoll::Ready { bytes, .. }) = ctx.try_load_bytes(&url) else {
+                return;
+            };
+            slots = lock(&shared.slots);
+            if slots.contains_key(&wanted) {
+                return;
+            }
+            Source::Web(url, bytes)
+        }
+    };
+    slots.insert(wanted.clone(), Slot::Pending);
+    drop(slots);
+    shared.enqueue(ctx, Job { uri: wanted, source, tier: parsed_tier, cost: None });
 }
 
 /// Loads `next` at every size `current` is drawn at now (the next track's
@@ -565,7 +792,7 @@ pub fn prefetch_like(ctx: &Context, current: &str, next: &str) {
         for next in &nexts {
             let (wanted, origin) = sized(&shared, next, tier);
             let bytes = match load(ctx, &wanted) {
-                Ok(Some(texture)) => texture_bytes(texture.size),
+                Ok(Some(texture)) => texture_bytes(ctx, texture.size),
                 _ => 0,
             };
             shared.used(&wanted, &origin, tier, pass, bytes);
@@ -596,9 +823,14 @@ fn base(uri: &str) -> &str {
     }
 }
 
-/// RGBA plus a third for mipmaps.
-fn texture_bytes(size: Vec2) -> usize {
-    (size.x.max(1.0) * size.y.max(1.0) * 4.0 * 4.0 / 3.0) as usize
+/// RGBA texture memory (plus a third for mipmaps when mipmaps are enabled).
+fn texture_bytes(ctx: &Context, size: Vec2) -> usize {
+    let base = size.x.max(1.0) * size.y.max(1.0) * 4.0;
+    if crate::is_phone(ctx) {
+        base as usize
+    } else {
+        (base * 4.0 / 3.0) as usize
+    }
 }
 
 /// What a cover URI is: a file or a web url.
@@ -617,7 +849,7 @@ fn parse(uri: &str) -> Option<(Parsed, Option<u32>)> {
     }
     let path = b.strip_prefix("file://")?;
     let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png") {
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
         return None;
     }
     // Like egui_extras' file loader: `file:///C:/x` on Windows, else UNC.
@@ -772,11 +1004,10 @@ fn decode(source: &Source, tier: Option<u32>) -> Result<ColorImage, String> {
     ))
 }
 
-/// A JPEG at least twice as large as `side` decoded at 1/2, 1/4 or 1/8 of its
-/// size, the smallest that is still at least `side` on its long side (the
-/// scaling happens in the DCT, so a 3000 px cover for a 128 px tile never
-/// takes 36 MB of pixels). `None`: not such a JPEG, or one this decoder
-/// cannot scale (CMYK, 12-bit, anything it rejects); it is decoded whole.
+/// A JPEG larger than `side` decoded with IDCT downscaling (so a 3000 px cover
+/// for a small tile never allocates 36 MB of pixels). `None`: not a scalable
+/// JPEG larger than `side` (CMYK, 12-bit, anything the decoder rejects); it is
+/// decoded whole.
 fn scaled_jpeg(bytes: &[u8], side: u32) -> Option<image::DynamicImage> {
     if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return None;
@@ -785,7 +1016,7 @@ fn scaled_jpeg(bytes: &[u8], side: u32) -> Option<image::DynamicImage> {
     d.read_info().ok()?;
     let info = d.info()?;
     let long = u32::from(info.width.max(info.height));
-    if long < side * 2 || !matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8) {
+    if long <= side || !matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8) {
         return None;
     }
     let req = u16::try_from(side).ok()?;
@@ -840,12 +1071,14 @@ impl Shared {
     }
 
     fn enqueue(self: &Arc<Self>, ctx: &Context, job: Job) {
+        let max_workers = if crate::is_phone(ctx) { PHONE_WORKERS } else { WORKERS };
         let mut jobs = lock(&self.jobs);
         let cost = decode_cost(job.tier);
         jobs.queue.push(job);
-        // Over the decode budget a new thread would only leave again: the
-        // ones decoding take the job when they are done.
-        if jobs.workers < WORKERS && jobs.fits(cost) {
+        if jobs.idle > 0 {
+            self.jobs_cv.notify_one();
+        }
+        if jobs.needs_worker(max_workers, cost) {
             jobs.workers += 1;
             let (me, ctx) = (Arc::clone(self), ctx.clone());
             let spawned = std::thread::Builder::new()
@@ -857,36 +1090,54 @@ impl Shared {
         }
     }
 
-    /// Decodes queued covers, newest first (what was just scrolled to),
-    /// until the queue is empty. A decode that would take the pixels held
-    /// at once past [`DECODE_BUDGET`] is left to the thread decoding now
-    /// (there is one: something is in flight), and this one ends.
+    /// Decodes queued covers, newest first (what was just scrolled to).
+    /// Idle workers stay parked briefly so bursts of scrolling reuse threads
+    /// instead of spawning new OS threads for every screen of covers.
     fn work(&self, ctx: &Context) {
         loop {
-            let (mut job, cost) = {
+            let (mut job, mut cost) = {
                 let mut jobs = lock(&self.jobs);
-                let Some(job) = jobs.queue.pop() else {
-                    jobs.workers -= 1;
-                    return;
-                };
-                let cost = job.cost.unwrap_or_else(|| decode_cost(job.tier));
-                if !jobs.fits(cost) {
-                    jobs.queue.push(job);
-                    jobs.workers -= 1;
-                    return;
+                let mut waited = false;
+                loop {
+                    if let Some(job) = jobs.queue.pop() {
+                        let cost = job.cost.unwrap_or_else(|| decode_cost(job.tier));
+                        if jobs.fits(cost) {
+                            jobs.in_flight += cost;
+                            DECODING.store(jobs.in_flight, Ordering::Relaxed);
+                            break (job, cost);
+                        }
+                        jobs.queue.push(job);
+                        if jobs.in_flight == 0 || waited {
+                            jobs.workers -= 1;
+                            return;
+                        }
+                    } else if waited {
+                        jobs.workers -= 1;
+                        return;
+                    }
+                    jobs.idle += 1;
+                    let (g, res) = self
+                        .jobs_cv
+                        .wait_timeout(jobs, WORKER_IDLE_TIMEOUT)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    jobs = g;
+                    jobs.idle -= 1;
+                    if res.timed_out() {
+                        waited = true;
+                    }
                 }
-                jobs.in_flight += cost;
-                DECODING.store(jobs.in_flight, Ordering::Relaxed);
-                (job, cost)
             };
-            let release = || {
+            let release = |cost: usize| {
                 let mut jobs = lock(&self.jobs);
                 jobs.in_flight -= cost;
                 DECODING.store(jobs.in_flight, Ordering::Relaxed);
+                if !jobs.queue.is_empty() && jobs.idle > 0 {
+                    self.jobs_cv.notify_all();
+                }
             };
             // Forgotten (scrolled away) before its turn.
             if !matches!(lock(&self.slots).get(&job.uri), Some(Slot::Pending)) {
-                release();
+                release(cost);
                 continue;
             }
             // Before reading: a file rewritten in between is seen as changed
@@ -895,33 +1146,44 @@ impl Shared {
                 Source::File(path) => file_stamp(path),
                 Source::Web(..) => None,
             };
-            // What the source really takes to decode, from its header: a
-            // large picture waits for room in the budget like any other.
+            // What the source really takes to decode, from its header: upgrade
+            // the reservation in place whenever budget allows instead of
+            // re-queuing and re-statting every cover.
             let checked = match job.cost {
                 Some(_) => Ok(()),
                 None => source_cost(&job.source, job.tier).map(|real| {
                     job.cost = Some(real);
                 }),
             };
-            if checked.is_ok() && job.cost.is_some_and(|real| real > cost) {
-                release();
-                lock(&self.jobs).queue.push(job);
-                continue;
+            if checked.is_ok()
+                && let Some(real) = job.cost
+                && real > cost
+            {
+                let delta = real.saturating_sub(cost);
+                let mut jobs = lock(&self.jobs);
+                if jobs.in_flight == cost || jobs.in_flight + delta <= DECODE_BUDGET {
+                    jobs.in_flight += delta;
+                    cost = real;
+                    DECODING.store(jobs.in_flight, Ordering::Relaxed);
+                } else {
+                    jobs.in_flight -= cost;
+                    DECODING.store(jobs.in_flight, Ordering::Relaxed);
+                    jobs.queue.push(job);
+                    if jobs.idle > 0 {
+                        self.jobs_cv.notify_all();
+                    }
+                    continue;
+                }
             }
             let slot = match checked.and_then(|()| decode(&job.source, job.tier)) {
                 Ok(img) => Slot::Ready(Arc::new(img)),
                 Err(e) => Slot::Failed(e, Instant::now()),
             };
-            release();
-            if let (Source::Web(..), Slot::Ready(img)) = (&job.source, &slot) {
+            release(cost);
+            if let (Source::Web(..), Slot::Ready(img)) = (&job.source, &slot)
+                && self.wants_web_seed(&job.uri)
+            {
                 self.seed_web(&job.uri, img);
-            }
-            // The texture is all a web cover needs from now on; another
-            // tier reads it again from the disk cache.
-            if let Source::Web(url, _) = &job.source {
-                for l in ctx.loaders().bytes.lock().iter() {
-                    l.forget(url);
-                }
             }
             let mut slots = lock(&self.slots);
             if let Some(s @ Slot::Pending) = slots.get_mut(&job.uri) {
@@ -1006,11 +1268,32 @@ impl Shared {
     /// size decoded is enough, the seed is taken from 128 px anyway.
     fn seed_web(&self, uri: &str, img: &ColorImage) {
         let origin = lock(&self.lru).used.get(uri).map_or_else(|| base(uri).to_owned(), |u| u.origin.clone());
+        self.seed_web_origin(&origin, img);
+    }
+
+    fn seed_web_origin(&self, origin: &str, img: &ColorImage) {
         let mut seeds = lock(&self.web_seeds);
-        if !seeds.contains_key(&origin) {
+        if !seeds.contains_key(origin) {
             let seed = crate::color::seed_from_image(img.as_raw(), img.width(), img.height());
-            seeds.insert(origin, seed);
+            seeds.insert(origin.to_owned(), seed);
         }
+        drop(seeds);
+        lock(&self.seed_wanted).remove(origin);
+    }
+
+    /// True only when a web cover's palette seed is actually needed (pinned
+    /// playback covers or explicitly requested via [`web_seed`]).
+    fn wants_web_seed(&self, uri: &str) -> bool {
+        let (origin, pinned) = {
+            let lru = lock(&self.lru);
+            let origin = lru.used.get(uri).map_or_else(|| base(uri).to_owned(), |u| u.origin.clone());
+            let pinned = lru.pinned.contains(&origin);
+            (origin, pinned)
+        };
+        if lock(&self.web_seeds).contains_key(&origin) {
+            return false;
+        }
+        pinned || lock(&self.seed_wanted).contains(&origin)
     }
 
     /// At the end of a frame: cancels covers no longer drawn that are still
@@ -1021,11 +1304,17 @@ impl Shared {
         if ctx.will_discard() {
             return;
         }
+        self.uploads.store(0, Ordering::Relaxed);
         let pass = self.frame.fetch_add(1, Ordering::Relaxed);
         let shown = |u: &Use| u.last + 1 >= pass;
         // Read from a file that changed: forgotten even on screen, so the
         // next pass reads it again.
         let mut forget = std::mem::take(&mut *lock(&self.stale));
+        if !forget.is_empty() {
+            // The files changed under the covers drawn: a frame now, so an
+            // idle window shows them again instead of waiting for an event.
+            ctx.request_repaint();
+        }
         {
             let mut lru = lock(&self.lru);
             for uri in &forget {
@@ -1067,6 +1356,19 @@ impl Shared {
             if seeds.len() > MAX_SEEDS {
                 let live: HashSet<&str> = used.values().map(|u| u.origin.as_str()).collect();
                 seeds.retain(|url, _| live.contains(url.as_str()) || pinned.contains(url));
+            }
+            drop(seeds);
+            let mut wanted = lock(&self.seed_wanted);
+            if wanted.len() > 64 {
+                wanted.retain(|url| pinned.contains(url));
+            }
+        }
+        // Prune expired fade-in timestamps so covers scrolled past do not accumulate.
+        {
+            let mut ready = lock(&self.ready_at);
+            if ready.len() > 64 {
+                let now = ctx.input(|i| i.time);
+                ready.retain(|_, started| now - *started < FADE_DURATION_S * 2.0);
             }
         }
         // Thumbnails not drawn lately: forgetting them changes nothing (one
@@ -1124,7 +1426,35 @@ impl ImageLoader for CoverLoader {
         }
         match slots.remove(uri) {
             // The texture loader keeps the texture; no copy stays here.
-            Some(Slot::Ready(image)) => Ok(ImagePoll::Ready { image }),
+            Some(Slot::Ready(image)) => {
+                drop(slots);
+                let (origin, pinned, already_has_tier) = {
+                    let lru = lock(&self.0.lru);
+                    let origin = lru
+                        .used
+                        .get(uri)
+                        .map_or_else(|| base(uri).to_owned(), |u| u.origin.clone());
+                    let pinned = lru.pinned.contains(&origin);
+                    let already_has_tier = lru.used.values().any(|u| u.bytes > 0 && u.origin == origin);
+                    (origin, pinned, already_has_tier)
+                };
+                if !pinned && self.0.uploads.load(Ordering::Relaxed) >= upload_budget(ctx) {
+                    lock(&self.0.slots).insert(uri.to_owned(), Slot::Ready(image));
+                    ctx.request_repaint();
+                    return Ok(ImagePoll::Pending { size: None });
+                }
+                if !pinned {
+                    self.0.uploads.fetch_add(1, Ordering::Relaxed);
+                }
+                if !already_has_tier {
+                    // The cover itself just arrived (not a higher tier of one
+                    // already drawn): it fades in from now, never from a
+                    // timestamp kept from an earlier load.
+                    let now = ctx.input(|i| i.time);
+                    lock(&self.0.ready_at).insert(origin, now);
+                }
+                Ok(ImagePoll::Ready { image })
+            }
             Some(slot) => {
                 let r = match &slot {
                     Slot::Failed(e, at) => {
@@ -1169,6 +1499,8 @@ impl ImageLoader for CoverLoader {
     fn forget(&self, uri: &str) {
         lock(&self.0.slots).remove(uri);
         let origin = base(uri);
+        // Read again from now on: it fades in again when it comes back.
+        lock(&self.0.ready_at).remove(origin);
         let mut stamps = lock(&self.0.stamps);
         if let Some(sizes) = stamps.get_mut(origin) {
             sizes.remove(uri);
@@ -1181,6 +1513,7 @@ impl ImageLoader for CoverLoader {
     fn forget_all(&self) {
         lock(&self.0.slots).clear();
         lock(&self.0.stamps).clear();
+        lock(&self.0.ready_at).clear();
     }
 
     fn byte_size(&self) -> usize {
@@ -1195,7 +1528,7 @@ impl ImageLoader for CoverLoader {
     }
 
     fn has_pending(&self) -> bool {
-        lock(&self.0.slots).values().any(|s| matches!(s, Slot::Pending))
+        lock(&self.0.slots).values().any(|s| matches!(s, Slot::Pending | Slot::Ready(_)))
     }
 }
 
@@ -1353,26 +1686,23 @@ mod tests {
             Some(Header { width: 2048, height: 2048, scalable: true })
         );
         // From a file too.
-        let dir = std::env::temp_dir().join(format!("md3e-cmyk-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("cmyk.jpg");
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cmyk.jpg");
         std::fs::write(&p, jpeg_head(70_000, 4)).unwrap();
         assert!(source_cost(&Source::File(p), Some(128)).unwrap() >= full);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `n` solid PNG covers of `side` pixels in a fresh temp folder.
-    fn covers(name: &str, n: usize, side: u32) -> Vec<String> {
-        let dir = std::env::temp_dir().join(format!("md3e-covers-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        (0..n)
+    fn covers(name: &str, n: usize, side: u32) -> (tempfile::TempDir, Vec<String>) {
+        let dir = tempfile::Builder::new().prefix(&format!("md3e-covers-{name}-")).tempdir().unwrap();
+        let uris = (0..n)
             .map(|i| {
-                let p = dir.join(format!("{i}.png"));
+                let p = dir.path().join(format!("{i}.png"));
                 image::RgbImage::from_pixel(side, side, image::Rgb([i as u8, 0, 0])).save(&p).unwrap();
                 nikgob_view::file_uri(&p)
             })
-            .collect()
+            .collect();
+        (dir, uris)
     }
 
     /// One pass drawing `uris` into squares of `size` points.
@@ -1417,9 +1747,9 @@ mod tests {
     #[test]
     fn held_covers_stay_loaded_while_another_page_fills_the_budget() {
         let ctx = ctx();
-        let home = covers("held", 2, 300);
-        let other = covers("held-other", 6, 300);
-        let small = texture_bytes(vec2(128.0, 128.0));
+        let (_home_dir, home) = covers("held", 2, 300);
+        let (_other_dir, other) = covers("held-other", 6, 300);
+        let small = texture_bytes(&ctx, vec2(128.0, 128.0));
         set_budget(&ctx, 3 * small);
         hold(&ctx, home.iter().map(String::as_str));
         show(&ctx, &home, 72.0);
@@ -1433,12 +1763,12 @@ mod tests {
         };
         assert!(has(&home), "the held covers were forgotten");
         assert!(has(&other), "the visible ones stay too");
-        // A large copy of a held cover is not held.
-        show(&ctx, &home[..1], 400.0);
+        // A large copy (> HELD_TIER) of a held cover is not held.
+        show(&ctx, &home[..1], 600.0);
         pass(&ctx, &other, 72.0);
         pass(&ctx, &other, 72.0);
         let now = loaded(&ctx);
-        assert!(!now.iter().any(|l| l.ends_with("#512")), "{now:?}");
+        assert!(!now.iter().any(|l| l.ends_with("#1024")), "{now:?}");
         assert!(has(&home));
         // Held no longer: they go like any cover off screen.
         hold(&ctx, std::iter::empty());
@@ -1466,7 +1796,7 @@ mod tests {
     #[test]
     fn covers_decode_at_the_drawn_size() {
         let ctx = ctx();
-        let uris = covers("size", 1, 600);
+        let (_dir, uris) = covers("size", 1, 600);
         // Smaller tiers stand in while the next one decodes: wait until
         // nothing is left in the loader.
         let settled = |size: f32| {
@@ -1491,9 +1821,8 @@ mod tests {
 
     #[test]
     fn the_art_in_a_pillarboxed_frame_decodes_without_its_bars() {
-        let dir = std::env::temp_dir().join(format!("md3e-covers-bars-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("frame.png");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
         let img = image::RgbImage::from_fn(640, 360, |x, _| if (140..500).contains(&x) { image::Rgb([200, 40, 40]) } else { image::Rgb([0, 0, 0]) });
         img.save(&path).unwrap();
         let decoded = decode(&Source::File(path), Some(512)).unwrap();
@@ -1503,9 +1832,8 @@ mod tests {
 
     #[test]
     fn large_jpegs_decode_scaled_to_the_same_picture() {
-        let dir = std::env::temp_dir().join(format!("md3e-covers-jpeg-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("big.jpg");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.jpg");
         let img = image::RgbImage::from_fn(3000, 2400, |x, y| {
             image::Rgb([(x * 255 / 3000) as u8, (y * 255 / 2400) as u8, ((x + y) % 256) as u8 / 4 + 100])
         });
@@ -1524,14 +1852,17 @@ mod tests {
             let mean = diff as f64 / (got.pixels.len() * 3) as f64;
             assert!(mean < 2.0, "{side}: mean difference {mean}");
         }
-        // Not twice the tier: decoded whole as before.
-        assert!(scaled_jpeg(&std::fs::read(&path).unwrap(), 2048).is_none());
+        // Larger than the tier (3000 > 2048): IDCT scales it; at or below the
+        // image's own side (3000 <= 3000): decoded whole.
+        let raw = std::fs::read(&path).unwrap();
+        assert!(scaled_jpeg(&raw, 2048).is_some());
+        assert!(scaled_jpeg(&raw, 3000).is_none());
     }
 
     #[test]
     fn the_next_cover_loads_at_the_sizes_the_current_one_is_drawn_at() {
         let ctx = ctx();
-        let uris = covers("next", 2, 600);
+        let (_dir, uris) = covers("next", 2, 600);
         let (current, next) = (&uris[0], &uris[1]);
         // The current cover at two sizes (the bar and Now Playing).
         for _ in 0..5000 {
@@ -1564,7 +1895,7 @@ mod tests {
     #[test]
     fn the_next_real_art_of_a_thumbnail_loads_ahead() {
         let ctx = ctx();
-        let art = covers("next-real", 2, 600);
+        let (_dir, art) = covers("next-real", 2, 600);
         let (current, next) = ("https://i.ytimg.com/vi/cur/hqdefault.jpg", "https://i.ytimg.com/vi/nxt/hqdefault.jpg");
         let real = Arc::new(HashMap::from([(current.to_owned(), art[0].clone()), (next.to_owned(), art[1].clone())]));
         set_real_covers(&ctx, &real);
@@ -1622,7 +1953,7 @@ mod tests {
     #[test]
     fn a_size_read_before_the_file_changed_is_read_again() {
         let ctx = ctx();
-        let uris = covers("changed", 1, 600);
+        let (_dir, uris) = covers("changed", 1, 600);
         let uri = &uris[0];
         pin(&ctx, [uri.as_str()]);
         assert!(settles_at(&ctx, uri, 48.0, vec2(128.0, 128.0)));
@@ -1640,7 +1971,7 @@ mod tests {
     #[test]
     fn a_cover_file_that_failed_is_read_again_after_a_while() {
         let ctx = ctx();
-        let uris = covers("failed", 1, 300);
+        let (_dir, uris) = covers("failed", 1, 300);
         let path = path_of(&uris[0]);
         std::fs::remove_file(&path).unwrap();
         let s = shared(&ctx).unwrap();
@@ -1669,7 +2000,7 @@ mod tests {
     #[test]
     fn refresh_reads_again_the_covers_whose_files_changed() {
         let ctx = ctx();
-        let uris = covers("refresh", 2, 600);
+        let (_dir, uris) = covers("refresh", 2, 600);
         pin(&ctx, uris.iter().map(String::as_str));
         assert_eq!(show(&ctx, &uris, 48.0).iter().map(|t| t.size).collect::<Vec<_>>(), vec![vec2(128.0, 128.0); 2]);
         image::RgbImage::from_pixel(600, 300, image::Rgb([0, 200, 0])).save(path_of(&uris[0])).unwrap();
@@ -1683,7 +2014,7 @@ mod tests {
     #[test]
     fn a_growing_cover_shows_a_loaded_tier_while_decoding() {
         let ctx = ctx();
-        let uris = covers("grow", 1, 600);
+        let (_dir, uris) = covers("grow", 1, 600);
         show(&ctx, &uris, 48.0);
         let first = pass(&ctx, &uris, 400.0);
         assert_eq!(first[0].map(|t| t.size), Some(vec2(128.0, 128.0)));
@@ -1761,20 +2092,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(big, Some(vec2(256.0, 256.0)));
-        // Once decoded, no copy of a cover is left: no bytes, no image.
-        assert_eq!(decoded(&ctx), 0);
-        assert!(lock(&stub.forgotten).iter().any(|u| u == "https://spotify/abc"));
+        // Once decoded, no decoded image copy stays in CoverLoader (the bytes
+        // loader keeps fetched bytes in its own LRU until off-screen eviction).
+        let image_bytes: usize = ctx.loaders().image.lock().iter().map(|l| l.byte_size()).sum();
+        assert_eq!(image_bytes, 0);
         // The pending full size scrolled away meanwhile: its url is
         // forgotten too (it leaves the download queue).
         assert!(lock(&stub.forgotten).iter().any(|u| u == "https://g/a=w1200slow"));
+        // Once the Spotify cover itself scrolls off screen and is evicted, its
+        // bytes are forgotten too.
+        set_budget(&ctx, 0);
+        pass(&ctx, &[], 48.0);
+        pass(&ctx, &[], 48.0);
+        assert!(lock(&stub.forgotten).iter().any(|u| u == "https://spotify/abc"));
+        assert_eq!(decoded(&ctx), 0);
     }
 
     #[test]
     fn scrolling_a_long_library_keeps_textures_bounded() {
         let ctx = ctx();
-        let one = texture_bytes(vec2(128.0, 128.0));
+        let one = texture_bytes(&ctx, vec2(128.0, 128.0));
         set_budget(&ctx, 10 * one);
-        let uris = covers("scroll", 80, 300);
+        let (_dir, uris) = covers("scroll", 80, 300);
         pin(&ctx, [uris[0].as_str()]);
         show(&ctx, &uris[..1], 64.0);
         for start in 1..uris.len() - 4 {
@@ -1795,7 +2134,7 @@ mod tests {
     #[test]
     fn trimming_keeps_only_the_playing_cover() {
         let ctx = ctx();
-        let uris = covers("trim", 3, 300);
+        let (_dir, uris) = covers("trim", 3, 300);
         pin(&ctx, [uris[0].as_str(), uris[1].as_str()]);
         show(&ctx, &uris, 64.0);
         assert_eq!(loaded(&ctx).len(), 3);
@@ -1811,7 +2150,7 @@ mod tests {
     fn a_discarded_pass_forgets_nothing() {
         let ctx = ctx();
         set_budget(&ctx, 0);
-        let uris = covers("discard", 1, 300);
+        let (_dir, uris) = covers("discard", 1, 300);
         let first = show(&ctx, &uris, 64.0)[0].id;
         let mut passes = 0;
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1830,6 +2169,47 @@ mod tests {
         assert!(loaded(&ctx).is_empty());
     }
 
+    /// A burst of covers enqueued in one frame is decoded by several threads:
+    /// one parked worker is not enough for the twenty a screen of tiles asks
+    /// for, and it has not left `idle` yet when the next one arrives.
+    #[test]
+    fn a_burst_of_covers_starts_more_than_one_worker() {
+        let cost = decode_cost(Some(128));
+        let parked = Jobs { workers: 1, idle: 1, ..Jobs::default() };
+        assert!(!parked.needs_worker(WORKERS, cost), "one cover: the parked worker takes it");
+        let mut burst = Jobs { workers: 1, idle: 1, ..Jobs::default() };
+        for _ in 0..20 {
+            burst.queue.push(Job { uri: String::new(), source: Source::File(PathBuf::new()), tier: Some(128), cost: None });
+        }
+        assert!(burst.needs_worker(WORKERS, cost), "twenty covers, one parked worker");
+        // No room for another thread, or no room in the budget: none.
+        let full = Jobs { workers: WORKERS, ..burst };
+        assert!(!full.needs_worker(WORKERS, cost));
+        let busy = Jobs { in_flight: DECODE_BUDGET, workers: 1, idle: 0, ..Jobs::default() };
+        assert!(!busy.needs_worker(WORKERS, cost));
+        // Nothing parked and nothing waiting: no thread for nothing.
+        assert!(!Jobs::default().needs_worker(WORKERS, cost));
+    }
+
+    /// A cover asked anew, forgotten or all of them forgotten fades in again
+    /// when it comes back: no timestamp of an earlier load is kept.
+    #[test]
+    fn a_cover_read_again_fades_in_again() {
+        let ctx = ctx();
+        let s = shared(&ctx).unwrap();
+        let url = "https://x.invalid/fade.jpg";
+        let loader = CoverLoader(Arc::clone(&s));
+        lock(&s.ready_at).insert(url.to_owned(), 1.0);
+        refetch(&ctx, url);
+        assert!(lock(&s.ready_at).get(url).is_none(), "asked anew");
+        lock(&s.ready_at).insert(url.to_owned(), 1.0);
+        loader.forget(&format!("{url}#128"));
+        assert!(lock(&s.ready_at).get(url).is_none(), "forgotten");
+        lock(&s.ready_at).insert(url.to_owned(), 1.0);
+        loader.forget_all();
+        assert!(lock(&s.ready_at).is_empty(), "all forgotten");
+    }
+
     #[test]
     fn decodes_stay_within_their_budget_and_give_it_back() {
         assert!(decode_cost(Some(1024)) * 3 <= DECODE_BUDGET, "three middle sizes at once");
@@ -1839,7 +2219,7 @@ mod tests {
         assert!(!busy.fits(decode_cost(None)));
         assert!(Jobs::default().fits(decode_cost(None)), "one decode runs whatever it costs");
         let ctx = ctx();
-        let uris = covers("budget", 6, 300);
+        let (_dir, uris) = covers("budget", 6, 300);
         show(&ctx, &uris, 64.0);
         let s = shared(&ctx).unwrap();
         for _ in 0..5000 {
@@ -1850,5 +2230,158 @@ mod tests {
         }
         let jobs = lock(&s.jobs);
         assert_eq!((jobs.workers, jobs.in_flight), (0, 0));
+    }
+
+    #[test]
+    fn upload_budget_throttles_bursts_while_scrolling_and_pinned_bypasses() {
+        let ctx = ctx();
+        let (_dir, uris) = covers("upload-budget", 5, 160);
+        // Pin the last cover so it bypasses the scroll upload budget.
+        pin(&ctx, [uris[4].as_str()]);
+        // Seed all five decoded images directly in Ready slots so they compete
+        // for GPU upload on the very same frame.
+        let s = shared(&ctx).unwrap();
+        let img = Arc::new(ColorImage::new([64, 64], vec![egui::Color32::RED; 64 * 64]));
+        {
+            let mut slots = lock(&s.slots);
+            for u in &uris {
+                slots.insert(format!("{u}#128"), Slot::Ready(Arc::clone(&img)));
+            }
+        }
+        // Frame while scrolling (primary pointer down): at most UPLOAD_BUDGET_SCROLL
+        // non-pinned covers plus the pinned cover upload.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::PointerMoved(egui::pos2(20.0, 20.0)));
+        input.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(20.0, 20.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut got = Vec::new();
+        ctx.run_ui(input, |ui| {
+            got = uris.iter().map(|u| texture(ui.ctx(), u, vec2(64.0, 64.0), 1.0)).collect();
+        })
+        .drop_without_applying_deltas();
+        assert!(got[4].is_some(), "pinned cover must bypass scroll upload budget");
+        let non_pinned_ready = got[..4].iter().filter(|t| t.is_some()).count();
+        assert_eq!(non_pinned_ready, UPLOAD_BUDGET_SCROLL);
+        // Next frame drains the remaining two non-pinned covers.
+        let got2 = pass(&ctx, &uris, 64.0);
+        assert!(got2.iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn cover_fade_alpha_eases_and_respects_reduced_motion() {
+        let ctx = ctx();
+        crate::Theme::new(crate::ColorScheme::baseline(true), true).install(&ctx);
+        let (_dir, uris) = covers("fade", 1, 160);
+        let s = shared(&ctx).unwrap();
+        let img = Arc::new(ColorImage::new([64, 64], vec![egui::Color32::BLUE; 64 * 64]));
+        lock(&s.slots).insert(format!("{}#128", uris[0]), Slot::Ready(img));
+
+        let mut a0 = 1.0;
+        let mut raw = egui::RawInput { time: Some(1.0), ..Default::default() };
+        ctx.run_ui(raw.clone(), |ui| {
+            assert!(texture(ui.ctx(), &uris[0], vec2(64.0, 64.0), 1.0).is_some());
+            a0 = fade_alpha(ui.ctx(), &uris[0]);
+        })
+        .drop_without_applying_deltas();
+        assert!(a0 < 0.05, "expected fade start near 0, got {a0}");
+
+        raw.time = Some(1.09);
+        let mut a_mid = 0.0;
+        ctx.run_ui(raw.clone(), |ui| {
+            a_mid = fade_alpha(ui.ctx(), &uris[0]);
+        })
+        .drop_without_applying_deltas();
+        assert!(a_mid > 0.5 && a_mid < 0.98, "expected eased mid-fade, got {a_mid}");
+
+        // Reduced motion skips the fade immediately.
+        let mut rm = crate::Theme::get(&ctx);
+        rm.reduced_motion = true;
+        rm.install(&ctx);
+        let mut a_rm = 0.0;
+        ctx.run_ui(raw.clone(), |ui| {
+            a_rm = fade_alpha(ui.ctx(), &uris[0]);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(a_rm, 1.0);
+
+        let mut normal = crate::Theme::get(&ctx);
+        normal.reduced_motion = false;
+        normal.install(&ctx);
+        raw.time = Some(1.25);
+        let mut a_done = 0.0;
+        ctx.run_ui(raw, |ui| {
+            a_done = fade_alpha(ui.ctx(), &uris[0]);
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(a_done, 1.0);
+    }
+
+    #[test]
+    fn phone_3x_dpi_card_stays_in_512_tier() {
+        let ctx = ctx();
+        crate::set_phone(&ctx, true);
+        let (_dir, uris) = covers("phone-tier", 1, 900);
+        // 172 dp at 3× density = 516 px: should stay in #512 instead of #1024.
+        for _ in 0..5000 {
+            let mut got = None;
+            let mut raw = egui::RawInput::default();
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(3.0);
+            ctx.run_ui(raw, |ui| {
+                got = texture(ui.ctx(), &uris[0], vec2(172.0, 172.0), 1.0);
+            })
+            .drop_without_applying_deltas();
+            if let Some(t) = got {
+                assert_eq!(t.size, vec2(512.0, 512.0));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("phone cover did not load");
+    }
+
+    #[test]
+    fn phone_tiers_cap_cards_and_pick_192_for_rows() {
+        let ctx = ctx();
+        crate::set_phone(&ctx, true);
+        let mut raw = egui::RawInput::default();
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(3.5);
+        let mut tiers = (None, None, None);
+        ctx.run_ui(raw, |ui| {
+            tiers = (
+                pick_tier(ui.ctx(), vec2(52.0, 52.0), 1.0),
+                pick_tier(ui.ctx(), vec2(172.0, 172.0), 1.0),
+                pick_tier(ui.ctx(), vec2(320.0, 320.0), 1.0),
+            );
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(tiers, (Some(192), Some(512), Some(1024)));
+    }
+
+    #[test]
+    fn prefetch_decodes_in_background_without_uploading_texture() {
+        let ctx = ctx();
+        let (_dir, uris) = covers("prefetch", 1, 300);
+        let wanted = format!("{}#128", uris[0]);
+        for _ in 0..5000 {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                prefetch(ui.ctx(), &uris[0], vec2(48.0, 48.0));
+            })
+            .drop_without_applying_deltas();
+            let s = shared(&ctx).unwrap();
+            if matches!(lock(&s.slots).get(&wanted), Some(Slot::Ready(_))) {
+                // Zero GPU textures uploaded yet.
+                assert_eq!(textures(&ctx), 0);
+                // Drawing it now returns immediately on the very next pass.
+                let got = pass(&ctx, &uris, 48.0);
+                assert_eq!(got[0].map(|t| t.size), Some(vec2(128.0, 128.0)));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("prefetched cover did not become ready");
     }
 }

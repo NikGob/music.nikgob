@@ -1,11 +1,10 @@
-//! The three destinations of the bottom bar, each with a stack of its own:
-//! an album opened from Библиотека stays there while Главная is looked at,
-//! and the bar's tab brings it back as it was. Pages of the whole app
-//! (Главная, Библиотека on a tab, Настройки) switch the destination instead
-//! of stacking. Поиск has no tab: the search bar at the top of Главная and
-//! Библиотека opens it over the destination (Metrolist's).
+//! The four destinations of the bottom bar (Главная, Поиск, Библиотека,
+//! Настройки), each with a stack of its own: an album opened from Библиотека
+//! or Поиск stays there while Главная is looked at, and the bar's tab brings
+//! it back as it was. Pages of the whole app (Главная, Библиотека on a tab,
+//! Настройки) switch the destination instead of stacking.
 
-use nikgob_core::i18n::{Locale, locale, nav_in};
+use nikgob_core::i18n::{Locale, common_in, locale, nav_in};
 use nikgob_view::{Command, LibraryTab, Route};
 
 use nikgob_md3e::Icon;
@@ -14,18 +13,21 @@ use nikgob_md3e::Icon;
 pub enum Tab {
     #[default]
     Home,
+    Search,
     Library,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Self; 3] = [Self::Home, Self::Library, Self::Settings];
+    pub const ALL: [Self; 4] = [Self::Home, Self::Search, Self::Library, Self::Settings];
+    pub const WITHOUT_SEARCH: [Self; 3] = [Self::Home, Self::Library, Self::Settings];
 
     pub const fn index(self) -> usize {
         match self {
             Self::Home => 0,
-            Self::Library => 1,
-            Self::Settings => 2,
+            Self::Search => 1,
+            Self::Library => 2,
+            Self::Settings => 3,
         }
     }
 
@@ -33,6 +35,7 @@ impl Tab {
         let n = nav_in(loc);
         match self {
             Self::Home => n.home,
+            Self::Search => common_in(loc).search,
             Self::Library => n.library,
             Self::Settings => n.settings,
         }
@@ -46,6 +49,7 @@ impl Tab {
     pub const fn icon(self) -> Icon {
         match self {
             Self::Home => Icon::Home,
+            Self::Search => Icon::Search,
             Self::Library => Icon::LibraryMusic,
             Self::Settings => Icon::Settings,
         }
@@ -75,7 +79,7 @@ pub struct Change {
 #[derive(Clone, Debug, Default)]
 pub struct Nav {
     tab: Tab,
-    stacks: [Vec<Route>; 3],
+    stacks: [Vec<Route>; 4],
     change: Option<Change>,
 }
 
@@ -189,6 +193,8 @@ pub fn load_for(route: &Route) -> Option<Command> {
         Route::Stream(page) => Some(Command::LoadStream(page.clone())),
         Route::World(key) => Some(Command::LoadWorld(key.clone())),
         Route::Downloads(_) => Some(Command::LoadWishlist),
+        Route::Stats => Some(Command::LoadStats(Default::default())),
+        Route::History => Some(Command::LoadHistory),
         Route::Mix { .. } | Route::NewReleases | Route::Settings | Route::Lyrics | Route::Marks | Route::Devices => None,
     }
 }
@@ -251,6 +257,7 @@ mod tests {
     #[test]
     fn what_each_page_loads() {
         assert_eq!(load_for(&Route::Home), Some(Command::LoadHome));
+        assert_eq!(load_for(&Route::History), Some(Command::LoadHistory));
         assert_eq!(load_for(&Route::Settings), None);
         assert!(matches!(load_for(&release(3)), Some(Command::LoadRelease(_))));
     }

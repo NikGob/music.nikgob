@@ -2178,3 +2178,49 @@ fn old_tracklist_misses_go_once() {
     assert_eq!(lib.ask_missed_tracklists_again().unwrap(), None);
     assert!(lib.cache_get("tracklist.e").unwrap().is_some(), "a new miss stays");
 }
+
+/// First-time sign-in to YouTube Music with historical likes must never bump
+/// already-liked old songs or newly-imported old YouTube likes above tracks
+/// the user recently liked locally.
+#[test]
+fn historical_remote_likes_stay_below_existing_local_likes() {
+    let lib = lib();
+    let mut yt_old_existing = sp(0);
+    yt_old_existing.id = RemoteId::new(Service::Youtube, "yt-old-existing");
+    yt_old_existing.title = "Old Song".into();
+    yt_old_existing.isrc = None;
+    let mut yt_imported_new = sp(1);
+    yt_imported_new.id = RemoteId::new(Service::Youtube, "yt-imported-1");
+    yt_imported_new.title = "YT Newer".into();
+    yt_imported_new.isrc = None;
+    let mut yt_imported_old = sp(2);
+    yt_imported_old.id = RemoteId::new(Service::Youtube, "yt-imported-2");
+    yt_imported_old.title = "YT Older".into();
+    yt_imported_old.isrc = None;
+
+    let old_local = lib.upsert_stream_track(&yt_old_existing).unwrap();
+    let recent_local = lib
+        .upsert_track(&Track::new("Liked Yesterday", ArtistCredit::single("Local Artist", None)))
+        .unwrap()
+        .id;
+    let yt1 = lib.upsert_stream_track(&yt_imported_new).unwrap();
+    let yt2 = lib.upsert_stream_track(&yt_imported_old).unwrap();
+
+    // User liked old_local long ago, recent_local yesterday.
+    lib.like(old_local).unwrap();
+    lib.like(recent_local).unwrap();
+
+    // Historical initial pull from YouTube Music returns [yt1 (newer), yt2 (older), old_local].
+    let empty_songs = std::collections::HashMap::new();
+    lib.take_remote_likes_ordered(
+        &[yt_imported_new, yt_imported_old, yt_old_existing],
+        &empty_songs,
+        &[],
+        crate::now_ms(),
+        true,
+    )
+    .unwrap();
+
+    let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+    assert_eq!(order, vec![recent_local, old_local, yt1, yt2]);
+}

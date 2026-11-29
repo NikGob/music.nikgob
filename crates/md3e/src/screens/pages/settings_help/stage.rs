@@ -32,7 +32,8 @@ impl SettingId {
     pub fn part(self) -> Option<Part> {
         use SettingId::*;
         Some(match self {
-            Theme | Contrast | Scheme | ReducedMotion | NpMotion | HomeSections | PlayerButton(_) => Part::Whole,
+            Theme | Contrast | Scheme | DesignStyle | GlassVariant | ReduceTransparency | ReducedMotion | NpMotion | HomeSections
+            | PlayerButton(_) => Part::Whole,
             Preset(v::presets::Area::Track | v::presets::Area::Lyrics) => Part::Whole,
             CoverShape | ShapeRange | ShapePick | CoverSpin | CoverDir | CoverSpinSpeed | CoverPulse | CoverPulseStrength
             | CoverPauseMorph | CoverClickPause | DblClickShape | TapWait => Part::Cover,
@@ -40,13 +41,13 @@ impl SettingId {
             Ambient | AmbientStrength | BgShapes | BgCount | BgSize | BgOpacity | BgSpeed | BgReact | BgColors | BgHue => {
                 Part::Background
             }
-            ProgressWave => Part::Progress,
+            ProgressWave | ShowBitrate => Part::Progress,
             NpVolume | NpVolumeHold => Part::Volume,
             LyricsStyle | LyricsUnit | LyricsSmooth | LightSpeed | WaveJump | JumpSpeed | LyricsLift | LyricsLead | LyricsDim
             | LyricsGlow | WaveFallback => Part::LyricsLine,
             LyricsScale | LyricsCascade | LyricsReturn => Part::LyricsColumn,
             LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade => Part::LyricsEdges,
-            LyricsGap | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown => Part::LyricsPause,
+            LyricsGap | LyricsGapHeight | LyricsGapSize | LyricsCountdown => Part::LyricsPause,
             MixesProfiles | MixesEverything | MixesMoods | MixesOnRepeat | BackgroundCards | ProfileNames
             | HiddenMixes => Part::Home(Section::Mixes),
             AlbumDate => Part::AlbumDate,
@@ -76,7 +77,7 @@ impl SettingId {
         match self {
             WaveJump | JumpSpeed if q.lyrics_style != 2 => q.lyrics_style = 2,
             LyricsLift if q.lyrics_style != 0 => q.lyrics_style = 0,
-            LyricsGapWaves | LyricsGapHeight if q.lyrics_gap_style % 2 == 0 => q.lyrics_gap_style += 1,
+            LyricsGapHeight if q.lyrics_gap_style % 2 == 0 => q.lyrics_gap_style += 1,
             LyricsSmooth | LightSpeed if q.lyrics_style == 1 && q.lyrics_unit == v::LYRICS_BY_LETTERS => {
                 q.lyrics_unit = v::LYRICS_BY_SYLLABLES;
             }
@@ -99,7 +100,7 @@ impl SettingId {
             LyricsCascade => Script::LyricsStep,
             LyricsReturn => Script::LyricsReturn,
             LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade => Script::EdgesScroll,
-            LyricsGap | LyricsGapWaves | LyricsGapHeight | LyricsGapSize => Script::Interlude,
+            LyricsGap | LyricsGapHeight | LyricsGapSize => Script::Interlude,
             LyricsCountdown => Script::Countdown,
             WaveFallback => Script::LineTimes,
             _ => Script::None,

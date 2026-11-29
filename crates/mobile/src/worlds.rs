@@ -20,7 +20,7 @@ const RADIUS: f32 = 28.0;
 /// Movement under this is still a tap.
 const SLOP: f32 = 8.0;
 /// A pull is sideways once it went this far, and mostly so.
-const SIDEWAYS: f32 = 14.0;
+const SIDEWAYS: f32 = 8.0;
 
 /// A card's width in a row `view` wide (between the margins): one card
 /// fills it, several leave the next one peeking in.
@@ -89,10 +89,19 @@ impl Worlds {
         let max = max_offset(view, w, n);
         let now = anim::now(&ctx);
 
+        let blocked = nikgob_md3e::is_control_drag(&ctx) || nikgob_md3e::is_scroll_blocked(&ctx);
         let (pressed, down, origin, pos, velocity) =
             ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.velocity()));
-        if pressed
+        if blocked {
+            if let Some(p) = self.pull.take()
+                && p.sideways == Some(true)
+            {
+                let x = self.x.value(now);
+                self.x.release(x, 0.0, settle(x, 0.0, step, max), theme.motion.default_spatial, now);
+            }
+        } else if pressed
             && let Some(o) = origin
+            && !nikgob_md3e::is_pointer_occluded(&ctx, o)
             && ui.clip_rect().intersect(row).contains(o)
             && n > 1
         {
@@ -102,13 +111,19 @@ impl Worlds {
             let d = pos.map_or(vec2(0.0, 0.0), |q| q - p.origin);
             if down {
                 if p.sideways.is_none() {
-                    if d.x.abs() > SIDEWAYS && d.x.abs() > d.y.abs() * 1.4 {
+                    let locked = nikgob_md3e::drag_axis(&ctx);
+                    if locked == nikgob_md3e::DragAxis::Vertical {
+                        p.sideways = Some(false);
+                    } else if locked == nikgob_md3e::DragAxis::Horizontal
+                        || (d.x.abs() >= SIDEWAYS && d.x.abs() > d.y.abs() * 1.15)
+                    {
                         p.sideways = Some(true);
-                    } else if d.length() > SLOP {
+                    } else if d.y.abs() >= SLOP && d.y.abs() >= d.x.abs() * 0.87 {
                         p.sideways = Some(false);
                     }
                 }
                 if p.sideways == Some(true) {
+                    nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Horizontal);
                     let raw = p.from - d.x;
                     // Past the ends it goes on with resistance.
                     let x = if raw < 0.0 {
@@ -151,8 +166,8 @@ impl Worlds {
                 nav = Some(Route::World(world.key.clone()));
             }
         }
-        // A pull that moved the row is not a tap on a card.
-        if self.pull.is_some_and(|p| p.sideways == Some(true)) { None } else { nav }
+        // A pull that moved the row (or an occluded/blocked touch) is not a tap on a card.
+        if blocked || self.pull.is_some_and(|p| p.sideways == Some(true)) { None } else { nav }
     }
 }
 

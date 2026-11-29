@@ -11,6 +11,9 @@ use crate::text::can_hold;
 /// words (a window alone lets a line take its neighbour's sounds: 97 % of
 /// words within 0.3 s fell to 65 % when every line was aligned so).
 pub(super) fn realign_lines(em: &Emissions, vocab: &Vocab, lines: &[LyricLine], placed: &mut [Placed], offset: f32, skip: &[bool]) {
+    if !em.fps.is_finite() || em.fps <= 0.0 || em.frames() == 0 {
+        return;
+    }
     let starts: Vec<f32> = lines.iter().map(|l| l.start.as_secs_f32() - offset).collect();
     let total = em.secs(em.frames());
     for (li, l) in lines.iter().enumerate() {
@@ -66,6 +69,9 @@ pub(super) fn source_ends(lines: &[LyricLine], offset: f32) -> Vec<Option<f32>> 
 /// aligned again between its own start and that end; a word that only
 /// runs over is cut there.
 pub(super) fn hold_to_source(em: &Emissions, vocab: &Vocab, lines: &[LyricLine], placed: &mut [Placed], offset: f32, skip: &[bool]) {
+    if !em.fps.is_finite() || em.fps <= 0.0 || em.frames() == 0 {
+        return;
+    }
     let ends = source_ends(lines, offset);
     let total = em.secs(em.frames());
     for (li, l) in lines.iter().enumerate() {
@@ -127,7 +133,7 @@ pub struct VoiceEnds<'a> {
 /// put it.
 pub fn end_with_voice(lines: &mut [LyricLine], v: VoiceEnds<'_>, bounds: &[Option<f32>]) {
     let VoiceEnds { voiced, step, tail, level, tuning } = v;
-    if voiced.is_empty() || step <= 0.0 {
+    if voiced.is_empty() || !step.is_finite() || step <= 0.0 {
         return;
     }
     // Where the next sung line starts, after each line.

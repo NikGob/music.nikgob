@@ -239,19 +239,29 @@ pub(crate) fn plan(files: Vec<PathBuf>, cues: &[PathBuf]) -> Plan {
                 if sheet.files[i].tracks.len() < 2 || !image_ext {
                     continue;
                 }
-                // Two sheets of one image (the same sheet in two encodings):
-                // the first one.
-                if found.iter().any(|f| f.path == path) {
-                    continue;
-                }
-                found.push(Image {
-                    path,
+                let candidate = Image {
+                    path: path.clone(),
                     cue: cue_path.clone(),
                     sheet: sheet.clone(),
                     file: i,
                     disc_no: 1,
                     disc_total: None,
-                });
+                };
+                // Multiple sheets pointing to one image (e.g. different encodings
+                // or alternate sheets): pick the best one deterministically.
+                if let Some(existing) = found.iter_mut().find(|f| f.path == path) {
+                    if cue_rank(&candidate, &given_cues) > cue_rank(existing, &given_cues) {
+                        log::info!(
+                            "cue: preferring {} over {} for {}",
+                            candidate.cue.display(),
+                            existing.cue.display(),
+                            path.display()
+                        );
+                        *existing = candidate;
+                    }
+                    continue;
+                }
+                found.push(candidate);
             }
         }
         if found.is_empty() {
@@ -287,6 +297,26 @@ pub(crate) fn plan(files: Vec<PathBuf>, cues: &[PathBuf]) -> Plan {
         .cloned()
         .collect();
     Plan { files, images }
+}
+
+/// Deterministic preference key when multiple `.cue` sheets in a folder
+/// reference the same image file: prefer exact stem match, explicitly selected
+/// `.cue` files, richer track/album metadata, then lexicographically earlier
+/// path (via `Reverse`).
+fn cue_rank(img: &Image, given_cues: &HashSet<&PathBuf>) -> (bool, bool, usize, usize, bool, std::cmp::Reverse<PathBuf>) {
+    let same_stem = img
+        .cue
+        .file_stem()
+        .zip(img.path.file_stem())
+        .is_some_and(|(a, b)| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()));
+    let explicit = given_cues.contains(&img.cue);
+    let tracks = &img.sheet.files[img.file].tracks;
+    let titled = tracks
+        .iter()
+        .filter(|t| t.title.as_deref().is_some_and(|s| !s.trim().is_empty()))
+        .count();
+    let has_album = img.sheet.title.as_deref().is_some_and(|s| !s.trim().is_empty());
+    (same_stem, explicit, titled, tracks.len(), has_album, std::cmp::Reverse(img.cue.clone()))
 }
 
 /// Disc numbers of the sheets of one album folder (a `CD1`/`CD2` folder
@@ -773,12 +803,17 @@ pub(crate) fn apply(seg: &Segment, tags: &mut TagSet, info: &mut FileInfo) {
 /// The sheet kept with an image master: `<masters>/<hash>.cue`, a copy of
 /// its bytes as they came (one sheet may serve several images; an Inbox
 /// sheet goes only once every image of it is kept, see [`sheet_done`]).
-/// A sheet already there stays (never overwritten). Returns its place.
+/// If `<masters>/<hash>.cue` already exists with different content, it is
+/// atomically updated to the incoming sheet. Returns its place.
 pub(crate) fn keep_sheet(masters_dir: &Path, sheet: &Path, hash: &str) -> Result<PathBuf> {
     let dest = masters_dir.join(format!("{hash}.cue"));
-    if !long_path(&dest).exists() {
-        fsutil::copy_file_verified(sheet, &dest, None)?;
+    let incoming = std::fs::read(long_path(sheet)).map_err(fsutil::io_err(sheet))?;
+    if long_path(&dest).exists()
+        && std::fs::read(long_path(&dest)).ok().as_deref() == Some(incoming.as_slice())
+    {
+        return Ok(dest);
     }
+    crate::master_files::write_whole(&dest, &incoming)?;
     Ok(dest)
 }
 
@@ -1078,10 +1113,24 @@ INDEX 01 00:00:00
         keep_sheet(&masters, &sheet, "h2").unwrap();
         assert!(masters.join("h1.cue").is_file() && masters.join("h2.cue").is_file());
         assert!(sheet.is_file(), "the Inbox sheet is not moved by the first image");
-        // A sheet kept before is never overwritten.
+        // When a different incoming sheet arrives for the same image hash, it updates atomically.
         std::fs::write(masters.join("h1.cue"), b"earlier").unwrap();
         keep_sheet(&masters, &sheet, "h1").unwrap();
-        assert_eq!(std::fs::read(masters.join("h1.cue")).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(masters.join("h1.cue")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn multiple_sheets_for_one_image_are_chosen_deterministically() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("Album");
+        touch(&a.join("CDImage.flac"));
+        // Alphabetically earlier sheet has no titles and a different stem;
+        // matching-stem sheet has full titles and must win deterministically.
+        std::fs::write(a.join("00_fallback.cue"), TWO).unwrap();
+        std::fs::write(a.join("CDImage.cue"), TITLED).unwrap();
+        let p = plan(vec![a.join("CDImage.flac")], &[]);
+        assert_eq!(p.images.len(), 1);
+        assert_eq!(p.images[0].cue, a.join("CDImage.cue"));
     }
 
     #[test]

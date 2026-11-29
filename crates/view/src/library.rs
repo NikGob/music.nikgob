@@ -243,6 +243,10 @@ pub struct PlaylistCard {
     /// What to show: the custom picture, the 2x2 collage or the most common
     /// album cover, or a generated placeholder (see [`PlaylistCoverMode`]).
     pub cover: Option<Cover>,
+    /// Up to four distinct album covers for rendering a live 2x2 mosaic when
+    /// a disk collage cannot be pre-baked (e.g. streaming covers).
+    #[serde(default)]
+    pub covers: Vec<Cover>,
     pub track_count: u32,
     pub pinned: bool,
     pub cover_mode: PlaylistCoverMode,

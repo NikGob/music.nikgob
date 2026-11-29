@@ -1621,6 +1621,7 @@ fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64) {
             library: 184 * GB + GB / 5,
             masters: 112 * GB,
             disks: vec![nikgob_view::DiskSpace { name: "D:".into(), free: 410 * GB, total: 931 * GB }],
+            ..nikgob_view::StorageView::default()
         };
     }
     let m = &mut s.mesh;

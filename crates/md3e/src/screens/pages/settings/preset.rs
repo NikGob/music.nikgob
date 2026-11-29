@@ -281,7 +281,8 @@ fn tiles(ui: &mut Ui, area: Area, p: &Prefs, custom: bool, current: usize) -> (O
             // The tile under the pointer and the chosen lyrics look move,
             // when in sight (a row scrolled away asks for no frames) and
             // unless motion is reduced.
-            let moving = (resp.hovered() || (selected && area == Area::Lyrics)) && !app.reduced_motion && ui.is_rect_visible(card);
+            let hovered = !crate::suppress_hover(&ctx) && resp.hovered();
+            let moving = (hovered || (selected && area == Area::Lyrics)) && !app.reduced_motion && ui.is_rect_visible(card);
             let shown = offered(area, p, i);
             let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(card).id_salt(("set-preset-tile-ui", area, i)));
             tui.set_clip_rect(ui.clip_rect().intersect(card));
@@ -294,7 +295,7 @@ fn tiles(ui: &mut Ui, area: Area, p: &Prefs, custom: bool, current: usize) -> (O
             // The hover and press state layers fade in and out (M3).
             let layer = if resp.is_pointer_button_down_on() {
                 0.10
-            } else if resp.hovered() {
+            } else if hovered {
                 0.08
             } else {
                 0.0

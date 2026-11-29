@@ -249,6 +249,8 @@ pub(crate) struct Parsed {
 pub(crate) struct Fetched {
     liked: Result<Vec<StreamTrack>, StreamError>,
     playlists: Vec<StreamPlaylist>,
+    /// Failure fetching the playlist listing itself (`my_playlists`).
+    playlists_err: Option<StreamError>,
     /// Playlists that could not be fetched.
     missed: usize,
     recent: Result<Vec<Played>, StreamError>,
@@ -298,6 +300,8 @@ struct ColdJob {
     /// Steps in total, for the progress bar of the worker part.
     steps: usize,
     problems: Vec<ColdProblem>,
+    /// Enqueue imported likes without a local file into «Хочу скачать».
+    queue_wishlist: bool,
 }
 
 #[derive(Default)]
@@ -434,19 +438,36 @@ fn wanted(i: &Item, full: &HashMap<String, StreamTrack>) -> Wanted {
 /// Looks up YouTube video ids an export lists without a title: one a
 /// second, stopping at a rate limit or after [`YT_LOOKUP_FAILS`] failures
 /// in a row (the rest keep the id as their title and are completed later,
-/// a few at a time). A video YouTube Music has no details of stays unknown.
+/// a few at a time). Uses [`StreamService::tracks`] so plain uploads that
+/// YouTube Music has no song details for fall back to the video page instead
+/// of failing the batch.
 async fn youtube_lookups(svc: Arc<dyn StreamService>, ids: Vec<String>) -> HashMap<String, StreamTrack> {
+    youtube_lookups_spaced(svc, ids, YT_LOOKUP_EVERY).await
+}
+
+async fn youtube_lookups_spaced(
+    svc: Arc<dyn StreamService>,
+    ids: Vec<String>,
+    every: Duration,
+) -> HashMap<String, StreamTrack> {
     let mut out = HashMap::new();
     let total = ids.len();
     let (mut failed, mut gone) = (0, 0);
     for (i, id) in ids.into_iter().enumerate() {
-        if i > 0 {
-            tokio::time::sleep(YT_LOOKUP_EVERY).await;
+        if i > 0 && !every.is_zero() {
+            tokio::time::sleep(every).await;
         }
-        match svc.track(&id).await {
-            Ok(t) => {
+        match svc.tracks(std::slice::from_ref(&id)).await {
+            Ok(mut list) => {
                 failed = 0;
-                out.insert(id, t);
+                match list.pop().flatten() {
+                    Some(t) => {
+                        out.insert(id, t);
+                    }
+                    None => {
+                        gone += 1;
+                    }
+                }
             }
             Err(e @ StreamError::RateLimited { .. }) => {
                 log::warn!("youtube: export look-ups stopped after {i} of {total}: {e}");
@@ -557,7 +578,10 @@ fn store_history(
         let mut events = Vec::with_capacity(chunk.len() * 2);
         for p in chunk {
             let track = match &p.item.id {
-                Some(id) => tracks[&RemoteId::new(p.item.service, id.clone())],
+                Some(id) => match tracks.get(&RemoteId::new(p.item.service, id.clone())) {
+                    Some(&t) => t,
+                    None => continue,
+                },
                 None => {
                     let key = (p.item.service, sort_key(&p.item.artist), sort_key(&p.item.title));
                     match named.get(&key) {
@@ -593,7 +617,9 @@ fn store_history(
                 });
             };
             push(p.start_ms, EventType::Start);
-            let end = p.start_ms + p.ms_played.unwrap_or(0) as i64;
+            let end = p
+                .start_ms
+                .saturating_add(i64::try_from(p.ms_played.unwrap_or(0)).unwrap_or(0));
             match p.outcome {
                 Outcome::Complete => push(end, EventType::Complete),
                 Outcome::Skip => push(end, EventType::Skip),
@@ -729,33 +755,19 @@ fn send(tx: &Sender<Internal>, m: ColdMsg) {
     let _ = tx.send(Internal::Stream(Msg::Cold(m)));
 }
 
-/// The whole background part of an export import (`saved`: the songs of
-/// the music library are read).
-async fn read_export(
-    job: u64,
-    path: PathBuf,
-    lib: Library,
-    youtube: Option<Arc<dyn StreamService>>,
-    deezer: Option<Arc<dyn StreamService>>,
-    saved: bool,
-    loc: nikgob_core::i18n::Locale,
-    tx: Sender<Internal>,
-) -> Result<Box<Parsed>, ColdFailure> {
-    let mut data: ExportData = tokio::task::spawn_blocking(move || export::read_export(&path, saved, loc))
-        .await
-        .map_err(|e| ColdFailure::Words(e.to_string()))??;
-    if data.is_empty() {
-        return Err(ColdFailure::Reasons(vec![ColdProblem::Known(if data.problems.is_empty() {
-            ColdProblemKind::ExportNotFound
-        } else {
-            ColdProblemKind::ExportRead { problems: data.problems.clone() }
-        })]));
-    }
-    // How a watch history's plays ended: by the gaps between its entries,
-    // music or not.
+/// Fast local classification shared by preview and commit so both agree on
+/// detected music playlists and music plays without hitting the network.
+struct ExportClassification {
+    known: HashSet<String>,
+    artists: HashSet<String>,
+    music: HashSet<String>,
+    plain: HashSet<String>,
+    skipped_playlists: usize,
+    music_plays: usize,
+}
+
+fn classify_export(lib: &Library, data: &mut ExportData) -> ExportClassification {
     export::infer_outcomes(&mut data.plays, |_| None);
-    // Its music: what a «- Topic» channel, a known
-    // video or an artist the user has says is a song.
     let mut known: HashSet<String> = data
         .likes
         .iter()
@@ -770,7 +782,12 @@ async fn read_export(
             .filter(|r| r.service == Service::Youtube)
             .map(|r| r.id),
     );
-    let mut artists: HashSet<String> = lib.artist_names().unwrap_or_default().iter().map(|(_, n)| export::artist_key(n)).collect();
+    let mut artists: HashSet<String> = lib
+        .artist_names()
+        .unwrap_or_default()
+        .iter()
+        .map(|(_, n)| export::artist_key(n))
+        .collect();
     artists.extend(
         data.likes
             .iter()
@@ -779,15 +796,20 @@ async fn read_export(
             .map(|a| export::artist_key(a)),
     );
     artists.extend(
-        data.plays.iter().filter(|p| p.watched.is_some_and(|w| w.topic)).map(|p| export::artist_key(&p.item.artist)),
+        data.plays
+            .iter()
+            .filter(|p| p.watched.is_some_and(|w| w.topic))
+            .map(|p| export::artist_key(&p.item.artist)),
     );
     artists.retain(|a| a.chars().count() >= 3);
-    // YouTube playlists of plain videos stay out; the ones that cannot be
-    // music whatever their unknown videos are go before the look-ups.
+
     let music: HashSet<String> = data
         .plays
         .iter()
-        .filter(|p| export::is_music_play(p, &known, &artists))
+        .filter(|p| {
+            export::is_music_play(p, &known, &artists)
+                || (!export::non_music_title(&p.item.title) && export::music_video_title(&p.item.title))
+        })
         .map(|p| &p.item)
         .chain(&data.likes)
         .chain(&data.saved)
@@ -796,8 +818,164 @@ async fn read_export(
         .collect();
     let plain = std::mem::take(&mut data.plain_watched);
     let mut skipped_playlists = 0;
+    data.playlists.retain(|p| {
+        let ok = p.explicit_music
+            || p.service != Service::Youtube
+            || music_playlist(&p.items, |id| is_music(id, &music, &plain, &HashMap::new()), true);
+        if !ok {
+            log::info!("export: playlist «{}» left out: not music", p.name);
+            skipped_playlists += 1;
+        }
+        ok
+    });
+    let mut preview_known = known.clone();
+    preview_known.extend(
+        data.playlists
+            .iter()
+            .filter(|p| p.service == Service::Youtube)
+            .flat_map(|p| &p.items)
+            .filter_map(|i| i.id.clone()),
+    );
+    let music_plays = data
+        .plays
+        .iter()
+        .filter(|p| export::is_music_play(p, &preview_known, &artists))
+        .count();
+    ExportClassification {
+        known,
+        artists,
+        music,
+        plain,
+        skipped_playlists,
+        music_plays,
+    }
+}
+
+/// Applies user-selected import options after classification so preview indices
+/// match `data.playlists` 1-to-1 and playlist classification stays accurate.
+fn apply_import_options(data: &mut ExportData, options: &v::ExportImportOptions) {
+    if let Some(selected) = &options.selected_playlists {
+        let keep: HashSet<usize> = selected.iter().copied().collect();
+        let mut idx = 0usize;
+        data.playlists.retain(|_| {
+            let ok = keep.contains(&idx);
+            idx += 1;
+            ok
+        });
+    }
+    if !options.import_likes {
+        data.likes.clear();
+    }
+    if !options.import_saved {
+        data.saved.clear();
+    }
+    if !options.import_history {
+        data.plays.clear();
+    }
+}
+
+fn build_export_preview(path: PathBuf, lib: &Library, loc: Locale) -> v::ExportPreviewView {
+    let source_name = path
+        .file_name()
+        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let mut data = match export::read_export(&path, true, loc) {
+        Ok(d) => d,
+        Err(e) => {
+            return v::ExportPreviewView {
+                path,
+                source_name,
+                loading: false,
+                error: Some(e),
+                services: Vec::new(),
+                files: 0,
+                total_plays: 0,
+                music_plays: 0,
+                likes: 0,
+                saved: 0,
+                playlists: Vec::new(),
+                skipped_playlists: 0,
+                problems: Vec::new(),
+            };
+        }
+    };
+    let cls = classify_export(lib, &mut data);
+    let mut services = Vec::new();
+    for svc in [Service::Spotify, Service::Youtube, Service::Soundcloud, Service::Deezer] {
+        let present = data.plays.iter().any(|p| p.item.service == svc)
+            || data.likes.iter().any(|i| i.service == svc)
+            || data.saved.iter().any(|i| i.service == svc)
+            || data.playlists.iter().any(|p| p.service == svc || p.items.iter().any(|i| i.service == svc));
+        if present {
+            services.push(svc);
+        }
+    }
+    let playlists: Vec<v::ExportPreviewPlaylist> = data
+        .playlists
+        .iter()
+        .enumerate()
+        .map(|(index, p)| v::ExportPreviewPlaylist {
+            index,
+            name: p.name.clone(),
+            service: p.service,
+            tracks: p.items.len(),
+        })
+        .collect();
+    let empty = cls.music_plays == 0 && data.likes.is_empty() && data.saved.is_empty() && playlists.is_empty();
+    let error = empty.then(|| {
+        if data.problems.is_empty() {
+            nikgob_core::i18n::export_import_in(loc).empty_error.to_owned()
+        } else {
+            data.problems.join("; ")
+        }
+    });
+    v::ExportPreviewView {
+        path,
+        source_name,
+        loading: false,
+        error,
+        services,
+        files: data.files.len(),
+        total_plays: data.plays.len(),
+        music_plays: cls.music_plays,
+        likes: data.likes.len(),
+        saved: data.saved.len(),
+        playlists,
+        skipped_playlists: cls.skipped_playlists,
+        problems: data.problems,
+    }
+}
+
+/// The whole background part of an export import with selective user options.
+async fn read_export_with(
+    job: u64,
+    path: PathBuf,
+    lib: Library,
+    youtube: Option<Arc<dyn StreamService>>,
+    deezer: Option<Arc<dyn StreamService>>,
+    options: v::ExportImportOptions,
+    loc: nikgob_core::i18n::Locale,
+    tx: Sender<Internal>,
+) -> Result<Box<Parsed>, ColdFailure> {
+    let mut data: ExportData = tokio::task::spawn_blocking(move || export::read_export(&path, true, loc))
+        .await
+        .map_err(|e| ColdFailure::Words(e.to_string()))??;
+    if data.is_empty() {
+        return Err(ColdFailure::Reasons(vec![ColdProblem::Known(if data.problems.is_empty() {
+            ColdProblemKind::ExportNotFound
+        } else {
+            ColdProblemKind::ExportRead { problems: data.problems.clone() }
+        })]));
+    }
+    let cls = classify_export(&lib, &mut data);
+    let mut known = cls.known;
+    let artists = cls.artists;
+    let music = cls.music;
+    let plain = cls.plain;
+    let mut skipped_playlists = cls.skipped_playlists;
+    apply_import_options(&mut data, &options);
     let mut keep = |p: &export::ExportPlaylist, full: &HashMap<String, StreamTrack>, optimistic: bool| {
-        let ok = p.service != Service::Youtube
+        let ok = p.explicit_music
+            || p.service != Service::Youtube
             || music_playlist(&p.items, |id| is_music(id, &music, &plain, full), optimistic);
         if !ok {
             log::info!("export: playlist «{}» left out: not music", p.name);
@@ -805,7 +983,6 @@ async fn read_export(
         }
         ok
     };
-    data.playlists.retain(|p| keep(p, &HashMap::new(), true));
     // YouTube ids without a title (playlist CSVs): ask YouTube Music.
     let mut full = HashMap::new();
     if let Some(yt) = youtube.clone() {
@@ -931,17 +1108,24 @@ async fn read_export(
         }
         true
     };
-    let playlists: Vec<PendingPlaylist> = data
-        .playlists
-        .iter()
-        .map(|p| PendingPlaylist {
+    let mut playlists: Vec<PendingPlaylist> = Vec::with_capacity(data.playlists.len());
+    for p in &data.playlists {
+        let tracks: Vec<Wanted> = p.items.iter().filter(|i| keep_video(i, &p.name)).map(wanted_of).collect();
+        if tracks.is_empty() {
+            if p.service == Service::Youtube {
+                log::info!("export: playlist «{}» left out: no music tracks left", p.name);
+                skipped_playlists += 1;
+            }
+            continue;
+        }
+        playlists.push(PendingPlaylist {
             service: p.service,
             name: p.name.clone(),
             remote: p.remote.clone().map(|id| RemoteId::new(p.service, id)),
-            tracks: p.items.iter().filter(|i| keep_video(i, &p.name)).map(wanted_of).collect(),
+            tracks,
             fetched: None,
-        })
-        .collect();
+        });
+    }
     let files = data.files.len();
     let problems = data.problems.clone();
     let saved = data.saved.len();
@@ -984,12 +1168,26 @@ async fn fetch_service(job: u64, svc: Arc<dyn StreamService>, tx: Sender<Interna
     progress(Step::Likes, None);
     let liked = svc.liked().await;
     progress(Step::Playlists, None);
-    let mut mine = svc.my_playlists().await.unwrap_or_else(|e| {
-        log::warn!("{}: my_playlists: {e}", svc.service());
-        Vec::new()
+    let mut listed = svc.my_playlists().await;
+    if let Err(StreamError::RateLimited { retry_after }) = &listed {
+        tokio::time::sleep(retry_after.unwrap_or(Duration::from_secs(5)).min(Duration::from_secs(30))).await;
+        listed = svc.my_playlists().await;
+    }
+    let (mut mine, playlists_err) = match listed {
+        Ok(list) => (list, None),
+        Err(e) => {
+            log::warn!("{}: my_playlists: {e}", svc.service());
+            (Vec::new(), Some(e))
+        }
+    };
+    // YouTube Music lists liked songs (LM), watch later (WL) and podcast
+    // episodes for later (SE) alongside user playlists: leave those out and
+    // deduplicate by remote id across pages.
+    let mut seen_ids = HashSet::new();
+    mine.retain(|p| {
+        !(p.id.service == Service::Youtube && matches!(p.id.id.as_str(), "LM" | "SE" | "WL"))
+            && seen_ids.insert(p.id.id.clone())
     });
-    // YouTube Music lists the liked songs as a playlist too: they are likes.
-    mine.retain(|p| !(p.id.service == Service::Youtube && p.id.id == "LM"));
     let mut playlists = Vec::new();
     let mut missed = 0;
     for (i, p) in mine.iter().enumerate() {
@@ -1003,7 +1201,12 @@ async fn fetch_service(job: u64, svc: Arc<dyn StreamService>, tx: Sender<Interna
             r = svc.playlist(&p.id.id).await;
         }
         match r {
-            Ok(full) => playlists.push(full),
+            Ok(mut full) => {
+                if full.name.trim().is_empty() && !p.name.trim().is_empty() {
+                    full.name.clone_from(&p.name);
+                }
+                playlists.push(full);
+            }
             Err(e) => {
                 log::warn!("{}: playlist {}: {e}", svc.service(), p.id);
                 missed += 1;
@@ -1015,6 +1218,7 @@ async fn fetch_service(job: u64, svc: Arc<dyn StreamService>, tx: Sender<Interna
     Fetched {
         liked,
         playlists,
+        playlists_err,
         missed,
         recent,
     }
@@ -1041,6 +1245,7 @@ impl Worker {
                 playlists: VecDeque::new(),
                 steps: 0,
                 problems: Vec::new(),
+                queue_wishlist: false,
             },
         );
         self.publish_cold_jobs();
@@ -1070,8 +1275,62 @@ impl Worker {
         });
     }
 
-    /// `Command::ImportExportFiles`.
-    pub(crate) fn import_export_files(&mut self, path: PathBuf) {
+    /// `Command::PreviewExportFiles`: read-only archive inspection before importing.
+    pub(crate) fn preview_export_files(&mut self, path: PathBuf) {
+        self.export_preview_seq = self.export_preview_seq.wrapping_add(1);
+        let seq = self.export_preview_seq;
+        let source_name = path
+            .file_name()
+            .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        self.publish(|s| {
+            s.export_preview = Some(v::ExportPreviewView {
+                path: path.clone(),
+                source_name,
+                loading: true,
+                error: None,
+                services: Vec::new(),
+                files: 0,
+                total_plays: 0,
+                music_plays: 0,
+                likes: 0,
+                saved: 0,
+                playlists: Vec::new(),
+                skipped_playlists: 0,
+                problems: Vec::new(),
+            });
+        });
+        let lib = self.lib.clone();
+        let loc = self.locale();
+        let later = self.later_tx.clone();
+        let work = move || {
+            let preview = build_export_preview(path, &lib, loc);
+            let _ = later.send(crate::Later::new("export preview", move |w| {
+                if w.export_preview_seq != seq {
+                    return;
+                }
+                w.publish(|s| s.export_preview = Some(preview));
+            }));
+        };
+        if let Err(e) = std::thread::Builder::new().name("export-preview".into()).spawn(work) {
+            log::warn!("export preview: cannot spawn thread: {e}");
+            self.publish(|s| {
+                if let Some(p) = &mut s.export_preview {
+                    p.loading = false;
+                    p.error = Some(e.to_string());
+                }
+            });
+        }
+    }
+
+    /// `Command::CloseExportPreview`.
+    pub(crate) fn close_export_preview(&mut self) {
+        self.export_preview_seq = self.export_preview_seq.wrapping_add(1);
+        self.publish(|s| s.export_preview = None);
+    }
+
+    /// `Command::CommitExportFiles`.
+    pub(crate) fn commit_export_files(&mut self, path: PathBuf, options: v::ExportImportOptions) {
+        self.close_export_preview();
         let name = path
             .file_name()
             .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
@@ -1079,16 +1338,30 @@ impl Worker {
         let Some(job) = self.cold_job(Origin::Files(path.clone()), title) else {
             return;
         };
+        if let Some(j) = self.streaming.cold.jobs.get_mut(&job) {
+            j.queue_wishlist = options.queue_wishlist;
+        }
         let lib = self.lib.clone();
         let youtube = self.service(Service::Youtube);
         let deezer = self.service(Service::Deezer);
-        let saved = self.state.read().prefs.import_saved_songs;
         let loc = self.locale();
         let tx = self.streaming.internal.clone();
         self.streaming.spawn(async move {
-            let result = read_export(job, path, lib, youtube, deezer, saved, loc, tx).await;
+            let result = read_export_with(job, path, lib, youtube, deezer, options, loc, tx).await;
             Msg::Cold(ColdMsg::Parsed { job, result })
         });
+    }
+
+    /// `Command::ImportExportFiles` (direct import with default options).
+    pub(crate) fn import_export_files(&mut self, path: PathBuf) {
+        let saved = self.state.read().prefs.import_saved_songs;
+        self.commit_export_files(
+            path,
+            v::ExportImportOptions {
+                import_saved: saved,
+                ..Default::default()
+            },
+        );
     }
 
     pub(crate) fn cold_msg(&mut self, m: ColdMsg) {
@@ -1158,6 +1431,11 @@ impl Worker {
             Err(e) => {
                 problems.push(ColdProblem::Known(ColdProblemKind::History { why: service_error_words(e) }))
             }
+        }
+        if let Some(e) = &f.playlists_err {
+            let loc = self.locale();
+            let why = service_error_words(e).words_in(loc);
+            problems.push(ColdProblem::Words(format!("{}: {why}", activity_in(loc).playlists.to_lowercase())));
         }
         if f.missed > 0 {
             problems.push(ColdProblem::Known(ColdProblemKind::PlaylistsNotOpened { count: f.missed }));
@@ -1243,7 +1521,8 @@ impl Worker {
         if !j.likes.is_empty() {
             let n = j.likes.len().min(LIKES_PER_STEP);
             let batch: Vec<Wanted> = j.likes.drain(..n).collect();
-            let (found, new) = self.import_likes(&batch);
+            let queue_wishlist = j.queue_wishlist;
+            let (found, new) = self.import_likes(&batch, queue_wishlist);
             let Some(j) = self.streaming.cold.jobs.get_mut(&job) else { return };
             j.counts.likes += found;
             j.counts.new_likes += new;
@@ -1294,10 +1573,12 @@ impl Worker {
     }
 
     /// Likes from an export file; returns (found, new). The likes are not
-    /// pushed back: they came from the service. Nothing is downloaded.
-    fn import_likes(&mut self, batch: &[Wanted]) -> (usize, usize) {
+    /// pushed back: they came from the service. Nothing is downloaded unless
+    /// `queue_wishlist` is explicitly enabled by the user.
+    fn import_likes(&mut self, batch: &[Wanted], queue_wishlist: bool) -> (usize, usize) {
         let mut found = 0;
         let mut new = 0;
+        let mut wished = false;
         for track in self.resolve_wanted(batch).into_iter().flatten() {
             found += 1;
             match self.lib.like_state(LikeTarget::Track(track)).unwrap_or(None) {
@@ -1310,6 +1591,13 @@ impl Worker {
                     new += 1;
                 }
             }
+            if queue_wishlist && self.wish_for_like(track, nikgob_core::model::WishlistOrigin::Like) {
+                wished = true;
+            }
+        }
+        if wished {
+            self.publish_wishlist();
+            self.wish_tick();
         }
         (found, new)
     }
@@ -1322,11 +1610,22 @@ impl Worker {
             && let Some(link) = self.lib.playlist_by_remote(remote).ok().flatten()
         {
             let alive = self.lib.get_playlist(link.playlist_id).ok().flatten().is_some();
-            if alive
-                && link.sync_mode != PlaylistSyncMode::Once
-                && let Some(fetched) = &p.fetched
-            {
-                self.apply_sync(link.playlist_id, fetched);
+            if alive && let Some(fetched) = &p.fetched {
+                if link.sync_mode != PlaylistSyncMode::Once {
+                    self.apply_sync(link.playlist_id, fetched);
+                } else if !fetched.tracks.is_empty()
+                    && self.lib.playlist_len(link.playlist_id).ok() == Some(0)
+                {
+                    let what = activity_in(self.locale()).playlist_err;
+                    let mut seen_tracks = HashSet::new();
+                    let tracks: Vec<TrackId> = self
+                        .resolve_wanted(&p.tracks)
+                        .into_iter()
+                        .flatten()
+                        .filter(|t| seen_tracks.insert(*t))
+                        .collect();
+                    let _ = self.log_err(what, self.lib.playlist_add_many(link.playlist_id, &tracks));
+                }
             }
             return false; // known (or deleted here on purpose)
         }
@@ -1359,12 +1658,21 @@ impl Worker {
             }
             return false;
         }
+        let mut seen_tracks = HashSet::new();
+        let tracks: Vec<TrackId> = self
+            .resolve_wanted(&p.tracks)
+            .into_iter()
+            .flatten()
+            .filter(|t| seen_tracks.insert(*t))
+            .collect();
+        if tracks.is_empty() && p.fetched.is_none() {
+            return false;
+        }
         let what = activity_in(self.locale()).playlist_err;
         let Some(created) = self.log_err(what, self.lib.create_playlist(&p.name)) else {
             return false;
         };
         let pid = created.id;
-        let tracks: Vec<TrackId> = self.resolve_wanted(&p.tracks).into_iter().flatten().collect();
         let _ = self.log_err(what, self.lib.playlist_add_many(pid, &tracks));
         // A playlist of an album's songs in its order: its streams between
         // two files are the files between them.
@@ -1763,60 +2071,350 @@ mod tests {
         assert!(keep(&["x1", "x2"], false));
     }
 
-    /// A look at a real export: `NIKGOB_TAKEOUT=<folder>` (its top-level
-    /// CSV and HTML files are copied to a temporary folder and read there;
-    /// no network, so playlists are judged by the export's own signs).
+    struct StubYt {
+        tracks_map: HashMap<String, Result<Option<StreamTrack>, StreamError>>,
+        my_playlists_resp: std::sync::Mutex<Vec<Result<Vec<StreamPlaylist>, StreamError>>>,
+        playlists_map: HashMap<String, Result<StreamPlaylist, StreamError>>,
+        playlist_calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl StubYt {
+        fn new() -> Self {
+            Self {
+                tracks_map: HashMap::new(),
+                my_playlists_resp: std::sync::Mutex::new(Vec::new()),
+                playlists_map: HashMap::new(),
+                playlist_calls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl StreamService for StubYt {
+        fn service(&self) -> Service {
+            Service::Youtube
+        }
+        fn account(&self) -> nikgob_core::streaming::Account {
+            nikgob_core::streaming::Account::LoggedIn {
+                name: "Test".into(),
+                premium: None,
+                audio: true,
+            }
+        }
+        fn login(&self, _input: nikgob_core::streaming::LoginInput) -> nikgob_core::streaming::BoxFuture<'_, Result<(), StreamError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn logout(&self) {}
+        fn search(&self, _query: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<nikgob_core::streaming::StreamSearch, StreamError>> {
+            Box::pin(std::future::ready(Ok(nikgob_core::streaming::StreamSearch::default())))
+        }
+        fn track(&self, _id: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<StreamTrack, StreamError>> {
+            // Simulate `music_details` failing on UGC uploads.
+            Box::pin(std::future::ready(Err(StreamError::Parse("no music details".into()))))
+        }
+        fn tracks(&self, ids: &[String]) -> nikgob_core::streaming::BoxFuture<'_, Result<Vec<Option<StreamTrack>>, StreamError>> {
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                match self.tracks_map.get(id) {
+                    Some(Ok(t)) => out.push(t.clone()),
+                    Some(Err(e)) => return Box::pin(std::future::ready(Err(e.clone()))),
+                    None => out.push(None),
+                }
+            }
+            Box::pin(std::future::ready(Ok(out)))
+        }
+        fn album(&self, _id: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<nikgob_core::streaming::StreamAlbum, StreamError>> {
+            Box::pin(std::future::ready(Err(StreamError::Unavailable)))
+        }
+        fn artist(&self, _id: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<nikgob_core::streaming::StreamArtist, StreamError>> {
+            Box::pin(std::future::ready(Err(StreamError::Unavailable)))
+        }
+        fn playlist(&self, id: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<StreamPlaylist, StreamError>> {
+            self.playlist_calls.lock().unwrap().push(id.to_owned());
+            let r = self
+                .playlists_map
+                .get(id)
+                .cloned()
+                .unwrap_or(Err(StreamError::Unavailable));
+            Box::pin(std::future::ready(r))
+        }
+        fn find_isrc(&self, _isrc: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<Option<StreamTrack>, StreamError>> {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        fn liked(&self) -> nikgob_core::streaming::BoxFuture<'_, Result<Vec<StreamTrack>, StreamError>> {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        fn set_liked(&self, _id: &str, _liked: bool) -> nikgob_core::streaming::BoxFuture<'_, Result<(), StreamError>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn my_playlists(&self) -> nikgob_core::streaming::BoxFuture<'_, Result<Vec<StreamPlaylist>, StreamError>> {
+            let mut q = self.my_playlists_resp.lock().unwrap();
+            let r = if q.is_empty() { Ok(Vec::new()) } else { q.remove(0) };
+            Box::pin(std::future::ready(r))
+        }
+        fn create_playlist(&self, _name: &str) -> nikgob_core::streaming::BoxFuture<'_, Result<String, StreamError>> {
+            Box::pin(std::future::ready(Err(StreamError::Unsupported)))
+        }
+        fn playlist_edit(
+            &self,
+            _id: &str,
+            _add: &[String],
+            _remove: &[String],
+        ) -> nikgob_core::streaming::BoxFuture<'_, Result<Option<String>, StreamError>> {
+            Box::pin(std::future::ready(Err(StreamError::Unsupported)))
+        }
+        fn recent(&self) -> nikgob_core::streaming::BoxFuture<'_, Result<Vec<Played>, StreamError>> {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        fn open_audio(&self, _id: &str) -> Result<Box<dyn nikgob_core::streaming::AudioStream>, StreamError> {
+            Err(StreamError::Unsupported)
+        }
+        fn save_audio(&self, _id: &str, _dir: &std::path::Path) -> nikgob_core::streaming::BoxFuture<'_, Result<PathBuf, StreamError>> {
+            Box::pin(std::future::ready(Err(StreamError::Unsupported)))
+        }
+        fn web_url(&self, _kind: EntityKind, id: &str) -> String {
+            format!("https://music.youtube.com/watch?v={id}")
+        }
+    }
+
+    #[test]
+    fn youtube_lookups_uses_tracks_fallback_and_survives_many_missing_videos() {
+        let mut stub = StubYt::new();
+        let mut upload_a = StreamTrack::new(RemoteId::new(Service::Youtube, "hk-upload-01"), "Hollow Knight OST - Crossroads");
+        upload_a.kind = TrackKind::Video;
+        let mut upload_b = StreamTrack::new(RemoteId::new(Service::Youtube, "hk-upload-15"), "Hollow Knight OST - Greenpath");
+        upload_b.kind = TrackKind::Video;
+        stub.tracks_map.insert("hk-upload-01".into(), Ok(Some(upload_a)));
+        stub.tracks_map.insert("hk-upload-15".into(), Ok(Some(upload_b)));
+        stub.tracks_map.insert("rate-hit-16".into(), Err(StreamError::RateLimited { retry_after: None }));
+        let mut upload_after = StreamTrack::new(RemoteId::new(Service::Youtube, "hk-upload-17"), "After Rate Limit");
+        upload_after.kind = TrackKind::Video;
+        stub.tracks_map.insert("hk-upload-17".into(), Ok(Some(upload_after)));
+
+        // 12 missing/gone entries (> YT_LOOKUP_FAILS = 10) between upload_a and upload_b
+        // must not abort lookup of upload_b; rate-limit must stop before upload_after.
+        let mut ids = vec!["hk-upload-01".to_owned()];
+        for n in 2..=13 {
+            ids.push(format!("missing-vid-{n:02}"));
+        }
+        ids.push("hk-upload-15".to_owned());
+        ids.push("rate-hit-16".to_owned());
+        ids.push("hk-upload-17".to_owned());
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let found = rt.block_on(youtube_lookups_spaced(Arc::new(stub), ids, Duration::ZERO));
+        assert_eq!(found.get("hk-upload-01").map(|t| t.title.as_str()), Some("Hollow Knight OST - Crossroads"));
+        assert_eq!(found.get("hk-upload-15").map(|t| t.title.as_str()), Some("Hollow Knight OST - Greenpath"));
+        assert!(!found.contains_key("hk-upload-17"), "stops at rate limit");
+    }
+
+    #[test]
+    fn fetch_service_filters_system_lists_dedups_and_reports_listing_errors() {
+        let pl = |id: &str, name: &str| StreamPlaylist {
+            id: RemoteId::new(Service::Youtube, id),
+            name: name.into(),
+            owner: None,
+            cover_url: None,
+            version: None,
+            editable: true,
+            total_tracks: None,
+            tracks: Vec::new(),
+        };
+        let mut stub = StubYt::new();
+        stub.my_playlists_resp.get_mut().unwrap().push(Ok(vec![
+            pl("LM", "Liked Music"),
+            pl("SE", "Episodes for Later"),
+            pl("WL", "Watch Later"),
+            pl("PLost1", "Made in Abyss OST 1"),
+            pl("PLost1", "Made in Abyss OST 1"),
+            pl("PLost2", "Hollow Knight OST"),
+        ]));
+        stub.playlists_map.insert("PLost1".into(), Ok(pl("PLost1", "Made in Abyss OST 1")));
+        // Empty title from `playlist()` must fall back to the listing's name.
+        stub.playlists_map.insert("PLost2".into(), Ok(pl("PLost2", "")));
+        let svc = Arc::new(stub);
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let fetched = rt.block_on(fetch_service(1, svc.clone(), tx));
+        assert!(fetched.playlists_err.is_none());
+        assert_eq!(fetched.missed, 0);
+        let names: Vec<(&str, &str)> = fetched.playlists.iter().map(|p| (p.id.id.as_str(), p.name.as_str())).collect();
+        assert_eq!(names, [("PLost1", "Made in Abyss OST 1"), ("PLost2", "Hollow Knight OST")]);
+        assert_eq!(svc.playlist_calls.lock().unwrap().as_slice(), ["PLost1", "PLost2"]);
+
+        // Error in `my_playlists()` is surfaced rather than silently dropped.
+        let mut err_stub = StubYt::new();
+        err_stub
+            .my_playlists_resp
+            .get_mut()
+            .unwrap()
+            .push(Err(StreamError::Network("timeout".into())));
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let failed = rt.block_on(fetch_service(2, Arc::new(err_stub), tx));
+        assert!(matches!(failed.playlists_err, Some(StreamError::Network(_))));
+        assert!(failed.playlists.is_empty());
+    }
+
+    #[test]
+    fn store_history_handles_spotify_extended_and_account_data_dedup() {
+        let lib = Library::open_in_memory().unwrap();
+        let shelf = Shelf::new(lib.match_rows().unwrap());
+        let plays = vec![
+            Play {
+                item: Item {
+                    service: Service::Spotify,
+                    id: Some("spTrack001".into()),
+                    title: "Track One".into(),
+                    artist: "Artist One".into(),
+                    featured: Vec::new(),
+                    album: Some("Album One".into()),
+                },
+                start_ms: 1_700_000_000_000,
+                ms_played: Some(180_000),
+                outcome: Outcome::Complete,
+                watched: None,
+            },
+            Play {
+                item: Item {
+                    service: Service::Spotify,
+                    id: None,
+                    title: "Account Song".into(),
+                    artist: "Account Band".into(),
+                    featured: Vec::new(),
+                    album: None,
+                },
+                start_ms: 1_700_000_200_000,
+                ms_played: Some(10_000),
+                outcome: Outcome::Skip,
+                watched: None,
+            },
+        ];
+        let full = HashMap::new();
+        let added = store_history(&lib, &plays, &full, &shelf, &|_| {}).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(lib.count_events().unwrap(), 4);
+        // Re-importing the exact same plays is idempotent.
+        let again = store_history(&lib, &plays, &full, &shelf, &|_| {}).unwrap();
+        assert_eq!(again, 0);
+        assert_eq!(lib.count_events().unwrap(), 4);
+    }
+
+    #[test]
+    fn preview_and_selective_options_filter_sections_accurately() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("YourLibrary.json"),
+            r#"{"tracks":[{"artist":"A","album":"Al","track":"T1","uri":"spotify:track:sp1"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Playlist1.json"),
+            r#"{"playlists":[
+                {"name":"First","items":[{"track":{"trackName":"S1","artistName":"A","trackUri":"spotify:track:sp1"}}]},
+                {"name":"Second","items":[{"track":{"trackName":"S2","artistName":"B","trackUri":"spotify:track:sp2"}}]}
+            ]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("StreamingHistory_music_0.json"),
+            r#"[{"endTime":"2024-01-01 12:00","artistName":"A","trackName":"T1","msPlayed":180000}]"#,
+        )
+        .unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let preview = build_export_preview(dir.path().to_path_buf(), &lib, Locale::Ru);
+        assert!(preview.error.is_none());
+        assert_eq!(preview.services, vec![Service::Spotify]);
+        assert_eq!(preview.music_plays, 1);
+        assert_eq!(preview.likes, 1);
+        assert_eq!(preview.playlists.len(), 2);
+        assert_eq!(preview.playlists[0].name, "First");
+        assert_eq!(preview.playlists[1].name, "Second");
+
+        let mut data = export::read_export(dir.path(), true, Locale::Ru).unwrap();
+        let _ = classify_export(&lib, &mut data);
+        apply_import_options(
+            &mut data,
+            &v::ExportImportOptions {
+                import_history: false,
+                import_likes: true,
+                import_saved: false,
+                selected_playlists: Some(vec![1]),
+                queue_wishlist: false,
+            },
+        );
+        assert!(data.plays.is_empty());
+        assert_eq!(data.likes.len(), 1);
+        assert_eq!(data.playlists.len(), 1);
+        assert_eq!(data.playlists[0].name, "Second");
+    }
+
+    /// A look at a real export: `NIKGOB_TAKEOUT=<folder or .zip>` (read-only;
+    /// optionally pass `NIKGOB_TAKEOUT_DB=<path to backup library.db>` to test
+    /// classification against a library snapshot without mutating the live DB).
     #[test]
     #[ignore = "needs NIKGOB_TAKEOUT"]
     fn real_takeout() {
         let Some(src) = std::env::var_os("NIKGOB_TAKEOUT") else { return };
+        let src_path = PathBuf::from(&src);
         let dir = tempfile::tempdir().unwrap();
-        for e in std::fs::read_dir(&src).unwrap().filter_map(Result::ok) {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let ext = name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
-            if e.path().is_file() && (ext == "csv" || ext == "html" || !name.contains('.')) {
-                std::fs::copy(e.path(), dir.path().join(&name)).unwrap();
+        let input = if src_path.is_file() {
+            src_path.clone()
+        } else {
+            for e in std::fs::read_dir(&src_path).unwrap().filter_map(Result::ok) {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let ext = name.rsplit_once('.').map(|(_, x)| x.to_lowercase()).unwrap_or_default();
+                if e.path().is_file() && (ext == "csv" || ext == "html" || !name.contains('.')) {
+                    std::fs::copy(e.path(), dir.path().join(&name)).unwrap();
+                }
             }
-        }
+            dir.path().to_path_buf()
+        };
+        let lib = match std::env::var_os("NIKGOB_TAKEOUT_DB") {
+            Some(db) => {
+                let copy = dir.path().join("snapshot.db");
+                std::fs::copy(&db, &copy).unwrap();
+                Library::open(&copy).unwrap()
+            }
+            None => Library::open_in_memory().unwrap(),
+        };
         let t = Instant::now();
-        let data = export::read_export(dir.path(), true, nikgob_core::i18n::Locale::Ru).unwrap();
-        let took = t.elapsed();
+        let preview = build_export_preview(input.clone(), &lib, nikgob_core::i18n::Locale::Ru);
+        let preview_took = t.elapsed();
+        println!(
+            "preview in {preview_took:?}: err={:?}, services={:?}, files={}, total_plays={}, music_plays={}, likes={}, saved={}, playlists={}, skipped_playlists={}, problems={:?}",
+            preview.error,
+            preview.services,
+            preview.files,
+            preview.total_plays,
+            preview.music_plays,
+            preview.likes,
+            preview.saved,
+            preview.playlists.len(),
+            preview.skipped_playlists,
+            preview.problems,
+        );
+        for p in &preview.playlists {
+            println!("  kept playlist [{}]: «{}» ({:?}, {} tracks)", p.index, p.name, p.service, p.tracks);
+        }
+
+        let t2 = Instant::now();
+        let data = export::read_export(&input, true, nikgob_core::i18n::Locale::Ru).unwrap();
+        let took = t2.elapsed();
         let (first, last) = data.plays.iter().fold((i64::MAX, i64::MIN), |(a, b), p| {
             (a.min(p.start_ms), b.max(p.start_ms))
         });
         let day = |ms: i64| jiff::Timestamp::from_millisecond(ms).unwrap().to_string();
-        println!("read in {took:?}; files {:?}", data.files);
-        println!(
-            "plays {} ({} .. {}), with no title {}, with no channel {}",
-            data.plays.len(),
-            day(first),
-            day(last),
-            data.plays.iter().filter(|p| p.item.title.is_empty()).count(),
-            data.plays.iter().filter(|p| p.item.artist.is_empty()).count()
-        );
-        println!("plain YouTube videos {}, likes {}", data.plain_watched.len(), data.likes.len());
-        let music: HashSet<String> = data
-            .plays
-            .iter()
-            .map(|p| &p.item)
-            .chain(&data.likes)
-            .filter_map(|i| i.id.clone())
-            .collect();
-        let none = HashMap::new();
-        for p in &data.playlists {
-            let is = |id: &str| is_music(id, &music, &data.plain_watched, &none);
-            let known = p.items.iter().filter_map(|i| i.id.as_deref()).filter_map(is).collect::<Vec<_>>();
+        println!("read_export in {took:?}; files ({}): {:?}", data.files.len(), data.files);
+        if !data.plays.is_empty() {
             println!(
-                "playlist «{}» {:?}: {} videos, {} music / {} known, {} titled; before look-ups {}, with none answered {}",
-                p.name,
-                p.remote,
-                p.items.len(),
-                known.iter().filter(|m| **m).count(),
-                known.len(),
-                p.items.iter().filter(|i| !i.title.is_empty()).count(),
-                if music_playlist(&p.items, is, true) { "kept" } else { "skipped" },
-                if music_playlist(&p.items, is, false) { "kept" } else { "skipped" },
+                "plays {} ({} .. {}), with no title {}, with no channel {}",
+                data.plays.len(),
+                day(first),
+                day(last),
+                data.plays.iter().filter(|p| p.item.title.is_empty()).count(),
+                data.plays.iter().filter(|p| p.item.artist.is_empty()).count()
             );
         }
+        println!("plain YouTube videos {}, likes {}, saved {}", data.plain_watched.len(), data.likes.len(), data.saved.len());
     }
 }

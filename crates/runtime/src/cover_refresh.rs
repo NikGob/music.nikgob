@@ -968,9 +968,17 @@ impl Worker {
         let root = self.res.root().to_owned();
         let masters = self.import.as_ref().map(|s| s.config().masters_dir());
         let max_edge = self.import.as_ref().map_or(MAX_EDGE, |s| s.config().cover_max_edge);
-        let meta = self.import.as_ref().filter(|s| s.config().fetch_cover_online).and_then(|s| s.metadata());
-        let services: Vec<Arc<dyn StreamService>> =
-            [Service::Deezer, Service::Youtube, Service::Spotify].into_iter().filter_map(|k| self.service(k)).collect();
+        let offline = self.effective_offline();
+        let meta = if offline {
+            None
+        } else {
+            self.import.as_ref().filter(|s| s.config().fetch_cover_online).and_then(|s| s.metadata())
+        };
+        let services: Vec<Arc<dyn StreamService>> = if offline {
+            Vec::new()
+        } else {
+            [Service::Deezer, Service::Youtube, Service::Spotify].into_iter().filter_map(|k| self.service(k)).collect()
+        };
         let stamp = now_ms();
         self.streaming.spawn_internal(async move {
             let job = tokio::task::spawn_blocking(move || gather(&lib, id, &root, masters.as_deref(), max_edge, stamp))
@@ -1040,7 +1048,17 @@ impl Worker {
                 match saved {
                     Ok(()) => {
                         self.reload_after_import();
-                        if !changed {
+                        if self
+                            .playing
+                            .and_then(|e| self.lib.get_track(e.track).ok().flatten())
+                            .and_then(|t| t.release_id)
+                            == Some(id)
+                        {
+                            self.discord_update();
+                        }
+                        if changed {
+                            self.toast_ok(s.cover_updated, None);
+                        } else {
                             self.toast_info(s.no_better_cover, None);
                         }
                     }
@@ -1061,8 +1079,17 @@ impl Worker {
                     Ok(()) => {
                         // The service may have put another picture at the
                         // same address.
-                        self.publish(|s| s.refetch_covers = (s.refetch_covers.0 + 1, vec![url]));
+                        self.refetch_covers([url]);
                         self.reload_after_import();
+                        if self
+                            .playing
+                            .and_then(|e| self.lib.get_track(e.track).ok().flatten())
+                            .and_then(|t| t.release_id)
+                            == Some(id)
+                        {
+                            self.discord_update();
+                        }
+                        self.toast_ok(s.cover_updated, None);
                     }
                     Err(e) => {
                         log::warn!("cover refresh of {id}: {e}");

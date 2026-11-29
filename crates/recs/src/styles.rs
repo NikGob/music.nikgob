@@ -187,6 +187,58 @@ impl Styles {
         self.top.iter().filter_map(|&(i, p)| Some((label(usize::from(i))?, p)))
     }
 
+    /// Similarity in `0..=1` between two tracks' leading Discogs styles:
+    /// cosine overlap of the 400-style sparse vectors blended with a lighter
+    /// parent-genre overlap so adjacent subgenres still connect cleanly.
+    pub fn similarity(&self, other: &Self) -> f32 {
+        let mut dot = 0.0f32;
+        let mut na = 0.0f32;
+        let mut nb = 0.0f32;
+        for &(i, p) in &self.top {
+            if usize::from(i) < STYLE_COUNT && p > 0.0 {
+                na += p * p;
+                for &(j, q) in &other.top {
+                    if i == j && q > 0.0 {
+                        dot += p * q;
+                    }
+                }
+            }
+        }
+        for &(j, q) in &other.top {
+            if usize::from(j) < STYLE_COUNT && q > 0.0 {
+                nb += q * q;
+            }
+        }
+        if na <= 0.0 || nb <= 0.0 {
+            return 0.0;
+        }
+        let style_cos = (dot / (na.sqrt() * nb.sqrt())).clamp(0.0, 1.0);
+        // Parent genre cosine (15 Discogs genres) for softer cross-subgenre continuity.
+        let mut ga = [0.0f32; 16];
+        let mut gb = [0.0f32; 16];
+        for &(i, p) in &self.top {
+            if p > 0.0
+                && let Some(g) = genre_index(usize::from(i))
+                && g < ga.len()
+            {
+                ga[g] += p;
+            }
+        }
+        for &(j, q) in &other.top {
+            if q > 0.0
+                && let Some(g) = genre_index(usize::from(j))
+                && g < gb.len()
+            {
+                gb[g] += q;
+            }
+        }
+        let gdot: f32 = ga.iter().zip(&gb).map(|(x, y)| x * y).sum();
+        let gna: f32 = ga.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let gnb: f32 = gb.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let genre_cos = if gna > 0.0 && gnb > 0.0 { (gdot / (gna * gnb)).clamp(0.0, 1.0) } else { 0.0 };
+        (0.75 * style_cos + 0.25 * genre_cos).clamp(0.0, 1.0)
+    }
+
     /// The features of [`StyleProbe`] and [`StyleFamilies`]: each leading
     /// style and its genre ([`genre_index`], after the 400 styles) with its
     /// probability.
@@ -453,5 +505,17 @@ mod tests {
         s.add(&track(&[("Rock---Punk", 0.3)]), 2.0);
         s.add(&[0.1; 3], 5.0);
         assert!((s.mean().unwrap()[at("Rock---Punk")] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn styles_similarity_prefers_shared_style_and_genre() {
+        let ambient = lead("Electronic---Ambient", 0.8);
+        let ambient2 = lead("Electronic---Ambient", 0.6);
+        let drone = lead("Electronic---Drone", 0.8);
+        let metal = lead("Rock---Death Metal", 0.8);
+        assert!((ambient.similarity(&ambient2) - 1.0).abs() < 1e-5);
+        assert!(ambient.similarity(&drone) > 0.2 && ambient.similarity(&drone) < 0.4);
+        assert_eq!(ambient.similarity(&metal), 0.0);
+        assert_eq!(ambient.similarity(&Styles::default()), 0.0);
     }
 }

@@ -176,7 +176,14 @@ fn mixes(p: &ModelPreview) -> Value {
 #[ignore = "needs NIKGOB_GRAPH_DB, and the network with NIKGOB_GRAPH_FETCH"]
 fn the_graph_on_a_copy_of_a_real_library() {
     let Some(source) = std::env::var_os("NIKGOB_GRAPH_DB") else { return };
-    let dir = std::env::var_os("NIKGOB_GRAPH_WORK").map_or_else(|| std::env::temp_dir().join("nikgob-real-graph"), PathBuf::from);
+    let _tmp;
+    let dir = match std::env::var_os("NIKGOB_GRAPH_WORK") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            _tmp = tempfile::tempdir().unwrap();
+            _tmp.path().to_path_buf()
+        }
+    };
     let db = work_copy(&PathBuf::from(source), &dir);
     let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Info).try_init();
     let lib = Library::open(&db).unwrap();

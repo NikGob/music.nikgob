@@ -79,6 +79,9 @@ impl Worker {
         if self.state.read().dislikes != view {
             self.publish(|s| s.dislikes = view);
         }
+        if again {
+            self.home_build.feed_key = None;
+        }
     }
 
     /// The main artists of `track`.

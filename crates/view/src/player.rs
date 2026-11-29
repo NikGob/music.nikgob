@@ -179,6 +179,50 @@ impl PlayerView {
     }
 }
 
+/// Strips a trailing bitrate suffix from a codec label (`"Opus ~160 кбит/с"` -> `"Opus"`,
+/// `"Vorbis 320 kbps"` -> `"Vorbis"`, `"MP3 320"` -> `"MP3"`, `"Opus · 160"` -> `"Opus"`),
+/// while leaving lossless names (`"FLAC"`), `"Soloist"`, and fake-lossless warnings untouched.
+pub fn strip_bitrate(quality: &str) -> &str {
+    let s = quality.trim();
+    let without_unit = s
+        .strip_suffix("кбит/с")
+        .or_else(|| s.strip_suffix("kbps"))
+        .map(str::trim_end)
+        .unwrap_or(s);
+    // Split off a single trailing `[~]<digits>` token when preceded by a plain codec token.
+    let Some((head, tail)) = without_unit.rsplit_once(' ') else {
+        return s;
+    };
+    let digits = tail.strip_prefix('~').unwrap_or(tail);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return s;
+    }
+    let codec = head.trim_end().trim_end_matches('·').trim_end();
+    if !codec.is_empty() && !codec.contains(' ') {
+        codec
+    } else {
+        s
+    }
+}
+
+/// Quality label shown in the player: codec only (`"Opus"`, `"FLAC"`) by default, or with
+/// bitrate (`"Opus ~160 кбит/с"`, `"MP3 320"`) when [`Prefs::show_bitrate`] is enabled.
+pub fn player_quality_label(state: &ViewState) -> Option<String> {
+    let p = &state.player;
+    if state.prefs.show_bitrate {
+        p.audio_quality
+            .as_deref()
+            .or_else(|| p.current.as_ref().and_then(|_| state.info.quality.as_deref()))
+            .or_else(|| p.current.as_ref().and_then(|t| t.quality.as_deref()))
+            .map(str::to_owned)
+    } else {
+        p.audio_quality
+            .as_deref()
+            .or_else(|| p.current.as_ref().and_then(|t| t.quality.as_deref()))
+            .map(|q| strip_bitrate(q).to_owned())
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct QueueView {
     /// What played before the current track (the last few, oldest first);
@@ -432,4 +476,30 @@ pub struct SpectrumPlot {
     pub nyquist_hz: f32,
     /// Where the content stops, when it stops before `nyquist_hz`.
     pub cutoff_hz: Option<f32>,
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn strip_bitrate_keeps_codec_only_and_preserves_warnings() {
+        assert_eq!(strip_bitrate("Opus ~160 кбит/с"), "Opus");
+        assert_eq!(strip_bitrate("Opus ~160 kbps"), "Opus");
+        assert_eq!(strip_bitrate("MP3 320"), "MP3");
+        assert_eq!(strip_bitrate("Vorbis 320 кбит/с"), "Vorbis");
+        assert_eq!(strip_bitrate("AAC · 256"), "AAC");
+        assert_eq!(strip_bitrate("FLAC"), "FLAC");
+        assert_eq!(strip_bitrate("Soloist"), "Soloist");
+        assert_eq!(strip_bitrate("MP3 в FLAC (до 16 кГц)"), "MP3 в FLAC (до 16 кГц)");
+    }
+
+    #[test]
+    fn player_quality_label_honors_show_bitrate_pref() {
+        let mut st = ViewState::default();
+        st.player.audio_quality = Some("Opus ~160 кбит/с".into());
+        assert_eq!(player_quality_label(&st).as_deref(), Some("Opus"));
+        st.prefs.show_bitrate = true;
+        assert_eq!(player_quality_label(&st).as_deref(), Some("Opus ~160 кбит/с"));
+    }
 }

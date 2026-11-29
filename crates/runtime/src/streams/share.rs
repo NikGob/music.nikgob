@@ -14,10 +14,11 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use nikgob_core::i18n::activity::{fmt_link_copied_after_in, fmt_link_copied_for_in, fmt_service_no_answer_in};
 use nikgob_core::i18n::{Locale, activity_in};
-use nikgob_core::streaming::{EntityKind, RemoteId, Service, StreamService};
+use nikgob_core::streaming::{EntityKind, RemoteId, SearchKind, Service, StreamService};
 use nikgob_metadata::text::{album_key, artist_key};
 use nikgob_metadata::{Deezer, DeezerAlbum, Http, MetadataConfig, MetadataError, MusicLink, Odesli};
 use nikgob_view as v;
@@ -293,6 +294,92 @@ async fn look_up(services: &[Arc<dyn StreamService>], what: &Lookup) -> Option<P
 /// How many service pages MusicLink is asked about, at most.
 const MUSICLINK_TRIES: usize = 2;
 
+/// Extra display metadata carried for a self-hosted M3E universal share page.
+#[derive(Clone, Debug, Default)]
+struct ShareMeta {
+    kind: Option<EntityKind>,
+    title: String,
+    artist: String,
+    album: Option<String>,
+    cover_url: Option<String>,
+}
+
+/// Builds a universal M3E share page URL (`<base>?t=...&a=...&kind=...&sp=...&yt=...`).
+fn build_custom_share_url(base: &str, meta: &ShareMeta, pages: &[Page]) -> Option<String> {
+    let base = base.trim();
+    if !(base.starts_with("https://") || base.starts_with("http://")) {
+        return None;
+    }
+    let mut pairs: Vec<(&str, String)> = Vec::new();
+    if !meta.title.trim().is_empty() {
+        pairs.push(("t", meta.title.trim().to_owned()));
+    }
+    if !meta.artist.trim().is_empty() {
+        pairs.push(("a", meta.artist.trim().to_owned()));
+    }
+    if let Some(al) = meta.album.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        pairs.push(("al", al.to_owned()));
+    }
+    if let Some(img) = meta
+        .cover_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| (u.starts_with("https://") || u.starts_with("http://")) && u.len() <= 512)
+    {
+        pairs.push(("img", img.to_owned()));
+    }
+    if let Some(k) = meta.kind {
+        let ks = match k {
+            EntityKind::Album => "album",
+            EntityKind::Playlist => "playlist",
+            EntityKind::Artist => "artist",
+            EntityKind::Track => "track",
+        };
+        pairs.push(("kind", ks.to_owned()));
+    }
+    let mut seen_keys = std::collections::HashSet::new();
+    for p in pages {
+        let key = match p.service {
+            Service::Spotify => "sp",
+            Service::Youtube => "yt",
+            Service::Deezer => "dz",
+            Service::Soundcloud => "sc",
+        };
+        if seen_keys.insert(key) {
+            pairs.push((key, p.url.clone()));
+        }
+    }
+    if let Some(first) = pages.first() {
+        pairs.push(("url", first.url.clone()));
+    }
+    let sep = if base.contains('?') { '&' } else { '?' };
+    let mut out = String::with_capacity(base.len() + 128);
+    out.push_str(base);
+    out.push(sep);
+    for (idx, (k, v)) in pairs.into_iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        percent_encode_into(&v, &mut out);
+    }
+    Some(out)
+}
+
+fn percent_encode_into(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+}
+
 /// Everything a share needs off the player loop.
 struct Job {
     clients: Option<Clients>,
@@ -306,6 +393,7 @@ struct Job {
     /// Whether Deezer may be asked (it is switched on).
     deezer_on: bool,
     text: String,
+    meta: ShareMeta,
 }
 
 /// Who failed on the way.
@@ -350,6 +438,120 @@ async fn musiclink_keyless(clients: &Clients, pages: &[Page], trouble: &mut Trou
     None
 }
 
+/// Resolves equivalent provider pages across all enabled services not yet in `pages`
+/// so a self-hosted universal M3E share page offers multiple streaming buttons.
+async fn resolve_missing_pages_for_custom(
+    services: &[Arc<dyn StreamService>],
+    clients: Option<&Clients>,
+    lookup: &Option<Lookup>,
+    album_to_fetch: &Option<RemoteId>,
+    deezer_on: bool,
+    mut pages: Vec<Page>,
+) -> Vec<Page> {
+    let mut resolved_lookup = lookup.clone();
+    if resolved_lookup.is_none()
+        && let Some(r) = album_to_fetch
+        && let Some(s) = services.iter().find(|s| s.service() == r.service)
+        && let Ok(a) = s.album(&r.id).await
+    {
+        resolved_lookup = Some(Lookup::Album(AlbumInfo {
+            artists: a.artists.iter().map(|ar| ar.name.clone()).collect(),
+            title: a.title.clone(),
+            tracks: a.total_tracks,
+        }));
+    }
+    let Some(what) = resolved_lookup else {
+        return dedup(pages);
+    };
+    let have_service = |svc: Service, list: &[Page]| list.iter().any(|p| p.service == svc);
+
+    match what {
+        Lookup::Track(q) => {
+            let futs: Vec<_> = services
+                .iter()
+                .filter(|s| !have_service(s.service(), &pages))
+                .cloned()
+                .map(|s| {
+                    let q = q.clone();
+                    async move {
+                        let svc = s.service();
+                        if svc == Service::Spotify
+                            && let Some(isrc) = &q.isrc
+                            && let Ok(Some(t)) = s.find_isrc(isrc).await
+                        {
+                            return Some(Page {
+                                service: Service::Spotify,
+                                url: s.web_url(EntityKind::Track, &t.id.id),
+                            });
+                        }
+                        if svc == Service::Youtube {
+                            let hit = search_youtube(s.as_ref(), &q).await?;
+                            return Some(Page {
+                                service: Service::Youtube,
+                                url: s.web_url(EntityKind::Track, &hit.id.id),
+                            });
+                        }
+                        let query = format!("{} {}", q.artist, q.title);
+                        let res = s.search_kind(&query, SearchKind::Songs).await.ok()?;
+                        let want_title = exact_title(&q.title);
+                        let want_artist = artist_key(&q.artist);
+                        let hit = res.tracks.iter().find(|t| {
+                            !want_title.is_empty()
+                                && exact_title(&t.title) == want_title
+                                && (want_artist.is_empty()
+                                    || t.artists.iter().any(|ar| artist_key(&ar.name) == want_artist))
+                        })?;
+                        Some(Page {
+                            service: svc,
+                            url: s.web_url(EntityKind::Track, &hit.id.id),
+                        })
+                    }
+                })
+                .collect();
+            if let Ok(found) = tokio::time::timeout(Duration::from_secs(4), futures_util::future::join_all(futs)).await {
+                pages.extend(found.into_iter().flatten());
+            }
+        }
+        Lookup::Album(info) => {
+            let artist = info.artists.first().cloned().unwrap_or_default();
+            let futs: Vec<_> = services
+                .iter()
+                .filter(|s| !have_service(s.service(), &pages))
+                .cloned()
+                .map(|s| {
+                    let info = info.clone();
+                    let artist = artist.clone();
+                    async move {
+                        let r = s
+                            .search_kind(&format!("{artist} {}", info.title), SearchKind::Albums)
+                            .await
+                            .ok()?;
+                        let a = r.albums.iter().find(|a| {
+                            album_key(&a.title) == album_key(&info.title)
+                                && a.artists.iter().any(|ar| artist_key(&ar.name) == artist_key(&artist))
+                        })?;
+                        Some(Page {
+                            service: s.service(),
+                            url: s.web_url(EntityKind::Album, &a.id.id),
+                        })
+                    }
+                })
+                .collect();
+            if let Ok(found) = tokio::time::timeout(Duration::from_secs(4), futures_util::future::join_all(futs)).await {
+                pages.extend(found.into_iter().flatten());
+            }
+            if deezer_on
+                && !have_service(Service::Deezer, &pages)
+                && let Some(c) = clients
+                && let Ok(Ok(Some(p))) = tokio::time::timeout(Duration::from_secs(3), deezer_album(&c.deezer, &info)).await
+            {
+                pages.push(p);
+            }
+        }
+    }
+    dedup(pages)
+}
+
 /// Runs a share: the page to copy and the text.
 async fn run(job: Job) -> (Outcome, String) {
     let Job {
@@ -361,6 +563,7 @@ async fn run(job: Job) -> (Outcome, String) {
         album_to_fetch,
         deezer_on,
         mut text,
+        mut meta,
     } = job;
     let mut trouble = Trouble::default();
     if pages.is_empty()
@@ -373,6 +576,67 @@ async fn run(job: Job) -> (Outcome, String) {
     let Some(first) = pages_known.first().cloned() else {
         return (Outcome::Nothing, text);
     };
+    let saved_meta = settings_path
+        .as_deref()
+        .and_then(|p| nikgob_core::settings::Settings::load(p).ok())
+        .map(|s| s.metadata);
+    // 0. User's own M3E universal share page (`metadata.share_page_url`), if configured.
+    if let Some(custom_base) = saved_meta
+        .as_ref()
+        .and_then(|m| m.share_page_url.as_deref())
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        // Backfill metadata, display text, and lookup when sharing an unopened stream album.
+        if let Some(r) = &album_to_fetch
+            && let Some(s) = services.iter().find(|s| s.service() == r.service)
+        {
+            match s.album(&r.id).await {
+                Ok(a) => {
+                    let artists: Vec<String> = a.artists.iter().map(|ar| ar.name.clone()).collect();
+                    let info = AlbumInfo {
+                        artists: artists.clone(),
+                        title: a.title.clone(),
+                        tracks: a.total_tracks,
+                    };
+                    if meta.kind.is_none() {
+                        meta.kind = Some(EntityKind::Album);
+                    }
+                    if meta.title.trim().is_empty() {
+                        meta.title = a.title.clone();
+                    }
+                    if meta.artist.trim().is_empty() {
+                        meta.artist = artists.join(", ");
+                    }
+                    if meta.cover_url.is_none() {
+                        meta.cover_url = a.cover_url.clone();
+                    }
+                    if text.is_empty() {
+                        text = info.text();
+                    }
+                    if lookup.is_none() {
+                        lookup = Some(Lookup::Album(info));
+                    }
+                }
+                Err(e) => {
+                    log::warn!("share: the album from {}: {e}", r.service.as_str());
+                    trouble.album = Some(r.service);
+                }
+            }
+        }
+        let all_pages = resolve_missing_pages_for_custom(
+            &services,
+            clients.as_ref(),
+            &lookup,
+            &album_to_fetch,
+            deezer_on,
+            pages_known.clone(),
+        )
+        .await;
+        if let Some(url) = build_custom_share_url(custom_base, &meta, &all_pages) {
+            return (Outcome::Everywhere { url, key_refused: false }, text);
+        }
+    }
     let Some(clients) = clients else {
         let failed = Some(Failure::MusicLink);
         return (Outcome::Service { page: first, failed }, text);
@@ -381,10 +645,8 @@ async fn run(job: Job) -> (Outcome, String) {
     if let Some(url) = musiclink_keyless(&clients, &pages_known, &mut trouble).await {
         return (Outcome::Everywhere { url, key_refused: false }, text);
     }
-    let key = settings_path
-        .as_deref()
-        .and_then(|p| nikgob_core::settings::Settings::load(p).ok())
-        .and_then(|s| s.metadata.musiclink_key)
+    let key = saved_meta
+        .and_then(|m| m.musiclink_key)
         .map(|k| k.trim().to_owned())
         .filter(|k| !k.is_empty());
     if let Some(key) = &key {
@@ -539,18 +801,35 @@ impl Worker {
         // What to copy when nothing is found, the pages known, and how to
         // look the thing up otherwise.
         let mut album_to_fetch = None;
-        let (text, pages, lookup) = match target {
+        let (text, pages, lookup, meta) = match target {
             v::ShareTarget::StreamTrack(r) => {
-                let text = self
-                    .streaming
-                    .known
-                    .get(r)
+                let known = self.streaming.known.get(r);
+                let text = known
                     .map(|t| format!("{} — {}", t.artist_line(), t.title))
                     .unwrap_or_default();
-                (text, page_of(&services, EntityKind::Track, r).into_iter().collect(), None)
+                let meta = ShareMeta {
+                    kind: Some(EntityKind::Track),
+                    title: known.map(|t| t.title.clone()).unwrap_or_default(),
+                    artist: known.map(|t| t.artist_line()).unwrap_or_default(),
+                    album: known.and_then(|t| t.album.as_ref().map(|a| a.title.clone())),
+                    cover_url: known.and_then(|t| t.cover_url.clone()),
+                };
+                let lookup = known.map(|t| {
+                    Lookup::Track(ResolveQuery {
+                        title: t.title.clone(),
+                        artist: t.artist_line(),
+                        duration_ms: t.duration_ms,
+                        isrc: t.isrc.clone(),
+                        exclude: Vec::new(),
+                        aliases: Vec::new(),
+                        album: t.album.as_ref().map(|a| a.title.clone()),
+                    })
+                });
+                (text, page_of(&services, EntityKind::Track, r).into_iter().collect(), lookup, meta)
             }
             v::ShareTarget::StreamAlbum(r) => {
-                let info = self.streaming.pages.album(r).map(|a| AlbumInfo {
+                let cached = self.streaming.pages.album(r);
+                let info = cached.map(|a| AlbumInfo {
                     artists: a.artists.iter().map(|ar| ar.name.clone()).collect(),
                     title: a.title.clone(),
                     tracks: a.total_tracks,
@@ -559,13 +838,30 @@ impl Worker {
                     album_to_fetch = Some(r.clone());
                 }
                 let text = info.as_ref().map(AlbumInfo::text).unwrap_or_default();
-                (text, page_of(&services, EntityKind::Album, r).into_iter().collect(), info.map(Lookup::Album))
+                let meta = ShareMeta {
+                    kind: Some(EntityKind::Album),
+                    title: cached.map(|a| a.title.clone()).unwrap_or_default(),
+                    artist: info.as_ref().map(|i| i.artists.join(", ")).unwrap_or_default(),
+                    album: None,
+                    cover_url: cached.and_then(|a| a.cover_url.clone()),
+                };
+                (text, page_of(&services, EntityKind::Album, r).into_iter().collect(), info.map(Lookup::Album), meta)
             }
             v::ShareTarget::Track(id) => {
                 let t = self.lib.get_track(*id).ok().flatten()?;
+                let row = self.lib.get_track_row(*id).ok().flatten();
                 let artist = t.artist_credit.display();
                 let text = format!("{artist} — {}", t.title);
                 let pages = self.pages_of_local(&services, EntityKind::Track, *id.as_uuid());
+                let meta = ShareMeta {
+                    kind: Some(EntityKind::Track),
+                    title: t.title.clone(),
+                    artist: artist.clone(),
+                    album: row.as_ref().and_then(|r| r.album.clone()),
+                    cover_url: row
+                        .and_then(|r| r.cover_ref)
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+                };
                 let q = ResolveQuery {
                     title: t.title.clone(),
                     artist,
@@ -575,18 +871,28 @@ impl Worker {
                     aliases: Vec::new(),
                     album: None,
                 };
-                (text, pages, Some(Lookup::Track(q)))
+                (text, pages, Some(Lookup::Track(q)), meta)
             }
             v::ShareTarget::Release(id) => {
                 let r = self.lib.get_release(*id).ok().flatten()?;
-                let text = format!("{} — {}", r.artist_credit.display(), r.title);
+                let artist = r.artist_credit.display();
+                let text = format!("{artist} — {}", r.title);
                 let pages = self.pages_of_local(&services, EntityKind::Album, *id.as_uuid());
+                let meta = ShareMeta {
+                    kind: Some(EntityKind::Album),
+                    title: r.title.clone(),
+                    artist,
+                    album: None,
+                    cover_url: r
+                        .cover_ref
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://")),
+                };
                 let info = AlbumInfo {
                     artists: r.artist_credit.0.iter().map(|p| p.name.clone()).collect(),
                     title: r.title.clone(),
                     tracks: None,
                 };
-                (text, pages, Some(Lookup::Album(info)))
+                (text, pages, Some(Lookup::Album(info)), meta)
             }
         };
         Some(Job {
@@ -599,6 +905,7 @@ impl Worker {
             album_to_fetch,
             deezer_on: self.state.read().prefs.service_enabled(Service::Deezer),
             text,
+            meta,
         })
     }
 
@@ -769,8 +1076,29 @@ mod tests {
             lookup,
             deezer_on,
             text: String::new(),
+            meta: ShareMeta::default(),
         };
         run(job).await
+    }
+
+    #[test]
+    fn custom_share_page_url_packs_metadata_and_services() {
+        let meta = ShareMeta {
+            kind: Some(EntityKind::Track),
+            title: "Группа крови".into(),
+            artist: "Кино".into(),
+            album: Some("Группа крови".into()),
+            cover_url: Some("https://cdn.example/c.jpg".into()),
+        };
+        let pages = vec![
+            page(Service::Spotify, "https://open.spotify.com/track/abc"),
+            page(Service::Youtube, "https://music.youtube.com/watch?v=xyz"),
+        ];
+        let u = build_custom_share_url("https://share.nikgob.com/", &meta, &pages).unwrap();
+        assert!(u.starts_with("https://share.nikgob.com/?"));
+        assert!(u.contains("kind=track"));
+        assert!(u.contains("sp=https%3A%2F%2Fopen.spotify.com%2Ftrack%2Fabc"));
+        assert!(u.contains("yt=https%3A%2F%2Fmusic.youtube.com%2Fwatch%3Fv%3Dxyz"));
     }
 
     fn deezer_answer(body: &'static str) -> Mock {
@@ -858,5 +1186,37 @@ mod tests {
         .await;
         let (outcome, _) = share_youtube_album(&server, true, true).await;
         assert!(matches!(outcome, Outcome::Service { failed: None, .. }), "{outcome:?}");
+    }
+
+    #[tokio::test]
+    async fn unopened_stream_album_backfills_metadata_for_custom_share_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        std::fs::write(
+            &settings_path,
+            "[metadata]\nshare_page_url = \"https://share.nikgob.com/\"\n",
+        )
+        .unwrap();
+        let yt: Arc<dyn StreamService> = Arc::new(FakeService::youtube());
+        let r = RemoteId::new(Service::Youtube, "yt-alb-gruppa");
+        let job = Job {
+            clients: None,
+            services: vec![yt.clone()],
+            settings_path: Some(settings_path),
+            pages: vec![page_of(&[yt], EntityKind::Album, &r).unwrap()],
+            album_to_fetch: Some(r),
+            lookup: None,
+            deezer_on: false,
+            text: String::new(),
+            meta: ShareMeta::default(),
+        };
+        let (outcome, text) = run(job).await;
+        assert_eq!(text, "Кино — Группа крови");
+        let url = outcome.link().expect("custom share URL produced");
+        assert!(url.starts_with("https://share.nikgob.com/?"), "{url}");
+        assert!(url.contains("kind=album"), "{url}");
+        assert!(url.contains("t="), "title missing from custom share URL: {url}");
+        assert!(url.contains("a="), "artist missing from custom share URL: {url}");
+        assert!(url.contains("yt="), "youtube page missing from custom share URL: {url}");
     }
 }

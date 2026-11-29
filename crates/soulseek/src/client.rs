@@ -971,14 +971,12 @@ impl Inner {
         if let Some(h) = self.live_peer(user) {
             return Ok(h);
         }
-        let lock = self.connect_locks.lock().entry(user.to_owned()).or_default().clone();
-        let _g = lock.lock().await;
+        let _permit = lock_connect(&self.connect_locks, user).await;
         if let Some(h) = self.live_peer(user) {
             return Ok(h);
         }
-        let res = self.connect(user, ConnType::P).await;
-        self.connect_locks.lock().remove(user);
-        Ok(self.attach_peer(user, res?))
+        let s = self.connect(user, ConnType::P).await?;
+        Ok(self.attach_peer(user, s))
     }
 
     fn attach_peer(self: &Arc<Self>, user: &str, s: TcpStream) -> Arc<PeerHandle> {
@@ -1264,6 +1262,55 @@ impl Inner {
     }
 }
 
+struct ConnectLockCleanup<'a> {
+    locks: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    user: String,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Drop for ConnectLockCleanup<'_> {
+    fn drop(&mut self) {
+        let mut map = self.locks.lock();
+        // Remove the entry only if it is still this lock and nobody else holds
+        // a reference (only `map` and `self.lock` remain).
+        if map.get(&self.user).is_some_and(|cur| Arc::ptr_eq(cur, &self.lock))
+            && Arc::strong_count(&self.lock) == 2
+        {
+            map.remove(&self.user);
+        }
+    }
+}
+
+struct ConnectLockPermit<'a> {
+    _guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _cleanup: ConnectLockCleanup<'a>,
+}
+
+impl Drop for ConnectLockPermit<'_> {
+    fn drop(&mut self) {
+        // Release the per-user mutex before `_cleanup` inspects the refcount
+        // and removes the map entry.
+        drop(self._guard.take());
+    }
+}
+
+async fn lock_connect<'a>(
+    locks: &'a Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    user: &str,
+) -> ConnectLockPermit<'a> {
+    let lock = locks.lock().entry(user.to_owned()).or_default().clone();
+    let cleanup = ConnectLockCleanup {
+        locks,
+        user: user.to_owned(),
+        lock: Arc::clone(&lock),
+    };
+    let guard = lock.lock_owned().await;
+    ConnectLockPermit {
+        _guard: Some(guard),
+        _cleanup: cleanup,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1329,5 +1376,60 @@ mod tests {
         gone.abort();
         paced(&pace, every, async { Ok::<(), Error>(()) }).await.unwrap();
         assert_eq!(tokio::time::Instant::now() - start, 2 * every);
+    }
+
+    #[tokio::test]
+    async fn connect_locks_clean_up_without_removing_held_entry() {
+        let locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = Arc::default();
+
+        // Single acquire + early return cleans up immediately.
+        {
+            let _permit = lock_connect(&locks, "alice").await;
+            assert!(locks.lock().contains_key("alice"));
+        }
+        assert!(locks.lock().is_empty());
+
+        // Holder stays in map while a second waiter is queued and cancelled.
+        let holder = lock_connect(&locks, "bob").await;
+        let first_ptr = Arc::clone(locks.lock().get("bob").unwrap());
+
+        let locks_waiter = Arc::clone(&locks);
+        let waiter = tokio::spawn(async move {
+            let _p = lock_connect(&locks_waiter, "bob").await;
+        });
+        // Give the waiter task time to park on the per-user mutex.
+        for _ in 0..10 {
+            if Arc::strong_count(&first_ptr) > 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(Arc::strong_count(&first_ptr) > 3, "waiter should share the held mutex");
+
+        // Cancelling the waiter must not remove the entry held by `holder`.
+        waiter.abort();
+        let _ = waiter.await;
+        assert!(
+            locks.lock().get("bob").is_some_and(|cur| Arc::ptr_eq(cur, &first_ptr)),
+            "held lock must stay in the map after waiter cancellation"
+        );
+
+        // A second waiter that stays queued runs after `holder` drops and then
+        // removes the map entry when it finishes.
+        let locks_second = Arc::clone(&locks);
+        let second = tokio::spawn(async move {
+            let _p = lock_connect(&locks_second, "bob").await;
+            assert!(locks_second.lock().contains_key("bob"));
+        });
+        for _ in 0..10 {
+            if Arc::strong_count(&first_ptr) > 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        drop(first_ptr);
+        drop(holder);
+        second.await.unwrap();
+        assert!(locks.lock().is_empty());
     }
 }

@@ -862,11 +862,12 @@ fn cover_order(songs: &[(Option<ArtistId>, Option<nikgob_core::model::ReleaseId>
 fn covers(snap: &Snapshot, tracks: &[TrackId]) -> Vec<CoverRef> {
     let songs: Vec<_> = tracks.iter().filter_map(|t| snap.catalog.get(*t)).map(|i| (i.artists.first().copied(), i.release)).collect();
     let mut out: Vec<CoverRef> = Vec::new();
+    let limit = super::COVER_CANDIDATES * 2;
     for r in cover_order(&songs) {
         let c = CoverRef::Release(r);
         if !out.contains(&c) {
             out.push(c);
-            if out.len() == super::COVER_CANDIDATES {
+            if out.len() == limit {
                 break;
             }
         }

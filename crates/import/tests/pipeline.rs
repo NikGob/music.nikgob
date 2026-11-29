@@ -738,28 +738,28 @@ async fn masters_relocate_to_another_folder_with_hash_verification_and_cleanup()
     assert_eq!(rel, std::path::Path::new("Кино").join("1988 - Группа крови").join("03 - Звезда по имени Солнце.wav"));
 
     let new_masters = root.dir.path().join("external_drive").join("FLAC");
-    // A master kept by name in an album folder of the old folder: the move
-    // is refused and nothing moves (it would stay on the old disk).
-    let refused = nikgob_import::relocate_masters(&lib, &old_masters, &new_masters, |_, _, _| {});
-    assert!(refused.is_err());
-    assert!(old_masters.join(&rel).is_file());
-    assert_eq!(std::fs::read(old_masters.join(format!("{older_hash}.flac"))).unwrap(), older);
-    assert!(!new_masters.exists(), "nothing written to the new folder");
-
-    // With only flat masters there, they move.
-    lib.delete_master(track_id).unwrap();
+    // Relocating moves BOTH named album-folder masters (preserving hierarchy)
+    // and flat masters, updates sidecar and DB paths atomically, and removes
+    // the empty old directory.
     let report = nikgob_import::relocate_masters(&lib, &old_masters, &new_masters, |_, _, _| {}).unwrap();
-    assert_eq!(report.audio_moved, 1, "only the flat master moves");
+    assert_eq!(report.audio_moved, 2, "both named and flat masters move");
     assert_eq!(report.sidecars_moved, 1);
     assert!(report.bytes_moved > 0);
-    assert!(old_masters.join(&rel).is_file(), "a file in an album folder is never touched by it");
+    assert!(!old_masters.exists(), "empty old masters folder is pruned");
 
     // Opus file stays untouched on the fast library drive.
     assert!(std::path::Path::new(&opus_locator).is_file());
 
-    // New masters folder has the verified flat original and the sidecar.
+    // New masters folder has both the named album-folder master and the flat master.
     let mut moved_cfg = root.cfg.clone().with_masters_dir(&new_masters);
     assert_eq!(moved_cfg.masters_dir(), new_masters);
+    let moved_named = new_masters.join(&rel);
+    assert!(moved_named.is_file(), "named album-folder hierarchy preserved");
+    assert_eq!(
+        lib.get_master(track_id).unwrap().unwrap().file_path.as_deref(),
+        Some(moved_named.to_string_lossy().as_ref()),
+        "DB master file_path updated atomically"
+    );
     let entries: Vec<_> = std::fs::read_dir(&new_masters)
         .unwrap()
         .flatten()
@@ -767,14 +767,20 @@ async fn masters_relocate_to_another_folder_with_hash_verification_and_cleanup()
         .collect();
     assert_eq!(std::fs::read(new_masters.join(format!("{older_hash}.flac"))).unwrap(), older);
     assert!(entries.iter().any(|n| n.ends_with(".json")), "{entries:?}");
-    assert!(!new_masters.join(&rel).exists());
 
     // Rebuilding from files still finds the master quality score in the new folder.
     let fresh = Library::open_in_memory().unwrap();
-    moved_cfg.masters_dir = new_masters;
+    moved_cfg.masters_dir = new_masters.clone();
     let rb = rebuild_from_files(&fresh, &moved_cfg).unwrap();
     assert_eq!(rb.files, 1);
     assert_eq!(fresh.active_source(track_id).unwrap().unwrap().quality_score, 900);
+
+    // Even without sidecars, NIKGOB_MASTER_SCORE embedded in the .opus file recovers the lossless score.
+    let no_sidecars_cfg = moved_cfg.with_masters_dir(root.dir.path().join("empty_masters"));
+    let fresh2 = Library::open_in_memory().unwrap();
+    let rb2 = rebuild_from_files(&fresh2, &no_sidecars_cfg).unwrap();
+    assert_eq!(rb2.files, 1);
+    assert_eq!(fresh2.active_source(track_id).unwrap().unwrap().quality_score, 900);
 }
 
 

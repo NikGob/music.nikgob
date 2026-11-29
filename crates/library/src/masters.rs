@@ -463,34 +463,41 @@ impl Library {
         })
     }
 
-    /// Rewrites `origin_path` of masters that lived right in `old_dir` (the
-    /// `{file_hash}.<ext>` files a move of the folder takes along) to point
-    /// into `new_dir`. Masters kept by name ([`Master::file_path`]) do not
-    /// move with the folder and keep their paths. Returns the number of rows
-    /// updated.
+    /// Atomically rewrites `origin_path` and `file_path` for every master
+    /// living anywhere under `old_dir` (both flat `{file_hash}.<ext>` masters
+    /// and named album-folder masters) to point at the corresponding relative
+    /// path under `new_dir`. Returns the number of rows updated.
     pub fn relocate_master_paths(
         &self,
         old_dir: &std::path::Path,
         new_dir: &std::path::Path,
     ) -> Result<usize> {
         self.write(|tx| {
-            let rows: Vec<(String, String)> = {
+            let rows: Vec<(String, Option<String>, Option<String>)> = {
                 let mut stmt = tx.prepare_cached(
-                    "SELECT track_id, origin_path FROM master WHERE origin_path IS NOT NULL AND file_path IS NULL",
+                    "SELECT track_id, origin_path, file_path FROM master
+                      WHERE origin_path IS NOT NULL OR file_path IS NOT NULL",
                 )?;
-                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                 mapped.collect::<rusqlite::Result<_>>()?
             };
             let mut updated = 0usize;
-            for (track_id, path_str) in rows {
-                let p = std::path::Path::new(&path_str);
-                if let Ok(rel) = p.strip_prefix(old_dir)
-                    && rel.components().count() == 1
-                {
-                    let target = new_dir.join(rel).to_string_lossy().into_owned();
+            for (track_id, origin_path, file_path) in rows {
+                let new_origin = origin_path
+                    .as_deref()
+                    .and_then(|s| std::path::Path::new(s).strip_prefix(old_dir).ok())
+                    .map(|rel| new_dir.join(rel).to_string_lossy().into_owned());
+                let new_file = file_path
+                    .as_deref()
+                    .and_then(|s| std::path::Path::new(s).strip_prefix(old_dir).ok())
+                    .map(|rel| new_dir.join(rel).to_string_lossy().into_owned());
+                if new_origin.is_some() || new_file.is_some() {
                     tx.execute(
-                        "UPDATE master SET origin_path = ?2 WHERE track_id = ?1",
-                        params![track_id, target],
+                        "UPDATE master
+                            SET origin_path = COALESCE(?2, origin_path),
+                                file_path   = COALESCE(?3, file_path)
+                          WHERE track_id = ?1",
+                        params![track_id, new_origin, new_file],
                     )?;
                     updated += 1;
                 }
@@ -998,29 +1005,40 @@ mod tests {
         assert_eq!(paths, vec!["/m/A/01.flac".to_owned(), "/m/B/01.flac".to_owned()]);
     }
 
-    /// A move of the masters folder repoints only the flat masters it takes
-    /// along; the ones kept by name stay where they are.
+    /// A move of the masters folder repoints both flat masters and named
+    /// album-folder masters under `old_dir` while leaving unrelated paths alone.
     #[test]
-    fn a_folder_move_leaves_masters_kept_by_name_alone() {
+    fn a_folder_move_repoints_both_flat_and_named_masters() {
         let lib = lib();
         let old = std::path::Path::new("/old");
+        let new_dir = std::path::Path::new("/new");
         let flat = master("a", torrent("ih", "x"));
         let named = master("b", torrent("ih", "y"));
         let deep = master("c", torrent("ih", "z"));
-        for m in [&flat, &named, &deep] {
+        let outside = master("d", torrent("ih", "w"));
+        for m in [&flat, &named, &deep, &outside] {
             lib.put_master(m).unwrap();
         }
         lib.set_master_origin_path(flat.track_id, &old.join("a.flac").to_string_lossy()).unwrap();
         lib.set_master_file(named.track_id, &old.join("A").join("B").join("01 - C.flac").to_string_lossy()).unwrap();
         lib.set_master_origin_path(deep.track_id, &old.join("sub").join("c.flac").to_string_lossy()).unwrap();
-        assert_eq!(lib.relocate_master_paths(old, std::path::Path::new("/new")).unwrap(), 1);
-        let path = |m: &Master| match lib.get_master(m.track_id).unwrap().unwrap().origin {
+        lib.set_master_file(outside.track_id, "/elsewhere/d.flac").unwrap();
+        assert_eq!(lib.relocate_master_paths(old, new_dir).unwrap(), 3);
+        let origin_path = |m: &Master| match lib.get_master(m.track_id).unwrap().unwrap().origin {
             Some(SourceOrigin::Torrent { path_in_torrent, .. }) => std::path::PathBuf::from(path_in_torrent),
             o => panic!("{o:?}"),
         };
-        assert_eq!(path(&flat), std::path::Path::new("/new").join("a.flac"));
-        assert_eq!(path(&named), old.join("A").join("B").join("01 - C.flac"));
-        assert_eq!(path(&deep), old.join("sub").join("c.flac"));
+        assert_eq!(origin_path(&flat), new_dir.join("a.flac"));
+        assert_eq!(origin_path(&named), new_dir.join("A").join("B").join("01 - C.flac"));
+        assert_eq!(
+            lib.get_master(named.track_id).unwrap().unwrap().file_path.as_deref(),
+            Some(new_dir.join("A").join("B").join("01 - C.flac").to_string_lossy().as_ref())
+        );
+        assert_eq!(origin_path(&deep), new_dir.join("sub").join("c.flac"));
+        assert_eq!(
+            lib.get_master(outside.track_id).unwrap().unwrap().file_path.as_deref(),
+            Some("/elsewhere/d.flac")
+        );
     }
 
     /// The online copy of the database is a whole, readable database.

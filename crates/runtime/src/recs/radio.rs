@@ -137,6 +137,9 @@ pub(crate) struct RadioRun {
     /// The queue entries it added (a change of source drops the ones that
     /// no longer fit).
     added: HashSet<u64>,
+    /// Queue entries already played/visited in this radio run (never removed
+    /// by tail repicks so stepping back and forward preserves history).
+    visited: HashSet<u64>,
     /// Its tracks heard out, the last last (new music is asked around
     /// them when the pool runs low).
     heard: Vec<TrackId>,
@@ -401,6 +404,22 @@ fn origin_of(state: &Engine, autoplay: bool) -> EventOrigin {
 }
 
 impl Worker {
+    /// Radio must stay strictly on local files (offline or downloaded-only).
+    fn radio_local_only(&self) -> bool {
+        self.effective_offline() || self.only_downloaded()
+    }
+
+    /// Prefs snapshot for radio filtering with `mixes_downloaded_only` forced
+    /// whenever offline or downloaded-only is active.
+    fn radio_prefs(&self) -> v::Prefs {
+        let local_only = self.radio_local_only();
+        let mut prefs = self.state.read().prefs.clone();
+        if local_only {
+            prefs.mixes_downloaded_only = true;
+        }
+        prefs
+    }
+
     /// The library's songs that found the new song `track` a wave plays.
     pub(crate) fn radio_seeds_of(&self, track: TrackId) -> Vec<TrackId> {
         let Some(run) = self.recs.radio.run.as_ref() else { return Vec::new() };
@@ -424,6 +443,16 @@ impl Worker {
         let generation = self.queue.generation();
         (self.autoplay_gen == Some(generation) && self.autoplay_entries.contains(&entry))
             || self.recs.radio.run.as_ref().is_some_and(|r| r.autoplay && r.queue_gen == Some(generation) && r.added.contains(&entry))
+    }
+
+    /// Marks a queue entry as already visited/played so tail repicks never
+    /// delete it when the user steps back and forward through history.
+    pub(crate) fn radio_mark_visited(&mut self, entry: u64) {
+        if self.radio_alive()
+            && let Some(run) = self.recs.radio.run.as_mut()
+        {
+            run.visited.insert(entry);
+        }
     }
 
     /// The radio of the queue playing is picking (or about to pick) more.
@@ -576,6 +605,7 @@ impl Worker {
             vibe_skip: None,
             autoplay: false,
             added: HashSet::new(),
+            visited: HashSet::new(),
             heard: Vec::new(),
             asked: HashSet::new(),
             queued: (0, 0),
@@ -593,8 +623,10 @@ impl Worker {
         log::info!("radio «{}» starts ({:?})", run.title.title_in(v::Locale::Ru), run.state.seed);
         let origin = run.title.to_queue_origin();
         r.run = Some(run);
-        self.radio_add_discoveries();
-        self.radio_fetch_new();
+        if !self.radio_local_only() {
+            self.radio_add_discoveries();
+            self.radio_fetch_new();
+        }
         match first {
             Some(t) => {
                 // A radio keeps the shuffle button as it is.
@@ -652,6 +684,7 @@ impl Worker {
             vibe_skip: None,
             autoplay: false,
             added: HashSet::new(),
+            visited: HashSet::new(),
             heard: Vec::new(),
             asked: HashSet::new(),
             queued: (0, 0),
@@ -671,8 +704,10 @@ impl Worker {
             self.recs.radio.run.as_ref().map_or(std::borrow::Cow::Borrowed(""), |r| r.title.title_in(v::Locale::Ru)),
             state.seed
         );
-        self.radio_add_discoveries();
-        self.radio_fetch_new();
+        if !self.radio_local_only() {
+            self.radio_add_discoveries();
+            self.radio_fetch_new();
+        }
         self.radio_extended(id, state, picks, None);
     }
 
@@ -751,10 +786,8 @@ impl Worker {
             return;
         }
         // After an album its world goes on first, album by album.
-        let (continue_world, local_only) = {
-            let p = &self.state.read().prefs;
-            (p.autoplay_continue_world, p.mixes_downloaded_only)
-        };
+        let local_only = self.radio_local_only();
+        let continue_world = self.state.read().prefs.autoplay_continue_world;
         if continue_world && self.play_context == EventContext::Album {
             let queued: HashSet<TrackId> = self.queue.tracks().into_iter().collect();
             let next = crate::home_v2::world_next(&self.lib, e.track, &queued, local_only);
@@ -802,6 +835,7 @@ impl Worker {
             vibe_skip: None,
             autoplay: true,
             added: HashSet::new(),
+            visited: HashSet::new(),
             heard: Vec::new(),
             asked: HashSet::new(),
             queued: (0, 0),
@@ -817,7 +851,9 @@ impl Worker {
             mix_naming: None,
         });
         log::info!("autoplay: the queue goes on with a radio of «{title}»");
-        self.radio_fetch_new();
+        if !self.radio_local_only() {
+            self.radio_fetch_new();
+        }
         self.radio_extend();
     }
 
@@ -883,13 +919,20 @@ impl Worker {
         }
     }
 
+    /// Stops any active radio or wave without interrupting the current track.
+    pub(super) fn stop_radio(&mut self) {
+        if self.recs.radio.run.take().is_some() {
+            self.publish_player();
+        }
+    }
+
     /// «Новое в радио» or «Миксы только из скачанного» changed: the radio's
     /// upcoming tracks that no longer fit go, and it picks again.
     pub(crate) fn radio_source_changed(&mut self) {
         if !self.radio_alive() {
             return;
         }
-        let prefs = self.state.read().prefs.clone();
+        let prefs = self.radio_prefs();
         let snap = self.snapshot();
         let Some(run) = self.recs.radio.run.as_ref() else { return };
         let drop: Vec<u64> = self
@@ -907,7 +950,9 @@ impl Worker {
         for id in drop {
             self.queue.remove(id);
         }
-        self.radio_fetch_new();
+        if !self.radio_local_only() {
+            self.radio_fetch_new();
+        }
         self.preload_next();
         self.publish_player();
     }
@@ -916,7 +961,7 @@ impl Worker {
     /// ([`super::picker`]).
     fn radio_extend(&mut self) {
         let ahead = self.queue.upcoming().len();
-        let prefs = self.state.read().prefs.clone();
+        let prefs = self.radio_prefs();
         let Some(kind) = self.recs.radio.run.as_ref().map(RadioRun::kind) else { return };
         let new_share = super::new_share(&prefs, kind);
         // While YouTube Music asks to wait, a radio picks among what plays
@@ -1137,7 +1182,9 @@ impl Worker {
     /// The first snapshot is here: a radio waiting for it goes on.
     pub(crate) fn radio_snapshot_ready(&mut self) {
         if self.recs.radio.run.as_ref().is_some_and(|r| r.want) {
-            self.radio_add_discoveries();
+            if !self.radio_local_only() {
+                self.radio_add_discoveries();
+            }
             self.radio_extend();
         }
     }
@@ -1149,6 +1196,9 @@ impl Worker {
             RadioMsg::AskDeferred => {
                 self.recs.radio.deferred_wake = false;
                 let held = std::mem::take(&mut self.recs.radio.deferred);
+                if self.radio_local_only() {
+                    return;
+                }
                 let alive = self.radio_alive();
                 let run = self.recs.radio.run_id();
                 let mut by_run: Vec<(u64, Vec<(Call, String)>)> = Vec::new();
@@ -1210,10 +1260,13 @@ impl Worker {
                 for (artist, remote) in artists {
                     let _ = self.lib.set_external_id(EntityKind::Artist, &remote, *artist.as_uuid());
                 }
+                let local_only = self.radio_local_only();
                 if let Some(run) = self.recs.radio.run.as_mut().filter(|r| r.id == id) {
                     run.via.extend(via);
-                    self.radio_add_new(tracks);
-                    self.radio_splice_new();
+                    if !local_only {
+                        self.radio_add_new(tracks);
+                        self.radio_splice_new();
+                    }
                 }
             }
         }
@@ -1260,7 +1313,7 @@ impl Worker {
             return;
         }
         // Stream picks play as "seen" tracks of their service.
-        let prefs = self.state.read().prefs.clone();
+        let prefs = self.radio_prefs();
         let snap = self.snapshot();
         let wants_new = self.recs.radio.run.as_ref().is_some_and(|r| new_seed(&r.state.seed));
         let kind = self.recs.radio.run.as_ref().map_or(v::RadioKind::Track, RadioRun::kind);
@@ -1410,7 +1463,8 @@ impl Worker {
         // A wave with nothing yet waits while its filter is topped up
         // (once; it ends when the top-up brings nothing, see
         // [`Worker::wave_refill_ended`]).
-        if run.queue_gen.is_none() && ids.is_empty() && is_wave(&run.state.seed) {
+        let local_only = prefs.mixes_downloaded_only;
+        if !local_only && run.queue_gen.is_none() && ids.is_empty() && is_wave(&run.state.seed) {
             if run.refill.is_none()
                 && let Some(token) = refill
             {
@@ -1427,7 +1481,11 @@ impl Worker {
             None if ids.is_empty() => {
                 self.recs.radio.run = None;
                 self.next_origin = None;
-                self.toast_nothing_to_play();
+                if self.effective_offline() {
+                    self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                } else {
+                    self.toast_nothing_to_play();
+                }
                 self.publish_player();
             }
             None => {
@@ -1457,8 +1515,17 @@ impl Worker {
             }
             Some(_) => {
                 let resume = std::mem::take(&mut run.resume);
+                let in_queue: HashSet<TrackId> = self.queue.tracks().into_iter().collect();
+                let mut fresh_ids = Vec::with_capacity(ids.len());
+                let mut fresh_whys = Vec::with_capacity(whys.len());
+                for (t, why) in ids.into_iter().zip(whys.into_iter()) {
+                    if !in_queue.contains(&t) && !fresh_ids.contains(&t) {
+                        fresh_ids.push(t);
+                        fresh_whys.push(why);
+                    }
+                }
                 let shuffled = self.shuffle_radio();
-                let entries: Vec<u64> = self.queue.enqueue_path(&ids, shuffled).iter().map(|e| e.id).collect();
+                let entries: Vec<u64> = self.queue.enqueue_path(&fresh_ids, shuffled).iter().map(|e| e.id).collect();
                 // New songs taken out for their previews: the picks stand
                 // in their places, in the queue's order.
                 let slots = self.recs.radio.run.as_mut().map(|r| std::mem::take(&mut r.slots)).unwrap_or_default();
@@ -1468,7 +1535,7 @@ impl Worker {
                 {
                     run.slots = left;
                 }
-                self.explain_entries(&entries, whys);
+                self.explain_entries(&entries, fresh_whys);
                 let came = !entries.is_empty();
                 if let Some(run) = self.recs.radio.run.as_mut() {
                     run.added.extend(entries);
@@ -1491,8 +1558,10 @@ impl Worker {
                 }
             }
         }
-        self.radio_splice_new();
-        self.radio_refill();
+        if !self.radio_local_only() {
+            self.radio_splice_new();
+            self.radio_refill();
+        }
         self.radio_prune();
     }
 
@@ -1545,20 +1614,13 @@ impl Worker {
             super::cache_write(&self.lib, WAVE_MEMORY_KEY, nikgob_library::now_ms(), mem);
         }
         let Some(run) = self.recs.radio.run.as_mut() else { return };
-        if rejected {
-            // Two running: the whole tail; one: all but the next (it is
-            // preloaded already). A wave counts its cluster's skips, and
-            // keeps its next pick only when it is of the cluster a skip
-            // holds ([`nikgob_recs::wave::Bandit::keep_next`]); the user's
-            // own entries always stay.
-            let keep = match run.state.wave_bandit() {
-                Some(b) => {
-                    let next = self.queue.upcoming().first().filter(|e| run.added.contains(&e.id));
-                    let next = next.map(|e| run.streams.get(&e.track).map_or(Item::Track(e.track), |r| Item::Stream(r.clone())));
-                    usize::from(b.keep_next(next.as_ref()))
-                }
-                None => usize::from(streak < nikgob_recs::radio::SKIP_SHIFT),
-            };
+        let stepping_through_visited = self.queue.upcoming().first().is_some_and(|e| run.visited.contains(&e.id));
+        if rejected && !stepping_through_visited {
+            // Keep the #1 upcoming track so pressing Next always plays the track
+            // visibly sitting at the top of «Далее» (no disappearing/jumping
+            // queue), while re-picking the remaining tail behind it to adapt
+            // immediately to the skip streak.
+            let keep = 1usize;
             log::info!("radio «{}»: a skip ({streak} running), the tail past {keep} is picked again", run.title.title_in(v::Locale::Ru));
             run.redo = Some(run.redo.map_or(keep, |k| k.min(keep)));
         }
@@ -1612,7 +1674,7 @@ impl Worker {
         cand.vector = Some(vector);
         cand.embedding = cand.embedding.or(embedding);
         let (id, state) = (run.id, run.state.clone());
-        let local_only = self.state.read().prefs.mixes_downloaded_only;
+        let local_only = self.radio_local_only();
         let tx = self.recs.tx.clone();
         let spawned = self.recs.picker.send(super::picker::Lane::Radio, move || {
             let fits = super::wave::with_context(&snap, local_only, |ctx| state.still_fits(ctx, &cand));
@@ -1681,8 +1743,29 @@ impl Worker {
         if run.queue_gen.is_none() {
             return;
         }
-        let gone: Vec<Entry> = self.queue.upcoming().iter().skip(keep).filter(|e| run.added.contains(&e.id)).copied().collect();
-        let items: Vec<Item> = gone.iter().map(|e| run.streams.get(&e.track).map_or(Item::Track(e.track), |r| Item::Stream(r.clone()))).collect();
+        let gone: Vec<Entry> = self
+            .queue
+            .upcoming()
+            .iter()
+            .filter(|e| !run.visited.contains(&e.id))
+            .skip(keep)
+            .filter(|e| run.added.contains(&e.id))
+            .copied()
+            .collect();
+        let gone_ids: HashSet<u64> = gone.iter().map(|e| e.id).collect();
+        let kept_tracks: HashSet<TrackId> = self
+            .queue
+            .history()
+            .iter()
+            .chain(self.queue.current().iter())
+            .chain(self.queue.upcoming().iter().filter(|e| !gone_ids.contains(&e.id)))
+            .map(|e| e.track)
+            .collect();
+        let items: Vec<Item> = gone
+            .iter()
+            .filter(|e| !kept_tracks.contains(&e.track))
+            .map(|e| run.streams.get(&e.track).map_or(Item::Track(e.track), |r| Item::Stream(r.clone())))
+            .collect();
         run.state.forget(&items);
         // Picks on their way were picked before this: they go unplayed
         // when they come, and what left the queue now is forgotten by the
@@ -1712,6 +1795,9 @@ impl Worker {
     /// The user's «Дальше» found nothing queued: true when the radio is
     /// picking what plays next (playback waits for it, buffering).
     pub(crate) fn radio_holds(&mut self) -> bool {
+        if self.effective_offline() {
+            return false;
+        }
         self.radio_alive() && self.recs.radio.run.as_ref().is_some_and(|r| r.resume && (r.extending || r.want))
     }
 
@@ -1806,8 +1892,9 @@ impl Worker {
             Some(_) => None,
             None => self.lib.stream_refs(track).unwrap_or_default().into_iter().find(|r| r.id.service == Service::Youtube).map(|r| Call::Radio(r.id.id)),
         };
+        let local_only = self.radio_local_only();
         let wants_new = self.recs.radio.run.as_ref().is_some_and(|r| !is_wave(&r.state.seed) && super::new_share(&self.state.read().prefs, r.kind()) > 0.0);
-        if let Some(call) = call.filter(|_| wants_new && !self.state.read().prefs.mixes_downloaded_only) {
+        if let Some(call) = call.filter(|_| wants_new && !local_only) {
             let key = match &call {
                 Call::Radio(v) | Call::Related(_, v) => v.clone(),
                 Call::ArtistRadio { name, .. } => name.clone(),

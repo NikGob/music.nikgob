@@ -51,6 +51,116 @@ pub struct AlignCounts {
     pub total: u32,
 }
 
+/// One track whose stored lyrics match a searched phrase.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyricsPhraseHit {
+    pub track_id: TrackId,
+    /// Human-readable matching excerpt around the phrase.
+    pub snippet: String,
+    /// Where the lyrics came from (`lyrics` or a `lyrics_text` source key).
+    pub source: String,
+}
+
+/// Case-folds text (`ё` → `е`) and collapses non-alphanumeric runs to single spaces.
+fn fold_phrase(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut sep = true;
+    for c in s.chars().flat_map(char::to_lowercase) {
+        let c = if c == 'ё' { 'е' } else { c };
+        if c.is_alphanumeric() {
+            out.push(c);
+            sep = false;
+        } else if !sep {
+            out.push(' ');
+            sep = true;
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Strips LRC timestamp prefixes (`[01:23.45]`, `<01:23.45>`) and XML/TTML tags
+/// from one lyrics line, returning clean display text.
+fn clean_lyrics_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            let mut inner = String::new();
+            let mut closed = false;
+            for ch in chars.by_ref() {
+                if ch == ']' {
+                    closed = true;
+                    break;
+                }
+                inner.push(ch);
+            }
+            // Keep bracketed section markers only if they are not LRC timestamps/metadata.
+            let is_ts = inner.contains(':')
+                && inner
+                    .chars()
+                    .all(|x| x.is_ascii_digit() || matches!(x, ':' | '.' | '-' | ' '));
+            let is_meta = inner.contains(':')
+                && inner
+                    .split_once(':')
+                    .is_some_and(|(k, _)| matches!(k, "ar" | "ti" | "al" | "au" | "by" | "length" | "offset" | "re" | "ve"));
+            if closed && !is_ts && !is_meta {
+                out.push('[');
+                out.push_str(&inner);
+                out.push(']');
+            }
+        } else if c == '<' {
+            for ch in chars.by_ref() {
+                if ch == '>' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Finds `needle` (already folded with [`fold_phrase`]) in raw lyrics text and
+/// returns a clean snippet of the matching line (or adjacent pair of lines).
+fn find_lyrics_snippet(raw: &str, needle: &str) -> Option<String> {
+    let lines: Vec<String> = raw
+        .lines()
+        .map(clean_lyrics_line)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let folded_lines: Vec<String> = lines.iter().map(|l| fold_phrase(l)).collect();
+    if let Some(idx) = folded_lines.iter().position(|f| f.contains(needle)) {
+        return Some(truncate_snippet(&lines[idx], 240));
+    }
+    // Also match phrases that cross a line boundary.
+    for i in 0..lines.len().saturating_sub(1) {
+        let joined_folded = format!("{} {}", folded_lines[i], folded_lines[i + 1]);
+        if joined_folded.contains(needle) {
+            return Some(truncate_snippet(&format!("{} / {}", lines[i], lines[i + 1]), 240));
+        }
+    }
+    // Fallback for multi-line spans across >2 lines.
+    let all_folded = folded_lines.join(" ");
+    if all_folded.contains(needle) {
+        return Some(truncate_snippet(&lines.join(" / "), 240));
+    }
+    None
+}
+
+fn truncate_snippet(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 impl Library {
     pub fn lyrics(&self, track: TrackId) -> Result<Option<StoredLyrics>> {
         self.read(|c| {
@@ -118,6 +228,84 @@ impl Library {
                 params![track.to_string(), source, body, now_ms()],
             )?;
             Ok(())
+        })
+    }
+
+    /// Searches all locally stored lyrics (`lyrics` and `lyrics_text`) for
+    /// `phrase` (case-insensitive, Unicode/Cyrillic `ё`/`е`-folded, stripping
+    /// LRC/TTML timing tags). Returns at most `limit` distinct tracks with a
+    /// matching line snippet.
+    pub fn search_lyrics_phrase(&self, phrase: &str, limit: u32) -> Result<Vec<LyricsPhraseHit>> {
+        let needle = fold_phrase(phrase);
+        let limit = limit as usize;
+        if needle.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.read(|c| {
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            {
+                let mut stmt = c.prepare_cached(
+                    "SELECT l.track_id, l.plain, l.synced
+                       FROM lyrics l
+                       JOIN track t ON t.id = l.track_id
+                      WHERE t.deleted_at IS NULL
+                        AND (l.plain IS NOT NULL OR l.synced IS NOT NULL)",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let track_id: TrackId = get_id(row, 0)?;
+                    let plain: Option<String> = row.get(1)?;
+                    let synced: Option<String> = row.get(2)?;
+                    let snippet = plain
+                        .as_deref()
+                        .and_then(|t| find_lyrics_snippet(t, &needle))
+                        .or_else(|| synced.as_deref().and_then(|t| find_lyrics_snippet(t, &needle)));
+                    if let Some(snippet) = snippet
+                        && seen.insert(track_id)
+                    {
+                        out.push(LyricsPhraseHit {
+                            track_id,
+                            snippet,
+                            source: "lyrics".to_owned(),
+                        });
+                    }
+                }
+            }
+            if out.len() < limit {
+                let mut stmt = c.prepare_cached(
+                    "SELECT lt.track_id, lt.source, lt.body
+                       FROM lyrics_text lt
+                       JOIN track t ON t.id = lt.track_id
+                      WHERE t.deleted_at IS NULL
+                        AND lt.body IS NOT NULL",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    let track_id: TrackId = get_id(row, 0)?;
+                    if seen.contains(&track_id) {
+                        continue;
+                    }
+                    let source: String = row.get(1)?;
+                    let body: String = row.get(2)?;
+                    if let Some(snippet) = find_lyrics_snippet(&body, &needle)
+                        && seen.insert(track_id)
+                    {
+                        out.push(LyricsPhraseHit {
+                            track_id,
+                            snippet,
+                            source,
+                        });
+                    }
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -424,5 +612,42 @@ mod tests {
         // Once the marker is old enough it is retried, after the untried tracks.
         let queue = lib.tracks_needing_lyrics(now_ms() + 1000, 10).unwrap();
         assert_eq!(queue, vec![never.id, fresh.id]);
+    }
+
+    #[test]
+    fn search_lyrics_phrase_matches_cyrillic_lrc_and_other_sources() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = local_track(&lib, "Группа крови");
+        let b = local_track(&lib, "Кукушка");
+        let c = local_track(&lib, "Спокойная ночь");
+        lib.put_lyrics(a.id, Some("[00:12.34]Тёплое место, но улицы ждут\n[00:16.00]Отпечатков наших ног"), None, false)
+            .unwrap();
+        lib.put_lyrics_text(b.id, "genius", Some("Солнце моё, взгляни на меня\nМоя ладонь превратилась в кулак"))
+            .unwrap();
+        lib.put_lyrics(c.id, None, Some("Крыши домов дрожат под тяжестью дней"), false)
+            .unwrap();
+
+        // Case-insensitive + `е`/`ё` folding + stripped LRC timestamp.
+        let hits = lib.search_lyrics_phrase("теплое место", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].track_id, a.id);
+        assert_eq!(hits[0].snippet, "Тёплое место, но улицы ждут");
+        assert_eq!(hits[0].source, "lyrics");
+
+        // Matches secondary `lyrics_text` sources too.
+        let hits = lib.search_lyrics_phrase("ЛАДОНЬ ПРЕВРАТИЛАСЬ", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].track_id, b.id);
+        assert_eq!(hits[0].source, "genius");
+        assert!(hits[0].snippet.contains("превратилась"));
+
+        // Cross-line phrase match.
+        let hits = lib.search_lyrics_phrase("улицы ждут отпечатков", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].track_id, a.id);
+
+        // Blank phrase or limit 0 yields empty.
+        assert!(lib.search_lyrics_phrase("   ", 10).unwrap().is_empty());
+        assert!(lib.search_lyrics_phrase("место", 0).unwrap().is_empty());
     }
 }

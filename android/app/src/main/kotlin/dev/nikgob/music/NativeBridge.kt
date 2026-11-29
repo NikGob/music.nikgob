@@ -53,6 +53,8 @@ object NativeBridge {
         loginRef = WeakReference(activity)
     }
 
+    fun hasService(): Boolean = serviceRef.get() != null
+
     fun attachService(service: MediaPlaybackService?) {
         serviceRef = WeakReference(service)
         val cached = lastNoticeJson
@@ -64,7 +66,7 @@ object NativeBridge {
     // --- Kotlin -> Rust ---
     @JvmStatic external fun hasNativeExited(): Boolean
     @JvmStatic external fun shutdownHost()
-    @JvmStatic external fun onWifiNetwork(networkHandle: Long)
+    @JvmStatic external fun onWifiNetwork(networkHandle: Long, tailscaleActive: Boolean)
     @JvmStatic external fun onYoutubeLoginResult(status: Int, cookies: String)
     @JvmStatic external fun onMediaAction(code: Int)
     @JvmStatic external fun onSeekTo(positionMs: Long)
@@ -76,16 +78,27 @@ object NativeBridge {
     @JvmStatic external fun onReducedMotion(reduced: Boolean)
     @JvmStatic external fun onLowMemory()
     @JvmStatic external fun requestMediaNotice()
+    @JvmStatic external fun onConnectivityChanged(online: Boolean)
 
     // --- Rust -> Kotlin ---
     @JvmStatic
     fun deviceModel(): String = Build.MODEL ?: "Android"
 
     @JvmStatic
+    fun onFirstFrameDrawn() {
+        mainHandler.post { activityRef.get()?.hideLaunchOverlay() }
+    }
+
+    @JvmStatic
     fun onMediaNotice(json: String) {
         lastNoticeJson = json
         mainHandler.post {
-            serviceRef.get()?.applyNoticeJson(json)
+            val svc = serviceRef.get()
+            if (svc != null) {
+                svc.applyNoticeJson(json)
+            } else {
+                activityRef.get()?.ensurePlaybackServiceStarted()
+            }
         }
     }
 

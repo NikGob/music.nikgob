@@ -221,6 +221,9 @@ pub struct Downloadable {
     pub url: Option<String>,
 }
 
+/// Maximum cached permalink entries retained in memory.
+const PERMALINKS_MAX: usize = 4_000;
+
 /// SoundCloud; see the crate docs.
 pub struct Soundcloud {
     inner: Arc<Inner>,
@@ -794,6 +797,7 @@ impl Inner {
         *lock(&self.token) = None;
         *lock(&self.me) = None;
         *self.account() = AccountState::LoggedOut;
+        lock(&self.permalinks).clear();
         self.store.clear();
     }
 
@@ -802,7 +806,7 @@ impl Inner {
     fn remember(&self, key: String, url: Option<&String>) {
         if let Some(u) = url.filter(|u| u.starts_with("https://soundcloud.com/")) {
             let mut map = lock(&self.permalinks);
-            if map.len() > 20_000 {
+            if map.len() >= PERMALINKS_MAX && !map.contains_key(&key) {
                 map.clear();
             }
             map.insert(key, u.clone());
@@ -1803,8 +1807,20 @@ mod tests {
 
     #[test]
     fn web_urls_without_a_listing() {
-        let dir = std::env::temp_dir().join("nikgob-soundcloud-test-web");
-        let mut cfg = SoundcloudConfig::new(dir);
+        use std::sync::atomic::AtomicU64;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TestDir(PathBuf);
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TestDir(std::env::temp_dir().join(format!(
+            "nikgob-soundcloud-test-web-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        )));
+        let mut cfg = SoundcloudConfig::new(dir.0.clone());
         cfg.memory_store = true;
         let sc = Soundcloud::new(cfg).unwrap();
         assert!(sc.web_url(EntityKind::Track, "5").contains("api.soundcloud.com%2Ftracks%2F5"));
@@ -1814,5 +1830,12 @@ mod tests {
         );
         lock(&sc.inner.permalinks).insert("track:5".into(), "https://soundcloud.com/a/b".into());
         assert_eq!(sc.web_url(EntityKind::Track, "5"), "https://soundcloud.com/a/b");
+        sc.inner.logout();
+        assert!(lock(&sc.inner.permalinks).is_empty(), "logout clears cached permalinks");
+        for i in 0..(PERMALINKS_MAX + 10) {
+            let url = format!("https://soundcloud.com/u/t{i}");
+            sc.inner.remember(format!("track:{i}"), Some(&url));
+        }
+        assert!(lock(&sc.inner.permalinks).len() <= PERMALINKS_MAX);
     }
 }

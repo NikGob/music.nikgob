@@ -18,12 +18,29 @@ use nikgob_core::i18n::{Locale, locale, view::fmt_sleep_left_in};
 pub enum SleepChoice {
     /// In this many minutes.
     Minutes(u16),
+    /// «Плавно ко сну»: descend energy/tempo over this many minutes, then fade out and pause.
+    RampMinutes(u16),
     /// When the playing track ends (the one playing then, after a skip).
     TrackEnd,
     /// When the album, playlist or queue playing now ends.
     ContextEnd,
     /// «Выключить таймер».
     Off,
+}
+
+impl SleepChoice {
+    /// Whether this choice activates the gentle energy-descending Sleep Ramp mode.
+    pub const fn is_ramp(self) -> bool {
+        matches!(self, Self::RampMinutes(_))
+    }
+
+    /// Minute duration when this choice is a timed sleep timer (regular or ramp).
+    pub const fn minutes(self) -> Option<u16> {
+        match self {
+            Self::Minutes(m) | Self::RampMinutes(m) => Some(m),
+            Self::TrackEnd | Self::ContextEnd | Self::Off => None,
+        }
+    }
 }
 
 /// The timers of minutes the menu offers.

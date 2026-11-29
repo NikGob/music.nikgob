@@ -22,6 +22,7 @@ mod heap;
 pub use heap::release_thread_memory;
 mod home;
 mod home_build;
+mod home_feed;
 mod home_v2;
 mod import;
 mod inbox_torrents;
@@ -45,6 +46,7 @@ pub mod queue;
 mod session;
 mod sharing;
 mod sleep;
+mod stats;
 mod storage;
 mod db_copy;
 mod duck;
@@ -55,10 +57,12 @@ mod engine;
 mod streams;
 mod api_types;
 mod devices;
+mod discord;
 mod dispatch;
 mod library_ops;
 mod playback;
 mod prefs_ops;
+mod scrobble;
 #[cfg(test)]
 mod perf;
 #[cfg(test)]
@@ -266,8 +270,23 @@ struct Worker {
     settings_path: Option<PathBuf>,
     exported_rev: u64,
     last_export: Instant,
-    /// Where the last export went and [`Library::userdata_fingerprint`] then.
-    exported_fp: Option<(PathBuf, Vec<i64>)>,
+    /// Coalescing background userdata exporter (`prefs_ops::UserdataExporter`).
+    userdata_exporter: prefs_ops::UserdataExporter,
+    /// FIFO background playback event writer (`playback::EventWriter`).
+    event_writer: playback::EventWriter,
+    /// Monotonic counter for off-thread release tag reads (`library_ops`).
+    release_facts_seq: u64,
+    /// Monotonic counter for off-thread recording-albums reads (`same_audio`).
+    recordings_seq: u64,
+    /// Monotonic counter for off-thread listening statistics loads (`stats`).
+    stats_seq: u64,
+    /// Monotonic counter for off-thread listening history loads (`stats`).
+    history_seq: u64,
+    /// Hard offline switch (tests / forced offline); runtime offline state also
+    /// considers `ViewState::network_offline` and `Prefs::offline_mode`.
+    offline: bool,
+    /// Monotonic counter for off-thread export archive previews (`streams::cold`).
+    export_preview_seq: u64,
     import: Option<ImportService>,
     /// Registered streaming services (see [`RuntimeConfig::streams`]).
     streams: Vec<Arc<dyn StreamService>>,
@@ -372,6 +391,13 @@ struct Worker {
     connect: connect::ConnectKeep,
     /// The masters that may go once the devices hold copies ([`replica`]).
     replica: replica::ReplicaKeep,
+    /// Native safe-Rust Discord Rich Presence IPC handle.
+    discord: discord::DiscordRpc,
+    /// ListenBrainz & Last.fm scrobbler and pending offline retry queue.
+    scrobble: scrobble::Scrobbler,
+    /// Monotonic generation bumped on every user playback/route intent so stale
+    /// asynchronous sonic-route or open-link resolutions never hijack newer choices.
+    play_intent_gen: u64,
 }
 
 /// Work a background thread hands back to the worker's loop: what it is
@@ -496,7 +522,8 @@ impl Worker {
         nikgob_core::i18n::apply_pref(config.prefs.language);
         let session_path = config.prefs_path.as_ref().map(|p| p.with_file_name("session.json"));
         let saved = session_path.as_deref().map(session::Session::load).unwrap_or_default();
-        let volume = saved.volume.unwrap_or(0.8).clamp(0.0, 1.0);
+        let max_vol = config.prefs.volume_boost.max_volume();
+        let volume = saved.volume.unwrap_or(0.8).clamp(0.0, max_vol);
         playback.set_volume(if saved.muted { 0.0 } else { volume });
         playback.configure(crossfade(&config.prefs), config.prefs.normalization);
         playback.set_equalizer(config.prefs.eq_on, config.prefs.eq_gains);
@@ -579,7 +606,14 @@ impl Worker {
             settings_path: config.settings_path.clone(),
             exported_rev: 0,
             last_export: Instant::now(),
-            exported_fp: None,
+            userdata_exporter: prefs_ops::UserdataExporter::default(),
+            event_writer: playback::EventWriter::default(),
+            release_facts_seq: 0,
+            recordings_seq: 0,
+            stats_seq: 0,
+            history_seq: 0,
+            offline: false,
+            export_preview_seq: 0,
             indexer: search::indexer_from(config.settings_path.as_deref()),
             sources: web.list,
             khinsider: web.khinsider,
@@ -631,7 +665,24 @@ impl Worker {
             mesh: Default::default(),
             connect: Default::default(),
             replica: Default::default(),
+            discord: Default::default(),
+            scrobble: Default::default(),
+            play_intent_gen: 0,
         }
+    }
+
+    pub(crate) fn bump_play_intent(&mut self) -> u64 {
+        self.play_intent_gen = self.play_intent_gen.wrapping_add(1);
+        self.play_intent_gen
+    }
+
+    /// True whenever network calls must be skipped: lost OS connectivity or
+    /// a hard offline flag.
+    pub(crate) fn effective_offline(&self) -> bool {
+        if self.offline {
+            return true;
+        }
+        self.state.read().network_offline
     }
 
     fn run(&mut self, rx: Receiver<Msg>, pb: Receiver<PlaybackEvent>, internal: Receiver<Internal>) {
@@ -679,6 +730,7 @@ impl Worker {
             self.analysis.load_synced(self.lib.clone(), prefs);
         }
         self.dislikes_load(false);
+        self.discord_sync_prefs();
         loop {
             // What this turn of the loop does, for [`SLOW_TURN`].
             self.turn = Turn::default();
@@ -769,6 +821,7 @@ impl Worker {
                     self.reload_sources_file();
                     self.turn.lap("sources file");
                     self.sleep_poll();
+                    self.scrobble_poll();
                     self.storage_poll();
                     self.db_copy_poll();
                     self.turn.lap("sleep and storage");
@@ -792,6 +845,7 @@ impl Worker {
                     self.turn.lap("mesh");
                     self.replica_tick();
                     self.turn.lap("replica");
+                    self.scrobble_retry_due();
                 }
             }
             std::mem::take(&mut self.turn).end();
@@ -800,6 +854,7 @@ impl Worker {
             self.same_audio.set_playing(matches!(self.status, Status::Playing | Status::Buffering));
             self.align_playing(matches!(self.status, Status::Playing | Status::Buffering));
         }
+        self.event_writer.flush();
         self.save_session();
         self.save_prefs_due();
         self.api_flush();
@@ -818,6 +873,8 @@ impl Worker {
         self.quality.shutdown();
         self.same_audio.shutdown();
         self.align.shutdown();
+        self.discord.shutdown();
+        self.event_writer.shutdown();
     }
 
     /// Applies `f` under the state's write lock. The UI waits for this lock

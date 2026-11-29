@@ -25,6 +25,26 @@ pub(super) fn show(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     segments(ui, Id::Theme, p);
     menu(ui, Id::Scheme, p);
     segments(ui, Id::Contrast, p);
+    segments(ui, Id::DesignStyle, p);
+    if rows::shown(ui.ctx(), Id::DesignStyle) {
+        let s = Theme::get(ui.ctx()).scheme;
+        let warn = i18n::settings_tabs_in(rows::current_locale(ui.ctx())).glass_early_beta;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                egui::Widget::ui(Icon::Error.widget(false, s.error, 16.0), ui);
+            });
+            ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(warn, s.error)).wrap());
+        });
+    }
+    // The glass's own rows, under the style that has it.
+    let glass = p.design.glass();
+    child(ui, !glass, |ui| {
+        segments(ui, Id::GlassVariant, p);
+        switch(ui, Id::ReduceTransparency, &mut p.reduce_transparency);
+    });
 
     track_screen(ui, p);
     home(ui, p, out);
@@ -93,6 +113,7 @@ fn track_screen(ui: &mut Ui, p: &mut Prefs) {
 
     sub(ui, st.g_progress_volume);
     switch(ui, Id::ProgressWave, &mut p.progress_wave);
+    switch(ui, Id::ShowBitrate, &mut p.show_bitrate);
     segments(ui, Id::NpVolume, p);
     let pop = p.np_volume_pop && !p.np_volume;
     child(ui, !pop, |ui| {
@@ -366,16 +387,17 @@ fn shape_grid(ui: &mut Ui, id: Id, selected: impl Fn(CoverShape) -> bool, extra:
             let painter = ui.painter();
             // The tile with its hover state layer, as one opaque colour.
             let base = if on { s.secondary_container } else { s.surface_container_high };
-            let tile = if resp.hovered() { crate::lerp_color(base, s.on_surface, 0.08) } else { base };
+            let hovered = !crate::suppress_hover(ui.ctx()) && resp.hovered();
+            let tile = if hovered { crate::lerp_color(base, s.on_surface, 0.08) } else { base };
             painter.rect_filled(rect, 16.0, tile);
-            if resp.hovered() {
+            if hovered {
                 ui.ctx().request_repaint();
             }
             // Opaque too: the many-petal shapes' thin points overlap in the
             // fill's mesh, and a see-through colour showed every overlap as
             // a dark dot along their edges.
             let fill = if on { s.primary } else { crate::lerp_color(tile, s.on_surface_variant, 0.5) };
-            let turn = if resp.hovered() { time * 0.9 } else { 0.0 };
+            let turn = if hovered { time * 0.9 } else { 0.0 };
             shape_paint::fill_shape(painter, now_playing::shape_cubics(m), rect.shrink(9.0), turn, fill);
             if resp.clicked() {
                 clicked = Some(c);
@@ -408,7 +430,7 @@ fn swatches(ui: &mut Ui, p: &Prefs) -> Option<u8> {
             let on = p.bg_shapes_colors == 3 && p.bg_shapes_hue == i;
             let color = bg_shapes::hue_color(&s, i);
             let painter = ui.painter();
-            let r = if resp.hovered() || on { 12.0 } else { 10.0 };
+            let r = if (!crate::suppress_hover(ui.ctx()) && resp.hovered()) || on { 12.0 } else { 10.0 };
             painter.circle_filled(rect.center(), r, color);
             if on {
                 painter.circle_stroke(rect.center(), 13.5, egui::Stroke::new(2.0, s.on_surface));

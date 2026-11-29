@@ -111,6 +111,162 @@ impl PageState {
         }
     }
 
+    /// Interactive Spotify / YouTube Music / M3U export preview and selective import dialog.
+    fn export_preview_dialog(&mut self, ctx: &Context, p: &nikgob_view::ExportPreviewView, default_saved: bool, out: &mut Vec<Command>) {
+        let s = Theme::get(ctx).scheme;
+        let t = i18n::export_import();
+        let key = (p.path.clone(), p.music_plays, p.likes, p.saved, p.playlists.len());
+        if !p.loading && self.export_key.as_ref() != Some(&key) {
+            self.export_key = Some(key);
+            self.export_history = p.music_plays > 0;
+            self.export_likes = p.likes > 0;
+            self.export_saved = default_saved && p.saved > 0;
+            self.export_wishlist = false;
+            self.export_playlists = p.playlists.iter().map(|pl| pl.index).collect();
+        }
+        let ready = !p.loading && p.error.is_none();
+        let has_selection = (self.export_history && p.music_plays > 0)
+            || (self.export_likes && p.likes > 0)
+            || (self.export_saved && p.saved > 0)
+            || !self.export_playlists.is_empty();
+        let can_import = ready && has_selection;
+
+        let mut open = true;
+        let export_history = &mut self.export_history;
+        let export_likes = &mut self.export_likes;
+        let export_saved = &mut self.export_saved;
+        let export_wishlist = &mut self.export_wishlist;
+        let export_playlists = &mut self.export_playlists;
+
+        let r = crate::components::Dialog::new("export-preview-dialog", t.dialog_title)
+            .icon(Icon::UploadFile)
+            .supporting(p.source_name.as_str())
+            .max_width(560.0)
+            .action(i18n::common().cancel)
+            .action_with(DialogAction::new(t.import_btn).enabled(can_import))
+            .show_with(ctx, &mut open, |ui| {
+                ui.add_space(12.0);
+                if p.loading {
+                    ui.horizontal(|ui| {
+                        ui.add(LoadingIndicator::new().size(28.0));
+                        ui.label(TypeRole::BodyMedium.style().rich(t.reading, s.on_surface_variant));
+                    });
+                } else if let Some(err) = &p.error {
+                    ui.label(TypeRole::BodyMedium.style().rich_para(err, s.error));
+                } else {
+                    if !p.services.is_empty() || p.files > 0 {
+                        let names: Vec<&str> = p.services.iter().map(|svc| svc.display_name()).collect();
+                        let summary = if names.is_empty() {
+                            i18n::export_import::fmt_files(p.files)
+                        } else {
+                            format!("{}: {} · {}", t.sources_label, names.join(", "), i18n::export_import::fmt_files(p.files))
+                        };
+                        ui.label(TypeRole::BodySmall.style().rich(summary, s.on_surface_variant));
+                        ui.add_space(8.0);
+                    }
+
+                    if p.music_plays > 0 {
+                        let label = format!("{} ({})", t.opt_history, i18n::export_import::fmt_plays(p.music_plays));
+                        ui.checkbox(export_history, TypeRole::BodyMedium.style().rich(label, s.on_surface));
+                    }
+                    if p.likes > 0 {
+                        let label = format!("{} ({})", t.opt_likes, i18n::export_import::fmt_tracks(p.likes));
+                        ui.checkbox(export_likes, TypeRole::BodyMedium.style().rich(label, s.on_surface));
+                        if *export_likes {
+                            ui.indent("export-wish-indent", |ui| {
+                                ui.checkbox(export_wishlist, TypeRole::BodySmall.style().rich(t.opt_wishlist, s.on_surface));
+                                ui.label(TypeRole::LabelSmall.style().rich(t.opt_wishlist_hint, s.on_surface_variant));
+                            });
+                        }
+                    }
+                    if p.saved > 0 {
+                        let label = format!("{} ({})", t.opt_saved, i18n::export_import::fmt_tracks(p.saved));
+                        ui.checkbox(export_saved, TypeRole::BodyMedium.style().rich(label, s.on_surface));
+                        ui.indent("export-saved-indent", |ui| {
+                            ui.label(TypeRole::LabelSmall.style().rich(t.opt_saved_hint, s.on_surface_variant));
+                        });
+                    }
+
+                    if !p.playlists.is_empty() {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(TypeRole::TitleSmall.style().rich(
+                                format!("{} ({}/{})", t.playlists_head, export_playlists.len(), p.playlists.len()),
+                                s.on_surface,
+                            ));
+                            if ui.add(Button::new(t.select_all).style(Style::Text).size(Size::Xs).id_salt("exp-pl-all")).clicked() {
+                                *export_playlists = p.playlists.iter().map(|pl| pl.index).collect();
+                            }
+                            if ui.add(Button::new(t.select_none).style(Style::Text).size(Size::Xs).id_salt("exp-pl-none")).clicked() {
+                                export_playlists.clear();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("exp-pl-scroll")
+                            .max_height(210.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for pl in &p.playlists {
+                                    let mut on = export_playlists.contains(&pl.index);
+                                    let line = format!(
+                                        "{} · {} ({})",
+                                        pl.name,
+                                        i18n::export_import::fmt_tracks(pl.tracks),
+                                        pl.service.display_name(),
+                                    );
+                                    if ui
+                                        .checkbox(&mut on, TypeRole::BodyMedium.style().rich(line, s.on_surface))
+                                        .changed()
+                                    {
+                                        if on {
+                                            export_playlists.insert(pl.index);
+                                        } else {
+                                            export_playlists.remove(&pl.index);
+                                        }
+                                    }
+                                }
+                            });
+                    }
+
+                    if p.skipped_playlists > 0 {
+                        ui.add_space(6.0);
+                        ui.label(TypeRole::BodySmall.style().rich(
+                            format!("{}: {}", t.skipped_playlists, p.skipped_playlists),
+                            s.on_surface_variant,
+                        ));
+                    }
+
+                    if !p.problems.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(TypeRole::LabelMedium.style().rich(t.warnings_head, s.error));
+                        for w in p.problems.iter().take(4) {
+                            ui.label(TypeRole::BodySmall.style().rich_para(w, s.on_surface_variant));
+                        }
+                    }
+                }
+            });
+
+        if r.action == Some(1) && can_import {
+            let options = nikgob_view::ExportImportOptions {
+                import_history: self.export_history && p.music_plays > 0,
+                import_likes: self.export_likes && p.likes > 0,
+                import_saved: self.export_saved && p.saved > 0,
+                selected_playlists: Some(self.export_playlists.iter().copied().collect()),
+                queue_wishlist: self.export_likes && self.export_wishlist,
+            };
+            out.push(Command::CommitExportFiles {
+                path: p.path.clone(),
+                options,
+            });
+            self.export_done = true;
+        } else if r.action.is_some() || r.dismissed || !open {
+            out.push(Command::CloseExportPreview);
+            self.export_done = true;
+        }
+    }
+
     /// Draws global overlays: the playlist picker, dialogs, snackbars.
     /// `snack`: where the snackbars sit, `(area, bottom inset)`.
     pub fn overlays(&mut self, ctx: &Context, state: &ViewState, area: Rect, snack: (Rect, f32), out: &mut Vec<Command>) {
@@ -437,6 +593,16 @@ impl PageState {
             None => self.files_done = false,
         }
 
+        // Interactive export import preview (Spotify / YouTube Music / M3U).
+        match &state.export_preview {
+            Some(p) if !self.export_done => self.export_preview_dialog(ctx, p, state.prefs.import_saved_songs, out),
+            Some(_) => {}
+            None => {
+                self.export_done = false;
+                self.export_key = None;
+            }
+        }
+
         // A row's «Хочу скачать» mark was clicked.
         if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::new(widgets::OPEN_WISHLIST))).unwrap_or(false) {
             self.pending_nav = Some(Route::Downloads(nikgob_view::DownloadsTab::Wishlist));
@@ -484,4 +650,55 @@ impl PageState {
             out.push(Command::DismissToast(id));
         }
     }
+
+    /// True while a modal overlay this frame drew is up: the sound panel
+    /// (Equalizer & Speed), the track-info window, a playlist picker, an ask
+    /// dialog, a delete confirmation, or the artist chooser.
+    pub(crate) fn has_modal_overlay(&self, ctx: &Context) -> bool {
+        sound::is_open(ctx)
+            || crate::screens::info_window::is_open(ctx)
+            || self.pending_add.is_some()
+            || self.pending_add_stream.is_some()
+            || self.ask.is_some()
+            || self.confirm_trash.is_some()
+            || self.confirm_purge.is_some()
+            || crate::screens::artist_links::chooser_is_open(ctx)
+    }
+
+    /// Closes the topmost of those overlays. True when one was closed.
+    pub(crate) fn close_modal_overlay(&mut self, ctx: &Context, out: &mut Vec<Command>) -> bool {
+        if crate::screens::artist_links::close_chooser(ctx) {
+            return true;
+        }
+        if sound::close(ctx) {
+            return true;
+        }
+        if crate::screens::info_window::close(ctx, out) {
+            return true;
+        }
+        if self.pending_add.take().is_some() {
+            self.pending_add_anchor = None;
+            return true;
+        }
+        if self.pending_add_stream.take().is_some() {
+            self.pending_add_anchor = None;
+            return true;
+        }
+        if self.ask.take().is_some() {
+            self.ask_text.clear();
+            return true;
+        }
+        if self.confirm_trash.take().is_some() {
+            return true;
+        }
+        if self.confirm_purge.take().is_some() {
+            return true;
+        }
+        false
+    }
+}
+
+/// True while Главная's name question is up over the app.
+pub(crate) fn name_dialog_open(p: &nikgob_view::Prefs) -> bool {
+    super::home::asks_name(p)
 }

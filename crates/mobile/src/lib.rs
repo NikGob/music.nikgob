@@ -19,6 +19,7 @@ pub mod bridge;
 mod detail;
 pub mod fonts;
 mod gesture;
+mod history;
 mod home;
 #[cfg(feature = "host")]
 pub mod host;
@@ -32,6 +33,7 @@ mod queue;
 mod rows;
 mod search;
 mod settings;
+mod sheets;
 mod text;
 #[cfg(feature = "host")]
 pub mod web_images;
@@ -39,7 +41,7 @@ mod worlds;
 
 use egui::{Context, Pos2, Rect, Ui, UiBuilder, pos2, vec2};
 use nikgob_md3e::components::{NavBar, NavBarItem, anim};
-use nikgob_md3e::screens::phone::{self, PhonePages};
+use nikgob_md3e::screens::phone::PhonePages;
 use nikgob_md3e::{Icon, Theme};
 use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, Route, Status, TrackRow, ViewState};
 
@@ -88,31 +90,33 @@ pub struct MobileEnv {
     pub bands: Vec<f32>,
     /// The system asks for less motion.
     pub reduced_motion: bool,
+    /// True when running inside a narrow desktop mouse window (keeps hover
+    /// states alive while using the compact mobile layout).
+    pub desktop_mouse: bool,
 }
 
 /// Where a page is drawn: its rect (the whole width, from the top of the
-/// screen), the status bar's height over it, and whether its scroll goes
-/// back to the top (its destination tapped again).
+/// screen), the status bar's height over it, extra bottom scroll padding to
+/// clear the floating mini-player capsule, and whether its scroll resets.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PageFrame {
     pub rect: Rect,
     pub top: f32,
+    pub bottom_pad: f32,
     pub reset: bool,
 }
 
 /// A vertical list that a finger (or a mouse on the PC) drags, with no
-/// scroll bar: a phone shows none.
-pub(crate) fn scroll(id: impl std::hash::Hash + std::fmt::Debug, reset: bool) -> egui::ScrollArea {
-    use egui::containers::scroll_area::{ScrollBarVisibility, ScrollSource};
-    let mut area = egui::ScrollArea::vertical()
-        .id_salt(id)
-        .auto_shrink([false, false])
-        .scroll_source(ScrollSource::ALL)
-        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
-    if reset {
-        area = area.vertical_scroll_offset(0.0);
-    }
-    area
+/// scroll bar: a phone shows none. Uses first-frame axis locking so horizontal
+/// swipes never cause vertical drift.
+pub(crate) fn scroll(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, reset: bool) -> egui::ScrollArea {
+    scroll_drag(ui, id, reset, true)
+}
+
+/// Like [`scroll`], allowing callers to pause touch dragging while an inner
+/// horizontal shelf, sheet drag, or reorder owns the gesture.
+pub(crate) fn scroll_drag(ui: &Ui, id: impl std::hash::Hash + std::fmt::Debug, reset: bool, drag: bool) -> egui::ScrollArea {
+    nikgob_md3e::vertical_scroll(ui, id, reset, drag)
 }
 
 /// The navigation bar's height above the gesture area.
@@ -128,25 +132,34 @@ pub(crate) fn bar_room(inset: f32, shown: f32) -> f32 {
     NAV_H * shown + inset
 }
 
+/// Minimum hold time (seconds) once the full-screen startup splash is shown.
+const SPLASH_MIN_S: f64 = 0.35;
+/// Crossfade-out duration (seconds) revealing Home + NavBar once loaded.
+const SPLASH_FADE_S: f64 = 0.26;
+
 /// The phone's interface and what it keeps between frames.
 pub struct MobileUi {
     shell: PhonePages,
     nav: Nav,
+    prev_tab: Tab,
     started: bool,
     /// The destination tapped again: its first page scrolls to the top.
     reset_scroll: bool,
+    splash_active: bool,
+    splash_started: Option<f64>,
+    splash_done_at: Option<f64>,
+    /// True while a vertical drag on Now Playing is pulling the Queue sheet up.
+    queue_external_drag: bool,
     library: library::Library,
     search: search::Search,
     player: player::Player,
     queue: queue::QueueSheet,
     menu: menu::TrackMenu,
     output: output::OutputSheet,
+    sleep: sheets::SleepSheet,
+    lyrics_sheet: sheets::LyricsSheet,
     settings: settings::Settings,
     worlds: worlds::Worlds,
-    /// Поиск over a destination: which one, and how deep its stack was
-    /// when it opened (pages opened from it stack over it, and back comes
-    /// to it again).
-    searching: Option<(Tab, usize)>,
 }
 
 impl Default for MobileUi {
@@ -160,17 +173,23 @@ impl MobileUi {
         Self {
             shell: PhonePages::new(),
             nav: Nav::default(),
+            prev_tab: Tab::Home,
             started: false,
             reset_scroll: false,
+            splash_active: false,
+            splash_started: None,
+            splash_done_at: None,
+            queue_external_drag: false,
             library: library::Library::default(),
             search: search::Search::default(),
             player: player::Player::default(),
             queue: queue::QueueSheet::default(),
             menu: menu::TrackMenu::default(),
             output: output::OutputSheet::default(),
+            sleep: sheets::SleepSheet::default(),
+            lyrics_sheet: sheets::LyricsSheet::default(),
             settings: settings::Settings::default(),
             worlds: worlds::Worlds::default(),
-            searching: None,
         }
     }
 
@@ -180,23 +199,18 @@ impl MobileUi {
     }
 
     /// Поиск is the page on screen.
+    #[cfg(test)]
     fn search_shown(&self) -> bool {
-        self.searching.is_some_and(|(t, d)| t == self.nav.tab() && d == self.nav.depth())
+        self.nav.tab() == Tab::Search && self.nav.depth() == 0
     }
 
-    /// Opens Поиск over the page on screen, with the keyboard.
+    /// Opens the Search destination and focuses the search bar.
     fn open_search(&mut self, now: f64) {
-        if !self.search_shown() {
-            self.searching = Some((self.nav.tab(), self.nav.depth()));
-            self.nav.moved(1.0, now);
+        if self.nav.tab() != Tab::Search {
+            self.prev_tab = self.nav.tab();
         }
+        self.nav.select(Tab::Search, now);
         self.search.focus = true;
-    }
-
-    fn close_search(&mut self, now: f64) {
-        if self.searching.take().is_some() {
-            self.nav.moved(-1.0, now);
-        }
     }
 
     /// Cancels any active touch gesture (e.g. when Android sends the activity
@@ -208,31 +222,59 @@ impl MobileUi {
     /// True while a back gesture can close a sheet, collapse the player, pop a
     /// page or return from another tab to Главная.
     pub fn can_go_back(&self) -> bool {
-        self.menu.is_open()
+        self.settings.has_dialog()
+            || self.lyrics_sheet.is_open()
+            || self.sleep.is_open()
+            || self.menu.is_open()
             || self.output.is_open()
             || self.queue.is_open()
             || self.player.is_open()
-            || self.search_shown()
             || self.nav.depth() > 0
+            || (self.nav.tab() == Tab::Settings && self.settings.is_subpage())
             || self.nav.tab() != Tab::Home
     }
 
-    /// One step back on the page: Поиск closes, else the stack pops.
-    /// Returns true if something handled the back action.
+    /// One step back on the current destination's stack (or Settings sub-screen,
+    /// or Search opened from a top search bar).
     fn page_back(&mut self, now: f64) -> bool {
-        if self.search_shown() {
-            self.close_search(now);
-            true
-        } else {
-            self.nav.back(now)
+        if self.nav.back(now) {
+            return true;
         }
+        if self.nav.tab() == Tab::Settings && self.settings.close_sub() {
+            self.nav.moved(-1.0, now);
+            return true;
+        }
+        if self.nav.tab() == Tab::Search && self.prev_tab != Tab::Search && self.prev_tab != Tab::Home {
+            let to = self.prev_tab;
+            self.nav.select(to, now);
+            self.nav.moved(-1.0, now);
+            return true;
+        }
+        false
     }
 
     /// Consumes a back gesture through the full mobile overlay and navigation
     /// hierarchy. Returns true when handled inside the app, false when already
     /// at root Главная (the OS should background the activity).
     fn handle_back(&mut self, ctx: Option<&Context>, now: f64, state: &ViewState, out: &mut Vec<Command>) -> bool {
-        if self.menu.is_open() {
+        // The shell's modal overlays (the sound panel, a picker, a dialog,
+        // the name question, the artist chooser) sit over everything: Back
+        // closes them before any sheet, the player or a page.
+        if let Some(ctx) = ctx
+            && self.shell.close_overlay(ctx, out)
+        {
+            return true;
+        }
+        if self.settings.has_dialog() {
+            self.settings.close_dialog();
+            true
+        } else if self.lyrics_sheet.is_open() {
+            self.lyrics_sheet.close();
+            true
+        } else if self.sleep.is_open() {
+            self.sleep.close();
+            true
+        } else if self.menu.is_open() {
             self.menu.close();
             true
         } else if self.output.is_open() {
@@ -244,7 +286,11 @@ impl MobileUi {
             }
             true
         } else if self.player.is_open() {
-            self.player.close(now, state);
+            if self.player.lyrics_fullscreen {
+                self.player.lyrics_fullscreen = false;
+            } else {
+                self.player.close(now, state);
+            }
             true
         } else if self.page_back(now) {
             true
@@ -261,8 +307,10 @@ impl MobileUi {
     /// after it, or `None` for a verb it does not know.
     ///
     /// `tab:home|library|settings|search`, `search:text` (Поиск with that
-    /// text), `chip:playlists|albums|artists|tracks`, `np` (`np:n` shoots n
+    /// text), `settings[:player|lyrics|sound|library|storage|services|mesh|system]`,
+    /// `chip:playlists|albums|artists|tracks`, `np` (`np:n` shoots n
     /// frames in), `close` (the player back to its capsule), `lyrics`,
+    /// `lyrics_fs`, `sleep`, `lyrics_menu`, `downloads`,
     /// `queue`, `album[:Title]`, `artist[:Name]`, `playlist[:Name]`,
     /// `liked`, `menu` (the track menu of the first row of the page on
     /// screen, or of what plays; `menu:playlists` on its list of
@@ -277,8 +325,22 @@ impl MobileUi {
                 match arg {
                     "search" => self.open_search(now),
                     "library" => self.select(Tab::Library, now, out),
-                    "settings" => self.select(Tab::Settings, now, out),
+                    "settings" => {
+                        self.select(Tab::Settings, now, out);
+                        self.settings.close_sub();
+                    }
                     _ => self.select(Tab::Home, now, out),
+                }
+                30
+            }
+            "settings" => {
+                self.player.close(now, state);
+                self.select(Tab::Settings, now, out);
+                match settings::SubPage::from_shot_arg(arg) {
+                    Some(sub) => self.settings.open_sub(sub),
+                    None => {
+                        self.settings.close_sub();
+                    }
                 }
                 30
             }
@@ -316,8 +378,42 @@ impl MobileUi {
                 if state.player.current.is_some() {
                     self.player.open(now, state);
                     self.player.lyrics = true;
+                    self.player.lyrics_fullscreen = false;
                 }
                 60
+            }
+            "lyrics_fs" => {
+                if state.player.current.is_some() {
+                    self.player.open(now, state);
+                    self.player.lyrics = true;
+                    self.player.lyrics_fullscreen = true;
+                }
+                60
+            }
+            "sleep" => {
+                if state.player.current.is_some() {
+                    self.player.open(now, state);
+                }
+                self.sleep.open();
+                45
+            }
+            "lyrics_menu" => {
+                if state.player.current.is_some() {
+                    self.player.open(now, state);
+                    self.player.lyrics = true;
+                }
+                self.lyrics_sheet.open();
+                45
+            }
+            "downloads" => {
+                self.player.close(now, state);
+                self.go(Route::Downloads(nikgob_view::DownloadsTab::Active), now, out);
+                30
+            }
+            "history" => {
+                self.player.close(now, state);
+                self.go(Route::History, now, out);
+                30
             }
             "queue" => {
                 if state.player.current.is_some() {
@@ -404,8 +500,15 @@ impl MobileUi {
     /// Draws one frame over the whole of `ui` and returns what the mobile OS
     /// shell should mirror (IME, status-bar tint, wake lock, predictive back).
     pub fn frame_out(&mut self, ui: &mut Ui, env: &MobileEnv, state: &ViewState, out: &mut Vec<Command>) -> FrameOut {
+        let full = ui.max_rect();
+        if full.width() < 16.0 || full.height() < 16.0 {
+            return FrameOut::default();
+        }
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
+        nikgob_md3e::set_touch_mode(&ctx, !env.desktop_mouse);
+        nikgob_md3e::update_drag_axis(&ctx, 6.0);
+        nikgob_md3e::set_ime_bottom(&ctx, env.insets.ime_bottom);
         self.shell.set_system_reduced_motion(env.reduced_motion);
         self.shell.set_levels(env.bass);
         self.shell.begin(&ctx, state, out);
@@ -413,111 +516,223 @@ impl MobileUi {
             out.push(Command::LoadHome);
             out.push(Command::LoadLibrary);
         }
+        // Handle OS back immediately before layout so closing the player or a
+        // sheet begins on this very frame (no 1-frame mini-player lag).
+        let mut back_unhandled = false;
+        if env.back_pressed {
+            back_unhandled = !self.handle_back(Some(&ctx), now, state, out);
+        }
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
-        let full = ui.max_rect();
         ui.painter().rect_filled(full, 0.0, s.surface);
+        if self.splash_started.is_none() {
+            self.splash_started = Some(now);
+            self.splash_active = state.home.loading;
+        }
+        let splash_alpha = if self.splash_active {
+            let started = self.splash_started.unwrap_or(now);
+            if !state.home.loading && (now - started) >= SPLASH_MIN_S && self.splash_done_at.is_none() {
+                self.splash_done_at = Some(now);
+            }
+            if let Some(done_at) = self.splash_done_at {
+                if theme.reduced_motion {
+                    self.splash_active = false;
+                    0.0
+                } else {
+                    let t = ((now - done_at) / SPLASH_FADE_S).clamp(0.0, 1.0) as f32;
+                    if t >= 1.0 {
+                        self.splash_active = false;
+                        0.0
+                    } else {
+                        ctx.request_repaint();
+                        let eased = t * t * (3.0 - 2.0 * t);
+                        (1.0 - eased).clamp(0.0, 1.0)
+                    }
+                }
+            } else {
+                ctx.request_repaint();
+                1.0
+            }
+        } else {
+            0.0
+        };
+        let splash_blocking = splash_alpha > 0.1;
         let ins = env.insets;
         let keyboard = ins.ime_bottom > 0.0;
         let has_track = state.player.current.is_some();
         if self.player.animating(now) {
             ctx.request_repaint();
         }
-        // The player's spring: 0 the capsule over the bar … 1 the screen.
-        // The bar slides away under the growing player, and it leaves on
-        // the album, playlist and artist pages with the page's transition
-        // (the same spring the page moves on). Everything that keeps room
-        // at the bottom of the page reads one value — the room the bar
-        // leaves behind — so the page, the sheets and the player's own
-        // geometry stay on it and nothing jumps while it comes and goes.
         let k = self.player.expand(now).clamp(0.0, 1.0);
-        // Laid out from the page on the stack. The edge swipe reads this
-        // rect; a back it completes pops, and this is laid out again, so
-        // the page drawn is the one arrived at — not one frame of it in
-        // the room of the page left.
+        // Content extends all the way down to the top of the bottom nav bar
+        // (or gesture inset on detail pages) so scrolling items visibly glide
+        // behind the rounded corners of the floating mini-player capsule while
+        // `bottom_pad` gives scroll areas room to clear it at the end.
         let layout = |hides_bar: bool| {
             let shown = anim::fraction(&ctx, egui::Id::new("phone-nav-room"), if hides_bar { 0.0 } else { 1.0 }, theme.motion.default_spatial);
             let bar_h = NAV_H + ins.bottom;
             let room = bar_room(ins.bottom, shown);
             let bar_top = full.bottom() - bar_h * shown + bar_h * k;
-            let mini_bottom = full.bottom() - room - player::MINI_GAP + bar_h * k;
-            let mini_space = if has_track { player::MINI_H + player::MINI_GAP } else { 0.0 };
-            let content_bottom = if keyboard { full.bottom() - ins.ime_bottom } else { full.bottom() - room - mini_space };
-            let content = Rect::from_min_max(full.min, pos2(full.right(), content_bottom));
+            let mini_rest_bottom = full.bottom() - room - player::MINI_GAP;
+            let mini_bottom = mini_rest_bottom + bar_h * k;
+            let mini_space = if has_track && !keyboard { player::MINI_H + player::MINI_GAP + 8.0 } else { 0.0 };
+            let content_bottom = if keyboard { full.bottom() - ins.ime_bottom } else { full.bottom() - room };
+            let content = Rect::from_min_max(full.min, pos2(full.right(), content_bottom.max(full.top() + 1.0)));
             let mini = Rect::from_min_size(
                 pos2(full.left() + player::MINI_MARGIN, mini_bottom - player::MINI_H),
-                vec2(full.width() - 2.0 * player::MINI_MARGIN, player::MINI_H),
+                vec2((full.width() - 2.0 * player::MINI_MARGIN).max(1.0), player::MINI_H),
             );
-            (bar_h, bar_top, content_bottom, content, mini)
+            let mini_rest = Rect::from_min_size(
+                pos2(full.left() + player::MINI_MARGIN, mini_rest_bottom - player::MINI_H),
+                vec2((full.width() - 2.0 * player::MINI_MARGIN).max(1.0), player::MINI_H),
+            );
+            (bar_h, bar_top, content_bottom, mini_space, content, mini, mini_rest)
         };
-        let hides_bar = matches!(self.nav.top(), Some(Route::Release(_) | Route::Playlist(_) | Route::Artist(_)));
-        let (bar_h, mut bar_top, mut content_bottom, mut content, mut mini) = layout(hides_bar);
+        let is_detail = |r: Option<&Route>| {
+            matches!(r, Some(Route::Release(_) | Route::Playlist(_) | Route::Artist(_) | Route::Stream(_) | Route::Mix { .. }))
+        };
+        let search_in_bar = state.prefs.mobile_search_in_bar;
+        let hides_bar = is_detail(self.nav.top()) || (!search_in_bar && self.nav.tab() == Tab::Search);
+        let (bar_h, mut bar_top, mut content_bottom, mut mini_space, mut content, mut mini, mut mini_rest) = layout(hides_bar);
 
         // Under a player open all the way nothing else is laid out.
-        if k < 0.999 {
+        // While a full-player swipe-down is active, keep the underlying page
+        // visible as it reveals, but block touch drags and accidental clicks
+        // from leaking into the page, nav bar, or mini-player behind it.
+        let player_blocking = self.player.full_drag_active() || k > 0.25;
+        // Under a player open all the way nothing else is laid out — unless a
+        // drag that began on the mini player is still holding it there: that
+        // drag keeps being tracked (and finishes on release) even at k = 1.
+        if k < 0.999 || self.player.mini_drag_active() {
             // The back swipe from the left edge, while there is a page to
             // go back to. It reads the page still showing.
-            let can_back = self.nav.depth() > 0 || self.search_shown();
-            let edge = gesture::edge_back(&ctx, content, egui::Id::new("phone-edge"), can_back && !self.player.is_open());
+            let can_back = self.nav.depth() > 0
+                || (self.nav.tab() == Tab::Settings && self.settings.is_subpage())
+                || (!search_in_bar && self.nav.tab() == Tab::Search);
+            let pointer_in_mini_pre = has_track
+                && !keyboard
+                && k < 0.25
+                && ctx.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()).is_some_and(|p| mini.contains(p)));
+            let mini_blocking_pre = self.player.mini_drag_active() || pointer_in_mini_pre;
+            let edge = gesture::edge_back(
+                &ctx,
+                content,
+                egui::Id::new("phone-edge"),
+                can_back && !self.player.is_open() && !player_blocking && !mini_blocking_pre && !splash_blocking,
+            );
             if edge.back {
-                self.page_back(now);
-                let hides_bar = matches!(self.nav.top(), Some(Route::Release(_) | Route::Playlist(_) | Route::Artist(_)));
-                (_, bar_top, content_bottom, content, mini) = layout(hides_bar);
+                if !self.page_back(now) && self.nav.tab() == Tab::Search {
+                    self.select(Tab::Home, now, out);
+                }
+                let hides_bar = is_detail(self.nav.top()) || (!search_in_bar && self.nav.tab() == Tab::Search);
+                (_, bar_top, content_bottom, mini_space, content, mini, mini_rest) = layout(hides_bar);
             }
+            let bar_rect = Rect::from_min_size(pos2(full.left(), bar_top), vec2(full.width(), bar_h));
+            nikgob_md3e::clear_occluded_rects(&ctx);
+            if !keyboard && k < 0.25 {
+                if has_track {
+                    nikgob_md3e::add_occluded_rect(&ctx, mini);
+                }
+                nikgob_md3e::add_occluded_rect(&ctx, bar_rect);
+            }
+            let pointer_in_mini = has_track
+                && !keyboard
+                && k < 0.25
+                && ctx.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()).is_some_and(|p| mini.contains(p)));
+            let mini_blocking = self.player.mini_drag_active() || pointer_in_mini;
+            if mini_blocking {
+                nikgob_md3e::set_control_drag(&ctx);
+            }
+            let page_blocking = player_blocking || mini_blocking || splash_blocking;
             let reset = std::mem::take(&mut self.reset_scroll);
             let (dx, alpha) = self.transition(&ctx, now, content.width());
             let page_rect = content.translate(vec2(dx + edge.offset, 0.0));
-            let frame = PageFrame { rect: page_rect, top: ins.top, reset };
-            let salt = ("phone-page", self.nav.tab().index(), self.nav.depth(), self.search_shown());
+            let frame = PageFrame { rect: page_rect, top: ins.top, bottom_pad: mini_space, reset };
+            let salt = ("phone-page", self.nav.tab().index(), self.nav.depth());
             let mut pui = ui.new_child(UiBuilder::new().max_rect(page_rect).id_salt(salt));
             pui.set_clip_rect(content);
             if alpha < 1.0 {
                 pui.multiply_opacity(alpha);
             }
+            nikgob_md3e::set_scroll_blocked(&ctx, page_blocking);
             let po = self.page(&mut pui, frame, state, out);
-            if po.back {
-                self.page_back(now);
-            }
-            if po.search {
-                self.open_search(now);
-            }
-            if let Some((t, here)) = po.menu {
-                self.menu.open(t, here);
-            }
-            if let Some(r) = po.nav {
-                self.go(r, now, out);
-            }
-            if !keyboard {
-                let items: Vec<NavBarItem<'_>> =
-                    Tab::ALL.iter().map(|t| NavBarItem { icon: t.icon(), label: t.label(), badge: None }).collect();
-                let bar = Rect::from_min_size(pos2(full.left(), bar_top), vec2(full.width(), bar_h));
-                if let Some(i) = NavBar::new("phone-nav", &items).selected(Some(self.nav.tab().index())).bottom_inset(ins.bottom).show(ui, bar) {
-                    self.select(Tab::ALL[i], now, out);
+            nikgob_md3e::set_scroll_blocked(&ctx, false);
+            if !page_blocking {
+                if po.back && !self.page_back(now) && self.nav.tab() == Tab::Search {
+                    self.select(Tab::Home, now, out);
                 }
-                if has_track {
-                    let gesture_floor = full.bottom() - ins.bottom.max(16.0);
-                    self.player.mini(ui, mini, mini.top() - full.top(), gesture_floor, state, out);
+                if po.search {
+                    self.open_search(now);
+                }
+                if let Some((t, here)) = po.menu {
+                    self.menu.open(t, here);
+                }
+                if let Some(r) = po.nav {
+                    self.go(r, now, out);
                 }
             }
         }
         if self.shell.take_open_now_playing() && has_track {
             self.player.open(now, state);
         }
-        let po = self.player.full(ui, full, mini, env, state, out);
+        let overlay_open = (self.queue.is_open() && !self.queue_external_drag)
+            || self.menu.is_open()
+            || self.output.is_open()
+            || self.sleep.is_open()
+            || self.lyrics_sheet.is_open()
+            || self.settings.has_dialog()
+            || self.shell.has_overlay(&ctx)
+            || splash_blocking;
+        let po = self.player.full(ui, full, mini_rest, env, overlay_open, state, out);
+        // Paint the sliding bottom navigation bar and fading mini-player over
+        // the descending full-player transition so the nav bar rises cleanly
+        // over the bottom edge while the player dissolves into the mini capsule.
+        if (k < 0.999 || self.player.mini_drag_active()) && !keyboard {
+            let bar_rect = Rect::from_min_size(pos2(full.left(), bar_top), vec2(full.width(), bar_h));
+            let tabs: &[Tab] = if search_in_bar { &Tab::ALL } else { &Tab::WITHOUT_SEARCH };
+            let items: Vec<NavBarItem<'_>> =
+                tabs.iter().map(|t| NavBarItem { icon: t.icon(), label: t.label(), badge: None }).collect();
+            let selected = tabs.iter().position(|&t| t == self.nav.tab());
+            if let Some(i) = NavBar::new("phone-nav", &items).selected(selected).bottom_inset(ins.bottom).show(ui, bar_rect)
+                && !player_blocking
+                && !self.player.mini_drag_active()
+                && !splash_blocking
+            {
+                self.select(tabs[i], now, out);
+            }
+            if has_track && !splash_blocking {
+                let gesture_floor = full.bottom() - ins.bottom.max(16.0);
+                self.player.mini(ui, mini, mini.top() - full.top(), gesture_floor, state, out);
+            }
+        }
         self.player.settle_if_idle(&ctx, now, state);
+        match po.queue_drag {
+            Some(player::QueueDrag::Move(dy)) => {
+                self.queue_external_drag = true;
+                self.queue.external_drag_move(dy);
+            }
+            Some(player::QueueDrag::End(dy, vy)) => {
+                self.queue_external_drag = false;
+                self.queue.external_drag_end(dy, vy);
+            }
+            None => {
+                self.queue_external_drag = false;
+            }
+        }
         let here = state.player.context_page.clone().unwrap_or(Route::Home);
         if po.queue {
             self.queue.open(&ctx);
         }
+        if po.sleep {
+            self.sleep.open();
+        }
+        if po.lyrics_menu {
+            self.lyrics_sheet.open();
+        }
         if po.menu
             && let Some(t) = state.player.current.clone()
         {
-            self.menu.open(t, here.clone());
-        }
-        if po.sound
-            && let Some(t) = state.player.current.clone()
-        {
-            self.shell.apply(&ctx, phone::TrackAct::Equalizer, &t, &here, state, out);
+            self.menu.open_from_player(t, here.clone());
         }
         if po.output {
             self.output.open();
@@ -527,9 +742,7 @@ impl MobileUi {
         }
 
         // The sheets, the pages' dialogs and the snackbars over everything.
-        if self.queue.is_open()
-            && let Some((t, here)) = self.queue.show(&ctx, state, out)
-        {
+        if let Some((t, here)) = self.queue.show(&ctx, state, out) {
             self.menu.open(t, here);
         }
         if let Some(r) = self.menu.show(&ctx, &mut self.shell, state, out) {
@@ -541,7 +754,17 @@ impl MobileUi {
             self.player.close(now, state);
             self.go(Route::Devices, now, out);
         }
-        let snack = full.bottom() - content_bottom + 8.0;
+        self.sleep.show(&ctx, state, out);
+        if self.lyrics_sheet.show(&ctx, state, out) {
+            self.player.close(now, state);
+            self.select(Tab::Settings, now, out);
+            self.settings.open_sub(settings::SubPage::Lyrics);
+        }
+        let snack_page = full.bottom() - content_bottom + mini_space + 12.0;
+        // Over the open player the toast sits just under its top header (which
+        // ends at ins.top + 50): clear of the seek bar, the transport and the
+        // bottom 5-button row in both player and fullscreen lyrics mode.
+        let snack = if self.player.is_open() { (full.height() - ins.top - 112.0).max(ins.bottom + 64.0) } else { snack_page };
         if let Some(r) = self.shell.overlays(&ctx, state, full, snack, out) {
             self.player.close(now, state);
             self.go(r, now, out);
@@ -550,15 +773,33 @@ impl MobileUi {
             self.player.close(now, state);
             self.go(r, now, out);
         }
-        let back = self.shell.take_go_back() || env.back_pressed;
-        let back_unhandled = if back {
-            !self.handle_back(Some(&ctx), now, state, out)
-        } else {
-            false
-        };
+        if self.shell.take_go_back() && !env.back_pressed {
+            back_unhandled = !self.handle_back(Some(&ctx), now, state, out);
+        }
+        if splash_alpha > 0.001 {
+            egui::Area::new(egui::Id::new("phone-splash"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(full.min)
+                .fade_in(false)
+                .interactable(splash_blocking)
+                .show(&ctx, |ui| {
+                    let mut sui = ui.new_child(UiBuilder::new().max_rect(full).id_salt("phone-splash-inner"));
+                    sui.set_clip_rect(full);
+                    if splash_alpha < 1.0 {
+                        sui.multiply_opacity(splash_alpha);
+                    }
+                    sui.painter().rect_filled(full, 0.0, s.surface);
+                    if splash_blocking {
+                        sui.interact(full, egui::Id::new("phone-splash-block"), egui::Sense::click_and_drag());
+                    }
+                    let mut bui = sui.new_child(UiBuilder::new().max_rect(full).id_salt("phone-splash-brand"));
+                    bui.set_clip_rect(full);
+                    nikgob_md3e::screens::brand::loading(&mut bui);
+                });
+        }
         FrameOut {
             back_unhandled,
-            can_go_back: self.can_go_back(),
+            can_go_back: self.can_go_back() || self.shell.has_overlay(&ctx),
             wants_keyboard: ctx.egui_wants_keyboard_input(),
             light_status_bar: !Theme::get(&ctx).dark,
             keep_screen_on: self.player.is_open() && self.player.lyrics && state.player.status == Status::Playing,
@@ -584,18 +825,19 @@ impl MobileUi {
 
     /// The page of the destination's top.
     fn page(&mut self, ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
-        if self.search_shown() {
-            return self.search.show(ui, frame, state, out);
-        }
         let top = self.nav.top().cloned();
         match (self.nav.tab(), top) {
             (Tab::Home, None) => home::show(ui, frame, &mut self.shell, &mut self.worlds, state, out),
+            (Tab::Search, None) => self.search.show(ui, frame, state, out),
             (Tab::Library, None) => self.library.show(ui, frame, state, out),
             (Tab::Settings, None) => self.settings.show(ui, frame, state, out),
             (_, Some(Route::Release(id))) => detail::album(ui, frame, id, state, out),
             (_, Some(Route::Playlist(id))) => detail::playlist(ui, frame, id, state, out),
             (_, Some(Route::Artist(id))) => detail::artist(ui, frame, id, state, out),
-            (_, Some(route)) => PageOut::nav(self.desktop_page(ui, frame, &route, state, true, out)),
+            (_, Some(Route::Stream(page))) => detail::stream(ui, frame, &page, state, out),
+            (_, Some(Route::Mix { key, world })) => detail::mix(ui, frame, key, world.as_deref(), state, out),
+            (_, Some(Route::History)) => history::show(ui, frame, state, out),
+            (_, Some(route)) => PageOut::nav(self.desktop_page(ui, frame, &route, state, !matches!(route, Route::Devices), out)),
         }
     }
 
@@ -611,9 +853,10 @@ impl MobileUi {
             }
             top += 56.0;
         }
-        let rect = Rect::from_min_max(Pos2::new(frame.rect.left() + 16.0, top), frame.rect.max);
+        let right = frame.rect.right() - 16.0;
+        let rect = Rect::from_min_max(Pos2::new(frame.rect.left() + 16.0, top), Pos2::new(right, frame.rect.bottom()));
         let mut cui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("desktop-page", format!("{route:?}"))));
-        self.shell.page(&mut cui, route, state, 16.0, out)
+        self.shell.page(&mut cui, route, state, 16.0 + frame.bottom_pad, out)
     }
 
     /// Opens `route` where it belongs and asks for what it shows.
@@ -623,25 +866,31 @@ impl MobileUi {
         }
         match self.nav.open(route, now) {
             Opened::Library(chip) => {
-                self.searching = None;
                 self.library.set_tab(chip);
             }
-            Opened::Tab(_) => self.searching = None,
-            Opened::Pushed | Opened::Same => {}
+            Opened::Tab(_) | Opened::Pushed | Opened::Same => {}
         }
     }
 
     /// A tap on a destination of the bar.
     fn select(&mut self, tab: Tab, now: f64, out: &mut Vec<Command>) {
-        // Another destination, or this one's first page: Поиск closes.
-        self.searching = None;
-        if self.nav.select(tab, now) {
+        if tab != Tab::Search {
+            self.prev_tab = tab;
+        }
+        let re_tap = self.nav.select(tab, now);
+        if re_tap {
             self.reset_scroll = true;
+            if tab == Tab::Settings {
+                self.settings.close_sub();
+            }
+        }
+        if tab == Tab::Search && self.nav.depth() == 0 {
+            self.search.focus = true;
         }
         match tab {
             Tab::Home => out.push(Command::LoadHome),
             Tab::Library => out.push(Command::LoadLibrary),
-            Tab::Settings => {}
+            Tab::Search | Tab::Settings => {}
         }
     }
 }
@@ -692,10 +941,10 @@ mod tests {
         assert!(!ui.can_go_back());
         assert!(!ui.handle_back(None, 0.0, &state, &mut out));
 
-        // Open Library tab -> push album -> open search -> open player -> open output -> open menu.
-        ui.select(Tab::Library, 0.1, &mut out);
+        // Open Search tab -> push album -> open player -> open output -> open menu.
+        ui.open_search(0.1);
+        assert!(ui.search_shown());
         ui.go(Route::Release(ReleaseId::new()), 0.2, &mut out);
-        ui.open_search(0.3);
         ui.player.open(0.4, &state);
         ui.output.open();
         ui.menu.open(dummy_track(), Route::Home);
@@ -711,23 +960,19 @@ mod tests {
 
         // 3. Player collapses to capsule.
         assert!(ui.handle_back(None, 0.7, &state, &mut out));
-        assert!(!ui.player.is_open() && ui.search_shown());
+        assert!(!ui.player.is_open() && ui.nav.depth() == 1);
 
-        // 4. Search closes.
+        // 4. Album pops off Search stack back to Search root.
         assert!(ui.handle_back(None, 0.8, &state, &mut out));
-        assert!(!ui.search_shown() && ui.nav.depth() == 1);
-
-        // 5. Album pops off Library stack.
-        assert!(ui.handle_back(None, 0.9, &state, &mut out));
         assert_eq!(ui.nav.depth(), 0);
-        assert_eq!(ui.tab(), Tab::Library);
+        assert_eq!(ui.tab(), Tab::Search);
 
-        // 6. Back from Library root returns to Home tab.
+        // 5. Back from Search root returns to Home tab.
         assert!(ui.handle_back(None, 1.0, &state, &mut out));
         assert_eq!(ui.tab(), Tab::Home);
         assert!(!ui.can_go_back());
 
-        // 7. Back at Home root returns false -> OS moves task to back.
+        // 6. Back at Home root returns false -> OS moves task to back.
         assert!(!ui.handle_back(None, 1.1, &state, &mut out));
     }
 }

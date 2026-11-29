@@ -73,6 +73,24 @@ pub(crate) fn shown_track(ctx: &Context) -> Option<TrackId> {
     ctx.data(|d| d.get_temp::<Window>(key())).filter(|w| w.open).map(|w| w.track)
 }
 
+/// True while the info window is up.
+pub(crate) fn is_open(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<Window>(key())).is_some_and(|w| w.open)
+}
+
+/// Puts the window away (it plays its leaving animation on the next frame)
+/// and lets the runtime drop the info. True when it was up.
+pub(crate) fn close(ctx: &Context, out: &mut Vec<Command>) -> bool {
+    let Some(mut w) = ctx.data(|d| d.get_temp::<Window>(key())) else { return false };
+    if !w.open {
+        return false;
+    }
+    w.open = false;
+    ctx.data_mut(|d| d.insert_temp(key(), w));
+    out.push(Command::TrackInfo(None));
+    true
+}
+
 /// The window, while it is open (and while it leaves).
 pub(crate) fn overlay(ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
     let Some(mut w) = ctx.data(|d| d.get_temp::<Window>(key())) else { return };

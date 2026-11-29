@@ -739,11 +739,14 @@ fn artist_items(ui: &mut Ui, items: &[&ArtistCard], is_list: bool, out: &mut Vec
 
 /// A small tonal label for list rows («3 из 12», «стрим»).
 fn meta_badge(ui: &mut Ui, text: &str) {
-    let s = Theme::get(ui.ctx()).scheme;
-    let g = plain(ui.painter(), text, TypeRole::LabelMedium.style(), s.on_secondary_container);
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let (fill, fg, stroke) = crate::glass::surface::badge_pill(&theme, false)
+        .unwrap_or((s.secondary_container, s.on_secondary_container, Stroke::NONE));
+    let g = plain(ui.painter(), text, TypeRole::LabelMedium.style(), fg);
     let (rect, _) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 24.0), Sense::hover());
-    paint::container(ui.painter(), rect, Radii::all(shape::SMALL), s.secondary_container, Stroke::NONE);
-    ui.painter().galley(rect.center() - g.size() * 0.5, g, s.on_secondary_container);
+    paint::container(ui.painter(), rect, Radii::all(shape::SMALL), fill, stroke);
+    ui.painter().galley(rect.center() - g.size() * 0.5, g, fg);
 }
 
 /// A fixed-width cell of the list rows' meta, right-aligned so the columns
@@ -894,6 +897,7 @@ fn downloaded(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut V
                 .supporting(line)
                 .supporting_links(links)
                 .leading(Leading::Image(t.cover.as_ref().map(|c| c.uri()), Icon::MusicNote))
+                .hover_play(true)
                 .id_salt(("downloaded-row", t.id))
                 .show(ui);
             let drawn = o.response.rect.height() + ui.spacing().item_spacing.y;
@@ -901,11 +905,16 @@ fn downloaded(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut V
                 step = drawn;
                 ui.ctx().data_mut(|d| d.insert_temp(step_key, step));
             }
+            let activated = if crate::is_phone(ui.ctx()) {
+                o.response.clicked() || o.play_clicked
+            } else {
+                o.response.double_clicked() || o.play_clicked
+            };
             if let Some(r) = o.link_clicked.and_then(|k| routes.get(k).cloned()) {
                 nav = Some(r);
-            } else if o.response.clicked() {
+            } else if activated {
                 let ids = days.iter().flat_map(|d| d.tracks.iter().map(|t| t.id)).collect();
-                out.push(Command::PlayTracks { tracks: ids, start: i, context: "скачанного".into() });
+                out.push(Command::PlayTracks { tracks: ids, start: i, context: nikgob_view::QueueOrigin::Downloaded });
             }
             nav = pages.track_context_menu(&o.response, t, state, out).or(nav);
             i += 1;
@@ -1078,13 +1087,20 @@ impl Columns {
 /// Virtualized table: header pinned to the top of the viewport, 56 dp rows
 /// laid out only where they intersect it; windows of rows load on demand.
 fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let motion = Theme::get(ui.ctx()).motion;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let motion = theme.motion;
+    let rt = crate::glass::surface::row(&theme, false);
     let lib = &state.library;
     let mut nav = None;
     // With the filter on, its hits (best first, no windows to load).
     let query = pages.library_filter.trim().to_owned();
-    let hits: Option<&[TrackRow]> = (!query.is_empty()).then(|| lib.track_hits.as_ref().map_or(&[][..], |(_, rows)| &rows[..]));
+    let hits: Option<&[TrackRow]> = (!query.is_empty()).then(|| {
+        lib.track_hits
+            .as_ref()
+            .filter(|(q, _)| *q == query)
+            .map_or(&[][..], |(_, rows)| &rows[..])
+    });
     let waiting = hits.is_some() && lib.track_hits.as_ref().is_none_or(|(q, _)| *q != query);
     let (total, offset, rows) = match hits {
         Some(rows) => (rows.len(), 0, rows),
@@ -1145,26 +1161,45 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
         let hovered = resp.hovered() || cell.hovered() || link_hover;
         let track = i.checked_sub(offset).and_then(|j| rows.get(j));
         let is_cur = track.is_some_and(|t| current == Some(t.id));
-        let (fg, variant, layer_color) = if is_cur {
+        let (fg, variant, layer_color) = if let Some(rt) = rt {
+            if is_cur {
+                (rt.active_fg, s.on_surface_variant, s.on_surface)
+            } else {
+                (s.on_surface, s.on_surface_variant, s.on_surface)
+            }
+        } else if is_cur {
             (s.on_secondary_container, s.on_secondary_container, s.on_secondary_container)
         } else {
             (s.on_surface, s.on_surface_variant, s.on_surface)
         };
-        let radii = Radii::all(shape::LARGE);
+        let radii = Radii::all(rt.map_or(shape::LARGE, |r| r.radius));
+        let active_bg = rt.map_or(s.secondary_container, |r| r.active_fill);
         let bg = anim::color(
             ui.ctx(),
             id.with("bg"),
-            if is_cur { s.secondary_container } else { clear(s.secondary_container) },
+            if is_cur { active_bg } else { clear(active_bg) },
             motion.fast_effects,
         );
         paint::container(ui.painter(), row, radii, bg, Stroke::NONE);
-        let layer = anim::fraction(
-            ui.ctx(),
-            id.with("layer"),
-            if hovered { state_layer::HOVER } else { 0.0 },
-            motion.fast_effects,
-        );
-        paint::state_layer(ui.painter(), row, radii, layer_color, layer);
+        if let Some(rt) = rt {
+            let k = anim::fraction(
+                ui.ctx(),
+                id.with("layer"),
+                if hovered { 1.0 } else { 0.0 },
+                motion.fast_effects,
+            );
+            if k > 0.001 {
+                paint::container(ui.painter(), row, radii, rt.hover_fill.gamma_multiply(k), Stroke::NONE);
+            }
+        } else {
+            let layer = anim::fraction(
+                ui.ctx(),
+                id.with("layer"),
+                if hovered { state_layer::HOVER } else { 0.0 },
+                motion.fast_effects,
+            );
+            paint::state_layer(ui.painter(), row, radii, layer_color, layer);
+        }
         let cy = row.center().y;
 
         let Some(t) = track else {
@@ -1251,18 +1286,22 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
                 _ => None,
             };
             if let Some(m) = stream.as_deref() {
-                let g = plain(ui.painter(), m, TypeRole::LabelSmall.style(), s.on_secondary_container);
+                let (fill, bfg, stroke) = crate::glass::surface::badge_pill(&theme, false)
+                    .unwrap_or((s.secondary_container, s.on_secondary_container, Stroke::NONE));
+                let g = plain(ui.painter(), m, TypeRole::LabelSmall.style(), bfg);
                 let r = Rect::from_min_size(pos2(x0, cy - 10.0), vec2((g.size().x + 12.0).min(x1 - x0), 20.0));
-                paint::container(ui.painter(), r, Radii::all(shape::SMALL), s.secondary_container, Stroke::NONE);
-                ui.painter().galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, s.on_secondary_container);
+                paint::container(ui.painter(), r, Radii::all(shape::SMALL), fill, stroke);
+                ui.painter().galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, bfg);
             } else if t.temporary {
                 // A copy saved from YouTube Music until a real file is
                 // found: its own colour, and on hover what it is.
                 let m = format!("{} · YouTube", i18n::pages().temporary);
-                let g = plain(ui.painter(), &m, TypeRole::LabelSmall.style(), s.on_tertiary_container);
+                let (fill, bfg, stroke) = crate::glass::surface::badge_pill(&theme, true)
+                    .unwrap_or((s.tertiary_container, s.on_tertiary_container, Stroke::NONE));
+                let g = plain(ui.painter(), &m, TypeRole::LabelSmall.style(), bfg);
                 let r = Rect::from_min_size(pos2(x0, cy - 10.0), vec2((g.size().x + 12.0).min(x1 - x0), 20.0));
-                paint::container(ui.painter(), r, Radii::all(shape::SMALL), s.tertiary_container, Stroke::NONE);
-                ui.painter().galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, s.on_tertiary_container);
+                paint::container(ui.painter(), r, Radii::all(shape::SMALL), fill, stroke);
+                ui.painter().galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, bfg);
                 ui.interact(r, id.with(("temp", i)), Sense::hover()).on_hover_text(i18n::pages().temporary_tip);
             } else if let Some(q) = &t.quality {
                 let g = line(ui.painter(), q, TypeRole::BodyMedium.style(), variant, x1 - x0);
@@ -1288,21 +1327,30 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
                 Command::PlayTracks {
                     tracks: ids.clone(),
                     start: i - offset,
-                    context: "библиотеки".into(),
+                    context: nikgob_view::QueueOrigin::Library,
                 }
             });
         }
         nav = pages.track_context_menu(&resp, t, state, out).or(nav);
     }
 
-    // Header, pinned at the top of the viewport once scrolled past.
-    let top = rect.top().max(clip.top());
+    // Header, pinned at the top of the viewport (below floating top chrome) once scrolled past.
+    let top = rect.top().max(clip.top() + pages.top_inset);
+    let scrolled = top > rect.top() + 0.5;
     let header = Rect::from_min_size(pos2(rect.left(), top), vec2(width, HEADER_H));
-    ui.painter().rect_filled(header, 0.0, s.surface);
+    let (header_fill, divider_stroke) = if let Some(bar) = crate::glass::surface::app_bar(&theme, scrolled) {
+        let div = crate::glass::surface::divider(&theme, false).unwrap_or(bar.bottom_stroke);
+        (bar.fill, div)
+    } else {
+        (s.surface, Stroke::new(1.0, s.outline_variant))
+    };
+    if header_fill.a() > 0 {
+        ui.painter().rect_filled(header, 0.0, header_fill);
+    }
     ui.interact(header, ui.id().with("tbl-header"), Sense::click());
     ui.painter().line_segment(
         [pos2(header.left(), header.bottom() - 0.5), pos2(header.right(), header.bottom() - 0.5)],
-        Stroke::new(1.0, s.outline_variant),
+        divider_stroke,
     );
     let cy = header.center().y;
     let mut sort = None;

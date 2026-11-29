@@ -99,8 +99,18 @@ pub(crate) struct Job {
     discover: DiscoverInput,
 }
 
+/// One off-loop request for the next batch of endless-feed shelves.
+struct FeedJob {
+    seed: u64,
+    local_only: bool,
+    loc: v::Locale,
+    existing_ids: Vec<String>,
+}
+
 enum ToBuilder {
     Job(Box<Job>),
+    /// Append the next batch of endless-feed shelves at the bottom of Главная.
+    Feed(Box<FeedJob>),
     /// Something to let go of off the loop ([`Worker::drop_off_loop`]).
     Drop(Box<dyn Any + Send>),
     /// The page to keep for the next start, its locale, and its file.
@@ -168,6 +178,11 @@ pub(crate) struct Done {
 enum Page {
     Whole(v::HomeView),
     Parts(RecsFill),
+    Feed {
+        shelves: Vec<v::HomeShelf>,
+        has_more: bool,
+        key: (bool, v::Locale),
+    },
 }
 
 /// A change of the shown page made by the worker itself.
@@ -187,6 +202,10 @@ pub(crate) struct HomeBuild {
     generation: u64,
     /// More of a row asked for.
     pub(crate) more: More,
+    /// An endless-feed batch is currently building off the loop.
+    feed_in_flight: bool,
+    /// The `(local_only, locale)` key the currently loaded feed belongs to.
+    pub(crate) feed_key: Option<(bool, v::Locale)>,
     /// The changes of the shown page made while builds were on their way,
     /// each with the generation it came at.
     patches: Vec<(u64, Patch)>,
@@ -220,6 +239,8 @@ impl HomeBuild {
             came: 0,
             generation: 0,
             more: More::default(),
+            feed_in_flight: false,
+            feed_key: None,
             patches: Vec::new(),
             keep: prefs.map(|p| p.with_file_name(KEPT_FILE)),
             kept_at: None,
@@ -237,19 +258,39 @@ impl HomeBuild {
 fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
     while let Ok(first) = inbox.recv() {
         let mut job = None;
-        take(first, &mut job);
+        let mut feed = None;
+        take_msg(first, &mut job, &mut feed);
         while let Ok(more) = inbox.try_recv() {
-            take(more, &mut job);
+            take_msg(more, &mut job, &mut feed);
         }
-        let Some(job) = job else { continue };
-        let job = *job;
-        let (seq, generation, full, mixes) = (job.seq, job.generation, job.full, job.mixes);
-        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&mut res, job))).unwrap_or_else(|_| {
-            log::error!("home: the build of page {seq} failed");
-            Done { seq, generation, full, mixes, page: None, shown: Vec::new() }
-        });
-        if out.send(done).is_err() {
-            return;
+        if let Some(job) = job {
+            let job = *job;
+            let (seq, generation, full, mixes) = (job.seq, job.generation, job.full, job.mixes);
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(&mut res, job))).unwrap_or_else(|_| {
+                log::error!("home: the build of page {seq} failed");
+                Done { seq, generation, full, mixes, page: None, shown: Vec::new() }
+            });
+            if out.send(done).is_err() {
+                return;
+            }
+        }
+        if let Some(fj) = feed {
+            let fj = *fj;
+            let key = (fj.local_only, fj.loc);
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_feed(&mut res, fj))).unwrap_or_else(|_| {
+                log::error!("home: endless feed batch build failed");
+                Done {
+                    seq: 0,
+                    generation: 0,
+                    full: false,
+                    mixes: false,
+                    page: Some(Page::Feed { shelves: Vec::new(), has_more: false, key }),
+                    shown: Vec::new(),
+                }
+            });
+            if out.send(done).is_err() {
+                return;
+            }
         }
         // No build waits: what this one left goes back.
         if inbox.is_empty() {
@@ -260,14 +301,49 @@ fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
 
 /// One message into the job waiting: a later job replaces it (the whole
 /// page if either asked for it); garbage is dropped here.
+#[cfg_attr(not(test), allow(dead_code))]
 fn take(m: ToBuilder, job: &mut Option<Box<Job>>) {
+    let mut ignored = None;
+    take_msg(m, job, &mut ignored);
+}
+
+fn take_msg(m: ToBuilder, job: &mut Option<Box<Job>>, feed: &mut Option<Box<FeedJob>>) {
     match m {
         ToBuilder::Drop(garbage) => drop(garbage),
         ToBuilder::Keep(page, loc, path) => write_kept(&page, loc, &path),
+        ToBuilder::Feed(fj) => *feed = Some(fj),
         ToBuilder::Job(mut next) => {
             next.full |= job.as_ref().is_some_and(|j| j.full);
             *job = Some(next);
         }
+    }
+}
+
+fn build_feed(res: &mut Resolver, job: FeedJob) -> Done {
+    let started = Instant::now();
+    let lib = res.library().clone();
+    let existing: std::collections::HashSet<String> = job.existing_ids.into_iter().collect();
+    let (shelves, has_more) = crate::home_feed::build_batch(
+        &lib,
+        res,
+        job.seed,
+        job.local_only,
+        job.loc,
+        &existing,
+        crate::home_feed::FEED_BATCH,
+    );
+    log::debug!(
+        "home: endless feed batch ({} shelves, has_more={has_more}) built in {} ms",
+        shelves.len(),
+        started.elapsed().as_millis()
+    );
+    Done {
+        seq: 0,
+        generation: 0,
+        full: false,
+        mixes: false,
+        page: Some(Page::Feed { shelves, has_more, key: (job.local_only, job.loc) }),
+        shown: Vec::new(),
     }
 }
 
@@ -381,6 +457,28 @@ impl Worker {
     /// when what it is built of changed meanwhile and no newer page is on
     /// its way.
     pub(crate) fn home_built(&mut self, done: Done) {
+        if let Some(Page::Feed { shelves, has_more, key }) = done.page {
+            self.home_build.feed_in_flight = false;
+            let cur_key = {
+                let s = self.state.read();
+                (s.prefs.mixes_downloaded_only, s.prefs.resolved_locale())
+            };
+            if key != cur_key {
+                self.publish(|s| s.home.feed_loading = false);
+                return;
+            }
+            self.home_build.feed_key = Some(key);
+            self.publish(|s| {
+                for shelf in shelves {
+                    if !s.home.feed.iter().any(|e| e.id == shelf.id) {
+                        s.home.feed.push(shelf);
+                    }
+                }
+                s.home.feed_has_more = has_more;
+                s.home.feed_loading = false;
+            });
+            return;
+        }
         let hb = &mut self.home_build;
         hb.came = hb.came.max(done.seq);
         let waiting = hb.busy();
@@ -393,9 +491,23 @@ impl Worker {
                 replay(&patches, done.generation, &mut view);
                 let stages: Vec<_> = view.worlds.iter().filter_map(|w| w.release).collect();
                 let mixes = done.mixes;
+                let cur_key = {
+                    let s = self.state.read();
+                    (s.prefs.mixes_downloaded_only, s.prefs.resolved_locale())
+                };
+                let keep_feed = self.home_build.feed_key == Some(cur_key);
+                self.home_build.feed_key = Some(cur_key);
                 self.publish(|s| {
                     if !mixes {
                         carry_mixes(&mut s.home, &mut view);
+                    }
+                    if keep_feed && !view.library_empty {
+                        view.feed = std::mem::take(&mut s.home.feed);
+                        view.feed_has_more = s.home.feed_has_more || view.feed.is_empty();
+                        view.feed_loading = s.home.feed_loading;
+                    } else {
+                        view.feed_has_more = !view.library_empty;
+                        view.feed_loading = false;
                     }
                     s.home = view;
                 });
@@ -410,7 +522,7 @@ impl Worker {
                 });
                 self.turn.lap("swap");
             }
-            None => {}
+            Some(Page::Feed { .. }) | None => {}
         }
         // The pages still on their way may be older than these changes;
         // with none on its way, every change is in what comes next.
@@ -423,6 +535,56 @@ impl Worker {
         } else if !waiting {
             self.keep_home(false);
         }
+    }
+
+    /// Loads the next batch of endless-feed shelves when Главная scrolls near its bottom.
+    pub(crate) fn home_more_feed(&mut self) {
+        if self.home_build.feed_in_flight {
+            return;
+        }
+        let (empty, has_more, existing_ids, local_only, loc) = {
+            let s = self.state.read();
+            (
+                s.home.library_empty,
+                s.home.feed_has_more,
+                s.home.feed.iter().map(|sh| sh.id.clone()).collect::<Vec<_>>(),
+                s.prefs.mixes_downloaded_only,
+                s.prefs.resolved_locale(),
+            )
+        };
+        if empty || !has_more {
+            return;
+        }
+        let seed = self.visit().epoch.seed;
+        self.home_build.feed_in_flight = true;
+        self.publish(|s| s.home.feed_loading = true);
+        let fj = FeedJob { seed, local_only, loc, existing_ids };
+        let fj = if self.home_build.here.is_none() {
+            match self.home_build.jobs.send(ToBuilder::Feed(Box::new(fj))) {
+                Ok(()) => return,
+                Err(e) => {
+                    self.home_build.here = Some(self.res.fork());
+                    match e.0 {
+                        ToBuilder::Feed(f) => *f,
+                        _ => {
+                            self.home_build.feed_in_flight = false;
+                            self.publish(|s| s.home.feed_loading = false);
+                            return;
+                        }
+                    }
+                }
+            }
+        } else {
+            fj
+        };
+        let Some(mut res) = self.home_build.here.take() else {
+            self.home_build.feed_in_flight = false;
+            self.publish(|s| s.home.feed_loading = false);
+            return;
+        };
+        let done = build_feed(&mut res, fj);
+        self.home_build.here = Some(res);
+        self.home_built(done);
     }
 
     /// A row of the page was scrolled near its end: more of it where its
@@ -459,6 +621,8 @@ impl Worker {
         let loc = self.state.read().prefs.resolved_locale();
         let Some(mut page) = read_kept(&path, loc) else { return };
         page.loading = false;
+        page.feed_has_more = !page.library_empty;
+        page.feed_loading = false;
         page.greeting_hour = jiff::Zoned::now().hour() as u8;
         log::debug!("home: the last run's page is shown while this run's is built");
         self.publish(|s| {

@@ -3,9 +3,10 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -31,9 +32,14 @@ struct JvmBridge {
 static JVM: OnceLock<JvmBridge> = OnceLock::new();
 /// Process-wide player instance.
 static HOST: OnceLock<Arc<PhoneHost>> = OnceLock::new();
+/// Early system/media events received from JNI before `HOST` finished starting.
+static EARLY_EVENTS: Mutex<VecDeque<SystemEvent>> = Mutex::new(VecDeque::new());
 /// Set to true once `android_main` returns (so `MainActivity` knows `winit`'s
 /// one-shot `EventLoop` has already been consumed in this process).
 static NATIVE_EXITED: AtomicBool = AtomicBool::new(false);
+/// Latest connectivity state reported by `MainActivity` before or after `HOST`
+/// boots: `0` = unknown, `1` = offline, `2` = online.
+static NETWORK_ONLINE: AtomicU8 = AtomicU8::new(0);
 
 /// Pending YouTube Music WebView login completion slot.
 struct LoginWait {
@@ -117,6 +123,10 @@ fn call_void(method: &jni::strings::JNIStr) {
     }) {
         log::error!("android-jni: call_void({method:?}) failed: {e}");
     }
+}
+
+pub(crate) fn notify_first_frame_drawn() {
+    call_void(jni_str!("onFirstFrameDrawn"));
 }
 
 fn call_string(method: &jni::strings::JNIStr, value: &str) {
@@ -218,6 +228,52 @@ impl PlatformHooks for AndroidHooks {
     }
 }
 
+struct AndroidAppShell {
+    inner: MobileApp<AndroidHooks>,
+    frames_drawn: u8,
+    first_frame_notified: bool,
+}
+
+impl AndroidAppShell {
+    fn new(host: Arc<PhoneHost>) -> Self {
+        Self {
+            inner: MobileApp::new(host, AndroidHooks),
+            frames_drawn: 0,
+            first_frame_notified: false,
+        }
+    }
+}
+
+impl eframe::App for AndroidAppShell {
+    fn clear_color(&self, visuals: &eframe::egui::Visuals) -> [f32; 4] {
+        self.inner.clear_color(visuals)
+    }
+
+    fn raw_input_hook(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        raw_input: &mut eframe::egui::RawInput,
+    ) {
+        self.inner.raw_input_hook(ctx, raw_input);
+    }
+
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+        self.inner.ui(ui, frame);
+        if !self.first_frame_notified {
+            let full = ui.max_rect();
+            if full.width() >= 16.0 && full.height() >= 16.0 {
+                if self.frames_drawn >= protocol::FIRST_FRAME_SETTLE_FRAMES {
+                    self.first_frame_notified = true;
+                    protocol::notify_first_frame_drawn();
+                } else {
+                    self.frames_drawn = self.frames_drawn.saturating_add(1);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+}
+
 fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
     if let Some(existing) = HOST.get() {
         return Ok(Arc::clone(existing));
@@ -229,6 +285,7 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
     let data_dir = app
         .internal_data_path()
         .unwrap_or_else(|| PathBuf::from("/data/local/tmp/nikgob"));
+    crate::logcat::set_crash_log_dir(&data_dir);
     let mut cfg = PhoneConfig::new(data_dir);
     cfg.device_name = query_device_model();
     let host = Arc::new(PhoneHost::start(cfg)?);
@@ -239,7 +296,20 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
         }
     })));
     let _ = HOST.set(Arc::clone(&host));
-    Ok(HOST.get().map(Arc::clone).unwrap_or(host))
+    let ready = HOST.get().map(Arc::clone).unwrap_or(host);
+    match NETWORK_ONLINE.load(Ordering::Acquire) {
+        1 => ready.set_network_online(false),
+        2 => ready.set_network_online(true),
+        _ => {}
+    }
+    let buffered: Vec<SystemEvent> = {
+        let mut q = EARLY_EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        q.drain(..).collect()
+    };
+    for ev in buffered {
+        ready.bridge.push(ev);
+    }
+    Ok(ready)
 }
 
 #[unsafe(no_mangle)]
@@ -270,7 +340,7 @@ pub fn android_main(app: AndroidApp) {
         options,
         Box::new(move |cc| {
             app_host.install_ui(&cc.egui_ctx);
-            Ok(Box::new(MobileApp::new(app_host, AndroidHooks)))
+            Ok(Box::new(AndroidAppShell::new(app_host)))
         }),
     ) {
         log::error!("eframe exited with error: {e}");
@@ -282,6 +352,12 @@ pub fn android_main(app: AndroidApp) {
 fn push_event(event: SystemEvent) {
     if let Some(host) = HOST.get() {
         host.bridge.push(event);
+    } else {
+        let mut q = EARLY_EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(event);
     }
 }
 
@@ -309,8 +385,9 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onWifiNetwork(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
     network_handle: jlong,
+    tailscale_active: jboolean,
 ) {
-    wifi_bind::set_wifi_network(network_handle as u64);
+    wifi_bind::set_wifi_network(network_handle as u64, tailscale_active);
 }
 
 #[unsafe(no_mangle)]
@@ -437,5 +514,17 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_requestMediaNotice(
 ) {
     if let Some(host) = HOST.get() {
         host.republish_notice();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onConnectivityChanged(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    online: jboolean,
+) {
+    NETWORK_ONLINE.store(if online { 2 } else { 1 }, Ordering::Release);
+    if let Some(host) = HOST.get() {
+        host.set_network_online(online);
     }
 }

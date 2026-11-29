@@ -60,7 +60,7 @@ mod util;
 mod tests;
 
 pub use db::{Library, register_functions};
-pub use lyrics::{AlignCounts, AlignedLyrics, StoredLyrics};
+pub use lyrics::{AlignCounts, AlignedLyrics, LyricsPhraseHit, StoredLyrics};
 pub use error::{LibraryError, Result};
 pub use joblog::JOB_LOG_KEEP;
 pub use latin::{ArtistLatin, LatinFound, ROMAJI};
@@ -77,7 +77,10 @@ pub use graph::{GraphEntry, GraphFetch, GraphRow, GraphTag};
 pub use recordings::{PrintToLink, RecordingSide};
 pub use recs::RecTrack;
 pub use selection::{ReleaseChoice, TrackChoice, TrackLibraryWas, WholeUndo};
-pub use stats::{EARLY_SKIP_MS, FakeLossless, FormatCount, LibraryHealth, ListeningReport, StatAlbum, StatArtist, StatTrack, format_group};
+pub use stats::{
+    DailyRollupSummary, DailyStat, EARLY_SKIP_MS, FakeLossless, FormatCount, LibraryHealth, ListeningReport, StatAlbum,
+    StatArtist, StatTrack, format_group,
+};
 pub use unwanted::Unwanted;
 pub use streams::{LikedClip, MatchRow, TrackSnapshot, event_id, is_web_ref, other_scripts};
 pub use types::{

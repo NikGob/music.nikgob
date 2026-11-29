@@ -332,6 +332,7 @@ pub struct ActivityStrings {
 
     // Refreshing a cover.
     pub cover_looking: &'static str,
+    pub cover_updated: &'static str,
     pub no_better_cover: &'static str,
     pub cover_refresh_failed: &'static str,
 
@@ -364,6 +365,33 @@ pub struct ActivityStrings {
     // A service's playlist into the library.
     pub playlist_already_in_library: &'static str,
     pub playlist_in_library: &'static str,
+
+    // Sonic Route & Sleep Ramp.
+    pub sonic_route_not_analyzed: &'static str,
+    pub sonic_route_direct_only: &'static str,
+
+    // Discord Rich Presence.
+    pub discord_open_track: &'static str,
+
+    // Scrobbling & Last.fm OAuth.
+    pub lastfm_need_keys: &'static str,
+    pub lastfm_approve_browser: &'static str,
+    pub lastfm_auth_start_failed: &'static str,
+    pub lastfm_start_first: &'static str,
+    pub lastfm_auth_not_confirmed: &'static str,
+    pub lastfm_logged_out: &'static str,
+    pub lastfm_scrobble_auth_error: &'static str,
+    pub listenbrainz_scrobble_auth_error: &'static str,
+
+    // Universal links.
+    pub link_unrecognized: &'static str,
+    pub link_track_not_found: &'static str,
+    pub link_album_not_found: &'static str,
+    pub link_artist_not_found: &'static str,
+    pub link_playlist_not_found: &'static str,
+    pub link_opening: &'static str,
+    pub link_opening_soundcloud: &'static str,
+    pub link_soundcloud_not_found: &'static str,
 }
 
 pub static RU: ActivityStrings = ActivityStrings {
@@ -554,7 +582,7 @@ pub static RU: ActivityStrings = ActivityStrings {
     too_many_moves: "Слишком много переносов подряд",
     no_such_device: "Такого устройства нет",
     offline: "не в сети",
-    mesh_off: "Межсеть не запущена",
+    mesh_off: "Mesh-сеть не запущена",
     move_failed: "Не удалось перенести на",
     move_back_failed: "Не удалось вернуть музыку сюда",
     device_changed: "Устройство сменилось",
@@ -676,6 +704,7 @@ pub static RU: ActivityStrings = ActivityStrings {
     not_prowlarr: "По этому адресу отвечает не Prowlarr",
 
     cover_looking: "Ищу обложку…",
+    cover_updated: "Обложка обновлена",
     no_better_cover: "Лучшей обложки не нашлось",
     cover_refresh_failed: "Не получилось обновить обложку",
 
@@ -699,10 +728,33 @@ pub static RU: ActivityStrings = ActivityStrings {
     editions_repeat: "Похоже, некоторые альбомы повторяются — посмотри в Библиотеке",
     editions_merge_failed: "Не получилось объединить альбомы",
 
-    mesh_not_running: "Межсеть не запущена",
+    mesh_not_running: "Mesh-сеть не запущена",
 
     playlist_already_in_library: "уже в библиотеке",
     playlist_in_library: "в библиотеке",
+
+    sonic_route_not_analyzed: "Звуковой маршрут: для выбранных треков ещё нет анализа звука",
+    sonic_route_direct_only: "Звуковой маршрут: промежуточных треков не нашлось — включён прямой переход",
+
+    discord_open_track: "Открыть трек",
+
+    lastfm_need_keys: "Сначала сохрани API-ключ и Shared Secret Last.fm",
+    lastfm_approve_browser: "Подтверди доступ Last.fm в браузере, затем нажми «Подтвердить»",
+    lastfm_auth_start_failed: "Не удалось начать вход в Last.fm — проверь ключ и секрет",
+    lastfm_start_first: "Сначала нажми «Войти в Last.fm»",
+    lastfm_auth_not_confirmed: "Last.fm не подтвердил вход — одобри доступ в браузере и попробуй снова",
+    lastfm_logged_out: "Last.fm отключён",
+    lastfm_scrobble_auth_error: "Last.fm отклонил скробблинг — проверь ключ, секрет или переподключи аккаунт",
+    listenbrainz_scrobble_auth_error: "ListenBrainz отклонил скробблинг — проверь токен в настройках",
+
+    link_unrecognized: "Не удалось распознать музыкальную ссылку",
+    link_track_not_found: "Трек не найден в библиотеке",
+    link_album_not_found: "Альбом не найден в библиотеке",
+    link_artist_not_found: "Исполнитель не найден в библиотеке",
+    link_playlist_not_found: "Плейлист не найден в библиотеке",
+    link_opening: "Открываю ссылку…",
+    link_opening_soundcloud: "Открываю ссылку SoundCloud…",
+    link_soundcloud_not_found: "Не удалось найти трек по ссылке SoundCloud",
 };
 pub static EN: ActivityStrings = ActivityStrings {
     import: "Import",
@@ -1014,6 +1066,7 @@ pub static EN: ActivityStrings = ActivityStrings {
     not_prowlarr: "This address does not belong to Prowlarr",
 
     cover_looking: "Looking for a cover…",
+    cover_updated: "Cover updated",
     no_better_cover: "No better cover found",
     cover_refresh_failed: "Could not refresh the cover",
 
@@ -1041,6 +1094,29 @@ pub static EN: ActivityStrings = ActivityStrings {
 
     playlist_already_in_library: "is already in the library",
     playlist_in_library: "is in the library",
+
+    sonic_route_not_analyzed: "Sonic Route: selected tracks have not been analyzed yet",
+    sonic_route_direct_only: "Sonic Route: no intermediate tracks found — playing direct transition",
+
+    discord_open_track: "Open track",
+
+    lastfm_need_keys: "Save your Last.fm API key and Shared Secret first",
+    lastfm_approve_browser: "Approve Last.fm in your browser, then select “Confirm”",
+    lastfm_auth_start_failed: "Could not start Last.fm sign-in — check your key and secret",
+    lastfm_start_first: "Select “Sign in to Last.fm” first",
+    lastfm_auth_not_confirmed: "Last.fm did not confirm sign-in — approve access in your browser and try again",
+    lastfm_logged_out: "Signed out of Last.fm",
+    lastfm_scrobble_auth_error: "Last.fm rejected scrobbling — check your key/secret or reconnect your account",
+    listenbrainz_scrobble_auth_error: "ListenBrainz rejected scrobbling — check your token in Settings",
+
+    link_unrecognized: "Could not recognize this music link",
+    link_track_not_found: "Track not found in your library",
+    link_album_not_found: "Album not found in your library",
+    link_artist_not_found: "Artist not found in your library",
+    link_playlist_not_found: "Playlist not found in your library",
+    link_opening: "Opening link…",
+    link_opening_soundcloud: "Opening SoundCloud link…",
+    link_soundcloud_not_found: "Could not find this SoundCloud link",
 };
 
 locale_table! {
@@ -1468,6 +1544,58 @@ pub fn fmt_trash_what_in(loc: Locale, tracks: usize, only_one_album: bool) -> St
     }
 }
 
+/// `"Звуковой маршрут: 4 трека"` / `"Sonic Route: 4 tracks"`.
+pub fn fmt_sonic_route_ready_in(loc: Locale, count: usize) -> String {
+    let tracks = tracks_count_in(loc, count as u64);
+    match loc {
+        Locale::Ru => format!("Звуковой маршрут: {tracks}"),
+        Locale::En => format!("Sonic Route: {tracks}"),
+    }
+}
+
+/// `"Плавно ко сну: 30 мин"` / `"Sleep Ramp: 30 min"`.
+pub fn fmt_sleep_ramp_started_in(loc: Locale, minutes: u16) -> String {
+    let min = common_in(loc).min_short;
+    match loc {
+        Locale::Ru => format!("Плавно ко сну: {minutes} {min}"),
+        Locale::En => format!("Sleep Ramp: {minutes} {min}"),
+    }
+}
+
+/// `"Плавно ко сну: 30 мин · 4 трека"` / `"Sleep Ramp: 30 min · 4 tracks"`.
+pub fn fmt_sleep_ramp_tracks_in(loc: Locale, minutes: u16, count: usize) -> String {
+    format!(
+        "{} · {}",
+        fmt_sleep_ramp_started_in(loc, minutes),
+        tracks_count_in(loc, count as u64),
+    )
+}
+
+/// `"Слушать в Spotify"` / `"Listen on Spotify"`.
+pub fn fmt_discord_listen_on_in(loc: Locale, service: &str) -> String {
+    match loc {
+        Locale::Ru => format!("Слушать в {service}"),
+        Locale::En => format!("Listen on {service}"),
+    }
+}
+
+/// `"Last.fm подключён (alice)"` / `"Connected to Last.fm (alice)"`.
+pub fn fmt_lastfm_connected_in(loc: Locale, username: &str) -> String {
+    match loc {
+        Locale::Ru => format!("Last.fm подключён ({username})"),
+        Locale::En => format!("Connected to Last.fm ({username})"),
+    }
+}
+
+/// `"Не удалось открыть трек из Spotify — проверь, включён ли сервис"` /
+/// `"Could not open track from Spotify — check if the service is enabled"`.
+pub fn fmt_link_track_failed_in(loc: Locale, service: &str) -> String {
+    match loc {
+        Locale::Ru => format!("Не удалось открыть трек из {service} — проверь, включён ли сервис"),
+        Locale::En => format!("Could not open track from {service} — check if the service is enabled"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1634,5 +1762,35 @@ mod tests {
         assert_eq!(fmt_trash_what_in(Locale::En, 1, false), "Track");
         assert_eq!(fmt_trash_what_in(Locale::En, 21, false), "21 tracks");
         assert_eq!(fmt_trash_what_in(Locale::En, 10, true), "Album");
+    }
+
+    #[test]
+    fn route_ramp_discord_scrobble_and_links_pluralize_and_translate() {
+        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 1), "Звуковой маршрут: 1 трек");
+        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 2), "Звуковой маршрут: 2 трека");
+        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 5), "Звуковой маршрут: 5 треков");
+        assert_eq!(fmt_sonic_route_ready_in(Locale::Ru, 21), "Звуковой маршрут: 21 трек");
+        assert_eq!(fmt_sonic_route_ready_in(Locale::En, 1), "Sonic Route: 1 track");
+        assert_eq!(fmt_sonic_route_ready_in(Locale::En, 2), "Sonic Route: 2 tracks");
+
+        assert_eq!(fmt_sleep_ramp_started_in(Locale::Ru, 30), "Плавно ко сну: 30 мин");
+        assert_eq!(fmt_sleep_ramp_started_in(Locale::En, 30), "Sleep Ramp: 30 min");
+        assert_eq!(fmt_sleep_ramp_tracks_in(Locale::Ru, 30, 4), "Плавно ко сну: 30 мин · 4 трека");
+        assert_eq!(fmt_sleep_ramp_tracks_in(Locale::Ru, 45, 5), "Плавно ко сну: 45 мин · 5 треков");
+        assert_eq!(fmt_sleep_ramp_tracks_in(Locale::En, 30, 1), "Sleep Ramp: 30 min · 1 track");
+        assert_eq!(fmt_sleep_ramp_tracks_in(Locale::En, 30, 4), "Sleep Ramp: 30 min · 4 tracks");
+
+        assert_eq!(fmt_discord_listen_on_in(Locale::Ru, "Spotify"), "Слушать в Spotify");
+        assert_eq!(fmt_discord_listen_on_in(Locale::En, "Spotify"), "Listen on Spotify");
+        assert_eq!(fmt_lastfm_connected_in(Locale::Ru, "alice"), "Last.fm подключён (alice)");
+        assert_eq!(fmt_lastfm_connected_in(Locale::En, "alice"), "Connected to Last.fm (alice)");
+        assert_eq!(
+            fmt_link_track_failed_in(Locale::Ru, "Spotify"),
+            "Не удалось открыть трек из Spotify — проверь, включён ли сервис"
+        );
+        assert_eq!(
+            fmt_link_track_failed_in(Locale::En, "Spotify"),
+            "Could not open track from Spotify — check if the service is enabled"
+        );
     }
 }

@@ -34,7 +34,7 @@
     /// Every row knows its tab, level, name and ⓘ text.
     #[test]
     fn every_row_has_a_tab_a_level_a_name_and_help() {
-        for &id in crate::screens::sweep::ALL {
+        for &id in ALL {
             assert!(id.tab() < TABS.len(), "{id:?}");
             assert!(!id.label().is_empty(), "{id:?}");
             assert!(!id.help().is_empty(), "{id:?}");
@@ -62,7 +62,7 @@
         }
         for id in [
             S::LyricsSmooth, S::LightSpeed, S::WaveJump, S::JumpSpeed, S::LyricsLift, S::LyricsDim, S::LyricsSoftDepth,
-            S::LyricsSoftStrength, S::LyricsSoftFade, S::LyricsGapWaves, S::LyricsGapHeight, S::LyricsGapSize, S::LyricsReturn, S::WaveFallback,
+            S::LyricsSoftStrength, S::LyricsSoftFade, S::LyricsGapHeight, S::LyricsGapSize, S::LyricsReturn, S::WaveFallback,
             S::LyricsModels, S::CoverDir, S::CoverSpinSpeed, S::CoverPulseStrength, S::RingStyle,
             S::AmbientStrength, S::BgCount, S::NpVolumeHold, S::TapWait, S::ToastTime, S::StreamCache,
             S::SeedRatio, S::FpsLimit,
@@ -140,7 +140,7 @@
     /// to a row users see; every other row is its own neighbour.
     #[test]
     fn no_link_ends_on_a_developer_row() {
-        for &id in crate::screens::sweep::ALL {
+        for &id in ALL {
             let n = id.user_neighbour();
             assert_ne!(n.level(), Level::Dev, "{id:?} → {n:?}");
             if id.level() != Level::Dev {
@@ -278,7 +278,7 @@
         // The stage shows a knob in the look that has it.
         let karaoke = Prefs { lyrics_style: 0, lyrics_gap_style: 0, ..p.clone() };
         assert_eq!(S::JumpSpeed.staged(&karaoke).lyrics_style, 2);
-        assert_eq!(S::LyricsGapWaves.staged(&karaoke).lyrics_gap_style, 1);
+        assert_eq!(S::LyricsGapHeight.staged(&karaoke).lyrics_gap_style, 1);
         assert_eq!(S::LyricsDim.staged(&karaoke), karaoke, "a row the look has is shown as it is");
         assert_eq!(S::Preset(v::presets::Area::Track).parts().len(), 4);
         assert!(S::Theme.parts().is_empty(), "the whole screen: nothing outlined");

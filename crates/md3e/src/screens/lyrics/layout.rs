@@ -427,6 +427,65 @@ pub(super) fn fixed_layout(painter: &egui::Painter, text: &str, size: f32) -> Ar
     crate::typography::layout(painter, LayoutJob::single_section(text.to_owned(), style_at(size).text_format(Color32::WHITE)))
 }
 
+/// Cached small & big resting galleys for one lyric line, avoiding per-frame
+/// font shaping during scrolling and focus transitions.
+#[derive(Clone)]
+pub(super) struct LineGalleys {
+    forced: String,
+    small_sz: u32,
+    big_sz: u32,
+    pub(super) small: Arc<Galley>,
+    pub(super) big: Arc<Galley>,
+}
+
+pub(super) fn cached_line_galleys(painter: &egui::Painter, id: egui::Id, forced: &str, small: f32, big: f32) -> Arc<LineGalleys> {
+    let ctx = painter.ctx();
+    let (small_sz, big_sz) = (small.to_bits(), big.to_bits());
+    if let Some(g) = ctx.data(|d| d.get_temp::<Arc<LineGalleys>>(id))
+        && g.small_sz == small_sz
+        && g.big_sz == big_sz
+        && g.forced == forced
+    {
+        return g;
+    }
+    let entry = Arc::new(LineGalleys {
+        forced: forced.to_owned(),
+        small_sz,
+        big_sz,
+        small: fixed_layout(painter, forced, small),
+        big: fixed_layout(painter, forced, big),
+    });
+    ctx.data_mut(|d| d.insert_temp(id, entry.clone()));
+    entry
+}
+
+/// Cached secondary/subtitle galley for one lyric line.
+#[derive(Clone)]
+struct SubGalley {
+    text: String,
+    wrap: u32,
+    size: u32,
+    galley: Arc<Galley>,
+}
+
+pub(super) fn cached_sub_galley(painter: &egui::Painter, id: egui::Id, text: &str, wrap: f32, size: f32) -> Arc<Galley> {
+    let ctx = painter.ctx();
+    let (wrap_b, size_b) = (wrap.to_bits(), size.to_bits());
+    if let Some(entry) = ctx.data(|d| d.get_temp::<Arc<SubGalley>>(id))
+        && entry.wrap == wrap_b
+        && entry.size == size_b
+        && entry.text == text
+    {
+        return entry.galley.clone();
+    }
+    let mut job = LayoutJob::single_section(text.to_owned(), style_at(size).text_format(Color32::WHITE));
+    job.wrap.max_width = wrap;
+    let galley = crate::typography::layout(painter, job);
+    let entry = Arc::new(SubGalley { text: text.to_owned(), wrap: wrap_b, size: size_b, galley: galley.clone() });
+    ctx.data_mut(|d| d.insert_temp(id, entry));
+    galley
+}
+
 /// [`fixed_layout`] for a line whose size moves between its resting sizes
 /// `rest` (small, big), `t` (0..1) of the way. It is the big resting
 /// layout scaled down to the size (the small one scaled up within half a
@@ -438,12 +497,18 @@ pub(super) fn fixed_layout(painter: &egui::Painter, text: &str, size: f32) -> Ar
 /// resting layouts', so the line grows without the whole-pixel steps of
 /// each size's own rounded row height (which moved it in its slot by half
 /// a pixel at a time) and meets either resting layout where it ends.
+#[cfg(test)]
 pub(super) fn moving_layout(painter: &egui::Painter, text: &str, rest: (f32, f32), t: f32) -> Arc<Galley> {
-    let size = rest.0 + (rest.1 - rest.0) * t;
     let (from, to) = (fixed_layout(painter, text, rest.0), fixed_layout(painter, text, rest.1));
-    let (base, at) = if (size - rest.0).abs() <= 0.5 && (size - rest.1).abs() > 0.5 { (&from, rest.0) } else { (&to, rest.1) };
+    moving_layout_between(&from, &to, rest, t)
+}
+
+/// Like [`moving_layout`], reusing pre-shaped `from` (small) and `to` (big) galleys.
+pub(super) fn moving_layout_between(from: &Arc<Galley>, to: &Arc<Galley>, rest: (f32, f32), t: f32) -> Arc<Galley> {
+    let size = rest.0 + (rest.1 - rest.0) * t;
+    let (base, at) = if (size - rest.0).abs() <= 0.5 && (size - rest.1).abs() > 0.5 { (from, rest.0) } else { (to, rest.1) };
     let g = crate::typography::scale_galley(base, size / at.max(f32::EPSILON));
-    between(g, &from, &to, t)
+    between(g, from, to, t)
 }
 
 /// `g` with its rows placed and its height taken `t` (0..1) of the way

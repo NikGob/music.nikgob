@@ -12,6 +12,7 @@ pub mod album;
 pub mod archive;
 pub mod bandcamp;
 pub mod config;
+pub mod dash;
 pub mod dogmazic;
 pub mod html;
 pub mod http;

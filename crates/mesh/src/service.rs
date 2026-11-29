@@ -49,6 +49,8 @@ const HEARTBEAT: Duration = Duration::from_secs(5);
 const OFFLINE_AFTER: Duration = Duration::from_secs(15);
 /// How often the devices without a link are dialled.
 const DIAL_EVERY: Duration = Duration::from_secs(2);
+/// Backed-off dial interval when offline (no subnets and no peers to dial/verify).
+const DIAL_IDLE_MAX: Duration = Duration::from_secs(15);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A failed dial waits 2^n seconds, at most this long, before the next.
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -60,6 +62,8 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 /// An endpoint that could not be bound is tried again this often.
 const RETRY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(2);
+/// Backed-off tick interval when offline (no local subnets / interfaces).
+const TICK_IDLE_MAX: Duration = Duration::from_secs(15);
 /// Changes are reported to the runtime at most this often.
 const PUBLISH_GAP: Duration = Duration::from_millis(150);
 /// Incoming connections being set up at once (the QUIC handshake, then a
@@ -73,11 +77,13 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
 }
 
-/// This computer's best address on the home network (an IPv4 one first):
-/// a private one of a real card ([`discovery::lan_addrs`]).
+/// This computer's best reachable mesh address (LAN IPv4 first, then
+/// Tailscale IPv4, then IPv6).
 fn lan_ip() -> Option<IpAddr> {
-    let all = discovery::lan_addrs();
-    all.iter().copied().find(IpAddr::is_ipv4).or_else(|| all.first().copied())
+    let all = discovery::mesh_addrs();
+    all.iter().copied().find(|ip| ip.is_ipv4() && !discovery::is_tailscale(*ip))
+        .or_else(|| all.iter().copied().find(IpAddr::is_ipv4))
+        .or_else(|| all.first().copied())
 }
 
 /// The control link's messages (ALPN `nikgob/ctl/1`).
@@ -112,6 +118,9 @@ struct Peer {
     last_seen_ms: Option<i64>,
     /// The address it was last dialled at.
     addr: Option<SocketAddr>,
+    /// Additional reachable addresses learned from presence / peer gossip
+    /// (e.g. Tailscale IP alongside LAN IP).
+    extra_addrs: Vec<SocketAddr>,
     fails: u32,
     retry_at: Option<Instant>,
     /// Since when a link is wanted (for [`TIE_WAIT`]).
@@ -207,6 +216,10 @@ pub(crate) struct Shared {
     default_name: String,
     state: Mutex<State>,
     changed: Notify,
+    /// Wakes `sync::run` immediately when peers connect, mesh starts, or ring changes.
+    sync_poke: Notify,
+    /// Wakes `dial_loop` immediately when subnets, discovered peers, or links change.
+    dial_poke: Notify,
     ring_rev: watch::Sender<u64>,
     presence: watch::Sender<Presence>,
     node: Mutex<Option<Arc<Node>>>,
@@ -443,6 +456,8 @@ impl Shared {
             default_name: if name.is_empty() { crate::default_name() } else { name },
             state: Mutex::new(state),
             changed: Notify::new(),
+            sync_poke: Notify::new(),
+            dial_poke: Notify::new(),
             ring_rev: watch::channel(0).0,
             presence: watch::channel(Presence::default()).0,
             node: Mutex::new(None),
@@ -539,18 +554,77 @@ impl Shared {
         self.state.lock().ring.as_ref().and_then(|r| r.trusted(id).cloned())
     }
 
-    /// Where `id` can be dialled, addresses inside this device's home
-    /// network subnets only: mDNS first, then the last address that worked
-    /// or that it came from, then the runtime's (its node row).
+    /// Where `id` can be dialled, addresses inside this device's active
+    /// home-LAN or Tailscale subnets only: mDNS first, then the last address
+    /// that worked, then presence/gossip addresses, then the node row; sorted
+    /// LAN IPv4 → Tailscale IPv4 → LAN IPv6 → Tailscale IPv6.
     fn addrs_of(&self, id: &PublicKey) -> Option<Vec<SocketAddr>> {
         let s = self.state.lock();
         let mut out: Vec<SocketAddr> = s.table.by_id(id).map(|x| x.addrs.clone()).unwrap_or_default();
-        out.extend(s.peers.get(id).and_then(|p| p.addr));
+        if let Some(p) = s.peers.get(id) {
+            out.extend(p.addr);
+            out.extend(p.extra_addrs.iter().copied());
+        }
         out.extend(s.known.get(id).copied());
         out.retain(|a| discovery::on_lan(a.ip(), &s.subnets));
+        out.sort_by_key(|a| (a.is_ipv6(), discovery::is_tailscale(a.ip())));
         let mut seen = HashSet::new();
         out.retain(|a| seen.insert(*a));
         (!out.is_empty()).then_some(out)
+    }
+
+    /// Learns LAN + Tailscale addresses advertised in `presence` (both the
+    /// sender's own `addrs` and gossiped `peer_addrs` for other ring members).
+    fn learn_presence_addrs(&self, peer: &PublicKey, presence: &Presence) {
+        let me = self.key.public();
+        let mut learned = false;
+        {
+            let mut s = self.state.lock();
+            let parse_valid = |list: &[String]| -> Vec<SocketAddr> {
+                let mut out: Vec<SocketAddr> = list
+                    .iter()
+                    .filter_map(|raw| raw.parse::<SocketAddr>().ok())
+                    .map(|a| SocketAddr::new(a.ip().to_canonical(), a.port()))
+                    .filter(|a| a.port() != 0 && discovery::mesh_ip_ok(a.ip()))
+                    .take(8)
+                    .collect();
+                out.sort_by_key(|a| (a.is_ipv6(), discovery::is_tailscale(a.ip()), a.ip().to_string()));
+                out.dedup();
+                out
+            };
+            let own_addrs = parse_valid(&presence.addrs);
+            if !own_addrs.is_empty() {
+                let p = s.peers.entry(*peer).or_default();
+                if p.extra_addrs != own_addrs {
+                    p.extra_addrs = own_addrs;
+                    learned = true;
+                }
+            }
+            let sender_is_owner = s.ring.as_ref().and_then(|r| r.trusted(peer)).is_some_and(|c| c.scope == MeshScope::Owner);
+            if sender_is_owner && !presence.peer_addrs.is_empty() {
+                let trusted_ids: HashSet<PublicKey> = s.ring.as_ref().map(|r| r.others().filter_map(Cert::node_id).collect()).unwrap_or_default();
+                for (node_str, raw_addrs) in &presence.peer_addrs {
+                    let Some(other_id) = parse_id(node_str) else { continue };
+                    if other_id == me || other_id == *peer || !trusted_ids.contains(&other_id) {
+                        continue;
+                    }
+                    let addrs = parse_valid(raw_addrs);
+                    if addrs.is_empty() {
+                        continue;
+                    }
+                    let entry = s.peers.entry(other_id).or_default();
+                    for a in addrs {
+                        if !entry.extra_addrs.contains(&a) && entry.extra_addrs.len() < 8 {
+                            entry.extra_addrs.push(a);
+                            learned = true;
+                        }
+                    }
+                }
+            }
+        }
+        if learned {
+            self.dial_poke.notify_one();
+        }
     }
 
     /// A ring member reached this device from `from`: kept as where it can
@@ -579,13 +653,39 @@ impl Shared {
     }
 
     /// This device's presence as `peer` hears it: a guest's device hears
-    /// nothing of what the owner's devices store or pause.
+    /// nothing of what the owner's devices store, pause, or gossip.
     fn presence_for(&self, peer: &PublicKey, mut p: Presence) -> Presence {
         let owner = self.trusted_cert(peer).is_some_and(|c| c.scope == MeshScope::Owner);
         if !owner {
             p.holder = false;
             p.assign.clear();
             p.pause.clear();
+            p.peer_addrs.clear();
+        } else {
+            let s = self.state.lock();
+            if let Some(r) = s.ring.as_ref() {
+                let mut gossip = Vec::new();
+                for c in r.others() {
+                    let Some(id) = c.node_id() else { continue };
+                    if &id == peer {
+                        continue;
+                    }
+                    let mut addrs: Vec<SocketAddr> = s.table.by_id(&id).map(|x| x.addrs.clone()).unwrap_or_default();
+                    if let Some(pe) = s.peers.get(&id) {
+                        addrs.extend(pe.addr);
+                        addrs.extend(pe.extra_addrs.iter().copied());
+                    }
+                    addrs.extend(s.known.get(&id).copied());
+                    addrs.retain(|a| discovery::mesh_ip_ok(a.ip()));
+                    addrs.sort_by_key(|a| (a.is_ipv6(), discovery::is_tailscale(a.ip()), a.ip().to_string()));
+                    addrs.dedup();
+                    addrs.truncate(4);
+                    if !addrs.is_empty() {
+                        gossip.push((c.node.clone(), addrs.into_iter().map(|a| a.to_string()).collect()));
+                    }
+                }
+                p.peer_addrs = gossip;
+            }
         }
         p
     }
@@ -659,6 +759,9 @@ impl Shared {
         }
         if out.is_ok() {
             self.bump_ring();
+            self.sync_poke.notify_one();
+            self.replica.poke.notify_one();
+            self.dial_poke.notify_one();
             log::info!("mesh: {} ({}) joins the ring", clean_name(name), joiner.fmt_short());
         } else if made {
             self.bump_ring();
@@ -733,6 +836,9 @@ impl Shared {
         self.write_code_file();
         self.reannounce();
         self.bump_ring();
+        self.sync_poke.notify_one();
+        self.replica.poke.notify_one();
+        self.dial_poke.notify_one();
         self.notify();
         Ok(())
     }
@@ -754,6 +860,7 @@ impl Shared {
         self.write_code_file();
         self.bump_ring();
         self.reannounce();
+        self.replica.poke.notify_one();
         self.notify();
     }
 
@@ -812,6 +919,14 @@ impl Shared {
         p.transfer = self.replica.transfer();
         p.copy = self.replica.copy();
         p.pause = self.replica.pause_list();
+        let port = self.state.lock().port;
+        if let Some(port) = port {
+            p.addrs = discovery::mesh_addrs()
+                .into_iter()
+                .take(8)
+                .map(|ip| SocketAddr::new(ip, port).to_string())
+                .collect();
+        }
         let renamed = {
             let mut s = self.state.lock();
             s.known = known.into_iter().collect();
@@ -892,6 +1007,9 @@ impl Shared {
             }
         }
         log::info!("mesh: on, id {}, port {port}", self.key.public());
+        self.sync_poke.notify_one();
+        self.replica.poke.notify_one();
+        self.dial_poke.notify_one();
         self.notify();
         Ok(())
     }
@@ -920,12 +1038,14 @@ impl Shared {
         }
         self.write_code_file();
         log::info!("mesh: off");
+        self.replica.poke.notify_one();
         self.notify();
     }
 
     /// What the runtime shows.
     pub(crate) fn snapshot(&self) -> MeshSnapshot {
         let own = self.presence.borrow().clone();
+        let own_assigned = self.replica.assigned();
         let s = self.state.lock();
         let copies = self.copies.lock().clone();
         let me = self.key.public();
@@ -940,7 +1060,18 @@ impl Shared {
             version: Some(self.version.clone()),
             storage: own.storage,
             playing: own.playing,
+            profile: own_assigned.as_ref().map_or_else(
+                || if own.holder { nikgob_view::MeshProfile::Full } else { Default::default() },
+                |a| a.profile,
+            ),
+            profile_updated_ms: own_assigned.as_ref().map_or(0, |a| a.updated_ms),
+            holder: own.holder,
             transfer: self.replica.transfer(),
+            copy: self.replica.copy(),
+            pins: own_assigned
+                .as_ref()
+                .map(|a| nikgob_view::MeshPins { liked: a.liked, playlists: a.playlists.clone() })
+                .unwrap_or_default(),
             ..MeshNodeView::default()
         };
         let members: Vec<Cert> = s.ring.as_ref().map(|r| r.others().cloned().collect()).unwrap_or_default();
@@ -956,8 +1087,13 @@ impl Shared {
                 .by_id(&id)
                 .and_then(|x| x.addrs.first().copied())
                 .or_else(|| p.and_then(|p| p.addr))
+                .or_else(|| p.and_then(|p| p.extra_addrs.iter().copied().find(|a| discovery::on_lan(a.ip(), &s.subnets))))
                 .or_else(|| s.known.get(&id).copied())
                 .filter(|a| discovery::on_lan(a.ip(), &s.subnets));
+            let self_assigned = pres.and_then(|pr| pr.assign.iter().find(|a| a.node == c.node));
+            let peer_profile = self_assigned
+                .map(|a| a.profile)
+                .unwrap_or_else(|| if pres.is_some_and(|p| p.holder) { nikgob_view::MeshProfile::Full } else { Default::default() });
             let view = MeshNodeView {
                 id: c.node.clone(),
                 name: pres.map(|p| p.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.name.clone()),
@@ -970,10 +1106,16 @@ impl Shared {
                 version: pres.map(|p| p.version.clone()).filter(|v| !v.is_empty()),
                 storage: pres.and_then(|p| p.storage),
                 playing: if online { pres.and_then(|p| p.playing.clone()) } else { None },
+                profile: peer_profile,
+                profile_updated_ms: self_assigned.map_or(0, |a| a.updated_ms),
+                holder: pres.is_some_and(|p| p.holder),
                 transfer: if online { pres.and_then(|p| p.transfer) } else { None },
                 // What the device says of its plan wins; the count here is
                 // for its older builds.
                 copy: pres.and_then(|p| p.copy).or_else(|| copies.get(&c.node).copied()),
+                pins: self_assigned
+                    .map(|a| nikgob_view::MeshPins { liked: a.liked, playlists: a.playlists.clone() })
+                    .unwrap_or_default(),
                 ..MeshNodeView::default()
             };
             nodes.push(MeshSnapshotNode { view, cert: serde_json::to_string(&c).unwrap_or_default() });
@@ -1050,6 +1192,34 @@ impl Shared {
                 self.replica.set_paused(&node_id, paused);
                 self.notify();
             }
+            Command::MeshSetProfile { node_id, profile } => {
+                let me = self.key.public().to_string();
+                if node_id == me {
+                    let prev = self.replica.assigned().unwrap_or_default();
+                    self.replica.set_assigned(crate::presence::Assigned {
+                        node: me,
+                        profile,
+                        liked: prev.liked,
+                        playlists: prev.playlists,
+                        updated_ms: now_ms(),
+                    });
+                    self.notify();
+                }
+            }
+            Command::MeshSetPins { node_id, pins } => {
+                let me = self.key.public().to_string();
+                if node_id == me {
+                    let prev = self.replica.assigned().unwrap_or_default();
+                    self.replica.set_assigned(crate::presence::Assigned {
+                        node: me,
+                        profile: prev.profile,
+                        liked: pins.liked,
+                        playlists: pins.playlists,
+                        updated_ms: now_ms(),
+                    });
+                    self.notify();
+                }
+            }
             Command::ReplicaRecheck { card, hashes, need, leaving } => {
                 tokio::spawn(replica::recheck(self.clone(), card, hashes, need, leaving));
             }
@@ -1089,9 +1259,17 @@ impl Shared {
             id.copy_from_slice(&a[..8]);
             let mut secret = [0u8; 16];
             secret.copy_from_slice(&b[..16]);
-            let ip = st.lan.or_else(lan_ip).unwrap_or(IpAddr::from([127, 0, 0, 1]));
+            let mut ticket_addrs: Vec<SocketAddr> = discovery::mesh_addrs()
+                .into_iter()
+                .take(4)
+                .map(|ip| SocketAddr::new(ip, node.port))
+                .collect();
+            if ticket_addrs.is_empty() {
+                let ip = st.lan.or_else(lan_ip).unwrap_or(IpAddr::from([127, 0, 0, 1]));
+                ticket_addrs.push(SocketAddr::new(ip, node.port));
+            }
             let expires_ms = now_ms() + ticket::LIFETIME_MS;
-            let t = Ticket { holder: self.key.public(), invite: id, secret, expires_ms, addrs: vec![SocketAddr::new(ip, node.port)] };
+            let t = Ticket { holder: self.key.public(), invite: id, secret, expires_ms, addrs: ticket_addrs };
             let ticket = t.encode();
             let key = nikgob_core::releases::download_key(&ticket);
             st.invite = Some(Invite { id, secret, expires_ms, tries: 0, ticket, key, scope });
@@ -1214,6 +1392,8 @@ impl Shared {
             s.ring = Some(ring);
         }
         self.bump_ring();
+        self.sync_poke.notify_one();
+        self.replica.poke.notify_one();
         self.notify();
     }
 
@@ -1223,7 +1403,7 @@ impl Shared {
         let running = self.state.lock().running;
         let all = if running { discovery::lan_addrs() } else { Vec::new() };
         let subnets = if running { discovery::lan_subnets() } else { Vec::new() };
-        let lan = all.iter().copied().find(IpAddr::is_ipv4).or_else(|| all.first().copied());
+        let lan = if running { lan_ip() } else { None };
         // The home network's addresses changed (another network, a new
         // lease): announced again.
         let node = self.node.lock().clone();
@@ -1232,17 +1412,22 @@ impl Shared {
         {
             self.announce(&node);
         }
-        let expired = {
+        let (expired, subnets_changed) = {
             let mut s = self.state.lock();
+            let subnets_changed = s.subnets != subnets;
             s.lan = lan;
             s.subnets = subnets;
-            if s.invite.as_ref().is_some_and(|i| now_ms() >= i.expires_ms) {
+            let expired = if s.invite.as_ref().is_some_and(|i| now_ms() >= i.expires_ms) {
                 s.invite = None;
                 true
             } else {
                 false
-            }
+            };
+            (expired, subnets_changed)
         };
+        if subnets_changed {
+            self.dial_poke.notify_one();
+        }
         if expired {
             self.notify();
         }
@@ -1300,6 +1485,9 @@ impl Shared {
         }
         if changed {
             self.bump_ring();
+            self.sync_poke.notify_one();
+            self.replica.poke.notify_one();
+            self.dial_poke.notify_one();
             self.notify();
         }
         trusted
@@ -1320,12 +1508,14 @@ impl Shared {
             let revoked = self.state.lock().ring.as_ref().map(|r| r.revoked.clone()).unwrap_or_default();
             return Err(refuse("not a member", revoked));
         }
+        self.learn_presence_addrs(peer, &presence);
         {
             let mut s = self.state.lock();
             let p = s.peers.entry(*peer).or_default();
             p.presence = Some(presence);
             p.last_seen_ms = Some(now_ms());
         }
+        self.replica.poke.notify_one();
         self.notify();
         Ok(())
     }
@@ -1372,6 +1562,8 @@ impl Shared {
         p.wanted_since = None;
         p.last_seen_ms = Some(now_ms());
         drop(s);
+        self.sync_poke.notify_one();
+        self.replica.poke.notify_one();
         self.notify();
         Some(n)
     }
@@ -1393,11 +1585,14 @@ impl Shared {
         };
         if ended {
             log::info!("mesh: {} disconnected", peer.fmt_short());
+            self.dial_poke.notify_one();
+            self.replica.poke.notify_one();
             self.notify();
         }
     }
 
     fn peer_presence(&self, peer: &PublicKey, presence: Presence) {
+        self.learn_presence_addrs(peer, &presence);
         let changed = {
             let mut s = self.state.lock();
             let p = s.peers.entry(*peer).or_default();
@@ -1406,6 +1601,7 @@ impl Shared {
             changed
         };
         if changed {
+            self.replica.poke.notify_one();
             self.notify();
         }
     }
@@ -1838,14 +2034,26 @@ async fn accept_loop(sh: Arc<Shared>, node: Arc<Node>) {
 
 async fn dial_loop(sh: Arc<Shared>, node: Arc<Node>) {
     let mut stop = node.stop.subscribe();
-    let mut every = tokio::time::interval(DIAL_EVERY);
-    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut wait = DIAL_EVERY;
+    let mut first = true;
     loop {
-        tokio::select! {
-            _ = every.tick() => {}
-            _ = stop.changed() => break,
+        if !first {
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = sh.dial_poke.notified() => {
+                    wait = DIAL_EVERY;
+                }
+                _ = stop.changed() => break,
+            }
+        } else {
+            first = false;
+            if *stop.borrow() {
+                break;
+            }
         }
-        for (id, addrs) in sh.to_dial() {
+        let to_dial = sh.to_dial();
+        let dialed = !to_dial.is_empty();
+        for (id, addrs) in to_dial {
             tokio::spawn(sh.clone().dial(node.clone(), id, addrs));
         }
         // Entries not heard of for a while: asked whether they still exist
@@ -1855,6 +2063,20 @@ async fn dial_loop(sh: Arc<Shared>, node: Arc<Node>) {
             for full in stale {
                 let _ = d.verify(full, Duration::from_secs(3));
             }
+        }
+        let offline_idle = {
+            let s = sh.state.lock();
+            let offline_members = s.ring.as_ref().is_some_and(|r| {
+                r.others()
+                    .filter_map(Cert::node_id)
+                    .any(|id| s.peers.get(&id).is_none_or(|p| p.link.is_none()))
+            });
+            !dialed && (s.subnets.is_empty() || !offline_members) && s.table.by_name.is_empty()
+        };
+        if offline_idle {
+            wait = wait.saturating_mul(2).min(DIAL_IDLE_MAX);
+        } else {
+            wait = DIAL_EVERY;
         }
     }
 }
@@ -1873,6 +2095,7 @@ async fn browse_loop(sh: Arc<Shared>, node: Arc<Node>, rx: mdns_sd::Receiver<Ser
             discovery::apply(&mut s.table, ev, &me)
         };
         if change == Change::Changed {
+            sh.dial_poke.notify_one();
             sh.notify();
         }
     }
@@ -1901,11 +2124,15 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
     let auditor = tokio::spawn(replica::audit(sh.clone()));
     let copier = tokio::spawn(replica::count_copies(sh.clone()));
     let mut retry_at: Option<Instant> = None;
-    let mut tick = tokio::time::interval(TICK);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick_wait = TICK;
+    let mut next_tick = tokio::time::Instant::now() + tick_wait;
+    let mut was_offline = sh.rt.state().network_offline;
     sh.notify();
     loop {
         let want = sh.follow_view();
+        let now_offline = sh.rt.state().network_offline;
+        let came_online = was_offline && !now_offline;
+        was_offline = now_offline;
         let running = sh.node.lock().is_some();
         if want && !running && retry_at.is_none_or(|t| Instant::now() >= t) {
             match sh.start_node().await {
@@ -1923,6 +2150,12 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
         } else if !want && sh.state.lock().error.take().is_some() {
             sh.notify();
         }
+        if came_online {
+            sh.tick().await;
+            sh.dial_poke.notify_one();
+            tick_wait = TICK;
+            next_tick = tokio::time::Instant::now() + tick_wait;
+        }
         tokio::select! {
             _ = &mut stop => break,
             r = changes.changed() => {
@@ -1931,10 +2164,28 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
                 }
             }
             c = cmds.recv() => match c {
-                Some(c) => sh.command(c).await,
+                Some(c) => {
+                    sh.command(c).await;
+                    tick_wait = TICK;
+                    next_tick = tokio::time::Instant::now() + tick_wait;
+                }
                 None => break,
             },
-            _ = tick.tick() => sh.tick().await,
+            _ = tokio::time::sleep_until(next_tick) => {
+                sh.tick().await;
+                let idle = {
+                    let s = sh.state.lock();
+                    !sh.headless
+                        && s.invite.is_none()
+                        && (!s.running || (s.subnets.is_empty() && s.lan.is_none()))
+                };
+                if idle {
+                    tick_wait = tick_wait.saturating_mul(2).min(TICK_IDLE_MAX);
+                } else {
+                    tick_wait = TICK;
+                }
+                next_tick = tokio::time::Instant::now() + tick_wait;
+            }
         }
     }
     // What the runtime passed on before the stop (the forgets of a player

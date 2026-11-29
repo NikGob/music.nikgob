@@ -1,10 +1,11 @@
-//! The tools: 18 in four groups of rights, each a thin call (or a few)
-//! into the REST API. A session sees only the tools its token can use:
-//! “Read” the reading ones, “Control” also the player's,
-//! “Full” all of them. Answers are compact JSON (no covers, no nulls,
-//! lists cut with their totals said).
+//! The tools: 22 in four groups of rights, each a thin call (or a few)
+//! into the REST API. A session sees only the tools its token and actor can
+//! use: “Read” the reading ones, “Control” also the player's, “Full” all of
+//! them (except Guest actors, which never see Library or Destructive tools).
+//! Answers are compact JSON (no covers, no nulls, lists cut with their totals
+//! said).
 
-use nikgob_core::settings::ApiPreset;
+use nikgob_core::settings::{ApiActor, ApiPreset};
 use serde_json::{Map, Value, json};
 
 use crate::backend::{ApiRequest, ApiResponse, Backend, Unreachable, encode, with_query};
@@ -29,6 +30,15 @@ impl Contour {
             Self::Control => matches!(preset, ApiPreset::Control | ApiPreset::Full),
             Self::Library | Self::Destructive => preset == ApiPreset::Full,
         }
+    }
+
+    /// Whether `preset` acting as `actor` may use this contour: Guest callers
+    /// never receive `Library` or `Destructive` tools regardless of preset.
+    pub fn allowed_for(self, preset: ApiPreset, actor: ApiActor) -> bool {
+        if actor == ApiActor::Guest && matches!(self, Self::Library | Self::Destructive) {
+            return false;
+        }
+        self.allowed(preset)
     }
 }
 
@@ -93,6 +103,27 @@ pub const TOOLS: &[ToolDef] = &[
         schema: schema_empty,
     },
     ToolDef {
+        name: "lyrics_search_phrase",
+        title: "Search lyrics by phrase",
+        contour: Contour::Read,
+        description: "Search all locally stored lyrics (plain, synced LRC, and cached sources) for a remembered phrase or line, case-insensitively across languages, returning matching tracks with a snippet around the line.",
+        schema: schema_lyrics_search,
+    },
+    ToolDef {
+        name: "discover_identify_by_clue",
+        title: "Identify a song by clue",
+        contour: Contour::Read,
+        description: "Identify a song from a loose clue (a remembered lyric fragment, partial title, artist hint, or mood words) by combining local lyrics search, local library search, and connected streaming services.",
+        schema: schema_identify,
+    },
+    ToolDef {
+        name: "mesh_status",
+        title: "Mesh network status",
+        contour: Contour::Read,
+        description: "Inspect the home mesh network: this device, paired devices with online status, trust scope (owner/guest), storage, replication copy progress, pinned items, active playback, and nearby unpaired devices.",
+        schema: schema_empty,
+    },
+    ToolDef {
         name: "player_play",
         title: "Play",
         contour: Contour::Control,
@@ -103,7 +134,7 @@ pub const TOOLS: &[ToolDef] = &[
         name: "player_control",
         title: "Control the player",
         contour: Contour::Control,
-        description: "Transport and settings in one call; every field is optional and they combine (applied in this order): transport (play, pause, toggle, next, previous), seek_ms or seek_delta_ms, volume (0..1) or volume_delta, muted, shuffle, repeat (off, all, one), duck ({gain, fade_ms, ttl_ms} lowers the sound for a while; null brings it back).",
+        description: "Transport, playback speed/pitch and settings in one call; every field is optional and they combine (applied in this order): transport (play, pause, toggle, next, previous), seek_ms or seek_delta_ms, volume (0..1) or volume_delta, muted, shuffle, repeat (off, all, one), speed (preset like slow/slow_echo/fast/nightcore/normal or 0.5..2.0) and keep_timbre (pitch preservation), duck ({gain, fade_ms, ttl_ms} lowers the sound for a while; null brings it back).",
         schema: schema_control,
     },
     ToolDef {
@@ -124,7 +155,7 @@ pub const TOOLS: &[ToolDef] = &[
         name: "target_switch",
         title: "Play on another device",
         contour: Contour::Control,
-        description: "Play on another device of the home, like Spotify Connect. target: a node id from outputs_list (`node:<id>`), a device's name, or `this` to bring the music back here. mode: transfer (default) moves the queue, the track and its position there and pauses here; attach only drives what that device already plays, moving nothing. Answers when the move is done (or why it failed: the music then stays paused where it was).",
+        description: "Play on another device of the home (transfer or attach) or toggle guest mode on a paired/local device. target: a node id from outputs_list (`node:<id>`), a device's name, or `this`. mode: transfer (default when switching) or attach. guest: boolean to set Guest/Owner scope (requires Full owner token).",
         schema: schema_target,
     },
     ToolDef {
@@ -147,6 +178,13 @@ pub const TOOLS: &[ToolDef] = &[
         contour: Contour::Library,
         description: "Ask the player to download library tracks or albums without a file, or service tracks/albums (`service:id`). A small request (up to 3 releases, about 1.5 GB) goes to the Wishlist at once; a larger one waits in the app's Confirm queue for the user to click (status queued_in_confirm).",
         schema: schema_enqueue,
+    },
+    ToolDef {
+        name: "mesh_pin_items",
+        title: "Pin items to a mesh device",
+        contour: Contour::Library,
+        description: "Pin Liked Songs and/or playlists onto a mesh device (defaults to `this`). When the pinned set exceeds the limit (more than 5 playlists or the device's storage cap), returns a plan and confirm_token first; repeat with confirm_token after user confirmation.",
+        schema: schema_mesh_pins,
     },
     ToolDef {
         name: "playlist_remove",
@@ -180,14 +218,29 @@ pub fn find(name: &str) -> Option<&'static ToolDef> {
 /// player could not be asked yet) sees everything, and the API refuses
 /// what the token cannot do.
 pub fn visible(tool: &ToolDef, preset: Option<ApiPreset>) -> bool {
-    preset.is_none_or(|p| tool.contour.allowed(p))
+    visible_for(tool, preset, None)
+}
+
+/// Whether a session of `(preset, actor)` sees `tool`. A Guest actor never
+/// sees `Library` or `Destructive` tools regardless of preset.
+pub fn visible_for(tool: &ToolDef, preset: Option<ApiPreset>, actor: Option<ApiActor>) -> bool {
+    let actor = actor.unwrap_or(ApiActor::Owner);
+    match preset {
+        Some(p) => tool.contour.allowed_for(p, actor),
+        None => actor != ApiActor::Guest || !matches!(tool.contour, Contour::Library | Contour::Destructive),
+    }
 }
 
 /// The `tools/list` entries for `preset`.
 pub fn list(preset: Option<ApiPreset>) -> Vec<Value> {
+    list_for(preset, None)
+}
+
+/// The `tools/list` entries for `(preset, actor)`.
+pub fn list_for(preset: Option<ApiPreset>, actor: Option<ApiActor>) -> Vec<Value> {
     TOOLS
         .iter()
-        .filter(|t| visible(t, preset))
+        .filter(|t| visible_for(t, preset, actor))
         .map(|t| {
             let read = t.contour == Contour::Read;
             json!({
@@ -200,7 +253,7 @@ pub fn list(preset: Option<ApiPreset>) -> Vec<Value> {
                     "readOnlyHint": read,
                     "destructiveHint": t.contour == Contour::Destructive,
                     "idempotentHint": read,
-                    "openWorldHint": matches!(t.name, "discover_search" | "downloads_inspect" | "downloads_enqueue"),
+                    "openWorldHint": matches!(t.name, "discover_search" | "discover_identify_by_clue" | "downloads_inspect" | "downloads_enqueue"),
                 }
             })
         })
@@ -318,6 +371,18 @@ fn schema_control() -> Value {
             "muted": {"type": "boolean"},
             "shuffle": {"type": "boolean"},
             "repeat": {"type": "string", "enum": ["off", "all", "one"]},
+            "speed": {
+                "type": ["string", "number"],
+                "description": "Playback speed preset (`normal`, `slow`, `slow_echo`, `fast`, `nightcore`, `x115`) or numeric factor `0.5..=2.0`."
+            },
+            "keep_timbre": {
+                "type": "boolean",
+                "description": "Preserve original vocal pitch when speed changes (`false` shifts pitch like a turntable)."
+            },
+            "track_id": {
+                "type": "string",
+                "description": "Optional library track id for speed change (defaults to the currently playing track)."
+            },
             "duck": {
                 "type": ["object", "null"],
                 "properties": {
@@ -327,6 +392,41 @@ fn schema_control() -> Value {
                 },
                 "required": ["gain"]
             }
+        }),
+        &[],
+    )
+}
+
+fn schema_lyrics_search() -> Value {
+    obj(
+        json!({
+            "phrase": {"type": "string", "description": "Lyric phrase or line fragment to find in stored lyrics."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+        }),
+        &["phrase"],
+    )
+}
+
+fn schema_identify() -> Value {
+    obj(
+        json!({
+            "clue": {"type": "string", "description": "Remembered lyric words, partial title, artist hint, or mood/theme clue."},
+            "services": {"type": "array", "items": {"type": "string", "enum": ["spotify", "youtube", "deezer", "soundcloud"]}},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 20}
+        }),
+        &["clue"],
+    )
+}
+
+fn schema_mesh_pins() -> Value {
+    obj(
+        json!({
+            "node_id": {"type": "string", "description": "Target mesh device (`node:<id>`, raw id, device name, or `this`; defaults to `this`)."},
+            "liked": {"type": "boolean", "description": "Whether to pin Liked Songs on this device."},
+            "playlist_ids": ids("Replace pinned playlists with these playlist ids."),
+            "add_playlist_ids": ids("Add these playlist ids to the device's pinned list."),
+            "remove_playlist_ids": ids("Remove these playlist ids from the device's pinned list."),
+            "confirm_token": token_prop()
         }),
         &[],
     )
@@ -353,7 +453,8 @@ fn schema_target() -> Value {
     obj(
         json!({
             "target": {"type": "string", "description": "`node:<id>` from outputs_list, a device's name, or `this`."},
-            "mode": {"type": "string", "enum": ["transfer", "attach"]}
+            "mode": {"type": "string", "enum": ["transfer", "attach"]},
+            "guest": {"type": "boolean", "description": "Toggle guest mode on `target` (`true` = Guest, `false` = Owner; requires Full owner token)."}
         }),
         &["target"],
     )
@@ -587,6 +688,32 @@ pub async fn call<B: Backend>(b: &B, name: &str, args: &Value) -> Out {
             send(b, ApiRequest::get(path)).await
         }
         "outputs_list" => send(b, ApiRequest::get("/v1/outputs")).await,
+        "lyrics_search_phrase" => {
+            let phrase = need(args, "phrase")?;
+            let path = with_query(
+                "/v1/lyrics/search",
+                &[
+                    ("q", Some(phrase)),
+                    ("limit", int(args, "limit").map(|n| n.to_string())),
+                ],
+            );
+            send(b, ApiRequest::get(path)).await
+        }
+        "discover_identify_by_clue" => {
+            let clue = need(args, "clue")?;
+            let svcs = list_of(args, "services");
+            let services = (!svcs.is_empty()).then(|| svcs.join(","));
+            let path = with_query(
+                "/v1/discover/identify",
+                &[
+                    ("clue", Some(clue)),
+                    ("services", services),
+                    ("limit", int(args, "limit").map(|n| n.to_string())),
+                ],
+            );
+            send(b, ApiRequest::get(path)).await
+        }
+        "mesh_status" => send(b, ApiRequest::get("/v1/mesh")).await,
         "player_play" => {
             let mut body = Map::new();
             for k in ["query", "id", "kind", "mode", "output"] {
@@ -602,10 +729,7 @@ pub async fn call<B: Backend>(b: &B, name: &str, args: &Value) -> Out {
         "player_control" => control(b, args).await,
         "queue_modify" => queue(b, args).await,
         "output_select" => send(b, ApiRequest::put("/v1/player/output", json!({"output": need(args, "output")?}))).await,
-        "target_switch" => {
-            let attach = text(args, "mode").as_deref() == Some("attach");
-            send(b, ApiRequest::put("/v1/player/output", json!({"output": need(args, "target")?, "attach": attach}))).await
-        }
+        "target_switch" => target_switch(b, args).await,
         "library_feedback" => {
             let body = json!({"action": need(args, "action")?, "kind": need(args, "kind")?, "id": need(args, "id")?});
             send(b, ApiRequest::post("/v1/library/feedback", body)).await
@@ -620,6 +744,7 @@ pub async fn call<B: Backend>(b: &B, name: &str, args: &Value) -> Out {
             });
             send(b, ApiRequest::post("/v1/downloads", body)).await
         }
+        "mesh_pin_items" => mesh_pin_items(b, args).await,
         "playlist_remove" => playlist_remove(b, args).await,
         "library_retag" => {
             let mut body = json!({"track_ids": list_of(args, "track_ids"), "changes": args.get("changes").cloned().unwrap_or_else(|| json!({}))});
@@ -825,6 +950,23 @@ pub fn control_requests(args: &Value) -> Result<Vec<ApiRequest>, ToolError> {
     if !mode.is_empty() {
         out.push(ApiRequest::put("/v1/player/mode", Value::Object(mode)));
     }
+    let mut fx = Map::new();
+    match args.get("speed") {
+        Some(v @ (Value::String(_) | Value::Number(_))) => {
+            fx.insert("speed".to_owned(), v.clone());
+        }
+        Some(_) => return Err(bad("`speed` must be a preset string or a number (0.5..=2.0)")),
+        None => {}
+    }
+    if let Some(kt) = flag(args, "keep_timbre") {
+        fx.insert("keep_timbre".to_owned(), Value::Bool(kt));
+    }
+    if !fx.is_empty() {
+        if let Some(tid) = text(args, "track_id") {
+            fx.insert("track_id".to_owned(), Value::String(tid));
+        }
+        out.push(ApiRequest::put("/v1/player/speed", Value::Object(fx)));
+    }
     match args.get("duck") {
         Some(Value::Null) => out.push(ApiRequest::delete("/v1/player/duck")),
         Some(d @ Value::Object(_)) => out.push(ApiRequest::put("/v1/player/duck", d.clone())),
@@ -955,6 +1097,52 @@ async fn playlist_remove<B: Backend>(b: &B, args: &Value) -> Out {
     send(b, playlist_remove_request(args)?).await
 }
 
+async fn target_switch<B: Backend>(b: &B, args: &Value) -> Out {
+    let target = need(args, "target")?;
+    let mode = text(args, "mode");
+    let guest = flag(args, "guest");
+    let scope_res = if let Some(g) = guest {
+        Some(send(b, ApiRequest::put("/v1/mesh/scope", json!({"target": target, "guest": g}))).await?)
+    } else {
+        None
+    };
+    if mode.is_some() || guest.is_none() {
+        let attach = mode.as_deref() == Some("attach");
+        let output_res = send(b, ApiRequest::put("/v1/player/output", json!({"output": target, "attach": attach}))).await?;
+        Ok(match scope_res {
+            Some(scope) => json!({"scope": scope, "output": output_res}),
+            None => output_res,
+        })
+    } else {
+        Ok(scope_res.unwrap_or(Value::Null))
+    }
+}
+
+async fn mesh_pin_items<B: Backend>(b: &B, args: &Value) -> Out {
+    let mut body = Map::new();
+    if let Some(node_id) = text(args, "node_id") {
+        body.insert("node_id".to_owned(), Value::String(node_id));
+    }
+    if let Some(liked) = flag(args, "liked") {
+        body.insert("liked".to_owned(), Value::Bool(liked));
+    }
+    if args.get("playlist_ids").is_some() {
+        body.insert("playlist_ids".to_owned(), json!(list_of(args, "playlist_ids")));
+    }
+    let add = list_of(args, "add_playlist_ids");
+    if !add.is_empty() {
+        body.insert("add_playlist_ids".to_owned(), json!(add));
+    }
+    let remove = list_of(args, "remove_playlist_ids");
+    if !remove.is_empty() {
+        body.insert("remove_playlist_ids".to_owned(), json!(remove));
+    }
+    if let Some(t) = text(args, "confirm_token") {
+        body.insert("confirm_token".to_owned(), Value::String(t));
+    }
+    send(b, ApiRequest::post("/v1/mesh/pins", Value::Object(body))).await
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -995,15 +1183,15 @@ mod tests {
     }
 
     #[test]
-    fn the_eighteen_tools_in_their_groups() {
-        assert_eq!(TOOLS.len(), 18);
+    fn the_twenty_two_tools_in_their_groups() {
+        assert_eq!(TOOLS.len(), 22);
         let names: Vec<&str> = TOOLS.iter().map(|t| t.name).collect();
         let mut sorted = names.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), 18, "names are unique");
+        assert_eq!(sorted.len(), 22, "names are unique");
         let count = |c: Contour| TOOLS.iter().filter(|t| t.contour == c).count();
-        assert_eq!((count(Contour::Read), count(Contour::Control), count(Contour::Library), count(Contour::Destructive)), (7, 5, 3, 3));
+        assert_eq!((count(Contour::Read), count(Contour::Control), count(Contour::Library), count(Contour::Destructive)), (10, 5, 4, 3));
         for t in TOOLS {
             let s = (t.schema)();
             assert_eq!(s["type"], "object", "{}", t.name);
@@ -1016,16 +1204,26 @@ mod tests {
     fn a_token_sees_only_the_tools_it_can_use() {
         let names = |p| list(p).iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
         let read = names(Some(ApiPreset::Read));
-        assert_eq!(read.len(), 7);
-        assert!(read.contains(&"status_get".to_owned()) && !read.contains(&"player_play".to_owned()));
+        assert_eq!(read.len(), 10);
+        assert!(read.contains(&"status_get".to_owned()) && read.contains(&"lyrics_search_phrase".to_owned()) && read.contains(&"discover_identify_by_clue".to_owned()) && read.contains(&"mesh_status".to_owned()) && !read.contains(&"player_play".to_owned()));
         let control = names(Some(ApiPreset::Control));
-        assert_eq!(control.len(), 12);
+        assert_eq!(control.len(), 15);
         assert!(control.contains(&"target_switch".to_owned()));
         assert!(!read.contains(&"target_switch".to_owned()));
         assert!(control.contains(&"player_control".to_owned()) && !control.contains(&"library_feedback".to_owned()));
         assert!(!control.contains(&"library_trash".to_owned()));
-        assert_eq!(names(Some(ApiPreset::Full)).len(), 18);
-        assert_eq!(names(None).len(), 18, "unknown: everything, the API decides");
+        assert!(!control.contains(&"mesh_pin_items".to_owned()));
+        assert_eq!(names(Some(ApiPreset::Full)).len(), 22);
+        assert_eq!(names(None).len(), 22, "unknown: everything, the API decides");
+        // Guest actors never see Library or Destructive tools even with Full preset.
+        let guest: Vec<String> = list_for(Some(ApiPreset::Full), Some(ApiActor::Guest))
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(guest.len(), 15);
+        assert!(!guest.contains(&"library_feedback".to_owned()));
+        assert!(!guest.contains(&"mesh_pin_items".to_owned()));
+        assert!(!guest.contains(&"library_trash".to_owned()));
         let trash = list(Some(ApiPreset::Full)).into_iter().find(|t| t["name"] == "library_trash").unwrap();
         assert_eq!(trash["annotations"]["destructiveHint"], true);
         assert_eq!(trash["annotations"]["readOnlyHint"], false);
@@ -1050,9 +1248,15 @@ mod tests {
             ("downloads_inspect", json!({}), vec!["GET /v1/downloads"]),
             ("downloads_inspect", json!({"search_album_id": "r"}), vec!["GET /v1/downloads/sources?album_id=r"]),
             ("outputs_list", json!({}), vec!["GET /v1/outputs"]),
+            ("lyrics_search_phrase", json!({"phrase": "тёплое место", "limit": 5}), vec!["GET /v1/lyrics/search?q=%D1%82%D1%91%D0%BF%D0%BB%D0%BE%D0%B5%20%D0%BC%D0%B5%D1%81%D1%82%D0%BE&limit=5"]),
+            ("discover_identify_by_clue", json!({"clue": "улицы ждут", "services": ["deezer"], "limit": 4}), vec!["GET /v1/discover/identify?clue=%D1%83%D0%BB%D0%B8%D1%86%D1%8B%20%D0%B6%D0%B4%D1%83%D1%82&services=deezer&limit=4"]),
+            ("mesh_status", json!({}), vec!["GET /v1/mesh"]),
+            ("mesh_pin_items", json!({"node_id": "this", "liked": true, "playlist_ids": ["p1"]}), vec!["POST /v1/mesh/pins"]),
             ("player_play", json!({"query": "Любимые", "output": "pi"}), vec!["POST /v1/player/play"]),
             ("output_select", json!({"output": "local:default"}), vec!["PUT /v1/player/output"]),
             ("target_switch", json!({"target": "node:abc"}), vec!["PUT /v1/player/output"]),
+            ("target_switch", json!({"target": "node:abc", "guest": true}), vec!["PUT /v1/mesh/scope"]),
+            ("target_switch", json!({"target": "node:abc", "mode": "attach", "guest": false}), vec!["PUT /v1/mesh/scope", "PUT /v1/player/output"]),
             ("queue_modify", json!({"action": "enqueue", "track_ids": ["a"]}), vec!["POST /v1/queue"]),
             ("queue_modify", json!({"action": "remove", "entry": 4}), vec!["DELETE /v1/queue/4"]),
             ("queue_modify", json!({"action": "jump", "entry": 4}), vec!["POST /v1/queue/4/play"]),
@@ -1103,8 +1307,15 @@ mod tests {
         let r = control_requests(&json!({"transport": "play", "duck": {"gain": 0.2}})).unwrap();
         assert_eq!(r[0].path, "/v1/player/resume");
         assert_eq!(r[1].body, Some(json!({"gain": 0.2})));
+        let r = control_requests(&json!({"speed": "slow_echo", "keep_timbre": true})).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].path, "/v1/player/speed");
+        assert_eq!(r[0].body, Some(json!({"speed": "slow_echo", "keep_timbre": true})));
+        let r = control_requests(&json!({"speed": 1.25})).unwrap();
+        assert_eq!(r[0].body, Some(json!({"speed": 1.25})));
         assert!(control_requests(&json!({})).is_err());
         assert!(control_requests(&json!({"duck": 3})).is_err());
+        assert!(control_requests(&json!({"speed": true})).is_err());
     }
 
     #[tokio::test]

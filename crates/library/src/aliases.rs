@@ -54,6 +54,14 @@ pub(crate) fn add_alias(conn: &Connection, artist: &str, name: &str, source: &st
     Ok(())
 }
 
+impl Library {
+    /// Records `name` as an alias of `artist` (ignored when it matches the artist's own name).
+    pub fn add_artist_alias(&self, artist: ArtistId, name: &str, source: &str) -> Result<()> {
+        let id = artist.to_string();
+        self.write(|tx| add_alias(tx, &id, name, source))
+    }
+}
+
 /// The artist one of whose aliases is `name`, the oldest when several.
 pub(crate) fn alias_of(conn: &Connection, name: &str) -> Result<Option<String>> {
     let key = name_key(name);

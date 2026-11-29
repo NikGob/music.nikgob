@@ -85,6 +85,15 @@ fn key(video: &str) -> String {
     format!("cover_better.stream.{video}")
 }
 
+/// Cached real album art URL for YouTube video `video`, if found.
+pub(crate) fn cached(lib: &nikgob_library::Library, video: &str) -> Option<String> {
+    lib.cache_get(&key(video))
+        .ok()
+        .flatten()
+        .map(|(_, art)| art)
+        .filter(|art| !art.is_empty())
+}
+
 /// After the `failures`-th lookup in a row a service could not answer: how
 /// long the lookups rest, or `None` when they stop for the run.
 fn rest_after(failures: u32) -> Option<Duration> {
@@ -116,7 +125,7 @@ impl Worker {
     /// cache has shows at once; the rest of the stream tracks the services
     /// gave is looked up.
     pub(crate) fn real_covers_wanted(&mut self, urls: Vec<String>) {
-        if self.stream_covers.stopped || self.real_covers_meta().is_none() {
+        if self.effective_offline() || self.stream_covers.stopped || self.real_covers_meta().is_none() {
             return;
         }
         let now = now_ms();
@@ -179,6 +188,9 @@ impl Worker {
 
     /// Asks the next waiting thumbnail, unless one is on its way.
     fn real_covers_next(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let c = &self.stream_covers;
         if c.busy || c.stopped || c.paused_until.is_some_and(|t| Instant::now() < t) {
             return;
@@ -212,6 +224,16 @@ impl Worker {
                     log::info!("art for the stream {}: {art}", f.video);
                     self.stream_covers.found.insert(f.url, art);
                     self.publish_real_covers();
+                    let matches_playing = self.playing.is_some_and(|e| {
+                        self.lib
+                            .external_ids(nikgob_core::streaming::EntityKind::Track, *e.track.as_uuid())
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|r| r.service == Service::Youtube && r.id == f.video)
+                    });
+                    if matches_playing {
+                        self.discord_update();
+                    }
                 }
                 self.real_covers_next();
             }

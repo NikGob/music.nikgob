@@ -237,7 +237,7 @@ fn make_token(paths: &config::Paths, words: &[String]) {
 fn pair_with(cfg: &config::Config, words: &[String]) {
     let ticket = match words {
         [t] => t.as_str(),
-        [] => usage("pair needs the ticket of «Добавить устройство»"),
+        [] => usage("pair needs the ticket from \"Add device\""),
         _ => usage("pair takes one ticket"),
     };
     let paths = config::Paths::of(cfg);

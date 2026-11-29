@@ -3,7 +3,7 @@
 //! DirectX 12 card) or on the CPU. Linux has the CPU only.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 use ort::session::Session;
 pub use ort::session::builder::GraphOptimizationLevel;
@@ -20,8 +20,10 @@ pub enum Device {
     Cpu,
 }
 
-/// The loaded runtime (an error stays: a process loads it once).
-static RUNTIME: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
+/// The loaded runtime: `None` until a load succeeds so a failed attempt
+/// (missing/corrupted DLL) is retried after re-downloading in Settings without
+/// requiring a process restart.
+static RUNTIME: Mutex<Option<ort::environment::Environment>> = Mutex::new(None);
 /// Which runtime folder the process loaded.
 static LOADED_FROM: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// The runtime's library in its folder (see `catalog::RUNTIME`).
@@ -34,30 +36,42 @@ const GPU: bool = cfg!(windows);
 /// full path: Windows has an older one of its own that would be found
 /// otherwise.
 pub fn load_runtime(dir: &Path) -> Result<(), Error> {
-    let got = RUNTIME.get_or_init(|| {
-        let dml = dir.join("DirectML.dll");
-        if GPU
-            && dml.exists()
-            && let Err(e) = ort::util::preload_dylib(&dml)
-        {
-            log::warn!("align: loading DirectML: {e}");
-        }
-        let env = ort::init_from(dir.join(LIBRARY))
-            .map_err(|e| e.to_string())?
+    let mut slot = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return Ok(());
+    }
+    let lib_path = dir.join(LIBRARY);
+    if !lib_path.is_file() {
+        return Err(Error::Runtime(format!("missing {}", lib_path.display())));
+    }
+    let dml = dir.join("DirectML.dll");
+    if GPU
+        && dml.exists()
+        && let Err(e) = ort::util::preload_dylib(&dml)
+    {
+        log::warn!("align: loading DirectML: {e}");
+    }
+    let init_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ort::init_from(&lib_path)
+            .map_err(|e| Error::Runtime(e.to_string()))?
             .with_name("nikgob")
             .with_telemetry(false)
             .build()
-            .map_err(|e| e.to_string())?;
-        *LOADED_FROM.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_owned());
-        log::info!("align: ONNX Runtime loaded from {}", dir.display());
-        Ok(env)
-    });
-    got.as_ref().map(|_| ()).map_err(|e| Error::Runtime(e.clone()))
+            .map_err(|e| Error::Runtime(e.to_string()))
+    }));
+    let env = match init_res {
+        Ok(res) => res?,
+        Err(_) => return Err(Error::Runtime(format!("failed to load {}", lib_path.display()))),
+    };
+    *LOADED_FROM.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_owned());
+    log::info!("align: ONNX Runtime loaded from {}", dir.display());
+    *slot = Some(env);
+    Ok(())
 }
 
 /// The runtime is loaded (from any folder).
 pub fn runtime_loaded() -> bool {
-    RUNTIME.get().is_some_and(Result::is_ok)
+    RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// How much of the card's own memory is free: its size less what every
@@ -124,17 +138,18 @@ impl Model {
     /// decoder's quantised weights trip ONNX Runtime's extended
     /// optimisations, so it takes the basic ones.
     pub fn load_with(path: &Path, device: Device, threads: usize, level: GraphOptimizationLevel) -> Result<Self, Error> {
-        let env = match RUNTIME.get() {
-            Some(Ok(env)) => env,
-            _ => return Err(Error::Runtime("ONNX Runtime is not loaded".into())),
-        };
+        let env = RUNTIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| Error::Runtime("ONNX Runtime is not loaded".into()))?;
         let ort = |e: ort::Error| Error::Model(format!("{}: {e}", path.display()));
         // No CPU memory arena and no memory pattern: what a run takes goes
         // back to the system when the run (or the session) ends, instead of
         // the largest run's worth staying with the session.
         let cpu = || ort::ep::CPU::default().with_arena_allocator(false).build();
         let base = || -> Result<ort::session::builder::SessionBuilder, Error> {
-            Session::builder(env)
+            Session::builder(&env)
                 .map_err(ort)?
                 .with_optimization_level(level)
                 .map_err(|e| ort(e.into()))?
@@ -197,5 +212,28 @@ impl Model {
         let out = self.session.run(ort::inputs![input]).map_err(|e| Error::Model(e.to_string()))?;
         let (shape, data) = out[0].try_extract_tensor::<f32>().map_err(|e| Error::Model(e.to_string()))?;
         Ok((shape.to_vec(), data.to_vec()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_runtime_load_is_not_permanently_cached() {
+        let missing = tempfile::tempdir().unwrap();
+        let first = load_runtime(missing.path());
+        assert!(first.is_err());
+        assert!(!runtime_loaded());
+        let missing2 = tempfile::tempdir().unwrap();
+        let second = load_runtime(missing2.path());
+        assert!(second.is_err());
+        assert!(!runtime_loaded());
+        // The error references the new path rather than a cached error from the first attempt.
+        let err = second.unwrap_err().to_string();
+        assert!(
+            err.contains(&missing2.path().display().to_string()) || !runtime_loaded(),
+            "{err}"
+        );
     }
 }

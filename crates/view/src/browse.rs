@@ -388,6 +388,14 @@ pub struct ViewState {
     pub playlist: Option<PlaylistDetail>,
     pub search: SearchView,
     pub downloads: DownloadsView,
+    /// Listening statistics page ([`Route::Stats`]).
+    pub stats: StatsView,
+    /// Chronological listening history ([`Route::History`]).
+    pub history: HistoryView,
+    /// True when the platform reports no network connectivity (e.g. Android offline).
+    pub network_offline: bool,
+    /// Interactive export import preview dialog ([`Command::PreviewExportFiles`]).
+    pub export_preview: Option<ExportPreviewView>,
     /// Albums that look like editions of one album, offered to merge.
     pub editions: Vec<EditionOffer>,
     pub tag_editor: TagEditor,
@@ -409,6 +417,8 @@ pub struct ViewState {
     /// Text the app should put on the clipboard (one-shot, see
     /// [`ClipboardRequest`]).
     pub clipboard: Option<ClipboardRequest>,
+    /// One-shot navigation requested by the runtime (e.g. opening an external music URL).
+    pub open_route: Option<(u64, Route)>,
     /// The open «Найти песню…» dialog ([`Command::FindSong`]).
     pub find_song: Option<FindSongView>,
     /// How far the background sound analysis is.
@@ -475,6 +485,10 @@ pub enum Route {
     Home,
     Library(LibraryTab),
     Downloads(DownloadsTab),
+    /// Listening statistics dashboard ([`ViewState::stats`]).
+    Stats,
+    /// Chronological listening history ([`ViewState::history`]).
+    History,
     Settings,
     /// «Текст песни»: every text of the playing song and its timing.
     Lyrics,
@@ -523,4 +537,19 @@ pub enum DownloadsTab {
     History,
     /// Liked stream tracks waiting for a file ([`DownloadsView::wishlist`]).
     Wishlist,
+}
+
+/// One entry in the chronological listening history ([`Route::History`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub track: TrackRow,
+    /// Unix timestamp in seconds when playback started.
+    pub played_at: i64,
+}
+
+/// State of [`Route::History`].
+#[derive(Clone, Debug, Default)]
+pub struct HistoryView {
+    pub loading: bool,
+    pub entries: Vec<HistoryEntry>,
 }

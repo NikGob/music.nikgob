@@ -13,11 +13,22 @@
 //! An id ListenBrainz does not know answers an empty list (some of its
 //! labs answer 400 for it).
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{MetadataError, Result};
 use crate::http::{Http, Service, base_url, build_url};
+
+/// A track payload submitted to scrobbling services (ListenBrainz / Last.fm).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrobbleTrack {
+    pub artist: String,
+    pub title: String,
+    pub album: Option<String>,
+    pub duration_ms: Option<u32>,
+    /// Unix timestamp in seconds when playback started.
+    pub started_unix_s: i64,
+}
 
 const LABS_BASE: &str = "https://labs.api.listenbrainz.org/";
 const API_BASE: &str = "https://api.listenbrainz.org/1/";
@@ -144,8 +155,115 @@ impl ListenBrainz {
         let raw: Result<Vec<RawRecording>> = self.get(url).await;
         Ok(unknown_is_empty(raw)?.into_iter().map(recording).collect())
     }
+
+    /// Submits a `playing_now` notification to ListenBrainz. Requires a token.
+    pub async fn submit_playing_now(&self, track: &ScrobbleTrack) -> Result<()> {
+        self.submit_listen_kind("playing_now", track).await
+    }
+
+    /// Submits a completed listen (`single`) to ListenBrainz. Requires a token.
+    pub async fn submit_listen(&self, track: &ScrobbleTrack) -> Result<()> {
+        self.submit_listen_kind("single", track).await
+    }
+
+    async fn submit_listen_kind(&self, listen_type: &str, track: &ScrobbleTrack) -> Result<()> {
+        let Some(token) = self.token.as_deref() else {
+            return Err(MetadataError::InvalidArgument("ListenBrainz token is missing".into()));
+        };
+        let url = build_url(&self.api, "submit-listens", &[])?;
+        let body = build_listen_payload(listen_type, track);
+        let auth = format!("Token {token}");
+        let _ = self.http.post_json_auth(Service::ListenBrainz, url, Some(&auth), &body).await?;
+        Ok(())
+    }
+}
+
+fn build_listen_payload(listen_type: &str, track: &ScrobbleTrack) -> serde_json::Value {
+    let mut additional = serde_json::Map::new();
+    additional.insert("media_player".into(), serde_json::Value::String("music.nikgob".into()));
+    if let Some(ms) = track.duration_ms {
+        additional.insert("duration_ms".into(), serde_json::Value::Number(serde_json::Number::from(ms)));
+    }
+    let mut meta = serde_json::Map::new();
+    meta.insert("artist_name".into(), serde_json::Value::String(track.artist.clone()));
+    meta.insert("track_name".into(), serde_json::Value::String(track.title.clone()));
+    if let Some(alb) = track.album.as_deref().filter(|a| !a.trim().is_empty()) {
+        meta.insert("release_name".into(), serde_json::Value::String(alb.to_owned()));
+    }
+    meta.insert("additional_info".into(), serde_json::Value::Object(additional));
+    let mut item = serde_json::Map::new();
+    if listen_type == "single" {
+        item.insert("listened_at".into(), serde_json::Value::Number(serde_json::Number::from(track.started_unix_s)));
+    }
+    item.insert("track_metadata".into(), serde_json::Value::Object(meta));
+    serde_json::json!({
+        "listen_type": listen_type,
+        "payload": [serde_json::Value::Object(item)],
+    })
 }
 
 fn recording(r: RawRecording) -> Similar {
     Similar { mbid: r.recording_mbid, name: r.recording_name, artist: r.artist_credit_name, score: r.score }
+}
+
+/// Whether a ListenBrainz submission error is permanent (bad payload or invalid/unauthorized token)
+/// and should not be retried.
+pub fn is_permanent_error(err: &MetadataError) -> bool {
+    matches!(
+        err,
+        MetadataError::InvalidArgument(_)
+            | MetadataError::Status {
+                status: 400 | 401 | 403,
+                ..
+            }
+    )
+}
+
+/// Whether a ListenBrainz submission error indicates an invalid or unauthorized token.
+pub fn is_auth_error(err: &MetadataError) -> bool {
+    matches!(
+        err,
+        MetadataError::Status {
+            status: 401 | 403,
+            ..
+        }
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listen_payload_formats_now_playing_and_single() {
+        let track = ScrobbleTrack {
+            artist: "Кино".into(),
+            title: "Группа крови".into(),
+            album: Some("Группа крови".into()),
+            duration_ms: Some(285_000),
+            started_unix_s: 1_700_000_000,
+        };
+        let np = build_listen_payload("playing_now", &track);
+        assert_eq!(np["listen_type"], "playing_now");
+        assert!(np["payload"][0].get("listened_at").is_none());
+        assert_eq!(np["payload"][0]["track_metadata"]["artist_name"], "Кино");
+
+        let single = build_listen_payload("single", &track);
+        assert_eq!(single["listen_type"], "single");
+        assert_eq!(single["payload"][0]["listened_at"], 1_700_000_000);
+        assert_eq!(single["payload"][0]["track_metadata"]["release_name"], "Группа крови");
+    }
+
+    #[test]
+    fn permanent_and_auth_error_classification() {
+        for status in [400, 401, 403] {
+            let err = MetadataError::Status { status, body: String::new() };
+            assert!(is_permanent_error(&err));
+            assert_eq!(is_auth_error(&err), status != 400);
+        }
+        assert!(is_permanent_error(&MetadataError::InvalidArgument("missing".into())));
+        assert!(!is_permanent_error(&MetadataError::Status { status: 503, body: String::new() }));
+        assert!(!is_permanent_error(&MetadataError::Network("timeout".into())));
+        assert!(!is_permanent_error(&MetadataError::RateLimited(None)));
+    }
 }

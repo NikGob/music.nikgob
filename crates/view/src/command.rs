@@ -20,6 +20,9 @@ pub enum Command {
     SeekBy(i64),
     /// «Таймер сна»: set, change or turn off.
     SleepTimer(SleepChoice),
+    /// «Звуковой маршрут»: build a smooth audio bridge from `start` to `end`
+    /// of `length` tracks and start playing it.
+    StartSonicRoute { start: TrackId, end: TrackId, length: u8 },
     /// «Скорость» of a track: the version it plays as from now on
     /// (remembered with the track; the playing one changes at once).
     SetTrackSpeed { track: TrackId, variant: SpeedVariant },
@@ -196,9 +199,20 @@ pub enum Command {
     LoadWorld(String),
     LoadPlaylist(PlaylistId),
     LoadHome,
+    /// Fill [`ViewState::stats`] for the requested period.
+    LoadStats(StatsPeriod),
+    /// Fill [`ViewState::history`] with recent playback events.
+    LoadHistory,
+    /// Platform connectivity signal (`false` when OS has no internet access).
+    SetNetworkOnline(bool),
+    /// From the mesh sync loop: new cover/photo files were written to disk so
+    /// the runtime should invalidate cached cover paths and refresh UI views.
+    MeshPicturesSynced,
     /// A row of Главная was scrolled near its end: more of it, where its
     /// source has more.
     HomeMore(HomeRow),
+    /// Главная was scrolled near its bottom: append the next batch of endless-feed shelves.
+    HomeMoreFeed,
     Search(String),
 
     // Tags
@@ -310,9 +324,20 @@ pub enum Command {
     /// The Last.fm API key of the graph of similar music → settings.toml
     /// (never into prefs); empty clears it.
     SetLastfmKey(String),
+    /// The Last.fm API shared secret for scrobbling → settings.toml; empty clears it.
+    SetLastfmSecret(String),
+    /// Begins desktop Last.fm OAuth: fetches a token and opens the approval page.
+    LastfmAuthStart,
+    /// Completes desktop Last.fm OAuth: exchanges the approved token for a session key.
+    LastfmAuthFinish,
+    /// Clears the saved Last.fm scrobbling session key.
+    LastfmLogout,
     /// The ListenBrainz token of the graph's popularity → settings.toml
     /// (never into prefs); empty clears it.
     SetListenbrainzToken(String),
+    /// Opens an external music URL (`spotify:`, `open.spotify.com`, YouTube Music,
+    /// SoundCloud, Deezer, or `nikgob://`) directly in the player.
+    OpenUrl(String),
     /// Opens `sources.toml` (Qobuz and Tidal instance lists) beside
     /// settings.toml. The settings page does not draw the button yet.
     OpenSourcesConfig,
@@ -462,8 +487,15 @@ pub enum Command {
     /// wishlist "ждёт", history → events only.
     ImportFromService(Service),
     /// Export files (Spotify Extended Streaming History / Account data,
-    /// Google Takeout YouTube Music): a folder or a .zip.
+    /// Google Takeout YouTube Music, M3U playlists): a folder, `.zip`, or file.
     ImportExportFiles(PathBuf),
+    /// Read-only inspection of an export archive/folder/file before importing
+    /// ([`ViewState::export_preview`]).
+    PreviewExportFiles(PathBuf),
+    /// Commit a previewed export import with explicit user-selected options.
+    CommitExportFiles { path: PathBuf, options: ExportImportOptions },
+    /// Close [`ViewState::export_preview`].
+    CloseExportPreview,
     /// Empties the stream audio cache of every service.
     ClearStreamCache,
     /// The app window was shown, hidden (tray, minimized) or (un)focused.
@@ -716,4 +748,7 @@ pub enum Command {
     /// From the mesh: a pulled file was put into this device's library
     /// (the music's size is counted again).
     ReplicaFileKept,
+    /// Deletes local lossless masters on this device and/or converts local
+    /// lossless track files to Opus (never touches remote peers' files).
+    PurgeLossless { masters: bool, convert_tracks: bool },
 }

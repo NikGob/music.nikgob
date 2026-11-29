@@ -41,7 +41,16 @@ pub const OLD_LYRICS_LEAD: f32 = 0.1;
 #[serde(default)]
 pub struct Prefs {
     pub language: LangPref,
+    /// «Стиль интерфейса»: Material 3 Expressive or Liquid Glass
+    /// ([`Design::Glass`]). The layout and the content stay the same; the
+    /// floating controls (the player, the navigation, the search, menus and
+    /// dialogs) change their material.
     pub design: Design,
+    /// «Стекло»: the material of Liquid Glass's floating controls.
+    pub glass_variant: GlassVariant,
+    /// «Снизить прозрачность»: the glass turns opaque and frosted (nothing
+    /// behind it is sampled).
+    pub reduce_transparency: bool,
     pub theme: ThemeMode,
     pub contrast: u8,
     /// Index into the design system's scheme variants (MD3E: Content first,
@@ -55,6 +64,11 @@ pub struct Prefs {
     pub gapless: bool,
     pub crossfade_s: f32,
     pub normalization: bool,
+    /// Whether loudness normalization switches to album gain during sequential
+    /// album playback, always uses track gain, or always prefers album gain.
+    pub normalization_mode: NormalizationMode,
+    /// Optional post-setting allowing volume slider boost past 100% (up to 150% or 200%).
+    pub volume_boost: VolumeBoost,
     /// «Эквалайзер»: on, and the gain of each of its ten bands in dB
     /// ([`EQ_FREQS`]). One for the player, like the normalization.
     pub eq_on: bool,
@@ -261,6 +275,8 @@ pub struct Prefs {
     pub np_motion: u8,
     /// Progress bars turn into a wave while playing (off: always flat).
     pub progress_wave: bool,
+    /// Show the audio bitrate beside the codec in the player (off: codec only, e.g. «Opus»).
+    pub show_bitrate: bool,
     /// The shapes [`CoverShape::Random`] picks from; empty = all of them.
     pub random_shapes: Vec<CoverShape>,
     /// Windows starts the app at sign-in (the app reads the system's own
@@ -540,8 +556,25 @@ pub struct Prefs {
     pub library_as_taste: bool,
     /// settings.toml has a Last.fm API key (the key is not here).
     pub lastfm_configured: bool,
+    /// settings.toml has a Last.fm API shared secret (for scrobbling auth).
+    pub lastfm_secret_configured: bool,
+    /// settings.toml has a Last.fm session key (authorized for scrobbling).
+    pub lastfm_session_configured: bool,
+    /// Transient flag while waiting for the user to approve Last.fm in browser.
+    #[serde(skip)]
+    pub lastfm_auth_pending: bool,
     /// settings.toml has a ListenBrainz token (the token is not here).
     pub listenbrainz_configured: bool,
+    /// Show currently playing track in Discord Rich Presence.
+    pub discord_rpc: bool,
+    /// Send Now Playing & completed listens to ListenBrainz.
+    pub scrobble_listenbrainz: bool,
+    /// Send Now Playing & completed scrobbles to Last.fm.
+    pub scrobble_lastfm: bool,
+    /// Opt-in desktop URL handler for `nikgob://` links.
+    pub protocol_nikgob: bool,
+    /// Opt-in desktop URL handler for `spotify:` links (backs up previous handler).
+    pub protocol_spotify: bool,
     /// «Не повторять сыгранное»: the radio and autoplay leave out what
     /// played this many hours ago or less (and in the session) while
     /// anything else is left.
@@ -583,6 +616,22 @@ pub struct Prefs {
     /// a text that does not fit the recording is kept with its verdict
     /// (never made again, synced to the other devices); shown as before.
     pub lyrics_keep_misfits: bool,
+    /// Phone storage mode: never pull lossless masters and transcode any
+    /// lossless track files to Opus locally instead of keeping FLAC.
+    pub phone_opus_only: bool,
+    /// Double-tap gestures on the mobile player's cover art (-10s / like / +10s).
+    pub mobile_cover_gestures: bool,
+    /// Place Search as a dedicated tab in the mobile bottom navigation bar
+    /// (default: true). When false, Search opens from a top bar on Home/Library.
+    pub mobile_search_in_bar: bool,
+    /// Recent mobile search queries (newest first, capped).
+    pub search_history: Vec<String>,
+    /// Explicit offline mode: skip all network requests and play downloaded/cached tracks only.
+    pub offline_mode: bool,
+    /// Center-align lyrics lines on mobile (Metrolist style) instead of left-align.
+    pub lyrics_align_center: bool,
+    /// Saved default duration (minutes, 5..=120) for the mobile sleep timer dialog.
+    pub sleep_default_mins: u16,
 }
 
 /// The default of [`Prefs::cover_spin_s`] and its range in the settings.
@@ -1059,6 +1108,10 @@ pub enum PrefPatch {
     VizFullscreen(bool),
     /// Windows starts the app at sign-in (as the system says).
     Autostart(bool),
+    /// Desktop `nikgob://` protocol handler registration state.
+    ProtocolNikgob(bool),
+    /// Desktop `spotify:` protocol handler registration state.
+    ProtocolSpotify(bool),
     /// «Как к тебе обращаться» ([`user_name`] keeps it tidy); Главная asks
     /// no more.
     UserName(String),
@@ -1116,6 +1169,30 @@ pub enum PrefPatch {
     UiScale(f32),
     /// The chip «✦ С дополнением» of a playlist on or off.
     Plus { playlist: PlaylistId, on: bool },
+    /// Phone Opus-only storage mode (no lossless masters, convert pulled FLAC to Opus).
+    PhoneOpusOnly(bool),
+    /// Double-tap gestures on the mobile player's cover art (-10s / like / +10s).
+    MobileCoverGestures(bool),
+    /// Show Search as a tab in the mobile bottom bar (true) or as a top search bar (false).
+    MobileSearchInBar(bool),
+    /// Replaces persisted recent mobile search history (capped, deduplicated).
+    SearchHistory(Vec<String>),
+    /// Explicit offline mode (no network requests, downloaded tracks only).
+    OfflineMode(bool),
+    /// Center-align lyrics on mobile.
+    LyricsAlignCenter(bool),
+    /// Default sleep timer duration in minutes (5..=120).
+    SleepDefaultMins(u16),
+    /// Whether non-word-synced tracks fall back to calm focus mode.
+    WaveSyllablesOnly(bool),
+    /// Lyrics highlight style (0 = Karaoke, 1 = Focus, 2 = Wave).
+    LyricsStyle(u8),
+    /// Lyrics highlight unit (0 = Letters, 1 = Syllables, 2 = Words).
+    LyricsUnit(u8),
+    /// Lyrics timing lead/offset in seconds (-0.6..=0.6).
+    LyricsLead(f32),
+    /// Show background download / import completion toasts.
+    DownloadToasts(bool),
     /// What the settings page changed on its copy of the prefs: every
     /// field `after` has unlike `before`, laid over the prefs as they are
     /// when it comes ([`Prefs::merge_edit`]), so a copy older than a change
@@ -1150,6 +1227,8 @@ impl PrefPatch {
             Self::VizConcept(c) => p.viz_concept = *c,
             Self::VizFullscreen(on) => p.viz_fullscreen = *on,
             Self::Autostart(on) => p.autostart = *on,
+            Self::ProtocolNikgob(on) => p.protocol_nikgob = *on,
+            Self::ProtocolSpotify(on) => p.protocol_spotify = *on,
             Self::UserName(name) => {
                 p.user_name = user_name(name);
                 p.name_prompt = false;
@@ -1215,6 +1294,22 @@ impl PrefPatch {
                     p.plus_playlists.push(*playlist);
                 }
             }
+            Self::PhoneOpusOnly(on) => p.phone_opus_only = *on,
+            Self::MobileCoverGestures(on) => p.mobile_cover_gestures = *on,
+            Self::MobileSearchInBar(on) => p.mobile_search_in_bar = *on,
+            Self::SearchHistory(list) => p.search_history = list.iter().take(20).cloned().collect(),
+            Self::OfflineMode(on) => p.offline_mode = *on,
+            Self::LyricsAlignCenter(on) => p.lyrics_align_center = *on,
+            Self::SleepDefaultMins(mins) => p.sleep_default_mins = (*mins).clamp(5, 120),
+            Self::WaveSyllablesOnly(on) => p.wave_syllables_only = *on,
+            Self::LyricsStyle(style) => p.lyrics_style = (*style).min(2),
+            Self::LyricsUnit(unit) => p.lyrics_unit = (*unit).min(2),
+            Self::LyricsLead(lead) => {
+                if lead.is_finite() {
+                    p.lyrics_lead = lead.clamp(-0.6, 0.6);
+                }
+            }
+            Self::DownloadToasts(on) => p.download_toasts = *on,
             Self::Edit { before, after } => p.merge_edit(before, after),
         }
     }
@@ -1560,7 +1655,37 @@ pub enum Design {
     #[default]
     Md3e,
     Nothing,
+    /// Liquid Glass: Apple's clear, colourless glass over a neutral page,
+    /// with its own sidebar, top bar and player. The content stays opaque
+    /// and edge to edge; the floating controls are glass that refracts it.
     Glass,
+    /// «Морское стекло»: Material's layout and dynamic colour, its
+    /// floating controls made of glass tinted by the palette.
+    SeaGlass,
+}
+
+impl Design {
+    /// The styles the settings offer, in their order.
+    pub const OFFERED: [Self; 3] = [Self::Md3e, Self::SeaGlass, Self::Glass];
+
+    /// Whether the floating controls are glass.
+    pub const fn glass(self) -> bool {
+        matches!(self, Self::Glass | Self::SeaGlass)
+    }
+}
+
+/// The glass of [`Design::Glass`] and [`Design::SeaGlass`] (Apple's
+/// variants): balanced, clear over rich media, or tinted for more contrast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum GlassVariant {
+    #[default]
+    Regular,
+    Clear,
+    Tinted,
+}
+
+impl GlassVariant {
+    pub const ALL: [Self; 3] = [Self::Regular, Self::Clear, Self::Tinted];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1579,11 +1704,56 @@ pub enum Ambient {
     Reactive,
 }
 
+/// Loudness normalization mode: album gain when playing an album sequentially
+/// (track gain elsewhere), always track gain, or prefer album gain whenever tagged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum NormalizationMode {
+    #[default]
+    Auto,
+    Track,
+    Album,
+}
+
+impl NormalizationMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Track, Self::Album];
+}
+
+/// Optional upper limit for the player volume slider (requires user confirmation above 100%).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum VolumeBoost {
+    #[default]
+    Off,
+    Boost150,
+    Boost200,
+}
+
+impl VolumeBoost {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Boost150, Self::Boost200];
+
+    pub const fn max_volume(self) -> f32 {
+        match self {
+            Self::Off => 1.0,
+            Self::Boost150 => 1.5,
+            Self::Boost200 => 2.0,
+        }
+    }
+
+    pub const fn percent(self) -> u16 {
+        match self {
+            Self::Off => 100,
+            Self::Boost150 => 150,
+            Self::Boost200 => 200,
+        }
+    }
+}
+
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             language: LangPref::Auto,
             design: Design::Md3e,
+            glass_variant: GlassVariant::Regular,
+            reduce_transparency: false,
             theme: ThemeMode::Dark,
             contrast: 0,
             scheme_variant: 1,
@@ -1594,6 +1764,8 @@ impl Default for Prefs {
             gapless: true,
             crossfade_s: 0.0,
             normalization: true,
+            normalization_mode: NormalizationMode::Auto,
+            volume_boost: VolumeBoost::Off,
             eq_on: false,
             eq_gains: [0.0; EQ_BANDS],
             speed_enabled: true,
@@ -1677,6 +1849,7 @@ impl Default for Prefs {
             np_volume_pop_hold: 0.8,
             np_motion: 1,
             progress_wave: true,
+            show_bitrate: false,
             random_shapes: Vec::new(),
             autostart: false,
             autostart_hidden: true,
@@ -1769,7 +1942,15 @@ impl Default for Prefs {
             graph_personal: true,
             library_as_taste: true,
             lastfm_configured: false,
+            lastfm_secret_configured: false,
+            lastfm_session_configured: false,
+            lastfm_auth_pending: false,
             listenbrainz_configured: false,
+            discord_rpc: false,
+            scrobble_listenbrainz: false,
+            scrobble_lastfm: false,
+            protocol_nikgob: false,
+            protocol_spotify: false,
             radio_no_repeat_hours: 3,
             radio_explore: RadioExplore::Rare,
             radio_unheard: RadioUnheard::Usual,
@@ -1781,6 +1962,13 @@ impl Default for Prefs {
             home_sections: Vec::new(),
             track_menu: Vec::new(),
             lyrics_keep_misfits: true,
+            phone_opus_only: false,
+            mobile_cover_gestures: true,
+            mobile_search_in_bar: true,
+            search_history: Vec::new(),
+            offline_mode: false,
+            lyrics_align_center: false,
+            sleep_default_mins: 30,
         }
     }
 }

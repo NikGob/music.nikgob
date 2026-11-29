@@ -92,21 +92,33 @@ fn rank(a: &Offer, b: &Offer) -> Ordering {
 
 /// Each track's best file the devices offer.
 pub fn best_offers(offers: &[Offer]) -> HashMap<TrackId, Offer> {
-    let mut out: HashMap<TrackId, Offer> = HashMap::new();
+    best_offers_for(offers, false)
+}
+
+/// Like [`best_offers`], preferring non-lossless offers when `opus_only` is true.
+pub fn best_offers_for(offers: &[Offer], opus_only: bool) -> HashMap<TrackId, Offer> {
+    let mut by_track: HashMap<TrackId, Vec<Offer>> = HashMap::new();
     for o in offers {
-        match out.get(&o.track_id) {
-            Some(b) if rank(o, b) != Ordering::Less => {}
-            _ => {
-                out.insert(o.track_id, o.clone());
-            }
+        by_track.entry(o.track_id).or_default().push(o.clone());
+    }
+    let mut out = HashMap::with_capacity(by_track.len());
+    for (id, list) in by_track {
+        if let Some(w) = want_of_for(id, list, opus_only)
+            && let Some(best) = w.offers.into_iter().next()
+        {
+            out.insert(id, best);
         }
     }
     out
 }
 
 /// The best file of a track's offers and the devices that have that very
-/// file, one offer each.
-fn want_of(track_id: TrackId, mut list: Vec<Offer>) -> Option<Want> {
+/// file, one offer each. When `opus_only` is true, any non-lossless offer
+/// (e.g. an existing Opus copy) is preferred ahead of lossless offers.
+fn want_of_for(track_id: TrackId, mut list: Vec<Offer>, opus_only: bool) -> Option<Want> {
+    if opus_only && list.iter().any(|o| !nikgob_core::model::Codec::parse(&o.codec).is_lossless()) {
+        list.retain(|o| !nikgob_core::model::Codec::parse(&o.codec).is_lossless());
+    }
     list.sort_by(rank);
     let best = list.first()?.clone();
     let mut seen = HashSet::new();
@@ -118,23 +130,39 @@ fn want_of(track_id: TrackId, mut list: Vec<Offer>) -> Option<Want> {
 /// Whether what this device holds of a track (`held`) makes pulling its
 /// best offered file (`best`) pointless: that very file, or a better one.
 pub fn held_satisfies(best: &Offer, held: &[HeldFile]) -> bool {
+    held_satisfies_for(best, held, false)
+}
+
+/// Like [`held_satisfies`]: in `opus_only` mode, if the peer's best offer is
+/// lossless (e.g. FLAC) and this device already holds a local copy (such as a
+/// locally transcoded Opus), pulling the FLAC again is skipped.
+pub fn held_satisfies_for(best: &Offer, held: &[HeldFile], opus_only: bool) -> bool {
+    if opus_only && nikgob_core::model::Codec::parse(&best.codec).is_lossless() && !held.is_empty() {
+        return true;
+    }
     held.iter().any(|h| h.file_hash.as_deref() == Some(best.file_hash.as_str()) || h.quality_score > best.quality_score)
 }
 
-fn satisfied(want: &Want, held: &[HeldFile]) -> bool {
-    want.offers.first().is_some_and(|best| held_satisfies(best, held))
+fn satisfied_for(want: &Want, held: &[HeldFile], opus_only: bool) -> bool {
+    want.offers.first().is_some_and(|best| held_satisfies_for(best, held, opus_only))
 }
 
 /// The files to pull, in order: for each track `keep` wants and some
 /// device offers, its best file (by hash) unless this device holds that
 /// very file or a better one (`held`: the files it has on the disk now,
-/// each checked to be the file it was). A track with a file here not
-/// checked yet (`pending`: its bytes) waits for the next plan. With a cap,
-/// everything on the disk of all the wanted tracks is charged first, then
-/// the rest is taken in order against what remains: a file that does not
-/// fit is passed over and a smaller one after it may still fit; a file of
-/// a size not known is never taken as free.
+/// each checked to be the file it was).
 pub fn plan_tracks(keep: &Keep, offers: Vec<Offer>, held: &HashMap<TrackId, Vec<HeldFile>>, pending: &HashMap<TrackId, u64>) -> Vec<Want> {
+    plan_tracks_for(keep, offers, held, pending, false)
+}
+
+/// Like [`plan_tracks`], respecting `opus_only` phone storage mode.
+pub fn plan_tracks_for(
+    keep: &Keep,
+    offers: Vec<Offer>,
+    held: &HashMap<TrackId, Vec<HeldFile>>,
+    pending: &HashMap<TrackId, u64>,
+    opus_only: bool,
+) -> Vec<Want> {
     let mut order: Vec<TrackId> = Vec::new();
     let mut by_track: HashMap<TrackId, Vec<Offer>> = HashMap::new();
     for o in offers {
@@ -149,8 +177,8 @@ pub fn plan_tracks(keep: &Keep, offers: Vec<Offer>, held: &HashMap<TrackId, Vec<
         Keep::All => order
             .into_iter()
             .filter(|t| !pending.contains_key(t))
-            .filter_map(|t| by_track.remove(&t).and_then(|list| want_of(t, list)))
-            .filter(|w| !satisfied(w, held.get(&w.track_id).unwrap_or(&none)))
+            .filter_map(|t| by_track.remove(&t).and_then(|list| want_of_for(t, list, opus_only)))
+            .filter(|w| !satisfied_for(w, held.get(&w.track_id).unwrap_or(&none), opus_only))
             .collect(),
         Keep::Ordered { order: wanted, cap } => {
             let mut seen = HashSet::new();
@@ -166,8 +194,8 @@ pub fn plan_tracks(keep: &Keep, offers: Vec<Offer>, held: &HashMap<TrackId, Vec<
                 if pending.contains_key(&t) {
                     continue;
                 }
-                let Some(w) = by_track.remove(&t).and_then(|list| want_of(t, list)) else { continue };
-                if satisfied(&w, held.get(&t).unwrap_or(&none)) {
+                let Some(w) = by_track.remove(&t).and_then(|list| want_of_for(t, list, opus_only)) else { continue };
+                if satisfied_for(&w, held.get(&t).unwrap_or(&none), opus_only) {
                     continue;
                 }
                 if w.size == 0 || used.saturating_add(w.size) > *cap {
@@ -330,6 +358,34 @@ impl Library {
             )?;
             let rows = stmt.query_map([nodes], offer_of)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Online `nodes` that hold a file of `track` (via synced `node_file`
+    /// rows), best quality first.
+    pub fn peers_with_track(&self, track: TrackId, nodes: &[String]) -> Result<Vec<String>> {
+        if nodes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let nodes = serde_json::to_string(nodes).unwrap_or_else(|_| "[]".into());
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT nf.node_id
+                   FROM node_file nf
+                  WHERE nf.track_id = ?1
+                    AND nf.file_hash IS NOT NULL AND nf.file_hash != ''
+                    AND nf.node_id IN (SELECT value FROM json_each(?2))
+                  ORDER BY nf.quality_score DESC, nf.node_id",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![track.to_string(), nodes], |r| r.get::<_, String>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let id = row?;
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1048,5 +1104,32 @@ mod tests {
         lib.finish_master_trash(m).unwrap();
         assert!(!lib.master_trash_row(m).unwrap().unwrap().moving);
         assert!(lib.master_trash_moving().unwrap().is_empty());
+    }
+
+    #[test]
+    fn opus_only_prefers_lossy_and_accepts_held_opus_over_peer_flac() {
+        let t0 = TrackId::new();
+        let t1 = TrackId::new();
+        let mut flac0 = offer(t0, "pc", "h_flac0", 30_000, 90);
+        flac0.codec = "flac".into();
+        let opus0 = offer(t0, "pi", "h_opus0", 4_000, 60);
+        let mut flac1 = offer(t1, "pc", "h_flac1", 35_000, 90);
+        flac1.codec = "flac".into();
+
+        // Both FLAC and Opus offered for t0: opus_only picks Opus.
+        let best = best_offers_for(&[flac0.clone(), opus0.clone(), flac1.clone()], true);
+        assert_eq!(best[&t0].file_hash, "h_opus0");
+        assert_eq!(best[&t1].file_hash, "h_flac1");
+
+        // Local device holds a transcoded Opus copy of t1: opus_only does not re-pull FLAC.
+        let held: HashMap<TrackId, Vec<HeldFile>> = [(t1, vec![held_file(t1, "h_local_opus", 3_500, 60)])].into();
+        let plan_opus = plan_tracks_for(&Keep::All, vec![flac0.clone(), opus0.clone(), flac1.clone()], &held, &HashMap::new(), true);
+        assert_eq!(plan_opus.len(), 1);
+        assert_eq!(plan_opus[0].track_id, t0);
+        assert_eq!(plan_opus[0].file_hash, "h_opus0");
+
+        // Normal mode still wants FLAC for both t0 and t1.
+        let plan_full = plan_tracks_for(&Keep::All, vec![flac0, opus0, flac1], &held, &HashMap::new(), false);
+        assert_eq!(plan_full.len(), 2);
     }
 }

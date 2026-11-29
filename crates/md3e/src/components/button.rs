@@ -2,7 +2,7 @@
 //! square, corners that morph on press, toggles that change shape and colour.
 
 use egui::{
-    Color32, Id, Rect, Response, Sense, Stroke, Ui, Vec2, Widget, text::LayoutJob, vec2,
+    Color32, Id, Rect, Response, Sense, Stroke, Ui, Vec2, Widget, pos2, text::LayoutJob, vec2,
 };
 
 use super::{anim, paint, paint::Radii};
@@ -218,11 +218,20 @@ pub(crate) fn paint_container(ui: &Ui, v: &Visual<'_>) -> Color32 {
     let ctx = ui.ctx();
     let r = v.response;
     let pressed = v.enabled && r.is_pointer_button_down_on();
-    let hovered = v.enabled && r.hovered();
+    let hovered = v.enabled && !crate::suppress_hover(ctx) && r.hovered();
     let focused = v.enabled && r.has_focus() && ctx.memory(|m| m.focused() == Some(r.id));
 
-    let mut colors = v.colors.unwrap_or_else(|| v.style.colors(s, v.toggle));
-    if !v.enabled {
+    let in_glass = crate::glass::in_glass(ctx);
+    let glass_colors = if v.colors.is_none() {
+        crate::glass::surface::button(&theme, v.style, v.toggle, v.enabled, in_glass)
+    } else {
+        None
+    };
+    let mut colors = v
+        .colors
+        .or(glass_colors)
+        .unwrap_or_else(|| v.style.colors(s, v.toggle));
+    if !v.enabled && glass_colors.is_none() {
         let has_container = colors.container.a() > 0;
         colors.container = if has_container {
             s.on_surface.gamma_multiply(state::DISABLED_CONTAINER)
@@ -268,6 +277,7 @@ pub(crate) fn paint_container(ui: &Ui, v: &Visual<'_>) -> Color32 {
     let layer = anim::fraction(ctx, v.id.with("layer"), layer, motion.fast_effects);
 
     let painter = ui.painter();
+    let liquid = crate::glass::liquid(ctx);
     let mut elevation = if v.enabled {
         v.style.rest_elevation()
     } else {
@@ -276,16 +286,56 @@ pub(crate) fn paint_container(ui: &Ui, v: &Visual<'_>) -> Color32 {
     if hovered && elevation == Elevation::Level1 {
         elevation = Elevation::Level2;
     }
-    paint::shadow(painter, v.rect, radii, elevation);
+    // Apple's Liquid Glass gives its neutral filled and tonal pills a
+    // soft studio elevation of their own outside glass containers.
+    if liquid
+        && !in_glass
+        && v.enabled
+        && container.a() > 0
+        && matches!(v.style, Style::Filled | Style::Tonal)
+        && elevation == Elevation::Level0
+    {
+        elevation = Elevation::Level1;
+    }
+    // The pill eases under the finger rather than only morphing its
+    // corners, and its radii follow the eased rect.
+    let rect = if liquid && v.enabled && container.a() > 0 {
+        let k = 1.0 - 0.035 * morph.clamp(0.0, 1.0);
+        Rect::from_center_size(v.rect.center(), v.rect.size() * k)
+    } else {
+        v.rect
+    };
+    let radii = radii.clamped(rect);
+    if !(theme.glass.is_some() && in_glass) {
+        paint::shadow(painter, rect, radii, elevation);
+    }
     let stroke = if border.a() > 0 {
-        Stroke::new(v.size.outline(), border)
+        let width = if theme.glass.is_some() && v.style != Style::Outlined {
+            0.75
+        } else {
+            v.size.outline()
+        };
+        Stroke::new(width, border)
     } else {
         Stroke::NONE
     };
-    paint::container(painter, v.rect, radii, container, stroke);
-    paint::state_layer(painter, v.rect, radii, content, layer);
+    paint::container(painter, rect, radii, container, stroke);
+    paint::state_layer(painter, rect, radii, content, layer);
     if focused {
-        paint::focus_ring(painter, v.rect, radii, s.secondary);
+        paint::focus_ring(painter, rect, radii, s.secondary);
+    }
+    // A crisp specular hairline along the top of a filled container: the
+    // light the studio key catches on the pill's crown.
+    if liquid && !in_glass && container.a() > 0 {
+        let inset_l = radii.0[0].min(rect.width() * 0.5);
+        let inset_r = radii.0[1].min(rect.width() * 0.5);
+        if rect.width() > inset_l + inset_r + 4.0 {
+            let sheen = Color32::WHITE.gamma_multiply(if theme.dark { 0.22 } else { 0.85 });
+            painter.line_segment(
+                [pos2(rect.left() + inset_l, rect.top() + 0.5), pos2(rect.right() - inset_r, rect.top() + 0.5)],
+                Stroke::new(1.0, sheen),
+            );
+        }
     }
     content
 }
@@ -330,6 +380,8 @@ pub struct Button {
     pressed_radii: Option<Radii>,
     id_salt: Option<Id>,
     emphasized: bool,
+    /// Overrides the style's colors (a glass segmented control's member).
+    colors: Option<Colors>,
 }
 
 impl Button {
@@ -348,6 +400,7 @@ impl Button {
             pressed_radii: None,
             id_salt: None,
             emphasized: false,
+            colors: None,
         }
     }
 
@@ -394,6 +447,12 @@ impl Button {
 
     pub fn id_salt(mut self, salt: impl egui::AsId) -> Self {
         self.id_salt = Some(Id::new(salt));
+        self
+    }
+
+    /// Overrides the style's container, content and border colours.
+    pub fn colors(mut self, colors: Colors) -> Self {
+        self.colors = Some(colors);
         self
     }
 
@@ -460,7 +519,7 @@ impl Widget for Button {
                     rest,
                     pressed,
                     toggle: self.toggle,
-                    colors: None,
+                    colors: self.colors,
                 },
             );
             let galley = ui.painter().layout_job(self.job(content));

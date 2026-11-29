@@ -294,8 +294,16 @@ pub struct VolumeBody {
 
 /// The commands that bring the volume (`now`, `muted`) to what `b` asks:
 /// a volume above zero or a positive delta unmutes, anything else keeps
-/// the mute as it is.
+/// the mute as it is. Caps volume at `1.0` (standard ceiling); see
+/// [`volume_commands_with_cap`] for boosted volume caps.
+#[cfg(test)]
 pub fn volume_commands(now: f32, muted: bool, b: &VolumeBody) -> Result<Vec<Command>, ApiError> {
+    volume_commands_with_cap(now, muted, 1.0, b)
+}
+
+/// Like [`volume_commands`], clamping volume to `0.0..=max_vol` (up to `2.0`
+/// when volume boost is enabled).
+pub fn volume_commands_with_cap(now: f32, muted: bool, max_vol: f32, b: &VolumeBody) -> Result<Vec<Command>, ApiError> {
     let given = usize::from(b.volume.is_some()) + usize::from(b.delta.is_some()) + usize::from(b.muted.is_some());
     if given != 1 {
         return Err(ApiError::bad_request("One of: volume, delta, muted"));
@@ -303,8 +311,9 @@ pub fn volume_commands(now: f32, muted: bool, b: &VolumeBody) -> Result<Vec<Comm
     if b.volume.is_some_and(|v| !v.is_finite()) || b.delta.is_some_and(|d| !d.is_finite()) {
         return Err(ApiError::bad_request("Volume must be a number"));
     }
+    let cap = if max_vol.is_finite() { max_vol.clamp(1.0, 2.0) } else { 1.0 };
     let set = |v: f32, unmutes: bool| {
-        let v = v.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, cap);
         // The player's slider unmutes; a mute that is to stay is put back.
         if muted && !unmutes { vec![Command::SetVolume(v), Command::ToggleMute] } else { vec![Command::SetVolume(v)] }
     };
@@ -326,11 +335,11 @@ pub fn volume_commands(now: f32, muted: bool, b: &VolumeBody) -> Result<Vec<Comm
 )]
 pub async fn volume(State(sh): State<Arc<Shared>>, bytes: Bytes) -> Result<Json<StateAnswer>, ApiError> {
     let b: VolumeBody = body(&bytes)?;
-    let (now, muted) = {
+    let (now, muted, max_vol) = {
         let st = sh.rt.state();
-        (st.player.volume, st.player.muted)
+        (st.player.volume, st.player.muted, st.prefs.volume_boost.max_volume())
     };
-    let commands = volume_commands(now, muted, &b)?;
+    let commands = volume_commands_with_cap(now, muted, max_vol, &b)?;
     sh.answer(commands).await
 }
 
@@ -722,6 +731,15 @@ mod tests {
         assert_eq!(volume_commands(0.5, false, &vol(None, None, None)).unwrap_err().code, "bad_request");
         assert_eq!(volume_commands(0.5, false, &vol(Some(0.1), Some(0.1), None)).unwrap_err().code, "bad_request");
         assert_eq!(volume_commands(0.5, false, &vol(Some(f32::NAN), None, None)).unwrap_err().code, "bad_request");
+    }
+
+    #[test]
+    fn volume_boost_cap_allows_up_to_active_limit() {
+        assert_eq!(volume_commands_with_cap(1.0, false, 1.5, &vol(Some(1.4), None, None)).unwrap(), vec![Command::SetVolume(1.4)]);
+        assert_eq!(volume_commands_with_cap(1.0, false, 1.5, &vol(Some(1.9), None, None)).unwrap(), vec![Command::SetVolume(1.5)]);
+        assert_eq!(volume_commands_with_cap(1.2, false, 2.0, &vol(None, Some(0.5), None)).unwrap(), vec![Command::SetVolume(1.7)]);
+        assert_eq!(volume_commands_with_cap(1.8, false, 2.0, &vol(None, Some(0.5), None)).unwrap(), vec![Command::SetVolume(2.0)]);
+        assert_eq!(volume_commands_with_cap(1.0, false, 5.0, &vol(Some(3.0), None, None)).unwrap(), vec![Command::SetVolume(2.0)]);
     }
 
     #[test]

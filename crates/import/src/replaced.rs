@@ -65,7 +65,7 @@ pub fn undo_replacement(lib: &Library, trash_dir: &Path, r: &Replacement) -> Res
     if old.trashed_at.is_some() {
         files_back(lib, trash_dir, r, &old)?;
     }
-    rest_back(lib, r, &PathBuf::from(&old.locator))
+    rest_back(lib, trash_dir, r, &PathBuf::from(&old.locator))
 }
 
 /// The old file back from the Trash, the new one there.
@@ -129,24 +129,38 @@ fn files_back(lib: &Library, trash_dir: &Path, r: &Replacement, old: &Source) ->
 
 /// The track's tags, master and lyrics as they were, once its old file
 /// plays again. Each is tried; what fails is said in the error.
-fn rest_back(lib: &Library, r: &Replacement, original: &Path) -> Result<()> {
+fn rest_back(lib: &Library, trash_dir: &Path, r: &Replacement, original: &Path) -> Result<()> {
     let mut failed: Vec<String> = Vec::new();
     // The track's tags and place as they were, exactly.
     if let Err(e) = lib.put_track_back(&r.before) {
         failed.push(format!("tags: {e}"));
     }
-    // Its master as it was: one the new file brought goes from the library
-    // (its file stays where it is, it may be another track's too).
-    let master = match &r.master_before {
-        Some(m) => lib.put_master(m),
-        None => lib.delete_master(r.track).map(|gone| {
-            if gone {
-                log::info!("the master the better copy of {} brought is no longer the track's", r.track);
+    // Its master as it was: restore the old row under the masters lock and
+    // trash the new master file + sidecar if no track references them anymore.
+    {
+        let _writes = crate::importer::master_writes();
+        let replaced_master = lib.get_master(r.track).ok().flatten();
+        let master = match &r.master_before {
+            Some(m) => lib.put_master(m),
+            None => lib.delete_master(r.track).map(|gone| {
+                if gone {
+                    log::info!("the master the better copy of {} brought is no longer the track's", r.track);
+                }
+            }),
+        };
+        match master {
+            Ok(()) => {
+                if let Some(cur) = replaced_master {
+                    let same_as_before = r.master_before.as_ref().is_some_and(|b| {
+                        b.file_hash == cur.file_hash && b.file_path == cur.file_path
+                    });
+                    if !same_as_before {
+                        trash_unreferenced_master(lib, trash_dir, &cur);
+                    }
+                }
             }
-        }),
-    };
-    if let Err(e) = master {
-        failed.push(format!("master: {e}"));
+            Err(e) => failed.push(format!("master: {e}")),
+        }
     }
     // Its lyrics file: the old one from the very place in the Trash the
     // import put it, else the new file's.
@@ -175,6 +189,66 @@ fn rest_back(lib: &Library, r: &Replacement, original: &Path) -> Result<()> {
         Ok(())
     } else {
         Err(ImportError::Other(format!("{} is back, but not all of it: {}", original.display(), failed.join("; "))))
+    }
+}
+
+/// Locates the masters directory holding `m`'s sidecar/files and moves any
+/// unreferenced audio file, `{hash}.json`, and `{hash}.cue` to `trash_dir`,
+/// pruning empty album directories underneath the masters root.
+fn trash_unreferenced_master(lib: &Library, trash_dir: &Path, m: &Master) {
+    let sidecar_name = format!("{}.json", m.file_hash);
+    let sibling_masters = trash_dir.with_file_name("masters");
+    let masters_dir = m
+        .file_path
+        .as_deref()
+        .and_then(|p| {
+            let mut cur = Path::new(p).parent();
+            for _ in 0..5 {
+                let dir = cur?;
+                if long_path(&dir.join(&sidecar_name)).is_file() {
+                    return Some(dir.to_path_buf());
+                }
+                cur = dir.parent();
+            }
+            None
+        })
+        .or_else(|| long_path(&sibling_masters).is_dir().then_some(sibling_masters));
+
+    let hash_unused = lib.master_users(&m.file_hash).unwrap_or(1) == 0;
+    if let Some(p) = m.file_path.as_deref() {
+        let file = Path::new(p);
+        let file_unused = lib.masters_at(p).unwrap_or(1) == 0;
+        if file_unused && long_path(file).is_file() {
+            match trash_file(trash_dir, file) {
+                Ok(to) => {
+                    log::info!("undo replacement: unreferenced master {} moved to {}", file.display(), to.display());
+                    if let (Some(root), Some(parent)) = (masters_dir.as_deref(), file.parent())
+                        && file.starts_with(root)
+                    {
+                        fsutil::prune_empty_dirs(parent, root);
+                    }
+                }
+                Err(e) => log::warn!("undo replacement: unreferenced master {} stays: {e}", file.display()),
+            }
+        }
+    } else if hash_unused
+        && let Some(root) = masters_dir.as_deref()
+        && let Some(flat) = crate::master_files::flat_master(root, &m.file_hash)
+    {
+        if let Err(e) = trash_file(trash_dir, &flat) {
+            log::warn!("undo replacement: flat master {} stays: {e}", flat.display());
+        }
+    }
+
+    if hash_unused && let Some(root) = masters_dir.as_deref() {
+        for ext in ["json", "cue"] {
+            let side = root.join(format!("{}.{ext}", m.file_hash));
+            if long_path(&side).is_file()
+                && let Err(e) = trash_file(trash_dir, &side)
+            {
+                log::warn!("undo replacement: {} stays: {e}", side.display());
+            }
+        }
     }
 }
 
@@ -266,5 +340,34 @@ mod tests {
         assert_eq!(lib.active_source(r.track).unwrap().unwrap().id, r.new, "and plays");
         assert!(in_trash.exists(), "the old one waits in the Trash");
         assert!(lib.get_source(r.old).unwrap().unwrap().trashed_at.is_some());
+    }
+
+    #[test]
+    fn undo_replacement_trashes_unreferenced_new_master_and_sidecar() {
+        let (dir, lib, r, trash, _mp3_path, _new_path) = replaced(false);
+        let masters = dir.path().join("masters");
+        let album_dir = masters.join("Пошлая Молли").join("2017 - Album");
+        std::fs::create_dir_all(&album_dir).unwrap();
+        let hash = "b".repeat(64);
+        let master_file = album_dir.join("07 - Молли.flac");
+        let sidecar = masters.join(format!("{hash}.json"));
+        std::fs::write(&master_file, b"flac master").unwrap();
+        std::fs::write(&sidecar, format!(r#"{{"track_id":"{}","file_hash":"{hash}"}}"#, r.track)).unwrap();
+        let m = Master {
+            track_id: r.track,
+            codec: Codec::Flac,
+            file_hash: hash.clone(),
+            size_bytes: 11,
+            origin: None,
+            file_path: Some(master_file.to_string_lossy().into_owned()),
+            replicas: Vec::new(),
+        };
+        lib.put_master(&m).unwrap();
+
+        undo_replacement(&lib, &trash, &r).unwrap();
+        assert!(lib.get_master(r.track).unwrap().is_none());
+        assert!(!master_file.exists(), "unreferenced new master moved to trash");
+        assert!(!sidecar.exists(), "unreferenced sidecar moved to trash");
+        assert!(!album_dir.exists(), "empty album folder pruned in masters_dir");
     }
 }

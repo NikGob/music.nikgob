@@ -47,6 +47,7 @@ mod open;
 mod picker;
 mod plus;
 mod radio;
+mod route;
 mod suggest;
 mod tiles;
 mod wave;

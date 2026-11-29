@@ -37,6 +37,28 @@ fn container_colors(kind: CardKind, s: &crate::ColorScheme) -> (Color32, Stroke,
     }
 }
 
+const fn card_kind_id(kind: CardKind) -> u8 {
+    match kind {
+        CardKind::Filled => 0,
+        CardKind::Elevated => 1,
+        CardKind::Outlined => 2,
+    }
+}
+
+fn diffuse_shadow(painter: &egui::Painter, rect: Rect, radius: f32, alpha: f32) {
+    if alpha <= 0.001 {
+        return;
+    }
+    let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+    let shadow = egui::Shadow {
+        offset: [0, 2],
+        blur: 10,
+        spread: 0,
+        color: Color32::from_black_alpha(a),
+    };
+    painter.add(shadow.as_shape(rect, shape::corner(radius, rect)));
+}
+
 /// What a card frame produced.
 pub struct CardOutput<R> {
     /// The card's response (`clicked()` when clickable).
@@ -145,18 +167,48 @@ impl Card {
         let response = ui.interact(guess, id, sense);
 
         // Background first, from last frame's height.
-        let radii = Radii::all(shape::MEDIUM);
-        let (fill, border, rest) = container_colors(self.kind, &s);
+        let glass_card = crate::glass::surface::card(
+            &theme,
+            card_kind_id(self.kind),
+            crate::glass::in_glass(&ctx),
+        );
+        let radii = Radii::all(glass_card.map_or(shape::MEDIUM, |ct| ct.radius));
         let interactive = self.clickable && self.enabled;
-        let elevation = if interactive && response.hovered() && rest == Elevation::Level1 {
-            Elevation::Level2
-        } else {
-            rest
-        };
         if ui.is_rect_visible(guess) && last_h > 0.0 {
             let painter = ui.painter();
-            paint::shadow(painter, guess, radii, elevation);
-            paint::container(painter, guess, radii, fill, border);
+            if let Some(ct) = glass_card {
+                let hovered = interactive && !crate::suppress_hover(&ctx) && response.hovered();
+                let hk = anim::fraction(
+                    &ctx,
+                    id.with("g-hover"),
+                    f32::from(u8::from(hovered)),
+                    theme.motion.fast_effects,
+                )
+                .clamp(0.0, 1.0);
+                let fill = crate::lerp_color(ct.fill, ct.fill_hover, hk);
+                let bw = ct.stroke.width + (ct.stroke_hover.width - ct.stroke.width) * hk;
+                let bc = crate::lerp_color(ct.stroke.color, ct.stroke_hover.color, hk);
+                let border = if bw > 0.0 && bc.a() > 0 {
+                    Stroke::new(bw, bc)
+                } else {
+                    Stroke::NONE
+                };
+                diffuse_shadow(painter, guess, ct.radius, ct.shadow_alpha * (1.0 + 0.35 * hk));
+                paint::container(painter, guess, radii, fill, border);
+            } else {
+                let (fill, border, rest) = container_colors(self.kind, &s);
+                let elevation = if interactive
+                    && !crate::suppress_hover(&ctx)
+                    && response.hovered()
+                    && rest == Elevation::Level1
+                {
+                    Elevation::Level2
+                } else {
+                    rest
+                };
+                paint::shadow(painter, guess, radii, elevation);
+                paint::container(painter, guess, radii, fill, border);
+            }
         }
 
         let inner_rect = Rect::from_min_size(
@@ -379,11 +431,25 @@ impl MediaCard {
         let w = self.width;
         let (rect, _) = ui.allocate_exact_size(vec2(w, Self::height(w)), Sense::hover());
         let response = ui.interact(rect, id, Sense::click());
-        let radii = Radii::all(shape::MEDIUM);
+        let in_glass = crate::glass::in_glass(&ctx);
+        let glass_card = self
+            .container
+            .and_then(|kind| crate::glass::surface::card(&theme, card_kind_id(kind), in_glass));
+        let glass_flat = if self.container.is_none() {
+            crate::glass::surface::card(&theme, 0, in_glass)
+        } else {
+            None
+        };
+        let card_radius = glass_card
+            .map(|ct| ct.radius)
+            .or_else(|| glass_flat.map(|ct| ct.cover_radius))
+            .unwrap_or(shape::MEDIUM);
+        let radii = Radii::all(card_radius);
         // While the menu of its ⋮ is open (below the card, so the pointer
         // leaves it) the card stays as under the pointer and keeps its ⋮.
+        let phone = crate::is_phone(&ctx);
         let more_open = self.menu_button && ctx.data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
-        let hover = response.contains_pointer() || common::focused(&response) || more_open;
+        let hover = (!phone && (response.contains_pointer() || common::focused(&response))) || more_open;
         // Playful feedback: the picture leans in under the pointer and the
         // whole card squishes on press, both on springs.
         let squish = anim::f32(
@@ -399,9 +465,28 @@ impl MediaCard {
 
         if ui.is_rect_visible(layout_rect) {
             let painter = ui.painter().clone();
-            let pad = if let Some(kind) = self.container {
+            let pad = if let Some(ct) = glass_card {
+                let hk = anim::fraction(
+                    &ctx,
+                    id.with("g-hover"),
+                    f32::from(u8::from(hover)),
+                    motion.fast_effects,
+                )
+                .clamp(0.0, 1.0);
+                let fill = crate::lerp_color(ct.fill, ct.fill_hover, hk);
+                let bw = ct.stroke.width + (ct.stroke_hover.width - ct.stroke.width) * hk;
+                let bc = crate::lerp_color(ct.stroke.color, ct.stroke_hover.color, hk);
+                let border = if bw > 0.0 && bc.a() > 0 {
+                    Stroke::new(bw, bc)
+                } else {
+                    Stroke::NONE
+                };
+                diffuse_shadow(&painter, rect, ct.radius, ct.shadow_alpha * (1.0 + 0.35 * hk));
+                paint::container(&painter, rect, radii, fill, border);
+                12.0
+            } else if let Some(kind) = self.container {
                 let (fill, border, elevation) = container_colors(kind, &s);
-                let e = if response.hovered() && elevation == Elevation::Level1 {
+                let e = if !crate::suppress_hover(&ctx) && response.hovered() && elevation == Elevation::Level1 {
                     Elevation::Level2
                 } else {
                     elevation
@@ -415,7 +500,7 @@ impl MediaCard {
 
             // Cover.
             let cover = Rect::from_min_size(rect.min, vec2(w, w));
-            let r = shape::MEDIUM as u8;
+            let r = card_radius.round().clamp(0.0, 255.0) as u8;
             let corner = if self.container.is_some() {
                 CornerRadius {
                     nw: r,
@@ -431,10 +516,18 @@ impl MediaCard {
             } else {
                 common::paint_image_zoomed(ui, cover, self.cover.as_deref(), corner, self.placeholder, zoom);
             }
+            if let Some(ct) = glass_card.or(glass_flat)
+                && !ct.cover_rim.is_empty()
+                && ct.cover_rim.color.a() > 0
+            {
+                painter.rect_stroke(cover, corner, ct.cover_rim, egui::StrokeKind::Inside);
+            }
             let corner_at = pos2(cover.left() + 8.0, cover.top() + 16.0);
             match (self.status, &self.badge) {
                 (CoverStatus::None, Some(text)) => {
-                    badge::text_badge(&painter, corner_at, text, s.secondary_container, s.on_secondary_container);
+                    let (bg, fg) = crate::glass::surface::overlay_pill(&theme)
+                        .map_or((s.secondary_container, s.on_secondary_container), |p| (p.fill, p.fg));
+                    badge::text_badge(&painter, corner_at, text, bg, fg);
                 }
                 (CoverStatus::None, None) => {}
                 (status, text) => status_chip(ui, &painter, corner_at, status, text.as_deref()),
@@ -601,10 +694,25 @@ const STATUS_H: f32 = badge::LARGE_HEIGHT;
 /// The cover-corner chip of a [`CoverStatus`]: an icon or a ring, then the
 /// text («в очереди», «3 из 12», «у тебя»).
 fn status_chip(ui: &Ui, painter: &egui::Painter, left_center: egui::Pos2, status: CoverStatus, text: Option<&str>) {
-    let s = Theme::get(ui.ctx()).scheme;
-    let (bg, fg) = match status {
-        CoverStatus::Done => (s.primary_container, s.on_primary_container),
-        _ => (s.secondary_container, s.on_secondary_container),
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let (bg, fg, stroke) = if theme.glass.is_some() {
+        if matches!(status, CoverStatus::Done) {
+            crate::glass::surface::palette(&theme).map_or(
+                (s.primary_container, s.on_primary_container, Stroke::NONE),
+                |p| (p.accent_fill, p.on_accent_fill, Stroke::NONE),
+            )
+        } else {
+            crate::glass::surface::overlay_pill(&theme).map_or(
+                (s.secondary_container, s.on_secondary_container, Stroke::NONE),
+                |p| (p.fill, p.fg, p.stroke),
+            )
+        }
+    } else {
+        match status {
+            CoverStatus::Done => (s.primary_container, s.on_primary_container, Stroke::NONE),
+            _ => (s.secondary_container, s.on_secondary_container, Stroke::NONE),
+        }
     };
     let text = match status {
         CoverStatus::Queued => Some(nikgob_core::i18n::pages().in_queue),
@@ -615,7 +723,7 @@ fn status_chip(ui: &Ui, painter: &egui::Painter, left_center: egui::Pos2, status
     let icon = 12.0;
     let w = 2.0 + icon + galley.as_ref().map_or(2.0, |g| 3.0 + g.size().x + 5.0);
     let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - STATUS_H * 0.5), vec2(w, STATUS_H));
-    paint::container(painter, rect, Radii::all(shape::FULL), bg, Stroke::NONE);
+    paint::container(painter, rect, Radii::all(shape::FULL), bg, stroke);
     let ic = Rect::from_center_size(pos2(rect.left() + 2.0 + icon * 0.5, rect.center().y), vec2(icon, icon));
     match status {
         CoverStatus::Queued => Icon::HourglassEmpty.widget(false, fg, icon).paint_at(ui, ic),

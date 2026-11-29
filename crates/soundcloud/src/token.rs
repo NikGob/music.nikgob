@@ -11,7 +11,7 @@
 //! store never holds the caller and a logout queued after a save always
 //! wins.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -94,12 +94,117 @@ fn log_native(op: &str, e: &keyring_core::Error) {
     log::warn!("soundcloud: credential store {op} failed: {kind}");
 }
 
-#[derive(Default)]
+/// Restricted-permissions file store used as a fallback on headless Linux
+/// when the D-Bus Secret Service is unavailable.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone)]
+struct FileFallback {
+    dir: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl FileFallback {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn path(&self, key: &str) -> PathBuf {
+        let safe: String = key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+            .collect();
+        self.dir.join(format!("{safe}.token"))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Backend for FileFallback {
+    fn read(&mut self, key: &str) -> Result<Option<String>, ()> {
+        match std::fs::read_to_string(self.path(key)) {
+            Ok(s) => Ok(Some(s)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => {
+                log::warn!("soundcloud: fallback token read failed: {e}");
+                Err(())
+            }
+        }
+    }
+
+    fn write(&mut self, key: &str, secret: &str) -> Result<(), ()> {
+        use std::io::Write;
+        if let Err(e) = std::fs::create_dir_all(&self.dir) {
+            log::warn!("soundcloud: fallback token dir failed: {e}");
+            return Err(());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let target = self.path(key);
+        let tmp = target.with_extension("token.part");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|e| {
+            log::warn!("soundcloud: fallback token create failed: {e}");
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = file.write_all(secret.as_bytes()).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("soundcloud: fallback token write failed: {e}");
+            return Err(());
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("soundcloud: fallback token rename failed: {e}");
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &str) {
+        let _ = std::fs::remove_file(self.path(key));
+    }
+}
+
 struct Native {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
+    #[cfg(target_os = "linux")]
+    fallback: FileFallback,
+    #[cfg(target_os = "linux")]
+    fallback_noted: bool,
 }
 
 impl Native {
+    fn new(_dir: PathBuf) -> Self {
+        Self {
+            store: None,
+            #[cfg(target_os = "linux")]
+            fallback: FileFallback::new(_dir),
+            #[cfg(target_os = "linux")]
+            fallback_noted: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_fallback(&mut self) {
+        if !self.fallback_noted {
+            self.fallback_noted = true;
+            log::info!("soundcloud: Secret Service unavailable, using restricted-permissions file store");
+        }
+    }
+
     fn entry(&mut self, key: &str) -> Result<keyring_core::Entry, ()> {
         if self.store.is_none() {
             #[cfg(windows)]
@@ -138,18 +243,68 @@ impl Native {
 
 impl Backend for Native {
     fn read(&mut self, key: &str) -> Result<Option<String>, ()> {
-        match self.entry(key)?.get_secret() {
-            Ok(s) => Ok(String::from_utf8(s).ok()),
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(e) => {
-                log_native("read", &e);
+        match self.entry(key) {
+            Ok(entry) => match entry.get_secret() {
+                Ok(s) => Ok(String::from_utf8(s).ok()),
+                Err(keyring_core::Error::NoEntry) => {
+                    #[cfg(target_os = "linux")]
+                    if let Ok(Some(s)) = self.fallback.read(key) {
+                        return Ok(Some(s));
+                    }
+                    Ok(None)
+                }
+                Err(e) => {
+                    log_native("read", &e);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.note_fallback();
+                        return self.fallback.read(key);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err(())
+                }
+            },
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.note_fallback();
+                    return self.fallback.read(key);
+                }
+                #[cfg(not(target_os = "linux"))]
                 Err(())
             }
         }
     }
 
     fn write(&mut self, key: &str, secret: &str) -> Result<(), ()> {
-        self.entry(key)?.set_secret(secret.as_bytes()).map_err(|e| log_native("write", &e))
+        match self.entry(key) {
+            Ok(entry) => match entry.set_secret(secret.as_bytes()) {
+                Ok(()) => {
+                    #[cfg(target_os = "linux")]
+                    self.fallback.delete(key);
+                    Ok(())
+                }
+                Err(e) => {
+                    log_native("write", &e);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.note_fallback();
+                        return self.fallback.write(key, secret);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err(())
+                }
+            },
+            Err(()) => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.note_fallback();
+                    return self.fallback.write(key, secret);
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(())
+            }
+        }
     }
 
     fn delete(&mut self, key: &str) {
@@ -159,6 +314,8 @@ impl Backend for Native {
                 Err(e) => log_native("delete", &e),
             }
         }
+        #[cfg(target_os = "linux")]
+        self.fallback.delete(key);
     }
 }
 
@@ -191,7 +348,7 @@ pub struct Store {
 impl Store {
     /// The platform's store, for the app data in `dir`.
     pub fn native(dir: &Path) -> Self {
-        Self::with_backend(dir, Box::new(Native::default()))
+        Self::with_backend(dir, Box::new(Native::new(dir.to_path_buf())))
     }
 
     /// Secrets kept in memory only.
@@ -283,5 +440,30 @@ mod tests {
         assert_eq!(s.load().await.as_deref(), Some("2-1-2-abc"));
         s.clear();
         assert_eq!(s.load().await, None);
+    }
+
+    #[tokio::test]
+    async fn file_fallback_round_trip_and_clear() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nikgob-sc-token-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let s = Store::with_backend(&dir, Box::new(FileFallback::new(dir.clone())));
+        assert_eq!(s.load().await, None);
+        s.save("2-99-100-xyz");
+        assert_eq!(s.load().await.as_deref(), Some("2-99-100-xyz"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file = FileFallback::new(dir.clone()).path(&s.key);
+            let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        s.clear();
+        assert_eq!(s.load().await, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

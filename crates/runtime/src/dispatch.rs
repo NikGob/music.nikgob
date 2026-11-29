@@ -45,6 +45,13 @@ impl Worker {
         if edits_queue(&c) {
             self.cancel_pause_wake();
         }
+        // A guest (either a Guest API token/device or a local device set to
+        // MeshScope::Guest) may listen and control playback/queue, never mutate
+        // the owner's library, playlists, taste, tags, or downloads.
+        if self.is_guest() && guest_blocked(&c) {
+            log::info!("guest: ignoring mutation command {}", head_of(&c));
+            return;
+        }
         match c {
             Command::TogglePlay => match self.status {
                 Status::Playing | Status::Buffering => self.pause(),
@@ -64,7 +71,7 @@ impl Worker {
                     Some(e) => self.start(e),
                     // The radio replaced its tail: its picks play when
                     // they come.
-                    None if self.radio_holds() => self.wait_for_radio(),
+                    None if !self.effective_offline() && self.radio_holds() => self.wait_for_radio(),
                     None => self.stop(),
                 }
             }
@@ -78,6 +85,7 @@ impl Worker {
             }
             Command::Seek(p) => self.seek(p),
             Command::SleepTimer(choice) => self.sleep_set(choice),
+            Command::StartSonicRoute { start, end, length } => self.start_sonic_route(start, end, length),
             // The app opens and resets the developer profile itself.
             Command::DevProfile(_) => {}
             Command::PickLyricsSource(t, src) => self.pick_lyrics_source(t, src),
@@ -101,7 +109,8 @@ impl Worker {
             Command::SetTrackSpeed { track, variant } => self.set_track_speed(track, variant),
             Command::ResetTrackSpeed(track) => self.reset_track_speed(track),
             Command::SetVolume(v) => {
-                let v = v.clamp(0.0, 1.0);
+                let max = self.state.read().prefs.volume_boost.max_volume();
+                let v = if v.is_finite() { v.clamp(0.0, max) } else { self.volume };
                 if v == self.volume && !self.muted {
                     return;
                 }
@@ -123,6 +132,7 @@ impl Worker {
                 // The button changes the queue only: the rules of the
                 // kinds of lists are the settings' («Перемешивание»).
                 self.queue.set_shuffle(on);
+                self.refresh_playing_gain();
                 self.preload_next();
                 self.publish_player();
             }
@@ -169,14 +179,28 @@ impl Worker {
                 context,
             } => self.play_tracks(&tracks, Some(start), context),
             Command::PlayAll { tracks, context } => self.play_tracks(&tracks, None, context),
-            Command::PlayNext(t) => {
+            Command::PlayNext(mut t) => {
+                if self.effective_offline() {
+                    t = self.filter_offline_tracks(&t);
+                    if t.is_empty() {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                        return;
+                    }
+                }
                 self.queue.play_next(&t);
                 self.preload_next();
                 self.publish_player();
                 let msg = nikgob_core::i18n::player_in(self.locale()).queued_next;
                 self.toast_ok(msg, None);
             }
-            Command::Enqueue(t) => {
+            Command::Enqueue(mut t) => {
+                if self.effective_offline() {
+                    t = self.filter_offline_tracks(&t);
+                    if t.is_empty() {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                        return;
+                    }
+                }
                 self.queue.enqueue(&t);
                 self.preload_next();
                 self.publish_player();
@@ -184,7 +208,14 @@ impl Worker {
                 self.toast_ok(msg, None);
             }
             Command::PlayReleaseNext(id) => {
-                let ids = self.release_tracks(id);
+                let mut ids = self.release_tracks(id);
+                if self.effective_offline() {
+                    ids = self.filter_offline_tracks(&ids);
+                    if ids.is_empty() {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                        return;
+                    }
+                }
                 if ids.is_empty() {
                     return;
                 }
@@ -209,6 +240,9 @@ impl Worker {
             Command::PlayPlaylistNext(id) => {
                 let (ids, name) = self.playlist_tracks(id, None);
                 if ids.is_empty() {
+                    if self.effective_offline() {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                    }
                     return;
                 }
                 self.queue.play_next(&ids);
@@ -220,6 +254,9 @@ impl Worker {
             Command::EnqueuePlaylist(id) => {
                 let (ids, _) = self.playlist_tracks(id, None);
                 if ids.is_empty() {
+                    if self.effective_offline() {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                    }
                     return;
                 }
                 self.command(Command::Enqueue(ids));
@@ -230,6 +267,9 @@ impl Worker {
                     .unwrap_or_default();
                 let ids = self.playable(&rows, None);
                 if ids.is_empty() {
+                    if self.effective_offline() {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                    }
                     return;
                 }
                 self.queue.play_next(&ids);
@@ -334,7 +374,7 @@ impl Worker {
             }
             // A guest's like would fetch files and write to the owner's
             // services: the API never lets one through, and it stops here too.
-            Command::Like(..) if self.api.actor == Some(nikgob_core::settings::ApiActor::Guest) => {
+            Command::Like(..) if self.is_guest() => {
                 log::info!("api: a guest's like is not kept");
             }
             Command::Like(LikeTarget::Release(id), on) => self.like_release(id, on),
@@ -460,6 +500,12 @@ impl Worker {
                 if id == LIKED_PLAYLIST {
                     if self.log_err(nikgob_core::i18n::LibOp::Like.label_in(self.locale()), self.lib.unlike(track)).is_some() {
                         self.publish_liked_state(&[track], None, None, false);
+                        // As `Command::ToggleLike` unliking does: the
+                        // services hear of it, a single follows its song,
+                        // and the open pages show it.
+                        self.track_liked(track, false);
+                        let _ = self.single_follows_like(track, false);
+                        self.refresh_stream_page();
                         let text = nikgob_core::i18n::dispatch_toasts_in(loc).liked_removed.to_owned();
                         undo = Some((text, Command::Like(LikeTarget::Track(track), true)));
                     }
@@ -475,6 +521,14 @@ impl Worker {
                 let releases = if id == LIKED_PLAYLIST { self.releases_of(&[track]) } else { Vec::new() };
                 self.library_edited(before, releases);
                 self.playlist_edited(id);
+                // The album of the song, when it is open, shows its heart.
+                let open_release = self.state.read().release.as_ref().map(|r| r.card.id);
+                if id == LIKED_PLAYLIST
+                    && let Some(release) = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id)
+                    && open_release == Some(release)
+                {
+                    self.load_release(release);
+                }
                 if let Some((text, cmd)) = undo {
                     let undo = self.undo_action(cmd);
                     self.toast_info(text, Some(undo));
@@ -551,7 +605,15 @@ impl Worker {
             Command::LoadMoreDownloaded => self.load_downloaded(self.downloaded_shown(), import::DOWNLOADED_PAGE),
             Command::SetPlaylistCoverMode(id, mode) => self.set_playlist_cover_mode(id, mode),
             Command::ImportFiles(paths) => self.import_paths(paths),
-            Command::ImportFolder(dir) => self.import_paths(vec![dir]),
+            Command::ImportFolder(dir) => {
+                if dir.as_os_str().is_empty() {
+                    log::warn!("import: ignoring empty folder path");
+                } else if self.is_managed_import_root(&dir) {
+                    log::warn!("import: refusing to import managed directory {}", dir.display());
+                } else {
+                    self.import_paths(vec![dir]);
+                }
+            }
             Command::MergeEditions(id) => self.merge_editions(id),
             Command::KeepEditionsApart(id) => self.keep_editions_apart(id),
             Command::ConfirmChoice { id, option } if id & api::API_CONFIRM_ID != 0 => self.api_confirm(id, option),
@@ -605,10 +667,26 @@ impl Worker {
             Command::LoadWorld(key) => self.load_world(&key),
             Command::LoadPlaylist(id) => {
                 self.load_playlist(id);
-                self.sync_on_open(id);
+                if !self.effective_offline() {
+                    self.sync_on_open(id);
+                }
             }
             Command::LoadHome => self.load_home(),
+            Command::LoadStats(period) => self.load_stats(period),
+            Command::LoadHistory => self.load_history(),
+            Command::SetNetworkOnline(online) => {
+                let was_offline = self.effective_offline();
+                let next_net = !online;
+                if self.state.read().network_offline != next_net {
+                    self.publish(|s| s.network_offline = next_net);
+                }
+                if was_offline != self.effective_offline() {
+                    self.offline_state_changed();
+                }
+            }
+            Command::MeshPicturesSynced => self.on_mesh_pictures_synced(),
             Command::HomeMore(row) => self.home_more(row),
+            Command::HomeMoreFeed => self.home_more_feed(),
             Command::Search(q) => self.search(q),
             Command::SetPrefs(p) => self.set_prefs(p),
             Command::SetPref(patch) => {
@@ -638,7 +716,12 @@ impl Worker {
             Command::SetPlaylistCover(id, path) => self.set_playlist_cover(id, path),
             Command::SetMetadata { contact, acoustid_key } => self.set_metadata(contact, acoustid_key),
             Command::SetLastfmKey(key) => self.set_lastfm_key(&key),
+            Command::SetLastfmSecret(secret) => self.set_lastfm_secret(&secret),
+            Command::LastfmAuthStart => self.lastfm_auth_start(),
+            Command::LastfmAuthFinish => self.lastfm_auth_finish(),
+            Command::LastfmLogout => self.lastfm_logout(),
             Command::SetListenbrainzToken(token) => self.set_listenbrainz_token(&token),
+            Command::OpenUrl(url) => self.open_url(url),
             Command::OpenSourcesConfig => self.open_sources_config(),
             Command::RealCovers(urls) => self.real_covers_wanted(urls),
             Command::SearchTorrents(q) => self.search_torrents(q),
@@ -696,6 +779,9 @@ impl Worker {
             | Command::WishlistAttach { .. }
             | Command::ImportFromService(_)
             | Command::ImportExportFiles(_)
+            | Command::PreviewExportFiles(_)
+            | Command::CommitExportFiles { .. }
+            | Command::CloseExportPreview
             | Command::ClearStreamCache
             | Command::WindowState { .. }
             | Command::PlayFromYoutube
@@ -778,6 +864,7 @@ impl Worker {
             Command::ReplicaUndoTrash { ids } => self.replica_undo(ids),
             Command::ReplicaCopiesChanged => self.replica_soon(),
             Command::ReplicaFileKept => self.storage_changed(),
+            Command::PurgeLossless { masters, convert_tracks } => self.purge_lossless(masters, convert_tracks),
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }
     }
@@ -797,5 +884,142 @@ impl Worker {
         self.publish_wishlist();
         self.wish_tick();
         wished
+    }
+
+    /// True if `dir` is one of the player's own managed roots (`library_dir`,
+    /// `trash_dir`, `downloads_dir`, `masters_dir`) or a subfolder inside them,
+    /// which must never be imported recursively as a manual folder.
+    fn is_managed_import_root(&self, dir: &std::path::Path) -> bool {
+        let Some(svc) = &self.import else {
+            return false;
+        };
+        let cfg = svc.config();
+        let masters = cfg.masters_dir();
+        let norm = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let picked = norm(dir);
+        [
+            cfg.library_dir.as_path(),
+            cfg.trash_dir.as_path(),
+            cfg.downloads_dir.as_path(),
+            masters.as_path(),
+        ]
+        .into_iter()
+        .any(|managed| {
+            let m = norm(managed);
+            picked == m || picked.starts_with(&m)
+        })
+    }
+}
+
+/// Commands that mutate the owner's library, playlists, taste feedback, tags,
+/// lyrics, or downloads and must be blocked for Guest actors and devices with
+/// `mesh.this.scope == MeshScope::Guest`.
+pub(crate) fn guest_blocked(c: &Command) -> bool {
+    matches!(
+        c,
+        Command::Like(..)
+            | Command::LikeStream { .. }
+            | Command::LikeStreamAlbum { .. }
+            | Command::StreamInLibrary { .. }
+            | Command::RecFeedback { .. }
+            | Command::Dislike { .. }
+            | Command::SaveTracksAsPlaylist { .. }
+            | Command::SaveQueueAsPlaylist(_)
+            | Command::CreatePlaylist(_)
+            | Command::RenamePlaylist(..)
+            | Command::DeletePlaylist(_)
+            | Command::AddToPlaylist(..)
+            | Command::AddAlbumToPlaylist(..)
+            | Command::RemoveFromPlaylist(..)
+            | Command::RestoreToPlaylist { .. }
+            | Command::MoveInPlaylist { .. }
+            | Command::SetPlaylistCover(..)
+            | Command::SetPlaylistCoverMode(..)
+            | Command::SetPlaylistSync { .. }
+            | Command::AddStreamToPlaylist(..)
+            | Command::AddStreamAlbumToPlaylist(..)
+            | Command::FollowStreamPlaylist(_)
+            | Command::ApiCreatePlaylist { .. }
+            | Command::AddWholeAlbum { .. }
+            | Command::UndoWholeAlbum { .. }
+            | Command::AlbumVersions { .. }
+            | Command::TrackInLibrary { .. }
+            | Command::TrackLibraryRestore { .. }
+            | Command::AlbumTrackMine { .. }
+            | Command::AlbumTrackChoice { .. }
+            | Command::TrashTrack(_)
+            | Command::TrashRelease(_)
+            | Command::UndoTrash(_)
+            | Command::RestoreTracks(_)
+            | Command::DeleteForever(_)
+            | Command::DeleteReleaseForever(_)
+            | Command::EmptyTrash
+            | Command::ApiTrash { .. }
+            | Command::SaveTags { .. }
+            | Command::ApiRetag { .. }
+            | Command::WrongFile(_)
+            | Command::UndoWrongFile(_)
+            | Command::ReplaceTrack { .. }
+            | Command::UndoReplace(_)
+            | Command::FakeToMp3(_)
+            | Command::UndoFakeToMp3(_)
+            | Command::RecordingApart(_)
+            | Command::MergeEditions(_)
+            | Command::KeepEditionsApart(_)
+            | Command::SaveLyrics { .. }
+            | Command::SaveOwnLyrics { .. }
+            | Command::DropOwnLyrics(_)
+            | Command::RestoreOwnLyrics(_)
+            | Command::DownloadTracks(_)
+            | Command::DownloadRelease(_)
+            | Command::DownloadWholeRelease(_)
+            | Command::DownloadStream { .. }
+            | Command::DownloadStreamAlbum(_)
+            | Command::DownloadMix { .. }
+            | Command::DownloadTorrent { .. }
+            | Command::AddTorrentFile(_)
+            | Command::AddMagnet(_)
+            | Command::WishlistDownload(_)
+            | Command::WishlistDismiss(_)
+            | Command::WishlistRestore(_)
+            | Command::WishlistUndoDismiss { .. }
+            | Command::WishlistSaveFromYoutube(_)
+            | Command::WishlistAttach { .. }
+            | Command::ImportFiles(_)
+            | Command::ImportFolder(_)
+            | Command::ImportFromService(_)
+            | Command::ImportExportFiles(_)
+            | Command::CommitExportFiles { .. }
+            | Command::PurgeLossless { .. }
+    )
+}
+
+#[cfg(test)]
+mod guest_tests {
+    use super::*;
+    use nikgob_core::model::{PlaylistId, ReleaseId};
+
+    #[test]
+    fn guest_blocks_mutations_but_allows_playback_and_navigation() {
+        let t = TrackId::new();
+        let r = ReleaseId::new();
+        let p = PlaylistId::new();
+        assert!(guest_blocked(&Command::Like(LikeTarget::Track(t), true)));
+        assert!(guest_blocked(&Command::CreatePlaylist("x".into())));
+        assert!(guest_blocked(&Command::AddToPlaylist(p, vec![t])));
+        assert!(guest_blocked(&Command::TrashTrack(t)));
+        assert!(guest_blocked(&Command::TrashRelease(r)));
+        assert!(guest_blocked(&Command::EmptyTrash));
+        assert!(guest_blocked(&Command::Dislike { track: t, dislike: true, sure: true, relike: false }));
+        assert!(guest_blocked(&Command::DownloadTracks(vec![t])));
+        assert!(guest_blocked(&Command::SaveOwnLyrics { track: t, lines: Vec::new(), timed: false }));
+
+        assert!(!guest_blocked(&Command::TogglePlay));
+        assert!(!guest_blocked(&Command::Next));
+        assert!(!guest_blocked(&Command::SetVolume(0.5)));
+        assert!(!guest_blocked(&Command::PlayNext(vec![t])));
+        assert!(!guest_blocked(&Command::Search("kino".into())));
+        assert!(!guest_blocked(&Command::LoadRelease(r)));
+        assert!(!guest_blocked(&Command::MeshSetScope { node_id: "self".into(), scope: nikgob_view::MeshScope::Owner }));
     }
 }

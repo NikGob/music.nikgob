@@ -171,21 +171,25 @@ pub(crate) fn link_in(c: &Connection, a: &str, b: &str, how: &str, at: i64, devi
             insert(b, &g)?;
         }
     }
-    // One ♡ for the recording: liked once, liked everywhere.
+    // One ♡ for the recording: liked once, liked everywhere — preserving the
+    // earliest original timestamp so linking another edition never bumps an old
+    // liked track to the top of «Любимые».
     let all = members_in(c, a)?;
-    let liked = {
+    let earliest_like: Option<i64> = {
         let mut stmt = c.prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0)",
+            "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
         )?;
-        let mut any = false;
+        let mut min_at: Option<i64> = None;
         for t in &all {
-            any |= stmt.query_row([t], |r| r.get::<_, bool>(0))?;
+            if let Some(ts) = stmt.query_row([t], |r| r.get::<_, i64>(0)).optional()? {
+                min_at = Some(min_at.map_or(ts, |m| m.min(ts)));
+            }
         }
-        any
+        min_at
     };
-    if liked {
+    if let Some(like_at) = earliest_like {
         for t in &all {
-            like_row_in(c, t, false, at, device)?;
+            like_row_in(c, t, false, like_at, device)?;
         }
     }
     Ok(true)
@@ -214,6 +218,20 @@ fn like_row_in(c: &Connection, t: &str, deleted: bool, at: i64, device: &str) ->
         refresh_in_library(c, t)?;
     }
     Ok(())
+}
+
+/// Earliest live like timestamp among `track`'s twin recordings, if any.
+pub(crate) fn earliest_twin_like_in(c: &Connection, track: &str) -> Result<Option<i64>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+    )?;
+    let mut min_at: Option<i64> = None;
+    for t in twins_in(c, track)? {
+        if let Some(ts) = stmt.query_row([&t], |r| r.get::<_, i64>(0)).optional()? {
+            min_at = Some(min_at.map_or(ts, |m| m.min(ts)));
+        }
+    }
+    Ok(min_at)
 }
 
 /// A like (or, `deleted`, an unlike) of `track` goes to the other tracks of
@@ -699,5 +717,42 @@ mod tests {
         assert_eq!(n, 1);
         assert!(other.same_recording(a, b).unwrap());
         assert!(other.recording_apart(c, a).unwrap());
+    }
+
+    /// Linking a newer edition to a track liked long ago preserves its original
+    /// like timestamp so the old song stays at the bottom of «Любимые» instead
+    /// of jumping above recently liked tracks.
+    #[test]
+    fn linking_recording_preserves_old_like_order() {
+        let lib = Library::open_in_memory().unwrap();
+        let (ost, deluxe) = (album(&lib, "OST"), album(&lib, "Deluxe"));
+        let old_track = song(&lib, "Old Favorite", Some(ost), Some("ISRCOLD1"), 200_000, true);
+        let recent_track = song(&lib, "New Favorite", Some(ost), Some("ISRCNEW2"), 200_000, true);
+        let yt_copy = song(&lib, "Old Favorite", Some(deluxe), Some("ISRCOLD1"), 200_000, true);
+
+        // User liked old_track a year ago, and recent_track yesterday.
+        lib.like(old_track).unwrap();
+        lib.like(recent_track).unwrap();
+        lib.write(|tx| {
+            tx.execute(
+                "UPDATE likes SET updated_at = 1000000 WHERE target_kind = 'track' AND target_id = ?1",
+                [old_track.to_string()],
+            )?;
+            tx.execute(
+                "UPDATE likes SET updated_at = 2000000 WHERE target_kind = 'track' AND target_id = ?1",
+                [recent_track.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(before, vec![recent_track, old_track]);
+
+        // Linking the newer edition (which may become recording_canon) must NOT
+        // bump the old song above recent_track.
+        assert!(lib.link_recording(old_track, yt_copy, "ids").unwrap());
+        let after: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0], recent_track, "recently liked track stays on top: {after:?}");
     }
 }

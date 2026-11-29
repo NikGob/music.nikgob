@@ -11,9 +11,10 @@ impl Worker {
     /// their rows: the home's builder reads those, resolves the covers and
     /// makes the new-music rows ([`Self::discover_input`]).
     pub(crate) fn recs_home_parts(&self) -> HomeParts {
+        let offline = self.effective_offline();
         let (loc, local_only, card) = {
             let p = &self.state.read().prefs;
-            (p.resolved_locale(), p.mixes_downloaded_only, p.home_card_shown())
+            (p.resolved_locale(), p.mixes_downloaded_only || offline, p.home_card_shown())
         };
         HomeParts::of_in(loc, self.recs.home.as_ref(), Vec::new(), Vec::new(), local_only, card)
     }
@@ -97,10 +98,14 @@ impl Worker {
 
     /// A start, `origin` its chooser: the session goes on, and a start the
     /// user chose teaches the model of the next start.
-    pub(crate) fn recs_started(&mut self, track: TrackId, origin: nikgob_core::model::EventOrigin) {
+    pub(crate) fn recs_started(
+        &mut self,
+        track: TrackId,
+        origin: nikgob_core::model::EventOrigin,
+        ctx: nikgob_core::model::EventContext,
+    ) {
         let track = self.recs_song_of(track);
         let now = recs_now();
-        let ctx = self.play_context;
         let r = &mut self.recs;
         if r.session.last_ts().is_none_or(|l| now - l >= nikgob_recs::taste::SESSION_GAP_MS) {
             r.session = Session::default();
@@ -224,10 +229,17 @@ impl Worker {
         if !r.building && rested && (r.due.is_some_and(|d| now >= d) || stale) {
             self.recs_build();
         }
-        self.discover_tick();
-        self.suggest_tick();
-        self.graph_tick();
-        self.niche_tick();
+        if !self.effective_offline() {
+            let downloaded_only = self.state.read().prefs.mixes_downloaded_only;
+            if !downloaded_only {
+                self.discover_tick();
+            }
+            self.suggest_tick();
+            if !downloaded_only {
+                self.graph_tick();
+            }
+            self.niche_tick();
+        }
     }
 
     /// The run's first build at once, once the sound vectors are in memory
@@ -260,7 +272,11 @@ impl Worker {
         // The last pass's finds, before the run's first build takes them.
         self.discover_load();
         let (day, utc_offset_min) = local_day();
-        let prefs = self.state.read().prefs.clone();
+        let offline = self.effective_offline();
+        let mut prefs = self.state.read().prefs.clone();
+        if offline {
+            prefs.mixes_downloaded_only = true;
+        }
         self.recs.blends.retain(|b| b.0 == day);
         let blends = self.recs.blends.iter().map(|b| b.1).collect();
         let input = BuildInput {
@@ -375,7 +391,9 @@ impl Worker {
             self.discover_rerank();
             self.turn.lap("rerank");
         }
-        self.discover_tick();
+        if !self.effective_offline() && !self.state.read().prefs.mixes_downloaded_only {
+            self.discover_tick();
+        }
         self.turn.lap("discover");
     }
 
@@ -482,7 +500,7 @@ impl Worker {
                 self.start_radio(seed, v::RadioTitle::Seed(name), EventContext::HomeSection, None);
             }
             v::MixId::Discover => {
-                if self.state.read().prefs.mixes_downloaded_only {
+                if self.effective_offline() || self.state.read().prefs.mixes_downloaded_only {
                     self.toast_err(nikgob_core::i18n::errors_in(self.locale()).downloaded_only_no_new, None);
                     return;
                 }
@@ -530,10 +548,11 @@ impl Worker {
                 }
             }
             v::MixId::Lane(key) => {
-                let with_new = {
-                    let p = &self.state.read().prefs;
-                    p.mixes_with_new && !p.mixes_downloaded_only
-                };
+                let with_new = !self.effective_offline()
+                    && {
+                        let p = &self.state.read().prefs;
+                        p.mixes_with_new && !p.mixes_downloaded_only
+                    };
                 let lane = self.recs.home.as_ref().and_then(|h| h.lanes.iter().find(|l| l.key == key));
                 match lane.map(|l| {
                     let mt = play_lane_mix_title(key, l.ru_title(), &l.title, l.side_flavor, Some(&l.labels));
@@ -575,9 +594,10 @@ impl Worker {
         };
         let (part, _, _) = daylist_key(recs_now(), local_day().1);
         let token = nikgob_recs::world_token(&world.key);
+        let offline = self.effective_offline();
         let (local_only, loc) = {
             let p = &self.state.read().prefs;
-            (p.mixes_downloaded_only, p.resolved_locale())
+            (p.mixes_downloaded_only || offline, p.resolved_locale())
         };
         let started = Instant::now();
         let recs = snap.recs();
@@ -731,7 +751,11 @@ impl Worker {
             self.toast_err(nikgob_core::i18n::errors_in(self.locale()).tile_gone_home, None);
             return;
         };
-        let prefs = self.state.read().prefs.clone();
+        let offline = self.effective_offline();
+        let mut prefs = self.state.read().prefs.clone();
+        if offline {
+            prefs.mixes_downloaded_only = true;
+        }
         let snap = self.snapshot();
         let mut ids = Vec::with_capacity(picks.len());
         for p in pick_tracks(&picks, &streams) {
@@ -749,7 +773,11 @@ impl Worker {
             }
         }
         if ids.is_empty() {
-            self.toast_nothing_to_play();
+            if offline {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+            } else {
+                self.toast_nothing_to_play();
+            }
             return;
         }
         self.command(if next { Command::PlayNext(ids) } else { Command::Enqueue(ids) });
@@ -767,7 +795,11 @@ impl Worker {
     /// `context_title` must be locale-invariant (`play_context_id = "mix:{context_title}"`).
     fn play_picks(&mut self, picks: &[Pick], streams: &HashMap<RemoteId, StreamTrack>, context_title: &str, mix_title: v::MixTitle) {
         // «Только скачанное» holds even for a mix picked before it was on.
-        let prefs = self.state.read().prefs.clone();
+        let offline = self.effective_offline();
+        let mut prefs = self.state.read().prefs.clone();
+        if offline {
+            prefs.mixes_downloaded_only = true;
+        }
         let snap = self.snapshot();
         let mut ids = Vec::with_capacity(picks.len());
         // New music says where it was found.
@@ -793,7 +825,11 @@ impl Worker {
             }
         }
         if ids.is_empty() {
-            self.toast_nothing_to_play();
+            if offline {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+            } else {
+                self.toast_nothing_to_play();
+            }
             return;
         }
         self.user_switch(nikgob_core::model::EventOrigin::Mix);
@@ -873,7 +909,11 @@ impl Worker {
                     self.recs_build();
                 }
             }
-            v::MixId::Discover => self.discover_now(),
+            v::MixId::Discover => {
+                if !self.effective_offline() && !self.state.read().prefs.mixes_downloaded_only {
+                    self.discover_now();
+                }
+            }
             v::MixId::Daylist => {
                 self.recs.refresh_daylist = true;
                 self.recs_dirty(Duration::ZERO);

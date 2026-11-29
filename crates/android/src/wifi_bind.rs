@@ -11,7 +11,7 @@
 
 use std::ffi::c_int;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[link(name = "android")]
 unsafe extern "C" {
@@ -20,24 +20,33 @@ unsafe extern "C" {
 
 /// Active physical Wi-Fi `Network.getNetworkHandle()` (`0` = unspecified).
 static WIFI_NET: AtomicU64 = AtomicU64::new(0);
+/// Whether Tailscale is currently the active Android VPN. When true, iroh UDP
+/// sockets stay unbound (`0`) so they reach BOTH home LAN and Tailscale peers,
+/// while mDNS (`5353`) still binds to physical Wi-Fi.
+static TAILSCALE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Updates the physical Wi-Fi network handle reported by `ConnectivityManager`
-/// and immediately rebinds open mesh UDP sockets.
-pub fn set_wifi_network(handle: u64) {
-    let prev = WIFI_NET.swap(handle, Ordering::AcqRel);
-    if prev != handle {
-        log::info!("android-wifi: physical Wi-Fi handle changed {prev} -> {handle}");
+/// Updates the physical Wi-Fi network handle and Tailscale VPN state reported
+/// by `ConnectivityManager`, and immediately rebinds open mesh UDP sockets.
+pub fn set_wifi_network(handle: u64, tailscale_active: bool) {
+    let prev_net = WIFI_NET.swap(handle, Ordering::AcqRel);
+    let prev_ts = TAILSCALE_ACTIVE.swap(tailscale_active, Ordering::AcqRel);
+    if prev_net != handle || prev_ts != tailscale_active {
+        log::info!(
+            "android-wifi: network changed wifi={prev_net}->{handle} tailscale={prev_ts}->{tailscale_active}"
+        );
     }
     nikgob_mobile::host::rebind_sockets();
 }
 
 /// Binds open UDP sockets in this process whose local port is in `ports` to
-/// the active physical Wi-Fi network (or clears their binding when Wi-Fi is off).
+/// the active physical Wi-Fi network (or clears their binding when Wi-Fi is off
+/// or when Tailscale VPN is active on non-mDNS sockets).
 pub fn bind_ports(ports: &[u16]) {
     if ports.is_empty() {
         return;
     }
-    let handle = WIFI_NET.load(Ordering::Acquire);
+    let wifi = WIFI_NET.load(Ordering::Acquire);
+    let tailscale = TAILSCALE_ACTIVE.load(Ordering::Acquire);
     let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
         log::warn!("android-wifi: cannot inspect /proc/self/fd");
         return;
@@ -52,6 +61,10 @@ pub fn bind_ports(ports: &[u16]) {
         if !ports.contains(&port) {
             continue;
         }
+        // When Tailscale is active, keep iroh sockets unbound (handle=0) so
+        // packets reach both LAN (wlan0) and Tailscale peers (tun0), while
+        // still binding mDNS (5353) directly to Wi-Fi.
+        let handle = if tailscale && port != 5353 { 0 } else { wifi };
         // SAFETY: `fd` is an open UDP socket owned by this process and
         // `android_setsocknetwork` accepts `0` (NETWORK_UNSPECIFIED) or a
         // valid Android `net_handle_t` from `Network.getNetworkHandle()`.
@@ -65,7 +78,7 @@ pub fn bind_ports(ports: &[u16]) {
         }
     }
     log::info!(
-        "android-wifi: bound {bound} mesh UDP socket(s) (ports {ports:?}, handle={handle}, failed={failed})"
+        "android-wifi: bound {bound} mesh UDP socket(s) (ports {ports:?}, wifi={wifi}, tailscale={tailscale}, failed={failed})"
     );
 }
 

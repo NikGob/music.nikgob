@@ -1,6 +1,14 @@
 use super::*;
 use super::retry::{at_words, fetch_down_text_in, plan_retry, refusal_at, same_state, unix_now};
 
+/// A single Soulseek peer rejecting a transfer (`Banned`, `Too many megabytes`,
+/// `File not shared`) is a per-peer error, not a refusal by the whole Soulseek
+/// network (unlike a server login refusal).
+pub(super) fn is_soulseek_peer_denial(source: SourceKey, e: &SourceError) -> bool {
+    source == SourceKey::Soulseek
+        && matches!(e, SourceError::Blocked(msg) if !msg.to_ascii_lowercase().contains("login"))
+}
+
 impl Worker {
     // ------------------------------------------------------------- scheduler
 
@@ -244,14 +252,32 @@ impl Worker {
                 Ok(Fetched::Partial { files, missing, error }) => self.wish_partial(item, *offer, files, missing.len(), error),
                 Err(e) => {
                     log::warn!("wishlist: fetching {} from {:?}: {e}", offer.title, offer.source);
-                    if offer.source != SourceKey::Torrents && fetch_down_text_in(self.locale(), &e, None).is_some() {
+                    let peer_denied = is_soulseek_peer_denial(offer.source, &e);
+                    let was_confirmed = self.streaming.wish.confirmed_fetch.remove(&item);
+                    let refused = e.is_refusal() && offer.source != SourceKey::Torrents && !peer_denied;
+                    // Remember broken offers, denied Soulseek peers, and any offer the
+                    // user explicitly confirmed and saw fail, while keeping automatic
+                    // source-wide transient refusals (403/429/5xx) retryable once the
+                    // source recovers.
+                    if (was_confirmed || !refused)
+                        && let Some(wi) = self.lib.get_wishlist_item(item).ok().flatten()
+                    {
+                        self.note_failed_offer(&wi, &offer, Some(&e));
+                    }
+                    if offer.source != SourceKey::Torrents
+                        && !peer_denied
+                        && fetch_down_text_in(self.locale(), &e, None).is_some()
+                    {
                         self.streaming.wish.fetch_down.insert(offer.source, e.clone());
                         self.publish_sources();
                     }
                     self.streaming.wish.live.lock().remove(&item);
                     self.streaming.wish.runs.end(item);
                     self.drop_direct(item);
-                    let refused = e.is_refusal() && offer.source != SourceKey::Torrents;
+                    if was_confirmed {
+                        self.confirmed_fetch_failed(item, &offer);
+                        return;
+                    }
                     if refused {
                         self.wish_turned_away(item, &offer, &e);
                     }
@@ -337,6 +363,7 @@ impl Worker {
             let why = self.streaming.wish.refusals.why(key).cloned().unwrap_or(SourceError::RateLimited { retry_after: left });
             self.streaming.wish.turned.entry(id).or_default().push((key, why));
         }
+        let now_ms = Self::now();
         let ranked: Vec<_> = rank(offers, &want, &order)
             .into_iter()
             // With a copy, only what is better than it.
@@ -349,6 +376,15 @@ impl Worker {
                     log::info!("wishlist: {} had no file of it before", r.offer.title);
                 }
                 !missed
+            })
+            // An offer that failed to download (or was a fake/duplicate upgrade)
+            // recently is skipped so broken candidates never loop back into «Подтверди».
+            .filter(|r| {
+                let failed = self.offer_failed_before(&item, &r.offer, now_ms);
+                if failed {
+                    log::info!("wishlist: {} failed for this item recently, skipped", r.offer.title);
+                }
+                !failed
             })
             // A better copy of an album is a folder with the album's songs
             // in it, not one that only shares a word with it.
@@ -644,6 +680,7 @@ impl Worker {
     fn wish_files(&mut self, id: WishlistId, offer: Offer, files: Vec<PathBuf>) {
         self.streaming.wish.live.lock().remove(&id);
         self.streaming.wish.runs.end(id);
+        let was_confirmed = self.streaming.wish.confirmed_fetch.remove(&id);
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else {
             self.drop_direct(id);
             return;
@@ -651,7 +688,12 @@ impl Worker {
         if matches!(item.status, WishlistStatus::Dismissed | WishlistStatus::Done) || files.is_empty() {
             self.drop_direct(id);
             if files.is_empty() {
-                self.wish_next_candidate(id);
+                self.note_failed_offer(&item, &offer, None);
+                if was_confirmed {
+                    self.confirmed_fetch_failed(id, &offer);
+                } else {
+                    self.wish_next_candidate(id);
+                }
             }
             return;
         }
@@ -675,7 +717,12 @@ impl Worker {
             });
         } else {
             self.drop_direct(id);
-            self.wish_next_candidate(id);
+            self.note_failed_offer(&item, &offer, None);
+            if was_confirmed {
+                self.confirmed_fetch_failed(id, &offer);
+            } else {
+                self.wish_next_candidate(id);
+            }
         }
         self.publish_wishlist();
     }
@@ -737,7 +784,12 @@ impl Worker {
             Ok(m) => m,
             Err(e) => {
                 log::warn!("wishlist: listing {}: {e}", offer.title);
-                self.wish_next_candidate(id);
+                self.note_failed_offer(&item, &offer, None);
+                if self.streaming.wish.confirmed_fetch.remove(&id) {
+                    self.confirmed_fetch_failed(id, &offer);
+                } else {
+                    self.wish_next_candidate(id);
+                }
                 return;
             }
         };
@@ -749,9 +801,14 @@ impl Worker {
         else {
             log::info!("wishlist: {} has no file of {:?}", offer.title, want.title.as_ref().or(want.album.as_ref()));
             self.note_miss(&item, &offer, Some(meta.info_hash.as_str()));
-            self.wish_next_candidate(id);
+            if self.streaming.wish.confirmed_fetch.remove(&id) {
+                self.confirmed_fetch_failed(id, &offer);
+            } else {
+                self.wish_next_candidate(id);
+            }
             return;
         };
+        self.streaming.wish.confirmed_fetch.remove(&id);
         let size: u64 = files.iter().filter(|(i, ..)| picked.contains(i)).map(|(.., s)| s).sum();
         let seeders = candidate_of(&offer).and_then(|c| c.seeders).unwrap_or(0);
         let note = StoredLine::TorrentFound {
@@ -819,6 +876,78 @@ impl Worker {
     fn missed_before(&self, item: &WishlistItem, offer: &Offer) -> bool {
         offer.source == SourceKey::Torrents
             && Self::miss_keys(item, offer, None).iter().any(|k| self.lib.cache_get(k).ok().flatten().is_some())
+    }
+
+    fn failed_offer_cache_key(item: &WishlistItem, key: &str) -> Option<String> {
+        Self::miss_target(item).map(|t| format!("{FAILED_OFFER_KEY}:{t}:{key}"))
+    }
+
+    fn soulseek_peer_fail_key(item: &WishlistItem, provider: &str) -> Option<String> {
+        let p = provider.trim().to_ascii_lowercase();
+        (!p.is_empty()).then(|| Self::miss_target(item).map(|t| format!("{FAILED_OFFER_KEY}:{t}:slsk-peer:{p}"))).flatten()
+    }
+
+    /// Remembers that `key` (`offer_key`) failed or did not improve `item`, so
+    /// future searches skip it until [`FAILED_OFFER_TTL_MS`] passes.
+    pub(super) fn note_failed_offer_key(&self, item: &WishlistItem, key: &str) {
+        if let Some(cache_key) = Self::failed_offer_cache_key(item, key)
+            && let Err(e) = self.lib.cache_put(&cache_key, Self::now(), "1")
+        {
+            log::warn!("wishlist: a failed offer is not kept: {e}");
+        }
+    }
+
+    /// Remembers that `offer` failed to download for `item` (and for a
+    /// Soulseek peer rejection like `Banned` / `Too many megabytes`, that peer
+    /// for this item too).
+    fn note_failed_offer(&self, item: &WishlistItem, offer: &Offer, err: Option<&SourceError>) {
+        self.note_failed_offer_key(item, &offer_key(offer));
+        if err.is_some_and(|e| is_soulseek_peer_denial(offer.source, e))
+            && let Some(peer_key) = Self::soulseek_peer_fail_key(item, &offer.provider)
+            && let Err(e) = self.lib.cache_put(&peer_key, Self::now(), "1")
+        {
+            log::warn!("wishlist: a denied Soulseek peer is not kept: {e}");
+        }
+    }
+
+    /// Whether `offer` failed recently for `item` and should be skipped.
+    fn offer_failed_before(&self, item: &WishlistItem, offer: &Offer, now: i64) -> bool {
+        if let Some(key) = Self::failed_offer_cache_key(item, &offer_key(offer))
+            && let Some((at, _)) = self.lib.cache_get(&key).ok().flatten()
+            && now.saturating_sub(at) < FAILED_OFFER_TTL_MS
+        {
+            return true;
+        }
+        if offer.source == SourceKey::Soulseek
+            && let Some(peer_key) = Self::soulseek_peer_fail_key(item, &offer.provider)
+            && let Some((at, _)) = self.lib.cache_get(&peer_key).ok().flatten()
+            && now.saturating_sub(at) < SOULSEEK_PEER_FAIL_TTL_MS
+        {
+            return true;
+        }
+        false
+    }
+
+    /// A download the user explicitly confirmed in «Подтверди» failed: notify
+    /// clearly, clear pending retry state, and settle the item as not found /
+    /// scheduled later so it never loops straight back into «Подтверди».
+    fn confirmed_fetch_failed(&mut self, id: WishlistId, offer: &Offer) {
+        let from = if offer.provider.is_empty() {
+            offer.source.display_name().to_owned()
+        } else {
+            offer.provider.clone()
+        };
+        let title = self.item_title(id);
+        let msg = nikgob_core::i18n::ErrorStrings::confirm_download_failed_in(self.locale(), &title, &from);
+        let w = &mut self.streaming.wish;
+        w.cands.remove(&id);
+        w.doubtful.remove(&id);
+        w.turned.remove(&id);
+        w.from.remove(&id);
+        w.offer_keys.remove(&id);
+        self.toast_err(msg.clone(), None);
+        self.no_torrent(id, false);
+        self.wish_line(id, title, String::new(), Some(msg));
     }
 
     /// A torrent's list (path, size) for an item that looks for a better

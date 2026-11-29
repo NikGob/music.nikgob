@@ -48,6 +48,7 @@ pub struct MobileApp<H: PlatformHooks = NoopHooks> {
     last_keep_screen: Option<bool>,
     last_can_back: Option<bool>,
     was_foreground: bool,
+    clear_hover_next: bool,
     clear: [f32; 4],
 }
 
@@ -64,6 +65,7 @@ impl<H: PlatformHooks> MobileApp<H> {
             last_keep_screen: None,
             last_can_back: None,
             was_foreground: true,
+            clear_hover_next: false,
             clear: nikgob_md3e::ColorScheme::baseline(true)
                 .surface
                 .to_normalized_gamma_f32(),
@@ -101,11 +103,42 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // Keep the glyph atlas within mobile GLES texture limits.
         raw_input.max_texture_side = Some(raw_input.max_texture_side.unwrap_or(4096).min(4096));
+        let has_active_pointer = raw_input.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::PointerMoved(_)
+                    | egui::Event::Touch {
+                        phase: egui::TouchPhase::Start | egui::TouchPhase::Move,
+                        ..
+                    }
+            )
+        });
+        if self.clear_hover_next && !has_active_pointer {
+            raw_input.events.push(egui::Event::PointerGone);
+            self.clear_hover_next = false;
+        }
+        let released = raw_input.events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::PointerButton { pressed: false, .. }
+                    | egui::Event::Touch {
+                        phase: egui::TouchPhase::End | egui::TouchPhase::Cancel,
+                        ..
+                    }
+            )
+        });
+        if released {
+            self.clear_hover_next = true;
+        } else if has_active_pointer {
+            self.clear_hover_next = false;
+        }
         let fg = self.host.bridge.is_foreground();
         if !fg && self.was_foreground {
             // System gesture / Recents / focus loss: release any in-flight pointer
             // state cleanly so drags and sheets never stay frozen mid-air.
             raw_input.events.push(egui::Event::PointerGone);
+            self.clear_hover_next = false;
         }
         self.was_foreground = fg;
     }
@@ -127,6 +160,7 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
             bass,
             bands,
             reduced_motion: ev.reduced_motion,
+            desktop_mouse: false,
         };
 
         let (frame_out, clip_text) = {

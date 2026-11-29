@@ -296,6 +296,9 @@ pub(crate) fn unpack_duck(word: u64) -> (f32, Duration) {
     (gain, Duration::from_micros(u64::from(us)))
 }
 
+/// Maximum allowed player volume slider value (200% boost).
+pub const MAX_VOLUME: f32 = 2.0;
+
 /// Perceptual volume curve: slider position 0..1 to linear gain.
 pub(crate) fn volume_curve(v: f32) -> f32 {
     let v = if v.is_finite() {
@@ -304,6 +307,22 @@ pub(crate) fn volume_curve(v: f32) -> f32 {
         1.0
     };
     v * v * v
+}
+
+/// Player volume curve supporting optional boost above 100% up to [`MAX_VOLUME`]:
+/// 0..=1 follows the cubic perceptual curve (`v^3`), while 1..=2 smoothly boosts
+/// up to +12 dB (4x linear gain, tamed by the renderer's soft limiter).
+pub(crate) fn player_volume_gain(v: f32) -> f32 {
+    let v = if v.is_finite() {
+        v.clamp(0.0, MAX_VOLUME)
+    } else {
+        1.0
+    };
+    if v <= 1.0 {
+        v * v * v
+    } else {
+        2.0_f32.powf((v - 1.0) * 2.0)
+    }
 }
 
 /// Nanoseconds for a number of frames at `rate`.
@@ -352,6 +371,17 @@ mod tests {
         assert!((volume_curve(0.5) - 0.125).abs() < 1e-6);
         assert_eq!(volume_curve(2.0), 1.0);
         assert_eq!(volume_curve(f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn player_volume_gain_boosts_smoothly_up_to_200_percent() {
+        assert_eq!(player_volume_gain(0.0), 0.0);
+        assert!((player_volume_gain(0.5) - 0.125).abs() < 1e-6);
+        assert!((player_volume_gain(1.0) - 1.0).abs() < 1e-6);
+        assert!((player_volume_gain(1.5) - 2.0).abs() < 1e-5);
+        assert!((player_volume_gain(2.0) - 4.0).abs() < 1e-5);
+        assert!((player_volume_gain(3.0) - 4.0).abs() < 1e-5);
+        assert_eq!(player_volume_gain(f32::NAN), 1.0);
     }
 
     #[test]

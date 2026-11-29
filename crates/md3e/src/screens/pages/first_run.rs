@@ -104,8 +104,9 @@ pub(crate) struct State {
     history: bool,
     /// Spotify's steps to its own key are open.
     spotify_steps: bool,
-    /// The folder picked on «Подключи» (its name).
+    /// The folder picked on «Подключи» (its display name and path).
     folder: Option<String>,
+    folder_path: Option<std::path::PathBuf>,
     /// «Как к тебе обращаться» as typed.
     name: String,
     /// It was closed: hidden until the prefs say so too.
@@ -166,8 +167,9 @@ pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageS
         if st.since.is_none() {
             st.since = Some(now);
         }
-        if let Some(path) = ctx.data_mut(|d| d.remove_temp::<String>(folder_key())) {
-            st.folder = Some(path);
+        if let Some((name, path)) = ctx.data_mut(|d| d.remove_temp::<(String, std::path::PathBuf)>(folder_key())) {
+            st.folder = Some(name);
+            st.folder_path = Some(path);
         }
         if !Step::path(&st.choices).contains(&st.step) {
             st.step = Step::Sources;
@@ -559,7 +561,7 @@ fn connect_card(ui: &mut Ui, src: Source, state: &ViewState, pages: &mut PageSta
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
             match src.service() {
                 Some(service) => service_card(ui, service, state, pages, out),
-                None => folder_card(ui, pages, out),
+                None => folder_card(ui, &state.prefs, pages, out),
             }
         });
 }
@@ -737,19 +739,56 @@ fn account_parts(ui: &mut Ui, a: &AccountView, out: &mut Vec<Command>) {
     }
 }
 
-fn folder_card(ui: &mut Ui, pages: &mut PageState, out: &mut Vec<Command>) {
+fn same_folder_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Whether `path` picked in the first-run folder card should trigger an
+/// import: rejects empty paths, duplicate re-selection of the same folder,
+/// and the player's own managed library / masters folder itself (picking a
+/// parent folder like `Music/` is allowed because the scanner excludes the
+/// managed `music.nikgob/` subdirectories automatically).
+fn accept_folder(path: &std::path::Path, prefs: &Prefs, previous: Option<&std::path::Path>) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    if previous.is_some_and(|p| same_folder_path(path, p)) {
+        return false;
+    }
+    if same_folder_path(path, &prefs.library_dir) || same_folder_path(path, &prefs.masters_dir) {
+        return false;
+    }
+    true
+}
+
+fn folder_card(ui: &mut Ui, prefs: &Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
     let f = i18n::first_run();
     let picked = pages.first_run.folder.clone();
+    let previous = pages.first_run.folder_path.clone();
     card_head(ui, Art::Icon(Icon::Folder), Source::Folder.label(), |ui| {
         let text = if picked.is_some() { f.other_folder } else { f.pick_folder };
         let style = if picked.is_some() { Style::Text } else { Style::Tonal };
         if ui.add(Button::new(text).style(style).id_salt("first-run-folder")).clicked() {
             let ctx = ui.ctx().clone();
+            let prefs = prefs.clone();
             super::dialogs::folder(
                 |d| d.set_title(f.music_folder_title),
                 move |path| {
+                    if !accept_folder(&path, &prefs, previous.as_deref()) {
+                        return Command::ImportFiles(Vec::new());
+                    }
                     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                    ctx.data_mut(|d| d.insert_temp(folder_key(), name));
+                    ctx.data_mut(|d| d.insert_temp(folder_key(), (name, path.clone())));
                     ctx.request_repaint();
                     Command::ImportFolder(path)
                 },
@@ -787,7 +826,8 @@ fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>)
             ui.painter().rect_filled(card, radius, s.surface_container_high);
             // The picked look and the one under the pointer play; the rest
             // stand half sung.
-            let moving = (picked || resp.hovered()) && !theme.reduced_motion;
+            let hovered = !crate::suppress_hover(&ctx) && resp.hovered();
+            let moving = (picked || hovered) && !theme.reduced_motion;
             // At the largest text size the sample has room for.
             let shown = Prefs { lyrics_scale: 1.4, ..Area::Lyrics.with(&state.prefs, i) };
             let mut tui = ui.new_child(UiBuilder::new().max_rect(card).id_salt(("first-run-lyrics-ui", i)));
@@ -795,7 +835,7 @@ fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>)
             crate::screens::lyrics::preview_at(&tui, card, &shown, (!moving).then_some(1.25));
             let layer = if resp.is_pointer_button_down_on() {
                 0.10
-            } else if resp.hovered() {
+            } else if hovered {
                 0.08
             } else {
                 0.0
@@ -924,7 +964,7 @@ fn history(ui: &mut Ui, pages: &mut PageState, out: &mut Vec<Command>) {
                     }
                     if ui.add(Button::new(f.archive_btn).icon(Icon::UploadFile).style(Style::Tonal).size(Size::S).id_salt("first-run-import-zip")).clicked() {
                         super::dialogs::file(
-                            |d| d.set_title(st_tabs.import_zip_title).add_filter(st_tabs.archive_filter, &["zip"]),
+                            |d| d.set_title(st_tabs.import_zip_title).add_filter(st_tabs.archive_filter, &["zip", "json", "html", "csv"]),
                             Command::ImportExportFiles,
                             out,
                         );
@@ -1029,5 +1069,21 @@ mod tests {
         assert_eq!(Step::path(&picks(&[Source::YouTube])), [Step::Sources, Step::Keep, Step::Connect, Step::Lyrics, Step::More]);
         assert_eq!(Step::path(&picks(&[Source::Folder])), [Step::Sources, Step::Connect, Step::Lyrics, Step::More], "a folder keeps files");
         assert_eq!(Step::path(&picks(&[Source::LocalOnly])), [Step::Sources, Step::Lyrics, Step::More]);
+    }
+
+    #[test]
+    fn folder_picker_guards_empty_duplicate_and_managed_library_paths() {
+        let mut prefs = Prefs::default();
+        prefs.library_dir = std::path::PathBuf::from("/Users/alice/Music/music.nikgob/Music");
+        prefs.masters_dir = std::path::PathBuf::from("/Users/alice/Music/music.nikgob/Music/.musiclib/masters");
+
+        assert!(!accept_folder(std::path::Path::new(""), &prefs, None));
+        assert!(!accept_folder(&prefs.library_dir, &prefs, None));
+        assert!(!accept_folder(&prefs.masters_dir, &prefs, None));
+
+        let picked = std::path::Path::new("/Users/alice/Music");
+        assert!(accept_folder(picked, &prefs, None), "parent Music folder is allowed");
+        assert!(!accept_folder(picked, &prefs, Some(picked)), "re-picking the exact same folder is ignored");
+        assert!(accept_folder(std::path::Path::new("/Users/alice/Albums"), &prefs, Some(picked)));
     }
 }

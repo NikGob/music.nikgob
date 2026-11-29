@@ -43,11 +43,14 @@ struct SidecarScore {
     /// Every track of an image (a single-file rip of a disc).
     #[serde(default)]
     track_ids: Vec<TrackId>,
+    #[serde(default)]
+    file_hash: String,
     quality_score: i32,
 }
 
-fn master_scores(cfg: &ImportConfig) -> HashMap<TrackId, i32> {
-    let mut out: HashMap<TrackId, i32> = HashMap::new();
+fn master_scores(cfg: &ImportConfig) -> (HashMap<TrackId, i32>, HashMap<String, i32>) {
+    let mut by_track: HashMap<TrackId, i32> = HashMap::new();
+    let mut by_hash: HashMap<String, i32> = HashMap::new();
     let default_dir = cfg.musiclib_dir().join("masters");
     let configured_dir = cfg.masters_dir();
     let dirs = if configured_dir == default_dir {
@@ -66,21 +69,28 @@ fn master_scores(cfg: &ImportConfig) -> HashMap<TrackId, i32> {
                 && let Ok(s) = serde_json::from_slice::<SidecarScore>(&bytes)
             {
                 for t in std::iter::once(s.track_id).chain(s.track_ids) {
-                    out.entry(t)
+                    by_track
+                        .entry(t)
+                        .and_modify(|q| *q = (*q).max(s.quality_score))
+                        .or_insert(s.quality_score);
+                }
+                if !s.file_hash.is_empty() {
+                    by_hash
+                        .entry(s.file_hash)
                         .and_modify(|q| *q = (*q).max(s.quality_score))
                         .or_insert(s.quality_score);
                 }
             }
         }
     }
-    out
+    (by_track, by_hash)
 }
 
 /// Walks `cfg.library_dir` and recreates artist, release, track and source rows.
 pub fn rebuild_from_files(library: &Library, cfg: &ImportConfig) -> Result<RebuildReport> {
     let (files, _) = fsutil::scan(std::slice::from_ref(&cfg.library_dir));
     let masters_dir = cfg.masters_dir();
-    let masters = master_scores(cfg);
+    let (masters, masters_by_hash) = master_scores(cfg);
     let mut store = Store::new(library.clone());
     let mut report = RebuildReport::default();
     for path in files {
@@ -146,15 +156,24 @@ pub fn rebuild_from_files(library: &Library, cfg: &ImportConfig) -> Result<Rebui
         source.bitrate = info.bitrate_kbps;
         source.sample_rate = info.sample_rate;
         source.bit_depth = info.bit_depth;
-        source.quality_score = masters.get(&track.id).copied().unwrap_or_else(|| {
-            quality_score(
-                &info.codec,
-                info.bitrate_kbps,
-                info.sample_rate,
-                info.bit_depth,
-                false,
-            )
-        });
+        source.quality_score = masters
+            .get(&track.id)
+            .copied()
+            .or_else(|| {
+                tags.master_hash
+                    .as_deref()
+                    .and_then(|h| masters_by_hash.get(h).copied())
+            })
+            .or(tags.master_score)
+            .unwrap_or_else(|| {
+                quality_score(
+                    &info.codec,
+                    info.bitrate_kbps,
+                    info.sample_rate,
+                    info.bit_depth,
+                    false,
+                )
+            });
         source.file_hash = fsutil::hash_file(&path).ok();
         source.size_bytes = fsutil::file_size(&path).ok();
         library.add_source(&source)?;

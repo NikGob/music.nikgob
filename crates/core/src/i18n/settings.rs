@@ -32,7 +32,7 @@ pub static RU: SettingsStrings = SettingsStrings {
     tab_look: "Вид",
     tab_services: "Сервисы",
     tab_downloads: "Загрузки",
-    tab_net: "Межсеть",
+    tab_net: "Mesh-сеть",
     tab_system: "Система",
     level_simple: "Просто",
     level_deep: "Подробно",
@@ -161,6 +161,8 @@ pub struct SettingsChoices {
     pub preset_load: [ChoiceText; 3],
     pub theme: [ChoiceText; 3],
     pub contrast: [ChoiceText; 3],
+    pub design_style: [ChoiceText; 3],
+    pub glass_variant: [ChoiceText; 3],
     pub scheme: [ChoiceText; 7],
     pub np_volume: [ChoiceText; 3],
     pub cover_shape: [ChoiceText; 3],
@@ -205,6 +207,8 @@ pub struct SettingsChoices {
     pub fake_flac: [ChoiceText; 4],
     pub list_shuffle: [ChoiceText; 3],
     pub opus_bitrate: [ChoiceText; 4],
+    pub normalization_mode: [ChoiceText; 3],
+    pub volume_boost: [ChoiceText; 3],
 }
 
 pub static CHOICES_RU: SettingsChoices = SettingsChoices {
@@ -247,6 +251,16 @@ pub static CHOICES_RU: SettingsChoices = SettingsChoices {
         ch("Обычный", "Стандартные мягкие цвета."),
         ch("Средний", "Текст и края кнопок заметнее."),
         ch("Высокий", "Самый чёткий текст, цвета жёстче."),
+    ],
+    design_style: [
+        ch("Material 3", "Плотные цветные панели Material 3 Expressive."),
+        ch("Морское стекло", "Очень ранняя бета — не использовать. Привычная раскладка, плавающие панели из стекла в тон обложки."),
+        ch("Liquid Glass", "Очень ранняя бета — не использовать. Как у Apple: бесцветное стекло, сайдбар, лёгкая верхняя панель и тонкий плеер."),
+    ],
+    glass_variant: [
+        ch("Обычное", "Матовое стекло: фон под ним размыт, текст читается всегда."),
+        ch("Прозрачное", "Почти прозрачное, для ярких обложек. Над светлым фоном слегка темнеет."),
+        ch("Тонированное", "Плотнее и контрастнее. В «Морском стекле» — в цвете обложки."),
     ],
     scheme: [
         ch("Обычная", "Привычные цвета из обложки, как в Material You."),
@@ -476,6 +490,16 @@ pub static CHOICES_RU: SettingsChoices = SettingsChoices {
         ch("192", "Звук с запасом для хороших наушников."),
         ch("256", "Лучший звук; файлы вдвое больше, чем при 128."),
     ],
+    normalization_mode: [
+        ch("Авто", "Альбомная громкость при прослушивании альбома по порядку, потрековая в миксах, плейлистах и при перемешивании."),
+        ch("По трекам", "Выравнивает каждый трек отдельно — удобно для плейлистов и миксов."),
+        ch("По альбомам", "Сохраняет динамику внутри альбома, если у файлов есть альбомный тег громкости."),
+    ],
+    volume_boost: [
+        ch("100%", "Обычная громкость без усиления."),
+        ch("До 150%", "Усиление до +6 дБ с мягким лимитером. Требует подтверждения."),
+        ch("До 200%", "Сильное усиление до +12 дБ с мягким лимитером. Требует подтверждения."),
+    ],
 };
 
 pub static CHOICES_EN: SettingsChoices = SettingsChoices {
@@ -518,6 +542,16 @@ pub static CHOICES_EN: SettingsChoices = SettingsChoices {
         ch("Standard", "The usual soft colors."),
         ch("Medium", "Text and button edges stand out more."),
         ch("High", "The sharpest text, harsher colors."),
+    ],
+    design_style: [
+        ch("Material 3", "Solid, colorful Material 3 Expressive panels."),
+        ch("Sea Glass", "Very early beta — do not use. The familiar layout, with floating panels of glass tinted by the cover."),
+        ch("Liquid Glass", "Very early beta — do not use. Apple's look: colorless glass, a sidebar, a light top bar and a slim player."),
+    ],
+    glass_variant: [
+        ch("Regular", "Frosted glass: the background is blurred and text always stays readable."),
+        ch("Clear", "Nearly transparent, for vivid covers. It darkens slightly over bright content."),
+        ch("Tinted", "Denser, with more contrast. In Sea Glass, in the cover's color."),
     ],
     scheme: [
         ch("Standard", "The familiar colors from the cover, as in Material You."),
@@ -747,6 +781,16 @@ pub static CHOICES_EN: SettingsChoices = SettingsChoices {
         ch("192", "Higher-quality sound for good headphones."),
         ch("256", "Best sound quality. Files are twice the size of 128."),
     ],
+    normalization_mode: [
+        ch("Auto", "Uses album loudness when playing an album in order, and per-track loudness in mixes, playlists and shuffle."),
+        ch("Per track", "Levels every track independently — best for playlists and mixes."),
+        ch("Per album", "Preserves dynamics across an album whenever album gain tags are present."),
+    ],
+    volume_boost: [
+        ch("100%", "Standard volume range without boost."),
+        ch("Up to 150%", "Boost up to +6 dB with a soft limiter. Requires confirmation."),
+        ch("Up to 200%", "Strong boost up to +12 dB with a soft limiter. Requires confirmation."),
+    ],
 };
 
 locale_table! {
@@ -765,8 +809,12 @@ locale_table! {
 pub struct SettingsRowLabels {
     pub theme: &'static str,
     pub contrast: &'static str,
+    pub design_style: &'static str,
+    pub glass_variant: &'static str,
+    pub reduce_transparency: &'static str,
     pub scheme: &'static str,
     pub progress_wave: &'static str,
+    pub show_bitrate: &'static str,
     pub np_volume: &'static str,
     pub np_volume_hold: &'static str,
     pub cover_shape: &'static str,
@@ -961,13 +1009,26 @@ pub struct SettingsRowLabels {
     pub preset_sources: &'static str,
     pub preset_seeding: &'static str,
     pub preset_load: &'static str,
+    pub normalization_mode: &'static str,
+    pub volume_boost: &'static str,
+    pub discord_rpc: &'static str,
+    pub scrobble_listenbrainz: &'static str,
+    pub scrobble_lastfm: &'static str,
+    pub lastfm_secret: &'static str,
+    pub lastfm_auth: &'static str,
+    pub protocol_nikgob: &'static str,
+    pub protocol_spotify: &'static str,
 }
 
 pub static ROW_LABELS_RU: SettingsRowLabels = SettingsRowLabels {
     theme: "Тема",
     contrast: "Контраст",
+    design_style: "Стиль интерфейса",
+    glass_variant: "Стекло",
+    reduce_transparency: "Снизить прозрачность",
     scheme: "Схема цвета",
     progress_wave: "Волна на полосе прогресса",
+    show_bitrate: "Показывать битрейт",
     np_volume: "Громкость на экране трека",
     np_volume_hold: "Плашка громкости",
     cover_shape: "Форма обложки",
@@ -1162,13 +1223,26 @@ pub static ROW_LABELS_RU: SettingsRowLabels = SettingsRowLabels {
     preset_sources: "Откуда качать",
     preset_seeding: "Раздача",
     preset_load: "Нагрузка",
+    normalization_mode: "Режим нормализации",
+    volume_boost: "Усиление громкости",
+    discord_rpc: "Статус в Discord",
+    scrobble_listenbrainz: "Скробблинг в ListenBrainz",
+    scrobble_lastfm: "Скробблинг в Last.fm",
+    lastfm_secret: "Секрет Last.fm",
+    lastfm_auth: "Аккаунт Last.fm",
+    protocol_nikgob: "Ссылки music.nikgob",
+    protocol_spotify: "Перехватывать ссылки Spotify",
 };
 
 pub static ROW_LABELS_EN: SettingsRowLabels = SettingsRowLabels {
     theme: "Theme",
     contrast: "Contrast",
+    design_style: "Interface style",
+    glass_variant: "Glass",
+    reduce_transparency: "Reduce transparency",
     scheme: "Color scheme",
     progress_wave: "Wave on the progress bar",
+    show_bitrate: "Show bitrate",
     np_volume: "Volume on the track screen",
     np_volume_hold: "Volume pop-up",
     cover_shape: "Cover shape",
@@ -1363,6 +1437,15 @@ pub static ROW_LABELS_EN: SettingsRowLabels = SettingsRowLabels {
     preset_sources: "Download sources",
     preset_seeding: "Seeding",
     preset_load: "Performance",
+    normalization_mode: "Normalization mode",
+    volume_boost: "Volume boost",
+    discord_rpc: "Discord Rich Presence",
+    scrobble_listenbrainz: "ListenBrainz scrobbling",
+    scrobble_lastfm: "Last.fm scrobbling",
+    lastfm_secret: "Last.fm secret",
+    lastfm_auth: "Last.fm account",
+    protocol_nikgob: "music.nikgob links",
+    protocol_spotify: "Open Spotify links",
 };
 
 locale_table! {
@@ -1377,8 +1460,12 @@ locale_table! {
 pub struct SettingsRowHelp {
     pub theme: &'static str,
     pub contrast: &'static str,
+    pub design_style: &'static str,
+    pub glass_variant: &'static str,
+    pub reduce_transparency: &'static str,
     pub scheme: &'static str,
     pub progress_wave: &'static str,
+    pub show_bitrate: &'static str,
     pub np_volume: &'static str,
     pub np_volume_hold: &'static str,
     pub cover_shape: &'static str,
@@ -1600,13 +1687,26 @@ pub struct SettingsRowHelp {
     pub library_as_taste: &'static str,
     pub lastfm_key: &'static str,
     pub listenbrainz_token: &'static str,
+    pub normalization_mode: &'static str,
+    pub volume_boost: &'static str,
+    pub discord_rpc: &'static str,
+    pub scrobble_listenbrainz: &'static str,
+    pub scrobble_lastfm: &'static str,
+    pub lastfm_secret: &'static str,
+    pub lastfm_auth: &'static str,
+    pub protocol_nikgob: &'static str,
+    pub protocol_spotify: &'static str,
 }
 
 pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     theme: "Светлый или тёмный фон приложения.",
     contrast: "Насколько текст и кнопки выделяются на фоне. Выше — читать легче, но цвета резче.",
+    design_style: "Как выглядят плавающие панели: плеер, навигация, поиск, меню и диалоги. «Морское стекло» и «Liquid Glass» — очень ранняя бета, не использовать.",
+    glass_variant: "Насколько прозрачно стекло плавающих панелей.",
+    reduce_transparency: "Стеклянные панели становятся непрозрачными, сквозь них ничего не видно.",
     scheme: "Приложение окрашивается в цвета обложки играющего трека. Здесь выбирается, насколько ярко.",
     progress_wave: "Пока играет музыка, полоска прогресса трека бежит волной. Выключи — будет ровной линией.",
+    show_bitrate: "Показывать битрейт рядом с кодеком в плеере (например, «Opus ~160 кбит/с» вместо «Opus»).",
     np_volume: "Как менять громкость на экране трека: ползунок, всплывающая плашка или только кнопка.",
     np_volume_hold: "Сколько плашка громкости остаётся на экране после того, как ты перестал крутить колесо или двигать ползунок.",
     cover_shape: "Обложка на экране трека может быть квадратной или вырезанной красивой фигурой.",
@@ -1651,7 +1751,7 @@ pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     lyrics_lift: "В караоке спетые слова мягко приподнимаются над строкой, пока подсветка проходит по ним. 0 % — строка стоит ровно.",
     lyrics_gap: "Когда в песне долго нет слов, между строками крутится кружок ожидания. Здесь выбирается его вид.",
     lyrics_gap_waves: "Сколько волн на кружке ожидания. Больше — волны мельче и чаще.",
-    lyrics_gap_height: "Насколько высокие волны на кружке ожидания.",
+    lyrics_gap_height: "Насколько высокие волны на кружке ожидания. Количество гребней подбирается автоматически под размер и высоту.",
     lyrics_gap_size: "Насколько большой кружок ожидания между строками.",
     lyrics_countdown: "За три секунды до новой строки кружок ожидания сменяется отсчётом 3, 2, 1.",
     lyrics_unit: "Что подсвечивается по очереди в любой анимации: каждая буква, каждый слог или каждое слово целиком. Слова через дефис подсвечиваются по частям.",
@@ -1788,7 +1888,7 @@ pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     import_saved_songs: "Песни, сохранённые в медиатеке YouTube Music (в Takeout — файл «music library songs»), учат рекомендации, что тебе нравится: без лайков, без загрузок, в «Библиотеке» и «Любимых» их не будет. Выключи — этот файл при импорте пропускается.",
     radio_new_share: "Радио по треку или исполнителю и бесконечные миксы (настроения, «Твои миксы», «Новое для тебя») подмешивают музыку, которой у тебя ещё нет: похожее из YouTube Music и Deezer. Здесь — сколько. «Твой микс» на главной собирается только из твоего. Пока включено «Только из скачанного», не действует: нового нет нигде.",
     autoplay: "Когда в очереди играет последний трек, она не кончается: следом сами добавляются похожие треки, как в радио по этому треку, и дальше дописываются по мере игры. Повтор не мешает: при включённом повторе очередь просто начинается заново. Откуда берутся треки — как у радио: только скачанное, вся библиотека или с новым из сервисов (это же переключается прямо в очереди).",
-    autoplay_world: "Если в очереди был альбом, после него автовоспроизведение сначала играет следующие треки его мира по порядку альбомов — саундтрека франшизы или дискографии исполнителя, что ещё не слышал, — и только когда мир кончится, похожее, как радио. Выключи — сразу похожее.",
+    autoplay_world: "Если в очереди был альбом саундтрека, после него автовоспроизведение сначала играет следующие треки этой франшизы по порядку альбомов, что ещё не слышал, — и только когда саундтрек кончится, включает похожее радио. Выключи — сразу похожее.",
     search_play: "Что играет после трека, включённого из результатов поиска. Найденные альбом, плейлист и исполнитель играют своим списком в любом случае.",
     radio_source: "Откуда радио, бесконечные миксы и автовоспроизведение берут треки.",
     mixes_downloaded_only: "Всё, что подбирается для тебя — «Твой микс», дейлист, плитки главной, настроения, «Твои миксы», миксы исполнителей и радио, — берёт только треки, у которых есть файл: ни стримов, ни новой музыки из сервисов. Плитки, которым не хватило таких треков, пропадают, «Ещё не скачано» не показывается. Главная пересобирается сразу. «Новое для тебя» остаётся: это отдельная полка новинок.",
@@ -1828,13 +1928,26 @@ pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     library_as_taste: "Пока истории мало, вкус берётся из самой библиотеки: профили и миксы есть с первого запуска, а треки, вокруг которых собрана коллекция, стоят выше. Чем больше ты слушаешь, тем меньше это значит.",
     lastfm_key: "Свой бесплатный ключ Last.fm API: с ним похожие треки и исполнители спрашиваются и у Last.fm. Хранится в settings.toml. Пусто — Last.fm не спрашивается.",
     listenbrainz_token: "Свой бесплатный токен ListenBrainz (listenbrainz.org → Settings → User token): с ним популярность треков исполнителя спрашивается и у ListenBrainz. Хранится в settings.toml. Пусто — популярность берётся из топа Deezer и, с ключом, Last.fm.",
+    normalization_mode: "Альбомная нормализация сохраняет тихие интро и перепады громкости внутри альбома. В режиме «Авто» она включается, когда альбом играет по порядку, а в плейлистах и перемешивании используется потрековая.",
+    volume_boost: "Позволяет выкрутить ползунок громкости выше 100% (до 150% или 200%) для тихих записей. Мягкий лимитер защищает от резкого клиппинга, но слишком высокая громкость может повредить слух или динамики.",
+    discord_rpc: "Показывает в профиле Discord трек, исполнителя, обложку и оставшееся время (статус «Слушает»). Гостевой режим не отображается. Работает локально без лишних процессов.",
+    scrobble_listenbrainz: "Отправляет «Сейчас играет» и прослушанные треки в твой профиль ListenBrainz (после половины трека или 4 минут). Нужен токен ListenBrainz; при потере сети прослушивания сохраняются и уходят позже.",
+    scrobble_lastfm: "Отправляет «Сейчас играет» и прослушанные треки в Last.fm. Нужны API-ключ, Shared Secret и вход в аккаунт Last.fm; при потере сети скробблы сохраняются и отправляются позже.",
+    lastfm_secret: "Shared Secret твоего приложения Last.fm (last.fm/api/account/create) — нужен для подписи запросов авторизации и скробблинга. Хранится только в settings.toml.",
+    lastfm_auth: "Одноразовый вход через браузер, чтобы плеер получил ключ сессии Last.fm и мог отправлять скробблы. Пароль вводится только на сайте Last.fm.",
+    protocol_nikgob: "Регистрирует music.nikgob как обработчик ссылок nikgob:// — ссылки с кнопки «Поделиться» будут сразу открываться в плеере.",
+    protocol_spotify: "Регистрирует music.nikgob для ссылок spotify: (треки, альбомы, плейлисты, исполнители). Предыдущий обработчик сохраняется и возвращается, если выключить переключатель.",
 };
 
 pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     theme: "A light or dark app background.",
     contrast: "How clearly text and buttons stand out. Higher contrast is easier to read, with stronger colors.",
+    design_style: "How the floating panels look: the player, navigation, search, menus and dialogs. Sea Glass and Liquid Glass are a very early beta — do not use.",
+    glass_variant: "How transparent the floating panels' glass is.",
+    reduce_transparency: "Glass panels turn opaque, so nothing shows through them.",
     scheme: "Uses colors from the current track's cover. Choose how vivid they are.",
     progress_wave: "Animates the progress bar as a wave during playback. Turn off for a straight line.",
+    show_bitrate: "Show the bitrate beside the codec in the player (for example, “Opus ~160 kbps” instead of “Opus”).",
     np_volume: "How to adjust volume on the track screen: a slider, a pop-up or just the button.",
     np_volume_hold: "How long the volume pop-up stays visible after you stop scrolling or moving the slider.",
     cover_shape: "Show the cover as a square or crop it to a shape on the track screen.",
@@ -1879,7 +1992,7 @@ pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     lyrics_lift: "In Karaoke, sung words float gently above the line while the highlight passes over them. At 0% the line stays flat.",
     lyrics_gap: "A small circle spins between lines during long instrumental sections. Choose its style here.",
     lyrics_gap_waves: "The number of waves on the waiting circle. More waves make them smaller and closer together.",
-    lyrics_gap_height: "The height of the waves on the waiting circle.",
+    lyrics_gap_height: "The height of the waves on the waiting circle. Crest count adjusts automatically for balanced proportions.",
     lyrics_gap_size: "The size of the waiting circle between lines.",
     lyrics_countdown: "Replaces the waiting circle with a 3, 2, 1 countdown three seconds before the next line.",
     lyrics_unit: "What the highlight steps through in any animation: each letter, each syllable or each whole word. Hyphenated words light up part by part.",
@@ -2016,7 +2129,7 @@ pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     import_saved_songs: "Songs saved in the YouTube Music library (the “music library songs” file in Takeout) teach the recommendations what you like: no likes, no downloads — they show up neither in “Library” nor in “Liked Songs”. Turn it off and the file is skipped on import.",
     radio_new_share: "How much new music to include in track and artist radio and endless mixes, including moods, “Your mixes” and “New for you”. Similar tracks come from YouTube Music and Deezer. “Your Mix” on Home uses only your music. Has no effect while “Downloaded only” is on.",
     autoplay: "Adds similar tracks when the queue reaches its last song and keeps adding as you listen. If repeat is on, the queue starts over instead. Uses the same sources as radio: downloaded tracks, your library, or your music plus new tracks from services. You can also switch sources in the queue.",
-    autoplay_world: "After an album, autoplay first continues with unplayed tracks from its world in album order, such as a franchise soundtrack or artist discography. Once those run out, similar tracks follow. Turn off to go straight to similar tracks.",
+    autoplay_world: "After a soundtrack album, autoplay first continues with unplayed tracks from its franchise in album order. Once those run out, similar tracks follow. Turn off to go straight to similar tracks.",
     search_play: "What plays after a track started from search results. A found album, playlist or artist always plays its own list.",
     radio_source: "Where radio, the endless mixes and autoplay take their tracks.",
     mixes_downloaded_only: "Uses only tracks with local files for “Your Mix”, daily mixes, Home cards, moods, “Your mixes”, artist mixes and radio. No streaming or new music from services. Cards without enough downloaded tracks and “Not Downloaded Yet” are hidden. Home updates immediately. “Discover” stays available as a separate shelf of new releases.",
@@ -2056,6 +2169,15 @@ pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     library_as_taste: "Uses your library to build taste profiles and mixes before you have much listening history, favoring tracks central to your collection. Its influence decreases as you listen.",
     lastfm_key: "Your free Last.fm API key adds similar tracks and artists from Last.fm. Saved in settings.toml. Leave blank to skip Last.fm.",
     listenbrainz_token: "Your free ListenBrainz token (listenbrainz.org → Settings → User token) adds track popularity for artists. Saved in settings.toml. Leave blank to use Deezer's top tracks and Last.fm if a key is set.",
+    normalization_mode: "Album normalization preserves quiet intros and dynamic range within an album. “Auto” uses album gain when playing an album sequentially, and per-track gain in playlists or shuffle.",
+    volume_boost: "Lets the volume slider go past 100% (up to 150% or 200%) for quiet recordings. A soft limiter prevents harsh clipping, but excessive volume can still damage hearing or speakers.",
+    discord_rpc: "Shows the current track, artist, cover art and elapsed time as “Listening” in Discord. Hidden during guest sessions.",
+    scrobble_listenbrainz: "Sends Now Playing and completed listens (after 50% or 4 minutes) to ListenBrainz. Requires a ListenBrainz token; failed listens retry automatically.",
+    scrobble_lastfm: "Sends Now Playing and completed scrobbles to Last.fm. Requires a Last.fm API key, Shared Secret and account sign-in; failed scrobbles retry automatically.",
+    lastfm_secret: "The Shared Secret of your Last.fm API account (last.fm/api/account/create), used to sign scrobbling requests. Stored only in settings.toml.",
+    lastfm_auth: "Browser sign-in to obtain a Last.fm session key for scrobbling. Your password is only entered on last.fm.",
+    protocol_nikgob: "Registers music.nikgob for nikgob:// links so universal share links open straight in the player.",
+    protocol_spotify: "Registers music.nikgob for spotify: URIs (tracks, albums, playlists, artists). Your previous handler is backed up and restored if turned off.",
 };
 
 locale_table! {
@@ -2105,6 +2227,9 @@ pub struct SettingsMisc {
     pub field_dim: &'static str,
     pub field_cascade: &'static str,
     pub days_short: &'static str,
+    pub volume_boost_warn_title: &'static str,
+    pub volume_boost_warn_body: &'static str,
+    pub volume_boost_confirm: &'static str,
 }
 
 pub static MISC_RU: SettingsMisc = SettingsMisc {
@@ -2140,6 +2265,9 @@ pub static MISC_RU: SettingsMisc = SettingsMisc {
     field_dim: "Приглушение",
     field_cascade: "Каскад",
     days_short: "дн.",
+    volume_boost_warn_title: "Включить усиление выше 100%?",
+    volume_boost_warn_body: "Громкость выше 100% может звучать очень резко и повредить слух или динамики. Плеер использует мягкий лимитер, но повышай уровень осторожно.",
+    volume_boost_confirm: "Включить",
 };
 
 pub static MISC_EN: SettingsMisc = SettingsMisc {
@@ -2175,6 +2303,9 @@ pub static MISC_EN: SettingsMisc = SettingsMisc {
     field_dim: "Dimming",
     field_cascade: "Cascade",
     days_short: "d",
+    volume_boost_warn_title: "Allow volume above 100%?",
+    volume_boost_warn_body: "Audio boosted past 100% can be very loud and may harm your hearing or speakers. A soft limiter reduces clipping, so raise the level carefully.",
+    volume_boost_confirm: "Enable",
 };
 
 locale_table! {
@@ -2225,7 +2356,7 @@ mod tests {
 
     #[test]
     fn tab_labels_cover_both_locales_in_order() {
-        assert_eq!(tabs_in(Locale::Ru), ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Межсеть", "Система"]);
+        assert_eq!(tabs_in(Locale::Ru), ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"]);
         assert_eq!(tabs_in(Locale::En), ["Music", "Lyrics", "Appearance", "Services", "Downloads", "Mesh", "System"]);
     }
 }

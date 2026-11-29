@@ -6,7 +6,7 @@
 
 use std::sync::Mutex;
 
-use nikgob_core::settings::ApiPreset;
+use nikgob_core::settings::{ApiActor, ApiPreset};
 use serde_json::{Value, json};
 
 use crate::backend::{ApiRequest, Backend};
@@ -103,44 +103,54 @@ pub fn tool_result(value: &Value, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
-/// Where the preset of the session's token comes from.
-enum Preset {
-    /// The API server knows it (`/mcp`).
-    Known(ApiPreset),
+/// Where the preset and actor of the session's token come from.
+enum CallerScope {
+    /// The API server knows them (`/mcp`).
+    Known(ApiPreset, ApiActor),
     /// Asked of the API once it answers (stdio).
-    Asked(Mutex<Option<ApiPreset>>),
+    Asked(Mutex<Option<(ApiPreset, ApiActor)>>),
 }
 
 /// An MCP server over the API that `backend` reaches.
 pub struct McpServer<B> {
     backend: B,
-    preset: Preset,
+    scope: CallerScope,
 }
 
 impl<B: Backend> McpServer<B> {
-    /// A server that asks the API which preset its token has.
+    /// A server that asks the API which preset and actor its token has.
     pub fn new(backend: B) -> Self {
-        Self { backend, preset: Preset::Asked(Mutex::new(None)) }
+        Self { backend, scope: CallerScope::Asked(Mutex::new(None)) }
     }
 
-    /// A server whose token's preset is known.
+    /// A server whose token's preset is known (defaults to `ApiActor::Owner`).
     pub fn with_preset(backend: B, preset: ApiPreset) -> Self {
-        Self { backend, preset: Preset::Known(preset) }
+        Self { backend, scope: CallerScope::Known(preset, ApiActor::Owner) }
     }
 
-    /// The token's preset; `None` while the API cannot say (not running).
-    async fn preset(&self) -> Option<ApiPreset> {
-        let cell = match &self.preset {
-            Preset::Known(p) => return Some(*p),
-            Preset::Asked(cell) => cell,
+    /// A server whose token's preset and actor are both known.
+    pub fn with_caller(backend: B, preset: ApiPreset, actor: ApiActor) -> Self {
+        Self { backend, scope: CallerScope::Known(preset, actor) }
+    }
+
+    /// The token's `(preset, actor)`; `None` while the API cannot say (not running).
+    async fn scope(&self) -> Option<(ApiPreset, ApiActor)> {
+        let cell = match &self.scope {
+            CallerScope::Known(p, a) => return Some((*p, *a)),
+            CallerScope::Asked(cell) => cell,
         };
-        if let Some(p) = *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return Some(p);
+        if let Some(s) = *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return Some(s);
         }
         let r = self.backend.call(ApiRequest::get("/v1/token")).await.ok().filter(|r| r.ok())?;
         let p: ApiPreset = serde_json::from_value(r.body.get("preset")?.clone()).ok()?;
-        *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(p);
-        Some(p)
+        let a: ApiActor = r
+            .body
+            .get("actor")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or(ApiActor::Owner);
+        *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((p, a));
+        Some((p, a))
     }
 
     /// One message as text (or a batch of them); the answer to send back,
@@ -202,13 +212,17 @@ impl<B: Backend> McpServer<B> {
                 }))
             }
             "ping" | "logging/setLevel" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools::list(self.preset().await)})),
+            "tools/list" => {
+                let scope = self.scope().await;
+                Ok(json!({"tools": tools::list_for(scope.map(|s| s.0), scope.map(|s| s.1))}))
+            }
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(RpcError::INVALID_PARAMS, "No tool name"))?;
                 let Some(tool) = tools::find(name) else {
                     return Err(RpcError::new(RpcError::INVALID_PARAMS, format!("Unknown tool: {name}")));
                 };
-                if !tools::visible(tool, self.preset().await) {
+                let scope = self.scope().await;
+                if !tools::visible_for(tool, scope.map(|s| s.0), scope.map(|s| s.1)) {
                     let e = json!({"error": "forbidden", "message": "The token lacks the right"});
                     return Ok(tool_result(&e, true));
                 }
@@ -284,12 +298,27 @@ mod tests {
     #[tokio::test]
     async fn the_tools_listed_follow_the_token() {
         let n = |v: Value| v["result"]["tools"].as_array().unwrap().len();
-        assert_eq!(n(ask(&McpServer::new(Api("read")), "tools/list", json!({})).await), 7);
-        assert_eq!(n(ask(&McpServer::new(Api("control")), "tools/list", json!({})).await), 12);
-        assert_eq!(n(ask(&McpServer::with_preset(Down, ApiPreset::Full), "tools/list", json!({})).await), 18);
+        assert_eq!(n(ask(&McpServer::new(Api("read")), "tools/list", json!({})).await), 10);
+        assert_eq!(n(ask(&McpServer::new(Api("control")), "tools/list", json!({})).await), 15);
+        assert_eq!(n(ask(&McpServer::with_preset(Down, ApiPreset::Full), "tools/list", json!({})).await), 22);
+        // A Guest token (even with Full preset) never sees Library or Destructive tools.
+        let guest = McpServer::with_caller(Down, ApiPreset::Full, ApiActor::Guest);
+        let guest_list = ask(&guest, "tools/list", json!({})).await;
+        assert_eq!(n(guest_list.clone()), 15);
+        let guest_names: Vec<&str> = guest_list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(!guest_names.contains(&"library_trash"));
+        assert!(!guest_names.contains(&"library_feedback"));
+        assert!(!guest_names.contains(&"mesh_pin_items"));
+        let denied = ask(&guest, "tools/call", json!({"name": "library_feedback", "arguments": {"action": "like", "kind": "track", "id": "t"}})).await;
+        assert_eq!(denied["result"]["isError"], true);
         // The player is not running: everything is listed, each call says why it fails.
         let down = McpServer::new(Down);
-        assert_eq!(n(ask(&down, "tools/list", json!({})).await), 18);
+        assert_eq!(n(ask(&down, "tools/list", json!({})).await), 22);
         let r = ask(&down, "tools/call", json!({"name": "status_get", "arguments": {}})).await;
         assert_eq!(r["result"]["isError"], true);
         assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("The player is not running"));

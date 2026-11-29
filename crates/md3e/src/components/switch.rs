@@ -95,42 +95,78 @@ fn paint_switch(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, icon: bool,
     let theme = Theme::get(ctx);
     let (s, motion) = (&theme.scheme, theme.motion);
     let pressed = enabled && r.is_pointer_button_down_on();
-    let hovered = enabled && r.hovered();
+    let hovered = enabled && !crate::suppress_hover(ctx) && r.hovered();
     let focused = enabled && common::focused(r);
 
-    let (track, border, handle, glyph) = match (enabled, on) {
-        (true, true) => (
-            s.primary,
-            common::clear(s.outline),
-            if pressed || hovered {
-                s.primary_container
-            } else {
-                s.on_primary
-            },
-            s.on_primary_container,
-        ),
-        (true, false) => (
-            s.surface_container_highest,
-            s.outline,
-            if pressed || hovered {
-                s.on_surface_variant
-            } else {
-                s.outline
-            },
-            s.surface_container_highest,
-        ),
-        (false, true) => (
-            common::fade(s.on_surface, state::DISABLED_CONTAINER),
-            common::clear(s.on_surface),
-            s.surface,
-            common::fade(s.on_surface, state::DISABLED_CONTENT),
-        ),
-        (false, false) => (
-            common::fade(s.surface_container_highest, state::DISABLED_CONTAINER),
-            common::fade(s.on_surface, state::DISABLED_CONTAINER),
-            common::fade(s.on_surface, state::DISABLED_CONTENT),
-            s.surface_container_highest,
-        ),
+    let glass_sw = crate::glass::surface::switch(&theme, crate::glass::in_glass(ctx));
+    let (track, border, border_w, handle, glyph) = if let Some(sw) = glass_sw {
+        let bw = sw.track_off_stroke.width;
+        match (enabled, on) {
+            (true, true) => (
+                sw.track_on,
+                common::clear(sw.track_off_stroke.color),
+                0.0,
+                sw.thumb_on,
+                sw.icon_on,
+            ),
+            (true, false) => (
+                sw.track_off,
+                sw.track_off_stroke.color,
+                bw,
+                sw.thumb_off,
+                sw.icon_off,
+            ),
+            (false, true) => (
+                common::fade(sw.track_on, state::DISABLED_CONTAINER),
+                common::clear(sw.track_off_stroke.color),
+                0.0,
+                common::fade(sw.thumb_on, 0.7),
+                common::fade(sw.icon_on, state::DISABLED_CONTENT),
+            ),
+            (false, false) => (
+                common::fade(sw.track_off, 0.6),
+                common::fade(sw.track_off_stroke.color, 0.5),
+                bw,
+                common::fade(sw.thumb_off, state::DISABLED_CONTENT),
+                common::fade(sw.icon_off, state::DISABLED_CONTENT),
+            ),
+        }
+    } else {
+        let (tr, bd, h, g) = match (enabled, on) {
+            (true, true) => (
+                s.primary,
+                common::clear(s.outline),
+                if pressed || hovered {
+                    s.primary_container
+                } else {
+                    s.on_primary
+                },
+                s.on_primary_container,
+            ),
+            (true, false) => (
+                s.surface_container_highest,
+                s.outline,
+                if pressed || hovered {
+                    s.on_surface_variant
+                } else {
+                    s.outline
+                },
+                s.surface_container_highest,
+            ),
+            (false, true) => (
+                common::fade(s.on_surface, state::DISABLED_CONTAINER),
+                common::clear(s.on_surface),
+                s.surface,
+                common::fade(s.on_surface, state::DISABLED_CONTENT),
+            ),
+            (false, false) => (
+                common::fade(s.surface_container_highest, state::DISABLED_CONTAINER),
+                common::fade(s.on_surface, state::DISABLED_CONTAINER),
+                common::fade(s.on_surface, state::DISABLED_CONTENT),
+                s.surface_container_highest,
+            ),
+        };
+        (tr, bd, 2.0, h, g)
     };
     let track = anim::color(ctx, id.with("track"), track, motion.fast_effects);
     let border = anim::color(ctx, id.with("border"), border, motion.fast_effects);
@@ -143,7 +179,17 @@ fn paint_switch(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, icon: bool,
         f32::from(u8::from(on)),
         motion.fast_spatial,
     );
-    let target_size = if pressed {
+    let target_size = if glass_sw.is_some() {
+        if crate::glass::liquid(ctx) {
+            if pressed { 26.0 } else { 24.0 }
+        } else if pressed {
+            26.0
+        } else if on || icon {
+            24.0
+        } else {
+            18.0
+        }
+    } else if pressed {
         28.0
     } else if on || icon {
         24.0
@@ -156,34 +202,57 @@ fn paint_switch(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, icon: bool,
     let painter = ui.painter();
     let radii = Radii::all(shape::FULL);
     paint::container(painter, rect, radii, track, Stroke::NONE);
-    if border.a() > 0 {
+    if border.a() > 0 && border_w > 0.0 {
         paint::container(
             painter,
-            rect.shrink(1.0),
+            rect.shrink(border_w * 0.5),
             radii,
             Color32::TRANSPARENT,
-            Stroke::new(2.0, border),
+            Stroke::new(border_w, border),
         );
     }
 
-    // State layer: a 40 dp circle behind the handle.
     let layer_target = common::state_target(r, enabled, false);
     let layer = anim::fraction(ctx, id.with("layer"), layer_target, motion.fast_effects);
-    let layer_color = if on { s.primary } else { s.on_surface };
-    paint::state_layer(
-        painter,
-        Rect::from_center_size(center, Vec2::splat(40.0)),
-        radii,
-        layer_color,
-        layer,
-    );
-    paint::container(
-        painter,
-        Rect::from_center_size(center, Vec2::splat(size)),
-        radii,
-        handle,
-        Stroke::NONE,
-    );
+    if glass_sw.is_some() {
+        paint::state_layer(painter, rect, radii, handle, layer * 0.65);
+    } else {
+        // State layer: a 40 dp circle behind the handle.
+        let layer_color = if on { s.primary } else { s.on_surface };
+        paint::state_layer(
+            painter,
+            Rect::from_center_size(center, Vec2::splat(40.0)),
+            radii,
+            layer_color,
+            layer,
+        );
+    }
+
+    let thumb = Rect::from_center_size(center, Vec2::splat(size));
+    if glass_sw.is_some() {
+        paint::container(
+            painter,
+            thumb.translate(vec2(0.0, 1.0)),
+            radii,
+            Color32::from_black_alpha(if theme.dark { 44 } else { 24 }),
+            Stroke::NONE,
+        );
+        let rim = if crate::glass::liquid(ctx) {
+            Stroke::new(
+                0.5,
+                if theme.dark {
+                    Color32::WHITE.gamma_multiply(0.14)
+                } else {
+                    Color32::BLACK.gamma_multiply(0.06)
+                },
+            )
+        } else {
+            Stroke::NONE
+        };
+        paint::container(painter, thumb, radii, handle, rim);
+    } else {
+        paint::container(painter, thumb, radii, handle, Stroke::NONE);
+    }
     if icon && size >= 20.0 {
         let (ic, fill) = if on {
             (Icon::Check, true)

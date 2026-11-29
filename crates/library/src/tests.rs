@@ -1423,7 +1423,7 @@ fn migration_adds_the_sketch_table_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.db");
     // The file's number is the schema version it stamps.
-    assert_eq!(SCHEMA_VERSION, 37);
+    assert_eq!(SCHEMA_VERSION, 38);
     let before = 29u32;
     {
         let lib = Library::open(&path).unwrap();
@@ -1440,7 +1440,9 @@ fn migration_adds_the_sketch_table_only() {
         let conn = rusqlite::Connection::open(&path).unwrap();
         crate::sync::rewind_before_mesh(&conn);
         conn.execute_batch(
-            "DROP TABLE sound_sketch; ALTER TABLE master DROP COLUMN file_path;
+            "DROP TRIGGER IF EXISTS stats_daily_ai; DROP TRIGGER IF EXISTS stats_daily_ad;
+             DROP TRIGGER IF EXISTS stats_daily_au; DROP TABLE IF EXISTS stats_daily;
+             DROP TABLE sound_sketch; ALTER TABLE master DROP COLUMN file_path;
              ALTER TABLE artist_photo DROP COLUMN tries",
         )
         .unwrap();

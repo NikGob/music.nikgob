@@ -10,7 +10,10 @@ use egui::{
 };
 
 use super::{anim, paint, paint::Radii};
-use crate::{Theme, TypeRole, tokens::shape};
+use crate::{
+    Theme, TypeRole,
+    tokens::{Elevation, shape},
+};
 
 /// Thickness of the active track while it is a wave (a bar is the track's).
 const WAVE_THICKNESS: f32 = 6.0;
@@ -78,6 +81,7 @@ pub struct SliderOutput {
 /// A horizontal slider over `0..=1`.
 pub struct Slider {
     id: Id,
+    wave_group: Option<Id>,
     value: f32,
     track: f32,
     width: f32,
@@ -93,6 +97,7 @@ impl Slider {
     pub fn new(id_salt: impl egui::AsId, value: f32) -> Self {
         Self {
             id: Id::new(id_salt),
+            wave_group: None,
             value: value.clamp(0.0, 1.0),
             track: 16.0,
             width: f32::INFINITY,
@@ -103,6 +108,23 @@ impl Slider {
             inactive: None,
             handle: None,
         }
+    }
+
+    /// Shares the wave's play/pause morph (`wave_k`) and phase across multiple
+    /// sliders (for example the floating player bar, its transition overlay,
+    /// and the full Now Playing screen) so switching views never snaps or
+    /// replays the pause/resume transition.
+    pub fn wave_group(mut self, group: impl egui::AsId) -> Self {
+        self.wave_group = Some(Id::new("md3e-wave-group").with(group));
+        self
+    }
+
+    /// Keeps a shared [`Self::wave_group`] play/pause morph synchronized even
+    /// on frames when no slider in the group is drawn.
+    pub fn sync_wave(ctx: &Context, group: impl egui::AsId, wavy: bool) {
+        let theme = Theme::get(ctx);
+        let gid = Id::new("md3e-wave-group").with(group);
+        let _ = anim::fraction(ctx, gid.with("wave"), if wavy { 1.0 } else { 0.0 }, theme.motion.slow_effects);
     }
 
     /// Track thickness (16 for XS).
@@ -160,7 +182,7 @@ impl Slider {
         let id = ui.id().with(self.id);
         let response = ui.interact(rect, id, Sense::click_and_drag());
 
-        let to_value = |p: Pos2| ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let to_value = |p: Pos2| ((p.x - rect.left()) / rect.width().max(1e-6)).clamp(0.0, 1.0);
         let mut dragging = None;
         let mut committed = None;
         // A press that put a card away is not this slider's, until it is
@@ -183,6 +205,11 @@ impl Slider {
         {
             dragging = Some(to_value(p));
         }
+        if !ignored
+            && (dragging.is_some() || response.dragged() || response.is_pointer_button_down_on())
+        {
+            crate::set_control_drag(&ctx);
+        }
         let was_ignored = ctx.data(|d| d.get_temp::<bool>(ignored_id.with("last"))).unwrap_or(false);
         if released
             && !ignored
@@ -195,120 +222,410 @@ impl Slider {
         let value = dragging.or(committed).unwrap_or(self.value);
 
         if ui.is_rect_visible(rect) {
-            let active = self.active.unwrap_or(s.primary);
-            let inactive = self.inactive.unwrap_or(s.secondary_container);
             let pressed = dragging.is_some();
-            let handle_w = anim::f32(
-                &ctx,
-                id.with("hw"),
-                if pressed { 2.0 } else { 4.0 },
-                theme.motion.fast_spatial,
-            );
-            // No bounce: a spatial spring undershoots 0 on pause and would
-            // have to be clamped there, which cuts the flattening short.
-            // With less motion the wave stays, still: «Волна на полосе
-            // прогресса» shows either way, only its travel stops.
-            let running = self.wavy && !theme.reduced_motion;
-            let wave_k = anim::fraction(
-                &ctx,
-                id.with("wave"),
-                if self.wavy { 1.0 } else { 0.0 },
-                theme.motion.slow_effects,
-            )
-            .clamp(0.0, 1.0);
-            let phase = wave_phase(&ctx, id.with("phase"), running, self.wave.speed);
-            let gap = 6.0;
             let cy = rect.center().y;
             let x = rect.left() + value * rect.width();
-            let t = self.track;
 
-            // Inactive track (right of the handle).
-            let right = Rect::from_min_max(
-                pos2((x + gap + handle_w * 0.5).min(rect.right()), cy - t * 0.5),
-                pos2(rect.right(), cy + t * 0.5),
-            );
-            if right.width() > 0.5 {
-                paint::container(
-                    ui.painter(),
-                    right,
-                    Radii([2.0, shape::FULL, shape::FULL, 2.0]),
-                    inactive,
-                    Stroke::NONE,
-                );
-                // Stop indicator.
-                if right.width() > 12.0 {
-                    ui.painter().circle_filled(
-                        pos2(rect.right() - t * 0.5, cy),
-                        2.0,
-                        active,
-                    );
-                }
-            }
+            if let Some(st) = crate::glass::surface::slider(&theme, crate::glass::in_glass(&ctx)) {
+                let active_col = self.active.unwrap_or(st.active);
+                let inactive_col = self.inactive.unwrap_or(st.inactive);
+                let handle_col = self.handle.unwrap_or(st.handle);
+                let hovered = !crate::suppress_hover(&ctx)
+                    && (response.hovered() || response.contains_pointer());
+                let hover_k = anim::fraction(
+                    &ctx,
+                    id.with("hover"),
+                    f32::from(u8::from(hovered || pressed)),
+                    theme.motion.fast_effects,
+                )
+                .clamp(0.0, 1.0);
 
-            // Active track (left of the handle): a bar that turns into a wave.
-            // One shape for the whole transition: thickness, amplitude and
-            // the corner by the handle all follow `wave_k`, so pausing flattens
-            // it without a pop where a bar would replace the wave.
-            let left_end = (x - gap - handle_w * 0.5).max(rect.left());
-            if left_end - rect.left() > 0.5 {
-                let ActiveTrack { thickness, amplitude: amp, end_radius: end_r } =
-                    active_track(left_end - rect.left(), t, wave_k, self.wave);
-                if amp > 0.05 {
-                    wave_path(
-                        ui,
-                        rect.left() + thickness * 0.5,
-                        left_end - thickness * 0.5,
-                        cy,
-                        amp,
-                        self.wave.wavelength,
-                        phase,
-                        Stroke::new(thickness, active),
-                        end_r,
-                    );
-                } else {
-                    let bar = Rect::from_min_max(
-                        pos2(rect.left(), cy - thickness * 0.5),
-                        pos2(left_end, cy + thickness * 0.5),
+                if st.linear_apple {
+                    let drag_k = anim::fraction(
+                        &ctx,
+                        id.with("drag"),
+                        f32::from(u8::from(pressed)),
+                        theme.motion.fast_spatial,
+                    )
+                    .clamp(0.0, 1.0);
+                    let t = st.track_height + 2.0 * hover_k + 1.0 * drag_k;
+                    let track_rect = Rect::from_min_max(
+                        pos2(rect.left(), cy - t * 0.5),
+                        pos2(rect.right(), cy + t * 0.5),
                     );
                     paint::container(
                         ui.painter(),
-                        bar,
-                        Radii([thickness * 0.5, end_r, end_r, thickness * 0.5]),
-                        active,
+                        track_rect,
+                        Radii::all(t * 0.5),
+                        inactive_col,
+                        st.inactive_stroke,
+                    );
+                    let fill_w = (x - rect.left()).max(0.0);
+                    if fill_w > 0.5 {
+                        let fill_rect = Rect::from_min_max(
+                            pos2(rect.left(), cy - t * 0.5),
+                            pos2((rect.left() + fill_w).min(rect.right()), cy + t * 0.5),
+                        );
+                        paint::container(
+                            ui.painter(),
+                            fill_rect,
+                            Radii::all(t * 0.5),
+                            active_col,
+                            Stroke::NONE,
+                        );
+                    }
+                    if hover_k > 0.01 {
+                        let tw = (st.handle_w_rest + (st.handle_w_press - st.handle_w_rest) * drag_k)
+                            * (0.75 + 0.25 * hover_k);
+                        let th = (st.handle_h_rest + (st.handle_h_hover - st.handle_h_rest) * drag_k)
+                            * (0.75 + 0.25 * hover_k);
+                        let tx = x.clamp(rect.left() + tw * 0.5, rect.right() - tw * 0.5);
+                        let thumb = Rect::from_center_size(pos2(tx, cy), vec2(tw, th));
+                        let shadow_a =
+                            ((if theme.dark { 52.0 } else { 26.0 }) * hover_k).round() as u8;
+                        paint::container(
+                            ui.painter(),
+                            thumb.translate(vec2(0.0, 1.0)),
+                            Radii::all(shape::FULL),
+                            Color32::from_black_alpha(shadow_a),
+                            Stroke::NONE,
+                        );
+                        let rim = Color32::WHITE
+                            .gamma_multiply((if theme.dark { 0.45 } else { 0.85 }) * hover_k);
+                        paint::container(
+                            ui.painter(),
+                            thumb,
+                            Radii::all(shape::FULL),
+                            handle_col.gamma_multiply(hover_k),
+                            Stroke::new(0.75, rim),
+                        );
+                    }
+                } else {
+                    let handle_w = anim::f32(
+                        &ctx,
+                        id.with("hw"),
+                        if pressed { st.handle_w_press } else { st.handle_w_rest },
+                        theme.motion.fast_spatial,
+                    );
+                    let handle_h = anim::f32(
+                        &ctx,
+                        id.with("hh"),
+                        if hovered || pressed { st.handle_h_hover } else { st.handle_h_rest },
+                        theme.motion.fast_spatial,
+                    );
+                    let sea_wave = Wave {
+                        amplitude: st.wave_amplitude,
+                        ..self.wave
+                    };
+                    let wavy_now = self.wavy && !pressed;
+                    let running = wavy_now && !theme.reduced_motion;
+                    let (wave_k, phase) = if let Some(gid) = self.wave_group {
+                        let play_k = anim::fraction(
+                            &ctx,
+                            gid.with("wave"),
+                            if self.wavy { 1.0 } else { 0.0 },
+                            theme.motion.slow_effects,
+                        )
+                        .clamp(0.0, 1.0);
+                        let drag_k = anim::fraction(
+                            &ctx,
+                            id.with("drag-flat"),
+                            if pressed { 0.0 } else { 1.0 },
+                            theme.motion.fast_effects,
+                        )
+                        .clamp(0.0, 1.0);
+                        let phase =
+                            wave_phase(&ctx, gid.with("phase"), running, sea_wave.speed);
+                        ((play_k * drag_k).clamp(0.0, 1.0), phase)
+                    } else {
+                        let wave_spring = if pressed {
+                            theme.motion.fast_effects
+                        } else {
+                            theme.motion.slow_effects
+                        };
+                        let wave_k = anim::fraction(
+                            &ctx,
+                            id.with("wave"),
+                            if wavy_now { 1.0 } else { 0.0 },
+                            wave_spring,
+                        )
+                        .clamp(0.0, 1.0);
+                        let phase =
+                            wave_phase(&ctx, id.with("phase"), running, sea_wave.speed);
+                        (wave_k, phase)
+                    };
+                    let gap = 6.0;
+                    let t = st.track_height;
+
+                    let right = Rect::from_min_max(
+                        pos2((x + gap + handle_w * 0.5).min(rect.right()), cy - t * 0.5),
+                        pos2(rect.right(), cy + t * 0.5),
+                    );
+                    if right.width() > 0.5 {
+                        paint::container(
+                            ui.painter(),
+                            right,
+                            Radii([2.0, t * 0.5, t * 0.5, 2.0]),
+                            inactive_col,
+                            st.inactive_stroke,
+                        );
+                        if right.width() > 12.0 {
+                            let dot = if self.active.is_some() {
+                                active_col.gamma_multiply(0.40)
+                            } else {
+                                st.stop_dot
+                            };
+                            ui.painter()
+                                .circle_filled(pos2(rect.right() - t * 0.5, cy), 1.75, dot);
+                        }
+                    }
+
+                    let left_end = (x - gap - handle_w * 0.5).max(rect.left());
+                    if left_end - rect.left() > 0.5 {
+                        let ActiveTrack {
+                            thickness,
+                            amplitude: amp,
+                            end_radius: end_r,
+                        } = active_track(left_end - rect.left(), t, wave_k, sea_wave);
+                        if amp > 0.05 {
+                            wave_path(
+                                ui,
+                                rect.left() + thickness * 0.5,
+                                left_end - thickness * 0.5,
+                                cy,
+                                amp,
+                                sea_wave.wavelength,
+                                phase,
+                                Stroke::new(thickness, active_col),
+                                end_r,
+                            );
+                        } else {
+                            let bar = Rect::from_min_max(
+                                pos2(rect.left(), cy - thickness * 0.5),
+                                pos2(left_end, cy + thickness * 0.5),
+                            );
+                            paint::container(
+                                ui.painter(),
+                                bar,
+                                Radii([thickness * 0.5, end_r, end_r, thickness * 0.5]),
+                                active_col,
+                                Stroke::NONE,
+                            );
+                        }
+                        if running {
+                            ctx.request_repaint();
+                        }
+                    }
+
+                    let handle =
+                        Rect::from_center_size(pos2(x, cy), vec2(handle_w, handle_h));
+                    if hover_k > 0.01 {
+                        paint::container(
+                            ui.painter(),
+                            handle.expand(3.0),
+                            Radii::all(shape::FULL),
+                            active_col.gamma_multiply(0.14 * hover_k),
+                            Stroke::NONE,
+                        );
+                    }
+                    paint::container(
+                        ui.painter(),
+                        handle.translate(vec2(0.0, 1.0)),
+                        Radii::all(shape::FULL),
+                        Color32::from_black_alpha(if theme.dark { 48 } else { 22 }),
+                        Stroke::NONE,
+                    );
+                    paint::container(
+                        ui.painter(),
+                        handle,
+                        Radii::all(shape::FULL),
+                        handle_col,
                         Stroke::NONE,
                     );
                 }
-                if running {
-                    ctx.request_repaint();
+
+                if let (true, Some(label)) = (pressed, &self.label) {
+                    let text = label(value);
+                    let font = TypeRole::LabelLarge.font_id();
+                    let galley = ui.painter().layout_no_wrap(text, font, st.tooltip_fg);
+                    let size = galley.size() + vec2(32.0, 20.0);
+                    let bubble = Rect::from_center_size(
+                        pos2(x, rect.top() - 12.0 - size.y * 0.5),
+                        vec2(size.x.max(48.0), size.y.max(44.0)),
+                    );
+                    let layer = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        id.with("indicator"),
+                    ));
+                    paint::shadow(&layer, bubble, Radii::all(shape::FULL), Elevation::Level2);
+                    paint::container(
+                        &layer,
+                        bubble,
+                        Radii::all(shape::FULL),
+                        st.tooltip_fill,
+                        st.tooltip_stroke,
+                    );
+                    layer.galley(
+                        Align2::CENTER_CENTER
+                            .anchor_size(bubble.center(), galley.size())
+                            .min,
+                        galley,
+                        st.tooltip_fg,
+                    );
                 }
-            }
-
-            // Handle bar.
-            let handle = Rect::from_center_size(pos2(x, cy), vec2(handle_w, height));
-            paint::container(ui.painter(), handle, Radii::all(shape::FULL), self.handle.unwrap_or(active), Stroke::NONE);
-
-            // Value indicator above the handle while dragging.
-            if let (true, Some(label)) = (pressed, &self.label) {
-                let text = label(value);
-                let font = TypeRole::LabelLarge.font_id();
-                let galley = ui.painter().layout_no_wrap(text, font, s.inverse_on_surface);
-                let size = galley.size() + vec2(32.0, 20.0);
-                let bubble = Rect::from_center_size(
-                    pos2(x, rect.top() - 12.0 - size.y * 0.5),
-                    vec2(size.x.max(48.0), size.y.max(44.0)),
+            } else {
+                let active = self.active.unwrap_or(s.primary);
+                let inactive = self.inactive.unwrap_or(s.secondary_container);
+                let handle_w = anim::f32(
+                    &ctx,
+                    id.with("hw"),
+                    if pressed { 2.0 } else { 4.0 },
+                    theme.motion.fast_spatial,
                 );
-                let layer = ui.ctx().layer_painter(egui::LayerId::new(
-                    egui::Order::Tooltip,
-                    id.with("indicator"),
-                ));
-                paint::container(&layer, bubble, Radii::all(shape::FULL), s.inverse_surface, Stroke::NONE);
-                layer.galley(
-                    Align2::CENTER_CENTER
-                        .anchor_size(bubble.center(), galley.size())
-                        .min,
-                    galley,
-                    s.inverse_on_surface,
+                // No bounce: a spatial spring undershoots 0 on pause and would
+                // have to be clamped there, which cuts the flattening short.
+                // While pressed/dragged the wave flattens smoothly to a straight
+                // bar following the finger/cursor without pausing playback.
+                // With less motion the wave stays, still: «Волна на полосе
+                // прогресса» shows either way, only its travel stops.
+                let wavy_now = self.wavy && !pressed;
+                let running = wavy_now && !theme.reduced_motion;
+                let (wave_k, phase) = if let Some(gid) = self.wave_group {
+                    let play_k = anim::fraction(
+                        &ctx,
+                        gid.with("wave"),
+                        if self.wavy { 1.0 } else { 0.0 },
+                        theme.motion.slow_effects,
+                    )
+                    .clamp(0.0, 1.0);
+                    let drag_k = anim::fraction(
+                        &ctx,
+                        id.with("drag-flat"),
+                        if pressed { 0.0 } else { 1.0 },
+                        theme.motion.fast_effects,
+                    )
+                    .clamp(0.0, 1.0);
+                    let phase = wave_phase(&ctx, gid.with("phase"), running, self.wave.speed);
+                    ((play_k * drag_k).clamp(0.0, 1.0), phase)
+                } else {
+                    let wave_spring = if pressed {
+                        theme.motion.fast_effects
+                    } else {
+                        theme.motion.slow_effects
+                    };
+                    let wave_k = anim::fraction(
+                        &ctx,
+                        id.with("wave"),
+                        if wavy_now { 1.0 } else { 0.0 },
+                        wave_spring,
+                    )
+                    .clamp(0.0, 1.0);
+                    let phase = wave_phase(&ctx, id.with("phase"), running, self.wave.speed);
+                    (wave_k, phase)
+                };
+                let gap = 6.0;
+                let t = self.track;
+
+                // Inactive track (right of the handle).
+                let right = Rect::from_min_max(
+                    pos2((x + gap + handle_w * 0.5).min(rect.right()), cy - t * 0.5),
+                    pos2(rect.right(), cy + t * 0.5),
                 );
+                if right.width() > 0.5 {
+                    paint::container(
+                        ui.painter(),
+                        right,
+                        Radii([2.0, shape::FULL, shape::FULL, 2.0]),
+                        inactive,
+                        Stroke::NONE,
+                    );
+                    // Stop indicator.
+                    if right.width() > 12.0 {
+                        ui.painter().circle_filled(
+                            pos2(rect.right() - t * 0.5, cy),
+                            2.0,
+                            active,
+                        );
+                    }
+                }
+
+                // Active track (left of the handle): a bar that turns into a wave.
+                // One shape for the whole transition: thickness, amplitude and
+                // the corner by the handle all follow `wave_k`, so pausing flattens
+                // it without a pop where a bar would replace the wave.
+                let left_end = (x - gap - handle_w * 0.5).max(rect.left());
+                if left_end - rect.left() > 0.5 {
+                    let ActiveTrack { thickness, amplitude: amp, end_radius: end_r } =
+                        active_track(left_end - rect.left(), t, wave_k, self.wave);
+                    if amp > 0.05 {
+                        wave_path(
+                            ui,
+                            rect.left() + thickness * 0.5,
+                            left_end - thickness * 0.5,
+                            cy,
+                            amp,
+                            self.wave.wavelength,
+                            phase,
+                            Stroke::new(thickness, active),
+                            end_r,
+                        );
+                    } else {
+                        let bar = Rect::from_min_max(
+                            pos2(rect.left(), cy - thickness * 0.5),
+                            pos2(left_end, cy + thickness * 0.5),
+                        );
+                        paint::container(
+                            ui.painter(),
+                            bar,
+                            Radii([thickness * 0.5, end_r, end_r, thickness * 0.5]),
+                            active,
+                            Stroke::NONE,
+                        );
+                    }
+                    if running {
+                        ctx.request_repaint();
+                    }
+                }
+
+                // Handle bar.
+                let handle = Rect::from_center_size(pos2(x, cy), vec2(handle_w, height));
+                paint::container(
+                    ui.painter(),
+                    handle,
+                    Radii::all(shape::FULL),
+                    self.handle.unwrap_or(active),
+                    Stroke::NONE,
+                );
+
+                // Value indicator above the handle while dragging.
+                if let (true, Some(label)) = (pressed, &self.label) {
+                    let text = label(value);
+                    let font = TypeRole::LabelLarge.font_id();
+                    let galley = ui.painter().layout_no_wrap(text, font, s.inverse_on_surface);
+                    let size = galley.size() + vec2(32.0, 20.0);
+                    let bubble = Rect::from_center_size(
+                        pos2(x, rect.top() - 12.0 - size.y * 0.5),
+                        vec2(size.x.max(48.0), size.y.max(44.0)),
+                    );
+                    let layer = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        id.with("indicator"),
+                    ));
+                    paint::container(
+                        &layer,
+                        bubble,
+                        Radii::all(shape::FULL),
+                        s.inverse_surface,
+                        Stroke::NONE,
+                    );
+                    layer.galley(
+                        Align2::CENTER_CENTER
+                            .anchor_size(bubble.center(), galley.size())
+                            .min,
+                        galley,
+                        s.inverse_on_surface,
+                    );
+                }
             }
         }
         SliderOutput {
@@ -429,7 +746,9 @@ fn wave_phase(ctx: &Context, id: Id, running: bool, speed: f32) -> f32 {
 
 /// The wavy linear progress indicator (4 dp, gap 4, stop dot). `fraction` in 0..1.
 pub fn wavy_progress(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, width: f32) -> Response {
-    let track = Theme::get(ui.ctx()).scheme.secondary_container;
+    let theme = Theme::get(ui.ctx());
+    let track = crate::glass::surface::slider(&theme, crate::glass::in_glass(ui.ctx()))
+        .map_or(theme.scheme.secondary_container, |st| st.inactive);
     wavy_progress_on(ui, id_salt, fraction, width, track)
 }
 
@@ -438,6 +757,7 @@ pub fn wavy_progress(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, width
 pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, width: f32, track: Color32) -> Response {
     let theme = Theme::get(ui.ctx());
     let s = &theme.scheme;
+    let glass = crate::glass::surface::slider(&theme, crate::glass::in_glass(ui.ctx()));
     let (rect, response) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let id = ui.id().with(id_salt);
@@ -445,7 +765,13 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
         let cy = rect.center().y;
         let thick = 4.0;
         let x = rect.left() + f * rect.width();
-        let amp = if theme.reduced_motion { 0.0 } else { 3.0 };
+        let active_col = glass.map_or(s.primary, |st| st.active);
+        let stop_col = glass.map_or(s.primary, |st| st.stop_dot);
+        let amp = if theme.reduced_motion {
+            0.0
+        } else {
+            glass.map_or(3.0, |st| st.wave_amplitude)
+        };
         let phase = (anim::now(ui.ctx()) as f32 * 0.6).fract() * TAU;
         wave_line(
             ui,
@@ -455,7 +781,7 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
             amp,
             40.0,
             phase,
-            Stroke::new(thick, s.primary),
+            Stroke::new(thick, active_col),
         );
         let track_start = x + 4.0 + thick * 0.5;
         if track_start < rect.right() - thick * 0.5 {
@@ -463,7 +789,9 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
                 [pos2(track_start, cy), pos2(rect.right() - thick * 0.5, cy)],
                 Stroke::new(thick, track),
             );
-            ui.painter().circle_filled(pos2(rect.right() - 2.0, cy), 2.0, s.primary);
+            if !glass.is_some_and(|st| st.linear_apple) {
+                ui.painter().circle_filled(pos2(rect.right() - 2.0, cy), 2.0, stop_col);
+            }
         }
         if amp > 0.0 && f > 0.0 && f < 1.0 {
             ui.ctx().request_repaint();
@@ -477,6 +805,7 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
 pub fn wavy_progress_indeterminate(ui: &mut Ui, width: f32) -> Response {
     let theme = Theme::get(ui.ctx());
     let s = &theme.scheme;
+    let glass = crate::glass::surface::slider(&theme, crate::glass::in_glass(ui.ctx()));
     let (rect, response) = ui.allocate_exact_size(vec2(width, 10.0), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return response;
@@ -485,7 +814,8 @@ pub fn wavy_progress_indeterminate(ui: &mut Ui, width: f32) -> Response {
     let thick = 4.0;
     let (left, right) = (rect.left() + thick * 0.5, rect.right() - thick * 0.5);
     let (head, tail) = indeterminate_span(anim::now(ui.ctx()), left, right);
-    let track = Stroke::new(thick, s.secondary_container);
+    let track = Stroke::new(thick, glass.map_or(s.secondary_container, |st| st.inactive));
+    let active_col = glass.map_or(s.primary, |st| st.active);
     // The track before the piece and after it, 4 dp away.
     if tail - 4.0 - thick > left {
         ui.painter().line_segment([pos2(left, cy), pos2(tail - 4.0 - thick, cy)], track);
@@ -494,9 +824,13 @@ pub fn wavy_progress_indeterminate(ui: &mut Ui, width: f32) -> Response {
         ui.painter().line_segment([pos2(head + 4.0 + thick, cy), pos2(right, cy)], track);
     }
     if head > tail {
-        let amp = if theme.reduced_motion { 0.0 } else { 3.0 };
+        let amp = if theme.reduced_motion {
+            0.0
+        } else {
+            glass.map_or(3.0, |st| st.wave_amplitude)
+        };
         let phase = (anim::now(ui.ctx()) as f32 * 0.6).fract() * TAU;
-        wave_line(ui, tail, head, cy, amp, 40.0, phase, Stroke::new(thick, s.primary));
+        wave_line(ui, tail, head, cy, amp, 40.0, phase, Stroke::new(thick, active_col));
     }
     ui.ctx().request_repaint();
     response
@@ -784,5 +1118,196 @@ mod tests {
         let late = at(5.05 + 3600.0, true);
         let max_step = 0.1 * 0.6 * TAU;
         assert!(((late - c).rem_euclid(TAU)) <= max_step + 1e-3, "{c} -> {late}");
+    }
+
+    #[test]
+    fn wavy_slider_flattens_while_dragging_and_restores_on_release() {
+        let ctx = context();
+        let mut rect = Rect::NOTHING;
+        let mut wave_id = Id::NULL;
+        let run = |t: f64, events: Vec<egui::Event>, rect_out: &mut Rect, id_out: &mut Id| -> f32 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0))),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let so = Slider::new("drag-wave", 0.5).width(300.0).wavy(true).show(ui);
+                    *rect_out = so.response.rect;
+                    *id_out = so.response.id.with("wave");
+                },
+            );
+            out.textures_delta.clear();
+            anim::peek_f32(&ctx, *id_out).expect("wave animation state")
+        };
+        // Settle wavy at 1.0.
+        let k0 = run(0.0, Vec::new(), &mut rect, &mut wave_id);
+        assert!(k0 > 0.99, "starts wavy: {k0}");
+        let mid = rect.center();
+        // Press and drag on slider for ~0.5s: wave flattens smoothly toward 0.0.
+        let press = vec![
+            egui::Event::PointerMoved(mid),
+            egui::Event::PointerButton { pos: mid, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ];
+        run(0.02, press, &mut rect, &mut wave_id);
+        let mut k_drag = 1.0;
+        for step in 1..=25 {
+            k_drag = run(0.02 + step as f64 * 0.02, vec![egui::Event::PointerMoved(pos2(mid.x + 12.0, mid.y))], &mut rect, &mut wave_id);
+        }
+        assert!(k_drag < 0.08, "wave must flatten while dragging, got {k_drag}");
+        // Release: wave smoothly recovers toward 1.0.
+        run(0.54, vec![egui::Event::PointerButton { pos: pos2(mid.x + 12.0, mid.y), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], &mut rect, &mut wave_id);
+        let mut k_after = 0.0;
+        for step in 1..=45 {
+            k_after = run(0.54 + step as f64 * 0.02, Vec::new(), &mut rect, &mut wave_id);
+        }
+        assert!(k_after > 0.92, "wave must return after release, got {k_after}");
+    }
+
+    #[test]
+    fn shared_wave_group_keeps_pause_state_across_views() {
+        let ctx = context();
+        let gid = Id::new("md3e-wave-group").with("live-player-progress");
+        let step = |t: f64, salt: &str, wavy: bool| -> f32 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0))),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ui| {
+                    Slider::new(salt, 0.5)
+                        .wave_group("live-player-progress")
+                        .width(300.0)
+                        .wavy(wavy)
+                        .show(ui);
+                },
+            );
+            out.textures_delta.clear();
+            anim::peek_f32(&ctx, gid.with("wave")).expect("shared wave state")
+        };
+        // Mini bar plays (wavy = true -> settled at 1.0), then pauses and flattens to 0.0.
+        assert!(step(0.0, "bar-progress", true) > 0.99);
+        let mut flat = 1.0;
+        for i in 1..=40 {
+            flat = step(i as f64 * 0.03, "bar-progress", false);
+        }
+        assert!(flat < 0.02, "mini bar flattened on pause: {flat}");
+        // Opening Now Playing with a different slider id sees the already-flat state (no jump back to 1.0).
+        let np_first = step(1.25, "np-slider", false);
+        assert!(np_first < 0.02, "now playing must open already flat, got {np_first}");
+        // Unpausing on Now Playing settles to 1.0, and returning to mini bar stays wavy at 1.0.
+        let mut resumed = 0.0;
+        for i in 1..=40 {
+            resumed = step(1.25 + i as f64 * 0.03, "np-slider", true);
+        }
+        assert!(resumed > 0.98, "now playing resumed wavy: {resumed}");
+        let bar_back = step(2.50, "bar-progress", true);
+        assert!(bar_back > 0.98, "mini bar must stay wavy on return, got {bar_back}");
+    }
+
+    #[test]
+    fn sea_glass_slider_has_zero_glass_callbacks_and_morphs_wave_smoothly() {
+        let ctx = context();
+        let theme = Theme::default().with_glass(Some(crate::glass::GlassLook::new(
+            crate::glass::GlassStyle::Sea,
+            crate::glass::GlassVariant::Regular,
+            false,
+        )));
+        theme.install(&ctx);
+        let tokens = crate::glass::surface::slider(&theme, false).expect("sea glass slider tokens");
+
+        let run_frame = |time: f64, wavy: bool| -> (f32, Option<f32>, Option<f32>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 100.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                rect = Slider::new("sea-s", 0.5).width(400.0).wavy(wavy).show(ui).response.rect;
+            });
+            out.textures_delta.clear();
+            let callbacks = out
+                .shapes
+                .iter()
+                .filter(|s| matches!(s.shape, Shape::Callback(_)))
+                .count();
+            assert_eq!(callbacks, 0, "sea glass slider must emit zero GPU glass callbacks");
+
+            let mut wave_extent = 0.0_f32;
+            let mut wave_stroke_w = None;
+            let mut bar_height = None;
+            for s in &out.shapes {
+                if let Shape::Path(p) = &s.shape {
+                    if !p.closed && p.points.len() > 5 {
+                        let (lo, hi) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
+                            (lo.min(q.y), hi.max(q.y))
+                        });
+                        wave_extent = wave_extent.max(hi - lo);
+                        assert_eq!(p.stroke.color, egui::epaint::ColorMode::Solid(tokens.active));
+                        wave_stroke_w = Some(p.stroke.width);
+                    } else if p.closed && p.fill == tokens.active && !p.points.is_empty() {
+                        let (x0, x1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
+                            (lo.min(q.x), hi.max(q.x))
+                        });
+                        let (y0, y1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
+                            (lo.min(q.y), hi.max(q.y))
+                        });
+                        if x0 <= rect.left() + 2.0 && x1 > rect.left() + 50.0 {
+                            bar_height = Some(y1 - y0);
+                        }
+                    }
+                }
+            }
+            (wave_extent, wave_stroke_w, bar_height)
+        };
+
+        let dt = 1.0 / 60.0;
+        let mut t = 0.0;
+        let mut full = 0.0;
+        let mut playing_w = None;
+        for _ in 0..90 {
+            let (e, w, _) = run_frame(t, true);
+            full = e;
+            playing_w = w;
+            t += dt;
+        }
+        assert!(full > 3.5, "playing sea glass slider is wavy: {full}");
+        let playing_w = playing_w.expect("playing wave stroke");
+
+        let mut last = full;
+        let mut biggest_step = 0.0_f32;
+        let mut paused_h = None;
+        for _ in 0..180 {
+            t += dt;
+            let (e, _, bh) = run_frame(t, false);
+            assert!(e <= last + 0.05, "wave grew while pausing: {last} -> {e}");
+            biggest_step = biggest_step.max(last - e);
+            last = e;
+            if bh.is_some() {
+                paused_h = bh;
+            }
+        }
+        assert_eq!(last, 0.0, "wave did not flatten: {last}");
+        assert!(biggest_step < full * 0.25, "wave popped: {biggest_step} of {full}");
+        let paused_h = paused_h.expect("paused active bar in identical active color");
+        assert!(
+            (paused_h - playing_w).abs() < 0.25,
+            "paused thickness {paused_h} must match wave stroke {playing_w}",
+        );
+
+        let mut last = 0.0;
+        for _ in 0..180 {
+            t += dt;
+            let (e, _, _) = run_frame(t, true);
+            assert!(e <= full + 0.05, "overshoot: {e}");
+            assert!(e + 0.05 >= last || last == 0.0, "wave shrank while resuming: {last} -> {e}");
+            assert!(e - last < full * 0.25, "wave popped in: {last} -> {e}");
+            last = e;
+        }
+        assert!((last - full).abs() < 0.2, "{last} vs {full}");
     }
 }

@@ -23,6 +23,10 @@ pub struct SearchStrings {
     pub best_result: &'static str,
     pub more_tracks: &'static str,
     pub turn_on: &'static str,
+    pub preview_music: &'static str,
+    pub searching: &'static str,
+    pub recent_searches: &'static str,
+    pub open_link_in_player: &'static str,
     pub seeds: PluralForms,
 }
 
@@ -46,6 +50,10 @@ pub static RU: SearchStrings = SearchStrings {
     best_result: "Лучший результат",
     more_tracks: "Ещё треки",
     turn_on: "Включить",
+    preview_music: "Музыка",
+    searching: "Ищу…",
+    recent_searches: "Недавние запросы",
+    open_link_in_player: "Открыть ссылку в плеере",
     seeds: PluralForms { one: "сид", few: "сида", many: "сидов" },
 };
 
@@ -69,6 +77,10 @@ pub static EN: SearchStrings = SearchStrings {
     best_result: "Top result",
     more_tracks: "More tracks",
     turn_on: "Turn on",
+    preview_music: "Music",
+    searching: "Searching…",
+    recent_searches: "Recent searches",
+    open_link_in_player: "Open link in player",
     seeds: PluralForms { one: "seed", few: "seeds", many: "seeds" },
 };
 
@@ -91,6 +103,19 @@ pub fn fmt_results_for_in(loc: Locale, query: &str) -> String {
 /// Formats «Результаты для «{query}»» in the active locale.
 pub fn fmt_results_for(query: &str) -> String {
     fmt_results_for_in(locale(), query)
+}
+
+/// Formats «Все результаты для «{query}»» (`All results for “{query}”`).
+pub fn fmt_all_results_for_in(loc: Locale, query: &str) -> String {
+    match loc {
+        Locale::Ru => format!("Все результаты для «{query}»"),
+        Locale::En => format!("All results for “{query}”"),
+    }
+}
+
+/// Formats «Все результаты для «{query}»» in the active locale.
+pub fn fmt_all_results_for(query: &str) -> String {
+    fmt_all_results_for_in(locale(), query)
 }
 
 /// Formats «{name} нет в этой сборке.» (`{name} is not in this build.`).
@@ -292,5 +317,15 @@ mod tests {
         assert_eq!(RU.pick_files, "Выбрать файлы…");
         assert_eq!(RU.pick_files_title, "Выбрать файлы");
         assert_eq!(EN.pick_files_title, "Choose files");
+        assert_eq!(RU.preview_music, "Музыка");
+        assert_eq!(EN.preview_music, "Music");
+        assert_eq!(RU.searching, "Ищу…");
+        assert_eq!(EN.searching, "Searching…");
+        assert_eq!(RU.recent_searches, "Недавние запросы");
+        assert_eq!(EN.recent_searches, "Recent searches");
+        assert_eq!(RU.open_link_in_player, "Открыть ссылку в плеере");
+        assert_eq!(EN.open_link_in_player, "Open link in player");
+        assert_eq!(fmt_all_results_for_in(ru, "кино"), "Все результаты для «кино»");
+        assert_eq!(fmt_all_results_for_in(en, "kino"), "All results for “kino”");
     }
 }

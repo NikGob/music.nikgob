@@ -1,0 +1,270 @@
+//! Liquid Glass's mini-player: a slim glass capsule. A compact cover and
+//! the title on the left, plain white transport that lights up under the
+//! pointer, a hairline progress with its times, then the like, the volume
+//! as an icon and a thin slider, and ⋮. The same commands and menus as
+//! Material's pill.
+
+use std::time::Duration;
+
+use egui::{Align, Color32, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use nikgob_view::{Command, LikeTarget, Repeat, Status, ViewState};
+
+use super::{
+    PaneTab,
+    chrome::{self, Act, Chrome, WheelZone, Where},
+    common, liquid,
+    player_bar::{BarOutput, repeat_icon, repeat_tip},
+};
+use crate::{Icon, Theme, TypeRole, components::paint::{self, Radii}, glass, tokens::Elevation};
+
+/// The capsule's height.
+pub const HEIGHT: f32 = 58.0;
+
+pub fn show(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &ViewState,
+    pane: Option<PaneTab>,
+    medium: bool,
+    chrome: &mut Chrome,
+    out: &mut Vec<Command>,
+) -> BarOutput {
+    let ctx = ui.ctx().clone();
+    let theme = Theme::get(&ctx);
+    let s = theme.scheme;
+    let p = &state.player;
+    let mut result = BarOutput { open_now_playing: false, toggle_pane: None };
+    let label = glass::label(&theme);
+    let quiet = glass::label_variant(&theme);
+    let track = label.gamma_multiply(if theme.dark { 0.22 } else { 0.16 });
+    chrome.set_volume_button(None);
+    if !chrome.np_covering {
+        chrome.volume_zone(rect, WheelZone::Bar);
+    }
+    let wide = !medium && rect.width() >= 760.0;
+    let roomy = rect.width() >= 620.0;
+
+    // The capsule absorbs both clicks (Now Playing) and drags so gestures on
+    // empty chrome space never bleed into shelves or scroll areas beneath.
+    let bg = ui.interact(rect, ui.id().with("liquid-bar-bg"), Sense::click_and_drag());
+    let touch = glass::Touch::of(ui, ui.id().with("liquid-bar-glass"), &bg);
+    glass::Glass::new(rect).squircle(22.0).touch(glass::Touch { press: 0.0, ..touch }).paint(ui.painter());
+
+    glass::with_glass_scope(&ctx, || {
+        let inner = rect.shrink2(vec2(8.0, 7.0));
+        let mut row = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)).id_salt("liquid-bar"));
+        row.spacing_mut().item_spacing.x = 2.0;
+        let ui = &mut row;
+
+        // Cover and title: Now Playing; each artist opens their page.
+        let current = p.current.as_ref();
+        let info_w = if wide { 230.0 } else { 180.0 };
+        let (info_rect, info) = ui.allocate_exact_size(vec2(info_w, 44.0), Sense::click());
+        // Concentric inner cover corner inside the 22 dp squircle pill (inset 8 -> 14 dp).
+        let cover_r = glass::concentric(22.0, 8.0, 12.0);
+        let cover_rect = Rect::from_min_size(info_rect.min + vec2(0.0, (info_rect.height() - 42.0) * 0.5), vec2(42.0, 42.0));
+        paint::shadow(ui.painter(), cover_rect, Radii::all(cover_r), Elevation::Level1);
+        common::cover(ui, current.and_then(|t| t.cover.as_ref()), cover_rect, cover_r);
+        ui.painter().rect_stroke(
+            cover_rect,
+            cover_r,
+            egui::Stroke::new(0.5, Color32::WHITE.gamma_multiply(0.25)),
+            egui::StrokeKind::Inside,
+        );
+        let text_rect = Rect::from_min_max(info_rect.min + vec2(52.0, 1.0), info_rect.max - vec2(4.0, 1.0));
+        let mut tui = ui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+        tui.spacing_mut().item_spacing.y = 0.0;
+        match current {
+            Some(t) => {
+                let style = TypeRole::TitleSmall.style();
+                let w = tui.available_width().max(1.0);
+                let (_, r) = tui.allocate_space(vec2(w, style.line_height));
+                crate::components::marquee::paint_moving(&tui, r.min, egui::Id::new("bar-title"), &t.title, style, label, w, p.status == Status::Playing);
+                let format = TypeRole::BodySmall.style().text_format(quiet);
+                if let Some(r) = super::artist_links::label(&mut tui, "bar-artists", &t.artist, &t.artists, format) {
+                    chrome.nav = Some(r);
+                }
+            }
+            None => {
+                common::label(&mut tui, nikgob_core::i18n::player().nothing_playing, TypeRole::TitleSmall, label);
+            }
+        }
+        if info.clicked() && current.is_some() {
+            result.open_now_playing = true;
+        }
+        ui.add_space(6.0);
+
+        // Transport: white glyphs, toggles in the accent while on.
+        let tr = nikgob_core::i18n::player();
+        let buttons = state.prefs.player_buttons;
+        let btn = |ui: &mut Ui, salt: &str, icon: Icon, color, size: f32, filled: bool, tip: &str| {
+            let (r, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+            // Drawn twice while Now Playing grows out of it: ids of this ui.
+            let id = ui.make_persistent_id(salt);
+            liquid::icon_button(ui, r, id, icon, color, size, filled, tip)
+        };
+        if buttons.shuffle && super::wave_plays(state) {
+            if btn(ui, "bar-vibe", Icon::Refresh, label, 20.0, false, tr.wave_direction).clicked() {
+                out.push(Command::OtherVibe);
+            }
+        } else if buttons.shuffle {
+            let tip = if p.shuffle { tr.shuffle_on_tip } else { tr.shuffle_queue_tip };
+            if btn(ui, "bar-shuffle", Icon::Shuffle, if p.shuffle { s.primary } else { quiet }, 20.0, false, tip).clicked() {
+                out.push(Command::ToggleShuffle);
+            }
+        }
+        if btn(ui, "bar-prev", Icon::SkipPrevious, label, 26.0, true, tr.prev_tooltip).clicked() {
+            chrome::press_previous(ui.ctx(), state, out);
+        }
+        let playing = p.status == Status::Playing && !super::output::lost(state);
+        let buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+        let tip = if buffering { tr.buffering_tip } else { tr.play_pause_tip };
+        let (play_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+        let play_id = ui.make_persistent_id("bar-play");
+        let play = if buffering {
+            liquid::icon_button_blank(ui, play_rect, play_id, tip)
+        } else {
+            liquid::icon_button(ui, play_rect, play_id, if playing { Icon::Pause } else { Icon::PlayArrow }, label, 32.0, true, tip)
+        };
+        if buffering {
+            common::buffering_overlay(ui, play.rect, egui::Color32::TRANSPARENT, label);
+        }
+        if play.clicked() {
+            out.push(Command::TogglePlay);
+        }
+        if btn(ui, "bar-next", Icon::SkipNext, label, 26.0, true, tr.next_tooltip).clicked() {
+            out.push(Command::Next);
+        }
+        if buttons.repeat {
+            let on = p.repeat != Repeat::Off;
+            if btn(ui, "bar-repeat", repeat_icon(p.repeat), if on { s.primary } else { quiet }, 20.0, false, repeat_tip(p.repeat)).clicked() {
+                out.push(Command::CycleRepeat);
+            }
+        }
+        ui.add_space(10.0);
+
+        // What follows the progress: like, the output, the volume, the sleep
+        // timer, ⋮.
+        let show_like = roomy && buttons.like;
+        let show_lyrics = wide && PaneTab::Lyrics.on(&state.prefs) && buttons.lyrics;
+        let show_volume = wide;
+        let vol_w = 84.0;
+        let output_look = super::output::Look { circle: 36.0, pill: 26.0, content: label, accent: (s.primary, s.on_primary), collapsed: true };
+        let output_on = super::output::available(state) && state.target.is_some();
+        let output_w = super::output::slot_width(ui, state, "bar-output", output_look, output_on);
+        let sleep_w = super::sleep_ui::chip_width(ui, state, "bar-sleep", true);
+        let trailing = 38.0 * (f32::from(u8::from(show_like)) + f32::from(u8::from(show_lyrics)) + 1.0)
+            + if show_volume { 38.0 + vol_w + 8.0 } else { 0.0 }
+            + if output_w > 0.0 { output_w + 4.0 } else { 0.0 }
+            + sleep_w;
+
+        // Progress: its times either side of a hairline, with live elapsed
+        // readout while scrubbing.
+        let avail = ui.available_width() - trailing - 12.0;
+        let dur = p.duration.unwrap_or_default();
+        let speed = p.speed;
+        let progress_id = ui.make_persistent_id("bar-progress");
+        if avail >= 180.0 {
+            let (elapsed_rect, _) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::hover());
+            let (line, _) = ui.allocate_exact_size(vec2(avail - 2.0 * 44.0, 24.0), Sense::hover());
+            let o = liquid::thin_slider(ui, line, progress_id, p.fraction_now(), label, track);
+            if let Some(v) = o.committed {
+                out.push(Command::Seek(dur.mul_f32(v)));
+            }
+            let elapsed = o.held.map_or_else(|| p.position_now(), |v| dur.mul_f32(v));
+            let paint_time = |ui: &Ui, slot: Rect, d: Duration| {
+                let text = common::fmt_time(nikgob_view::heard_time(d, speed));
+                let g = ui.painter().layout_job(TypeRole::LabelSmall.style().job(text, quiet));
+                ui.painter().galley(slot.center() - g.size() * 0.5, g, quiet);
+            };
+            paint_time(ui, elapsed_rect, elapsed);
+            let (total_rect, _) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::hover());
+            paint_time(ui, total_rect, dur);
+        } else if avail > 0.0 {
+            let (line, _) = ui.allocate_exact_size(vec2(avail, 24.0), Sense::hover());
+            let o = liquid::thin_slider(ui, line, progress_id, p.fraction_now(), label, track);
+            if let Some(v) = o.committed {
+                out.push(Command::Seek(dur.mul_f32(v)));
+            }
+            if let Some(v) = o.held {
+                let text = common::fmt_time(nikgob_view::heard_time(dur.mul_f32(v), speed));
+                let (bg_col, fg_col, stroke) = glass::surface::tooltip(&theme).unwrap_or((
+                    if theme.dark {
+                        Color32::from_rgba_unmultiplied(38, 38, 42, 235)
+                    } else {
+                        Color32::from_rgba_unmultiplied(252, 252, 255, 242)
+                    },
+                    label,
+                    egui::Stroke::new(0.75, label.gamma_multiply(0.14)),
+                ));
+                let layer = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, progress_id.with("indicator")));
+                let g = layer.layout_job(TypeRole::LabelSmall.emphasized().job(text, fg_col));
+                let bsize = g.size() + vec2(16.0, 8.0);
+                let tx = line.left() + line.width() * v.clamp(0.0, 1.0);
+                let bx = tx.clamp(rect.left() + bsize.x * 0.5 + 8.0, rect.right() - bsize.x * 0.5 - 8.0);
+                let bubble = Rect::from_center_size(pos2(bx, rect.top() - bsize.y * 0.5 - 8.0), bsize);
+                let br = Radii::all(bubble.height() * 0.5);
+                paint::shadow(&layer, bubble, br, Elevation::Level1);
+                paint::container(&layer, bubble, br, bg_col, stroke);
+                layer.galley(bubble.center() - g.size() * 0.5, g, fg_col);
+            }
+        }
+        ui.add_space(8.0);
+
+        if show_like {
+            let liked = current.is_some_and(|t| t.liked);
+            let tip = format!("{} (Ctrl+L)", super::pages::like_label(liked));
+            if btn(ui, "bar-like", Icon::Favorite, if liked { s.primary } else { quiet }, 20.0, liked, &tip).clicked()
+                && let Some(t) = current
+            {
+                out.push(Command::Like(LikeTarget::Track(t.id), !liked));
+            }
+        }
+        if show_lyrics
+            && btn(ui, "bar-lyrics", Icon::Lyrics, if pane == Some(PaneTab::Lyrics) { s.primary } else { quiet }, 20.0, false, nikgob_core::i18n::lyrics().title).clicked()
+        {
+            result.toggle_pane = Some(PaneTab::Lyrics);
+        }
+        super::output::button(ui, state, "bar-output", output_look, output_on, chrome);
+        if show_volume {
+            let level = chrome.volume_now(&ctx, state);
+            if btn(ui, "bar-volume", Icon::volume(level, p.muted), quiet, 20.0, false, tr.volume_tip).clicked() {
+                out.push(Command::ToggleMute);
+            }
+            let (line, _) = ui.allocate_exact_size(vec2(vol_w, 24.0), Sense::hover());
+            let max = state.prefs.volume_boost.max_volume().max(0.01);
+            let shown = if p.muted { 0.0 } else { level / max };
+            let volume_id = ui.make_persistent_id("bar-volume-line");
+            let o = liquid::thin_slider(ui, line, volume_id, shown, label, track);
+            if let Some(v) = o.held.or(o.committed) {
+                chrome.push_volume(state, v * max, out);
+            }
+            ui.add_space(8.0);
+        }
+        super::sleep_ui::chip(ui, state, "bar-sleep", glass::inner_fill(&theme, 1.0), label, true, out);
+        let more = btn(ui, "bar-more", Icon::MoreVert, quiet, 20.0, false, nikgob_core::i18n::common().more);
+        let mut top = Vec::new();
+        top.extend((!show_like).then_some(Act::Like));
+        top.extend((!show_lyrics).then_some(Act::Lyrics));
+        top.extend((!show_volume).then_some(Act::Volume));
+        top.extend((super::output::available(state) && !output_on).then_some(Act::Output));
+        top.push(Act::Visualizer);
+        top.push(Act::SleepMenu);
+        if let Some(t) = current {
+            top.push(Act::SonicRoute);
+            let rows = Chrome::player_rows(&ctx, t, state, &top, true, false);
+            chrome.track_menu(&more, "bar-more", rows, t, state, Where::Bar, out);
+            chrome.track_context_menu(&info, "bar-track", || Chrome::player_rows(&ctx, t, state, &top, true, false), t, state, Where::Bar, out);
+        } else {
+            chrome.own_menu(&more, "bar-more", Chrome::own_rows(state, &top), state, out);
+        }
+    });
+
+    if bg.clicked() && p.current.is_some() {
+        result.open_now_playing = true;
+    }
+    if matches!(p.status, Status::Playing | Status::Buffering) {
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    result
+}

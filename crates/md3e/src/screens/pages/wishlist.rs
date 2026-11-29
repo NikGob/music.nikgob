@@ -253,29 +253,42 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     ui.add_space(8.0);
 
     // The lines: group heads and their items (only what the chip takes).
+    // Groups (including loose tracks) are ordered by their highest-priority
+    // matching item in `w.items` so real missing requests always appear ahead
+    // of background quality-upgrade misses (e.g. «FLAC не нашлось»).
     let mut lines: Vec<Line<'_>> = Vec::new();
     if grouped {
+        let rank_by_id: HashMap<WishlistId, usize> =
+            w.items.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
         let groups = if artist_view { &w.by_artist } else { &w.by_album };
+        let under = if artist_view { Under::Artist } else { Under::Album };
         let mut shown = std::collections::HashSet::new();
+        let mut sections: Vec<(usize, &WishlistGroup, Vec<&WishlistRow>, Under)> = Vec::new();
         for g in groups {
-            let rows: Vec<&WishlistRow> =
+            let mut rows: Vec<&WishlistRow> =
                 g.items.iter().filter_map(|id| by_id.get(id).copied()).filter(|r| f.takes(r.status, torrents)).collect();
             if rows.is_empty() {
                 continue;
             }
+            rows.sort_by_key(|r| rank_by_id.get(&r.id).copied().unwrap_or(usize::MAX));
+            let best = rank_by_id.get(&rows[0].id).copied().unwrap_or(usize::MAX);
             shown.extend(rows.iter().map(|r| r.id));
+            sections.push((best, g, rows, under));
+        }
+        // Items no group took (no album or artist known).
+        let mut rest: Vec<&WishlistRow> =
+            w.items.iter().filter(|r| f.takes(r.status, torrents) && !shown.contains(&r.id)).collect();
+        if !rest.is_empty() {
+            rest.sort_by_key(|r| rank_by_id.get(&r.id).copied().unwrap_or(usize::MAX));
+            let best = rank_by_id.get(&rest[0].id).copied().unwrap_or(usize::MAX);
+            sections.push((best, &LOOSE, rest, Under::Nothing));
+        }
+        sections.sort_by_key(|(best, ..)| *best);
+        for (_, g, rows, u) in sections {
             let waiting = rows.iter().filter(|r| r.status == St::Waiting).count() as u32;
             let open = rows.iter().map(|r| r.id).collect();
             lines.push(Line::Head { g, waiting, open });
-            let under = if artist_view { Under::Artist } else { Under::Album };
-            lines.extend(rows.into_iter().map(|r| Line::Item(r, under)));
-        }
-        // Items no group took (no album or artist known).
-        let rest: Vec<&WishlistRow> =
-            w.items.iter().filter(|r| f.takes(r.status, torrents) && !shown.contains(&r.id)).collect();
-        if !rest.is_empty() {
-            lines.push(Line::Head { g: &LOOSE, waiting: rest.iter().filter(|r| r.status == St::Waiting).count() as u32, open: rest.iter().map(|r| r.id).collect() });
-            lines.extend(rest.into_iter().map(|r| Line::Item(r, Under::Nothing)));
+            lines.extend(rows.into_iter().map(|r| Line::Item(r, u)));
         }
     } else {
         lines.extend(w.items.iter().filter(|r| f.takes(r.status, torrents)).map(|r| Line::Item(r, Under::Nothing)));

@@ -49,7 +49,13 @@ pub fn paint(ctx: &Context, painter: &Painter, rect: Rect, bass: f32, moving: bo
 /// otherwise hold back its drift or speed it up.
 pub fn paint_at(ctx: &Context, painter: &Painter, rect: Rect, bass: f32, phase: f32, strength: f32) {
     let theme = Theme::get(ctx);
-    let s = theme.scheme;
+    // Liquid Glass's page has no colour of its own: the clouds take the
+    // cover's (as Apple Music's player does).
+    let s = if theme.glass.is_some_and(crate::glass::GlassLook::liquid) {
+        ctx.data(|d| d.get_temp::<crate::ColorScheme>(cover_scheme_id())).unwrap_or(theme.scheme)
+    } else {
+        theme.scheme
+    };
     let colors = [s.primary, s.tertiary, s.secondary, s.primary_container];
     let strength = (if theme.dark { 0.20 } else { 0.16 } * (1.0 + 0.6 * bass) * strength.clamp(0.25, 2.0)).min(1.0);
     let size = rect.width().max(rect.height());
@@ -293,4 +299,10 @@ fn texture(ctx: &Context) -> TextureHandle {
     let t = ctx.load_texture("md3e-ambient-cloud", image.clone(), TextureOptions::LINEAR);
     ctx.data_mut(|d| d.insert_temp(id, t.clone()));
     t
+}
+
+/// Where the cover's own scheme is kept while Liquid Glass shows a neutral
+/// one ([`super::Md3eUi`] puts it there every frame).
+pub(crate) fn cover_scheme_id() -> egui::Id {
+    egui::Id::new("md3e-cover-scheme")
 }

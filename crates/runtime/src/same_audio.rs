@@ -723,14 +723,34 @@ impl Worker {
     }
 
     /// The other album of each track of one song on two albums, for its
-    /// menu («Есть и на альбоме «…»»).
+    /// menu («Есть и на альбоме «…»»). Read off the main worker thread so
+    /// `load_library` never stalls on SQLite scans.
     pub(crate) fn publish_recordings(&mut self) {
-        let albums = self.lib.recording_albums().unwrap_or_default();
-        if *self.state.read().also_on == albums {
-            return;
+        self.recordings_seq = self.recordings_seq.wrapping_add(1);
+        let seq = self.recordings_seq;
+        let (lib, later) = (self.lib.clone(), self.later_tx.clone());
+        let work = move || {
+            let albums = lib.recording_albums().unwrap_or_default();
+            let _ = later.send(crate::Later::new("recordings albums", move |w| {
+                if w.recordings_seq != seq {
+                    return;
+                }
+                if *w.state.read().also_on == albums {
+                    return;
+                }
+                let albums = Arc::new(albums);
+                w.publish(|s| s.also_on = albums);
+            }));
+        };
+        if let Some(svc) = &self.import {
+            svc.spawn_blocking(work);
+        } else if std::thread::Builder::new().name("nikgob-recordings".into()).spawn(work).is_err() {
+            let albums = self.lib.recording_albums().unwrap_or_default();
+            if *self.state.read().also_on != albums {
+                let albums = Arc::new(albums);
+                self.publish(|s| s.also_on = albums);
+            }
         }
-        let albums = Arc::new(albums);
-        self.publish(|s| s.also_on = albums);
     }
 
     /// «Разные песни» in a track's menu: it leaves its recording, and is

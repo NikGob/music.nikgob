@@ -26,6 +26,7 @@ mod music;
 mod net;
 mod preset;
 mod rows;
+pub(crate) mod search;
 mod services;
 mod system;
 
@@ -253,13 +254,34 @@ pub(super) fn page(
     at.stage = at.stage.map(|r| r.round_to_pixels(ctx.pixels_per_point()));
     if let Some(stage) = at.stage {
         // Under the stage, and what shows while it fades between screens.
-        let s = Theme::get(&ctx).scheme;
-        ui.painter().rect_filled(stage, stage::CORNER, s.surface_container_low);
+        let theme = Theme::get(&ctx);
+        if let Some(ct) = crate::glass::surface::card(&theme, 0, false) {
+            crate::components::paint::container(
+                ui.painter(),
+                stage,
+                crate::components::Radii::all(stage::CORNER),
+                ct.fill,
+                ct.stroke,
+            );
+        } else {
+            ui.painter().rect_filled(stage, stage::CORNER, theme.scheme.surface_container_low);
+        }
     }
 
     rows::set_mode(&ctx, rows::Mode { deep, dev: own, opacity: ui.opacity(), stage: at.stage.is_some() });
     let mut rui = ui.new_child(UiBuilder::new().max_rect(at.rows).id_salt(("settings-rows-ui", tab)));
-    let mut area = egui::ScrollArea::vertical().id_salt(("settings-rows", tab)).auto_shrink([false, false]);
+    // On a phone the rows take the shell's touch scroll: its first-frame
+    // axis lock keeps a horizontal swipe from nudging them, and drags
+    // claimed elsewhere leave them still.
+    let mut area = if crate::is_phone(&ctx) {
+        crate::vertical_scroll(&rui, ("settings-rows", tab), false, !crate::is_horizontal_drag(&ctx))
+    } else {
+        use egui::containers::scroll_area::ScrollSource;
+        egui::ScrollArea::vertical()
+            .id_salt(("settings-rows", tab))
+            .auto_shrink([false, false])
+            .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
+    };
     if let Some(y) = restore {
         area = area.vertical_scroll_offset(y);
     }
@@ -288,13 +310,18 @@ pub(super) fn page(
         // The divider and the foot span the page, not only the rows' column;
         // beside the stage, the rows' column (the stage and its buttons
         // stand still over the rest: the foot scrolled up under them).
-        let page = if beside {
+        let page = if crate::is_phone(&ctx) {
+            Rangef::new(at.rows.left() + 16.0, (at.rows.right() - 16.0).max(at.rows.left() + 16.0))
+        } else if beside {
             Rangef::new(ui.max_rect().left(), ui.max_rect().left() + at.content_w)
         } else {
             Rangef::new(ui.max_rect().left(), (ui.clip_rect().right() - 16.0).max(ui.max_rect().right()))
         };
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().hline(page, line.center().y, egui::Stroke::new(1.0, Theme::get(ui.ctx()).scheme.outline_variant));
+        let theme = Theme::get(ui.ctx());
+        let div = crate::glass::surface::divider(&theme, false)
+            .unwrap_or_else(|| egui::Stroke::new(1.0, theme.scheme.outline_variant));
+        ui.painter().hline(page, line.center().y, div);
         ui.add_space(16.0);
         brand::made_by(ui, page);
         ui.add_space(8.0);
@@ -515,6 +542,9 @@ fn restored(before: &Prefs, now: &Prefs) -> Prefs {
     p.metadata_contact = now.metadata_contact.clone();
     p.acoustid_configured = now.acoustid_configured;
     p.lastfm_configured = now.lastfm_configured;
+    p.lastfm_secret_configured = now.lastfm_secret_configured;
+    p.lastfm_session_configured = now.lastfm_session_configured;
+    p.lastfm_auth_pending = now.lastfm_auth_pending;
     p.listenbrainz_configured = now.listenbrainz_configured;
     p.home_card = now.home_card;
     p.home_hidden_mixes = now.home_hidden_mixes.clone();
@@ -524,8 +554,8 @@ fn restored(before: &Prefs, now: &Prefs) -> Prefs {
     p
 }
 
-/// «Настройки» and «Просто · Подробно» at the line's right (under the
-/// title when the page is too narrow for both). Returns a new mode.
+/// «Настройки» with «Просто · Подробно» at the line's right (or underneath on
+/// a very narrow window).
 fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
     let s = Theme::get(ui.ctx()).scheme;
     let width_key = egui::Id::new("settings-mode-w");
@@ -533,7 +563,13 @@ fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
     let w = ui.available_width();
     let h = Size::S.height();
     let (line, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
-    ui.painter().text(line.left_center(), Align2::LEFT_CENTER, i18n::nav().settings, TypeRole::HeadlineMedium.font_id(), s.on_surface);
+    ui.painter().text(
+        line.left_center(),
+        Align2::LEFT_CENTER,
+        i18n::nav().settings,
+        TypeRole::HeadlineMedium.font_id(),
+        s.on_surface,
+    );
     let at = if w < toggle_w + 220.0 {
         ui.add_space(8.0);
         let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -555,9 +591,29 @@ fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
     pick.map(|n| n == 1)
 }
 
-/// The seven tabs: a connected group, or a menu chip where they do not fit.
+/// The seven tabs: horizontal touch chips on phone, a connected group on wide
+/// windows, or a menu chip on narrow desktop windows.
 fn tabs(ui: &mut Ui, tab: usize) -> Option<usize> {
     let labels = i18n::settings::tabs();
+    if crate::is_phone(ui.ctx()) {
+        use egui::containers::scroll_area::{ScrollBarVisibility, ScrollSource};
+        let mut picked = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("set-tabs-phone")
+            .scroll_source(ScrollSource::ALL)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (i, label) in labels.iter().enumerate() {
+                        if ui.add(crate::components::FilterChip::new(*label, i == tab).id_salt(("set-tab-chip", i))).clicked() {
+                            picked = Some(i);
+                        }
+                    }
+                });
+            });
+        return picked;
+    }
     if ui.available_width() < 660.0 {
         let options: Vec<(String, bool)> = labels.iter().enumerate().map(|(i, t)| ((*t).to_owned(), i == tab)).collect();
         return rows::dropdown(ui, "set-tab-menu", labels[tab], &options);

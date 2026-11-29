@@ -1,0 +1,19 @@
+[test-groups]
+# Timing-sensitive runtime integration suites starve Tokio timers if run
+# concurrently with other heavy integration tests.
+runtime-serial = { max-threads = 1 }
+
+# CPU-heavy recommendation integration tests need bounded concurrency.
+runtime-recs = { max-threads = 2 }
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }
+leak-timeout = "500ms"
+
+[[profile.default.overrides]]
+filter = 'package(nikgob-runtime) & binary(it) & test(/^recs::/)'
+test-group = 'runtime-recs'
+
+[[profile.default.overrides]]
+filter = 'package(nikgob-runtime) & binary(it) & (test(/^rate_limits::/) | test(/^sources::/) | test(/^clips::/) | test(/^stream_analysis::/) | test(/^connect::/) | test(/^streaming::/) | test(/^streams::/))'
+test-group = 'runtime-serial'

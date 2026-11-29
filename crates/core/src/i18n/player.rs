@@ -413,6 +413,10 @@ pub enum QueueOrigin {
     Wishlist,
     /// A preview played from the «Найти песню…» dialog.
     FindSong,
+    /// «Плавно ко сну»: energy-descending sleep ramp queue.
+    SleepRamp,
+    /// «Звуковой маршрут»: geodesic audio bridge between two tracks.
+    SonicRoute { from: String, to: String },
     Custom(String),
 }
 
@@ -582,6 +586,23 @@ impl QueueOrigin {
                     Locale::En => "Find a song",
                 },
             ),
+            Self::SleepRamp => quoted(
+                match loc {
+                    Locale::Ru => "Играет ",
+                    Locale::En => "Playing ",
+                },
+                match loc {
+                    Locale::Ru => "Плавно ко сну",
+                    Locale::En => "Sleep Ramp",
+                },
+            ),
+            Self::SonicRoute { from, to } => quoted(
+                match loc {
+                    Locale::Ru => "Маршрут ",
+                    Locale::En => "Route ",
+                },
+                &format!("{from} → {to}"),
+            ),
             Self::Custom(s) => quoted(
                 match loc {
                     Locale::Ru => "Играет из ",
@@ -631,6 +652,11 @@ impl QueueOrigin {
                 Locale::Ru => "Найти песню".to_owned(),
                 Locale::En => "Find a song".to_owned(),
             }),
+            Self::SleepRamp => Some(match loc {
+                Locale::Ru => "Плавно ко сну".to_owned(),
+                Locale::En => "Sleep Ramp".to_owned(),
+            }),
+            Self::SonicRoute { from, to } => Some(format!("{from} → {to}")),
         }
     }
 
@@ -663,6 +689,8 @@ impl QueueOrigin {
             Self::World(s) => Some(format!("мира «{s}»")),
             Self::Wishlist => Some("«Хочу скачать»".to_owned()),
             Self::FindSong => Some("Найти песню".to_owned()),
+            Self::SleepRamp => Some("Плавно ко сну".to_owned()),
+            Self::SonicRoute { from, to } => Some(format!("{from} → {to}")),
             Self::Custom(s) => Some(s.clone()),
         }
     }

@@ -199,7 +199,7 @@ pub(crate) fn button(ui: &mut Ui, state: &ViewState, salt: &str, look: Look, wan
         0.0
     } else if resp.is_pointer_button_down_on() {
         state::PRESSED
-    } else if resp.hovered() {
+    } else if !crate::suppress_hover(&ctx) && resp.hovered() {
         state::HOVER
     } else {
         0.0
@@ -482,33 +482,45 @@ fn place(ui: &mut Ui, id: Id, p: &Place, room: &Room, devices: &[String], chosen
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let (s, motion) = (theme.scheme, theme.motion);
+    let on_glass = crate::glass::on(&ctx);
+    let liquid = crate::glass::liquid(&ctx);
     let mut hit = Hit::default();
     let w = ui.available_width();
     let (block, _) = ui.allocate_exact_size(vec2(w, room.height(sub_rows(devices))), Sense::hover());
-    let fill = anim::color(&ctx, id.with("bg"), if p.selected { s.secondary_container } else { clear(s.secondary_container) }, motion.fast_effects);
-    paint::container(ui.painter(), block, Radii::all(shape::LARGE), fill, Stroke::NONE);
+    let row_r = if on_glass { crate::glass::concentric(shape::LARGE_INCREASED, PAD, 12.0) } else { shape::LARGE };
+    let sel_bg = if on_glass { crate::glass::inner_fill(&theme, 1.3) } else { s.secondary_container };
+    let fill = anim::color(&ctx, id.with("bg"), if p.selected { sel_bg } else { clear(sel_bg) }, motion.fast_effects);
+    paint::container(ui.painter(), block, Radii::all(row_r), fill, Stroke::NONE);
     let row = Rect::from_min_size(block.min, vec2(w, ROW_H));
     let resp = ui.interact(row, id.with("row"), if clickable { Sense::click() } else { Sense::hover() });
     let content = if !p.enabled {
-        s.on_surface.gamma_multiply(state::DISABLED_CONTENT)
+        (if on_glass { crate::glass::label(&theme) } else { s.on_surface }).gamma_multiply(state::DISABLED_CONTENT)
+    } else if on_glass {
+        crate::glass::label(&theme)
     } else if p.selected {
         s.on_secondary_container
     } else {
         s.on_surface
     };
-    let variant = if !p.enabled || p.selected { content } else { s.on_surface_variant };
+    let variant = if !p.enabled || p.selected {
+        content
+    } else if on_glass {
+        crate::glass::label_variant(&theme)
+    } else {
+        s.on_surface_variant
+    };
     let layer_to = if !clickable {
         0.0
     } else if resp.is_pointer_button_down_on() {
         state::PRESSED
-    } else if resp.hovered() {
+    } else if !crate::suppress_hover(&ctx) && resp.hovered() {
         state::HOVER
     } else {
         0.0
     };
     let layer = anim::fraction(&ctx, id.with("layer"), layer_to, motion.fast_effects);
     if layer > 0.001 {
-        paint::state_layer(ui.painter(), row, Radii::all(shape::LARGE), content, layer);
+        paint::state_layer(ui.painter(), row, Radii::all(row_r), content, layer);
     }
     hit.row = clickable && resp.clicked();
     let salt = format!("output-{}", p.node.as_deref().unwrap_or("this"));
@@ -536,7 +548,13 @@ fn place(ui: &mut Ui, id: Id, p: &Place, room: &Room, devices: &[String], chosen
     let x = row.left() + TEXT_X;
     let max_w = (text_right - x).max(8.0);
     let top = if p.second.is_some() { row.center().y - (HEADLINE_H + SUPPORT_H) / 2.0 } else { row.center().y - HEADLINE_H / 2.0 };
-    let badge = p.guest.then(|| line(ui, nikgob_core::i18n::screens().guest, TypeRole::LabelSmall.style(), s.on_tertiary_container, 80.0));
+    let (guest_bg, guest_fg, guest_stroke) = if on_glass {
+        crate::glass::surface::badge_pill(&theme, true)
+            .unwrap_or((s.tertiary_container, s.on_tertiary_container, Stroke::NONE))
+    } else {
+        (s.tertiary_container, s.on_tertiary_container, Stroke::NONE)
+    };
+    let badge = p.guest.then(|| line(ui, nikgob_core::i18n::screens().guest, TypeRole::LabelSmall.style(), guest_fg, 80.0));
     let badge_w = badge.as_ref().map_or(0.0, |g| g.size().x + 12.0 + 8.0);
     let name = line(ui, &p.name, TypeRole::BodyLarge.style(), content, max_w - badge_w);
     let name_w = name.size().x;
@@ -544,8 +562,8 @@ fn place(ui: &mut Ui, id: Id, p: &Place, room: &Room, devices: &[String], chosen
     if let Some(g) = badge {
         let alpha = if p.enabled { 1.0 } else { state::DISABLED_CONTENT };
         let r = Rect::from_min_size(pos2(x + name_w + 8.0, top + (HEADLINE_H - 16.0) / 2.0), vec2(g.size().x + 12.0, 16.0));
-        paint::container(ui.painter(), r, Radii::all(8.0), s.tertiary_container.gamma_multiply(alpha), Stroke::NONE);
-        ui.painter().galley(pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, s.on_tertiary_container.gamma_multiply(alpha));
+        paint::container(ui.painter(), r, Radii::all(8.0), guest_bg.gamma_multiply(alpha), Stroke::new(guest_stroke.width, guest_stroke.color.gamma_multiply(alpha)));
+        ui.painter().galley(pos2(r.left() + 6.0, r.center().y - g.size().y / 2.0), g, guest_fg.gamma_multiply(alpha));
     }
     if let Some(second) = &p.second {
         let y = top + HEADLINE_H;
@@ -577,7 +595,7 @@ fn place(ui: &mut Ui, id: Id, p: &Place, room: &Room, devices: &[String], chosen
             }
             let chosen = if i == 0 { chosen_device.is_none() } else { chosen_device == Some(name) };
             let dr = sui.interact(shown, id.with(("device", i)), Sense::click());
-            let dl = anim::fraction(&ctx, id.with(("device-layer", i)), if dr.hovered() { state::HOVER } else { 0.0 }, motion.fast_effects);
+            let dl = anim::fraction(&ctx, id.with(("device-layer", i)), if !crate::suppress_hover(&ctx) && dr.hovered() { state::HOVER } else { 0.0 }, motion.fast_effects);
             let hl = Rect::from_min_max(pos2(r.left() + TEXT_X - 12.0, r.top() + 2.0), pos2(r.right() - 4.0, r.bottom() - 2.0));
             if dl > 0.001 {
                 paint::state_layer(sui.painter(), hl, Radii::all(shape::MEDIUM), content, dl);
@@ -614,15 +632,36 @@ fn place(ui: &mut Ui, id: Id, p: &Place, room: &Room, devices: &[String], chosen
         let mute = vui.add(IconButton::new(Icon::volume(shown, volume.muted)).size(Size::Xs).tooltip(nikgob_core::i18n::screens().mute_tooltip).id_salt(id.with("mute"))).clicked();
         let label_w = 40.0;
         let slider_w = (vui.available_width() - label_w - 8.0).max(48.0);
-        let track = if volume.duck { s.primary.gamma_multiply(0.45) } else { s.primary };
-        let o = Slider::new(id.with("slider"), shown)
-            .track(8.0)
-            .width(slider_w)
-            .colors(track, s.on_secondary_container.gamma_multiply(0.16))
-            .handle_color(s.primary)
-            .value_label(|v| format!("{:.0}%", v * 100.0))
-            .show(&mut vui);
-        let moved = o.dragging.or(o.committed);
+        let moved = if liquid {
+            let (line, _) = vui.allocate_exact_size(vec2(slider_w, 28.0), Sense::hover());
+            let label = crate::glass::label(&theme);
+            let fill = if volume.duck { label.gamma_multiply(0.45) } else { label };
+            let track_col = label.gamma_multiply(if theme.dark { 0.22 } else { 0.16 });
+            let o = super::liquid::thin_slider(&mut vui, line, id.with("slider-line"), shown, fill, track_col);
+            o.held.or(o.committed)
+        } else if crate::glass::sea(&ctx) {
+            let mut sl = Slider::new(id.with("slider"), shown)
+                .track(8.0)
+                .width(slider_w)
+                .value_label(|v| format!("{:.0}%", v * 100.0));
+            if volume.duck
+                && let Some(t) = crate::glass::surface::slider(&theme, true)
+            {
+                sl = sl.colors(t.active.gamma_multiply(0.45), t.inactive).handle_color(t.handle);
+            }
+            let o = sl.show(&mut vui);
+            o.dragging.or(o.committed)
+        } else {
+            let track = if volume.duck { s.primary.gamma_multiply(0.45) } else { s.primary };
+            let o = Slider::new(id.with("slider"), shown)
+                .track(8.0)
+                .width(slider_w)
+                .colors(track, s.on_secondary_container.gamma_multiply(0.16))
+                .handle_color(s.primary)
+                .value_label(|v| format!("{:.0}%", v * 100.0))
+                .show(&mut vui);
+            o.dragging.or(o.committed)
+        };
         let pct = moved.filter(|_| live).unwrap_or(shown);
         vui.add_sized(vec2(label_w, 20.0), egui::Label::new(TypeRole::LabelMedium.style().rich(format!("{:.0}%", pct * 100.0), content)).selectable(false));
         if live {
@@ -717,39 +756,46 @@ pub(crate) fn popover(chrome: &mut Chrome, ctx: &Context, state: &ViewState, out
             ui.set_opacity(alpha);
             let (r, _) = ui.allocate_exact_size(size, Sense::hover());
             let radii = Radii::all(shape::LARGE_INCREASED);
-            paint::shadow(ui.painter(), r, radii, Elevation::Level3);
-            paint::container(ui.painter(), r, radii, s.surface_container_high, Stroke::NONE);
-            // A click between the rows stays on it.
-            ui.interact(r, id.with("bg"), Sense::click());
-            let inner = r.shrink(PAD);
-            let mut col = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)).id_salt(id.with("col")));
-            col.set_clip_rect(r.intersect(ui.clip_rect()));
-            col.spacing_mut().item_spacing.y = 0.0;
-            egui::ScrollArea::vertical().id_salt(id.with("places")).max_height(list_h).auto_shrink([false, true]).show(&mut col, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (i, (p, room)) in places.iter().zip(&rooms).enumerate() {
-                    if i > 0 {
-                        ui.add_space(GAP);
+            let glass = crate::glass::Glass::new(r).squircle(shape::LARGE_INCREASED).large(true).materialize(alpha);
+            crate::glass::or_material(ui.painter(), glass, radii, s.surface_container_high, Elevation::Level3);
+            // A click or drag between the rows stays on it.
+            ui.interact(r, id.with("bg"), Sense::click_and_drag());
+            let mut body = |ui: &mut Ui| {
+                let inner = r.shrink(PAD);
+                let mut col = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)).id_salt(id.with("col")));
+                col.set_clip_rect(r.intersect(ui.clip_rect()));
+                col.spacing_mut().item_spacing.y = 0.0;
+                egui::ScrollArea::vertical().id_salt(id.with("places")).max_height(list_h).auto_shrink([false, true]).show(&mut col, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    for (i, (p, room)) in places.iter().zip(&rooms).enumerate() {
+                        if i > 0 {
+                            ui.add_space(GAP);
+                        }
+                        let this = p.node.is_none();
+                        let list: &[String] = if this { devices.as_slice() } else { &[] };
+                        let chevron = (this && !devices.is_empty()).then_some(devices_open);
+                        // This computer while it plays: its row opens the sound
+                        // devices; a device that plays here already: nothing.
+                        let clickable = p.enabled && if this { remote || !devices.is_empty() } else { !p.selected };
+                        let pid = id.with(("place", p.node.as_deref().unwrap_or("")));
+                        hits.push(place(ui, pid, p, room, list, chosen_device.as_deref(), chevron, clickable, &volume));
                     }
-                    let this = p.node.is_none();
-                    let list: &[String] = if this { devices.as_slice() } else { &[] };
-                    let chevron = (this && !devices.is_empty()).then_some(devices_open);
-                    // This computer while it plays: its row opens the sound
-                    // devices; a device that plays here already: nothing.
-                    let clickable = p.enabled && if this { remote || !devices.is_empty() } else { !p.selected };
-                    let pid = id.with(("place", p.node.as_deref().unwrap_or("")));
-                    hits.push(place(ui, pid, p, room, list, chosen_device.as_deref(), chevron, clickable, &volume));
+                });
+                // The footer under the places, at the popover's foot.
+                let foot = Rect::from_min_size(pos2(inner.left(), inner.bottom() - FOOT_H), vec2(inner.width(), FOOT_H));
+                let mut left = col.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)).id_salt(id.with("foot-left")));
+                let add = left.add(Button::new(nikgob_core::i18n::common().add).icon(Icon::Add).style(Style::Text).size(Size::Xs).id_salt(id.with("add")));
+                if add.clicked() {
+                    add_at = Some(add.rect);
                 }
-            });
-            // The footer under the places, at the popover's foot.
-            let foot = Rect::from_min_size(pos2(inner.left(), inner.bottom() - FOOT_H), vec2(inner.width(), FOOT_H));
-            let mut left = col.new_child(UiBuilder::new().max_rect(foot).layout(Layout::left_to_right(Align::Center)).id_salt(id.with("foot-left")));
-            let add = left.add(Button::new(nikgob_core::i18n::common().add).icon(Icon::Add).style(Style::Text).size(Size::Xs).id_salt(id.with("add")));
-            if add.clicked() {
-                add_at = Some(add.rect);
+                let mut right = col.new_child(UiBuilder::new().max_rect(foot).layout(Layout::right_to_left(Align::Center)).id_salt(id.with("foot-right")));
+                to_map = right.add(Button::new(nikgob_core::i18n::screens().network_map).icon(Icon::OpenInNew).style(Style::Text).size(Size::Xs).id_salt(id.with("map"))).clicked();
+            };
+            if crate::glass::on(ctx) {
+                crate::glass::with_glass_scope(ctx, || body(ui));
+            } else {
+                body(ui);
             }
-            let mut right = col.new_child(UiBuilder::new().max_rect(foot).layout(Layout::right_to_left(Align::Center)).id_salt(id.with("foot-right")));
-            to_map = right.add(Button::new(nikgob_core::i18n::screens().network_map).icon(Icon::OpenInNew).style(Style::Text).size(Size::Xs).id_salt(id.with("map"))).clicked();
         });
     let layer = area.response.layer_id;
     ctx.move_to_top(layer);

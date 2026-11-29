@@ -140,14 +140,21 @@ pub(crate) struct ConnectKeep {
     /// Files another device sent for tracks this library has no file of.
     files: HashMap<TrackId, PathBuf>,
     pulling: HashSet<TrackId>,
-    /// Tracks whose file could not be had (until the next load).
+    /// Tracks whose file could not be had (until the next load or peer reconnect).
     unpullable: HashSet<TrackId>,
+    /// Per-track peers whose on-demand pull already failed in this load.
+    failed_peers: HashMap<TrackId, HashSet<String>>,
 }
 
 impl ConnectKeep {
     /// The window shows another device's zone.
     pub(crate) fn remote(&self) -> bool {
         self.target.is_some()
+    }
+
+    /// True if a pulled file for `track` is currently present on disk.
+    pub(crate) fn has_file(&self, track: TrackId) -> bool {
+        self.files.get(&track).is_some_and(|p| p.is_file())
     }
 }
 
@@ -221,6 +228,11 @@ impl Worker {
         Some(c)
     }
 
+    /// Maximum allowed player volume under the active volume boost preference (`1.0`..=`2.0`).
+    pub(crate) fn volume_cap(&self) -> f32 {
+        self.state.read().prefs.volume_boost.max_volume()
+    }
+
     /// The volume and the mute show at once (the wheel), before the target
     /// says them.
     fn connect_optimistic(&mut self, rc: &RemoteCommand) {
@@ -229,7 +241,11 @@ impl Worker {
             (st.player.volume, st.player.muted)
         };
         let (volume, muted) = match rc {
-            RemoteCommand::SetVolume { volume } => (volume.clamp(0.0, 1.0), false),
+            RemoteCommand::SetVolume { volume } => {
+                let max_vol = self.volume_cap();
+                let v = if volume.is_finite() { volume.clamp(0.0, max_vol) } else { 0.0 };
+                (v, false)
+            }
             RemoteCommand::ToggleMute => (now, !muted),
             _ => return,
         };
@@ -794,7 +810,7 @@ impl Worker {
             (status, stood, now, 0.0)
         };
         let speed = if st.speed > 0.0 { st.speed } else { 1.0 };
-        let (volume, muted) = (st.volume.clamp(0.0, 1.0), st.muted);
+        let (volume, muted) = (if st.volume.is_finite() { st.volume.clamp(0.0, 2.0) } else { 0.0 }, st.muted);
         let (shuffle, repeat): (bool, Repeat) = (st.shuffle, st.repeat.into());
         let origin = st.origin.clone().unwrap_or_else(|| nikgob_view::QueueOrigin::from_legacy(st.context.as_deref()));
         let page = st.page.as_deref().and_then(nikgob_view::page_route);
@@ -932,6 +948,7 @@ impl Worker {
         self.connect.load_gen += 1;
         self.connect.pulling.clear();
         self.connect.unpullable.clear();
+        self.connect.failed_peers.clear();
         self.user_switch(EventOrigin::Manual);
         self.playback.stop();
         self.playing = None;
@@ -1006,9 +1023,56 @@ impl Worker {
         true
     }
 
-    /// Asks for `track`'s file from the device that drives this zone,
-    /// unless one is kept, on its way, or could not be had. Whether it is
-    /// on its way.
+    /// Clears failed pull records when a new owner peer comes online so
+    /// undownloaded library tracks can stream from it immediately.
+    pub(crate) fn connect_clear_unpullable(&mut self) {
+        self.connect.unpullable.clear();
+        self.connect.failed_peers.clear();
+    }
+
+    /// Picks the best online owner peer that holds a file of `track` in
+    /// `node_file` (excluding peers that already failed for `track`).
+    fn mesh_peer_for(&self, track: TrackId) -> Option<String> {
+        let owners = self.mesh.online_owners();
+        if owners.is_empty() {
+            return None;
+        }
+        let failed = self.connect.failed_peers.get(&track);
+        let candidates: Vec<String> = owners
+            .into_iter()
+            .filter(|id| failed.is_none_or(|f| !f.contains(id)))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        self.lib.peers_with_track(track, &candidates).ok()?.into_iter().next()
+    }
+
+    /// True when `track` is held by an online owner peer in `node_file` and
+    /// can be pulled on demand (so mesh playback beats falling back to streams).
+    pub(crate) fn has_mesh_peer_file(&self, track: TrackId) -> bool {
+        self.connect.link.is_some()
+            && !self.connect.files.contains_key(&track)
+            && !self.connect.unpullable.contains(&track)
+            && (self.connect.pulling.contains(&track) || self.mesh_peer_for(track).is_some())
+    }
+
+    /// Chooses which peer to pull `track` from: Connect's `pull_from` first
+    /// (unless it already failed), otherwise any online owner peer holding
+    /// `track` in `node_file`.
+    fn pull_peer_for(&self, track: TrackId) -> Option<String> {
+        if let Some(from) = &self.connect.pull_from {
+            let failed = self.connect.failed_peers.get(&track).is_some_and(|f| f.contains(from));
+            if !failed {
+                return Some(from.clone());
+            }
+        }
+        self.mesh_peer_for(track)
+    }
+
+    /// Asks for `track`'s file from the device that drives this zone or any
+    /// online owner peer holding it, unless one is kept, on its way, or could
+    /// not be had. Whether it is on its way.
     fn connect_pull(&mut self, track: TrackId) -> bool {
         if self.connect.files.contains_key(&track) || self.connect.unpullable.contains(&track) {
             return false;
@@ -1016,7 +1080,7 @@ impl Worker {
         if self.connect.pulling.contains(&track) {
             return true;
         }
-        let Some(from) = self.connect.pull_from.clone() else { return false };
+        let Some(from) = self.pull_peer_for(track) else { return false };
         let (load, keep) = (self.connect.load_gen, self.connect_keep());
         if !self.connect_send(ConnectJob::Pull { track, from, load, keep }) {
             return false;
@@ -1041,10 +1105,10 @@ impl Worker {
         keep
     }
 
-    /// The files of the next tracks fetched ahead (while this zone plays
-    /// what another device sent).
+    /// The files of the next tracks fetched ahead (either from Connect's
+    /// source device or from online owner peers in the mesh).
     pub(crate) fn connect_prefetch(&mut self) {
-        if self.connect.pull_from.is_none() {
+        if self.connect.pull_from.is_none() && self.mesh.online_owners().is_empty() {
             return;
         }
         for e in self.queue.ahead(PULL_AHEAD) {
@@ -1076,18 +1140,22 @@ impl Worker {
             Ok(path) => {
                 self.connect.files.insert(track, path);
             }
-            // A device that is no longer the one files come from: asked
-            // again of the one that is (below), never marked.
-            Err(why) if !current_source => log::info!("connect: no file of {track} from a device left: {why}"),
+            // A Connect source that changed mid-flight: retry from the new one.
+            Err(why) if self.connect.pull_from.is_some() && !current_source => {
+                log::info!("connect: no file of {track} from a device left: {why}");
+            }
             Err(why) => {
-                log::warn!("connect: no file of {track} from the other device: {why}");
-                self.connect.unpullable.insert(track);
+                log::warn!("connect: no file of {track} from {from}: {why}");
+                self.connect.failed_peers.entry(track).or_default().insert(from.to_owned());
+                if self.pull_peer_for(track).is_none() {
+                    self.connect.unpullable.insert(track);
+                }
             }
         }
         let have = self.connect.files.contains_key(&track);
         let waiting = self.playing.filter(|e| e.track == track && self.playing_source.is_none());
         if let Some(e) = waiting {
-            if !have && !current_source && self.connect_pull(track) {
+            if !have && self.connect_pull(track) {
                 return;
             }
             let paused = self.status == Status::Paused;
@@ -1096,7 +1164,10 @@ impl Worker {
                 // queue's current entry): nothing starts while paused.
                 self.connect_keep_paused(e, have);
             } else {
-                match have.then(|| self.request_skipping(e, &[])).flatten() {
+                // If the peer pull succeeded, plays the pulled file; if it
+                // failed, falls back to any available streaming source before
+                // skipping.
+                match self.request_skipping(e, &[]) {
                     // (A place it is to go on from: `start_with` seeks there.)
                     Some((req, source, kind)) => self.start_with(e, req, source, kind),
                     None => match self.queue.skip_forward() {

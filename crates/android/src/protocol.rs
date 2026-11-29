@@ -27,6 +27,17 @@ pub const LOGIN_CLOSED: i32 = 1;
 pub const LOGIN_REFUSED: i32 = 2;
 pub const LOGIN_ERROR: i32 = 3;
 
+/// Number of completed frames before dismissing the native Android launch overlay
+/// so `eglSwapBuffers` has presented `#FF141218` onto the `SurfaceView`.
+pub const FIRST_FRAME_SETTLE_FRAMES: u8 = 2;
+
+/// Notifies Android (`NativeBridge.onFirstFrameDrawn`) once initial GLES frames
+/// have been presented so the native launch overlay can fade out cleanly.
+pub fn notify_first_frame_drawn() {
+    #[cfg(target_os = "android")]
+    crate::android_entry::notify_first_frame_drawn();
+}
+
 /// Decodes a media button / notification action code from `NativeBridge.kt`.
 pub fn decode_media_action(code: i32) -> Option<SystemEvent> {
     match code {
@@ -185,6 +196,11 @@ mod tests {
             liked: true,
             art_path: Some("/data/user/0/dev.nikgob.music/files/cover.jpg".into()),
             art_url: None,
+            art_version: 3,
+            sync_active: true,
+            sync_done: 500,
+            sync_total: 1000,
+            sync_speed: 128_000,
         };
         let raw = encode_media_notice(&notice).expect("serialize");
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid json");
@@ -196,6 +212,12 @@ mod tests {
         assert_eq!(parsed["position_ms"], 15_000);
         assert_eq!(parsed["can_next"], true);
         assert_eq!(parsed["art_path"], "/data/user/0/dev.nikgob.music/files/cover.jpg");
+        assert!(parsed.get("art_url").is_none(), "None art_url omitted from JSON");
+        assert_eq!(parsed["art_version"], 3);
+        assert_eq!(parsed["sync_active"], true);
+        assert_eq!(parsed["sync_done"], 500);
+        assert_eq!(parsed["sync_total"], 1000);
+        assert_eq!(parsed["sync_speed"], 128_000);
     }
 
     #[test]

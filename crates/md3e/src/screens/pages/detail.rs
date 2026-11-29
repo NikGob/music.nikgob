@@ -44,6 +44,23 @@ pub(super) fn with_bar<R>(
     pages: &mut PageState,
     body: impl FnOnce(&mut Ui, &mut PageState) -> R,
 ) -> R {
+    if crate::glass::liquid(ui.ctx()) && !crate::is_phone(ui.ctx()) {
+        let scroll = (ui.clip_rect().top() + pages.top_inset - ui.cursor().top()).max(0.0);
+        if !title.is_empty() {
+            let s = Theme::get(ui.ctx()).scheme;
+            let style = crate::TypeStyle {
+                tracking: -0.4,
+                ..TypeRole::HeadlineLarge.style().with_weight(700)
+            };
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(style.rich(title, s.on_surface)).truncate());
+            ui.add_space(12.0);
+            if scroll > 48.0 {
+                pages.liquid_bar_title = Some(title.to_owned());
+            }
+        }
+        return body(ui, pages);
+    }
     let left = ui.cursor().left();
     let width = ui.available_width();
     let scroll = (ui.clip_rect().top() - ui.cursor().top()).max(0.0);
@@ -469,9 +486,10 @@ pub fn artist(
     };
     with_bar(ui, &a.card.name, pages, |ui, pages| {
         let mut nav = None;
+        let size = cover_size(ui);
         header(
             ui,
-            160.0,
+            size,
             a.card.image.as_ref(),
             Some(&a.card),
             |ui| {
@@ -703,13 +721,14 @@ fn edit_dialog(ctx: &Context, p: &PlaylistDetail, out: &mut Vec<Command>) {
                 });
             });
             ui.add_space(24.0);
-            submitted = TextField::new(&mut name, i18n::detail().name_label)
+            let mut field = TextField::new(&mut name, i18n::detail().name_label)
                 .outlined()
-                .background(s.surface_container_high)
                 .request_focus(!shown)
-                .id_salt("pl-name")
-                .show(ui)
-                .submitted;
+                .id_salt("pl-name");
+            if !crate::glass::on(ui.ctx()) {
+                field = field.background(s.surface_container_high);
+            }
+            submitted = field.show(ui).submitted;
             shown = true;
         });
     let save = res.action == Some(1) || (submitted && valid && open);
@@ -746,13 +765,15 @@ fn add_dialog(ctx: &Context, p: &PlaylistDetail, state: &ViewState, out: &mut Ve
         .action(i18n::common().done)
         .show_with(ctx, &mut open, |ui| {
             ui.add_space(24.0);
-            let o = TextField::new(&mut query, i18n::detail().add_search)
+            let mut field = TextField::new(&mut query, i18n::detail().add_search)
                 .outlined()
                 .leading_icon(Icon::Search)
-                .background(s.surface_container_high)
                 .request_focus(!shown)
-                .id_salt("pl-add-q")
-                .show(ui);
+                .id_salt("pl-add-q");
+            if !crate::glass::on(ui.ctx()) {
+                field = field.background(s.surface_container_high);
+            }
+            let o = field.show(ui);
             shown = true;
             if o.response.changed() {
                 search = Some(query.clone());

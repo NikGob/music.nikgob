@@ -24,6 +24,7 @@ mod install;
 mod library;
 mod mcp;
 mod media;
+mod mesh;
 mod mutate;
 mod outputs;
 mod play;
@@ -392,11 +393,15 @@ fn v1_router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route("/v1/player/mode", put(routes::mode))
         .route("/v1/player/volume", put(routes::volume))
         .route("/v1/player/duck", put(routes::duck).delete(routes::unduck))
+        .route("/v1/player/speed", put(mesh::set_speed))
         .route("/v1/player/output", put(routes::set_output))
         .route("/v1/player/snapshot", get(connect::snapshot))
         .route("/v1/player/load", post(connect::load))
         .route("/v1/player/remote", post(connect::remote))
         .route("/v1/outputs", get(routes::list_outputs))
+        .route("/v1/mesh", get(mesh::status))
+        .route("/v1/mesh/pins", post(mesh::set_pins))
+        .route("/v1/mesh/scope", put(mesh::set_scope))
         .route("/v1/queue", get(routes::queue).post(routes::queue_add).delete(routes::queue_clear))
         .route("/v1/queue/move", post(routes::queue_move))
         .route("/v1/queue/{entry}", delete(routes::queue_remove))
@@ -404,6 +409,7 @@ fn v1_router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route("/v1/search", get(library::search))
         .route("/v1/tracks/{id}", get(library::track))
         .route("/v1/tracks/{id}/lyrics", get(library::lyrics))
+        .route("/v1/lyrics/search", get(mesh::lyrics_search))
         .route("/v1/albums/{id}", get(library::album))
         .route("/v1/artists/{id}", get(library::artist))
         .route("/v1/playlists", get(library::playlists).post(mutate::create_playlist))
@@ -418,6 +424,7 @@ fn v1_router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route("/v1/stats/health", get(stats::health))
         .route("/v1/stats/similar", get(stats::similar))
         .route("/v1/discover/search", get(discover::search))
+        .route("/v1/discover/identify", get(mesh::discover_identify))
         .route("/v1/discover/artists/{id}/discography", get(discover::discography))
         .route("/v1/discover/share", get(discover::share))
         .route("/v1/downloads", get(downloads::inspect).post(downloads::enqueue))
@@ -579,12 +586,13 @@ mod tests {
     async fn an_in_process_caller_has_its_rights() {
         use axum::body::Body;
         use nikgob_view::{ApiActor, ApiPreset};
+        let tmp = tempfile::tempdir().unwrap();
         let library = Library::open_in_memory().unwrap();
         let rt = nikgob_runtime::Runtime::start(
             nikgob_runtime::RuntimeConfig {
                 library: library.clone(),
                 streams: Vec::new(),
-                library_dir: std::env::temp_dir(),
+                library_dir: tmp.path().to_path_buf(),
                 prefs: nikgob_view::Prefs::default(),
                 prefs_path: None,
                 settings_path: None,
@@ -615,12 +623,13 @@ mod tests {
     async fn the_install_script_wants_the_invite() {
         use axum::body::Body;
         use axum::http::{Request, StatusCode};
+        let tmp = tempfile::tempdir().unwrap();
         let library = Library::open_in_memory().unwrap();
         let rt = nikgob_runtime::Runtime::start(
             nikgob_runtime::RuntimeConfig {
                 library: library.clone(),
                 streams: Vec::new(),
-                library_dir: std::env::temp_dir(),
+                library_dir: tmp.path().to_path_buf(),
                 prefs: nikgob_view::Prefs::default(),
                 prefs_path: None,
                 settings_path: None,

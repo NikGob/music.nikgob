@@ -52,7 +52,7 @@ use axum::body::Body;
 use nikgob_core::model::{Codec, Source, SourceKind};
 use nikgob_library::Library;
 use nikgob_core::model::TrackId;
-use nikgob_library::replica::{CheckAnswer, CheckAsk, Held, HeldFile, Keep, MasterItem, MastersPage, Offer, Want, best_offers, held_satisfies, plan_tracks};
+use nikgob_library::replica::{CheckAnswer, CheckAsk, Held, HeldFile, Keep, MasterItem, MastersPage, Offer, Want, best_offers_for, held_satisfies, held_satisfies_for, plan_tracks, plan_tracks_for};
 use nikgob_view::{Command, MeshCopy, MeshProfile, MeshScope, MeshTransfer};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -80,7 +80,7 @@ use audit::confirmed;
 use io::{Part, find_part, open_part, place_song, put_in_place, receive_paced, verify_part, write_note};
 #[cfg(test)]
 use plan::{Rehash, held_on_disk, masters_on_disk, plan_masters};
-use io::pull;
+use io::{PullOutcome, pull};
 use plan::replan;
 
 #[cfg(all(test, unix))]
@@ -90,8 +90,16 @@ use io::{place_master, read_note};
 #[cfg(test)]
 use plan::{masters_bytes, masters_plan, masters_progress, planned_bytes, songs_progress};
 
-/// Files pulled at once.
+/// Files pulled at once per online peer.
 pub(crate) const AT_ONCE: usize = 2;
+/// Upper cap on total concurrent pulls across all online owner peers.
+pub(crate) const MAX_AT_ONCE: usize = 6;
+/// How long a peer that failed a transfer is deprioritized behind healthy peers.
+const PEER_COOL: Duration = Duration::from_secs(30);
+/// Longest cooldown after repeated transport failures on a peer.
+const PEER_COOL_MAX: Duration = Duration::from_secs(300);
+/// How far ahead in the queue we scan to keep idle peers busy in parallel.
+const PICK_WINDOW: usize = 32;
 /// Bytes a second all pulls together take at most (the home network and
 /// the music playing keep their room).
 pub(crate) const RATE: f64 = (32u64 << 20) as f64;
@@ -181,24 +189,41 @@ pub(crate) struct ReplicaShared {
     /// What this device's plan gives it and what of it it holds (none: no
     /// such plan).
     copy: Mutex<Option<MeshCopy>>,
+    /// This device's effective storage assignment (local edit or latest from
+    /// an owner peer, persisted in `mesh/replica.json`).
+    assigned: Mutex<Option<Assigned>>,
     /// The devices whose pulls the owner paused here (this one's id: its
     /// own).
     paused: Mutex<HashSet<String>>,
-    /// Wakes the loop (a pause, a resume).
-    poke: Notify,
+    /// Wakes the loop (a pause, a resume, a local profile/pin change).
+    pub(crate) poke: Notify,
     /// Where the pauses are kept (none: not kept).
     file: Option<PathBuf>,
+    /// Where this device's storage assignment is kept (`mesh/replica.json`).
+    assigned_file: Option<PathBuf>,
 }
 
 impl ReplicaShared {
-    /// The pauses kept in `file`: restored before the pull loop starts.
+    /// The pauses kept in `file` and this device's kept assignment in the
+    /// sibling `replica.json`: restored before the pull loop starts.
     pub(crate) fn load(file: PathBuf) -> Self {
         let paused: HashSet<String> =
             std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok()).unwrap_or_default().into_iter().collect();
         if !paused.is_empty() {
             log::info!("replica: {} devices' pulls paused here", paused.len());
         }
-        Self { paused: Mutex::new(paused), file: Some(file), ..Self::default() }
+        let assigned_file = file.parent().map(|d| d.join(SAVED));
+        let assigned = assigned_file
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice::<Assigned>(&b).ok());
+        Self {
+            paused: Mutex::new(paused),
+            assigned: Mutex::new(assigned),
+            file: Some(file),
+            assigned_file,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn transfer(&self) -> Option<MeshTransfer> {
@@ -207,6 +232,47 @@ impl ReplicaShared {
 
     pub(crate) fn copy(&self) -> Option<MeshCopy> {
         *self.copy.lock()
+    }
+
+    pub(crate) fn assigned(&self) -> Option<Assigned> {
+        self.assigned.lock().clone()
+    }
+
+    pub(crate) fn set_assigned(&self, next: Assigned) {
+        let changed = {
+            let mut g = self.assigned.lock();
+            if g.as_ref() == Some(&next) {
+                false
+            } else {
+                *g = Some(next.clone());
+                true
+            }
+        };
+        if !changed {
+            return;
+        }
+        if let Some(file) = &self.assigned_file {
+            match serde_json::to_vec(&next) {
+                Ok(bytes) => {
+                    if let Err(e) = crate::keys::write_atomic(file, &bytes, false) {
+                        log::warn!("replica: {}: {e}", file.display());
+                    }
+                }
+                Err(e) => log::warn!("replica: the profile not kept: {e}"),
+            }
+        }
+        log::info!("replica: this device stores «{}»", next.profile.label());
+        self.poke.notify_one();
+    }
+
+    pub(crate) fn clear_assigned(&self) {
+        let had = self.assigned.lock().take().is_some();
+        if had && let Some(file) = &self.assigned_file {
+            let _ = std::fs::remove_file(file);
+        }
+        if had {
+            self.poke.notify_one();
+        }
     }
 
     pub(crate) fn pause_list(&self) -> Vec<String> {
@@ -409,6 +475,10 @@ impl Job {
 pub(crate) struct Dirs {
     pub(crate) library: PathBuf,
     pub(crate) masters: PathBuf,
+    /// Phone Opus-only mode: skip lossless masters and transcode lossless tracks to Opus.
+    pub(crate) opus_only: bool,
+    /// Target VBR bitrate when transcoding lossless tracks to Opus.
+    pub(crate) opus_bitrate: u32,
 }
 
 /// A file that failed: how often, and when it is tried again.
@@ -424,6 +494,7 @@ struct Puller {
     /// When the queue was planned, and for what.
     planned_at: Option<Instant>,
     plan_for: Option<Assigned>,
+    plan_opus_only: bool,
     /// The last plan was cut at [`QUEUE_MAX`]: the next comes as soon as
     /// it is done, the round goes on.
     cut: bool,
@@ -436,7 +507,14 @@ struct Puller {
     sizes: HashMap<String, Option<u64>>,
     /// The holder's last word (also kept on disk).
     saved: Option<Assigned>,
-    next_start: Option<Instant>,
+    /// Currently running pulls assigned to each primary peer.
+    in_flight: HashMap<String, usize>,
+    /// Per-peer start pacing so consecutive starts to the same peer stay `GAP` apart.
+    peer_start: HashMap<String, Instant>,
+    /// Recent transport failures per peer: `(consecutive_fails, cooldown_until)`.
+    peer_fails: HashMap<String, (u32, Instant)>,
+    /// Monotonic round-robin cursor for balanced tie-breaking across equal-load peers.
+    rr_cursor: u64,
     /// No file starts before this (a disk without room).
     room_wait: Option<Instant>,
     /// The round's bytes in all (done ones included).
@@ -461,6 +539,100 @@ impl Puller {
         w.fails = w.fails.saturating_add(1);
         w.until = Instant::now() + retry_after(w.fails);
     }
+
+    fn note_peer_fail(&mut self, peer: String, now: Instant) {
+        let entry = self.peer_fails.entry(peer).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        let mult = 1u32 << entry.0.saturating_sub(1).min(4);
+        entry.1 = now + PEER_COOL.saturating_mul(mult).min(PEER_COOL_MAX);
+    }
+
+    fn release_peer(&mut self, peer: &str) {
+        if let Some(n) = self.in_flight.get_mut(peer) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.in_flight.remove(peer);
+            }
+        }
+    }
+
+    /// Picks the next launchable job from the front [`PICK_WINDOW`] entries of
+    /// `self.queue`, returning the job and its load-balanced peer order.
+    fn pick_next_job(&mut self, peers: &[String], now: Instant) -> Option<(Job, Vec<String>)> {
+        let mut idx = 0usize;
+        let mut inspected = 0usize;
+        while idx < self.queue.len() && inspected < PICK_WINDOW {
+            let holders: Vec<String> = self.queue[idx].holders().into_iter().filter(|p| peers.contains(p)).collect();
+            if holders.is_empty() || self.waiting(&self.queue[idx].key()) {
+                self.queue.remove(idx);
+                continue;
+            }
+            inspected += 1;
+            let mut ordered = order_peers(&holders, &self.in_flight, &self.peer_fails, now, self.rr_cursor);
+            let any_healthy = ordered.iter().any(|p| !self.peer_fails.get(p).is_some_and(|(_, until)| now < *until));
+            let chosen_pos = ordered.iter().position(|p| {
+                let cooling = self.peer_fails.get(p).is_some_and(|(_, until)| now < *until);
+                if any_healthy && cooling {
+                    return false;
+                }
+                let load = self.in_flight.get(p).copied().unwrap_or(0);
+                let paced = self.peer_start.get(p).is_some_and(|t| now < *t);
+                load < AT_ONCE && !paced
+            });
+            if let Some(pos) = chosen_pos {
+                if pos > 0 {
+                    let p = ordered.remove(pos);
+                    ordered.insert(0, p);
+                }
+                let job = self.queue.remove(idx)?;
+                return Some((job, ordered));
+            }
+            idx += 1;
+        }
+        None
+    }
+}
+
+/// Effective total concurrent pulls across `peer_count` online owner peers.
+pub(crate) fn effective_limit(peer_count: usize) -> usize {
+    peer_count.max(1).saturating_mul(AT_ONCE).min(MAX_AT_ONCE)
+}
+
+/// Orders online `holders` for balanced parallel pulling:
+/// 1. Healthy peers come ahead of peers in transport-failure cooldown.
+/// 2. Peers with fewer active pulls come first.
+/// 3. Equal-load peers rotate deterministically by `rr`.
+pub(crate) fn order_peers(
+    holders: &[String],
+    in_flight: &HashMap<String, usize>,
+    peer_fails: &HashMap<String, (u32, Instant)>,
+    now: Instant,
+    rr: u64,
+) -> Vec<String> {
+    let mut unique: Vec<String> = Vec::with_capacity(holders.len());
+    for h in holders {
+        if !unique.contains(h) {
+            unique.push(h.clone());
+        }
+    }
+    if unique.len() <= 1 {
+        return unique;
+    }
+    unique.sort();
+    let len = unique.len();
+    let shift = (rr as usize) % len;
+    let mut ranked: Vec<(bool, usize, u32, usize, String)> = unique
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let (fail_count, cooling) = peer_fails.get(&p).map(|(n, until)| (*n, now < *until)).unwrap_or((0, false));
+            let load = in_flight.get(&p).copied().unwrap_or(0);
+            let rotated = (i + len - shift) % len;
+            (cooling, load, if cooling { fail_count } else { 0 }, rotated, p)
+        })
+        .collect();
+    ranked.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+    ranked.into_iter().map(|(_, _, _, _, p)| p).collect()
 }
 
 /// The wait after `fails` failures of a file.
@@ -503,9 +675,38 @@ fn owner_presences(sh: &Shared) -> Vec<crate::presence::Presence> {
         .collect()
 }
 
-/// What the ring holder (among `presences`) gives device `me` to store.
+/// Best remote storage assignment for `me` across owner `presences`:
+/// highest `updated_ms` wins; legacy entries (`updated_ms == 0`) are only
+/// accepted from the ring holder.
 pub(crate) fn assigned_by(presences: &[crate::presence::Presence], me: &str) -> Option<Assigned> {
-    presences.iter().filter(|p| p.holder).find_map(|p| p.assign.iter().find(|a| a.node == me).cloned())
+    let mut best: Option<(Assigned, bool)> = None;
+    for p in presences {
+        let Some(a) = p.assign.iter().find(|a| a.node == me) else { continue };
+        if !p.holder && a.updated_ms <= 0 {
+            continue;
+        }
+        let replace = match &best {
+            None => true,
+            Some((cur, cur_holder)) => {
+                a.updated_ms > cur.updated_ms || (a.updated_ms == cur.updated_ms && p.holder && !*cur_holder)
+            }
+        };
+        if replace {
+            best = Some((a.clone(), p.holder));
+        }
+    }
+    best.map(|(a, _)| a)
+}
+
+/// Whether a remote assignment `remote` should supersede `current`.
+pub(crate) fn should_adopt(current: Option<&Assigned>, remote: &Assigned) -> bool {
+    match current {
+        None => true,
+        Some(cur) if cur == remote => false,
+        Some(cur) if remote.updated_ms > cur.updated_ms => true,
+        Some(cur) if remote.updated_ms == 0 && cur.updated_ms == 0 => true,
+        Some(_) => false,
+    }
 }
 
 /// Whether the pulls of `me` are paused: by the owner here (`here`), or by
@@ -514,37 +715,35 @@ pub(crate) fn paused_by(here: &HashSet<String>, presences: &[crate::presence::Pr
     here.contains(me) || presences.iter().any(|p| p.pause.iter().any(|n| n == me))
 }
 
-/// The holder's word now, or the last one kept; a new word is kept on
-/// disk. None when this device is in no ring (the kept word goes).
+/// This device's effective storage assignment (local edit or latest from
+/// any owner peer); cleared if this device leaves the ring.
 fn assignment(sh: &Shared, me: &str, st: &mut Puller) -> Option<Assigned> {
     let in_ring = sh.state.lock().ring.as_ref().is_some_and(|r| r.me.scope == MeshScope::Owner);
-    let file = sh.paths.dir.join(SAVED);
     if !in_ring {
-        if st.saved.take().is_some() {
-            let _ = std::fs::remove_file(&file);
-        }
+        st.saved = None;
+        sh.replica.clear_assigned();
         return None;
     }
-    if let Some(now) = assigned_by(&owner_presences(sh), me)
-        && st.saved.as_ref() != Some(&now)
+    // Sync with any local change made via `ReplicaShared::set_assigned`.
+    let shared_cur = sh.replica.assigned();
+    if let Some(ref cur) = shared_cur
+        && st.saved.as_ref() != Some(cur)
     {
-        match serde_json::to_vec(&now) {
-            Ok(bytes) => {
-                if let Err(e) = crate::keys::write_atomic(&file, &bytes, false) {
-                    log::warn!("replica: {}: {e}", file.display());
-                }
-            }
-            Err(e) => log::warn!("replica: the profile not kept: {e}"),
-        }
-        log::info!("replica: this device stores «{}»", now.profile.label());
-        st.saved = Some(now);
+        st.saved = Some(cur.clone());
+    }
+    if let Some(remote) = assigned_by(&owner_presences(sh), me)
+        && should_adopt(st.saved.as_ref(), &remote)
+    {
+        sh.replica.set_assigned(remote.clone());
+        st.saved = Some(remote);
+        sh.notify();
     }
     st.saved.clone()
 }
 
-/// The holder's last word kept on disk.
+/// The last word kept on disk.
 fn load_saved(sh: &Shared) -> Option<Assigned> {
-    std::fs::read(sh.paths.dir.join(SAVED)).ok().and_then(|b| serde_json::from_slice(&b).ok())
+    sh.replica.assigned().or_else(|| std::fs::read(sh.paths.dir.join(SAVED)).ok().and_then(|b| serde_json::from_slice(&b).ok()))
 }
 
 // ------------------------------------------------------------ requests
@@ -596,8 +795,13 @@ async fn masters_of(sh: &Arc<Shared>, peer: &str) -> Result<Vec<MasterItem>, Str
 
 // ------------------------------------------------------------- the loop
 
-/// A pull's end: the job, the plan it was of, how it went.
-type Done = (Job, u64, Result<u64, Failed>);
+/// A pull's end: the job, the plan it was of, primary peer slot, and outcome.
+type Done = (Job, u64, String, PullOutcome);
+
+/// Active poll cadence while transfers are running or owner peers are online.
+const ACTIVE_TICK: Duration = Duration::from_secs(1);
+/// Gentle fallback cadence when idle with no running pulls and no online owner peers.
+const IDLE_TICK: Duration = Duration::from_secs(60);
 
 /// Pulls what this device should hold, until the mesh stops (it is aborted
 /// then; the running pulls go with it, their parts stay).
@@ -607,42 +811,61 @@ pub(crate) async fn run(sh: Arc<Shared>) {
     let ctl = Arc::new(Ctl::new(RATE));
     let mut st = Puller { saved: load_saved(&sh), ..Puller::default() };
     let mut tasks: JoinSet<Done> = JoinSet::new();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    turn(&sh, &lib, &me, &ctl, &mut st, &mut tasks).await;
     loop {
+        let running = sh.node.lock().is_some();
+        let idle_offline = tasks.is_empty() && (!running || owner_peers(&sh).is_empty());
+        let wait = if idle_offline { IDLE_TICK } else { ACTIVE_TICK };
         tokio::select! {
-            _ = tick.tick() => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = sh.replica.poke.notified() => {}
             Some(done) = tasks.join_next(), if !tasks.is_empty() => match done {
-                Ok((job, era, Ok(bytes))) => {
-                    log::debug!("replica: {} kept ({bytes} bytes)", job.key());
-                    st.failed.remove(&job.key());
-                    // The plan's progress moves with each file kept (the
-                    // next plan counts the disk again).
-                    if era == ctl.era.load(Ordering::Relaxed)
-                        && let Some(c) = st.copy.as_mut()
-                    {
-                        c.done = c.done.saturating_add(job.size()).min(c.goal);
+                Ok((job, era, primary, outcome)) => {
+                    let now = Instant::now();
+                    st.release_peer(&primary);
+                    for bad in outcome.failed_peers {
+                        st.note_peer_fail(bad, now);
+                    }
+                    if let Some(good) = outcome.served_by {
+                        st.peer_fails.remove(&good);
+                    }
+                    match outcome.result {
+                        Ok(bytes) => {
+                            log::debug!("replica: {} kept ({bytes} bytes)", job.key());
+                            st.failed.remove(&job.key());
+                            // The plan's progress moves with each file kept (the
+                            // next plan counts the disk again).
+                            if era == ctl.era.load(Ordering::Relaxed)
+                                && let Some(c) = st.copy.as_mut()
+                            {
+                                c.done = c.done.saturating_add(job.size()).min(c.goal);
+                            }
+                        }
+                        // A pull of an older plan is dropped with it.
+                        Err(Failed::Stopped) => {
+                            if era == ctl.era.load(Ordering::Relaxed) {
+                                st.queue.push_front(job);
+                            }
+                        }
+                        Err(Failed::NoRoom) => {
+                            log::info!("replica: the disk is near its reserve; {} waits", job.key());
+                            st.room_wait = Some(now + ROOM_WAIT);
+                            if era == ctl.era.load(Ordering::Relaxed) {
+                                st.queue.push_front(job);
+                            }
+                        }
+                        Err(e) => {
+                            log::info!("replica: {} not pulled: {e:?}", job.key());
+                            st.fail(job.key());
+                        }
                     }
                 }
-                // A pull of an older plan is dropped with it.
-                Ok((job, era, Err(Failed::Stopped))) => {
-                    if era == ctl.era.load(Ordering::Relaxed) {
-                        st.queue.push_front(job);
+                Err(e) => {
+                    log::warn!("replica: a pull ended badly: {e}");
+                    if tasks.is_empty() {
+                        st.in_flight.clear();
                     }
                 }
-                Ok((job, era, Err(Failed::NoRoom))) => {
-                    log::info!("replica: the disk is near its reserve; {} waits", job.key());
-                    st.room_wait = Some(Instant::now() + ROOM_WAIT);
-                    if era == ctl.era.load(Ordering::Relaxed) {
-                        st.queue.push_front(job);
-                    }
-                }
-                Ok((job, _, Err(e))) => {
-                    log::info!("replica: {} not pulled: {e:?}", job.key());
-                    st.fail(job.key());
-                }
-                Err(e) => log::warn!("replica: a pull ended badly: {e}"),
             },
         }
         turn(&sh, &lib, &me, &ctl, &mut st, &mut tasks).await;
@@ -684,7 +907,12 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
         let st = sh.rt.state();
         let library = st.prefs.library_dir.clone();
         let masters = if st.prefs.masters_dir.as_os_str().is_empty() { library.join(".musiclib").join("masters") } else { st.prefs.masters_dir.clone() };
-        Dirs { library, masters }
+        Dirs {
+            library,
+            masters,
+            opus_only: st.prefs.phone_opus_only,
+            opus_bitrate: st.prefs.opus_bitrate.clamp(64, 320),
+        }
     };
     let keeps = assigned.as_ref().filter(|a| a.profile.stores() && a.profile.format().ready());
     let Some(a) = keeps.filter(|_| running && !dirs.library.as_os_str().is_empty()).cloned() else {
@@ -695,10 +923,12 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
         show(sh, st, ctl, tasks, false);
         return;
     };
-    // A new profile or new pins: what the old plan still had to pull goes
-    // at once.
-    if st.plan_for.as_ref().is_some_and(|p| *p != a) {
-        log::info!("replica: the profile or the pins changed; planned again");
+    // A new profile, pins, or Opus-only mode: what the old plan still had to
+    // pull goes at once (ignoring timestamp-only refreshes).
+    let same_plan = |p: &Assigned, q: &Assigned| p.profile == q.profile && p.liked == q.liked && p.playlists == q.playlists;
+    let plan_changed = st.plan_for.as_ref().is_some_and(|p| !same_plan(p, &a) || st.plan_opus_only != dirs.opus_only);
+    if plan_changed {
+        log::info!("replica: the profile, pins, or format mode changed; planned again");
         drop_plan(st, ctl);
     }
     let here = sh.replica.paused.lock().clone();
@@ -708,17 +938,21 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
         show(sh, st, ctl, tasks, true);
         return;
     }
-    let due = st.planned_at.is_none_or(|t| t.elapsed() >= PLAN_AGAIN) || st.cut || st.plan_for.as_ref() != Some(&a);
+    let due = st.planned_at.is_none_or(|t| t.elapsed() >= PLAN_AGAIN)
+        || st.cut
+        || st.plan_for.as_ref().is_none_or(|p| !same_plan(p, &a) || st.plan_opus_only != dirs.opus_only);
     if st.queue.is_empty() && tasks.is_empty() && due && !peers.is_empty() {
         replan(sh, lib, &dirs, &a, &peers, st, ctl).await;
     }
+    if tasks.is_empty() && !st.in_flight.is_empty() {
+        st.in_flight.clear();
+    }
     let era = ctl.era.load(Ordering::Relaxed);
-    while tasks.len() < AT_ONCE && st.next_start.is_none_or(|t| Instant::now() >= t) && st.room_wait.is_none_or(|t| Instant::now() >= t) {
-        let Some(job) = st.queue.pop_front() else { break };
-        let from: Vec<String> = job.holders().into_iter().filter(|p| peers.contains(p)).collect();
-        if from.is_empty() || st.waiting(&job.key()) {
-            continue;
-        }
+    let limit = effective_limit(peers.len());
+    while tasks.len() < limit && st.room_wait.is_none_or(|t| Instant::now() >= t) {
+        let now = Instant::now();
+        let Some((job, from)) = st.pick_next_job(&peers, now) else { break };
+        let Some(primary) = from.first().cloned() else { continue };
         // The disks it writes to (the part's and the file's) keep their
         // reserve, the running pulls' bytes counted.
         let dest = match &job {
@@ -732,20 +966,22 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
         if !has_room(&[dirs.library.as_path(), dest], need, ctl.reserved.load(Ordering::Relaxed)) {
             log::info!("replica: no room kept on the disk (or its free space not known); the pulls wait");
             st.queue.push_front(job);
-            st.room_wait = Some(Instant::now() + ROOM_WAIT);
+            st.room_wait = Some(now + ROOM_WAIT);
             break;
         }
+        *st.in_flight.entry(primary.clone()).or_insert(0) += 1;
+        st.peer_start.insert(primary.clone(), now + GAP);
+        st.rr_cursor = st.rr_cursor.wrapping_add(1);
         let mut room = Reserve::new(ctl.clone(), need);
         let (sh, lib, me, dirs, ctl) = (sh.clone(), lib.clone(), me.to_owned(), dirs.clone(), ctl.clone());
         tasks.spawn(async move {
-            let out = pull(&sh, &lib, &me, &dirs, &job, &from, era, &ctl, &mut room).await;
+            let outcome = pull(&sh, &lib, &me, &dirs, &job, &from, era, &ctl, &mut room).await;
             drop(room);
-            if out.is_ok() {
+            if outcome.result.is_ok() {
                 sh.rt.send(Command::ReplicaFileKept);
             }
-            (job, era, out)
+            (job, era, primary, outcome)
         });
-        st.next_start = Some(Instant::now() + GAP);
     }
     show(sh, st, ctl, tasks, false);
 }

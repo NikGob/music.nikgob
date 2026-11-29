@@ -372,14 +372,15 @@ fn help_button_at(ui: &Ui, id: SettingId, rect: Rect) {
     }
     let on = was != resp.clicked();
     let painter = ui.painter();
+    let hovered = !crate::suppress_hover(ctx) && resp.hovered();
     if on {
         painter.circle_filled(rect.center(), BTN * 0.5, s.secondary_container);
-    } else if resp.hovered() {
+    } else if hovered {
         painter.circle_filled(rect.center(), BTN * 0.5, s.on_surface.gamma_multiply(0.08));
     }
     let tint = if on {
         s.on_secondary_container
-    } else if resp.hovered() {
+    } else if hovered {
         s.on_surface
     } else {
         s.on_surface_variant.gamma_multiply(0.75)
@@ -735,7 +736,7 @@ fn show_card(
             if layout.close {
                 let close_r = Rect::from_center_size(pos2(rect.right() - PAD - 10.0, y + header_h * 0.5), Vec2::splat(28.0));
                 let resp = ui.interact(close_r, area.with("close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                if resp.hovered() {
+                if !crate::suppress_hover(ui.ctx()) && resp.hovered() {
                     ui.painter().circle_filled(close_r.center(), 14.0, s.on_surface.gamma_multiply(0.08));
                 }
                 Icon::Close.widget(false, s.on_surface_variant, 18.0).paint_at(ui, Rect::from_center_size(close_r.center(), Vec2::splat(18.0)));
@@ -780,7 +781,7 @@ fn show_card(
                     let sel = i == chosen;
                     if interactive {
                         let resp = ui.interact(r, area.with(("opt", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                        if resp.hovered() && !sel {
+                        if !crate::suppress_hover(ui.ctx()) && resp.hovered() && !sel {
                             ui.painter().rect_filled(r, shape::SMALL, s.on_surface.gamma_multiply(0.06));
                         }
                         if resp.clicked() && !sel {
@@ -810,6 +811,7 @@ pub fn note_group(ctx: &egui::Context, title: &str) {
 
 /// One settings row as the page drew it (the settings sweep reads them).
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub struct DrawnRow {
     pub id: SettingId,
     pub label: String,

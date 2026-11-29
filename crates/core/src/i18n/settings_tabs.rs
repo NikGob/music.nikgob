@@ -8,6 +8,8 @@ pub struct SettingsTabsStrings {
     pub g_likes: &'static str,
     pub g_playlists: &'static str,
     pub g_streaming: &'static str,
+    pub g_integrations: &'static str,
+    pub g_links: &'static str,
     pub g_import_history: &'static str,
     pub g_sources: &'static str,
     pub g_on_like: &'static str,
@@ -115,7 +117,15 @@ pub struct SettingsTabsStrings {
     pub show: &'static str,
     pub contact_placeholder: &'static str,
     pub remove_key: &'static str,
+    pub remove_keys: &'static str,
     pub remove_token: &'static str,
+    pub lb_token_hint: &'static str,
+    pub connected: &'static str,
+    pub lfm_waiting_browser: &'static str,
+    pub lfm_confirm_signin: &'static str,
+    pub lfm_open_again: &'static str,
+    pub lfm_signin: &'static str,
+    pub lfm_api_hint: &'static str,
     pub reset_demo_title: &'static str,
     pub name_hint: &'static str,
     pub need_youtube: &'static str,
@@ -143,6 +153,7 @@ pub struct SettingsTabsStrings {
     pub token_failed: &'static str,
     pub local_only_notice: &'static str,
     pub enable_home_network: &'static str,
+    pub glass_early_beta: &'static str,
     pub beta: &'static str,
     // Units, suffixes and slider zero labels.
     pub no_limit: &'static str,
@@ -165,6 +176,8 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     g_likes: "Лайки",
     g_playlists: "Плейлисты",
     g_streaming: "Стриминг",
+    g_integrations: "Интеграции и скробблинг",
+    g_links: "Ссылки и протоколы",
     g_import_history: "Импорт истории",
     g_sources: "Откуда качать",
     g_on_like: "По лайку",
@@ -271,7 +284,15 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     show: "Показать",
     contact_placeholder: "почта или адрес сайта",
     remove_key: "Убрать ключ",
+    remove_keys: "Убрать ключ и секрет",
     remove_token: "Убрать токен",
+    lb_token_hint: "Токен ListenBrainz (listenbrainz.org → Settings → User token)",
+    connected: "Подключён",
+    lfm_waiting_browser: "Ожидает подтверждения в браузере",
+    lfm_confirm_signin: "Подтвердить вход",
+    lfm_open_again: "Открыть снова",
+    lfm_signin: "Войти в Last.fm",
+    lfm_api_hint: "Создай бесплатное API-приложение на last.fm/api/account/create и вставь API Key и Shared Secret:",
     reset_demo_title: "Сбросить демо-профиль?",
     name_hint: "Имя",
     need_youtube: "Нужен YouTube Music",
@@ -299,6 +320,7 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     token_failed: "Не удалось создать токен",
     local_only_notice: "Доступ открыт только на этом компьютере",
     enable_home_network: "Включить домашнюю сеть",
+    glass_early_beta: "«Морское стекло» и «Liquid Glass» — очень ранняя бета, не использовать.",
     beta: "Бета",
     no_limit: "без лимита",
     no_cap: "без предела",
@@ -319,6 +341,8 @@ pub static EN: SettingsTabsStrings = SettingsTabsStrings {
     g_likes: "Likes",
     g_playlists: "Playlists",
     g_streaming: "Streaming",
+    g_integrations: "Integrations & Scrobbling",
+    g_links: "Links & Protocols",
     g_import_history: "Import history",
     g_sources: "Download sources",
     g_on_like: "When liked",
@@ -425,7 +449,15 @@ pub static EN: SettingsTabsStrings = SettingsTabsStrings {
     show: "Show",
     contact_placeholder: "email or website",
     remove_key: "Remove key",
+    remove_keys: "Remove key & secret",
     remove_token: "Remove token",
+    lb_token_hint: "ListenBrainz token (listenbrainz.org → Settings → User token)",
+    connected: "Connected",
+    lfm_waiting_browser: "Waiting for browser approval",
+    lfm_confirm_signin: "Confirm sign-in",
+    lfm_open_again: "Open again",
+    lfm_signin: "Sign in to Last.fm",
+    lfm_api_hint: "Create a free API app at last.fm/api/account/create and paste its API Key and Shared Secret:",
     reset_demo_title: "Reset the demo profile?",
     name_hint: "Name",
     need_youtube: "YouTube Music required",
@@ -453,6 +485,7 @@ pub static EN: SettingsTabsStrings = SettingsTabsStrings {
     token_failed: "Could not create the token",
     local_only_notice: "Access is limited to this computer",
     enable_home_network: "Enable home network",
+    glass_early_beta: "Sea Glass and Liquid Glass are a very early beta — do not use.",
     beta: "Beta",
     no_limit: "no limit",
     no_cap: "no limit",
@@ -691,5 +724,11 @@ mod tests {
         assert_eq!(track_menu_places_in(Locale::En), ["In menu", "In “File”", "Hidden"]);
         assert_eq!(decimal_point_in(Locale::Ru), ',');
         assert_eq!(decimal_point_in(Locale::En), '.');
+        assert_eq!(RU.connected, "Подключён");
+        assert_eq!(EN.connected, "Connected");
+        assert_eq!(RU.remove_keys, "Убрать ключ и секрет");
+        assert_eq!(EN.remove_keys, "Remove key & secret");
+        assert_eq!(RU.lfm_signin, "Войти в Last.fm");
+        assert_eq!(EN.lfm_signin, "Sign in to Last.fm");
     }
 }

@@ -53,6 +53,8 @@ pub(crate) struct MeshKeep {
     sync_off: Vec<String>,
     /// The sync loop's last report per device.
     sync: HashMap<String, MeshSyncView>,
+    /// Unix ms of the latest local profile/pins edit per remote node id.
+    profile_updated: HashMap<String, i64>,
 }
 
 /// The pins as the view shows them.
@@ -109,6 +111,18 @@ impl MeshKeep {
         }
         s
     }
+
+    /// Online owner peers currently connected in the mesh (excluding this
+    /// device), for on-demand audio streaming of tracks held on other devices.
+    pub(crate) fn online_owners(&self) -> Vec<String> {
+        let Some(live) = self.live.as_ref() else { return Vec::new() };
+        let hidden = |id: &str| self.forgetting.iter().any(|(f, _)| f == id) || self.sent.iter().any(|f| f == id);
+        live.nodes
+            .iter()
+            .filter(|n| n.view.online && n.view.scope == MeshScope::Owner && !hidden(&n.view.id))
+            .map(|n| n.view.id.clone())
+            .collect()
+    }
 }
 
 fn row_view(r: &NodeRow) -> MeshNodeView {
@@ -143,11 +157,17 @@ pub(crate) fn merge(keep: &MeshKeep) -> MeshView {
             .filter(|n| !hidden(&n.view.id))
             .map(|n| {
                 let mut v = n.view.clone();
+                let local_ts = keep.profile_updated.get(&v.id).copied().unwrap_or(0);
+                let peer_wins = (v.profile_updated_ms > 0 && v.profile_updated_ms > local_ts)
+                    || (local_ts == 0 && v.holder && v.profile == MeshProfile::Full);
                 if let Some(r) = keep.rows.iter().find(|r| r.id == v.id) {
                     if let Some(a) = r.alias.as_deref().filter(|a| !a.trim().is_empty()) {
                         v.name = a.to_owned();
                     }
-                    v.profile = MeshProfile::parse(&r.profile).unwrap_or_default();
+                    if !peer_wins {
+                        v.profile = MeshProfile::parse(&r.profile).unwrap_or_default();
+                        v.profile_updated_ms = local_ts;
+                    }
                     if v.addr.is_none() {
                         v.addr = r.addr.clone();
                     }
@@ -158,20 +178,43 @@ pub(crate) fn merge(keep: &MeshKeep) -> MeshView {
                         v.version = r.version.clone();
                     }
                 }
+                if !peer_wins {
+                    v.pins = pins_view(keep.settings.pins_of(&v.id));
+                }
                 with_sync(keep, v)
             })
             .collect(),
-        None => keep.rows.iter().filter(|r| !hidden(&r.id)).map(|r| with_sync(keep, row_view(r))).collect(),
+        None => keep.rows.iter().filter(|r| !hidden(&r.id)).map(|r| {
+            let mut v = with_sync(keep, row_view(r));
+            v.pins = pins_view(keep.settings.pins_of(&v.id));
+            v.profile_updated_ms = keep.profile_updated.get(&v.id).copied().unwrap_or(0);
+            v
+        }).collect(),
     };
     for n in &mut nodes {
-        n.pins = pins_view(keep.settings.pins_of(&n.id));
         if let Some(t) = n.transfer.as_mut() {
             // Paused here, or by the device itself or another one.
             t.paused = t.paused || keep.paused.contains(&n.id);
         }
     }
     nodes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.id.cmp(&b.id)));
-    let live = keep.live.clone().unwrap_or_default();
+    let mut live = keep.live.clone().unwrap_or_default();
+    // Apply this device's own local profile/pins from settings when newer
+    // than (or equal to) what the replica snapshot reported.
+    if keep.settings.profile_updated_ms >= live.this.profile_updated_ms {
+        if let Some(p) = keep.settings.profile.as_deref().and_then(MeshProfile::parse) {
+            live.this.profile = p;
+        }
+        if let Some(pins) = keep.settings.pins_of(&live.this.id) {
+            live.this.pins = pins_view(Some(pins));
+        }
+        if keep.settings.profile_updated_ms > 0 {
+            live.this.profile_updated_ms = keep.settings.profile_updated_ms;
+        }
+    }
+    if let Some(t) = live.this.transfer.as_mut() {
+        t.paused = t.paused || keep.paused.contains(&live.this.id);
+    }
     let pairing = match (&keep.failed, live.pairing) {
         (Some(why), MeshPairing::Idle) => MeshPairing::Failed(why.clone()),
         (_, p) => p,
@@ -240,7 +283,16 @@ pub(crate) fn rows_to_write(live: &MeshSnapshot, rows: &[NodeRow], now: i64) -> 
             alias: old.and_then(|o| o.alias.clone()),
             kind: v.kind.key().to_owned(),
             scope: v.scope.key().to_owned(),
-            profile: old.map_or_else(|| first_profile(v.kind).key(), |o| o.profile.clone()),
+            profile: old.map_or_else(
+                || {
+                    if v.profile_updated_ms > 0 || v.holder {
+                        v.profile.key()
+                    } else {
+                        first_profile(v.kind).key()
+                    }
+                },
+                |o| o.profile.clone(),
+            ),
             last_seen: if v.online { Some(now) } else { v.last_seen_ms.or(old.and_then(|o| o.last_seen)) },
             addr: v.addr.clone().or_else(|| old.and_then(|o| o.addr.clone())),
             version: v.version.clone().or_else(|| old.and_then(|o| o.version.clone())),
@@ -480,10 +532,24 @@ impl Worker {
                 self.mesh_publish();
             }
             Command::MeshSetProfile { node_id, profile } => {
-                let Some(mut row) = self.mesh.rows.iter().find(|r| r.id == node_id).cloned() else { return };
-                row.profile = profile.key();
-                self.mesh_put(vec![row]);
-                self.mesh_publish();
+                let is_this = self.mesh.live.as_ref().is_some_and(|l| !l.this.id.is_empty() && l.this.id == node_id);
+                let now = nikgob_library::now_ms();
+                if is_this {
+                    let key = profile.key();
+                    self.mesh_edit(move |m| {
+                        let changed = m.profile.as_deref() != Some(key.as_str()) || m.profile_updated_ms < now;
+                        m.profile = Some(key);
+                        m.profile_updated_ms = now;
+                        changed
+                    });
+                    self.mesh_forward(Command::MeshSetProfile { node_id, profile });
+                } else {
+                    let Some(mut row) = self.mesh.rows.iter().find(|r| r.id == node_id).cloned() else { return };
+                    row.profile = profile.key();
+                    self.mesh.profile_updated.insert(node_id, now);
+                    self.mesh_put(vec![row]);
+                    self.mesh_publish();
+                }
             }
             Command::MeshForget { node_id } => self.mesh_check_forget(node_id),
             Command::MeshForgetAnswer { node_id, forget } => {
@@ -501,7 +567,29 @@ impl Worker {
             }
             Command::MeshUpdate(snap) => {
                 let now = nikgob_library::now_ms();
-                let write = rows_to_write(&snap, &self.mesh.rows, now);
+                let had_owners = self.mesh.online_owners();
+                let mut write = rows_to_write(&snap, &self.mesh.rows, now);
+                // Persist peer-chosen (or default ring-holder) profiles reported via presence.
+                for n in &snap.nodes {
+                    let v = &n.view;
+                    let local_ts = self.mesh.profile_updated.get(&v.id).copied().unwrap_or(0);
+                    let peer_wins = (v.profile_updated_ms > 0 && v.profile_updated_ms > local_ts)
+                        || (local_ts == 0 && v.holder && v.profile == MeshProfile::Full);
+                    if peer_wins {
+                        if v.profile_updated_ms > 0 {
+                            self.mesh.profile_updated.insert(v.id.clone(), v.profile_updated_ms);
+                        }
+                        let key = v.profile.key();
+                        if let Some(w) = write.iter_mut().find(|r| r.id == v.id) {
+                            w.profile = key;
+                        } else if let Some(mut old) = self.mesh.rows.iter().find(|r| r.id == v.id).cloned()
+                            && old.profile != key
+                        {
+                            old.profile = key;
+                            write.push(old);
+                        }
+                    }
+                }
                 let gone = rows_gone(&snap, &self.mesh.rows, &self.mesh.forgetting);
                 self.mesh_put(write);
                 self.mesh_remove(&gone);
@@ -510,6 +598,11 @@ impl Worker {
                     self.mesh.failed = None;
                 }
                 self.mesh.live = Some(*snap);
+                let now_owners = self.mesh.online_owners();
+                if now_owners.iter().any(|id| !had_owners.contains(id)) {
+                    // A new owner peer came online: retry tracks that were previously unpullable.
+                    self.connect_clear_unpullable();
+                }
                 self.mesh_publish();
             }
             Command::MeshSetKeepMasters(keep) => {
@@ -522,7 +615,27 @@ impl Worker {
                 // What may go is looked at again with the new choice.
                 self.replica_soon();
             }
-            Command::MeshSetPins { node_id, pins } => self.mesh_edit(move |m| set_pins(&mut m.pins, &node_id, &pins)),
+            Command::MeshSetPins { node_id, pins } => {
+                let is_this = self.mesh.live.as_ref().is_some_and(|l| !l.this.id.is_empty() && l.this.id == node_id);
+                let now = nikgob_library::now_ms();
+                let id_for_edit = node_id.clone();
+                let pins_for_edit = pins.clone();
+                self.mesh_edit(move |m| {
+                    let changed = set_pins(&mut m.pins, &id_for_edit, &pins_for_edit);
+                    if is_this && (changed || m.profile_updated_ms < now) {
+                        m.profile_updated_ms = now;
+                        true
+                    } else {
+                        changed
+                    }
+                });
+                if is_this {
+                    self.mesh_forward(Command::MeshSetPins { node_id, pins });
+                } else {
+                    self.mesh.profile_updated.insert(node_id, now);
+                    self.mesh_publish();
+                }
+            }
             Command::MeshPauseTransfer { node_id, paused } => {
                 self.mesh.paused.retain(|p| *p != node_id);
                 if paused {
@@ -561,6 +674,61 @@ impl Worker {
                     let prefs = self.state.read().prefs.clone();
                     self.analysis.load_synced(self.lib.clone(), prefs);
                 }
+                if brought
+                    && let Some(active) = self.playing.or_else(|| self.queue.current()).map(|e| e.track)
+                {
+                    let empty = {
+                        let st = self.state.read();
+                        st.lyrics.track == Some(active)
+                            && st.lyrics.lines.is_empty()
+                            && st.lyrics.plain.is_none()
+                    };
+                    if empty {
+                        let in_flight = self
+                            .import
+                            .as_ref()
+                            .is_some_and(|s| s.lyrics_asking.iter().any(|(t, _)| *t == active));
+                        if !in_flight {
+                            if let Some(svc) = self.import.as_mut() {
+                                svc.lyrics_cache.remove(&active);
+                            }
+                            self.track_details(active);
+                        }
+                    }
+                }
+                if brought {
+                    self.res.invalidate();
+                    self.res.invalidate_photos();
+                    // `publish_now_playing` publishes the player too.
+                    self.publish_now_playing();
+                    self.load_library();
+                    // The page is built again, not only marked: a sync that
+                    // brought likes and plays changes what it shows.
+                    self.home_input_changed();
+                    self.load_home();
+                    self.refresh_stream_page();
+                    let (release, artist, playlist, world) = {
+                        let st = self.state.read();
+                        (
+                            st.release.as_ref().map(|r| r.card.id),
+                            st.artist.as_ref().map(|a| a.card.id),
+                            st.playlist.as_ref().map(|p| p.card.id),
+                            st.world.as_ref().map(|w| w.world.key.clone()),
+                        )
+                    };
+                    if let Some(id) = release {
+                        self.load_release(id);
+                    }
+                    if let Some(id) = artist {
+                        self.load_artist(id);
+                    }
+                    if let Some(id) = playlist {
+                        self.load_playlist(id);
+                    }
+                    if let Some(key) = world {
+                        self.load_world(&key);
+                    }
+                }
                 if self.mesh.sync.get(&node_id) != Some(&sync) {
                     self.mesh.sync.insert(node_id, sync);
                     self.mesh_publish();
@@ -573,6 +741,40 @@ impl Worker {
             | Command::MeshSetScope { .. }
             | Command::MeshClearPairing) => self.mesh_forward(c),
             other => log::warn!("mesh: not a mesh command {other:?}"),
+        }
+    }
+
+    /// Called when mesh picture sync writes new cover/photo files to disk:
+    /// invalidates cached cover/photo lookups, bumps `cover_files`, and
+    /// refreshes visible library, home, detail views, and now-playing metadata.
+    pub(crate) fn on_mesh_pictures_synced(&mut self) {
+        self.res.invalidate();
+        self.res.invalidate_photos();
+        self.publish(|s| s.cover_files += 1);
+        self.publish_now_playing();
+        self.load_library();
+        self.home_input_changed();
+        self.load_home();
+        let (release, artist, playlist, world) = {
+            let st = self.state.read();
+            (
+                st.release.as_ref().map(|r| r.card.id),
+                st.artist.as_ref().map(|a| a.card.id),
+                st.playlist.as_ref().map(|p| p.card.id),
+                st.world.as_ref().map(|w| w.world.key.clone()),
+            )
+        };
+        if let Some(id) = release {
+            self.load_release(id);
+        }
+        if let Some(id) = artist {
+            self.load_artist(id);
+        }
+        if let Some(id) = playlist {
+            self.load_playlist(id);
+        }
+        if let Some(key) = world {
+            self.load_world(&key);
         }
     }
 
@@ -850,5 +1052,21 @@ mod tests {
         // Without a report from the service, the kept rows show the switch too.
         let keep = MeshKeep { rows: vec![row("b", "Pi")], sync_off: vec!["b".into()], ..MeshKeep::default() };
         assert!(merge(&keep).nodes[0].sync.off);
+    }
+
+    #[test]
+    fn ring_holder_pc_shows_full_even_with_stale_sound_row() {
+        let mut pc = node("pc", "Desktop", true);
+        pc.view.kind = MeshKind::Pc;
+        pc.view.holder = true;
+        pc.view.profile = MeshProfile::Full;
+        let mut stale = row("pc", "Desktop");
+        stale.kind = "pc".into();
+        stale.profile = "sound".into();
+        let live = MeshSnapshot { running: true, paired: true, nodes: vec![pc], ..MeshSnapshot::default() };
+        let keep = MeshKeep { rows: vec![stale], live: Some(live.clone()), ..MeshKeep::default() };
+        assert_eq!(merge(&keep).nodes[0].profile, MeshProfile::Full);
+        let fresh = rows_to_write(&live, &[], 1_000);
+        assert_eq!(fresh[0].profile, "full");
     }
 }

@@ -1,8 +1,151 @@
 use super::*;
 
-use nikgob_core::model::{EndReason, EventMeta, EventOrigin, EventType, PlaylistId, SourceId, SourceKind};
+use nikgob_core::model::{EndReason, Event, EventMeta, EventOrigin, EventType, PlaylistId, SourceId, SourceKind};
 use nikgob_core::streaming::Service as StreamKind;
 use nikgob_view::LIKED_PLAYLIST;
+
+enum EventJob {
+    Write(Event),
+    Flush(Sender<()>),
+    Shutdown,
+}
+
+/// FIFO background writer for playback events (`Start`, `Complete`, `Skip`,
+/// `Seek`) so playback commands and UI clicks never stall behind import/sync
+/// SQLite write locks.
+#[derive(Default)]
+pub(crate) struct EventWriter {
+    tx: Option<Sender<EventJob>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl EventWriter {
+    fn ensure_started(&mut self, lib: &Library) -> Option<&Sender<EventJob>> {
+        if self.tx.is_none() {
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let lib = lib.clone();
+            let pending = Arc::clone(&self.pending);
+            match std::thread::Builder::new()
+                .name("nikgob-events".into())
+                .spawn(move || event_writer_loop(lib, rx, pending))
+            {
+                Ok(h) => {
+                    self.tx = Some(tx);
+                    self.handle = Some(h);
+                }
+                Err(e) => {
+                    log::warn!("events: failed to spawn background writer thread: {e}");
+                    return None;
+                }
+            }
+        }
+        self.tx.as_ref()
+    }
+
+    /// Records a playback event without blocking the main worker thread.
+    /// File-backed libraries always persist asynchronously on the FIFO
+    /// background thread; in-memory libraries write inline only while the
+    /// queue is drained and the writer lock is uncontended, preserving strict
+    /// FIFO order in both cases.
+    pub(crate) fn record(&mut self, lib: &Library, event: Event) {
+        if lib.is_in_memory()
+            && self.pending.load(std::sync::atomic::Ordering::Acquire) == 0
+        {
+            match lib.try_record_event_raw(&event) {
+                Ok(Some(_)) => return,
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("events: recording {} failed: {e}", event.event_type.as_str());
+                    return;
+                }
+            }
+        }
+        self.enqueue(lib, event);
+    }
+
+    pub(crate) fn enqueue(&mut self, lib: &Library, event: Event) {
+        let pending = Arc::clone(&self.pending);
+        if let Some(tx) = self.ensure_started(lib) {
+            pending.fetch_add(1, std::sync::atomic::Ordering::Release);
+            if tx.send(EventJob::Write(event.clone())).is_ok() {
+                return;
+            }
+            pending.fetch_sub(1, std::sync::atomic::Ordering::Release);
+        }
+        if let Err(e) = lib.record_event_raw(&event) {
+            log::warn!("events: recording {} failed: {e}", event.event_type.as_str());
+        }
+    }
+
+    /// Blocks until every event enqueued before this call is committed to SQLite.
+    pub(crate) fn flush(&self) {
+        if let Some(tx) = &self.tx {
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            if tx.send(EventJob::Flush(done_tx)).is_ok() {
+                let _ = done_rx.recv();
+            }
+        }
+    }
+
+    /// Flushes all pending events and joins the background writer thread.
+    pub(crate) fn shutdown(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(EventJob::Shutdown);
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for EventWriter {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn event_writer_loop(
+    lib: Library,
+    rx: Receiver<EventJob>,
+    pending: Arc<std::sync::atomic::AtomicUsize>,
+) {
+    let mut batch: Vec<Event> = Vec::new();
+    while let Ok(job) = rx.recv() {
+        match job {
+            EventJob::Write(ev) => {
+                batch.clear();
+                batch.push(ev);
+                let mut flushes: Vec<Sender<()>> = Vec::new();
+                let mut stop = false;
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        EventJob::Write(ev) => batch.push(ev),
+                        EventJob::Flush(done) => flushes.push(done),
+                        EventJob::Shutdown => {
+                            stop = true;
+                            break;
+                        }
+                    }
+                }
+                if let Err(e) = lib.record_events_raw(&batch) {
+                    log::warn!("events: recording {} playback event(s) failed: {e}", batch.len());
+                }
+                pending.fetch_sub(batch.len(), std::sync::atomic::Ordering::Release);
+                for done in flushes {
+                    let _ = done.send(());
+                }
+                if stop {
+                    break;
+                }
+            }
+            EventJob::Flush(done) => {
+                let _ = done.send(());
+            }
+            EventJob::Shutdown => break,
+        }
+    }
+}
 
 /// Up to this far apart, our position and the heard one are the same.
 const POSITION_JITTER: Duration = Duration::from_millis(4);
@@ -147,6 +290,41 @@ impl Worker {
         Some((req, src.id, src.kind))
     }
 
+    /// Whether `service` already holds cached audio on disk for `locator`
+    /// without touching the network.
+    pub(crate) fn stream_cached(&self, service: StreamKind, locator: &str) -> bool {
+        self.streams
+            .iter()
+            .find(|s| s.service() == service)
+            .is_some_and(|s| s.has_cached_audio(locator))
+    }
+
+    /// True if `track` can play without internet access: a local file on disk,
+    /// an already-pulled Connect file on disk, or a stream source cached on disk.
+    pub(crate) fn track_playable_offline(&self, track: TrackId) -> bool {
+        if self.connect.has_file(track) {
+            return true;
+        }
+        self.lib
+            .sources_of_track(track)
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.trashed_at.is_none())
+            .any(|s| match s.kind.service() {
+                None => s.available,
+                Some(service) => self.stream_cached(service, &s.locator),
+            })
+    }
+
+    /// Filters `tracks` to those playable offline (local files or cached streams).
+    pub(crate) fn filter_offline_tracks(&self, tracks: &[TrackId]) -> Vec<TrackId> {
+        tracks
+            .iter()
+            .copied()
+            .filter(|&t| self.track_playable_offline(t))
+            .collect()
+    }
+
     /// The best source of `e` that is usable and not in `skip` (local >
     /// Spotify > YouTube, then quality). A stream source needs its service
     /// registered. A stream copy set aside earlier (its video refused once,
@@ -186,11 +364,26 @@ impl Worker {
                 ok && w.has_audio(service) && !w.waits_for_pause(service, &s.locator)
             }
         };
-        let Some(src) = sources.iter().find(|s| usable(self, s)).cloned() else {
-            // A file another device sent for it ([`connect`]).
-            if let Some(src) = self.connect_source(e.track, skip) {
-                return Some(src);
+        // Local file on disk first, then cached file pulled from an online
+        // mesh/Connect peer, then streaming services.
+        if let Some(local) = sources.iter().find(|s| s.kind == SourceKind::LocalFile && s.available).cloned() {
+            return Some(local);
+        }
+        if let Some(src) = self.connect_source(e.track, skip) {
+            return Some(src);
+        }
+        if self.effective_offline() {
+            if let Some(cached) = sources
+                .iter()
+                .find(|s| s.kind.service().is_some_and(|svc| self.stream_cached(svc, &s.locator)))
+                .cloned()
+            {
+                return Some(cached);
             }
+            log::warn!("{}: nothing to play offline (no local or cached source)", e.track);
+            return None;
+        }
+        let Some(src) = sources.iter().find(|s| usable(self, s)).cloned() else {
             let why = if all == 0 {
                 "it has no source".to_owned()
             } else if sources.is_empty() {
@@ -334,6 +527,7 @@ impl Worker {
                 self.speed = f64::from(fx.0.speed());
                 self.rate = self.speed;
                 self.publish_player();
+                self.discord_update();
                 self.prefer_ahead_again();
             }
         }
@@ -380,6 +574,9 @@ impl Worker {
         }
         let skip = self.tried.clone();
         let Some((req, source, kind)) = self.request_skipping(e, &skip) else {
+            if self.effective_offline() {
+                return false;
+            }
             // Last chance: the same song on YouTube Music.
             return self.wait_for_youtube(e);
         };
@@ -452,6 +649,48 @@ impl Worker {
     /// under shuffle) when the user picked none; shuffle stays as the
     /// button is.
     pub(crate) fn play_tracks(&mut self, tracks: &[TrackId], start: Option<usize>, origin: nikgob_view::QueueOrigin) {
+        if self.effective_offline() {
+            if tracks.is_empty() {
+                return;
+            }
+            let mut kept = Vec::with_capacity(tracks.len());
+            let mut mapped_start: Option<usize> = None;
+            let mut skipped_picked = false;
+            for (idx, &t) in tracks.iter().enumerate() {
+                if self.track_playable_offline(t) {
+                    if let Some(want) = start
+                        && mapped_start.is_none()
+                        && idx >= want
+                    {
+                        mapped_start = Some(kept.len());
+                        if idx > want {
+                            skipped_picked = true;
+                        }
+                    }
+                    kept.push(t);
+                }
+            }
+            if kept.is_empty() {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                return;
+            }
+            if start.is_some() && mapped_start.is_none() {
+                mapped_start = Some(0);
+                skipped_picked = true;
+            }
+            if skipped_picked {
+                self.toast_info(nikgob_core::i18n::mobile_in(self.locale()).offline_skipped_toast, None);
+            }
+            self.user_switch(EventOrigin::Manual);
+            self.new_list(None);
+            self.queue.set_from(&kept, mapped_start, origin);
+            self.play_context = EventContext::Library;
+            self.play_context_id = None;
+            if let Some(e) = self.queue.current() {
+                self.start(e);
+            }
+            return;
+        }
         self.user_switch(EventOrigin::Manual);
         self.new_list(None);
         self.queue.set_from(tracks, start, origin);
@@ -474,7 +713,11 @@ impl Worker {
         context_id: Option<String>,
     ) {
         if ids.is_empty() {
-            self.toast_nothing_to_play();
+            if self.effective_offline() {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+            } else {
+                self.toast_nothing_to_play();
+            }
             return;
         }
         let start_idx = start.and_then(|s| ids.iter().position(|&t| t == s));
@@ -499,12 +742,16 @@ impl Worker {
     }
 
     pub(crate) fn start(&mut self, e: Entry) {
+        self.bump_play_intent();
         self.resume_at = None;
         // A place the user moved to while `e` waited for a lookup (or its
         // clip's song) is where it starts; anything else starts at 0:00.
         let waited = self.playing.is_some_and(|p| p.id == e.id) && self.playing_source.is_none();
         self.failover = self.failover.filter(|(id, _)| waited && *id == e.id);
         let mut e = e;
+        let offline = self.effective_offline();
+        let allow_pull = !offline || !self.mesh.online_owners().is_empty();
+        let mut offline_skipped = 0usize;
         // Skip forward over unplayable items rather than stall. With repeat on,
         // `skip_forward` wraps around, so the walk is bounded by the queue
         // length (otherwise a queue without a single playable file recurses
@@ -523,35 +770,56 @@ impl Worker {
                 }
             }
             // A clip the radio or a mix queued: its song first, if it comes.
-            if self.wait_for_clip_song(e) {
+            if !offline && self.wait_for_clip_song(e) {
                 return;
             }
             // From YouTube Music while Spotify plays: a moment for its
             // Spotify copy first.
-            if self.wait_for_preferred(e) {
+            if !offline && self.wait_for_preferred(e) {
                 return;
             }
+            // If this device has no local file yet, prefer streaming the real
+            // library copy on demand from an online owner peer (e.g. Raspberry Pi)
+            // before falling back to YouTube / Spotify.
+            if allow_pull {
+                let has_local = self
+                    .lib
+                    .sources_of_track(e.track)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|s| s.kind == SourceKind::LocalFile && s.available && s.trashed_at.is_none());
+                if !has_local && self.has_mesh_peer_file(e.track) && self.wait_for_pull(e) {
+                    return;
+                }
+            }
             if let Some((req, source, kind)) = self.request_skipping(e, &[]) {
+                if offline && offline_skipped > 0 {
+                    self.toast_info(nikgob_core::i18n::mobile_in(self.locale()).offline_skipped_toast, None);
+                }
                 self.start_with(e, req, source, kind);
                 return;
             }
             // Its file is on its way from the device that sent the queue.
-            if self.wait_for_pull(e) {
+            if allow_pull && self.wait_for_pull(e) {
                 return;
             }
             // Its service asks to wait: what plays now goes first, or the
             // player waits on it (never a run down the queue).
-            if self.hold_for_pause(e) {
+            if !offline && self.hold_for_pause(e) {
                 return;
             }
             // Nothing plays now, but YouTube Music may have it: wait for it.
-            if self.wait_for_youtube(e) {
+            if !offline && self.wait_for_youtube(e) {
                 return;
             }
             log::warn!("no playable source for {}", e.track);
             // A guest of «✦ С дополнением» is passed over without a word.
             let guest = self.plus_failed(e.id);
-            if attempt == 0 && !guest {
+            if offline {
+                if !guest {
+                    offline_skipped += 1;
+                }
+            } else if attempt == 0 && !guest {
                 // A stream track's last way to the sound is YouTube Music:
                 // when it is off, that is the reason, not a missing file.
                 let streamed = self
@@ -571,6 +839,9 @@ impl Worker {
                 Some(n) if n.id != e.id => e = n,
                 _ => break,
             }
+        }
+        if offline && offline_skipped > 0 {
+            self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
         }
         self.stop();
     }
@@ -593,24 +864,34 @@ impl Worker {
         self.record_start(e, (!kind.is_local()).then_some(kind));
         self.preload_next();
         self.turn.lap("next");
-        // From YouTube Music while Spotify plays: its Spotify copy is
-        // looked up for the next time (before the lookups ahead: one at a time).
-        self.spotify_copy_for(e, kind);
-        // What only YouTube Music may have is looked up ahead, gapless or not.
-        self.resolve_ahead();
+        let offline = self.effective_offline();
+        if !offline {
+            // From YouTube Music while Spotify plays: its Spotify copy is
+            // looked up for the next time (before the lookups ahead: one at a time).
+            self.spotify_copy_for(e, kind);
+            // What only YouTube Music may have is looked up ahead, gapless or not.
+            self.resolve_ahead();
+        }
         self.turn.lap("ahead");
         self.publish_now_playing();
+        self.discord_update();
         self.turn.lap("now playing");
-        self.likes_if_stale();
+        if !offline {
+            self.likes_if_stale();
+        }
         self.turn.lap("likes");
         // The next files of a queue another device sent, fetched ahead.
-        self.connect_prefetch();
+        if !offline || !self.mesh.online_owners().is_empty() {
+            self.connect_prefetch();
+        }
     }
 
     pub(crate) fn preload_next(&mut self) {
         self.prepare_next(true);
         // The next streams' album covers, known before they start.
-        self.complete_next();
+        if !self.effective_offline() {
+            self.complete_next();
+        }
     }
 
     /// [`Self::preload_next`]; `ahead`: a file whose tags were not read yet
@@ -676,9 +957,11 @@ impl Worker {
         self.cancel_pause_wake();
         if matches!(self.status, Status::Playing | Status::Buffering) {
             self.heard_tick();
+            self.scrobble_poll();
             self.position = self.position_now();
             self.status = Status::Paused;
             self.playback.pause();
+            self.discord_update();
             self.publish_player();
         }
     }
@@ -688,11 +971,13 @@ impl Worker {
             Status::Paused if self.playing.is_none() => self.start_restored(),
             Status::Paused => {
                 self.heard_tick();
+                self.scrobble_poll();
                 self.position_at = Instant::now();
                 self.rate = self.speed;
                 self.status = Status::Playing;
                 self.sleep_before_play();
                 self.playback.resume();
+                self.discord_update();
                 self.publish_player();
             }
             Status::Stopped => {
@@ -711,6 +996,8 @@ impl Worker {
         self.failover = None;
         self.status = Status::Stopped;
         self.position = Duration::ZERO;
+        self.scrobble_stopped();
+        self.discord_update();
         self.publish_now_playing();
     }
 
@@ -751,7 +1038,7 @@ impl Worker {
         self.jumped_at = Instant::now();
         if let Some(e) = self.playing {
             let actor = self.hand_actor();
-            let _ = self.lib.record_event_with(
+            self.record_playback_event(
                 e.track,
                 EventType::Seek,
                 None,
@@ -764,6 +1051,7 @@ impl Worker {
             }
         }
         self.publish_player();
+        self.discord_update();
         // Nearer the end now: the next track's wait for its Spotify copy is
         // counted again.
         self.prefer_ahead_again();
@@ -802,21 +1090,43 @@ impl Worker {
         };
         self.ended = false;
         self.heard.reset();
-        // Who plays it: whoever added or picked it, else whoever's queue it is.
-        self.play_actor = self.entry_actor.get(&e.id).copied().unwrap_or(self.queue_actor);
+        // Who plays it: whoever added or picked it, else whoever's queue it is;
+        // when this local device is in guest mode, every play is Guest.
+        self.play_actor = if self.local_is_guest() {
+            Some(nikgob_core::settings::ApiActor::Guest)
+        } else {
+            self.entry_actor.get(&e.id).copied().unwrap_or(self.queue_actor)
+        };
         if self.entry_actor.len() > ENTRY_ACTORS_KEPT {
             let live: std::collections::HashSet<u64> =
                 self.queue.history().iter().chain(self.queue.upcoming()).map(|x| x.id).chain([e.id]).collect();
             self.entry_actor.retain(|id, _| live.contains(id));
         }
+        self.radio_mark_visited(e.id);
         let meta = EventMeta { origin: Some(origin), context_id, actor: self.play_actor, ..EventMeta::default() };
-        let _ = self.lib.record_event_with(e.track, EventType::Start, kind, Some(0), context, meta);
+        self.record_playback_event(e.track, EventType::Start, kind, Some(0), context, meta);
         self.turn.lap("start recorded");
         if self.queue_teaches() {
-            self.recs_started(e.track, origin);
+            self.recs_started(e.track, origin, context);
         }
         self.turn.lap("recs session");
+        self.scrobble_track_started(e);
         self.home_input_changed();
+    }
+
+    /// Stamps a playback event lock-free and enqueues it onto the FIFO
+    /// background writer so playback never stalls on SQLite write locks.
+    fn record_playback_event(
+        &mut self,
+        track: TrackId,
+        event_type: EventType,
+        source_kind: Option<SourceKind>,
+        position_ms: Option<u32>,
+        context: EventContext,
+        meta: EventMeta,
+    ) {
+        let event = self.lib.make_event(track, event_type, source_kind, position_ms, context, meta);
+        self.event_writer.record(&self.lib, event);
     }
 
     /// The playing track's [`Heard`] counts the time since its last tick,
@@ -828,15 +1138,31 @@ impl Worker {
         self.heard.tick(playing, away, volume);
     }
 
+    /// Whether this local device itself has `MeshScope::Guest` in the mesh.
+    pub(crate) fn local_is_guest(&self) -> bool {
+        self.state.read().mesh.this.scope == nikgob_view::MeshScope::Guest
+    }
+
+    /// Whether the current command runs with Guest restrictions (either via a
+    /// Guest API token/device or because this local device is in guest mode).
+    pub(crate) fn is_guest(&self) -> bool {
+        self.api.actor == Some(nikgob_core::settings::ApiActor::Guest) || self.local_is_guest()
+    }
+
     /// The actor of the API request that runs now (its token's), `None`
-    /// the owner (an owner's token, the window).
+    /// the owner (an owner's token, the window). When the local device is set
+    /// to `MeshScope::Guest`, defaults to `Guest`.
     pub(crate) fn api_actor(&self) -> Option<nikgob_core::settings::ApiActor> {
+        if self.local_is_guest() {
+            return Some(nikgob_core::settings::ApiActor::Guest);
+        }
         self.api.actor.filter(|a| *a != nikgob_core::settings::ApiActor::Owner)
     }
 
     /// The user picks something else to play (`origin` of what comes): the
     /// playing track ends here.
     pub(crate) fn user_switch(&mut self, origin: EventOrigin) {
+        self.bump_play_intent();
         if !self.ended {
             self.record_end(true, EndReason::UserPick);
         }
@@ -852,7 +1178,9 @@ impl Worker {
     /// guest's pick in the owner's queue the next song is the owner's).
     pub(crate) fn user_pick(&mut self, origin: EventOrigin, entry: u64) {
         if !self.ended {
-            self.record_end(true, EndReason::UserPick);
+            // Navigating inside the same queue (Previous / jumping to a row)
+            // must not punish the radio or wipe the upcoming queue tail.
+            self.record_end_with(true, EndReason::UserPick, false);
         }
         self.next_origin = Some(origin);
         let by = self.api_actor();
@@ -889,10 +1217,15 @@ impl Worker {
     /// Records how the current track ended (`reason`): a skip before 90 %,
     /// else complete; once per start.
     pub(crate) fn record_end(&mut self, by_user: bool, reason: EndReason) {
+        self.record_end_with(by_user, reason, true);
+    }
+
+    fn record_end_with(&mut self, by_user: bool, reason: EndReason, steer_radio: bool) {
         let Some(e) = self.playing else { return };
         if self.ended {
             return;
         }
+        self.scrobble_poll();
         self.ended = true;
         if let Some((source, SourceKind::Youtube)) = self.playing_source {
             self.analyse_played(e.track, source);
@@ -914,12 +1247,15 @@ impl Worker {
         if reason != EndReason::AppClosed {
             if self.queue_teaches() && teaches_live_recs(actor) {
                 self.recs_played();
-                self.recs_ended(e.track, complete, position_ms, dur);
+                if steer_radio || complete {
+                    self.recs_ended(e.track, complete, position_ms, dur);
+                }
             }
             // After the session: the radio reads its verdict (a radio the
             // assistant started still follows its skips; a guest's plays
-            // and skips steer nothing).
-            if self.play_actor != guest && actor != guest {
+            // and skips steer nothing). Queue navigation (Previous / jump)
+            // leaves the queue tail and skip streak untouched.
+            if steer_radio && self.play_actor != guest && actor != guest {
                 self.radio_feedback(e.track, complete, position_ms, dur);
             }
             // «Дальше» on a guest is a skip at any point of it.
@@ -928,7 +1264,7 @@ impl Worker {
         self.heard_tick();
         let (attention, volume) = self.heard.take();
         let meta = EventMeta { end_reason: Some(reason), attention, volume, actor, ..EventMeta::default() };
-        let _ = self.lib.record_event_with(
+        self.record_playback_event(
             e.track,
             if complete {
                 EventType::Complete
@@ -940,6 +1276,35 @@ impl Worker {
             self.play_context,
             meta,
         );
+    }
+
+    /// Advances queue & player state after the audio engine took over
+    /// preloaded entry `to` gaplessly.
+    fn advance_gapless(&mut self, to: u64, at_pos: Option<Duration>) {
+        let handed = self.playback.take_next(to);
+        let sleep_boundary = self.sleep_ends_with_playing();
+        self.record_end(false, EndReason::Ended);
+        if let Some(e) = self.queue.advance_auto() {
+            self.playing = Some(e);
+            self.tried.clear();
+            let taken = handed.filter(|(req, ..)| req.id == e.id).or_else(|| self.request_skipping(e, &[]));
+            self.playing_fx = taken
+                .as_ref()
+                .map_or((nikgob_view::SpeedVariant::Normal, false), |(req, ..)| (req.speed, req.keep_timbre));
+            self.speed = f64::from(self.playing_fx.0.speed());
+            self.playing_source = taken.map(|(_, source, kind)| (source, kind));
+            self.position = at_pos.unwrap_or(Duration::ZERO);
+            self.position_at = Instant::now();
+            self.rate = self.speed;
+            let kind = self.playing_source.map(|(_, k)| k).filter(|k| !k.is_local());
+            self.record_start(e, kind);
+            self.preload_next();
+            self.publish_now_playing();
+            self.discord_update();
+            if sleep_boundary {
+                self.sleep_crossed();
+            }
+        }
     }
 
     pub(crate) fn playback_event(&mut self, ev: PlaybackEvent) {
@@ -967,54 +1332,68 @@ impl Worker {
                     };
                     self.position_at = Instant::now();
                     self.rate = self.speed;
+                    self.scrobble_poll();
+                    self.discord_update();
                     self.publish_player();
                 }
             }
-            PlaybackEvent::TrackChanged { to } => {
-                // What the engine took over: the source it was handed.
-                let handed = self.playback.take_next(to);
+            PlaybackEvent::TrackChanged { from, to } => {
                 // `play()` over a playing item also reports a change: that one
-                // we started ourselves. The same entry changing to itself
-                // otherwise is repeat-one looping gaplessly: handled below
-                // like any auto-advance, so the position starts over.
-                if self.restarted.take() == Some(to) {
+                // we started ourselves. Only clear `restarted` when it matches
+                // `to`, so a stale event from before `play()` cannot wipe it.
+                if self.restarted == Some(to) {
+                    self.restarted = None;
+                    let _ = self.playback.take_next(to);
                     if self.status == Status::Buffering {
                         self.heard_tick();
                         self.status = Status::Playing;
+                        self.scrobble_poll();
+                        self.discord_update();
                         self.publish_player();
                     }
                     return;
                 }
-                if self.queue.peek_auto_next().map(|e| e.id) != Some(to) {
-                    log::debug!("backend changed to {to}, not the queued next");
+                if self.queue.peek_auto_next().map(|e| e.id) == Some(to) {
+                    self.advance_gapless(to, None);
                     return;
                 }
-                // The sleep timer ended with the one that ended.
-                let sleep_boundary = self.sleep_ends_with_playing();
-                self.record_end(false, EndReason::Ended);
-                if let Some(e) = self.queue.advance_auto() {
-                    self.playing = Some(e);
-                    self.tried.clear();
-                    // The engine took over what `preload_next` asked for.
-                    let taken = handed.filter(|(req, ..)| req.id == e.id).or_else(|| self.request_skipping(e, &[]));
-                    self.playing_fx = taken
-                        .as_ref()
-                        .map_or((nikgob_view::SpeedVariant::Normal, false), |(req, ..)| (req.speed, req.keep_timbre));
-                    self.speed = f64::from(self.playing_fx.0.speed());
-                    self.playing_source = taken.map(|(_, source, kind)| (source, kind));
-                    self.position = Duration::ZERO;
-                    self.position_at = Instant::now();
-                    self.rate = self.speed;
-                    let kind = self.playing_source.map(|(_, k)| k).filter(|k| !k.is_local());
-                    self.record_start(e, kind);
-                    self.preload_next();
-                    self.publish_now_playing();
-                    if sleep_boundary {
-                        self.sleep_crossed();
+                // The engine finished what we think is playing and rolled into
+                // an outdated preloaded track (e.g. repeat/shuffle/queue
+                // changed inside the ring-buffer lead). Never leave the UI
+                // frozen at the end of `from`: advance to what is queued now.
+                if let Some(ended) = from
+                    && self.playing.map(|e| e.id) == Some(ended)
+                {
+                    log::info!("backend moved from {ended} to stale preloaded {to}; switching to current queue");
+                    self.playback.let_go(to);
+                    self.record_end(false, EndReason::Ended);
+                    if self.sleep_ended(ended) {
+                        return;
                     }
+                    match self.queue.advance_auto() {
+                        Some(e) => self.start(e),
+                        None => {
+                            self.stop();
+                            self.radio_ran_out();
+                        }
+                    }
+                    return;
                 }
+                log::debug!("backend changed to {to} (from {from:?}), not the queued next");
             }
             PlaybackEvent::Position { id, position } => {
+                // Safety net: if a gapless transition report was missed or
+                // dropped and the engine is already reporting progress on the
+                // queued next track, catch the queue and UI up immediately.
+                if self.playing.map(|e| e.id) != Some(id)
+                    && self.restarted.is_none()
+                    && self.status == Status::Playing
+                    && self.queue.peek_auto_next().map(|e| e.id) == Some(id)
+                {
+                    log::warn!("position arrived for queued next {id} before TrackChanged; catching up");
+                    self.advance_gapless(id, Some(position));
+                    return;
+                }
                 // The engine plays it: a start report that never came (or
                 // was taken for another item) must not leave the player in
                 // Buffering, where the view freezes the position and the
@@ -1030,6 +1409,8 @@ impl Worker {
                     self.position = position;
                     self.position_at = Instant::now();
                     self.rate = self.speed;
+                    self.scrobble_poll();
+                    self.discord_update();
                     self.publish_player();
                     return;
                 }
@@ -1104,9 +1485,12 @@ impl Worker {
                 // without one (a stream whose service did not say).
                 let Some(e) = self.playing.filter(|e| e.id == id) else { return };
                 let ms = u32::try_from(duration.as_millis()).unwrap_or(u32::MAX);
-                if ms > 0 && self.lib.fill_duration(e.track, ms).unwrap_or(false) {
-                    log::debug!(target: "nikgob_runtime::streams", "{}: its length {ms} ms is the heard one", e.track);
-                    self.publish_now_playing();
+                if ms > 0 {
+                    self.scrobble_on_duration_known(e.track, ms);
+                    if self.lib.fill_duration(e.track, ms).unwrap_or(false) {
+                        log::debug!(target: "nikgob_runtime::streams", "{}: its length {ms} ms is the heard one", e.track);
+                        self.publish_now_playing();
+                    }
                 }
             }
             PlaybackEvent::Quality { id, label } => {
@@ -1466,5 +1850,30 @@ pub(super) fn playback_error_toast(
         ),
         (Some(t), Some((why, None))) => (format!("{t}: {why}"), None),
         _ => (err.playback_failed.to_owned(), None),
+    }
+}
+
+#[cfg(test)]
+mod event_writer_tests {
+    use super::*;
+    use nikgob_core::model::{ArtistCredit, Track};
+
+    #[test]
+    fn event_writer_preserves_fifo_order_and_flushes_cleanly() {
+        let lib = Library::open_in_memory().unwrap();
+        let t = lib.upsert_track(&Track::new("Song", ArtistCredit::single("Artist", None))).unwrap();
+        let mut writer = EventWriter::default();
+        let kinds = [EventType::Start, EventType::Seek, EventType::Skip, EventType::Start, EventType::Complete];
+        for (i, kind) in kinds.iter().enumerate() {
+            let ev = lib.make_event(t.id, *kind, None, Some(i as u32 * 1000), EventContext::Library, EventMeta::default());
+            writer.enqueue(&lib, ev);
+        }
+        writer.flush();
+        let mut recorded = lib.recent_events(16).unwrap();
+        recorded.reverse();
+        let got: Vec<EventType> = recorded.iter().map(|e| e.event_type).collect();
+        assert_eq!(got, kinds);
+        assert!(recorded.windows(2).all(|w| w[0].ts < w[1].ts));
+        writer.shutdown();
     }
 }

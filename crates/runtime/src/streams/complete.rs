@@ -38,6 +38,9 @@ impl Worker {
     /// without its album or its length for its details (see the module
     /// docs).
     pub(crate) fn complete_playing(&mut self, track: TrackId) {
+        if self.effective_offline() {
+            return;
+        }
         if self.streaming.completing.asked.contains(&track) {
             return;
         }
@@ -94,6 +97,7 @@ impl Worker {
         let shown = self.state.read().player.current.as_ref().map(|r| r.id);
         if shown == Some(track) {
             self.publish_now_playing();
+            self.discord_update();
             self.kick_better_covers(Some(track));
         } else if self.queue.upcoming().iter().take(2).any(|e| e.track == track) {
             // The queue's rows show its album cover, drawn ahead.

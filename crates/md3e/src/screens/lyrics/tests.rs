@@ -223,7 +223,8 @@
             for (unit, by) in [(LYRICS_BY_LETTERS, By::Letters), (LYRICS_BY_SYLLABLES, By::Syllables), (LYRICS_BY_WORDS, By::Words)] {
                 let calm = Prefs { lyrics_style: anim, lyrics_unit: unit, wave_syllables_only: true, ..Prefs::default() };
                 let case = format!("style {anim}, unit {unit}");
-                assert_eq!(style_for(&calm, &lines_only), CALM, "{case}");
+                let expected_calm = if style == Style::Wave { CALM } else { Look { style, by } };
+                assert_eq!(style_for(&calm, &lines_only), expected_calm, "{case}");
                 let paced = Prefs { wave_syllables_only: false, ..calm.clone() };
                 assert_eq!(style_for(&paced, &lines_only), Look { style, by }, "{case}");
                 for timed in [&worded, &syllabled] {
@@ -1334,6 +1335,15 @@
         // It grows in on its spring, from nothing.
         assert_eq!(ring_in(0.0), 0.0);
         assert!(ring_in(0.1) > 0.3 && ring_in(1.0) > 0.99);
+
+        // Automatic crest count stays integer, proportional and non-folding across heights.
+        for (r, s) in [(13.0, 3.0), (16.0, 6.0), (26.0, 6.0)] {
+            let low = auto_wave_count(r, s, 0.5);
+            let mid = auto_wave_count(r, s, 1.0);
+            let high = auto_wave_count(r, s, 2.0);
+            assert!((4.0..=9.0).contains(&low) && (4.0..=9.0).contains(&mid) && (4.0..=9.0).contains(&high));
+            assert!(low >= mid && mid >= high, "higher waves open up crests gracefully: {low} >= {mid} >= {high}");
+        }
     }
 
     /// Every glyph is drawn once and whole: the pieces a front splits it
@@ -1756,9 +1766,9 @@
                         // Focus by syllables or words has no fill: the word
                         // sung and the word to come are one tone, the
                         // line's, and not the lit one.
-                        if style == 1 && !letters && timing != "calm" {
+                        if style == 1 && !letters {
                             // (A guessed «Свет» has only just been sung.)
-                            if timing != "guessed" {
+                            if timing != "guessed" && timing != "calm" {
                                 assert_eq!(glyphs[0], glyphs[13], "{case}: «Свет» and «ложится» differ");
                             }
                             assert!(!close(glyphs[0].unwrap(), lit), "{case}: the line is lit whole");
@@ -1769,7 +1779,7 @@
                             assert!(close(c.unwrap(), lit), "{case}: letter {k} is {:?}, lit is {lit:?}", c.unwrap());
                         }
                         // «ложится» is still to come.
-                        let whole = (style == 1 && letters) || timing == "calm";
+                        let whole = (style == 1 && letters) || (timing == "calm" && style == 2);
                         for (k, c) in glyphs[13..].iter().enumerate() {
                             assert_eq!(close(c.unwrap(), lit), whole, "{case}: letter {} is {:?}", 13 + k, c.unwrap());
                         }

@@ -50,6 +50,15 @@ use tokio::sync::{Notify, Semaphore};
 const HEAD: u64 = 8 * 1024;
 /// Segment heads fetched at once.
 const HEADS_IN_FLIGHT: usize = 16;
+/// Initial segment heads probed before publishing the layout so long mixes
+/// start immediately instead of waiting for hundreds of HEAD/range requests.
+const INITIAL_HEADS: usize = 4;
+/// Extra segment heads kept probed ahead of the active playback window.
+const HEAD_AHEAD: usize = 8;
+/// Sentinel length returned for `SeekFrom::End(0)` while later segment sizes
+/// are still unprobed, so fragmented MP4 demuxers do not truncate at the
+/// initial probed prefix.
+const UNKNOWN_END: u64 = i64::MAX as u64;
 /// Attempts without progress before a network error is final.
 const MAX_ATTEMPTS: u32 = 5;
 /// Re-resolves without progress before a refusal is final.
@@ -74,21 +83,25 @@ const OUTAGE_MAX: Duration = Duration::from_secs(120);
 /// fails the stream at once (its `Retry-After` goes with the error).
 const MEDIA_WAIT_MAX: Duration = Duration::from_secs(10);
 
+fn finite_secs(d: f64) -> f64 {
+    if d.is_finite() && d > 0.0 { d } else { 0.0 }
+}
+
 /// The segments `[lo, hi]` kept around segment `want` (by their seconds).
 fn window(durations: &[f64], want: usize) -> (usize, usize) {
     let last = durations.len().saturating_sub(1);
     let want = want.min(last);
     let mut lo = want;
     let mut sum = 0.0;
-    while lo > 0 && sum + durations[lo - 1].max(0.0) <= KEEP_BEHIND {
+    while lo > 0 && sum + finite_secs(durations[lo - 1]) <= KEEP_BEHIND {
         lo -= 1;
-        sum += durations[lo].max(0.0);
+        sum += finite_secs(durations[lo]);
     }
     let mut hi = want;
-    let mut sum = durations.get(want).copied().unwrap_or(0.0).max(0.0);
+    let mut sum = durations.get(want).copied().map_or(0.0, finite_secs);
     while hi < last && sum < KEEP_AHEAD {
         hi += 1;
-        sum += durations[hi].max(0.0);
+        sum += finite_secs(durations[hi]);
     }
     (lo, hi)
 }
@@ -105,7 +118,12 @@ pub(crate) struct Plan {
 
 impl Plan {
     pub(crate) fn duration(&self) -> Duration {
-        Duration::from_secs_f64(self.segments.iter().map(|(_, d)| d.max(0.0)).sum())
+        let secs: f64 = self.segments.iter().map(|(_, d)| finite_secs(*d)).sum();
+        if secs.is_finite() && secs > 0.0 {
+            Duration::from_secs_f64(secs.min(1e12))
+        } else {
+            Duration::ZERO
+        }
     }
 }
 
@@ -126,7 +144,11 @@ pub(crate) fn parse_playlist(text: &str) -> Result<Plan, StreamError> {
         } else if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
             init = attr(rest, "URI");
         } else if let Some(rest) = line.strip_prefix("#EXTINF:") {
-            pending = rest.split(',').next().and_then(|d| d.trim().parse().ok());
+            pending = rest
+                .split(',')
+                .next()
+                .and_then(|d| d.trim().parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d >= 0.0);
         } else if !line.is_empty() && !line.starts_with('#') {
             segments.push((line.to_owned(), pending.take().unwrap_or(0.0)));
         }
@@ -231,14 +253,23 @@ struct Segment {
 
 struct Layout {
     init: Vec<u8>,
+    /// Contiguous prefix `[0..segments.len()]` of segments whose heads and
+    /// byte lengths have been probed so far.
     segments: Vec<Segment>,
-    total: u64,
+    /// Total segment count from the playlist.
+    count: usize,
+    /// Byte offset at the end of the last probed segment (`init.len() + sum(len)`).
+    known_end: u64,
 }
 
 impl Layout {
-    /// The segment holding `pos` (`None`: the init segment or past the end).
+    fn all_probed(&self) -> bool {
+        self.segments.len() >= self.count
+    }
+
+    /// The segment holding `pos` (`None`: the init segment or past the probed prefix).
     fn segment_at(&self, pos: u64) -> Option<usize> {
-        if pos < self.init.len() as u64 || pos >= self.total {
+        if pos < self.init.len() as u64 || pos >= self.known_end {
             return None;
         }
         let i = self.segments.partition_point(|s| s.start <= pos);
@@ -252,6 +283,8 @@ struct State {
     error: Option<StreamError>,
     /// The segment the reader waits for or reads.
     want: usize,
+    /// Minimum number of contiguous segment heads the reader needs probed.
+    want_heads: usize,
     closed: bool,
     /// The engine interrupted the reader (see [`StreamInterrupter`]): a
     /// read that would wait returns at once instead.
@@ -290,6 +323,8 @@ pub(crate) struct HlsStream {
     /// Longest wait of a read for its bytes ([`READ_TIMEOUT`]; shorter in
     /// tests), through a network outage too.
     read_timeout: Duration,
+    /// Spawned background download task; aborted when the stream is dropped.
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl HlsStream {
@@ -315,6 +350,7 @@ impl HlsStream {
             duration: Arc::new(Mutex::new(None)),
             cooldown,
             read_timeout: READ_TIMEOUT,
+            task: None,
         }
     }
 
@@ -331,7 +367,7 @@ impl HlsStream {
             duration: Arc::clone(&self.duration),
             cooldown: self.cooldown.clone(),
         };
-        self.handle.spawn(task.run());
+        self.task = Some(self.handle.spawn(task.run()));
     }
 
     /// Waits until the layout is known (or the download failed).
@@ -339,7 +375,7 @@ impl HlsStream {
         self.start();
         let shared = &self.shared;
         let mut st = shared.lock();
-        let deadline = std::time::Instant::now() + READ_TIMEOUT;
+        let deadline = std::time::Instant::now() + self.read_timeout;
         while st.layout.is_none() {
             if let Some(e) = &st.error {
                 return Err(io_error(e.clone()));
@@ -361,6 +397,9 @@ impl Drop for HlsStream {
     fn drop(&mut self) {
         self.shared.lock().closed = true;
         self.shared.wake.notify_one();
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -379,8 +418,27 @@ impl Read for HlsStream {
         let mut st = self.layout_wait()?;
         loop {
             let layout = st.layout.as_ref().expect("waited for the layout");
-            if pos >= layout.total {
-                return Ok(0);
+            if pos >= layout.known_end {
+                if layout.all_probed() || pos >= UNKNOWN_END {
+                    return Ok(0);
+                }
+                if let Some(e) = &st.error {
+                    return Err(io_error(e.clone()));
+                }
+                if st.interrupted {
+                    return Err(interrupted_read());
+                }
+                let need = (layout.segments.len() + HEADS_IN_FLIGHT).min(layout.count);
+                if st.want_heads < need {
+                    st.want_heads = need;
+                    shared.wake.notify_one();
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "SoundCloud: the stream stalled"));
+                }
+                st = shared.ready.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+                continue;
             }
             let init_len = layout.init.len() as u64;
             if pos < init_len {
@@ -391,7 +449,7 @@ impl Read for HlsStream {
                 self.pos += n as u64;
                 return Ok(n);
             }
-            let i = layout.segment_at(pos).expect("inside the file");
+            let i = layout.segment_at(pos).expect("inside the probed prefix");
             let seg = &layout.segments[i];
             let off = (pos - seg.start) as usize;
             let bytes = match &seg.data {
@@ -442,8 +500,37 @@ impl Seek for HlsStream {
         let to = match pos {
             SeekFrom::Start(p) => Some(p),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(0) => {
+                let st = self.layout_wait()?;
+                let layout = st.layout.as_ref().expect("waited for the layout");
+                Some(if layout.all_probed() { layout.known_end } else { UNKNOWN_END })
+            }
             SeekFrom::End(d) => {
-                let total = self.layout_wait()?.layout.as_ref().map_or(0, |l| l.total);
+                let deadline = std::time::Instant::now() + self.read_timeout;
+                let shared = Arc::clone(&self.shared);
+                let mut st = self.layout_wait()?;
+                let total = loop {
+                    let layout = st.layout.as_ref().expect("waited for the layout");
+                    if layout.all_probed() {
+                        break layout.known_end;
+                    }
+                    if let Some(e) = &st.error {
+                        return Err(io_error(e.clone()));
+                    }
+                    if st.interrupted {
+                        return Err(interrupted_read());
+                    }
+                    let count = layout.count;
+                    if st.want_heads < count {
+                        st.want_heads = count;
+                        shared.wake.notify_one();
+                    }
+                    let left = deadline.saturating_duration_since(std::time::Instant::now());
+                    if left.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "SoundCloud: the stream stalled"));
+                    }
+                    st = shared.ready.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
+                };
                 total.checked_add_signed(d)
             }
         };
@@ -452,11 +539,23 @@ impl Seek for HlsStream {
         // Tell the download where the reader went (a far seek).
         if self.started {
             let mut st = self.shared.lock();
-            if let Some(i) = st.layout.as_ref().and_then(|l| l.segment_at(to))
-                && st.want != i
-            {
-                st.want = i;
-                drop(st);
+            let mut notify = false;
+            if let Some(layout) = st.layout.as_ref() {
+                if let Some(i) = layout.segment_at(to) {
+                    if st.want != i {
+                        st.want = i;
+                        notify = true;
+                    }
+                } else if to >= layout.known_end && to < UNKNOWN_END && !layout.all_probed() {
+                    let need = (layout.segments.len() + HEADS_IN_FLIGHT).min(layout.count);
+                    if st.want_heads < need {
+                        st.want_heads = need;
+                        notify = true;
+                    }
+                }
+            }
+            drop(st);
+            if notify {
                 self.shared.wake.notify_one();
             }
         }
@@ -466,7 +565,12 @@ impl Seek for HlsStream {
 
 impl AudioStream for HlsStream {
     fn byte_len(&self) -> Option<u64> {
-        self.shared.lock().layout.as_ref().map(|l| l.total)
+        self.shared
+            .lock()
+            .layout
+            .as_ref()
+            .filter(|l| l.all_probed())
+            .map(|l| l.known_end)
     }
 
     fn format_hint(&self) -> &'static str {
@@ -628,29 +732,15 @@ impl Download {
             log::debug!("soundcloud: init segment without mdhd");
         }
 
-        // Every segment's head (and size), a few at a time. A long track
-        // takes a while: urls about to expire, or refused during the pass,
-        // resolve the stream again (the same segments) and the pass starts
-        // over.
-        let heads = loop {
-            if !ignore_expiry && plan.expires.is_some_and(|e| e <= now_secs() + EXPIRY_MARGIN) {
-                plan = self.resolve_again(&plan).await?;
-                ignore_expiry = plan.expires.is_some_and(|e| e <= now_secs());
-            }
-            match self.heads(&plan).await? {
-                Some(heads) => break heads,
-                None => {
-                    resolves += 1;
-                    if resolves > MAX_RESOLVES {
-                        return Err(StreamError::Http { status: 403 });
-                    }
-                    log::info!("soundcloud: segment heads refused, resolving the stream again");
-                    plan = self.resolve_again(&plan).await?;
-                    ignore_expiry |= plan.expires.is_some_and(|e| e <= now_secs());
-                }
-            }
-        };
-        let mut segments = Vec::with_capacity(heads.len());
+        // Probe only the initial segments upfront before publishing the layout
+        // so long mixes start playing immediately; remaining segment heads are
+        // fetched lazily in batches ahead of playback or on demand during seek.
+        let count = plan.segments.len();
+        let initial = INITIAL_HEADS.min(count);
+        let heads = self
+            .fetch_heads_range(&mut plan, &mut ignore_expiry, &mut resolves, 0..initial)
+            .await?;
+        let mut segments = Vec::with_capacity(count);
         let mut at = init.len() as u64;
         for (head, len, whole) in heads {
             segments.push(Segment {
@@ -661,15 +751,15 @@ impl Download {
             });
             at += len;
         }
-        let count = segments.len();
         {
             let mut st = self.shared.lock();
-            st.layout = Some(Layout { init, segments, total: at });
+            st.layout = Some(Layout { init, segments, count, known_end: at });
         }
         self.shared.ready.notify_all();
 
         // Whole segments, from the one being read to the end of the window;
-        // the ones outside it are dropped.
+        // the ones outside it are dropped. Remaining segment heads are probed
+        // lazily as playback or seeks approach the probed frontier.
         let durations: Vec<f64> = plan.segments.iter().map(|(_, d)| *d).collect();
         // Since when whole segments fail for want of a network.
         let mut outage: Option<std::time::Instant> = None;
@@ -677,18 +767,63 @@ impl Download {
             if self.closed() {
                 return Ok(());
             }
-            let next = {
+            let (probe_range, next) = {
                 let mut st = self.shared.lock();
                 let want = st.want.min(count.saturating_sub(1));
                 let (lo, hi) = window(&durations, want);
+                let want_heads = st.want_heads;
                 let layout = st.layout.as_mut().expect("set above");
                 for (i, seg) in layout.segments.iter_mut().enumerate() {
                     if (i < lo || i > hi) && seg.data.is_some() {
                         seg.data = None;
                     }
                 }
-                (want..=hi).find(|&i| layout.segments[i].data.is_none())
+                let probed = layout.segments.len();
+                let target_heads = (hi + 1 + HEAD_AHEAD).max(want_heads).min(count);
+                let probe_range = if probed < target_heads {
+                    Some(probed..(probed + HEADS_IN_FLIGHT).min(target_heads))
+                } else {
+                    None
+                };
+                // Prioritize probing heads requested directly by a blocked
+                // reader; otherwise fetch whole segments in the window first
+                // before speculatively probing ahead.
+                let next = if probed == 0 {
+                    None
+                } else {
+                    (want..=hi.min(probed - 1)).find(|&i| layout.segments[i].data.is_none())
+                };
+                if want_heads > probed {
+                    (probe_range, None)
+                } else if next.is_some() {
+                    (None, next)
+                } else {
+                    (probe_range, None)
+                }
             };
+            if let Some(range) = probe_range {
+                let heads = self
+                    .fetch_heads_range(&mut plan, &mut ignore_expiry, &mut resolves, range)
+                    .await?;
+                resolves = 0;
+                {
+                    let mut st = self.shared.lock();
+                    let layout = st.layout.as_mut().expect("set above");
+                    let mut at = layout.known_end;
+                    for (head, len, whole) in heads {
+                        layout.segments.push(Segment {
+                            start: at,
+                            len,
+                            data: whole.then(|| head.clone()),
+                            head,
+                        });
+                        at += len;
+                    }
+                    layout.known_end = at;
+                }
+                self.shared.ready.notify_all();
+                continue;
+            }
             let Some(i) = next else {
                 // Nothing to fetch: wait for the reader to move.
                 let _ = tokio::time::timeout(IDLE_TICK, self.shared.wake.notified()).await;
@@ -759,13 +894,48 @@ impl Download {
         Ok(plan)
     }
 
-    /// `(head, length, head is the whole segment)` of every segment;
+    /// Probes segment heads for `range`, re-resolving on expiring or refused URLs.
+    async fn fetch_heads_range(
+        &self,
+        plan: &mut Plan,
+        ignore_expiry: &mut bool,
+        resolves: &mut u32,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<(Vec<u8>, u64, bool)>, StreamError> {
+        loop {
+            if !*ignore_expiry && plan.expires.is_some_and(|e| e <= now_secs() + EXPIRY_MARGIN) {
+                *plan = self.resolve_again(plan).await?;
+                *ignore_expiry = plan.expires.is_some_and(|e| e <= now_secs());
+            }
+            match self.heads_range(plan, range.clone()).await? {
+                Some(heads) => return Ok(heads),
+                None => {
+                    *resolves += 1;
+                    if *resolves > MAX_RESOLVES {
+                        return Err(StreamError::Http { status: 403 });
+                    }
+                    log::info!("soundcloud: segment heads refused, resolving the stream again");
+                    *plan = self.resolve_again(plan).await?;
+                    *ignore_expiry |= plan.expires.is_some_and(|e| e <= now_secs());
+                }
+            }
+        }
+    }
+
+    /// `(head, length, head is the whole segment)` of segments in `range`;
     /// `None` when a url was refused (403/410: the signatures expired).
-    async fn heads(&self, plan: &Plan) -> Result<Option<Vec<(Vec<u8>, u64, bool)>>, StreamError> {
+    async fn heads_range(
+        &self,
+        plan: &Plan,
+        range: std::ops::Range<usize>,
+    ) -> Result<Option<Vec<(Vec<u8>, u64, bool)>>, StreamError> {
+        let base = range.start;
+        let len = range.len();
         let limit = Arc::new(Semaphore::new(HEADS_IN_FLIGHT));
         let mut set = tokio::task::JoinSet::new();
-        for (i, (url, _)) in plan.segments.iter().enumerate() {
-            let (limit, http, url) = (Arc::clone(&limit), self.http.clone(), url.clone());
+        for i in range {
+            let url = plan.segments[i].0.clone();
+            let (limit, http) = (Arc::clone(&limit), self.http.clone());
             let me = Download {
                 shared: Arc::clone(&self.shared),
                 http,
@@ -783,29 +953,29 @@ impl Download {
                         break;
                     }
                     match me.get(&url, Some(HEAD)).await {
-                        Ok(got) => return (i, Ok(got)),
+                        Ok(got) => return (i - base, Ok(got)),
                         // Asked to wait long: asking again makes it worse.
-                        Err(e @ StreamError::RateLimited { .. }) => return (i, Err(e)),
+                        Err(e @ StreamError::RateLimited { .. }) => return (i - base, Err(e)),
                         Err(e) => last = e,
                     }
                     tokio::time::sleep(Duration::from_secs(u64::from(round) + 1)).await;
                 }
-                (i, Err(last))
+                (i - base, Err(last))
             });
         }
-        let mut out: Vec<Option<(Vec<u8>, u64, bool)>> = vec![None; plan.segments.len()];
+        let mut out: Vec<Option<(Vec<u8>, u64, bool)>> = vec![None; len];
         while let Some(joined) = set.join_next().await {
             if self.closed() {
                 set.abort_all();
                 return Err(StreamError::Network("stream closed".into()));
             }
-            let (i, r) = joined.map_err(|e| StreamError::Network(format!("task failed: {e}")))?;
+            let (idx, r) = joined.map_err(|e| StreamError::Network(format!("task failed: {e}")))?;
             match r? {
                 Got::Bytes(mut b, total) => {
-                    let len = total.unwrap_or(b.len() as u64);
-                    let whole = b.len() as u64 >= len;
+                    let seg_len = total.unwrap_or(b.len() as u64);
+                    let whole = b.len() as u64 >= seg_len;
                     patch_segment(&mut b);
-                    out[i] = Some((b, len, whole));
+                    out[idx] = Some((b, seg_len, whole));
                 }
                 // The rest is not waited for: the stream resolves again.
                 Got::Refused => {
@@ -1067,6 +1237,100 @@ mod tests {
                 "{inner:?}"
             );
         }
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn long_playlist_starts_lazily_without_probing_every_segment_upfront() {
+            let server = MockServer::start().await;
+            let count = 30usize;
+            serve(&server, "/init.mp4", 1, 200, vec![1u8; 50], None).await;
+            for i in 0..count {
+                serve(&server, &format!("/data{i}.m4s"), 1, 206, vec![(i as u8) + 10; 100], Some(100)).await;
+            }
+            let s = stream(&server, count, Arc::new(AtomicU32::new(0)));
+            let (first_bytes, s) = tokio::task::spawn_blocking(move || {
+                let mut s = s;
+                let mut head = vec![0u8; 150];
+                s.read_exact(&mut head).unwrap();
+                (head, s)
+            })
+            .await
+            .unwrap();
+            assert_eq!(&first_bytes[..50], &[1u8; 50][..]);
+            assert_eq!(&first_bytes[50..150], &[10u8; 100][..]);
+            let early = server.received_requests().await.unwrap();
+            assert!(
+                early.iter().all(|r| !r.url.path().ends_with("/data29.m4s")),
+                "tail segment should not be probed before reading near it"
+            );
+            // Reading the rest lazily probes and delivers all 30 segments cleanly.
+            let rest = tokio::task::spawn_blocking(move || {
+                let mut s = s;
+                let mut tail = Vec::new();
+                s.read_to_end(&mut tail).unwrap();
+                tail
+            })
+            .await
+            .unwrap();
+            assert_eq!(rest.len(), (count - 1) * 100);
+            assert_eq!(&rest[rest.len() - 100..], &[39u8; 100][..]);
+        }
+    }
+
+    #[test]
+    fn non_finite_extinf_durations_do_not_panic() {
+        let playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"https://cdn/init.mp4\"\n\
+            #EXTINF:inf,\nhttps://cdn/a.m4s\n\
+            #EXTINF:NaN,\nhttps://cdn/b.m4s\n\
+            #EXTINF:-5.0,\nhttps://cdn/c.m4s\n\
+            #EXTINF:10.0,\nhttps://cdn/d.m4s\n";
+        let plan = parse_playlist(playlist).unwrap();
+        assert_eq!(plan.duration(), Duration::from_secs(10));
+        // Direct Plan construction with non-finite values also stays safe.
+        let bad = Plan {
+            init: "https://cdn/init.mp4".into(),
+            segments: vec![
+                ("a".into(), f64::INFINITY),
+                ("b".into(), f64::NAN),
+                ("c".into(), -3.0),
+                ("d".into(), 5.0),
+            ],
+            expires: None,
+        };
+        assert_eq!(bad.duration(), Duration::from_secs(5));
+        let durs: Vec<f64> = bad.segments.iter().map(|(_, d)| *d).collect();
+        assert_eq!(window(&durs, 0), (0, 3));
+    }
+
+    #[test]
+    fn layout_wait_uses_read_timeout_and_drop_aborts_download_task() {
+        use std::sync::atomic::AtomicBool;
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&aborted);
+        let never: ResolveFn = Arc::new(move || {
+            let guard = Dropped(Arc::clone(&flag));
+            Box::pin(async move {
+                let _g = guard;
+                std::future::pending::<Result<Plan, StreamError>>().await
+            })
+        });
+        let mut s = HlsStream::new(rt.handle().clone(), reqwest::Client::new(), never, Arc::new(AtomicU64::new(160)), MediaCooldown::default());
+        s.read_timeout = Duration::from_millis(80);
+        let started = std::time::Instant::now();
+        let err = s.read(&mut [0u8; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2), "layout_wait ignored read_timeout: {:?}", started.elapsed());
+        drop(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !aborted.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "download task was not aborted on drop");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1092,7 +1356,7 @@ mod tests {
     #[test]
     fn the_layout_finds_segments() {
         let seg = |start, len| Segment { start, len, head: Vec::new(), data: None };
-        let l = Layout { init: vec![0; 100], segments: vec![seg(100, 50), seg(150, 50)], total: 200 };
+        let l = Layout { init: vec![0; 100], segments: vec![seg(100, 50), seg(150, 50)], count: 2, known_end: 200 };
         assert_eq!(l.segment_at(0), None);
         assert_eq!(l.segment_at(100), Some(0));
         assert_eq!(l.segment_at(149), Some(0));

@@ -166,6 +166,7 @@ impl eframe::App for Phone {
             bass,
             bands,
             reduced_motion: false,
+            desktop_mouse: false,
         };
         let clip_text = {
             let state = self.host.runtime.state();

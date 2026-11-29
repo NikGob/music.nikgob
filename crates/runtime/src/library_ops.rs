@@ -12,7 +12,7 @@ impl Worker {
     /// «Любимые» staying first; under «только скачанное» the albums with a
     /// file.
     fn shelf(&mut self) -> (Vec<nikgob_view::PlaylistCard>, Vec<(usize, nikgob_view::ReleaseCard)>) {
-        let only_local = self.state.read().prefs.library_only_downloaded;
+        let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
         let mut errors = Vec::new();
         let loc = self.locale();
         let shelf = library_load::shelf(&self.lib, &mut self.res, only_local, loc, &mut errors);
@@ -30,7 +30,7 @@ impl Worker {
             self.publish(|s| s.library.track_hits = None);
             return;
         }
-        let only_local = self.state.read().prefs.library_only_downloaded;
+        let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
         let rows: Vec<_> = self
             .log_err(nikgob_core::i18n::LibOp::TrackFilter.label_in(self.locale()), self.lib.search(q, 500))
             .map(|r| r.tracks)
@@ -56,7 +56,7 @@ impl Worker {
         };
         // A library load on its way leaves these rows be.
         self.library_load.tracks_asked += 1;
-        let filter = track_filter(self.state.read().prefs.library_only_downloaded);
+        let filter = track_filter(self.effective_offline() || self.state.read().prefs.library_only_downloaded);
         let rows = self
             .log_err(nikgob_core::i18n::LibOp::Tracks.label_in(self.locale()), self.lib.tracks_filtered(offset as u32, limit as u32, key, filter))
             .unwrap_or_default();
@@ -84,37 +84,82 @@ impl Worker {
         let loc = self.locale();
         let mut detail = self.res.release_detail_in(&release, &listing, liked, rules, loc);
         detail.added_whole = self.lib.release_choice(id).is_ok_and(|(whole, _)| whole);
-        (detail.released, detail.label) = self.release_facts(&release, &detail.tracks);
+        detail.released = self
+            .kept_released(release.id)
+            .as_deref()
+            .and_then(|d| nikgob_view::ReleaseDay::parse(d, release.year));
+        detail.label = None;
+        let local_tracks: Vec<TrackId> = detail.tracks.iter().filter(|t| t.has_local).map(|t| t.id).collect();
         self.publish(|s| {
             s.release = Some(detail);
         });
-        self.complete_tracklist(id);
+        if !local_tracks.is_empty() {
+            self.load_release_facts(id, release.year, local_tracks);
+        }
+        if !self.effective_offline() {
+            self.complete_tracklist(id);
+        }
     }
 
-    /// The day an album came out (beyond its year) and its label: from the
-    /// tags of its first file that reads, the day else from a service.
-    fn release_facts(
-        &self,
-        release: &nikgob_core::model::Release,
-        tracks: &[nikgob_view::TrackRow],
-    ) -> (Option<nikgob_view::ReleaseDay>, Option<String>) {
-        let tags = tracks.iter().filter(|t| t.has_local).find_map(|t| {
-            let src = self.lib.active_source(t.id).ok().flatten().filter(|s| s.kind.is_local())?;
-            nikgob_import::tags::read_tags(&self.res.path(&src.locator)).ok().map(|(tags, _)| tags)
-        });
-        let label = tags
-            .as_ref()
-            .and_then(|t| t.label.as_deref())
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(str::to_owned);
-        let day = |d: &str| nikgob_view::ReleaseDay::parse(d, release.year);
-        let released = tags
-            .as_ref()
-            .and_then(|t| t.date.as_deref())
-            .and_then(day)
-            .or_else(|| self.kept_released(release.id).as_deref().and_then(day));
-        (released, label)
+    /// Reads release date and record label from the first readable local track
+    /// file off the main worker thread, patching the open release page if it is
+    /// still shown.
+    fn load_release_facts(
+        &mut self,
+        id: nikgob_core::model::ReleaseId,
+        release_year: Option<i32>,
+        local_tracks: Vec<TrackId>,
+    ) {
+        self.release_facts_seq = self.release_facts_seq.wrapping_add(1);
+        let seq = self.release_facts_seq;
+        let (lib, res, later) = (self.lib.clone(), self.res.fork(), self.later_tx.clone());
+        let work = move || {
+            let tags = local_tracks.into_iter().find_map(|tid| {
+                let src = lib.active_source(tid).ok().flatten().filter(|s| s.kind.is_local())?;
+                res.facts().tags(&res.path(&src.locator))
+            });
+            let label = tags
+                .as_ref()
+                .and_then(|t| t.label.as_deref())
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_owned);
+            let released = tags
+                .as_ref()
+                .and_then(|t| t.date.as_deref())
+                .and_then(|d| nikgob_view::ReleaseDay::parse(d, release_year));
+            if released.is_none() && label.is_none() {
+                return;
+            }
+            let _ = later.send(Later::new("release facts", move |w| {
+                if w.release_facts_seq != seq {
+                    return;
+                }
+                let changed = w.state.read().release.as_ref().is_some_and(|r| {
+                    r.card.id == id
+                        && ((released.is_some() && r.released != released)
+                            || (label.is_some() && r.label != label))
+                });
+                if !changed {
+                    return;
+                }
+                w.publish(|s| {
+                    if let Some(r) = s.release.as_mut().filter(|r| r.card.id == id) {
+                        if let Some(d) = released {
+                            r.released = Some(d);
+                        }
+                        if let Some(l) = label {
+                            r.label = Some(l);
+                        }
+                    }
+                });
+            }));
+        };
+        if let Some(svc) = &self.import {
+            svc.spawn_blocking(work);
+        } else {
+            let _ = std::thread::Builder::new().name("nikgob-release-facts".into()).spawn(work);
+        }
     }
 
     pub(crate) fn load_artist(&mut self, id: nikgob_core::model::ArtistId) {
@@ -124,10 +169,12 @@ impl Worker {
         let releases = self.lib.releases_of_artist(id).unwrap_or_default();
         let mut tracks = self.lib.tracks_of_artist(id, 0, 500).unwrap_or_default();
         // "Популярное у тебя": by plays, top 5.
+        let track_ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+        let stats = self.lib.track_stats_many(&track_ids).unwrap_or_default();
         let mut plays: Vec<(u32, usize)> = tracks
             .iter()
             .enumerate()
-            .map(|(i, t)| (self.lib.track_stats(t.id).map(|s| s.plays).unwrap_or(0), i))
+            .map(|(i, t)| (stats.get(&t.id).map_or(0, |s| s.plays), i))
             .collect();
         plays.sort_by_key(|p| std::cmp::Reverse(p.0));
         let top: Vec<_> = plays.iter().take(5).map(|&(_, i)| tracks[i].clone()).collect();
@@ -141,18 +188,21 @@ impl Worker {
         self.kick_photos(Some(id));
         // "Нет в библиотеке": from the cache, looked up again when it is an
         // hour old.
-        self.load_discography(id, false);
+        if !self.effective_offline() {
+            self.load_discography(id, false);
+        }
     }
 
     /// What a playlist plays from `start` (see [`Self::playable`]).
     pub(crate) fn playlist_tracks(&mut self, id: PlaylistId, start: Option<TrackId>) -> (Vec<TrackId>, String) {
         if id == LIKED_PLAYLIST {
+            let liked_name = nikgob_core::i18n::nav_in(self.locale()).liked.to_owned();
             if !self.only_downloaded() {
                 let ids = self.lib.liked_track_ids().unwrap_or_default();
-                return (ids, "Любимые".into());
+                return (ids, liked_name);
             }
             let rows = self.lib.liked_tracks(0, u32::MAX).unwrap_or_default();
-            return (self.playable(&rows, start), "Любимые".into());
+            return (self.playable(&rows, start), liked_name);
         }
         let entries = self.lib.playlist_entries(id, 0, u32::MAX).unwrap_or_default();
         let name = self
@@ -196,6 +246,7 @@ impl Worker {
     pub(crate) fn visit(&self) -> home_v2::Visit {
         let playing = self.queue.current().map(|e| e.track);
         let mut visit = home_v2::Visit::now(playing, &self.state.read().prefs);
+        visit.local_only |= self.effective_offline();
         visit.sound = Some(self.analysis.index().clone());
         visit.profiles = self.snapshot().map(|s| s.profiles.clone());
         visit.epoch = self.home_epoch();
@@ -231,14 +282,15 @@ impl Worker {
             return;
         }
         let Some(tracks) = self.log_err(nikgob_core::i18n::LibOp::Like.label_in(self.locale()), self.lib.like_release(id, on)) else { return };
+        let _ = self.lib.record_track_events_batch(
+            &tracks,
+            if on { EventType::Like } else { EventType::Unlike },
+            None,
+            None,
+            EventContext::Album,
+            &nikgob_core::model::EventMeta::default(),
+        );
         for &t in &tracks {
-            let _ = self.lib.record_event(
-                t,
-                if on { EventType::Like } else { EventType::Unlike },
-                None,
-                None,
-                EventContext::Album,
-            );
             self.push_like(t, on);
         }
         // An album like downloads the whole album (one wishlist item).
@@ -515,8 +567,23 @@ impl Worker {
     /// Plays an album ([`Command::PlayRelease`]; `scope` `Some(true)`:
     /// [`Command::PlayReleaseWhole`], `Some(false)`:
     /// [`Command::PlayReleaseMine`]).
-    pub(crate) fn play_release(&mut self, id: nikgob_core::model::ReleaseId, start: Option<TrackId>, shuffle: bool, scope: Option<bool>) {
-        let (ids, whole) = self.release_tracks_for(id, scope, start);
+    pub(crate) fn play_release(&mut self, id: nikgob_core::model::ReleaseId, mut start: Option<TrackId>, shuffle: bool, scope: Option<bool>) {
+        let (mut ids, whole) = self.release_tracks_for(id, scope, start);
+        let offline = self.effective_offline();
+        if offline {
+            let picked = start;
+            ids = self.filter_offline_tracks(&ids);
+            if ids.is_empty() {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                return;
+            }
+            if let Some(s) = picked
+                && !ids.contains(&s)
+            {
+                start = None;
+                self.toast_info(nikgob_core::i18n::mobile_in(self.locale()).offline_skipped_toast, None);
+            }
+        }
         if ids.is_empty() && !whole {
             // Nothing of it to play (none of its songs the user's): the
             // queue that plays stays, no tracklist joins it.
@@ -534,24 +601,41 @@ impl Worker {
         // An album known in part plays at once; the rest of its tracklist
         // joins the queue when the services tell it.
         self.album_queue = Some((id, self.queue.generation(), whole));
-        self.complete_tracklist(id);
+        if !offline {
+            self.complete_tracklist(id);
+        }
         self.turn.lap("tracklist");
     }
 
-    /// «Только скачанное» is on, of the home or of the library.
-    fn only_downloaded(&self) -> bool {
+    /// «Только скачанное» is on, of the home or of the library, or the player is offline.
+    pub(crate) fn only_downloaded(&self) -> bool {
+        if self.effective_offline() {
+            return true;
+        }
         let p = &self.state.read().prefs;
         p.mixes_downloaded_only || p.library_only_downloaded
     }
 
     /// What a list of tracks (a playlist, an artist's songs) plays: all of
-    /// it; under «Только скачанное» only its songs with a file and `start`,
-    /// the song picked to start from (played even when it only streams). A
-    /// list without a single file plays whole. An album plays whole always
-    /// ([`Self::release_tracks`]).
+    /// it; under «Только скачанное» only its songs with a file and `start`
+    /// (returning empty when none qualify, never falling back to streaming);
+    /// when offline, only tracks with local or disk-cached audio.
     pub(crate) fn playable(&self, rows: &[nikgob_library::TrackRow], start: Option<TrackId>) -> Vec<TrackId> {
-        let only_local = self.only_downloaded() && rows.iter().any(|r| r.has_local);
-        rows.iter().filter(|r| !only_local || r.has_local || Some(r.id) == start).map(|r| r.id).collect()
+        if self.effective_offline() {
+            return rows
+                .iter()
+                .filter(|r| r.has_local || self.track_playable_offline(r.id))
+                .map(|r| r.id)
+                .collect();
+        }
+        if self.only_downloaded() {
+            return rows
+                .iter()
+                .filter(|r| r.has_local || Some(r.id) == start)
+                .map(|r| r.id)
+                .collect();
+        }
+        rows.iter().map(|r| r.id).collect()
     }
 
     /// The releases of `tracks`, once each.
@@ -684,6 +768,8 @@ impl Worker {
             }
             if let Some(a) = s.artist.as_mut() {
                 a.top_tracks.iter_mut().for_each(fix);
+                a.albums.iter_mut().for_each(fix_release);
+                a.singles_eps.iter_mut().for_each(fix_release);
                 if artist == Some(a.card.id) {
                     a.liked = on;
                     a.card.liked = on;
@@ -691,6 +777,52 @@ impl Worker {
             }
             s.library.releases.iter_mut().for_each(fix_release);
             s.library.artists.iter_mut().for_each(fix_artist);
+            s.library.recently_added.iter_mut().for_each(fix_release);
+            s.library.often_played.iter_mut().for_each(fix_release);
+            s.library.liked_albums.iter_mut().for_each(|(_, r)| fix_release(r));
+            for day in &mut s.library.downloaded {
+                day.tracks.iter_mut().for_each(fix);
+            }
+            if let Some((_, hits)) = s.library.track_hits.as_mut() {
+                hits.iter_mut().for_each(fix);
+            }
+            s.home.listen_again.iter_mut().for_each(fix);
+            s.home.mix.iter_mut().for_each(fix);
+            s.home.discover.iter_mut().for_each(fix_stream);
+            s.home.long_unplayed.iter_mut().for_each(fix_release);
+            s.home.recently_added.iter_mut().for_each(fix_release);
+            s.home.artist_mixes.iter_mut().for_each(fix_artist);
+            s.home.from_library.iter_mut().for_each(|a| fix_release(&mut a.card));
+            for shortcut in &mut s.home.shortcuts {
+                match shortcut {
+                    nikgob_view::Shortcut::Release(c) => fix_release(c),
+                    nikgob_view::Shortcut::Artist(c) => fix_artist(c),
+                    nikgob_view::Shortcut::Playlist(..) => {}
+                }
+            }
+            for card in &mut s.home.continue_listening {
+                if let nikgob_view::ContinueCard::Release(r) = card {
+                    fix_release(r);
+                }
+            }
+            if let Some(w) = s.world.as_mut() {
+                w.albums.iter_mut().for_each(|a| fix_release(&mut a.card));
+                w.liked.iter_mut().for_each(fix);
+            }
+            if let Some(sp) = s.stream_page.as_mut() {
+                sp.tracks.iter_mut().for_each(fix_stream);
+                if release.is_some() && sp.release == release {
+                    sp.liked = on;
+                }
+                if artist.is_some() && sp.artist == artist {
+                    sp.liked = on;
+                }
+            }
+            if let Some(parked) = s.parked.as_mut()
+                && let Some(c) = parked.current.as_mut()
+            {
+                fix(c);
+            }
             patch_search_liked(&mut s.search, &fix, &fix_stream, &fix_release, &fix_artist);
         });
     }
@@ -827,6 +959,18 @@ impl Worker {
 fn release_liked_on_home(home: &mut nikgob_view::HomeView, id: nikgob_core::model::ReleaseId, on: bool) {
     for r in [&mut home.long_unplayed, &mut home.recently_added] {
         r.iter_mut().filter(|c| c.id == id).for_each(|c| c.liked = on);
+    }
+    for a in &mut home.from_library {
+        if a.card.id == id {
+            a.card.liked = on;
+        }
+    }
+    for shortcut in &mut home.shortcuts {
+        if let nikgob_view::Shortcut::Release(c) = shortcut
+            && c.id == id
+        {
+            c.liked = on;
+        }
     }
     for c in &mut home.continue_listening {
         if let nikgob_view::ContinueCard::Release(c) = c

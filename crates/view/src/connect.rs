@@ -394,7 +394,7 @@ impl ZoneState {
             rate: if playing { p.rate.max(0.0) } else { 0.0 },
             speed: p.speed,
             duration_ms: p.duration.or(p.current.as_ref().and_then(|c| c.duration)).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            volume: p.volume.clamp(0.0, 1.0),
+            volume: p.volume.clamp(0.0, st.prefs.volume_boost.max_volume()),
             muted: p.muted,
             shuffle: p.shuffle,
             repeat: p.repeat.into(),
@@ -502,6 +502,7 @@ pub enum RemoteSeed {
 #[serde(tag = "kind", content = "minutes", rename_all = "snake_case")]
 pub enum RemoteSleep {
     Minutes(u16),
+    RampMinutes(u16),
     TrackEnd,
     ContextEnd,
     Off,
@@ -565,6 +566,7 @@ pub enum RemoteCommand {
     StartRadio { seed: RemoteSeed },
     PlayWave { preset: Option<MixKey> },
     PlayBlend { profiles: Vec<u32> },
+    StartSonicRoute { start: TrackId, end: TrackId, length: u8 },
     OtherVibe,
 }
 
@@ -588,6 +590,7 @@ impl RemoteCommand {
             Command::SleepTimer(choice) => Self::Sleep {
                 sleep: match *choice {
                     SleepChoice::Minutes(m) => RemoteSleep::Minutes(m),
+                    SleepChoice::RampMinutes(m) => RemoteSleep::RampMinutes(m),
                     SleepChoice::TrackEnd => RemoteSleep::TrackEnd,
                     SleepChoice::ContextEnd => RemoteSleep::ContextEnd,
                     SleepChoice::Off => RemoteSleep::Off,
@@ -637,6 +640,9 @@ impl RemoteCommand {
             },
             Command::PlayWave { preset } => Self::PlayWave { preset: *preset },
             Command::PlayBlend { profiles } => Self::PlayBlend { profiles: profiles.clone() },
+            Command::StartSonicRoute { start, end, length } => {
+                Self::StartSonicRoute { start: *start, end: *end, length: *length }
+            }
             Command::OtherVibe => Self::OtherVibe,
             _ => return None,
         })
@@ -652,12 +658,13 @@ impl RemoteCommand {
             Self::Previous => Command::Previous,
             Self::Seek { ms } => Command::Seek(Duration::from_millis(ms)),
             Self::SeekBy { ms } => Command::SeekBy(ms),
-            Self::SetVolume { volume } => Command::SetVolume(if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.0 }),
+            Self::SetVolume { volume } => Command::SetVolume(if volume.is_finite() { volume.clamp(0.0, 2.0) } else { 0.0 }),
             Self::ToggleMute => Command::ToggleMute,
             Self::ToggleShuffle => Command::ToggleShuffle,
             Self::CycleRepeat => Command::CycleRepeat,
             Self::Sleep { sleep } => Command::SleepTimer(match sleep {
                 RemoteSleep::Minutes(m) => SleepChoice::Minutes(m),
+                RemoteSleep::RampMinutes(m) => SleepChoice::RampMinutes(m),
                 RemoteSleep::TrackEnd => SleepChoice::TrackEnd,
                 RemoteSleep::ContextEnd => SleepChoice::ContextEnd,
                 RemoteSleep::Off => SleepChoice::Off,
@@ -703,6 +710,7 @@ impl RemoteCommand {
             },
             Self::PlayWave { preset } => Command::PlayWave { preset },
             Self::PlayBlend { profiles } => Command::PlayBlend { profiles },
+            Self::StartSonicRoute { start, end, length } => Command::StartSonicRoute { start, end, length },
             Self::OtherVibe => Command::OtherVibe,
         }
     }
@@ -1018,5 +1026,31 @@ mod tests {
         st.queue.radio.as_mut().unwrap().title = RadioTitle::Discover;
         let b = ZoneState::of(&st, 1_000);
         assert_ne!(a.queue_key(), b.queue_key());
+    }
+
+    #[test]
+    fn volume_boost_sleep_ramp_and_sonic_route_round_trip() {
+        let mut st = ViewState::default();
+        st.player.volume = 1.65;
+        st.prefs.volume_boost = crate::VolumeBoost::Off;
+        assert_eq!(ZoneState::of(&st, 1_000).volume, 1.0);
+        st.prefs.volume_boost = crate::VolumeBoost::Boost150;
+        assert_eq!(ZoneState::of(&st, 1_000).volume, 1.5);
+        st.prefs.volume_boost = crate::VolumeBoost::Boost200;
+        assert_eq!(ZoneState::of(&st, 1_000).volume, 1.65);
+
+        let a = TrackId::new();
+        let b = TrackId::new();
+        for cmd in [
+            Command::SetVolume(1.5),
+            Command::SleepTimer(SleepChoice::RampMinutes(30)),
+            Command::StartSonicRoute { start: a, end: b, length: 10 },
+        ] {
+            let rc = RemoteCommand::of(&cmd).unwrap_or_else(|| panic!("{cmd:?} must forward"));
+            let back: RemoteCommand = serde_json::from_str(&serde_json::to_string(&rc).unwrap()).unwrap();
+            assert_eq!(back.command(), cmd);
+        }
+        assert_eq!(RemoteCommand::SetVolume { volume: 3.0 }.command(), Command::SetVolume(2.0));
+        assert_eq!(RemoteCommand::SetVolume { volume: f32::NAN }.command(), Command::SetVolume(0.0));
     }
 }

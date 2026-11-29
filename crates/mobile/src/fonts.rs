@@ -9,6 +9,11 @@ use egui::{Context, FontDefinitions};
 use egui::FontData;
 #[cfg(any(feature = "desktop", target_os = "android"))]
 use std::sync::Arc;
+#[cfg(all(not(feature = "desktop"), target_os = "android"))]
+use std::sync::OnceLock;
+
+#[cfg(all(not(feature = "desktop"), target_os = "android"))]
+static ANDROID_FALLBACKS: OnceLock<Vec<(&'static str, Arc<FontData>)>> = OnceLock::new();
 
 /// Pre-scans platform fallback fonts on a background thread (desktop only).
 pub fn warm_up() {
@@ -21,11 +26,32 @@ pub fn warm_up() {
 }
 
 /// Installs MD3E typography and platform script fallbacks on `ctx`.
+///
+/// On Android, installs bundled Roboto Flex immediately so Frame 1 renders
+/// without blocking on ~20+ MB system CJK/script font reads, then loads system
+/// fallbacks asynchronously and updates `ctx` once ready.
 pub fn install(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     nikgob_md3e::typography::install_fonts(&mut fonts);
-    add_platform_fallbacks(&mut fonts);
-    ctx.set_fonts(fonts);
+    #[cfg(feature = "desktop")]
+    {
+        add_platform_fallbacks(&mut fonts);
+        ctx.set_fonts(fonts);
+    }
+    #[cfg(all(not(feature = "desktop"), target_os = "android"))]
+    {
+        if let Some(loaded) = ANDROID_FALLBACKS.get() {
+            append_android_fallbacks(&mut fonts, loaded);
+            ctx.set_fonts(fonts);
+        } else {
+            ctx.set_fonts(fonts);
+            spawn_android_fallback_loader(ctx.clone());
+        }
+    }
+    #[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
+    {
+        ctx.set_fonts(fonts);
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -43,7 +69,7 @@ fn add_platform_fallbacks(fonts: &mut FontDefinitions) {
 }
 
 #[cfg(all(not(feature = "desktop"), target_os = "android"))]
-fn add_platform_fallbacks(fonts: &mut FontDefinitions) {
+fn read_android_fallbacks() -> Vec<(&'static str, Arc<FontData>)> {
     // Standard AOSP / Pixel / Samsung system fallback faces. Reading only
     // whichever files exist avoids any JNI or fontconfig overhead while still
     // rendering CJK, Arabic, Hebrew, Indic and symbol track titles cleanly.
@@ -57,18 +83,37 @@ fn add_platform_fallbacks(fonts: &mut FontDefinitions) {
         ("android-symbols2", "/system/fonts/NotoSansSymbols-Regular-Subsetted2.ttf"),
         ("android-fallback", "/system/fonts/DroidSansFallback.ttf"),
     ];
-    for (name, path) in CANDIDATES {
+    let mut loaded = Vec::new();
+    for &(name, path) in CANDIDATES {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
-        fonts
-            .font_data
-            .insert((*name).to_owned(), Arc::new(FontData::from_owned(bytes)));
+        loaded.push((name, Arc::new(FontData::from_owned(bytes))));
+    }
+    loaded
+}
+
+#[cfg(all(not(feature = "desktop"), target_os = "android"))]
+fn append_android_fallbacks(fonts: &mut FontDefinitions, loaded: &[(&'static str, Arc<FontData>)]) {
+    for (name, data) in loaded {
+        fonts.font_data.insert((*name).to_owned(), Arc::clone(data));
         for family in fonts.families.values_mut() {
             family.push((*name).to_owned());
         }
     }
 }
 
-#[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
-fn add_platform_fallbacks(_fonts: &mut FontDefinitions) {}
+#[cfg(all(not(feature = "desktop"), target_os = "android"))]
+fn spawn_android_fallback_loader(ctx: Context) {
+    let _ = std::thread::Builder::new().name("android-fallback-fonts".into()).spawn(move || {
+        let loaded = ANDROID_FALLBACKS.get_or_init(read_android_fallbacks);
+        if loaded.is_empty() {
+            return;
+        }
+        let mut fonts = FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        append_android_fallbacks(&mut fonts, loaded);
+        ctx.set_fonts(fonts);
+        ctx.request_repaint();
+    });
+}

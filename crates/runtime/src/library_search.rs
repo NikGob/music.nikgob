@@ -29,6 +29,7 @@ struct Query {
     seq: u64,
     /// As typed (the view shows it so).
     raw: String,
+    only_local: bool,
     locale: nikgob_core::i18n::Locale,
 }
 
@@ -92,7 +93,7 @@ fn run(inbox: &Receiver<Query>, later: &Sender<Later>, mut res: Resolver) {
         while let Ok(newer) = inbox.try_recv() {
             q = newer;
         }
-        let answer = read(&mut res, q.seq, q.raw, q.locale);
+        let answer = read(&mut res, q.seq, q.raw, q.only_local, q.locale);
         if later.send(Later::new("the library's search answer", move |w| w.library_answered(answer))).is_err() {
             return;
         }
@@ -100,11 +101,16 @@ fn run(inbox: &Receiver<Query>, later: &Sender<Later>, mut res: Resolver) {
 }
 
 /// The library's answer to `raw` (its words, at most [`SHOWN`] of each kind).
-fn read(res: &mut Resolver, seq: u64, raw: String, loc: nikgob_core::i18n::Locale) -> Answer {
+fn read(res: &mut Resolver, seq: u64, raw: String, only_local: bool, loc: nikgob_core::i18n::Locale) -> Answer {
     let started = Instant::now();
     let lib = res.library().clone();
     let text = raw.trim();
-    let r = lib.search(text, SHOWN).unwrap_or_default();
+    let mut r = lib.search(text, SHOWN).unwrap_or_default();
+    if only_local {
+        r.tracks.retain(|t| t.has_local);
+        r.releases.retain(|x| x.local_tracks > 0);
+        r.artists.retain(|a| a.local_track_count > 0);
+    }
     log::debug!(
         target: "nikgob_runtime::streams",
         "search «{text}»: library {} tracks, {} albums in {} ms",
@@ -150,8 +156,9 @@ impl Worker {
             return;
         }
         let locale = self.locale();
+        let only_local = self.effective_offline() || self.state.read().prefs.library_only_downloaded;
         let q = match &self.library_search.queries {
-            Some(queries) => match queries.send(Query { seq, raw: q, locale }) {
+            Some(queries) => match queries.send(Query { seq, raw: q, only_local, locale }) {
                 Ok(()) => return,
                 Err(e) => e.0.raw,
             },
@@ -159,7 +166,7 @@ impl Worker {
         };
         log::warn!("search: its thread stopped, the library is read on the loop");
         self.library_search.queries = None;
-        let answer = read(&mut self.res, seq, q, locale);
+        let answer = read(&mut self.res, seq, q, only_local, locale);
         self.library_answered(answer);
     }
 
@@ -193,7 +200,7 @@ impl Worker {
         self.turn.lap("library shown");
         self.search_streams(&trimmed, lib_tracks);
         self.turn.lap("services asked");
-        if sources.torrents && self.state.read().search.torrents.query != trimmed {
+        if sources.torrents && !self.effective_offline() && self.state.read().search.torrents.query != trimmed {
             self.search_torrents(trimmed);
         }
     }

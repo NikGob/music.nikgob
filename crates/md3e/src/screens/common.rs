@@ -42,9 +42,12 @@ pub fn cover(ui: &Ui, cover: Option<&Cover>, rect: Rect, radius: f32) {
     match cover {
         Some(c) => {
             paint::container(ui.painter(), rect, radii, s.surface_container_highest, Stroke::NONE);
-            if let Some(texture) = crate::covers::texture(ui.ctx(), &c.uri(), rect.size(), 1.0) {
+            let uri = c.uri();
+            if let Some(texture) = crate::covers::texture(ui.ctx(), &uri, rect.size(), 1.0) {
+                let alpha = crate::covers::fade_alpha(ui.ctx(), &uri);
                 egui::Image::from_texture(texture)
                     .texture_options(crate::components::PHOTO_TEXTURE)
+                    .tint(Color32::WHITE.gamma_multiply(alpha))
                     .corner_radius(radius.min(255.0) as u8)
                     .paint_at(ui, rect);
             }
@@ -87,7 +90,7 @@ pub fn buffering_overlay(ui: &mut Ui, button: Rect, bg: Color32, fg: Color32) {
 pub fn sound_line(state: &nikgob_view::ViewState) -> Option<String> {
     let p = &state.player;
     let clip = p.current.as_ref().is_some_and(|t| t.clip);
-    let quality = p.audio_quality.as_deref().or_else(|| p.current.as_ref().and_then(|t| t.quality.as_deref()));
+    let quality = nikgob_view::player_quality_label(state);
     let service = p
         .audio_service
         // The file is local, but it is a stand-in: said where it came from.
@@ -102,7 +105,7 @@ pub fn sound_line(state: &nikgob_view::ViewState) -> Option<String> {
     match (service, quality) {
         (Some(s), Some(q)) => Some(format!("{s} · {q}")),
         (Some(s), None) => Some(s),
-        (None, Some(q)) => Some(q.to_owned()),
+        (None, Some(q)) => Some(q),
         (None, None) => None,
     }
 }
@@ -137,17 +140,22 @@ mod tests {
     #[test]
     fn a_temporary_copy_names_its_service_like_a_stream() {
         use nikgob_view::ViewState;
-        // A real file: its own format, no service.
+        // Default hides bitrate (codec only).
         let mut state = ViewState::default();
         state.player.current = Some(current(Some("Opus · 160"), false));
-        assert_eq!(super::sound_line(&state).as_deref(), Some("Opus · 160"));
-        // A temporary copy: where it came from, before the format.
+        assert_eq!(super::sound_line(&state).as_deref(), Some("Opus"));
         state.player.current = Some(current(Some("Opus · 160"), true));
-        assert_eq!(super::sound_line(&state).as_deref(), Some("YouTube · Opus · 160"));
-        // What plays is the stream itself: its service was there already.
+        assert_eq!(super::sound_line(&state).as_deref(), Some("YouTube · Opus"));
         state.player.audio_service = Some(nikgob_view::Service::Youtube);
         state.player.audio_quality = Some("Opus ~160 кбит/с".into());
+        assert_eq!(super::sound_line(&state).as_deref(), Some("YouTube · Opus"));
+        // With show_bitrate enabled, the bitrate stays visible.
+        state.prefs.show_bitrate = true;
         assert_eq!(super::sound_line(&state).as_deref(), Some("YouTube · Opus ~160 кбит/с"));
+        state.player.audio_service = None;
+        state.player.audio_quality = None;
+        state.player.current = Some(current(Some("Opus · 160"), false));
+        assert_eq!(super::sound_line(&state).as_deref(), Some("Opus · 160"));
     }
 
     #[test]

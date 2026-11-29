@@ -490,22 +490,27 @@ pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Puts a copy of `cover` into `album_dir` as `cover.jpg` when the folder
 /// has none (never over one). Best effort: a cover that fails is logged.
-pub fn keep_cover(album_dir: &Path, cover: &Path) {
+/// Returns `true` when a new `cover.jpg` file was created.
+pub fn keep_cover(album_dir: &Path, cover: &Path) -> bool {
     let to = album_dir.join(COVER_FILE);
     if taken(&to, &names_in(album_dir)) || !long_path(cover).is_file() {
-        return;
+        return false;
     }
-    let kept = (|| -> Result<()> {
+    let kept = (|| -> Result<bool> {
         let size = fsutil::file_size(cover)?;
         let tmp = stage_temp(cover, album_dir, size, None)?;
         let linked = link_new(&tmp, &to);
         if !matches!(linked, Ok(true)) {
             let _ = fsutil::remove_file(&tmp);
         }
-        linked.map(|_| ())
+        linked
     })();
-    if let Err(e) = kept {
-        log::warn!("masters: the cover of {} is not kept: {e}", album_dir.display());
+    match kept {
+        Ok(created) => created,
+        Err(e) => {
+            log::warn!("masters: the cover of {} is not kept: {e}", album_dir.display());
+            false
+        }
     }
 }
 
@@ -575,13 +580,14 @@ pub fn is_image_master(root: &Path, hash: &str) -> bool {
 /// masters folder too long for a name): the caller keeps it the older way.
 pub fn keep_torrent_master(lib: &Library, cfg: &ImportConfig, from: &Path, m: &Master) -> Result<Option<PathBuf>> {
     let size = fsutil::file_size(from)?;
+    let root = cfg.masters_dir();
     if let Some(p) = m.file_path.as_deref().map(PathBuf::from)
         && long_path(&p).is_file()
         && same_content(&p, size, &m.file_hash)
     {
+        update_sidecar_path(&root, &m.file_hash, &p);
         return Ok(Some(p));
     }
-    let root = cfg.masters_dir();
     if is_image_master(&root, &m.file_hash) {
         return Ok(None);
     }
@@ -598,6 +604,7 @@ pub fn keep_torrent_master(lib: &Library, cfg: &ImportConfig, from: &Path, m: &M
         }
         return Err(e.into());
     }
+    update_sidecar_path(&root, &m.file_hash, &placed.path);
     if placed.written
         && let Some(dir) = placed.path.parent()
         && let Some(cover) = release_cover(lib, cfg, m.track_id)
@@ -605,6 +612,34 @@ pub fn keep_torrent_master(lib: &Library, cfg: &ImportConfig, from: &Path, m: &M
         keep_cover(dir, &cover);
     }
     Ok(Some(placed.path))
+}
+
+/// Updates `{masters_dir}/{hash}.json`'s `path` field in place (atomically via
+/// [`write_whole`]) when a torrent master moves into the masters folder.
+pub(crate) fn update_sidecar_path(masters_dir: &Path, hash: &str, new_path: &Path) {
+    let sidecar = masters_dir.join(format!("{hash}.json"));
+    let Ok(raw) = fs::read(long_path(&sidecar)) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let new_str = new_path.to_string_lossy();
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if obj.get("path").and_then(|v| v.as_str()) == Some(new_str.as_ref()) {
+        return;
+    }
+    obj.insert("path".to_owned(), serde_json::Value::String(new_str.into_owned()));
+    match serde_json::to_vec_pretty(&val) {
+        Ok(bytes) => {
+            if let Err(e) = write_whole(&sidecar, &bytes) {
+                log::warn!("masters: updating sidecar {} path failed: {e}", sidecar.display());
+            }
+        }
+        Err(e) => log::warn!("masters: serializing sidecar {} failed: {e}", sidecar.display()),
+    }
 }
 
 /// The library's `cover.jpg` of the track's album, when it has one on disk.
@@ -1300,5 +1335,22 @@ mod tests {
             format!("hash verification failed for {}: the copy {} did not match the original", tmp.display(), src.display())
         );
         assert!(err.to_string().contains("не совпала с оригиналом"), "logs keep the Russian text");
+    }
+
+    #[test]
+    fn update_sidecar_path_rewrites_path_and_preserves_other_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "c".repeat(64);
+        let sidecar = dir.path().join(format!("{hash}.json"));
+        write(
+            &sidecar,
+            br#"{"track_id":"t1","file_hash":"ccc","path":"/downloads/a.flac","quality_score":900}"#,
+        );
+        let moved = dir.path().join("Artist").join("2020 - Album").join("01 - Song.flac");
+        update_sidecar_path(dir.path(), &hash, &moved);
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+        assert_eq!(v["path"], moved.to_string_lossy().as_ref());
+        assert_eq!(v["quality_score"], 900);
+        assert_eq!(v["track_id"], "t1");
     }
 }

@@ -81,7 +81,11 @@ pub fn interact_links(
             (k, r, base + origin.y, resp)
         })
         .collect();
-    let hovered: Option<usize> = responses.iter().find(|(.., resp)| resp.hovered()).map(|(k, ..)| *k);
+    let hovered: Option<usize> = if crate::suppress_hover(ui.ctx()) {
+        None
+    } else {
+        responses.iter().find(|(.., resp)| resp.hovered()).map(|(k, ..)| *k)
+    };
     let mut clicked = None;
     for (k, r, base, resp) in &responses {
         if Some(*k) == hovered {

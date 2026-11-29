@@ -86,19 +86,72 @@ impl FactsReads {
 }
 
 impl Worker {
+    /// Whether `entry_id` should prefer album loudness gain over per-track gain.
+    ///
+    /// In [`nikgob_view::NormalizationMode::Auto`], uses album gain only for
+    /// sequential playback of an album's own tracks — never once playback has
+    /// transitioned into Autoplay/radio tracks appended after the album, or
+    /// into a Sleep Ramp / Sonic Route sequence.
+    pub(crate) fn prefer_album_gain_for(&self, entry_id: Option<u64>) -> bool {
+        let mode = self.state.read().prefs.normalization_mode;
+        match mode {
+            nikgob_view::NormalizationMode::Track => false,
+            nikgob_view::NormalizationMode::Album => true,
+            nikgob_view::NormalizationMode::Auto => {
+                self.queue.list_kind() == Some(nikgob_view::ListKind::Album)
+                    && !self.queue.shuffle
+                    && !entry_id.is_some_and(|id| self.autoplay_owns(id))
+                    && !matches!(
+                        self.queue.origin,
+                        nikgob_view::QueueOrigin::SleepRamp | nikgob_view::QueueOrigin::SonicRoute { .. }
+                    )
+            }
+        }
+    }
+
+    /// Whether the current playback context should prefer album loudness gain
+    /// over per-track gain (`Auto` uses album gain for sequential album play).
+    pub(crate) fn prefer_album_gain(&self) -> bool {
+        let entry_id = self.playing.or_else(|| self.queue.current()).map(|e| e.id);
+        self.prefer_album_gain_for(entry_id)
+    }
+
+    /// Re-applies the active normalization gain (track vs album) to the
+    /// currently playing local file, e.g. when switching shuffle or mode.
+    pub(crate) fn refresh_playing_gain(&mut self) {
+        let Some(entry) = self.playing else { return };
+        let Ok(sources) = self.lib.sources_of_track(entry.track) else { return };
+        let Some(local) = sources
+            .into_iter()
+            .find(|s| s.kind == nikgob_core::model::SourceKind::LocalFile && s.available && s.trashed_at.is_none())
+        else {
+            return;
+        };
+        let path = self.res.path(&local.locator);
+        if let Some(f) = self.res.facts().get(&path) {
+            let gain = f.effective_gain(self.prefer_album_gain_for(Some(entry.id)));
+            self.playback.set_gain(entry.id, gain);
+        }
+    }
+
     /// The gain item `id` plays the file at `path` with: from its tags
     /// when they are kept or read within [`FACTS_WAIT`], else a guess it
     /// plays with until they are read off the loop (the engine then glides
     /// to the real one, see [`Self::facts_read`]).
     pub(crate) fn file_gain(&mut self, id: u64, path: &Path) -> f32 {
+        let prefer_album = self.prefer_album_gain_for(Some(id));
         if let Some(f) = self.res.facts().get(path) {
-            return f.gain_db;
+            return f.effective_gain(prefer_album);
         }
         if !self.read_facts_off_loop(path) {
-            return self.res.facts().of(path).gain_db;
+            return self.res.facts().of(path).effective_gain(prefer_album);
         }
         if let Some(gain) = self.facts_reads.wait(path, FACTS_WAIT) {
-            return gain;
+            return self
+                .res
+                .facts()
+                .get(path)
+                .map_or(gain, |f| f.effective_gain(prefer_album));
         }
         let guess = self.res.facts().guess_gain(path);
         log::info!(
@@ -115,10 +168,11 @@ impl Worker {
     pub(crate) fn read_facts_off_loop(&mut self, path: &Path) -> bool {
         let facts = self.res.facts().clone();
         let later = self.later_tx.clone();
+        let prefer_album = self.prefer_album_gain();
         let (file, read) = (path.to_owned(), path.to_owned());
         self.facts_reads.start(
             path,
-            move || facts.of(&read).gain_db,
+            move || facts.of(&read).effective_gain(prefer_album),
             move |gain| {
                 let _ = later.send(Later::new("a file's tags", move |w| w.facts_read(&file, gain)));
             },
@@ -129,14 +183,17 @@ impl Worker {
     /// with a guess takes the real gain, the playing track's details come,
     /// and the next track is prepared if it waited for them.
     fn facts_read(&mut self, path: &Path, gain: f32) {
+        let facts = self.res.facts().get(path);
         for (id, guess) in self.facts_reads.done(path) {
-            if (gain - guess).abs() > SAME_GAIN_DB {
-                log::info!("{}: its gain is {gain:+.1} dB, not {guess:+.1}", path.display());
-                self.playback.set_gain(id, gain);
+            let effective = facts.as_ref().map_or(gain, |f| f.effective_gain(self.prefer_album_gain_for(Some(id))));
+            if (effective - guess).abs() > SAME_GAIN_DB {
+                log::info!("{}: its gain is {effective:+.1} dB, not {guess:+.1}", path.display());
+                self.playback.set_gain(id, effective);
             }
         }
+        let active = self.playing.or_else(|| self.queue.current());
         if let Some((_, track)) = self.details_waiting.take_if(|(p, _)| p.as_path() == path)
-            && self.playing.is_some_and(|e| e.track == track)
+            && active.is_some_and(|e| e.track == track)
         {
             // «Источник и качество» with the file's channels, then the
             // info panel's tags and the embedded lyrics.

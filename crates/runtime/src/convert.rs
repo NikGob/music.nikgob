@@ -34,6 +34,8 @@ pub struct Resolver {
     /// Readable names of artists and their roles (`artist_latin`), loaded
     /// on first use and dropped with `photos`.
     names: Option<HashMap<ArtistId, (Option<String>, bool)>>,
+    /// Fallback local release cover for artists without a portrait photo.
+    artist_covers: Option<HashMap<ArtistId, (ReleaseId, String)>>,
     /// How many times the covers and the photos were invalidated, shared
     /// with every resolver forked from this one ([`Self::fork`]): one
     /// invalidated anywhere drops its caches before it reads them next.
@@ -53,14 +55,27 @@ struct Stale {
 }
 
 /// What playing a file needs of its tags, read once with them: its track
-/// gain (R128 or ReplayGain, dB; 0 without one), its channels and the tags
-/// themselves without the cover picture (the info panel and the embedded
-/// lyrics read them when it starts).
+/// and album gains (R128 or ReplayGain, dB; 0 without one), its channels and
+/// the tags themselves without the cover picture (the info panel and the
+/// embedded lyrics read them when it starts).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct FileFacts {
     pub gain_db: f32,
+    pub album_gain_db: Option<f32>,
     pub channels: Option<u8>,
     pub tags: Option<Arc<nikgob_import::tags::TagSet>>,
+}
+
+impl FileFacts {
+    /// Effective normalization gain in dB: album gain when `prefer_album` is set
+    /// and the file carries an album gain tag, otherwise the track gain.
+    pub(crate) fn effective_gain(&self, prefer_album: bool) -> f32 {
+        if prefer_album {
+            self.album_gain_db.unwrap_or(self.gain_db)
+        } else {
+            self.gain_db
+        }
+    }
 }
 
 /// [`FileFacts`] kept this many files at most (then forgotten at once).
@@ -154,6 +169,10 @@ fn read_facts(path: &Path) -> FileFacts {
             .map(|q| f32::from(q) / 256.0 + 5.0)
             .or(tags.replaygain_track_gain_db)
             .unwrap_or(0.0),
+        album_gain_db: tags
+            .r128_album_gain
+            .map(|q| f32::from(q) / 256.0 + 5.0)
+            .or(tags.replaygain_album_gain_db),
         channels: info.channels,
         tags: Some(Arc::new(tags)),
     }
@@ -168,6 +187,7 @@ impl Resolver {
             seeds: None,
             photos: None,
             names: None,
+            artist_covers: None,
             stale: Arc::new(Stale::default()),
             seen: (0, 0),
             facts: FactsCache::default(),
@@ -184,6 +204,7 @@ impl Resolver {
             seeds: None,
             photos: None,
             names: None,
+            artist_covers: None,
             stale: self.stale.clone(),
             seen: self.stale_now(),
             facts: self.facts.clone(),
@@ -210,10 +231,12 @@ impl Resolver {
         if now.0 != self.seen.0 {
             self.covers.clear();
             self.seeds = None;
+            self.artist_covers = None;
         }
         if now.1 != self.seen.1 {
             self.photos = None;
             self.names = None;
+            self.artist_covers = None;
         }
         self.seen = now;
     }
@@ -252,10 +275,10 @@ impl Resolver {
             self.covers.insert(id, cover.clone());
             return cover;
         }
-        let cover = cover_ref.map(|r| {
+        let cover = cover_ref.and_then(|r| {
             // A stream album's cover until a file brings one.
             if nikgob_library::is_web_ref(&r) {
-                return v::Cover::web(r);
+                return Some(v::Cover::web(r));
             }
             let mut path = self.path(&r);
             // A cover whose file is not on this device: the copy taken from
@@ -264,6 +287,10 @@ impl Resolver {
                 && let Ok(Some(copy)) = self.lib.local_picture("release", &id.to_string())
             {
                 path = copy;
+            }
+            if !path.exists() {
+                // Fall back to a cached HD web cover URL while the local file is absent.
+                return crate::hd_covers::cached(&self.lib, id).map(v::Cover::web);
             }
             // A cover of the app's covers folder has its texture by its own
             // name; an album folder's, `ambient.png`.
@@ -280,11 +307,11 @@ impl Resolver {
                 seeds.insert(id, seed);
                 Some(seed)
             });
-            v::Cover {
+            Some(v::Cover {
                 ambient: ambient.exists().then_some(ambient),
                 path,
                 seed,
-            }
+            })
         });
         self.covers.insert(id, cover.clone());
         cover
@@ -325,14 +352,24 @@ impl Resolver {
         names.get(&id).is_some_and(|(_, role)| *role)
     }
 
-    /// What an artist's card shows: its photo, else a service's image —
-    /// never an automatic one for a role.
+    /// What an artist's card shows: its downloaded portrait photo, else a
+    /// service's image, else a local cover from one of their releases in the
+    /// library — never an automatic one for a role.
     fn artist_image(&mut self, id: ArtistId, images: &[String]) -> Option<v::Cover> {
         let photo = self.photo(id);
         if photo.is_some() || self.is_role(id) {
             return photo;
         }
-        web_image(images)
+        web_image(images).or_else(|| self.artist_fallback_cover(id))
+    }
+
+    fn artist_fallback_cover(&mut self, id: ArtistId) -> Option<v::Cover> {
+        self.sync();
+        if self.artist_covers.is_none() {
+            self.artist_covers = Some(self.lib.artist_fallback_covers().unwrap_or_default());
+        }
+        let (rid, cover_ref) = self.artist_covers.as_ref()?.get(&id).cloned()?;
+        self.cover_for(Some(rid), Some(&cover_ref))
     }
 
     /// The Latin name to show beside `name` (only a name in a foreign
@@ -424,13 +461,19 @@ impl Resolver {
             // the video's own picture. So has a song YouTube Music named no
             // album for (its top search result) until its details come: its
             // picture is the album art between black bars, cut out on load.
+            // When a release's local desktop cover has not synced yet,
+            // `cover_for` returns `None` so tracks with a YouTube source
+            // still show their track/YouTube art instead of a missing path.
             cover: self.cover_for(r.release_id, r.cover_ref.as_deref()).or_else(|| {
-                let video = r.youtube_id.as_deref()?;
                 let art = r
                     .is_clip()
                     .then(|| crate::better_covers::cached(&self.lib, crate::better_covers::Target::Track(r.id), None))
                     .flatten();
-                Some(v::Cover::web(art.unwrap_or_else(|| format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"))))
+                if let Some(url) = art {
+                    return Some(v::Cover::web(url));
+                }
+                let video = r.youtube_id.as_deref()?;
+                Some(v::Cover::web(format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg")))
             }),
             clip: r.is_clip(),
             in_library: r.in_library,
@@ -517,14 +560,28 @@ impl Resolver {
 
     pub fn playlist(&mut self, p: &PlaylistSummary) -> v::PlaylistCard {
         let cover_mode = playlist_cover::mode_of(p.cover.as_deref());
-        let cover = match (p.id, cover_mode) {
+        let (cover, covers) = match (p.id, cover_mode) {
             // "Любимые" keeps its heart.
-            (None, _) => None,
-            (Some(_), v::PlaylistCoverMode::Custom) => p.cover.as_ref().map(|c| v::Cover {
-                path: self.path(c),
-                seed: None,
-                ambient: None,
-            }),
+            (None, _) => (None, Vec::new()),
+            (Some(id), v::PlaylistCoverMode::Custom) => {
+                let c = p.cover.as_ref().and_then(|c| {
+                    if nikgob_library::is_web_ref(c) {
+                        return Some(v::Cover::web(c.clone()));
+                    }
+                    let mut path = self.path(c);
+                    if !path.exists()
+                        && let Ok(Some(copy)) = self.lib.local_picture("playlist", &id.to_string())
+                    {
+                        path = copy;
+                    }
+                    path.exists().then_some(v::Cover {
+                        path,
+                        seed: None,
+                        ambient: None,
+                    })
+                });
+                (c, Vec::new())
+            }
             (Some(id), mode) => self.auto_cover(id, mode),
         };
         let service = p
@@ -535,6 +592,7 @@ impl Resolver {
             id: p.id.unwrap_or(v::LIKED_PLAYLIST),
             name: p.name.clone(),
             cover,
+            covers,
             track_count: p.track_count,
             pinned: p.kind == PlaylistKind::Liked,
             cover_mode,
@@ -543,17 +601,32 @@ impl Resolver {
     }
 
     /// A collage / smart cover from the playlist's album covers: of their
-    /// files, else (a playlist of stream songs) the stream cover of its most
-    /// common album, a gradient only when no album has a cover.
-    fn auto_cover(&mut self, id: PlaylistId, mode: v::PlaylistCoverMode) -> Option<v::Cover> {
+    /// local (or mesh-cached) files, else (a playlist of stream songs) a live
+    /// mosaic of distinct covers or the most common album cover, a gradient
+    /// only when no album has a cover.
+    fn auto_cover(&mut self, id: PlaylistId, mode: v::PlaylistCoverMode) -> (Option<v::Cover>, Vec<v::Cover>) {
         let all = self.lib.playlist_cover_refs(id).unwrap_or_default();
-        // Covers whose file is gone count as none (checked once per album).
-        let mut exists: HashMap<ReleaseId, bool> = HashMap::new();
+        // Resolve local covers, falling back to mesh-synced local picture cache
+        // (same as `cover_for`), checked once per album.
+        let mut resolved_local: HashMap<ReleaseId, Option<PathBuf>> = HashMap::new();
         let refs: Vec<(ReleaseId, PathBuf)> = all
             .iter()
             .filter(|(_, c)| !nikgob_library::is_web_ref(c))
-            .map(|(r, c)| (*r, self.path(c)))
-            .filter(|(r, p)| *exists.entry(*r).or_insert_with(|| p.exists()))
+            .filter_map(|(r, c)| {
+                let p = resolved_local
+                    .entry(*r)
+                    .or_insert_with(|| {
+                        let mut p = self.path(c);
+                        if !p.exists()
+                            && let Ok(Some(copy)) = self.lib.local_picture("release", &r.to_string())
+                        {
+                            p = copy;
+                        }
+                        p.exists().then_some(p)
+                    })
+                    .clone()?;
+                Some((*r, p))
+            })
             .collect();
         let plain = |path: PathBuf| v::Cover { path, seed: None, ambient: None };
         let web: Vec<(ReleaseId, PathBuf)> = all
@@ -561,15 +634,42 @@ impl Resolver {
             .filter(|(_, c)| nikgob_library::is_web_ref(c))
             .map(|(r, c)| (*r, PathBuf::from(c)))
             .collect();
+        let mut live_mosaic = || -> Vec<v::Cover> {
+            let mut distinct: Vec<v::Cover> = Vec::new();
+            for (r, c) in &all {
+                if let Some(cov) = self.cover_for(Some(*r), Some(c))
+                    && (cov.path.to_str().is_some_and(nikgob_library::is_web_ref) || cov.path.exists())
+                    && !distinct.iter().any(|d| d.path == cov.path)
+                {
+                    distinct.push(cov);
+                    if distinct.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            let min_tiles = match mode {
+                v::PlaylistCoverMode::Collage => 2,
+                v::PlaylistCoverMode::Smart => 4,
+                v::PlaylistCoverMode::Custom => usize::MAX,
+            };
+            if distinct.len() >= min_tiles { distinct } else { Vec::new() }
+        };
         match playlist_cover::pick(&refs, mode) {
-            playlist_cover::Pick::Single(r) => self.cover_for(Some(r), None),
-            playlist_cover::Pick::Collage(files) => playlist_cover::collage(&self.root, &files).map(plain),
-            // A web cover is drawn as it is, never in a collage: the most
-            // common album's (what `pick` gives outside smart and collage).
-            playlist_cover::Pick::Placeholder => match playlist_cover::pick(&web, v::PlaylistCoverMode::Custom) {
-                playlist_cover::Pick::Single(r) => self.cover_for(Some(r), None),
-                _ => playlist_cover::placeholder(&self.root, &id.to_string()).map(plain),
-            },
+            playlist_cover::Pick::Collage(files) => (playlist_cover::collage(&self.root, &files).map(plain), Vec::new()),
+            playlist_cover::Pick::Single(r) => {
+                let tiles = live_mosaic();
+                (self.cover_for(Some(r), None), tiles)
+            }
+            // No local covers (e.g. streaming playlist): show live mosaic when
+            // enough distinct web covers exist, with single cover as fallback.
+            playlist_cover::Pick::Placeholder => {
+                let tiles = live_mosaic();
+                let single = match playlist_cover::pick(&web, v::PlaylistCoverMode::Custom) {
+                    playlist_cover::Pick::Single(r) => self.cover_for(Some(r), None),
+                    _ => playlist_cover::placeholder(&self.root, &id.to_string()).map(plain),
+                };
+                (single, tiles)
+            }
         }
     }
 
@@ -1003,6 +1103,7 @@ mod tests {
         let keep = |path: &str, gain_db: f32, read: bool| {
             let facts = FileFacts {
                 gain_db,
+                album_gain_db: None,
                 channels: None,
                 tags: read.then(|| Arc::new(nikgob_import::tags::TagSet::default())),
             };
@@ -1102,9 +1203,48 @@ mod tests {
         local.cover_ref = Some("Кино/cover.jpg".into());
         let local = lib.upsert_release(&local).unwrap();
         res.invalidate();
+        assert!(
+            res.release_card(&local, 1, Some(4), false).cover.is_none(),
+            "missing local cover path must not be returned"
+        );
+
+        let file = dir.path().join("Кино/cover.jpg");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, [0xFF, 0xD8, 0xFF]).unwrap();
+        res.invalidate();
         let cover = res.release_card(&local, 1, Some(4), false).cover.unwrap();
         assert!(cover.uri().starts_with("file://"));
-        assert_eq!(cover.file(), Some(dir.path().join("Кино/cover.jpg").as_path()));
+        assert_eq!(cover.file(), Some(file.as_path()));
+    }
+
+    #[test]
+    fn missing_local_release_cover_falls_back_to_youtube_until_synced() {
+        use nikgob_core::model::{ArtistCredit, Codec, Release, Source, SourceKind, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Release::new("Desktop Album", ArtistCredit::single("Artist", None));
+        r.cover_ref = Some("Artist/Desktop Album/cover.jpg".into());
+        let r = lib.upsert_release(&r).unwrap();
+        let mut t = Track::new("Song", ArtistCredit::single("Artist", None));
+        t.release_id = Some(r.id);
+        let t = lib.upsert_track(&t).unwrap();
+        let yt = Source::new(t.id, SourceKind::Youtube, "dQw4w9WgXcQ", Codec::Opus);
+        lib.add_source(&yt).unwrap();
+        let row = lib.get_track_row(t.id).unwrap().unwrap();
+
+        let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
+        assert!(res.release_cover(r.id).is_none());
+        let cover = res.track(&row).cover.expect("YouTube fallback cover");
+        assert_eq!(cover.web_url(), Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
+
+        // Once mesh picture sync saves a local copy and invalidates, the local cover wins.
+        let synced = dir.path().join("synced.jpg");
+        std::fs::write(&synced, [0xFF, 0xD8, 0xFF]).unwrap();
+        lib.put_picture("release", &r.id.to_string(), "Artist/Desktop Album/cover.jpg", Some(("h1", synced.as_path())))
+            .unwrap();
+        res.invalidate();
+        let cover = res.track(&row).cover.expect("synced local cover");
+        assert_eq!(cover.file(), Some(synced.as_path()));
     }
 
     #[test]
@@ -1115,7 +1255,8 @@ mod tests {
         assert!(!lib.set_stream_artist_image(a.id, "https://fake.invalid/kino.jpg").unwrap());
         assert!(!lib.set_stream_artist_image(a.id, "C:/kino.jpg").unwrap());
         let a = lib.get_artist(a.id).unwrap().unwrap();
-        let mut res = Resolver::new(lib.clone(), std::env::temp_dir());
+        let dir = tempfile::tempdir().unwrap();
+        let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
         let row = ArtistRow { artist: a, release_count: 0, local_track_count: 0, liked: false };
         let image = res.artist(&row).image.unwrap();
         assert_eq!(image.web_url(), Some("https://fake.invalid/kino.jpg"));

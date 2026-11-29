@@ -121,6 +121,23 @@ pub(crate) fn toggle(ctx: &Context, tab: Tab, state: &ViewState) {
     ctx.data_mut(|d| d.insert_temp(key(), panel));
 }
 
+/// True while the panel's window is up.
+pub(crate) fn is_open(ctx: &Context) -> bool {
+    ctx.data(|d| d.get_temp::<Panel>(key())).is_some_and(|p| p.open)
+}
+
+/// Puts the panel's window away (it plays its leaving animation on the next
+/// frame). True when it was up.
+pub(crate) fn close(ctx: &Context) -> bool {
+    let Some(mut p) = ctx.data(|d| d.get_temp::<Panel>(key())) else { return false };
+    if !p.open {
+        return false;
+    }
+    p.open = false;
+    ctx.data_mut(|d| d.insert_temp(key(), p));
+    true
+}
+
 /// The tab the playing track's sound button opens: its speed where there
 /// is one to set, the equalizer otherwise.
 pub(crate) fn first_tab(state: &ViewState) -> Tab {
@@ -172,8 +189,10 @@ pub(crate) fn overlay(ctx: &Context, state: &ViewState, out: &mut Vec<Command>) 
     let mut to_tab = tab;
 
     // As tall as the tab it shows, moving between the two on a spring.
-    let height_key = key().with(("content", tab));
-    let content = ctx.data(|d| d.get_temp::<f32>(height_key)).unwrap_or_else(|| first_height(tab));
+    let compact = crate::is_phone(ctx) || ctx.content_rect().width() < 520.0;
+    let card_pad = if compact { 12.0 } else { CARD_PAD };
+    let height_key = key().with(("content", tab, compact));
+    let content = ctx.data(|d| d.get_temp::<f32>(height_key)).unwrap_or_else(|| first_height(tab) + if compact { 44.0 } else { 0.0 });
     let height = anim::f32(ctx, key().with("height"), content + WINDOW_INSETS, theme.motion.default_spatial);
     let shell = ModalWindow::new(window(), vec2(MAX_W, f32::INFINITY)).height(height).shell();
     let shell = match panel.from {
@@ -181,21 +200,29 @@ pub(crate) fn overlay(ctx: &Context, state: &ViewState, out: &mut Vec<Command>) 
         None => shell,
     };
     let dismissed = shell.show(ctx, open, |ui, _| {
-        close = header(ui, tabs, &mut to_tab, &mut now.0);
+        let header_top = ui.cursor().top();
+        close = header(ui, tabs, compact, &mut to_tab, &mut now.0);
         ui.add_space(HEADER_GAP);
+        let header_total = (ui.cursor().top() - header_top).max(HEADER_H + HEADER_GAP);
         // The tab stands on a card of its own, as tall as the window
         // leaves it on its way between the two tabs.
         let top = ui.cursor().min;
-        let card = Rect::from_min_size(top, vec2(ui.available_width(), (height - WINDOW_INSETS - HEADER_H - HEADER_GAP).max(0.0)));
-        paint::container(ui.painter(), card, Radii::all(CARD_RADIUS), theme.scheme.surface_container_highest, egui::Stroke::NONE);
-        let room = Rect::from_min_max(card.min + vec2(CARD_PAD, CARD_PAD), pos2(card.right() - CARD_PAD, card.bottom() + 2000.0));
+        let card = Rect::from_min_size(top, vec2(ui.available_width(), (height - WINDOW_INSETS - header_total).max(0.0)));
+        if theme.glass.is_some() {
+            let radius = crate::glass::concentric(crate::glass::SHEET_RADIUS, modal_window::SHELL_PADDING, 16.0);
+            let stroke = crate::glass::surface::divider(&theme, true).unwrap_or(egui::Stroke::NONE);
+            paint::container(ui.painter(), card, Radii::all(radius), crate::glass::inner_fill(&theme, 0.8), stroke);
+        } else {
+            paint::container(ui.painter(), card, Radii::all(CARD_RADIUS), theme.scheme.surface_container_highest, egui::Stroke::NONE);
+        }
+        let room = Rect::from_min_max(card.min + vec2(card_pad, card_pad), pos2(card.right() - card_pad, card.bottom() + 2000.0));
         let mut on_card = ui.new_child(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)).id_salt("sound-card"));
         on_card.set_clip_rect(card.intersect(ui.clip_rect()));
         match (tab, track) {
             (Tab::Speed, Some(track)) => speed(&mut on_card, state, track, title.as_deref(), &mut panel, &mut now.2, out),
             _ => equalizer::editor(&mut on_card, &mut now.0, &mut now.1),
         }
-        let drawn = HEADER_H + HEADER_GAP + on_card.min_rect().height() + 2.0 * CARD_PAD;
+        let drawn = header_total + on_card.min_rect().height() + 2.0 * card_pad;
         ui.ctx().data_mut(|d| d.insert_temp(height_key, drawn));
     });
     panel.open = open && !(dismissed || close);
@@ -212,9 +239,11 @@ pub(crate) fn overlay(ctx: &Context, state: &ViewState, out: &mut Vec<Command>) 
 }
 
 /// The panel's first row: the tabs (the equalizer alone: its name), the
-/// equalizer's switch on its tab, the close button. True when closed.
-fn header(ui: &mut Ui, tabs: bool, tab: &mut Tab, eq_on: &mut bool) -> bool {
+/// equalizer's switch on its tab, the close button. On narrow phones the EQ
+/// switch sits on its own clean row so controls never overlap. True when closed.
+fn header(ui: &mut Ui, tabs: bool, compact: bool, tab: &mut Tab, eq_on: &mut bool) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
+    let stack_switch = compact && tabs && *tab == Tab::Equalizer;
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let mut right = ui.new_child(
         UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)).id_salt("sound-header-right"),
@@ -222,20 +251,32 @@ fn header(ui: &mut Ui, tabs: bool, tab: &mut Tab, eq_on: &mut bool) -> bool {
     right.spacing_mut().item_spacing.x = 8.0;
     let close = IconButton::new(Icon::Close).size(Size::S).style(Style::Standard).tooltip(i18n::pages().close_esc).id_salt("sound-close");
     let closed = right.add(close).clicked();
-    if *tab == Tab::Equalizer {
+    if *tab == Tab::Equalizer && !stack_switch {
         right.add(Switch::new(eq_on).label(i18n::pages().equalizer).id_salt("sound-eq-on"));
     }
-    let left = Rect::from_min_max(row.min, pos2((right.min_rect().left() - 12.0).max(row.left()), row.bottom()));
+    let left = Rect::from_min_max(row.min, pos2((right.min_rect().left() - 8.0).max(row.left()), row.bottom()));
     let mut left = ui.new_child(
         UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)).id_salt("sound-header-left"),
     );
     if tabs {
         let at = usize::from(*tab == Tab::Equalizer);
-        if let Some(picked) = ConnectedGroup::new("sound-tabs", &[i18n::pages().speed_tab, i18n::pages().equalizer]).show(&mut left, at) {
+        let tab_labels = [i18n::pages().speed_tab, i18n::pages().equalizer];
+        let group = ConnectedGroup::new("sound-tabs", &tab_labels);
+        let group = if compact { group.size(Size::S) } else { group };
+        if let Some(picked) = group.show(&mut left, at) {
             *tab = if picked == 0 { Tab::Speed } else { Tab::Equalizer };
         }
     } else {
         left.label(TypeRole::TitleLarge.style().rich(i18n::pages().equalizer, s.on_surface));
+    }
+    if stack_switch {
+        ui.add_space(8.0);
+        let (sw_row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+        let mut sw_l = ui.new_child(UiBuilder::new().max_rect(sw_row).layout(Layout::left_to_right(Align::Center)).id_salt("sound-eq-row-l"));
+        sw_l.add_space(4.0);
+        sw_l.label(TypeRole::TitleMedium.style().rich(i18n::pages().equalizer, s.on_surface));
+        let mut sw_r = ui.new_child(UiBuilder::new().max_rect(sw_row).layout(Layout::right_to_left(Align::Center)).id_salt("sound-eq-row-r"));
+        sw_r.add(Switch::new(eq_on).id_salt("sound-eq-on-compact"));
     }
     closed
 }

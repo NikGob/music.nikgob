@@ -71,8 +71,13 @@ pub fn grow_button(ui: &mut Ui, id: Id, shown: bool, slot: Rect, button: IconBut
 /// The ⋮ of a card under the pointer (`shown`): a small filled button at
 /// `slot` that grows in, as on the mix cards.
 pub fn more_button(ui: &mut Ui, id: Id, shown: bool, slot: Rect) -> Option<Response> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let colors = Colors { container: s.surface_container_high, content: s.on_surface, border: Color32::TRANSPARENT };
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let colors = if let Some(pill) = crate::glass::surface::overlay_pill(&theme) {
+        Colors { container: pill.fill, content: pill.fg, border: pill.stroke.color }
+    } else {
+        Colors { container: s.surface_container_high, content: s.on_surface, border: Color32::TRANSPARENT }
+    };
     let button = IconButton::new(Icon::MoreVert).size(Size::S).style(Style::Filled).colors(colors).tooltip(i18n::common().more).id_salt(id.with("more-btn"));
     grow_button(ui, id.with("more"), shown, slot, button)
 }
@@ -97,12 +102,13 @@ fn play_button(playing: bool, size: Size, tip: &str, salt: impl egui::AsId) -> I
 /// The press squish, the state layer and the hover of `resp`.
 fn feedback(ui: &Ui, id: Id, resp: &Response, depth: f32) -> (f32, f32, bool) {
     let theme = Theme::get(ui.ctx());
+    let phone = crate::is_phone(ui.ctx());
     let pressed = resp.is_pointer_button_down_on();
     let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { depth } else { 1.0 }, theme.motion.fast_spatial);
-    let hover = resp.contains_pointer() || resp.has_focus();
+    let hover = !phone && (resp.contains_pointer() || resp.has_focus());
     let target = if pressed {
         state::PRESSED
-    } else if resp.has_focus() {
+    } else if !phone && resp.has_focus() {
         state::FOCUS
     } else if hover {
         state::HOVER
@@ -253,12 +259,18 @@ fn shortcut_playing(state: &ViewState, sc: &Shortcut) -> bool {
 /// a quiet line; the equalizer while it plays. A click opens it, ▶ on the
 /// cover plays it.
 pub fn shortcut(ui: &mut Ui, cell: Rect, sc: &Shortcut, st: &ViewState, i: usize, out: &mut Vec<Command>) -> Option<Route> {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let ct = crate::glass::surface::card(&theme, 0, false);
+    let rt = crate::glass::surface::row(&theme, false);
     let cell = on_pixels(ui, cell);
     let id = ui.id().with(("home-shortcut", i));
     let resp = ui.interact(cell, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let (squish, layer, hover) = feedback(ui, id, &resp, 0.98);
-    let r = shape::MEDIUM;
+    let r = match ct {
+        Some(c) => if crate::glass::sea(ui.ctx()) { 14.0 } else { c.radius },
+        None => shape::MEDIUM,
+    };
     let playing = shortcut_playing(st, sc);
     let (title, sub, route, play) = match sc {
         Shortcut::Release(a) => (
@@ -285,11 +297,14 @@ pub fn shortcut(ui: &mut Ui, cell: Rect, sc: &Shortcut, st: &ViewState, i: usize
     // and its line, what plays marked on the cover.
     let compact = cell.height() < super::home::SHORTCUT_H - 1.0;
     let clicked_play = scaled(ui, cell.center(), squish, |ui| {
-        paint::container(ui.painter(), cell, Radii::all(r), s.surface_container, egui::Stroke::NONE);
-        match sc {
+        let hk = (layer / state::HOVER).clamp(0.0, 1.0);
+        let card_fill = ct.map_or(s.surface_container, |c| crate::lerp_color(c.fill, c.fill_hover, hk));
+        paint::container(ui.painter(), cell, Radii::all(r), card_fill, egui::Stroke::NONE);
+        let square_cover = match sc {
             Shortcut::Release(a) => {
                 let uri = a.cover.as_ref().map(|c| c.uri());
                 cover_in(ui, cover, uri.as_deref(), Radii::sides(r, 0.0), Icon::Album, 1.0);
+                true
             }
             Shortcut::Playlist(p, covers) => {
                 let uris: Vec<String> = covers.iter().map(|c| c.uri()).collect();
@@ -315,18 +330,35 @@ pub fn shortcut(ui: &mut Ui, cell: Rect, sc: &Shortcut, st: &ViewState, i: usize
                     let uri = p.cover.as_ref().map(|c| c.uri()).or_else(|| uris.first().cloned());
                     cover_in(ui, cover, uri.as_deref(), Radii::sides(r, 0.0), Icon::QueueMusic, 1.0);
                 }
+                true
             }
             Shortcut::Artist(a) => {
                 let circle = cover.shrink(8.0);
                 super::widgets::artist_picture(ui, a, circle);
+                false
             }
+        };
+        if let Some(c) = ct {
+            if square_cover && c.cover_rim.width > 0.0 && c.cover_rim.color.a() > 0 {
+                paint::container(ui.painter(), cover, Radii::sides(r, 0.0), Color32::TRANSPARENT, c.cover_rim);
+            }
+            let stroke = egui::Stroke::new(
+                c.stroke.width + (c.stroke_hover.width - c.stroke.width) * hk,
+                crate::lerp_color(c.stroke.color, c.stroke_hover.color, hk),
+            );
+            paint::container(ui.painter(), cell, Radii::all(r), Color32::TRANSPARENT, stroke);
+            if layer > state::HOVER {
+                paint::state_layer(ui.painter(), cell, Radii::all(r), s.on_surface, layer - state::HOVER);
+            }
+        } else {
+            paint::state_layer(ui.painter(), cell, Radii::all(r), s.on_surface, layer);
         }
-        paint::state_layer(ui.painter(), cell, Radii::all(r), s.on_surface, layer);
         // The name and the line, centred as a block.
         let left = cover.right() + if compact { 12.0 } else { 16.0 };
         let trail = if compact { 12.0 } else if playing { 48.0 } else { 16.0 };
         let w = (cell.right() - trail - left).max(10.0);
-        let name_c = if playing { s.primary } else { s.on_surface };
+        let active_c = rt.map_or(s.primary, |t| t.active_fg);
+        let name_c = if playing { active_c } else { s.on_surface };
         let name = text(ui, &title, TypeRole::TitleSmall.style(), name_c, w, if compact { 1 } else { 2 });
         let line = text(ui, &sub, TypeRole::BodySmall.style(), s.on_surface_variant, w, 1);
         let h = name.size().y + line.size().y;
@@ -335,12 +367,13 @@ pub fn shortcut(ui: &mut Ui, cell: Rect, sc: &Shortcut, st: &ViewState, i: usize
         ui.painter().galley(pos2(left, y + name.size().y), line, s.on_surface_variant);
         if playing && compact {
             let c = cover.center();
-            ui.painter().circle_filled(c, 16.0, Color32::from_black_alpha(110));
+            let scrim = rt.map_or(Color32::from_black_alpha(110), |t| t.cover_scrim);
+            ui.painter().circle_filled(c, 16.0, scrim);
             let slot = Rect::from_center_size(c, vec2(32.0, 32.0));
             crate::components::Equalizer::new(id.with("eq"), Color32::WHITE).size(18.0).playing(true).paint_at(ui, slot);
         } else if playing {
             let slot = Rect::from_center_size(pos2(cell.right() - 16.0 - 16.0, cell.center().y), vec2(32.0, 32.0));
-            crate::components::Equalizer::new(id.with("eq"), s.primary).size(20.0).playing(true).paint_at(ui, slot);
+            crate::components::Equalizer::new(id.with("eq"), active_c).size(20.0).playing(true).paint_at(ui, slot);
         }
         let slot = Rect::from_center_size(cover.center(), vec2(40.0, 40.0));
         grow_button(ui, id.with("play"), hover, slot, play_button(false, Size::S, &i18n::pages::fmt_play_quoted(&title), id.with("play-btn")))
@@ -463,10 +496,36 @@ pub fn mix(
     let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
     let (squish, layer, hover) = feedback(ui, id, &resp, 0.96);
     let hover = hover || menu_open;
-    let zoom = 1.0 + 0.06 * anim::fraction(ui.ctx(), id.with("zoom"), f32::from(u8::from(hover)), theme.motion.default_effects);
-    let cover: Option<String> = l.covers.first().map(|c| c.uri());
-    let r = shape::LARGE;
-    let (cut, tile) = mix_look(l, &s);
+    let hover_k = anim::fraction(ui.ctx(), id.with("zoom"), f32::from(u8::from(hover)), theme.motion.default_effects);
+    let zoom = 1.0 + 0.06 * hover_k;
+    // Up to 3 distinct album covers reflecting the mix's songs and artists.
+    let mut covers: Vec<String> = Vec::with_capacity(3);
+    for c in &l.covers {
+        let u = c.uri();
+        if !covers.contains(&u) {
+            covers.push(u);
+            if covers.len() == 3 {
+                break;
+            }
+        }
+    }
+    let mut r = shape::LARGE;
+    let (cut, base_tile) = mix_look(l, &s);
+    let layout = mix_layout(l.key, &l.title);
+    let (mut tile, mut accent, mut echo) = mix_palette(l, base_tile, &s);
+    let mut tile_rim = egui::Stroke::NONE;
+    if let Some(tw) = crate::glass::surface::tile_wash(&theme, accent, false, false) {
+        r = tw.radius;
+        tile = tw.fill;
+        let mix_k = if crate::glass::sea(ui.ctx()) { 0.34 } else { 0.45 };
+        accent = crate::lerp_color(tw.fill, accent, mix_k);
+        echo = crate::lerp_color(tw.fill, echo, mix_k * 0.8);
+        tile_rim = if tw.stroke.width > 0.0 && tw.stroke.color.a() > 0 {
+            tw.stroke
+        } else {
+            crate::glass::surface::card(&theme, 0, false).map_or(egui::Stroke::NONE, |c| c.cover_rim)
+        };
+    }
     // A blend's name too long for its line says a shorter form of it, the
     // whole in the name's tooltip.
     let title_role = TypeRole::TitleMedium.style();
@@ -483,9 +542,11 @@ pub fn mix(
     let spin = turn_while(ui.ctx(), id, playing && status == Status::Playing, ui.is_rect_visible(cell));
     scaled(ui, art.center(), squish, |ui| {
         paint::container(ui.painter(), art, Radii::all(r), tile, egui::Stroke::NONE);
-        let inner = Rect::from_center_size(art.center(), art.size() * 0.82 * zoom);
-        crate::components::paint_shape_avatar_turned(ui, inner, cover.as_deref(), "", cut, s.surface_container_lowest, s.on_surface, spin);
+        paint_mix_artwork(ui, art, layout, cut, &covers, tile, accent, echo, &s, zoom, hover_k, spin);
         paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
+        if tile_rim.width > 0.0 && tile_rim.color.a() > 0 {
+            paint::container(ui.painter(), art, Radii::all(r), Color32::TRANSPARENT, tile_rim);
+        }
         let d = Size::M.height();
         let slot = Rect::from_min_size(art.max - vec2(8.0 + d, 8.0 + d), vec2(d, d));
         let tip: std::borrow::Cow<'static, str> = if playing {
@@ -502,7 +563,11 @@ pub fn mix(
         let slot = Rect::from_min_size(pos2(art.right() - 8.0 - m, art.top() + 8.0), vec2(m, m));
         more = more_button(ui, id, hover, slot);
     });
-    let title_c = if playing { s.primary } else { s.on_surface };
+    let title_c = if playing {
+        crate::glass::surface::row(&theme, false).map_or(s.primary, |rt| rt.active_fg)
+    } else {
+        s.on_surface
+    };
     let name = text(ui, title, title_role, title_c, text_w, 1);
     let name_rect = Rect::from_min_size(pos2(cell.left(), art.bottom() + 8.0), vec2(cell.width(), TITLE_LINE));
     ui.painter().galley(name_rect.min, name, title_c);
@@ -657,10 +722,14 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
     let art = Rect::from_min_size(cell.min, vec2(cell.width(), cell.width()));
     let resp = ui.interact(cell, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let (squish, layer, hover) = feedback(ui, id, &resp, 0.96);
-    let r = shape::LARGE;
+    let (r, bg, fg, tile_stroke) = if let Some(tw) = crate::glass::surface::tile_wash(&theme, s.tertiary, false, true) {
+        (tw.radius, tw.fill, tw.fg, tw.stroke)
+    } else {
+        (shape::LARGE, s.tertiary_container, s.on_tertiary_container, egui::Stroke::NONE)
+    };
     // The wave runs while it plays (and drifts slowly under the pointer),
     // and settles when it stops.
-    let pointed = resp.hovered() && !playing;
+    let pointed = !crate::suppress_hover(ui.ctx()) && resp.hovered() && !playing;
     let target = if theme.reduced_motion {
         0.0
     } else if playing {
@@ -682,7 +751,7 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
         ui.ctx().request_repaint();
     }
     let play = scaled(ui, art.center(), squish, |ui| {
-        paint::container(ui.painter(), art, Radii::all(r), s.tertiary_container, egui::Stroke::NONE);
+        paint::container(ui.painter(), art, Radii::all(r), bg, tile_stroke);
         // Two periods of a sine across the middle, its swell a little
         // higher while it plays.
         let w = art.width() * 0.62;
@@ -697,12 +766,12 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
             })
             .collect();
         let stroke = (art.width() * 0.045).clamp(4.0, 10.0);
-        ui.painter().add(egui::Shape::line(points, egui::Stroke::new(stroke, s.on_tertiary_container)));
+        ui.painter().add(egui::Shape::line(points, egui::Stroke::new(stroke, fg)));
         let dot = stroke * 0.5;
         for x in [left, left + w] {
             let k = (x - left) / w;
             let y = art.center().y + amp * (k * std::f32::consts::TAU * 2.0 + phase).sin();
-            ui.painter().circle_filled(pos2(x, y), dot, s.on_tertiary_container);
+            ui.painter().circle_filled(pos2(x, y), dot, fg);
         }
         paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
         let d = Size::M.height();
@@ -710,7 +779,11 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
         let tip = if playing { i18n::pages().pause } else { &i18n::pages::fmt_play_quoted(i18n::home_recs().my_wave) };
         grow_button(ui, id.with("play"), hover || playing, slot, play_button(playing, Size::M, tip, id.with("play-btn"))).is_some_and(|b| b.clicked())
     });
-    let name_c = if playing { s.primary } else { s.on_surface };
+    let name_c = if playing {
+        crate::glass::surface::row(&theme, false).map_or(s.primary, |rt| rt.active_fg)
+    } else {
+        s.on_surface
+    };
     let name = text(ui, i18n::home_recs().my_wave, TypeRole::TitleMedium.style(), name_c, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0), name, name_c);
     if play || resp.clicked() {
@@ -721,6 +794,263 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
         } else {
             Command::PlayWave { preset: None }
         });
+    }
+}
+
+/// Expressive composition variants for multi-cover mix tiles so adjacent mixes
+/// in a row each have a distinct, balanced silhouette while keeping the two
+/// satellite badges well separated from each other and keeping top-right ⋮
+/// and bottom-right ▶ clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MixLayout {
+    /// Diagonal pair: top-left squircle + lower-right circle across the hero.
+    LeftPair,
+    /// Wide split crown: top-left squircle + top-right clover over a lowered hero.
+    TopDeck,
+    /// Editorial top-right leaf + bottom-left rounded card around centered hero.
+    Diagonal,
+    /// Opposite sides: upper-right circle + lower-left card around centered hero.
+    RightArc,
+    /// Two wide-fanned album sleeves peeking from behind a foreground hero cutout.
+    Cascade,
+    /// Bottom-left cookie + mid-right card balanced across an elevated hero.
+    BottomPills,
+}
+
+impl MixLayout {
+    const ALL: [Self; 6] = [
+        Self::LeftPair,
+        Self::TopDeck,
+        Self::Diagonal,
+        Self::RightArc,
+        Self::Cascade,
+        Self::BottomPills,
+    ];
+}
+
+struct FnvHasher(u64);
+
+impl std::hash::Hasher for FnvHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
+/// Deterministic composition picked from a mix's identity and title.
+fn mix_layout(key: nikgob_view::MixKey, title: &str) -> MixLayout {
+    use std::hash::{Hash, Hasher};
+    let mut h = FnvHasher(0xcbf2_9ce4_8422_2325);
+    key.hash(&mut h);
+    title.hash(&mut h);
+    let idx = (h.finish() as usize) % MixLayout::ALL.len();
+    MixLayout::ALL[idx]
+}
+
+fn paint_badge_rect(ui: &mut Ui, center: Pos2, size: Vec2, radii: Radii, tile: Color32, uri: &str, zoom: f32) {
+    let ring = Rect::from_center_size(center, size + vec2(5.0, 5.0));
+    let badge = Rect::from_center_size(center, size);
+    let outer = Radii([
+        radii.0[0] + 2.5,
+        radii.0[1] + 2.5,
+        radii.0[2] + 2.5,
+        radii.0[3] + 2.5,
+    ]);
+    paint::container(ui.painter(), ring, outer, tile, egui::Stroke::NONE);
+    cover_in(ui, badge, Some(uri), radii, Icon::Album, zoom);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_badge_shape(
+    ui: &mut Ui,
+    center: Pos2,
+    sz: f32,
+    shape: nikgob_shapes::MaterialShape,
+    angle: f32,
+    tile: Color32,
+    surface: Color32,
+    fg: Color32,
+    uri: &str,
+) {
+    let ring = Rect::from_center_size(center, vec2(sz + 5.0, sz + 5.0));
+    let badge = Rect::from_center_size(center, vec2(sz, sz));
+    crate::components::paint_shape_avatar_turned(ui, ring, None, "", shape, tile, Color32::TRANSPARENT, angle);
+    crate::components::paint_shape_avatar_turned(ui, badge, Some(uri), "", shape, surface, fg, angle);
+}
+
+/// Normalized `(center, diameter)` positions of the two satellite covers for
+/// each [`MixLayout`] at rest (`hover_k = 0`), kept well separated so badges
+/// never crowd or collide.
+#[cfg(test)]
+fn mix_badge_geometry(layout: MixLayout) -> ((f32, f32, f32), (f32, f32, f32)) {
+    match layout {
+        MixLayout::LeftPair => ((0.21, 0.22, 0.27), (0.78, 0.68, 0.25)),
+        MixLayout::TopDeck => ((0.21, 0.21, 0.26), (0.76, 0.25, 0.25)),
+        MixLayout::Diagonal => ((0.76, 0.24, 0.26), (0.22, 0.77, 0.28)),
+        MixLayout::RightArc => ((0.78, 0.25, 0.25), (0.20, 0.64, 0.26)),
+        MixLayout::Cascade => ((0.23, 0.27, 0.36), (0.77, 0.31, 0.34)),
+        MixLayout::BottomPills => ((0.22, 0.78, 0.26), (0.78, 0.40, 0.25)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_mix_artwork(
+    ui: &mut Ui,
+    art: Rect,
+    layout: MixLayout,
+    cut: nikgob_shapes::MaterialShape,
+    covers: &[String],
+    tile: Color32,
+    accent: Color32,
+    echo: Color32,
+    s: &crate::ColorScheme,
+    zoom: f32,
+    hover_k: f32,
+    spin: f32,
+) {
+    use nikgob_shapes::MaterialShape as M;
+    let w = art.width();
+    let h = art.height();
+    let fan = 3.5 * hover_k;
+
+    // Expressive tonal backdrop glows tailored to each layout's balance.
+    {
+        let clipped = ui.painter().with_clip_rect(art.intersect(ui.clip_rect()));
+        let rad = w * 0.62;
+        let (p1, p2) = match layout {
+            MixLayout::LeftPair => ((0.14, 0.16), (0.88, 0.88)),
+            MixLayout::TopDeck => ((0.84, 0.16), (0.16, 0.86)),
+            MixLayout::Diagonal => ((0.16, 0.84), (0.86, 0.18)),
+            MixLayout::RightArc => ((0.86, 0.45), (0.14, 0.72)),
+            MixLayout::Cascade => ((0.50, 0.14), (0.50, 0.90)),
+            MixLayout::BottomPills => ((0.20, 0.86), (0.82, 0.20)),
+        };
+        clipped.circle_filled(pos2(art.left() + w * p1.0, art.top() + h * p1.1), rad, accent.gamma_multiply(0.24));
+        clipped.circle_filled(pos2(art.left() + w * p2.0, art.top() + h * p2.1), rad * 0.85, echo.gamma_multiply(0.22));
+    }
+
+    let placeholder_bg = crate::lerp_color(s.surface_container_high, s.secondary_container, 0.35);
+    let multi = covers.len() >= 2;
+    let hero_only = |ui: &mut Ui, center: Pos2, scale: f32, halo_offset: f32, cutout: bool| {
+        let halo_col = if cutout { tile } else { echo.gamma_multiply(0.42) };
+        let halo_rect = Rect::from_center_size(center, art.size() * (scale + 0.06) * zoom);
+        crate::components::paint_shape_avatar_turned(ui, halo_rect, None, "", cut, halo_col, Color32::TRANSPARENT, spin + halo_offset);
+        let inner = Rect::from_center_size(center, art.size() * scale * zoom);
+        crate::components::paint_shape_avatar_turned(
+            ui,
+            inner,
+            covers.first().map(String::as_str),
+            "",
+            cut,
+            placeholder_bg,
+            s.on_secondary_container,
+            spin,
+        );
+        if covers.is_empty() {
+            let note_sz = (inner.width().min(inner.height()) * 0.36).clamp(18.0, 48.0);
+            Icon::MusicNote
+                .widget(true, s.on_secondary_container.gamma_multiply(0.72), note_sz)
+                .paint_at(ui, Rect::from_center_size(inner.center(), vec2(note_sz, note_sz)));
+        }
+    };
+
+    if !multi {
+        hero_only(ui, art.center(), 0.80, 0.25, false);
+        return;
+    }
+
+    match layout {
+        MixLayout::LeftPair => {
+            hero_only(ui, art.center() + vec2(-w * 0.02, h * 0.02), 0.71, 0.25, false);
+            if let Some(second) = covers.get(1) {
+                let sz = w * 0.27;
+                let c = pos2(art.left() + w * 0.21 - fan, art.top() + h * 0.22 - fan);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.28), tile, second, zoom);
+            }
+            if let Some(third) = covers.get(2) {
+                let sz = w * 0.25;
+                let c = pos2(art.left() + w * 0.78 + fan * 0.7, art.top() + h * 0.68 + fan * 0.5);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.5), tile, third, zoom);
+            }
+        }
+        MixLayout::TopDeck => {
+            hero_only(ui, art.center() + vec2(0.0, h * 0.07), 0.71, -0.22, false);
+            if let Some(second) = covers.get(1) {
+                let sz = w * 0.26;
+                let c = pos2(art.left() + w * 0.21 - fan, art.top() + h * 0.21 - fan);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.34), tile, second, zoom);
+            }
+            if let Some(third) = covers.get(2) {
+                let sz = w * 0.25;
+                let c = pos2(art.left() + w * 0.76 + fan * 0.6, art.top() + h * 0.25 - fan * 0.7);
+                paint_badge_shape(ui, c, sz, M::Clover4Leaf, -spin * 0.5, tile, placeholder_bg, s.on_secondary_container, third);
+            }
+        }
+        MixLayout::Diagonal => {
+            hero_only(ui, art.center(), 0.72, 0.30, false);
+            if let Some(second) = covers.get(1) {
+                let sz = w * 0.26;
+                let c = pos2(art.left() + w * 0.76 + fan * 0.7, art.top() + h * 0.24 - fan * 0.7);
+                let leaf = Radii([sz * 0.42, sz * 0.18, sz * 0.42, sz * 0.18]);
+                paint_badge_rect(ui, c, vec2(sz, sz), leaf, tile, second, zoom);
+            }
+            if let Some(third) = covers.get(2) {
+                let sz = w * 0.28;
+                let c = pos2(art.left() + w * 0.22 - fan, art.top() + h * 0.77 + fan);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.26), tile, third, zoom);
+            }
+        }
+        MixLayout::RightArc => {
+            hero_only(ui, art.center(), 0.71, -0.28, false);
+            if let Some(second) = covers.get(1) {
+                let sz = w * 0.25;
+                let c = pos2(art.left() + w * 0.78 + fan * 0.7, art.top() + h * 0.25 - fan * 0.7);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.5), tile, second, zoom);
+            }
+            if let Some(third) = covers.get(2) {
+                let sz = w * 0.26;
+                let c = pos2(art.left() + w * 0.20 - fan, art.top() + h * 0.64 + fan * 0.5);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.30), tile, third, zoom);
+            }
+        }
+        MixLayout::Cascade => {
+            // Back album sleeves fan out widely behind the foreground hero shape.
+            if let Some(second) = covers.get(1) {
+                let sz = w * 0.36;
+                let c = pos2(art.left() + w * 0.23 - fan * 1.1, art.top() + h * 0.27 - fan * 0.8);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.22), tile, second, zoom);
+            }
+            if let Some(third) = covers.get(2) {
+                let sz = w * 0.34;
+                let c = pos2(art.left() + w * 0.77 + fan * 1.1, art.top() + h * 0.31 - fan * 0.5);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.22), tile, third, zoom);
+            }
+            hero_only(ui, pos2(art.center().x, art.top() + h * 0.58), 0.68, 0.0, true);
+        }
+        MixLayout::BottomPills => {
+            hero_only(ui, art.center() + vec2(0.0, -h * 0.04), 0.71, 0.18, false);
+            if let Some(second) = covers.get(1) {
+                let sz = w * 0.26;
+                let c = pos2(art.left() + w * 0.22 - fan, art.top() + h * 0.78 + fan);
+                paint_badge_shape(ui, c, sz, M::Cookie6Sided, -spin * 0.5, tile, placeholder_bg, s.on_secondary_container, second);
+            }
+            if let Some(third) = covers.get(2) {
+                let sz = w * 0.25;
+                let c = pos2(art.left() + w * 0.78 + fan * 0.7, art.top() + h * 0.40 - fan * 0.3);
+                paint_badge_rect(ui, c, vec2(sz, sz), Radii::all(sz * 0.32), tile, third, zoom);
+            }
+        }
     }
 }
 
@@ -736,6 +1066,23 @@ fn mix_look(l: &LaneCard, s: &crate::ColorScheme) -> (nikgob_shapes::MaterialSha
     // The tertiary container is «Моя волна»'s alone.
     let tile = [s.secondary_container, s.surface_container_highest][(n / 16 % 2) as usize];
     (CUTS[(n % CUTS.len() as u64) as usize], tile)
+}
+
+/// Derives a cohesive tonal tile palette `(tile, glow_accent, echo_accent)` from
+/// the leading cover's ARGB seed blended gently with the active scheme so every
+/// mix reflects the color atmosphere of the songs inside it.
+fn mix_palette(l: &LaneCard, base_tile: Color32, s: &crate::ColorScheme) -> (Color32, Color32, Color32) {
+    let seed = l.covers.iter().find_map(|c| c.seed);
+    let Some(argb) = seed else {
+        return (base_tile, s.primary_container, s.secondary_container);
+    };
+    let sr = ((argb >> 16) & 0xff) as u8;
+    let sg = ((argb >> 8) & 0xff) as u8;
+    let sb = (argb & 0xff) as u8;
+    let accent = Color32::from_rgb(sr, sg, sb);
+    let tile = crate::lerp_color(base_tile, accent, 0.24);
+    let echo = crate::lerp_color(s.primary_container, accent, 0.45);
+    (tile, accent, echo)
 }
 
 /// «Любимые» in «Миксы для тебя»: the playlist of every liked song itself,
@@ -806,12 +1153,16 @@ pub fn liked_playlist(
     if beating && ui.is_rect_visible(cell) {
         ui.ctx().request_repaint();
     }
+    let (r, tile_bg, base_fg, tile_stroke) = if let Some(tw) = crate::glass::surface::tile_wash(&theme, s.primary, true, false) {
+        (tw.radius, tw.fill, tw.fg, tw.stroke)
+    } else {
+        (shape::LARGE, s.primary_container, s.on_primary_container, egui::Stroke::NONE)
+    };
     let heart_k = heart_scale(grow, play_beat, liked_beat);
-    let heart_c = crate::lerp_color(s.on_primary_container, s.primary, HEART_WARM * play_beat.max(liked_beat).clamp(0.0, 1.0));
-    let r = shape::LARGE;
+    let heart_c = crate::lerp_color(base_fg, s.primary, HEART_WARM * play_beat.max(liked_beat).clamp(0.0, 1.0));
     let mut more: Option<Response> = None;
     let play = scaled(ui, art.center(), squish, |ui| {
-        paint::container(ui.painter(), art, Radii::all(r), s.primary_container, egui::Stroke::NONE);
+        paint::container(ui.painter(), art, Radii::all(r), tile_bg, tile_stroke);
         let size = (art.width() * 0.4).clamp(24.0, 96.0);
         let heart = Rect::from_center_size(art.center(), vec2(size, size));
         // The icon is drawn at its size and scaled, so it stays crisp at
@@ -829,7 +1180,11 @@ pub fn liked_playlist(
         more = more_button(ui, id, hover, slot);
         clicked
     });
-    let name_c = if playing { s.primary } else { s.on_surface };
+    let name_c = if playing {
+        crate::glass::surface::row(&theme, false).map_or(s.primary, |rt| rt.active_fg)
+    } else {
+        s.on_surface
+    };
     let name = text(ui, p.display_name(), TypeRole::TitleMedium.style(), name_c, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0), name, name_c);
     let n = u64::from(p.track_count);
@@ -1027,21 +1382,49 @@ pub fn song_row_linked(
     liked: Option<bool>,
     salt: impl std::hash::Hash + std::fmt::Debug,
 ) -> RowOutput {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let rt = crate::glass::surface::row(&theme, false);
+    let ct = crate::glass::surface::card(&theme, 0, false);
     let id = ui.id().with(("home-row", salt));
+    let phone = crate::is_phone(ui.ctx());
     let row = cell.expand2(vec2(8.0, 0.0));
     let resp = ui.interact(row, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    let (squish, layer, _) = feedback(ui, id, &resp, 0.98);
+    let (squish, layer, hover) = feedback(ui, id, &resp, 0.98);
     let mut like = false;
     let mut link = None;
+    let cover_rect = on_pixels(ui, Rect::from_min_size(pos2(cell.left(), cell.top() + 8.0), vec2(56.0, 56.0)));
     scaled(ui, row.center(), squish, |ui| {
-        paint::state_layer(ui.painter(), row, Radii::all(shape::LARGE), s.on_surface, layer);
-        let c = Rect::from_min_size(pos2(cell.left(), cell.top() + 8.0), vec2(56.0, 56.0));
-        cover_in(ui, on_pixels(ui, c), cover.as_deref(), Radii::all(8.0), Icon::MusicNote, 1.0);
-        let left = c.right() + 16.0;
+        if let Some(rt) = rt {
+            let row_r = Radii::all(rt.radius);
+            if playing {
+                paint::container(ui.painter(), row, row_r, rt.active_fill, egui::Stroke::NONE);
+            }
+            let hk = (layer / state::HOVER).clamp(0.0, 1.0);
+            if hk > 0.001 {
+                paint::container(ui.painter(), row, row_r, rt.hover_fill.gamma_multiply(hk), egui::Stroke::NONE);
+            }
+        } else {
+            paint::state_layer(ui.painter(), row, Radii::all(shape::LARGE), s.on_surface, layer);
+        }
+        cover_in(ui, cover_rect, cover.as_deref(), Radii::all(8.0), Icon::MusicNote, 1.0);
+        if let Some(c) = ct
+            && c.cover_rim.width > 0.0
+            && c.cover_rim.color.a() > 0
+        {
+            paint::container(ui.painter(), cover_rect, Radii::all(8.0), Color32::TRANSPARENT, c.cover_rim);
+        }
+        if hover && !phone {
+            let scrim = rt.map_or(Color32::from_black_alpha(128), |t| t.cover_scrim);
+            ui.painter().rect_filled(cover_rect, egui::CornerRadius::same(8), scrim);
+            Icon::PlayArrow
+                .widget(true, Color32::WHITE, 26.0)
+                .paint_at(ui, Rect::from_center_size(cover_rect.center(), vec2(26.0, 26.0)));
+        }
+        let left = cover_rect.right() + 16.0;
         let trail = if liked.is_some() { 56.0 } else { 8.0 };
         let w = (row.right() - trail - left).max(10.0);
-        let tc = if playing { s.primary } else { s.on_surface };
+        let tc = if playing { rt.map_or(s.primary, |t| t.active_fg) } else { s.on_surface };
         let t = text(ui, title, TypeRole::BodyLarge.style(), tc, w, 1);
         let a = text(ui, artist, TypeRole::BodyMedium.style(), s.on_surface_variant, w, 1);
         let y = cell.center().y - (t.size().y + a.size().y) / 2.0;
@@ -1062,7 +1445,11 @@ pub fn song_row_linked(
             like = ui.put(slot, b).clicked();
         }
     });
-    RowOutput { clicked: resp.clicked() && !like && link.is_none(), liked: like, link, response: resp }
+    let cover_play = resp.clicked()
+        && !resp.double_clicked()
+        && resp.interact_pointer_pos().is_some_and(|p| cover_rect.contains(p));
+    let activated = if phone { resp.clicked() } else { resp.double_clicked() || cover_play };
+    RowOutput { clicked: activated && !like && link.is_none(), liked: like, link, response: resp }
 }
 
 // ---- Tile of the day.
@@ -1074,30 +1461,58 @@ pub fn song_row_linked(
 /// [`of_day_rows`]. While it plays (`playing`) its title is primary and
 /// the equalizer moves at its right, as on a shortcut.
 pub fn of_day(ui: &mut Ui, cell: Rect, m: &MixCard, photo: Option<&str>, i: usize, playing: bool, out: &mut Vec<Command>) {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let ct = crate::glass::surface::card(&theme, 0, false);
+    let rt = crate::glass::surface::row(&theme, false);
     let id = ui.id().with(("home-of-day", i));
     let cell = on_pixels(ui, cell);
     let resp = ui.interact(cell, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
     let (squish, layer, hover) = feedback(ui, id, &resp, 0.98);
     let hover = hover || menu_open;
-    let r = shape::LARGE;
+    let r = ct.map_or(shape::LARGE, |c| c.radius);
     let cover = Rect::from_min_size(cell.min, vec2(cell.height(), cell.height()));
     let first = m.covers.first().map(|c| c.uri());
     let mut more = None;
     let play = scaled(ui, cell.center(), squish, |ui| {
-        paint::container(ui.painter(), cell, Radii::all(r), s.surface_container, egui::Stroke::NONE);
+        let hk = (layer / state::HOVER).clamp(0.0, 1.0);
+        let fill = ct.map_or(s.surface_container, |c| crate::lerp_color(c.fill, c.fill_hover, hk));
+        paint::container(ui.painter(), cell, Radii::all(r), fill, egui::Stroke::NONE);
         if let Some(p) = photo {
+            // The artist's portrait in a circle; its initials while the
+            // picture loads and if it cannot be drawn (never a generic
+            // person).
             let circle = cover.shrink(12.0);
-            cover_in(ui, circle, Some(p), Radii::all(circle.width() / 2.0), Icon::Person, 1.0);
+            super::widgets::artist_face(ui, &m.title, Some(p), circle);
+        } else if let Some(c) = ct {
+            let pad = 6.0;
+            let inset_cover = cover.shrink(pad);
+            let cr = crate::glass::concentric(r, pad, 6.0);
+            cover_in(ui, inset_cover, first.as_deref(), Radii::all(cr), Icon::QueueMusic, 1.0);
+            if c.cover_rim.width > 0.0 && c.cover_rim.color.a() > 0 {
+                paint::container(ui.painter(), inset_cover, Radii::all(cr), Color32::TRANSPARENT, c.cover_rim);
+            }
         } else {
             cover_in(ui, cover, first.as_deref(), Radii::sides(r, 0.0), Icon::QueueMusic, 1.0);
         }
-        paint::state_layer(ui.painter(), cell, Radii::all(r), s.on_surface, layer);
+        if let Some(c) = ct {
+            let stroke = egui::Stroke::new(
+                c.stroke.width + (c.stroke_hover.width - c.stroke.width) * hk,
+                crate::lerp_color(c.stroke.color, c.stroke_hover.color, hk),
+            );
+            paint::container(ui.painter(), cell, Radii::all(r), Color32::TRANSPARENT, stroke);
+            if layer > state::HOVER {
+                paint::state_layer(ui.painter(), cell, Radii::all(r), s.on_surface, layer - state::HOVER);
+            }
+        } else {
+            paint::state_layer(ui.painter(), cell, Radii::all(r), s.on_surface, layer);
+        }
         let left = cover.right() + 16.0;
         let trail = if playing { 48.0 } else { 16.0 };
         let w = (cell.right() - trail - left).max(10.0);
-        let title_c = if playing { s.primary } else { s.on_surface };
+        let active_c = rt.map_or(s.primary, |t| t.active_fg);
+        let title_c = if playing { active_c } else { s.on_surface };
         let k = text(ui, &kicker_case(&m.kicker), TypeRole::LabelMedium.style(), s.on_surface_variant, w, 1);
         let title = m.title.as_str();
         let t = text(ui, title, TypeRole::TitleMedium.style(), title_c, w, 2);
@@ -1112,7 +1527,7 @@ pub fn of_day(ui: &mut Ui, cell: Rect, m: &MixCard, photo: Option<&str>, i: usiz
         ui.painter().galley(pos2(left, y), d, s.on_surface_variant);
         if playing {
             let slot = Rect::from_center_size(pos2(cell.right() - 16.0 - 16.0, cell.center().y), vec2(32.0, 32.0));
-            crate::components::Equalizer::new(id.with("eq"), s.primary).size(20.0).playing(true).paint_at(ui, slot);
+            crate::components::Equalizer::new(id.with("eq"), active_c).size(20.0).playing(true).paint_at(ui, slot);
         }
         let slot = Rect::from_center_size(cover.center(), vec2(40.0, 40.0));
         let tip: std::borrow::Cow<'static, str> = if hover {
@@ -1188,7 +1603,9 @@ pub struct AlbumOutput {
 /// «8 окт.») is never cut. A click opens it; ▶ 56 on the cover plays it;
 /// ⋮ grows in at its top right.
 pub fn album(ui: &mut Ui, cell: Rect, title: &str, artist: &str, tail: &str, cover: Option<String>, salt: impl std::hash::Hash + std::fmt::Debug) -> AlbumOutput {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let ct = crate::glass::surface::card(&theme, 0, false);
     let id = ui.id().with(("home-album", salt));
     let cell = on_pixels(ui, cell);
     let art = Rect::from_min_size(cell.min, vec2(cell.width(), cell.width()));
@@ -1196,11 +1613,17 @@ pub fn album(ui: &mut Ui, cell: Rect, title: &str, artist: &str, tail: &str, cov
     let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
     let (squish, layer, hover) = feedback(ui, id, &resp, 0.96);
     let hover = hover || menu_open;
-    let r = shape::LARGE;
+    let r = ct.map_or(shape::LARGE, |c| c.radius);
     let mut more = None;
     let play = scaled(ui, art.center(), squish, |ui| {
         cover_in(ui, art, cover.as_deref(), Radii::all(r), Icon::Album, 1.0);
         paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
+        if let Some(c) = ct
+            && c.cover_rim.width > 0.0
+            && c.cover_rim.color.a() > 0
+        {
+            paint::container(ui.painter(), art, Radii::all(r), Color32::TRANSPARENT, c.cover_rim);
+        }
         let d = Size::M.height();
         let slot = Rect::from_min_size(art.max - vec2(8.0 + d, 8.0 + d), vec2(d, d));
         let clicked = grow_button(ui, id.with("play"), hover, slot, play_button(false, Size::M, &i18n::pages::fmt_play_quoted(title), id.with("play-btn")))
@@ -1231,6 +1654,58 @@ pub fn album(ui: &mut Ui, cell: Rect, title: &str, artist: &str, tail: &str, cov
     }
     let more_clicked = more.as_ref().is_some_and(Response::clicked);
     AlbumOutput { clicked: resp.clicked() && !play && !more_clicked, play, response: resp, more }
+}
+
+/// What happened on a circular artist card: opened or ▶ played.
+pub struct ArtistOutput {
+    pub clicked: bool,
+    pub play: bool,
+}
+
+/// Circular artist card for endless-feed artist shelves: full-circle portrait
+/// (or expressive tonal Material shape + initials if no image exists), hover
+/// play button in bottom-right, centered name and subtitle below.
+pub fn artist(
+    ui: &mut Ui,
+    cell: Rect,
+    card: &nikgob_view::ArtistCard,
+    sub: &str,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+) -> ArtistOutput {
+    let s = Theme::get(ui.ctx()).scheme;
+    let id = ui.id().with(("home-artist", salt));
+    let cell = on_pixels(ui, cell);
+    let art = Rect::from_min_size(cell.min, vec2(cell.width(), cell.width()));
+    let resp = ui.interact(cell, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (squish, layer, hover) = feedback(ui, id, &resp, 0.96);
+    let r = art.width() * 0.5;
+    let play = scaled(ui, art.center(), squish, |ui| {
+        // The photo in a circle, or the initials in the artist's shape while
+        // it loads and when it does not (never a generic person).
+        super::widgets::artist_picture(ui, card, art);
+        paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
+        let d = Size::M.height();
+        let slot = Rect::from_min_size(art.max - vec2(6.0 + d, 6.0 + d), vec2(d, d));
+        grow_button(
+            ui,
+            id.with("play"),
+            hover,
+            slot,
+            play_button(false, Size::M, &i18n::pages::fmt_play_quoted(&card.name), id.with("play-btn")),
+        )
+        .is_some_and(|r| r.clicked())
+    });
+    let w = cell.width();
+    let t = text(ui, &card.name, TypeRole::TitleSmall.style(), s.on_surface, w, 2);
+    let th = t.size().y.clamp(20.0, 40.0);
+    let tx = (cell.center().x - t.size().x * 0.5).max(cell.left());
+    ui.painter().galley(pos2(tx, art.bottom() + 8.0), t, s.on_surface);
+    if !sub.is_empty() {
+        let a = text(ui, sub, TypeRole::BodySmall.style(), s.on_surface_variant, w, 1);
+        let ax = (cell.center().x - a.size().x * 0.5).max(cell.left());
+        ui.painter().galley(pos2(ax, art.bottom() + 8.0 + th), a, s.on_surface_variant);
+    }
+    ArtistOutput { clicked: resp.clicked() && !play, play }
 }
 
 /// Shuffles `items` in place (a xorshift seeded by the clock: a menu's
@@ -1479,6 +1954,49 @@ mod tests {
         // Not even one whole name: the first, for the line to cut.
         let long: Vec<String> = vec!["A name longer than any line could ever hold".into()];
         assert_eq!(names_line(&|t| t.chars().count() <= 10, &long, &[]), "A name longer than any line could ever hold");
+    }
+
+    #[test]
+    fn mix_layouts_are_deterministic_and_varied_across_mixes() {
+        use nikgob_view::MixKey as K;
+        assert_eq!(mix_layout(K::Calm, "Спокойное"), mix_layout(K::Calm, "Спокойное"));
+        let samples = [
+            (K::Everything, "Всё вперемешку"),
+            (K::Calm, "Спокойное"),
+            (K::Lively, "Погромче"),
+            (K::OnRepeat, "На повторе"),
+            (K::Genre(0), "Рок"),
+            (K::Genre(1), "Электроника"),
+            (K::Genre(2), "Инди"),
+            (K::Genre(3), "Джаз"),
+            (K::Genre(4), "Поп"),
+            (K::Profile(0), "Микс дня 1"),
+            (K::Profile(1), "Микс дня 2"),
+            (K::Profile(2), "Микс дня 3"),
+        ];
+        let unique: std::collections::HashSet<MixLayout> =
+            samples.iter().map(|(k, t)| mix_layout(*k, t)).collect();
+        assert!(unique.len() >= 4, "expected varied layouts across mixes, got: {unique:?}");
+    }
+
+    #[test]
+    fn mix_satellite_badges_stay_well_separated_in_all_layouts() {
+        for layout in MixLayout::ALL {
+            let ((x1, y1, d1), (x2, y2, d2)) = mix_badge_geometry(layout);
+            let r1 = d1 * 0.5;
+            let r2 = d2 * 0.5;
+            let edge_gap = (x1 - x2).hypot(y1 - y2) - (r1 + r2);
+            assert!(
+                edge_gap >= 0.18,
+                "{layout:?}: satellite covers too close (edge gap {edge_gap:.3})"
+            );
+            for (x, y, r) in [(x1, y1, r1), (x2, y2, r2)] {
+                assert!(
+                    x - r >= 0.0 && x + r <= 1.0 && y - r >= 0.0 && y + r <= 1.0,
+                    "{layout:?}: badge ({x:.2}, {y:.2}, r={r:.2}) clips outside tile"
+                );
+            }
+        }
     }
 }
 

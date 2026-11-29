@@ -11,7 +11,7 @@ use egui::{Context, Id, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use nikgob_md3e::components::{BottomSheet, Button, ConnectedGroup, FilterChip, IconButton, Size, Style, TextInputDialog, TextInputResult};
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_core::i18n::{Locale, common, locale, mobile, mobile_in};
-use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, QueueOrigin, ReleaseSort, Route, TrackSort, ViewState};
+use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, PrefPatch, QueueOrigin, ReleaseSort, Route, TrackSort, ViewState};
 
 use crate::parts::{self, PageOut, Picture};
 use crate::rows::{self, Look};
@@ -83,14 +83,34 @@ impl Library {
     pub fn show(&mut self, ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
         let mut page = PageOut::default();
         let ctx = ui.ctx().clone();
+        let theme = Theme::get(&ctx);
+        let s = theme.scheme;
         let lib = &state.library;
         let rect = frame.rect;
-        // The search bar.
-        let search = parts::search_rect(rect, frame.top);
-        page.search = parts::search_bar(ui, search, Id::new("lib-search"));
+        // Title header when search is in the bottom bar; otherwise the search
+        // bar stands cleanly at the top above the filter chips.
+        let chips_top = if !state.prefs.mobile_search_in_bar {
+            let bar = parts::search_rect(rect, frame.top);
+            if parts::search_bar(ui, bar, Id::new("phone-lib-search")) {
+                page.search = true;
+            }
+            if let Some(r) = parts::header_shortcuts(ui, rect.right() - 16.0, bar.center().y, "phone-lib-top") {
+                page.nav = Some(r);
+            }
+            bar.bottom() + 4.0
+        } else {
+            let head = Rect::from_min_size(pos2(rect.left(), rect.top() + frame.top), vec2(rect.width(), 52.0));
+            let style = TypeRole::TitleLarge.emphasized();
+            let max_w = (head.width() - 32.0 - parts::HEADER_SHORTCUTS_W - 8.0).max(48.0);
+            text::paint_line(ui, pos2(head.left() + 16.0, head.center().y - style.line_height * 0.5), nikgob_core::i18n::nav().library, style, s.on_surface, max_w);
+            if let Some(r) = parts::header_shortcuts(ui, head.right() - 16.0, head.center().y, "phone-lib-top") {
+                page.nav = Some(r);
+            }
+            head.bottom()
+        };
         // The chips.
-        let chips = Rect::from_min_size(pos2(rect.left(), search.bottom() + 8.0), vec2(rect.width(), 48.0));
-        self.chips(ui, chips, out);
+        let chips = Rect::from_min_size(pos2(rect.left(), chips_top), vec2(rect.width(), 48.0));
+        self.chips(ui, chips, state, out);
         // The chip's tools.
         let mut top = chips.bottom() + 4.0;
         if self.chip.is_some() {
@@ -102,7 +122,8 @@ impl Library {
         let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(("lib-body", self.chip.map(|c| c as u8))));
         bui.set_clip_rect(body.intersect(ui.clip_rect()));
         let here = Route::Library(self.chip.unwrap_or(LibraryTab::All));
-        crate::scroll(("lib-scroll", self.chip.map(|c| c as u8)), frame.reset).show(&mut bui, |ui| {
+        let drag = !nikgob_md3e::is_horizontal_drag(&ctx);
+        crate::scroll_drag(&bui, ("lib-scroll", self.chip.map(|c| c as u8)), frame.reset, drag).show(&mut bui, |ui| {
             if !lib.loaded {
                 parts::loading(ui);
                 return;
@@ -115,7 +136,7 @@ impl Library {
                 Some(LibraryTab::Tracks) => self.tracks(ui, state, &here, out, &mut page),
                 Some(_) => {}
             }
-            ui.add_space(24.0);
+            ui.add_space(24.0 + frame.bottom_pad);
         });
         self.sheets(&ctx, state, out);
         page
@@ -157,14 +178,10 @@ impl Library {
         }
     }
 
-    fn chips(&mut self, ui: &mut Ui, rect: Rect, out: &mut Vec<Command>) {
+    fn chips(&mut self, ui: &mut Ui, rect: Rect, state: &ViewState, out: &mut Vec<Command>) {
         let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(0.0, 6.0))).id_salt("lib-chips"));
         cui.set_clip_rect(rect.intersect(ui.clip_rect()));
-        use egui::containers::scroll_area::{ScrollBarVisibility, ScrollSource};
-        egui::ScrollArea::horizontal()
-            .id_salt("lib-chips-scroll")
-            .scroll_source(ScrollSource::ALL)
-            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        nikgob_md3e::horizontal_scroll(&cui, "lib-chips-scroll")
             .show(&mut cui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
@@ -183,28 +200,69 @@ impl Library {
                             }
                         }
                     }
+                    let dl_only = state.prefs.library_only_downloaded;
+                    if ui
+                        .add(
+                            FilterChip::new(mobile().downloaded_only_chip, dl_only)
+                                .icon(Icon::DownloadDone)
+                                .id_salt("lib-chip-downloaded"),
+                        )
+                        .clicked()
+                    {
+                        self.asked = None;
+                        out.push(Command::SetPref(PrefPatch::LibraryOnlyDownloaded(!dl_only)));
+                    }
                     ui.add_space(16.0);
                 });
             });
     }
 
     fn overview(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
-        self.playlist_items(ui, state, page);
-        let recent = if state.library.recently_added.is_empty() { &state.library.releases } else { &state.library.recently_added };
-        if !recent.is_empty() {
+        let pls: Vec<&nikgob_view::PlaylistCard> = state
+            .library
+            .playlists
+            .iter()
+            .filter(|p| p.id == LIKED_PLAYLIST || !p.pinned || p.track_count > 0)
+            .collect();
+        if !pls.is_empty() {
+            parts::section_head(ui, mobile().chip_playlists);
+            parts::grid2_prefetch(
+                ui,
+                "lib-ov-pl",
+                pls.len(),
+                |ctx, i, sz| parts::prefetch_playlist_thumb(ctx, pls[i], sz),
+                |ui, i, r| {
+                    let p = pls[i];
+                    if parts::playlist_grid_card(ui, r, Id::new(("lib-ov-pl-card", p.id)), p, &text::tracks(u64::from(p.track_count))).clicked() {
+                        page.nav = Some(Route::Playlist(p.id));
+                    }
+                },
+            );
+        }
+        let albums = if state.library.releases.is_empty() { &state.library.recently_added } else { &state.library.releases };
+        if !albums.is_empty() {
             parts::section_head(ui, mobile().chip_albums);
-            let shown = &recent[..recent.len().min(6)];
-            self.album_cards(ui, shown, page, false);
+            self.album_cards(ui, albums, page, false);
         }
     }
 
     fn playlist_items(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
-        for p in state.library.playlists.iter().filter(|p| p.id == LIKED_PLAYLIST || !p.pinned || p.track_count > 0) {
-            let uri = p.cover.as_ref().map(|c| c.uri());
-            if parts::media_row(ui, Id::new(("lib-pl", p.id)), uri.as_deref(), p.display_name(), &text::tracks(u64::from(p.track_count)), Picture::Square).clicked() {
+        let pls: Vec<&nikgob_view::PlaylistCard> = state
+            .library
+            .playlists
+            .iter()
+            .filter(|p| p.id == LIKED_PLAYLIST || !p.pinned || p.track_count > 0)
+            .collect();
+        let area = rows::list(ui, "lib-pl-list", pls.len(), rows::ROW_H, |ui, i, _r| {
+            let p = pls[i];
+            if parts::playlist_media_row(ui, Id::new(("lib-pl", p.id)), p, &text::tracks(u64::from(p.track_count))).clicked() {
                 page.nav = Some(Route::Playlist(p.id));
             }
-        }
+        });
+        rows::prefetch_covers(ui, area, rows::ROW_H, pls.len(), |i| {
+            let p = pls[i];
+            (p.id != LIKED_PLAYLIST).then(|| p.cover.as_ref().or_else(|| p.covers.first()).map(|c| c.uri())).flatten()
+        });
     }
 
     fn playlists(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
@@ -213,13 +271,18 @@ impl Library {
             return;
         }
         let pls = &state.library.playlists;
-        parts::grid2(ui, "lib-pl", pls.len(), |ui, i, r| {
-            let p = &pls[i];
-            let uri = p.cover.as_ref().map(|c| c.uri());
-            if parts::grid_card(ui, r, Id::new(("lib-pl-card", p.id)), uri.as_deref(), p.display_name(), &text::tracks(u64::from(p.track_count)), Picture::Square).clicked() {
-                page.nav = Some(Route::Playlist(p.id));
-            }
-        });
+        parts::grid2_prefetch(
+            ui,
+            "lib-pl",
+            pls.len(),
+            |ctx, i, sz| parts::prefetch_playlist_thumb(ctx, &pls[i], sz),
+            |ui, i, r| {
+                let p = &pls[i];
+                if parts::playlist_grid_card(ui, r, Id::new(("lib-pl-card", p.id)), p, &text::tracks(u64::from(p.track_count))).clicked() {
+                    page.nav = Some(Route::Playlist(p.id));
+                }
+            },
+        );
     }
 
     fn albums(&mut self, ui: &mut Ui, releases: &[nikgob_view::ReleaseCard], page: &mut PageOut) {
@@ -233,42 +296,66 @@ impl Library {
             None => r.artist.clone(),
         };
         if list {
-            for r in releases {
+            let area = rows::list(ui, "lib-al-list", releases.len(), rows::ROW_H, |ui, i, _r| {
+                let r = &releases[i];
                 let uri = r.cover.as_ref().map(|c| c.uri());
                 if parts::media_row(ui, Id::new(("lib-al", r.id)), uri.as_deref(), &r.title, &sub(r), Picture::Square).clicked() {
                     page.nav = Some(Route::Release(r.id));
                 }
-            }
+            });
+            rows::prefetch_covers(ui, area, rows::ROW_H, releases.len(), |i| releases[i].cover.as_ref().map(|c| c.uri()));
             return;
         }
-        parts::grid2(ui, "lib-al", releases.len(), |ui, i, rect| {
-            let r = &releases[i];
-            let uri = r.cover.as_ref().map(|c| c.uri());
-            if parts::grid_card(ui, rect, Id::new(("lib-al-card", r.id)), uri.as_deref(), &r.title, &sub(r), Picture::Square).clicked() {
-                page.nav = Some(Route::Release(r.id));
-            }
-        });
+        parts::grid2_prefetch(
+            ui,
+            "lib-al",
+            releases.len(),
+            |ctx, i, sz| {
+                if let Some(c) = &releases[i].cover {
+                    nikgob_md3e::covers::prefetch(ctx, &c.uri(), sz);
+                }
+            },
+            |ui, i, rect| {
+                let r = &releases[i];
+                let uri = r.cover.as_ref().map(|c| c.uri());
+                if parts::grid_card(ui, rect, Id::new(("lib-al-card", r.id)), uri.as_deref(), &r.title, &sub(r), Picture::Square).clicked() {
+                    page.nav = Some(Route::Release(r.id));
+                }
+            },
+        );
     }
 
     fn artists(&mut self, ui: &mut Ui, state: &ViewState, page: &mut PageOut) {
         let artists = &state.library.artists;
         let sub = |a: &nikgob_view::ArtistCard| if a.track_count > 0 { text::tracks(u64::from(a.track_count)) } else { String::new() };
         if self.list {
-            for a in artists {
+            let area = rows::list(ui, "lib-ar-list", artists.len(), rows::ROW_H, |ui, i, _r| {
+                let a = &artists[i];
                 let uri = a.image.as_ref().map(|c| c.uri());
                 if parts::media_row(ui, Id::new(("lib-ar", a.id)), uri.as_deref(), &a.name, &sub(a), Picture::Round).clicked() {
                     page.nav = Some(Route::Artist(a.id));
                 }
-            }
+            });
+            rows::prefetch_covers(ui, area, rows::ROW_H, artists.len(), |i| artists[i].image.as_ref().map(|c| c.uri()));
             return;
         }
-        parts::grid2(ui, "lib-ar", artists.len(), |ui, i, r| {
-            let a = &artists[i];
-            let uri = a.image.as_ref().map(|c| c.uri());
-            if parts::grid_card(ui, r, Id::new(("lib-ar-card", a.id)), uri.as_deref(), &a.name, &sub(a), Picture::Round).clicked() {
-                page.nav = Some(Route::Artist(a.id));
-            }
-        });
+        parts::grid3_prefetch(
+            ui,
+            "lib-ar",
+            artists.len(),
+            |ctx, i, sz| {
+                if let Some(c) = &artists[i].image {
+                    nikgob_md3e::covers::prefetch(ctx, &c.uri(), sz);
+                }
+            },
+            |ui, i, r| {
+                let a = &artists[i];
+                let uri = a.image.as_ref().map(|c| c.uri());
+                if parts::grid_card(ui, r, Id::new(("lib-ar-card", a.id)), uri.as_deref(), &a.name, &sub(a), Picture::Round).clicked() {
+                    page.nav = Some(Route::Artist(a.id));
+                }
+            },
+        );
     }
 
     /// Every track, loaded a window at a time around what is in sight.
@@ -287,8 +374,8 @@ impl Library {
                 out.push(Command::LoadTracks { offset, limit, sort: lib.track_sort });
             }
         }
-        let ids: Vec<nikgob_view::TrackId> = lib.tracks.iter().map(|t| t.id).collect();
-        rows::list(ui, "lib-tracks", n, rows::ROW_H, |ui, i, r| {
+        let has_mesh_peer = rows::has_mesh_peer(state);
+        let area = rows::list(ui, "lib-tracks", n, rows::ROW_H, |ui, i, r| {
             let Some(t) = i.checked_sub(lib.tracks_offset).and_then(|k| lib.tracks.get(k)) else {
                 // Not loaded yet: the row's place, quiet.
                 let s = Theme::get(ui.ctx()).scheme;
@@ -296,13 +383,14 @@ impl Library {
                 ui.painter().rect_filled(c, rows::THUMB_R, s.surface_container_high);
                 return;
             };
-            let look = Look::list(t, state);
+            let look = Look::list_with_peer(t, state, has_mesh_peer);
             let o = rows::track(ui, r, Id::new(("lib-track", t.id)), t, look, state);
             if o.tap {
                 out.push(if look.playing {
                     Command::TogglePlay
                 } else {
-                    Command::PlayTracks { tracks: ids.clone(), start: i - lib.tracks_offset, context: QueueOrigin::Library }
+                    let ids: Vec<nikgob_view::TrackId> = lib.tracks.iter().map(|t| t.id).collect();
+                    Command::PlayTracks { tracks: ids, start: i - lib.tracks_offset, context: QueueOrigin::Library }
                 });
             }
             if o.play_next {
@@ -311,6 +399,11 @@ impl Library {
             if o.menu {
                 page.menu = Some((t.clone(), here.clone()));
             }
+        });
+        rows::prefetch_covers(ui, area, rows::ROW_H, n, |i| {
+            i.checked_sub(lib.tracks_offset)
+                .and_then(|k| lib.tracks.get(k))
+                .and_then(|t| t.cover.as_ref().map(|c| c.uri()))
         });
     }
 

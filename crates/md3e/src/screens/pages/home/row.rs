@@ -85,6 +85,8 @@ pub struct Scroll {
     /// The pointer went down on the row at this x with the row at this
     /// offset.
     press: Option<(f32, f32)>,
+    /// Pointer y at press, to reject diagonal vertical scroll as a horizontal drag.
+    press_y: Option<f32>,
     dragging: bool,
     /// Moved by a touchpad, off a card's edge: it comes to rest on one
     /// once the touchpad stops ([`Self::settle`]).
@@ -333,9 +335,42 @@ impl Scroll {
     /// The button went down on the row at `x`.
     pub fn press(&mut self, x: f32) {
         self.press = Some((x, self.offset));
+        self.press_y = None;
         self.dragging = false;
         self.speed = 0.0;
         self.moved = None;
+    }
+
+    /// The button went down on the row at `pos` (tracking both axes to avoid
+    /// triggering horizontal drags during vertical scrolls).
+    pub fn press_at(&mut self, pos: egui::Pos2) {
+        self.press(pos.x);
+        self.press_y = Some(pos.y);
+    }
+
+    /// Pointer moved to `pos` while down: ignores horizontal movement when an
+    /// enclosing vertical scroll owns the gesture or the swipe is vertical.
+    pub fn drag_at(&mut self, pos: egui::Pos2, max: f32, now: f64, locked: crate::DragAxis) -> bool {
+        if !self.dragging {
+            if locked == crate::DragAxis::Vertical {
+                self.press = None;
+                self.press_y = None;
+                return false;
+            }
+            if let (Some((x0, _)), Some(y0)) = (self.press, self.press_y) {
+                let dx = (pos.x - x0).abs();
+                let dy = (pos.y - y0).abs();
+                if dy >= DRAG_FROM && dy >= dx * 0.85 {
+                    self.press = None;
+                    self.press_y = None;
+                    return false;
+                }
+                if dx < DRAG_FROM || (locked != crate::DragAxis::Horizontal && dx <= dy * 1.25) {
+                    return false;
+                }
+            }
+        }
+        self.drag(pos.x, max, now)
     }
 
     /// The pointer is at `x` with the button down at `now`: true once it
@@ -370,14 +405,21 @@ impl Scroll {
     /// (at most `per` cards) and ends on the nearest card's edge there.
     /// True when it was a drag.
     pub fn release(&mut self, pitch: f32, max: f32, per: usize, now: f64) -> bool {
+        self.release_with_fling(pitch, max, per, FLING, now)
+    }
+
+    /// Like [`Self::release`], with an explicit fling momentum factor (`fling_s`)
+    /// so touch shelves on phones glide freely across multiple cards on fast flicks.
+    pub fn release_with_fling(&mut self, pitch: f32, max: f32, per: usize, fling_s: f32, now: f64) -> bool {
         let was = self.dragging;
         if was && pitch > 0.0 {
             let still = self.moved.is_none_or(|(t, _)| now - t > FLING_STILL);
             let reach = per.max(1) as f32 * pitch;
-            let on = if still { 0.0 } else { (self.speed * FLING).clamp(-reach, reach) };
+            let on = if still { 0.0 } else { (self.speed * fling_s).clamp(-reach, reach) };
             self.offset = (((self.offset + on) / pitch).round() * pitch).clamp(0.0, max.max(0.0));
         }
         self.press = None;
+        self.press_y = None;
         self.dragging = false;
         self.speed = 0.0;
         self.moved = None;
@@ -453,7 +495,15 @@ pub fn show(ui: &mut Ui, grid: Grid, row: Row<'_>, mut card: impl FnMut(&mut Ui,
     // followed at once; a notch, an arrow, the end of a drag and a
     // touchpad's rest ride a spring.
     let mut by_hand = false;
-    let hovered = row.live && ui.rect_contains_pointer(view);
+    let (pressed, down, origin, at) = ctx.input(|i| (
+        i.pointer.primary_pressed(),
+        i.pointer.primary_down(),
+        i.pointer.press_origin(),
+        i.pointer.interact_pos(),
+    ));
+    let occluded = origin.is_some_and(|p| crate::is_pointer_occluded(&ctx, p))
+        || at.is_some_and(|p| crate::is_pointer_occluded(&ctx, p));
+    let hovered = row.live && !occluded && ui.rect_contains_pointer(view);
     if row.live && max > 0.0 {
         if hovered {
             let turn = ctx.input_mut(|i| {
@@ -485,21 +535,36 @@ pub fn show(ui: &mut Ui, grid: Grid, row: Row<'_>, mut card: impl FnMut(&mut Ui,
                 by_hand = true;
             }
         }
-        let (pressed, down, at) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
-        if pressed && hovered && let Some(p) = at {
+        let locked = crate::drag_axis(&ctx);
+        let control_drag = crate::is_control_drag(&ctx) || (!crate::is_phone(&ctx) && ctx.dragged_id().is_some());
+        let blocked = crate::is_scroll_blocked(&ctx) || control_drag || occluded;
+        if pressed && hovered && !blocked && let Some(p) = at {
             state.take_from(seen, max);
             state.end_turn();
-            state.press(p.x);
+            state.press_at(p);
         }
         if down {
-            if let Some(p) = at
-                && state.drag(p.x, max, now)
+            if blocked {
+                state.press = None;
+                state.press_y = None;
+                if state.dragging {
+                    state.dragging = false;
+                    state.speed = 0.0;
+                    state.moved = None;
+                    crate::reset_drag_axis(&ctx);
+                }
+            } else if let Some(p) = at
+                && state.drag_at(p, max, now, locked)
             {
                 by_hand = true;
+                crate::set_drag_axis(&ctx, crate::DragAxis::Horizontal);
                 ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             }
         } else {
-            state.release(pitch, max, per, now);
+            let was = state.release(pitch, max, per, now);
+            if was {
+                crate::reset_drag_axis(&ctx);
+            }
         }
         if !by_hand && state.loose() && !state.settle(now, pitch, max) {
             // A frame to bring it to rest once the wheel has stopped.
@@ -516,6 +581,9 @@ pub fn show(ui: &mut Ui, grid: Grid, row: Row<'_>, mut card: impl FnMut(&mut Ui,
         // ends it stops on the edge.
         anim::f32(&ctx, spring_id, state.offset, Theme::get(&ctx).motion.default_spatial).clamp(0.0, max)
     };
+    if row.live && !repitched {
+        crate::report_scroll_delta(&ctx, shown - seen);
+    }
     // On whole physical pixels: the cards, their covers and their texts
     // move together, a pixel at a time.
     let shown = on_pixel(shown, ctx.pixels_per_point());
@@ -548,7 +616,7 @@ pub fn show(ui: &mut Ui, grid: Grid, row: Row<'_>, mut card: impl FnMut(&mut Ui,
         let d = Size::S.height();
         let y = row.top + row.arrows_at - d / 2.0;
         let button = |icon: Icon, tip: &'static str, salt: &'static str| IconButton::new(icon).size(Size::S).style(Style::Tonal).tooltip(tip).id_salt(id.with(salt));
-        let on = hovered && !state.dragging();
+        let on = hovered && !state.dragging() && !crate::is_phone(&ctx);
         let back = Rect::from_min_size(pos2(view.left() + ARROW_INSET, y), Vec2::splat(d));
         let clicked = arrow(ui, id.with("back"), on && state.can_back(), back, button(Icon::ChevronLeft, nikgob_core::i18n::common().back, "home-row-back"));
         if clicked.is_some_and(|r| r.clicked()) {

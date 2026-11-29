@@ -25,6 +25,10 @@ use crate::error::{ImportError, Result};
 
 /// Custom field holding the permanent track uuid.
 pub const TRACK_ID_KEY: &str = "NIKGOB_TRACK_ID";
+/// Custom Vorbis comment holding the lossless master's quality score.
+pub const MASTER_SCORE_KEY: &str = "NIKGOB_MASTER_SCORE";
+/// Custom Vorbis comment holding the lossless master's BLAKE3 hash.
+pub const MASTER_HASH_KEY: &str = "NIKGOB_MASTER_HASH";
 /// Reference loudness of EBU R128 / Opus (RFC 7845), LUFS.
 pub const R128_REFERENCE_LUFS: f64 = -23.0;
 /// Reference loudness of ReplayGain 2.0, LUFS.
@@ -63,13 +67,26 @@ pub struct TagSet {
     /// Integrated loudness of the audio; on write it becomes `R128_TRACK_GAIN`
     /// (Opus) or `REPLAYGAIN_TRACK_GAIN` (everything else).
     pub loudness_lufs: Option<f64>,
+    /// Integrated loudness of the whole album; on write it becomes
+    /// `R128_ALBUM_GAIN` (Opus) or `REPLAYGAIN_ALBUM_GAIN` (everything else).
+    pub album_loudness_lufs: Option<f64>,
     /// Read side: `R128_TRACK_GAIN`, Q7.8 dB relative to -23 LUFS.
     pub r128_track_gain: Option<i16>,
+    /// Read side: `R128_ALBUM_GAIN`, Q7.8 dB relative to -23 LUFS.
+    pub r128_album_gain: Option<i16>,
     /// Read side: `REPLAYGAIN_TRACK_GAIN` in dB.
     pub replaygain_track_gain_db: Option<f32>,
+    /// Read side: `REPLAYGAIN_ALBUM_GAIN` in dB.
+    pub replaygain_album_gain_db: Option<f32>,
     /// Read side: the record label (`LABEL`/`ORGANIZATION`, ID3 `TPUB`,
     /// the iTunes `LABEL` atom); never written.
     pub label: Option<String>,
+    /// Quality score of the lossless master this file was encoded from
+    /// (`NIKGOB_MASTER_SCORE` Vorbis comment).
+    pub master_score: Option<i32>,
+    /// BLAKE3 hash of the lossless master this file was encoded from
+    /// (`NIKGOB_MASTER_HASH` Vorbis comment).
+    pub master_hash: Option<String>,
     /// Encoded image (JPEG/PNG) of the front cover.
     pub cover: Option<Vec<u8>>,
 }
@@ -275,8 +292,11 @@ pub fn read_tags(path: &Path) -> Result<(TagSet, FileInfo)> {
         set.acoustid_fingerprint = text(tag, ItemKey::AcoustIdFingerprint);
         set.lyrics = text(tag, ItemKey::UnsyncLyrics).or_else(|| text(tag, ItemKey::Lyrics));
         set.r128_track_gain = text(tag, ItemKey::R128TrackGain).and_then(|s| s.trim().parse().ok());
+        set.r128_album_gain = text(tag, ItemKey::R128AlbumGain).and_then(|s| s.trim().parse().ok());
         set.replaygain_track_gain_db =
             text(tag, ItemKey::ReplayGainTrackGain).and_then(|s| parse_gain_db(&s));
+        set.replaygain_album_gain_db =
+            text(tag, ItemKey::ReplayGainAlbumGain).and_then(|s| parse_gain_db(&s));
 
         let pics = tag.pictures();
         set.cover = pics
@@ -285,7 +305,19 @@ pub fn read_tags(path: &Path) -> Result<(TagSet, FileInfo)> {
             .or_else(|| pics.first())
             .map(|p| p.data().to_vec());
     }
-    set.track_id = read_track_id(path, ft);
+    if is_vorbis_family(ft) {
+        if let Ok(vc) = read_vorbis_comments(path, ft) {
+            set.track_id = vc.get(TRACK_ID_KEY).and_then(|s| s.trim().parse().ok());
+            set.master_score = vc.get(MASTER_SCORE_KEY).and_then(|s| s.trim().parse().ok());
+            set.master_hash = vc
+                .get(MASTER_HASH_KEY)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    } else {
+        set.track_id = read_track_id(path, ft);
+    }
     Ok((set, info))
 }
 
@@ -441,6 +473,10 @@ fn write_vorbis(path: &Path, ft: FileType, t: &TagSet) -> Result<()> {
     if let Some(id) = t.track_id {
         put(&mut vc, TRACK_ID_KEY, Some(&id.to_string()));
     }
+    if let Some(score) = t.master_score {
+        put(&mut vc, MASTER_SCORE_KEY, Some(&score.to_string()));
+    }
+    put(&mut vc, MASTER_HASH_KEY, t.master_hash.as_deref());
     if let Some(lufs) = t.loudness_lufs {
         if ft == FileType::Opus {
             if let Some(q8) = r128_gain_q8(lufs) {
@@ -450,6 +486,20 @@ fn write_vorbis(path: &Path, ft: FileType, t: &TagSet) -> Result<()> {
             put(
                 &mut vc,
                 "REPLAYGAIN_TRACK_GAIN",
+                Some(&format!("{db:.2} dB")),
+            );
+            put(&mut vc, "REPLAYGAIN_REFERENCE_LOUDNESS", Some("-18.00 LUFS"));
+        }
+    }
+    if let Some(lufs) = t.album_loudness_lufs {
+        if ft == FileType::Opus {
+            if let Some(q8) = r128_gain_q8(lufs) {
+                put(&mut vc, "R128_ALBUM_GAIN", Some(&q8.to_string()));
+            }
+        } else if let Some(db) = replaygain_db(lufs) {
+            put(
+                &mut vc,
+                "REPLAYGAIN_ALBUM_GAIN",
                 Some(&format!("{db:.2} dB")),
             );
             put(&mut vc, "REPLAYGAIN_REFERENCE_LOUDNESS", Some("-18.00 LUFS"));
@@ -523,6 +573,9 @@ fn write_generic(path: &Path, ft: FileType, t: &TagSet) -> Result<()> {
     set_text(tag, ItemKey::UnsyncLyrics, t.lyrics.as_deref());
     if let Some(db) = t.loudness_lufs.and_then(replaygain_db) {
         tag.insert_text(ItemKey::ReplayGainTrackGain, format!("{db:.2} dB"));
+    }
+    if let Some(db) = t.album_loudness_lufs.and_then(replaygain_db) {
+        tag.insert_text(ItemKey::ReplayGainAlbumGain, format!("{db:.2} dB"));
     }
     if let Some(cover) = &t.cover {
         tag.remove_picture_type(PictureType::CoverFront);

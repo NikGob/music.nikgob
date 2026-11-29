@@ -386,3 +386,31 @@
         assert!(super::items::has_real_file(&row(true, None)), "no quality known: not marked temporary");
         assert!(!super::items::has_real_file(&row(false, Some(900))), "no file at all");
     }
+
+    #[test]
+    fn soulseek_peer_denial_is_scoped_to_peer_not_whole_network() {
+        use super::pipeline::is_soulseek_peer_denial;
+        assert!(is_soulseek_peer_denial(SourceKey::Soulseek, &SourceError::Blocked("Too many megabytes".into())));
+        assert!(is_soulseek_peer_denial(SourceKey::Soulseek, &SourceError::Blocked("Banned".into())));
+        assert!(!is_soulseek_peer_denial(
+            SourceKey::Soulseek,
+            &SourceError::Blocked("the server refused the login: 40".into())
+        ));
+        assert!(!is_soulseek_peer_denial(SourceKey::Tidal, &SourceError::Blocked("Too many megabytes".into())));
+    }
+
+    #[test]
+    fn wishlist_sort_puts_missing_requests_ahead_of_quality_upgrades() {
+        use WishlistOrigin as O;
+        use WishlistStatus as S;
+        let missing_manual = Worker::wish_sort_key(S::NoTorrent, O::Manual, false, 100);
+        let yt_copy_like = Worker::wish_sort_key(S::NoTorrent, O::Like, true, 200);
+        let upgrade_missing = Worker::wish_sort_key(S::NoTorrent, O::Upgrade, false, 999_999);
+        let confirm_manual = Worker::wish_sort_key(S::Confirm, O::Manual, false, 50);
+        let confirm_upgrade = Worker::wish_sort_key(S::Confirm, O::Upgrade, false, 999_999);
+
+        assert!(confirm_manual < confirm_upgrade, "manual confirm ahead of upgrade confirm");
+        assert!(confirm_upgrade < missing_manual, "confirm ahead of not-found");
+        assert!(missing_manual < yt_copy_like, "truly missing ahead of YT temp copy");
+        assert!(yt_copy_like < upgrade_missing, "missing/temp-copy items ahead of newer FLAC upgrade misses");
+    }

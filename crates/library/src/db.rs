@@ -339,6 +339,11 @@ impl Library {
             .unwrap_or_else(PoisonError::into_inner) = id;
     }
 
+    /// Whether this handle wraps a private in-memory database (no read pool).
+    pub fn is_in_memory(&self) -> bool {
+        self.inner.readers.is_none()
+    }
+
     /// Schema version of the open database.
     pub fn schema_version(&self) -> Result<u32> {
         self.read(migrations::user_version)
@@ -489,6 +494,18 @@ impl Library {
             log::warn!("library: the write at {me} held the writer for {} ms", held.as_millis());
         }
         out
+    }
+
+    /// Like [`Self::write`], but returns `Ok(None)` immediately without waiting
+    /// when another thread currently holds the SQLite writer connection.
+    pub(crate) fn try_write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<Option<T>> {
+        let Ok(mut conn) = self.inner.writer.try_lock() else {
+            return Ok(None);
+        };
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(Some(out))
     }
 
     /// [`Self::write`] whose transaction is rolled back whatever `f` returns.

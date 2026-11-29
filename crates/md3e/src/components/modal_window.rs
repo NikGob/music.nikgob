@@ -103,10 +103,13 @@ impl ModalWindow {
     /// Where the window stands once it is open.
     pub fn target(&self, ctx: &Context) -> Rect {
         let screen = ctx.content_rect();
-        let width = (screen.width() - MARGIN).clamp(320.0, self.max.x);
+        let compact = crate::is_phone(ctx) || screen.width() < 520.0;
+        let margin = if compact { 20.0 } else { MARGIN };
+        let min_w = (screen.width() - margin).min(320.0).max(240.0);
+        let width = (screen.width() - margin).clamp(min_w, self.max.x);
         let height = match self.height {
-            Some(height) => height.min(screen.height() - MARGIN * 0.5),
-            None => (screen.height() - MARGIN).clamp(320.0, self.max.y),
+            Some(height) => height.min(screen.height() - if compact { 48.0 } else { MARGIN * 0.5 }),
+            None => (screen.height() - margin).clamp(240.0, self.max.y),
         };
         // On whole points, whatever its size: a window of another height
         // (another tab) must not stand half a pixel off the one before.
@@ -137,8 +140,14 @@ impl ModalWindow {
         // Out of a control: its corners and colour turn into the window's,
         // the content appears once the container has grown most of the
         // way. From the centre: the window fades in whole.
-        let (corner, tone, padding) =
-            if self.shell { (SHELL_RADIUS, s.surface_container, SHELL_PADDING) } else { (shape::EXTRA_LARGE, s.surface_container_high, PADDING) };
+        let (corner, tone, padding) = if self.shell {
+            (SHELL_RADIUS, s.surface_container, SHELL_PADDING)
+        } else if theme.glass.is_some() {
+            // Glass: the rounder corner of a large sheet.
+            (crate::glass::SHEET_RADIUS, s.surface_container_high, PADDING)
+        } else {
+            (shape::EXTRA_LARGE, s.surface_container_high, PADDING)
+        };
         let (radius, fill, content_a) = if grows {
             (
                 ORIGIN_RADIUS + (corner - ORIGIN_RADIUS) * k01,
@@ -173,14 +182,21 @@ impl ModalWindow {
             .show(ctx, |ui| {
                 ui.set_clip_rect(screen);
                 let (r, scrim) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(r, 0.0, s.scrim_overlay().gamma_multiply(alpha));
+                let scrim_color = crate::glass::surface::scrim(&theme, alpha)
+                    .unwrap_or_else(|| s.scrim_overlay().gamma_multiply(alpha));
+                ui.painter().rect_filled(r, 0.0, scrim_color);
                 scrim_clicked = scrim.clicked() && !rect.contains(scrim.interact_pointer_pos().unwrap_or_default());
                 let radii = Radii::all(radius).clamped(rect);
-                // No shadow under a surface that is still half seen through.
-                if grows || alpha > 0.5 {
-                    paint::shadow(ui.painter(), rect, radii, if alpha > 0.5 { Elevation::Level3 } else { Elevation::Level1 });
+                if theme.glass.is_some() {
+                    // A large glass panel that materializes as it grows.
+                    crate::glass::Glass::new(rect).squircle(radius).large(true).materialize(alpha).paint(ui.painter());
+                } else {
+                    // No shadow under a surface that is still half seen through.
+                    if grows || alpha > 0.5 {
+                        paint::shadow(ui.painter(), rect, radii, if alpha > 0.5 { Elevation::Level3 } else { Elevation::Level1 });
+                    }
+                    paint::container(ui.painter(), rect, radii, fill, Stroke::NONE);
                 }
-                paint::container(ui.painter(), rect, radii, fill, Stroke::NONE);
                 let inner = target.shrink(padding);
                 let mut cui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)).id_salt("modal-window-body"));
                 cui.set_clip_rect(rect.shrink(2.0).intersect(screen));
@@ -190,7 +206,11 @@ impl ModalWindow {
                 if !(open && k > 0.9) {
                     cui.disable();
                 }
-                body(&mut cui, inner);
+                if theme.glass.is_some() {
+                    crate::glass::with_glass_scope(ctx, || body(&mut cui, inner));
+                } else {
+                    body(&mut cui, inner);
+                }
             });
         open && (scrim_clicked || (self.escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))
     }

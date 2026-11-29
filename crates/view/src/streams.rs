@@ -829,6 +829,57 @@ pub struct ClipboardRequest {
     pub text: String,
 }
 
+/// User-selected sections when committing an export import preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportImportOptions {
+    pub import_history: bool,
+    pub import_likes: bool,
+    pub import_saved: bool,
+    /// Indices into [`ExportPreviewView::playlists`] to import (`None` = all).
+    pub selected_playlists: Option<Vec<usize>>,
+    /// Enqueue imported likes without local files into «Хочу скачать» (default `false`).
+    pub queue_wishlist: bool,
+}
+
+impl Default for ExportImportOptions {
+    fn default() -> Self {
+        Self {
+            import_history: true,
+            import_likes: true,
+            import_saved: true,
+            selected_playlists: None,
+            queue_wishlist: false,
+        }
+    }
+}
+
+/// One playlist discovered inside an export archive or folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportPreviewPlaylist {
+    pub index: usize,
+    pub name: String,
+    pub service: Service,
+    pub tracks: usize,
+}
+
+/// Read-only preview of an export archive/folder/file before importing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportPreviewView {
+    pub path: std::path::PathBuf,
+    pub source_name: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub services: Vec<Service>,
+    pub files: usize,
+    pub total_plays: usize,
+    pub music_plays: usize,
+    pub likes: usize,
+    pub saved: usize,
+    pub playlists: Vec<ExportPreviewPlaylist>,
+    pub skipped_playlists: usize,
+    pub problems: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::AlbumHave;

@@ -245,6 +245,10 @@ pub(crate) struct WishState {
     /// The offer an item's file comes from, as the importer notes a place
     /// that gave another song ([`offer_key`]), while it downloads.
     offer_keys: HashMap<WishlistId, String>,
+    /// Items currently fetching an offer the user explicitly confirmed in
+    /// «Подтверди»: if that fetch fails, report it cleanly and move on
+    /// instead of bouncing back to «Подтверди».
+    confirmed_fetch: HashSet<WishlistId>,
     /// Items a file of which held another song's audio: once its import
     /// ends, the item looks again without that place.
     wrong: HashSet<WishlistId>,
@@ -403,6 +407,13 @@ const PROBE_MAX: usize = 3;
 /// track, or album, and torrent): such a torrent is never looked into or
 /// offered for it again.
 const MISS_KEY: &str = "wish_torrent_miss.v1";
+
+/// `cache` key prefix of «this specific offer failed to download or did not
+/// improve the track» (per track/album and offer): skipped on future searches
+/// until its cooldown expires so broken offers never loop back into «Подтверди».
+const FAILED_OFFER_KEY: &str = "wish_offer_failed.v1";
+const FAILED_OFFER_TTL_MS: i64 = 14 * 86_400_000;
+const SOULSEEK_PEER_FAIL_TTL_MS: i64 = 7 * 86_400_000;
 
 /// `cache` key: the track items waiting in «Подтверди» with torrents shown
 /// unlooked (before [`Probe`]) were searched for again.

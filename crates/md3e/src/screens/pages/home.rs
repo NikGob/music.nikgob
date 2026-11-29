@@ -17,8 +17,9 @@
 use egui::{Id, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 use nikgob_core::i18n;
 use nikgob_view::{
-    Command, HomeRow, HomeView, LaneCard, MixCard, MixId, PlaylistCard, Route, ShelfAlbum, Shortcut, Status,
-    StreamAlbumCard, StreamPage, StreamTrackRow, TileKind, TrackRow, ViewState,
+    ArtistCard, Command, HomeRow, HomeShelf, HomeShelfKind, HomeView, LaneCard, MixCard, MixId, PlaylistCard,
+    ReleaseCard, Route, ShelfAlbum, Shortcut, Status, StreamAlbumCard, StreamPage, StreamTrackRow, TileKind, TrackRow,
+    ViewState,
 };
 
 use super::{PageState, cards, widgets, worlds};
@@ -29,7 +30,10 @@ mod refresh;
 mod row;
 use crate::{
     Icon, Theme, TypeRole,
-    components::{Button, FilterChip, IconButton, Size, Style, anim},
+    components::{
+        Button, FilterChip, IconButton, Size, Style, anim,
+        paint::{self, Radii},
+    },
     fit::Fit,
 };
 
@@ -71,6 +75,10 @@ pub const ROW_H: f32 = 72.0;
 /// «Слушать снова» and «Новое для тебя» stand in columns of this many
 /// songs; the columns that do not fit go on sideways.
 pub const SONG_LINES: usize = 2;
+/// Songs per column on a phone (`< COMPACT_BELOW`): Metrolist quick-picks style.
+pub const COMPACT_SONG_LINES: usize = 3;
+/// Horizontal gap between wide compact cards (song columns, tiles of the day).
+pub const COMPACT_WIDE_GAP: f32 = 12.0;
 /// A tile of the day.
 pub const OF_DAY_H: f32 = 112.0;
 /// The shortcuts and the song rows go four to a row from this width.
@@ -210,8 +218,188 @@ pub fn compact_mix_shown(page_w: f32, card_w: f32, margin: f32) -> f32 {
 
 /// Left of mix card `i`, the row pulled `offset` toward the later cards,
 /// the first starting at `origin` (the page's margin) when `offset` is 0.
+#[cfg(test)]
 pub fn compact_mix_left(origin: f32, i: usize, card_w: f32, offset: f32) -> f32 {
     origin + i as f32 * (card_w + COMPACT_MIX_GAP) - offset
+}
+
+/// Width of a wide card (a song column or a tile of the day) on a phone:
+/// fills the page grid width cleanly so neighboring columns don't poke awkwardly
+/// into the screen edge while resting.
+pub fn compact_wide_w(grid_w: f32, _n: usize) -> f32 {
+    grid_w.max(1.0)
+}
+
+/// Axis-locked touch/drag state for compact phone horizontal shelves so
+/// vertical page scrolling never hijacks a horizontal shelf.
+#[derive(Clone, Copy, Debug, Default)]
+struct CompactPull {
+    origin: egui::Pos2,
+    sideways: Option<bool>,
+}
+
+/// Edge-to-edge horizontal scrolling shelf for phone widths (`< COMPACT_BELOW`).
+/// Cards start at `grid.left`, scroll cleanly through the page margins, and
+/// only capture horizontal drags (vertical drags pass straight to the page).
+/// Returns true when the row is near its end and should ask for more items.
+#[allow(clippy::too_many_arguments)]
+fn compact_row(
+    ui: &mut Ui,
+    grid: Grid,
+    top: f32,
+    name: &str,
+    card_w: f32,
+    card_h: f32,
+    gap: f32,
+    n: usize,
+    fling_cards: usize,
+    live: bool,
+    mut draw: impl FnMut(&mut Ui, usize, Rect),
+) -> bool {
+    let pitch = card_w + gap;
+    let max = row::Scroll::max(n, pitch, gap, grid.width);
+    let ctx = ui.ctx().clone();
+    let edges = ctx.data(|d| d.get_temp::<Rect>(Id::new("phone-home-edges")));
+    let x = edges.map(|e| e.x_range()).unwrap_or(ui.clip_rect().x_range());
+    let clip = Rect::from_x_y_ranges(x.clone(), ui.clip_rect().y_range());
+    let view = Rect::from_x_y_ranges(x.clone(), top..=top + card_h);
+    let visible_y = top + card_h > clip.top() && top < clip.bottom();
+    let id = Id::new(("home-compact-phone", name));
+    let pull_id = id.with("pull");
+    let mut scroll: row::Scroll = if live { ctx.data(|d| d.get_temp(id)).unwrap_or_default() } else { row::Scroll::default() };
+    let mut pull: Option<CompactPull> = if live { ctx.data(|d| d.get_temp(pull_id)).unwrap_or(None) } else { None };
+    let repitched = live && scroll.repitch(pitch, max);
+    scroll.clamp(max);
+    let now = anim::now(&ctx);
+    let spring_id = id.with("x");
+    let seen = anim::peek_f32(&ctx, spring_id).unwrap_or(scroll.offset);
+    let mut by_hand = false;
+    let (pressed, down, origin, at) = ctx.input(|i| (
+        i.pointer.primary_pressed(),
+        i.pointer.primary_down(),
+        i.pointer.press_origin(),
+        i.pointer.interact_pos(),
+    ));
+    let occluded = origin.is_some_and(|p| crate::is_pointer_occluded(&ctx, p))
+        || at.is_some_and(|p| crate::is_pointer_occluded(&ctx, p));
+    let hovered = live && visible_y && !occluded && ui.rect_contains_pointer(view.intersect(clip));
+    if live && max > 0.0 {
+        if hovered {
+            let turn = ctx.input_mut(|i| {
+                let turn = row::Turn::of(&i.events);
+                i.smooth_scroll_delta.x = 0.0;
+                if i.modifiers.shift {
+                    i.smooth_scroll_delta.y = 0.0;
+                }
+                turn
+            });
+            if turn.cards != 0.0 {
+                scroll.end_turn();
+                scroll.step(turn.cards as i64, pitch, max);
+            }
+            if turn.parts != 0.0 && scroll.parts(turn.parts, turn.smallest, pitch, max, now, seen) {
+                by_hand = true;
+            }
+            if turn.points != 0.0 {
+                if !scroll.loose() {
+                    scroll.take_from(seen, max);
+                }
+                scroll.end_turn();
+                scroll.glide(turn.points, max, now);
+                by_hand = true;
+            }
+        }
+        let locked = crate::drag_axis(&ctx);
+        let drag_blocked = crate::is_scroll_blocked(&ctx)
+            || crate::is_control_drag(&ctx)
+            || occluded
+            || (!crate::is_phone(&ctx) && ctx.dragged_id().is_some());
+        if pressed && hovered && !drag_blocked && let Some(p) = at {
+            pull = Some(CompactPull { origin: p, sideways: None });
+        }
+        if down {
+            if drag_blocked {
+                if pull.is_some() {
+                    scroll.release(pitch, max, 0, now);
+                    pull = None;
+                }
+            } else if let (Some(mut st), Some(p)) = (pull, at) {
+                let d = p - st.origin;
+                if st.sideways.is_none() {
+                    if locked == crate::DragAxis::Vertical {
+                        st.sideways = Some(false);
+                    } else if locked == crate::DragAxis::Horizontal
+                        || (d.x.abs() >= 6.0 && d.x.abs() > d.y.abs() * 1.15)
+                    {
+                        st.sideways = Some(true);
+                        scroll.take_from(seen, max);
+                        scroll.end_turn();
+                        scroll.press(st.origin.x);
+                    } else if d.y.abs() >= 6.0 && d.y.abs() >= d.x.abs() * 0.87 {
+                        st.sideways = Some(false);
+                    }
+                }
+                if st.sideways == Some(true) {
+                    crate::set_drag_axis(&ctx, crate::DragAxis::Horizontal);
+                    if scroll.drag(p.x, max, now) {
+                        by_hand = true;
+                    }
+                }
+                pull = Some(st);
+            }
+        } else {
+            if pull.is_some_and(|st| st.sideways == Some(true)) {
+                let fling_s = if fling_cards > 3 { 0.44 } else { 0.32 };
+                scroll.release_with_fling(pitch, max, fling_cards, fling_s, now);
+            } else {
+                scroll.release(pitch, max, 0, now);
+            }
+            // A swipe that let go of the row (or of a row that never took
+            // it) leaves no axis locked: a narrow desktop window would keep
+            // treating every drag as a horizontal one forever.
+            crate::reset_drag_axis(&ctx);
+            pull = None;
+        }
+        if !by_hand && scroll.loose() && !scroll.settle(now, pitch, max) {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.05));
+        }
+    } else {
+        pull = None;
+    }
+    let shown = if !live {
+        0.0
+    } else if by_hand || repitched {
+        anim::snap_f32(&ctx, spring_id, scroll.offset);
+        scroll.offset
+    } else {
+        anim::f32(&ctx, spring_id, scroll.offset, Theme::get(&ctx).motion.default_spatial).clamp(0.0, max)
+    };
+    if live && !repitched {
+        crate::report_scroll_delta(&ctx, shown - seen);
+    }
+    let shown = row::on_pixel(shown, ctx.pixels_per_point());
+    if visible_y {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(clip).id_salt(("home-compact-phone-ui", name)));
+        child.set_clip_rect(clip);
+        for i in 0..n {
+            let cell = Rect::from_min_size(pos2(grid.left + i as f32 * pitch - shown, top), vec2(card_w, card_h));
+            if cell.right() <= clip.left()
+                || cell.left() >= clip.right()
+                || cell.bottom() <= clip.top()
+                || cell.top() >= clip.bottom()
+            {
+                continue;
+            }
+            draw(&mut child, i, cell);
+        }
+    }
+    if live {
+        ctx.data_mut(|d| {
+            d.insert_temp(id, scroll);
+            d.insert_temp(pull_id, pull);
+        });
+    }
+    live && scroll.wants_more(n, max, grid.width)
 }
 
 /// The rows a list of `n` items takes, `per_line` to a row.
@@ -221,6 +409,7 @@ fn lines(n: usize, per_line: usize) -> usize {
 
 /// `n` songs in columns of [`SONG_LINES`]: the columns and the lines the
 /// tallest of them has.
+#[cfg(test)]
 pub fn song_columns(n: usize) -> (usize, usize) {
     (n.div_ceil(SONG_LINES), n.min(SONG_LINES))
 }
@@ -394,11 +583,14 @@ pub fn show_on(ui: &mut Ui, state: &ViewState, pages: &mut PageState, stage: &St
     let grid = Grid::new(ui.cursor().left(), ui.available_width());
     let local_only = state.prefs.mixes_downloaded_only;
 
+    let phone = crate::is_phone(ui.ctx());
     if h.loading {
         super::brand::loading(ui);
         return None;
     }
-    ui.add_space(8.0);
+    if !phone {
+        ui.add_space(8.0);
+    }
     // No music at all, as the library counts it: the ways in under one
     // line. With «Только скачанное» on the page keeps its header, so the
     // chip that emptied it can be turned off again.
@@ -418,8 +610,9 @@ pub fn show_on(ui: &mut Ui, state: &ViewState, pages: &mut PageState, stage: &St
     }
 
     // The greeting and «Только скачанное».
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
-    let row = Rect::from_min_size(pos2(grid.left, row.top()), vec2(grid.width, HEADER_H));
+    let header_h = if phone { 44.0 } else { HEADER_H };
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
+    let row = Rect::from_min_size(pos2(grid.left, row.top()), vec2(grid.width, header_h));
     entering(ui, row, n, "greeting", |ui| header(ui, row, state, out));
     n += 1;
     ask_name(ui, grid, state, pages, out, true);
@@ -438,8 +631,11 @@ pub fn show_on(ui: &mut Ui, state: &ViewState, pages: &mut PageState, stage: &St
     } else {
         fading_sections(ui, stage, &available, &order)
     };
+    if stage.live {
+        hold_home_covers(ui.ctx(), state, grid);
+    }
     for (k, (section, opacity)) in drawn.iter().enumerate() {
-        ui.add_space(if k == 0 { 16.0 } else { SECTION_GAP });
+        ui.add_space(if k == 0 { if phone { 12.0 } else { 16.0 } } else { SECTION_GAP });
         let i = n + k;
         let top = ui.cursor().top();
         let r = ui.scope(|ui| {
@@ -461,6 +657,39 @@ pub fn show_on(ui: &mut Ui, state: &ViewState, pages: &mut PageState, stage: &St
         nav = r.or(nav);
     }
     if stage.live {
+        for (idx, shelf) in h.feed.iter().enumerate() {
+            ui.add_space(SECTION_GAP);
+            let r = feed_shelf(ui, grid, n + drawn.len() + idx, stage.live, shelf, state, pages, out);
+            nav = r.or(nav);
+        }
+        // Infinite scroll trigger: pre-fetch the next local batch well before
+        // the user reaches the bottom so new shelves appear seamlessly.
+        let near_bottom = ui.cursor().top() <= ui.clip_rect().bottom() + 900.0;
+        let ask_id = Id::new(("home-feed-ask-len", local_only, i18n::locale()));
+        if h.feed_has_more && !h.feed_loading && near_bottom {
+            if ui.ctx().data(|d| d.get_temp::<usize>(ask_id)) != Some(h.feed.len()) {
+                ui.ctx().data_mut(|d| d.insert_temp(ask_id, h.feed.len()));
+                out.push(Command::HomeMoreFeed);
+            }
+        } else if !h.feed_has_more || !near_bottom {
+            ui.ctx().data_mut(|d| d.remove::<usize>(ask_id));
+        }
+        // Only show a spinner if a batch takes noticeably long (>200 ms), so
+        // fast local-first SQLite loads never flash a misleading loading icon.
+        let load_since_id = Id::new("home-feed-loading-since");
+        if h.feed_loading {
+            let now = anim::now(ui.ctx());
+            let since = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(load_since_id, || now));
+            if now - since > 0.2 {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| ui.add(crate::components::LoadingIndicator::new()));
+                ui.add_space(16.0);
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
+            }
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<f64>(load_since_id));
+        }
         blend_sheet(ui.ctx(), state, out);
     }
     nav
@@ -498,10 +727,59 @@ fn fading_sections(ui: &Ui, stage: &Stage, available: &[Section], order: &[(Sect
 /// скачанное»; a long name ends in «…» before the chip. On a column too
 /// narrow for both (a phone's) the chip is its icon alone, a toggle.
 fn header(ui: &mut Ui, row: Rect, state: &ViewState, out: &mut Vec<Command>) {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
     let on = state.prefs.mixes_downloaded_only;
     let greeting = greeting_line(state.home.greeting_hour, &state.prefs.user_name);
     let label = i18n::home_recs().only_downloaded;
+
+    if crate::is_phone(ui.ctx()) {
+        // Compact mobile-native header: TitleLarge emphasized greeting on the
+        // left and a sleek tonal pill/circle downloaded-only toggle on the right.
+        let pill_h = 34.0;
+        let show_text = on && row.width() >= 340.0;
+        // Room the icon and the paddings take: 12 + 18 + 6 at the left and
+        // 12 at the right.
+        let pill_text_w = |pill_w: f32| (pill_w - 36.0 - 12.0).max(24.0);
+        let label_w = show_text
+            .then(|| crate::typography::layout(ui.painter(), TypeRole::LabelMedium.emphasized().job(label, s.on_secondary_container)).size().x)
+            .unwrap_or(0.0);
+        let pill_w = if show_text { (12.0 + 18.0 + 6.0 + label_w + 12.0).min(row.width() * 0.48) } else { pill_h };
+        let pill = Rect::from_min_size(pos2(row.right() - pill_w, row.center().y - pill_h * 0.5), vec2(pill_w, pill_h));
+        // A wide label is cut with «…» inside the pill rather than painted
+        // on and clipped by its edge.
+        let label_g = show_text.then(|| {
+            let mut job = TypeRole::LabelMedium.emphasized().job(label, s.on_secondary_container);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(pill_text_w(pill_w));
+            crate::typography::layout(ui.painter(), job)
+        });
+        let hit = Rect::from_center_size(pill.center(), vec2(pill_w.max(48.0), 48.0));
+        let id = Id::new("home-downloaded-only");
+        let resp = ui.interact(hit, id, Sense::click());
+        let bg = if on { s.secondary_container } else { s.surface_container_high };
+        let fg = if on { s.on_secondary_container } else { s.on_surface_variant };
+        let radii = Radii::all(pill_h * 0.5);
+        paint::container(ui.painter(), pill, radii, bg, egui::Stroke::NONE);
+        let press_k = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+        paint::state_layer(ui.painter(), pill, radii, fg, press_k);
+        if let Some(g) = label_g {
+            let ic = Rect::from_center_size(pos2(pill.left() + 12.0 + 9.0, pill.center().y), vec2(18.0, 18.0));
+            Icon::DownloadDone.widget(true, fg, 18.0).paint_at(ui, ic);
+            let tx = ic.right() + 6.0;
+            ui.painter().with_clip_rect(pill).galley(pos2(tx, pill.center().y - g.size().y * 0.5), g, fg);
+        } else {
+            Icon::DownloadDone.widget(on, fg, 20.0).paint_at(ui, Rect::from_center_size(pill.center(), vec2(20.0, 20.0)));
+        }
+        let mut job = TypeRole::TitleLarge.emphasized().job(greeting, s.on_surface);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((pill.left() - row.left() - 12.0).max(48.0));
+        let g = crate::typography::layout(ui.painter(), job);
+        ui.painter().galley(pos2(row.left(), row.center().y - g.size().y * 0.5), g, s.on_surface);
+        if resp.clicked() {
+            out.push(downloaded_only(!on));
+        }
+        return;
+    }
+
     let text_w = |t: &str, role: TypeRole| crate::typography::layout(ui.painter(), role.style().job(t, s.on_surface)).size().x;
     let folded = chip_folds(row.width(), text_w(greeting.as_str(), TypeRole::HeadlineMedium), text_w(label, TypeRole::LabelLarge));
     let mut right = ui.new_child(
@@ -563,7 +841,8 @@ pub fn name_buttons_below(inner_w: f32, buttons_w: f32) -> bool {
 /// The first start's question under the greeting: how to call the user,
 /// «Готово» or «Пропустить» (asked no more either way).
 fn name_prompt(ui: &mut Ui, grid: Grid, pages: &mut PageState, out: &mut Vec<Command>) {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
     let w = grid.width.min(560.0);
     let (t, words) = (i18n::home_recs(), i18n::common());
     let buttons = Button::new(words.skip).natural_width(ui) + Button::new(words.done).natural_width(ui) + 16.0;
@@ -571,12 +850,17 @@ fn name_prompt(ui: &mut Ui, grid: Grid, pages: &mut PageState, out: &mut Vec<Com
     let h = NAME_PROMPT_H + if below { NAME_BUTTONS_H } else { 0.0 };
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let card = Rect::from_min_size(pos2(grid.left, rect.top()), vec2(w, h));
+    let (radius, fill, stroke) = if let Some(ct) = crate::glass::surface::card(&theme, 0, false) {
+        (ct.radius, ct.fill, ct.stroke)
+    } else {
+        (crate::tokens::shape::LARGE, s.surface_container_high, egui::Stroke::NONE)
+    };
     crate::components::paint::container(
         ui.painter(),
         card,
-        crate::components::Radii::all(crate::tokens::shape::LARGE),
-        s.surface_container_high,
-        egui::Stroke::NONE,
+        crate::components::Radii::all(radius),
+        fill,
+        stroke,
     );
     let mut c = ui.new_child(UiBuilder::new().max_rect(card.shrink2(vec2(20.0, 16.0))).id_salt("home-name-prompt"));
     c.spacing_mut().item_spacing.y = 4.0;
@@ -680,13 +964,21 @@ fn downloaded_only(on: bool) -> Command {
     Command::SetPref(nikgob_view::PrefPatch::MixesDownloadedOnly(on))
 }
 
+fn section_title_style(ctx: &egui::Context) -> crate::TypeStyle {
+    if crate::glass::liquid(ctx) {
+        crate::TypeStyle { tracking: -0.2, ..TypeRole::TitleLarge.style().with_weight(600) }
+    } else {
+        TypeRole::TitleLarge.style()
+    }
+}
+
 /// A section header over the grid: the title at the left and, optionally,
 /// a text button whose text ends on the right edge (by its label, not its
 /// container). True when the button was clicked.
 fn section_header(ui: &mut Ui, grid: Grid, rect: Rect, title: &str, action: Option<(&str, Option<Icon>)>) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
     let row = Rect::from_min_size(pos2(grid.left, rect.top()), vec2(grid.width, HEADER_H));
-    let g = crate::typography::layout(ui.painter(), TypeRole::TitleLarge.style().job(title, s.on_surface));
+    let g = crate::typography::layout(ui.painter(), section_title_style(ui.ctx()).job(title, s.on_surface));
     ui.painter().galley(pos2(row.left(), row.center().y - g.size().y / 2.0), g, s.on_surface);
     let Some((text, icon)) = action else { return false };
     let mut b = Button::new(text).style(Style::Text).id_salt(("home-header", title));
@@ -719,11 +1011,6 @@ fn shortcuts(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, o
     let all = &state.home.shortcuts;
     let keys = all.iter().map(shortcut_key).collect();
     let changes = refresh::track(ui.ctx(), Id::new("home-shortcuts"), live, keys, || all.to_vec());
-    if live {
-        // Back from another page, the tiles are there at once.
-        let uris: Vec<String> = items.iter().flat_map(shortcut_pictures).collect();
-        crate::covers::hold(ui.ctx(), uris.iter().map(String::as_str));
-    }
     entering(ui, rect, n, "shortcuts", |ui| {
         for (i, sc) in items.iter().enumerate() {
             let cell = if compact { compact_cell(grid, i, per, rect.top()) } else { grid.cell(i, per, rect.top(), SHORTCUT_H, 8.0) };
@@ -746,6 +1033,45 @@ pub(super) fn shortcut_pictures(sc: &Shortcut) -> Vec<String> {
         Shortcut::Playlist(p, covers) => p.cover.as_ref().or(covers.first()).map(|c| c.uri()).into_iter().collect(),
         Shortcut::Artist(a) => a.image.iter().map(|c| c.uri()).collect(),
     }
+}
+
+/// Holds the small covers at the top of Главная in the LRU cache so returning
+/// from another tab or scrolling back never flashes unloaded covers.
+fn hold_home_covers(ctx: &egui::Context, state: &ViewState, grid: Grid) {
+    let per = grid.shortcuts_per_line();
+    let key = Id::new("home-held-covers-rev");
+    let sig = (state.revision, per);
+    if ctx.data(|d| d.get_temp::<(u64, usize)>(key)) == Some(sig) {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, sig));
+    let h = &state.home;
+    let mut uris: Vec<String> = Vec::new();
+    let count = h.shortcuts.len().min(shortcuts_shown(per));
+    for sc in &h.shortcuts[..count] {
+        uris.extend(shortcut_pictures(sc));
+    }
+    for l in h.lanes.iter().take(6) {
+        if let Some(c) = l.covers.first() {
+            uris.push(c.uri());
+        }
+    }
+    for t in h.listen_again.iter().take(8) {
+        if let Some(c) = &t.cover {
+            uris.push(c.uri());
+        }
+    }
+    for t in h.daylist.iter().chain(&h.tiles).take(4) {
+        if let Some(c) = t.covers.first() {
+            uris.push(c.uri());
+        }
+    }
+    for a in h.from_library.iter().take(6) {
+        if let Some(c) = &a.card.cover {
+            uris.push(c.uri());
+        }
+    }
+    crate::covers::hold(ctx, uris.iter().map(String::as_str));
 }
 
 /// What a shortcut shows ([`refresh`]): its name and the pictures it
@@ -915,90 +1241,11 @@ fn compact_mix_row(
     let page_w = phone_page_w(ui, grid);
     let card_w = compact_mix_w(page_w);
     let card_h = card_w + cards::MIX_TEXT_H;
-    let pitch = card_w + COMPACT_MIX_GAP;
     let n = first + lanes.len();
-    // The last card rests at the right margin; while it moves, cards paint
-    // through the margins to the screen's edges.
-    let max = row::Scroll::max(n, pitch, COMPACT_MIX_GAP, grid.width);
     let top = rect.top() + HEADER_H + HEADER_GAP;
-    let ctx = ui.ctx().clone();
-    let edges = ctx.data(|d| d.get_temp::<Rect>(Id::new("phone-home-edges")));
-    let x = edges.map(|e| e.x_range()).unwrap_or(ui.clip_rect().x_range());
-    let view = Rect::from_x_y_ranges(x.clone(), top..=top + card_h);
-    let id = Id::new(("home-mix-phone", name));
-    let mut scroll: row::Scroll = if live { ctx.data(|d| d.get_temp(id)).unwrap_or_default() } else { row::Scroll::default() };
-    let repitched = live && scroll.repitch(pitch, max);
-    scroll.clamp(max);
-    let now = anim::now(&ctx);
-    let spring_id = id.with("x");
-    let seen = anim::peek_f32(&ctx, spring_id).unwrap_or(scroll.offset);
-    let mut by_hand = false;
-    let hovered = live && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| view.contains(p));
-    if live && max > 0.0 {
-        if hovered {
-            let turn = ctx.input_mut(|i| {
-                let turn = row::Turn::of(&i.events);
-                i.smooth_scroll_delta.x = 0.0;
-                if i.modifiers.shift {
-                    i.smooth_scroll_delta.y = 0.0;
-                }
-                turn
-            });
-            if turn.cards != 0.0 {
-                scroll.end_turn();
-                scroll.step(turn.cards as i64, pitch, max);
-            }
-            if turn.parts != 0.0 && scroll.parts(turn.parts, turn.smallest, pitch, max, now, seen) {
-                by_hand = true;
-            }
-            if turn.points != 0.0 {
-                if !scroll.loose() {
-                    scroll.take_from(seen, max);
-                }
-                scroll.end_turn();
-                scroll.glide(turn.points, max, now);
-                by_hand = true;
-            }
-        }
-        let (pressed, down, at) = ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos()));
-        if pressed && hovered && let Some(p) = at {
-            scroll.take_from(seen, max);
-            scroll.end_turn();
-            scroll.press(p.x);
-        }
-        if down {
-            if let Some(p) = at
-                && scroll.drag(p.x, max, now)
-            {
-                by_hand = true;
-            }
-        } else {
-            // A fling goes on about two cards, then rests on a card's edge.
-            scroll.release(pitch, max, 2, now);
-        }
-        if !by_hand && scroll.loose() && !scroll.settle(now, pitch, max) {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(0.05));
-        }
-    }
-    let shown = if !live {
-        0.0
-    } else if by_hand || repitched {
-        anim::snap_f32(&ctx, spring_id, scroll.offset);
-        scroll.offset
-    } else {
-        anim::f32(&ctx, spring_id, scroll.offset, Theme::get(&ctx).motion.default_spatial).clamp(0.0, max)
-    };
-    let shown = row::on_pixel(shown, ctx.pixels_per_point());
-    let clip = Rect::from_x_y_ranges(x, ui.clip_rect().y_range());
-    let mut child = ui.new_child(UiBuilder::new().max_rect(clip).id_salt(("home-mix-phone-ui", name)));
-    child.set_clip_rect(clip);
     let mut nav = None;
-    for i in 0..n {
-        let cell = Rect::from_min_size(pos2(compact_mix_left(grid.left, i, card_w, shown), top), vec2(card_w, card_h));
-        if cell.right() <= clip.left() || cell.left() >= clip.right() {
-            continue;
-        }
-        changes.card(&mut child, i, cell, i, |ui, old| {
+    let near = compact_row(ui, grid, top, name, card_w, card_h, COMPACT_MIX_GAP, n, 8, live, |child, i, cell| {
+        changes.card(child, i, cell, i, |ui, old| {
             match old {
                 Some(MixItem::Liked(p)) => {
                     let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, &mut Vec::new());
@@ -1030,12 +1277,9 @@ fn compact_mix_row(
             let playing = wave_playing(state, Some(l.key)).1 || lane_playing(state, l);
             nav = cards::mix(ui, cell, l, with_new, can_blend, playing, state.player.status, click, None, out).or(nav.take());
         });
-    }
-    if live {
-        ctx.data_mut(|d| d.insert_temp(id, scroll));
-        if scroll.wants_more(n, max, grid.width) {
-            ask_more(&ctx, HomeRow::Mixes, n, out);
-        }
+    });
+    if near {
+        ask_more(ui.ctx(), HomeRow::Mixes, n, out);
     }
     nav
 }
@@ -1068,7 +1312,7 @@ fn mixes(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out: 
     let lanes: Vec<&LaneCard> = state.home.lanes.iter().collect();
     let local_only = state.prefs.mixes_downloaded_only;
     let s = Theme::get(ui.ctx()).scheme;
-    let g = crate::typography::layout(ui.painter(), TypeRole::TitleLarge.style().job(i18n::home_recs().mixes_for_you, s.on_surface));
+    let g = crate::typography::layout(ui.painter(), section_title_style(ui.ctx()).job(i18n::home_recs().mixes_for_you, s.on_surface));
     let labels = [i18n::home_recs().mixes_mine, i18n::home_recs().mixes_with_new];
     let gw: f32 = labels.iter().map(|l| Button::new(*l).size(Size::S).natural_width(ui)).sum::<f32>() + 2.0;
     // «Только моё | С новым» at the right of the title, or on a row of its
@@ -1172,8 +1416,10 @@ pub(super) fn open_blend(ctx: &egui::Context, base: u32) {
 
 fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
     let rows = &state.home.listen_again;
-    let per = grid.rows_per_line();
-    let (columns, tall) = song_columns(rows.len());
+    let compact = grid.width < COMPACT_BELOW;
+    let per_col = if compact { COMPACT_SONG_LINES } else { SONG_LINES };
+    let columns = rows.len().div_ceil(per_col);
+    let tall = rows.len().min(per_col);
     let body = tall as f32 * ROW_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
     let mut nav = None;
@@ -1181,20 +1427,19 @@ fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState
         if section_header(ui, grid, rect, i18n::home_recs().listen_again, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
             out.push(Command::PlayAll { tracks: rows.iter().map(|t| t.id).collect(), context: "Слушать снова".into() });
         }
-        let at = row::Row { name: "again", top: rect.top() + HEADER_H + HEADER_GAP, card_h: body, arrows_at: body / 2.0, per, n: columns, live, bleed: 8.0 };
-        let keys = rows.chunks(SONG_LINES).map(|c| refresh::key(c.iter().map(|t| (t.id, &t.title, &t.cover)).collect::<Vec<_>>())).collect();
-        let changes = refresh::track(ui.ctx(), Id::new(("home-row", "again")), live, keys, || rows.chunks(SONG_LINES).map(<[TrackRow]>::to_vec).collect());
-        let pitch = grid.tile(per) + GUTTER;
-        let near = row::show(ui, grid, at, |ui, column, cell| {
-            changes.card(ui, column, cell, refresh::place(cell, grid.left, pitch), |ui, old: Option<&Vec<TrackRow>>| {
+        let keys = rows.chunks(per_col).map(|c| refresh::key(c.iter().map(|t| (t.id, &t.title, &t.cover)).collect::<Vec<_>>())).collect();
+        let changes = refresh::track(ui.ctx(), Id::new(("home-row", "again")), live, keys, || rows.chunks(per_col).map(<[TrackRow]>::to_vec).collect());
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_col = |ui: &mut Ui, column: usize, cell: Rect, place: usize| {
+            changes.card(ui, column, cell, place, |ui, old: Option<&Vec<TrackRow>>| {
                 if let Some(old) = old {
                     for (k, t) in old.iter().enumerate() {
-                        let _ = cards::song_row(ui, song_cell(cell, k), &t.title, &again_line(t).0, t.cover.as_ref().map(|c| c.uri()), false, None, ("again", column * SONG_LINES + k));
+                        let _ = cards::song_row(ui, song_cell(cell, k), &t.title, &again_line(t).0, t.cover.as_ref().map(|c| c.uri()), false, None, ("again", column * per_col + k));
                     }
                     return;
                 }
-                for k in 0..SONG_LINES {
-                    let i = column * SONG_LINES + k;
+                for k in 0..per_col {
+                    let i = column * per_col + k;
                     let Some(t) = rows.get(i) else { break };
                     let playing = state.player.current.as_ref().is_some_and(|c| c.id == t.id);
                     let (line, links, routes) = again_line(t);
@@ -1208,7 +1453,20 @@ fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState
                     nav = pages.track_context_menu(&o.response, t, state, out).or(nav.take());
                 }
             });
-        });
+        };
+        let near = if compact {
+            let col_w = compact_wide_w(grid.width, columns);
+            compact_row(ui, grid, top, "again", col_w, body, COMPACT_WIDE_GAP, columns, 3, live, |ui, column, cell| {
+                draw_col(ui, column, cell, column);
+            })
+        } else {
+            let per = grid.rows_per_line();
+            let pitch = grid.tile(per) + GUTTER;
+            let at = row::Row { name: "again", top, card_h: body, arrows_at: body / 2.0, per, n: columns, live, bleed: 8.0 };
+            row::show(ui, grid, at, |ui, column, cell| {
+                draw_col(ui, column, cell, refresh::place(cell, grid.left, pitch));
+            })
+        };
         if near {
             ask_more(ui.ctx(), HomeRow::ListenAgain, rows.len(), out);
         }
@@ -1229,28 +1487,15 @@ fn play_again(rows: &[TrackRow], i: usize) -> Command {
 
 fn of_day(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
     let tiles = day_tiles(&state.home);
-    // Tiles that fit share the row (three in thirds rather than leave a
-    // hole) as long as none grows past `OF_DAY_STRETCH`; more of them go
-    // on sideways.
-    let per = of_day_per(grid.of_day_per_line(), tiles.len()).max(grid.of_day_least());
+    let compact = grid.width < COMPACT_BELOW;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + OF_DAY_H), Sense::hover());
     entering(ui, rect, n, "of-day", |ui| {
         section_header(ui, grid, rect, i18n::home_recs().of_day, None);
-        let at = row::Row {
-            name: "of-day",
-            top: rect.top() + HEADER_H + HEADER_GAP,
-            card_h: OF_DAY_H,
-            arrows_at: OF_DAY_H / 2.0,
-            per,
-            n: tiles.len(),
-            live,
-            bleed: 0.0,
-        };
         let keys = tiles.iter().map(|m| refresh::key((m.id, &m.title, &m.subtitle, m.covers.first()))).collect();
         let changes = refresh::track(ui.ctx(), Id::new(("home-row", "of-day")), live, keys, || tiles.iter().map(|m| (*m).clone()).collect());
-        let pitch = grid.tile(per) + GUTTER;
-        row::show(ui, grid, at, |ui, i, cell| {
-            changes.card(ui, i, cell, refresh::place(cell, grid.left, pitch), |ui, old: Option<&MixCard>| {
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_tile = |ui: &mut Ui, i: usize, cell: Rect, place: usize| {
+            changes.card(ui, i, cell, place, |ui, old: Option<&MixCard>| {
                 let m = old.unwrap_or(tiles[i]);
                 let artist = matches!(m.id, MixId::Tile(TileKind::ArtistOfDay | TileKind::Comeback));
                 let photo = artist.then(|| artist_photo(state, &m.title)).flatten();
@@ -1260,7 +1505,32 @@ fn of_day(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out:
                     cards::of_day(ui, cell, m, photo.as_deref(), i, tile_playing(state, m), out);
                 }
             });
-        });
+        };
+        if compact {
+            let card_w = compact_wide_w(grid.width, tiles.len());
+            compact_row(ui, grid, top, "of-day", card_w, OF_DAY_H, COMPACT_WIDE_GAP, tiles.len(), 3, live, |ui, i, cell| {
+                draw_tile(ui, i, cell, i);
+            });
+        } else {
+            // Tiles that fit share the row (three in thirds rather than leave a
+            // hole) as long as none grows past `OF_DAY_STRETCH`; more of them go
+            // on sideways.
+            let per = of_day_per(grid.of_day_per_line(), tiles.len()).max(grid.of_day_least());
+            let at = row::Row {
+                name: "of-day",
+                top,
+                card_h: OF_DAY_H,
+                arrows_at: OF_DAY_H / 2.0,
+                per,
+                n: tiles.len(),
+                live,
+                bleed: 0.0,
+            };
+            let pitch = grid.tile(per) + GUTTER;
+            row::show(ui, grid, at, |ui, i, cell| {
+                draw_tile(ui, i, cell, refresh::place(cell, grid.left, pitch));
+            });
+        }
     });
     None
 }
@@ -1318,20 +1588,21 @@ pub fn shelf_tail(a: &ShelfAlbum, history: bool) -> String {
 
 fn from_library(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
     let h = &state.home;
+    let compact = grid.width < COMPACT_BELOW;
     let per = grid.cards_per_line();
     let albums: &[ShelfAlbum] = &h.from_library;
-    let w = grid.tile(per);
+    let w = if compact { compact_mix_w(phone_page_w(ui, grid)) } else { grid.tile(per) };
     let card_h = w + cards::ALBUM_TEXT_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + card_h), Sense::hover());
     let mut nav = None;
     let title = if h.history { i18n::home_recs().from_your_library } else { i18n::home_recs().where_to_start };
     entering(ui, rect, n, "shelf", |ui| {
         section_header(ui, grid, rect, title, None);
-        let at = row::Row { name: "shelf", top: rect.top() + HEADER_H + HEADER_GAP, card_h, arrows_at: w / 2.0, per, n: albums.len(), live, bleed: 0.0 };
         let keys = albums.iter().map(|a| refresh::key((a.card.id, &a.card.title, &a.card.cover, a.heard, a.total))).collect();
         let changes = refresh::track(ui.ctx(), Id::new(("home-row", "shelf")), live, keys, || albums.to_vec());
-        row::show(ui, grid, at, |ui, i, cell| {
-            changes.card(ui, i, cell, refresh::place(cell, grid.left, w + GUTTER), |ui, old: Option<&ShelfAlbum>| {
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_album = |ui: &mut Ui, i: usize, cell: Rect, place: usize| {
+            changes.card(ui, i, cell, place, |ui, old: Option<&ShelfAlbum>| {
                 let a = old.unwrap_or(&albums[i]);
                 let c = &a.card;
                 let o = cards::album(
@@ -1353,7 +1624,17 @@ fn from_library(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState
                 }
                 nav = widgets::release_menus(&o.response, o.more.as_ref(), c, out).or(nav.take());
             });
-        });
+        };
+        if compact {
+            compact_row(ui, grid, top, "shelf", w, card_h, COMPACT_MIX_GAP, albums.len(), 8, live, |ui, i, cell| {
+                draw_album(ui, i, cell, i);
+            });
+        } else {
+            let at = row::Row { name: "shelf", top, card_h, arrows_at: w / 2.0, per, n: albums.len(), live, bleed: 0.0 };
+            row::show(ui, grid, at, |ui, i, cell| {
+                draw_album(ui, i, cell, refresh::place(cell, grid.left, w + GUTTER));
+            });
+        }
     });
     nav
 }
@@ -1362,9 +1643,11 @@ fn from_library(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState
 
 fn new_music(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
     let h = &state.home;
-    let per = grid.rows_per_line();
+    let compact = grid.width < COMPACT_BELOW;
+    let per_col = if compact { COMPACT_SONG_LINES } else { SONG_LINES };
     let rows = &h.discover;
-    let (columns, tall) = song_columns(rows.len());
+    let columns = rows.len().div_ceil(per_col);
+    let tall = rows.len().min(per_col);
     let body = tall as f32 * ROW_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
     let mut nav = None;
@@ -1372,20 +1655,19 @@ fn new_music(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, p
         if section_header(ui, grid, rect, i18n::home_recs().discover, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
             out.push(Command::PlayMix { id: MixId::Discover });
         }
-        let at = row::Row { name: "new", top: rect.top() + HEADER_H + HEADER_GAP, card_h: body, arrows_at: body / 2.0, per, n: columns, live, bleed: 8.0 };
-        let keys = rows.chunks(SONG_LINES).map(|c| refresh::key(c.iter().map(|t| (&t.remote, &t.title, &t.cover_url)).collect::<Vec<_>>())).collect();
-        let changes = refresh::track(ui.ctx(), Id::new(("home-row", "new")), live, keys, || rows.chunks(SONG_LINES).map(<[StreamTrackRow]>::to_vec).collect());
-        let pitch = grid.tile(per) + GUTTER;
-        let near = row::show(ui, grid, at, |ui, column, cell| {
-            changes.card(ui, column, cell, refresh::place(cell, grid.left, pitch), |ui, old: Option<&Vec<StreamTrackRow>>| {
+        let keys = rows.chunks(per_col).map(|c| refresh::key(c.iter().map(|t| (&t.remote, &t.title, &t.cover_url)).collect::<Vec<_>>())).collect();
+        let changes = refresh::track(ui.ctx(), Id::new(("home-row", "new")), live, keys, || rows.chunks(per_col).map(<[StreamTrackRow]>::to_vec).collect());
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_col = |ui: &mut Ui, column: usize, cell: Rect, place: usize| {
+            changes.card(ui, column, cell, place, |ui, old: Option<&Vec<StreamTrackRow>>| {
                 if let Some(old) = old {
                     for (k, t) in old.iter().enumerate() {
-                        let _ = cards::song_row(ui, song_cell(cell, k), &t.title, &new_line(t).0, t.cover_url.clone(), false, Some(t.liked), ("new", column * SONG_LINES + k));
+                        let _ = cards::song_row(ui, song_cell(cell, k), &t.title, &new_line(t).0, t.cover_url.clone(), false, Some(t.liked), ("new", column * per_col + k));
                     }
                     return;
                 }
-                for k in 0..SONG_LINES {
-                    let i = column * SONG_LINES + k;
+                for k in 0..per_col {
+                    let i = column * per_col + k;
                     let Some(t) = rows.get(i) else { break };
                     let playing = state.player.current.as_ref().is_some_and(|c| t.track == Some(c.id));
                     let (line, links, routes) = new_line(t);
@@ -1409,7 +1691,20 @@ fn new_music(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, p
                     }
                 }
             });
-        });
+        };
+        let near = if compact {
+            let col_w = compact_wide_w(grid.width, columns);
+            compact_row(ui, grid, top, "new", col_w, body, COMPACT_WIDE_GAP, columns, 3, live, |ui, column, cell| {
+                draw_col(ui, column, cell, column);
+            })
+        } else {
+            let per = grid.rows_per_line();
+            let pitch = grid.tile(per) + GUTTER;
+            let at = row::Row { name: "new", top, card_h: body, arrows_at: body / 2.0, per, n: columns, live, bleed: 8.0 };
+            row::show(ui, grid, at, |ui, column, cell| {
+                draw_col(ui, column, cell, refresh::place(cell, grid.left, pitch));
+            })
+        };
         if near {
             ask_more(ui.ctx(), HomeRow::New, rows.len(), out);
         }
@@ -1438,10 +1733,11 @@ fn release_line(a: &StreamAlbumCard) -> (String, String) {
 pub const RELEASES_ROW: usize = 24;
 
 fn releases(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
+    let compact = grid.width < COMPACT_BELOW;
     let per = grid.cards_per_line();
     let all = &state.home.new_releases;
     let albums: &[StreamAlbumCard] = &all[..all.len().min(RELEASES_ROW)];
-    let w = grid.tile(per);
+    let w = if compact { compact_mix_w(phone_page_w(ui, grid)) } else { grid.tile(per) };
     let card_h = w + cards::ALBUM_TEXT_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + card_h), Sense::hover());
     let mut nav = None;
@@ -1449,11 +1745,11 @@ fn releases(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, ou
         if section_header(ui, grid, rect, i18n::home_recs().new_releases, Some((i18n::home_recs().see_all, Some(Icon::ArrowForward)))) {
             nav = Some(Route::NewReleases);
         }
-        let at = row::Row { name: "releases", top: rect.top() + HEADER_H + HEADER_GAP, card_h, arrows_at: w / 2.0, per, n: albums.len(), live, bleed: 0.0 };
         let keys = albums.iter().map(|a| refresh::key((&a.remote, &a.title, &a.cover_url))).collect();
         let changes = refresh::track(ui.ctx(), Id::new(("home-row", "releases")), live, keys, || albums.to_vec());
-        row::show(ui, grid, at, |ui, i, cell| {
-            changes.card(ui, i, cell, refresh::place(cell, grid.left, w + GUTTER), |ui, old: Option<&StreamAlbumCard>| {
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_rel = |ui: &mut Ui, i: usize, cell: Rect, place: usize| {
+            changes.card(ui, i, cell, place, |ui, old: Option<&StreamAlbumCard>| {
                 let a = old.unwrap_or(&albums[i]);
                 let (artist, tail) = release_line(a);
                 let o = cards::album(ui, cell, &a.title, &artist, &tail, a.cover_url.clone(), ("release", i));
@@ -1467,7 +1763,17 @@ fn releases(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, ou
                 }
                 nav = super::streams::album_menus(&o.response, o.more.as_ref(), a, &state.downloads.wishlist, out).or(nav.take());
             });
-        });
+        };
+        if compact {
+            compact_row(ui, grid, top, "releases", w, card_h, COMPACT_MIX_GAP, albums.len(), 8, live, |ui, i, cell| {
+                draw_rel(ui, i, cell, i);
+            });
+        } else {
+            let at = row::Row { name: "releases", top, card_h, arrows_at: w / 2.0, per, n: albums.len(), live, bleed: 0.0 };
+            row::show(ui, grid, at, |ui, i, cell| {
+                draw_rel(ui, i, cell, refresh::place(cell, grid.left, w + GUTTER));
+            });
+        }
     });
     nav
 }
@@ -1503,6 +1809,233 @@ pub fn new_releases(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: 
         ui.add_space(widgets::SECTION_GAP);
         nav
     })
+}
+
+// ---- Endless feed shelves.
+
+fn feed_shelf(
+    ui: &mut Ui,
+    grid: Grid,
+    n: usize,
+    live: bool,
+    shelf: &HomeShelf,
+    state: &ViewState,
+    pages: &mut PageState,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    match &shelf.kind {
+        HomeShelfKind::Tracks(rows) => feed_tracks_shelf(ui, grid, n, live, &shelf.id, &shelf.title, rows, state, pages, out),
+        HomeShelfKind::Albums(albums) => feed_albums_shelf(ui, grid, n, live, &shelf.id, &shelf.title, albums, out),
+        HomeShelfKind::Artists(artists) => feed_artists_shelf(ui, grid, n, live, &shelf.id, &shelf.title, artists, out),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_tracks_shelf(
+    ui: &mut Ui,
+    grid: Grid,
+    n: usize,
+    live: bool,
+    shelf_id: &str,
+    title: &str,
+    rows: &[TrackRow],
+    state: &ViewState,
+    pages: &mut PageState,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    if rows.is_empty() {
+        return None;
+    }
+    let compact = grid.width < COMPACT_BELOW;
+    let per_col = if compact { COMPACT_SONG_LINES } else { SONG_LINES };
+    let columns = rows.len().div_ceil(per_col);
+    let tall = rows.len().min(per_col);
+    let body = tall as f32 * ROW_H;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
+    let mut nav = None;
+    entering(ui, rect, n, shelf_id, |ui| {
+        if section_header(ui, grid, rect, title, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
+            out.push(Command::PlayAll {
+                tracks: rows.iter().map(|t| t.id).collect(),
+                context: title.into(),
+            });
+        }
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_col = |ui: &mut Ui, column: usize, cell: Rect| {
+            for k in 0..per_col {
+                let i = column * per_col + k;
+                let Some(t) = rows.get(i) else { break };
+                let playing = state.player.current.as_ref().is_some_and(|c| c.id == t.id);
+                let (line, links, routes) = again_line(t);
+                let o = cards::song_row_linked(
+                    ui,
+                    song_cell(cell, k),
+                    &t.title,
+                    &line,
+                    &links,
+                    t.cover.as_ref().map(|c| c.uri()),
+                    playing,
+                    None,
+                    (shelf_id, i),
+                );
+                if let Some(r) = o.link.and_then(|idx| routes.get(idx).cloned()) {
+                    nav = Some(r);
+                }
+                if o.clicked {
+                    out.push(Command::PlayTracks {
+                        tracks: rows.iter().map(|r| r.id).collect(),
+                        start: i,
+                        context: title.into(),
+                    });
+                }
+                nav = pages.track_context_menu(&o.response, t, state, out).or(nav.take());
+            }
+        };
+        if compact {
+            let col_w = compact_wide_w(grid.width, columns);
+            compact_row(ui, grid, top, shelf_id, col_w, body, COMPACT_WIDE_GAP, columns, 3, live, |ui, column, cell| {
+                draw_col(ui, column, cell);
+            });
+        } else {
+            let per = grid.rows_per_line();
+            let at = row::Row {
+                name: shelf_id,
+                top,
+                card_h: body,
+                arrows_at: body / 2.0,
+                per,
+                n: columns,
+                live,
+                bleed: 8.0,
+            };
+            row::show(ui, grid, at, |ui, column, cell| {
+                draw_col(ui, column, cell);
+            });
+        }
+    });
+    nav
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_albums_shelf(
+    ui: &mut Ui,
+    grid: Grid,
+    n: usize,
+    live: bool,
+    shelf_id: &str,
+    title: &str,
+    albums: &[ReleaseCard],
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    if albums.is_empty() {
+        return None;
+    }
+    let compact = grid.width < COMPACT_BELOW;
+    let per = grid.cards_per_line();
+    let w = if compact { compact_mix_w(phone_page_w(ui, grid)) } else { grid.tile(per) };
+    let card_h = w + cards::ALBUM_TEXT_H;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + card_h), Sense::hover());
+    let mut nav = None;
+    entering(ui, rect, n, shelf_id, |ui| {
+        section_header(ui, grid, rect, title, None);
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_album = |ui: &mut Ui, i: usize, cell: Rect| {
+            let c = &albums[i];
+            let tail = c.year.map(|y| y.to_string()).unwrap_or_default();
+            let o = cards::album(
+                ui,
+                cell,
+                &c.title,
+                &c.artist,
+                &tail,
+                c.cover.as_ref().map(|cv| cv.uri()),
+                (shelf_id, i),
+            );
+            if o.play {
+                out.push(Command::PlayRelease { id: c.id, start: None, shuffle: false });
+            } else if o.clicked {
+                nav = Some(Route::Release(c.id));
+            }
+            nav = widgets::release_menus(&o.response, o.more.as_ref(), c, out).or(nav.take());
+        };
+        if compact {
+            compact_row(ui, grid, top, shelf_id, w, card_h, COMPACT_MIX_GAP, albums.len(), 8, live, |ui, i, cell| {
+                draw_album(ui, i, cell);
+            });
+        } else {
+            let at = row::Row {
+                name: shelf_id,
+                top,
+                card_h,
+                arrows_at: w / 2.0,
+                per,
+                n: albums.len(),
+                live,
+                bleed: 0.0,
+            };
+            row::show(ui, grid, at, |ui, i, cell| {
+                draw_album(ui, i, cell);
+            });
+        }
+    });
+    nav
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feed_artists_shelf(
+    ui: &mut Ui,
+    grid: Grid,
+    n: usize,
+    live: bool,
+    shelf_id: &str,
+    title: &str,
+    artists: &[ArtistCard],
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    if artists.is_empty() {
+        return None;
+    }
+    let compact = grid.width < COMPACT_BELOW;
+    let per = grid.cards_per_line();
+    let w = if compact { compact_mix_w(phone_page_w(ui, grid)) } else { grid.tile(per) };
+    let card_h = w + cards::ALBUM_TEXT_H;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + card_h), Sense::hover());
+    let mut nav = None;
+    entering(ui, rect, n, shelf_id, |ui| {
+        section_header(ui, grid, rect, title, None);
+        let top = rect.top() + HEADER_H + HEADER_GAP;
+        let mut draw_artist = |ui: &mut Ui, i: usize, cell: Rect| {
+            let a = &artists[i];
+            let sub = widgets::artist_caption(a);
+            let sub = if sub.is_empty() { widgets::artist_kind(a) } else { sub };
+            let o = cards::artist(ui, cell, a, &sub, (shelf_id, i));
+            if o.play {
+                out.push(Command::PlayArtist { id: a.id, shuffle: false });
+            } else if o.clicked {
+                nav = Some(Route::Artist(a.id));
+            }
+        };
+        if compact {
+            compact_row(ui, grid, top, shelf_id, w, card_h, COMPACT_MIX_GAP, artists.len(), 8, live, |ui, i, cell| {
+                draw_artist(ui, i, cell);
+            });
+        } else {
+            let at = row::Row {
+                name: shelf_id,
+                top,
+                card_h,
+                arrows_at: w / 2.0,
+                per,
+                n: artists.len(),
+                live,
+                bleed: 0.0,
+            };
+            row::show(ui, grid, at, |ui, i, cell| {
+                draw_artist(ui, i, cell);
+            });
+        }
+    });
+    nav
 }
 
 // ---- Empty.

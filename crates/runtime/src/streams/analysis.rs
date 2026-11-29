@@ -57,13 +57,13 @@
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use nikgob_core::model::{AnalysisSource, SourceId, SourceKind, TrackId};
-use nikgob_core::streaming::{AudioStream, Service, StreamError, StreamService};
+use nikgob_core::streaming::{AudioStream, Service, StreamError, StreamInterrupter, StreamService};
 use nikgob_library::{Library, now_ms};
 use nikgob_recs::{ANALYZED_WITH, EMBEDDED_WITH, SKETCHED_WITH, SoundModel};
 
@@ -104,8 +104,46 @@ const FREE_DAY_KEY: &str = "stream_analysis.free_day";
 /// Songs looked for on Deezer remembered in a run at most (then all are
 /// forgotten and may be looked for again).
 const FREE_TRIED_MAX: usize = 4096;
+/// Maximum entries kept in each per-session deduplication set (`played`,
+/// `skip`, `previewed`).
+const SESSION_SET_MAX: usize = 4096;
 /// The next step after a song Deezer has no preview of.
 const FREE_MISS_GAP: Duration = Duration::from_secs(3);
+
+type ActiveInterrupt = Arc<Mutex<Option<(Origin, StreamInterrupter)>>>;
+
+fn bounded_insert(set: &mut HashSet<TrackId>, id: TrackId, cap: usize) {
+    if set.len() >= cap && !set.contains(&id) {
+        set.clear();
+    }
+    set.insert(id);
+}
+
+struct FlagGuard(Arc<AtomicBool>);
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct InterruptGuard {
+    slot: ActiveInterrupt,
+}
+
+impl InterruptGuard {
+    fn attach(slot: &ActiveInterrupt, origin: Origin, intr: Option<StreamInterrupter>) -> Option<Self> {
+        let intr = intr?;
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((origin, intr));
+        Some(Self { slot: Arc::clone(slot) })
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
 
 /// Where the audio of a job comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +177,7 @@ pub(crate) enum Outcome {
 pub(crate) struct Done {
     track: TrackId,
     origin: Origin,
+    generation: u64,
     outcome: Outcome,
 }
 
@@ -146,6 +185,7 @@ struct Job {
     track: TrackId,
     video: String,
     origin: Origin,
+    generation: u64,
     /// YouTube Music, for a job of its audio.
     youtube: Option<Arc<dyn StreamService>>,
     /// The audio already at hand (a free preview) and its container.
@@ -173,6 +213,15 @@ pub(crate) struct StreamAnalysis {
     jobs: Option<Sender<Job>>,
     /// The switch is off or the app is closing: the thread drops its job.
     off: Arc<AtomicBool>,
+    /// Bumped on toggle-off / shutdown so queued or unwinding jobs from before
+    /// the toggle are dropped even if toggled right back on.
+    generation: Arc<AtomicU64>,
+    /// True while a background analysis thread is alive (prevents overlapping threads).
+    thread_running: Arc<AtomicBool>,
+    /// True while the analysis thread is actively running a job.
+    in_flight: Arc<AtomicBool>,
+    /// Interrupter of the currently reading `AudioStream`, if any.
+    active_interrupt: ActiveInterrupt,
     /// The background track in work, and what it waits for.
     busy: Option<(TrackId, Step)>,
     /// Played tracks handed to the thread.
@@ -211,31 +260,82 @@ pub(crate) struct StreamAnalysis {
 impl StreamAnalysis {
     /// Stops the job in flight; nothing more is analysed.
     pub(crate) fn shutdown(&mut self) {
-        self.off.store(true, Ordering::Relaxed);
+        self.off.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.interrupt_active(false);
         self.jobs = None;
+    }
+
+    /// Wakes a blocked `AudioStream::read` on the analysis thread immediately.
+    /// When `background_only` is true, cached `Origin::Played` reads are left alone.
+    fn interrupt_active(&self, background_only: bool) {
+        let intr = {
+            let slot = self
+                .active_interrupt
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match slot.as_ref() {
+                Some((origin, intr)) if !background_only || *origin != Origin::Played => {
+                    Some(Arc::clone(intr))
+                }
+                _ => None,
+            }
+        };
+        if let Some(intr) = intr {
+            intr(true);
+        }
     }
 }
 
 /// The analysis thread: one job at a time, until the worker goes, paced
 /// by [`crate::quiet`] (none of its jobs is one the user waits for).
-fn run(jobs: Receiver<Job>, lib: Library, index: SoundIndex, tx: Sender<Internal>, off: Arc<AtomicBool>) {
+#[allow(clippy::too_many_arguments)]
+fn run(
+    jobs: Receiver<Job>,
+    lib: Library,
+    index: SoundIndex,
+    tx: Sender<Internal>,
+    off: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    thread_running: Arc<AtomicBool>,
+    in_flight: Arc<AtomicBool>,
+    active_interrupt: ActiveInterrupt,
+) {
+    let _alive = FlagGuard(thread_running);
     lower_priority();
     let mut pacer = Pacer::heavy(&off, "stream analysis");
-    for job in &jobs {
-        // While a game runs the job waits; switched off, it stops at once.
-        pacer.begin();
-        let started = Instant::now();
-        let mut job = job;
-        let outcome = work(&mut job, &lib, &index, &off, &mut pacer);
-        log::debug!(
-            "stream analysis: {} ({:?}) {outcome:?} in {:?}",
-            job.video,
-            job.origin,
-            started.elapsed()
-        );
+    for mut job in &jobs {
+        if off.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire) {
+            let done = Done {
+                track: job.track,
+                origin: job.origin,
+                generation: job.generation,
+                outcome: Outcome::Stopped,
+            };
+            if tx.send(Internal::Stream(Msg::Analysed(done))).is_err() {
+                break;
+            }
+            continue;
+        }
+        in_flight.store(true, Ordering::Release);
+        let outcome = {
+            let _busy = FlagGuard(Arc::clone(&in_flight));
+            // While a game runs the job waits; switched off, it stops at once.
+            pacer.begin();
+            let started = Instant::now();
+            let outcome = work(&mut job, &lib, &index, &off, &generation, &active_interrupt, &mut pacer);
+            log::debug!(
+                "stream analysis: {} ({:?}) {outcome:?} in {:?}",
+                job.video,
+                job.origin,
+                started.elapsed()
+            );
+            outcome
+        };
         let done = Done {
             track: job.track,
             origin: job.origin,
+            generation: job.generation,
             outcome,
         };
         if tx.send(Internal::Stream(Msg::Analysed(done))).is_err() {
@@ -249,17 +349,28 @@ fn run(jobs: Receiver<Job>, lib: Library, index: SoundIndex, tx: Sender<Internal
     }
 }
 
-fn work(job: &mut Job, lib: &Library, index: &SoundIndex, off: &AtomicBool, pacer: &mut Pacer<'_>) -> Outcome {
-    if off.load(Ordering::Relaxed) {
+fn work(
+    job: &mut Job,
+    lib: &Library,
+    index: &SoundIndex,
+    off: &AtomicBool,
+    generation: &AtomicU64,
+    active_interrupt: &ActiveInterrupt,
+    pacer: &mut Pacer<'_>,
+) -> Outcome {
+    if off.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire) {
         return Outcome::Stopped;
     }
     let (bytes, ext) = match job.bytes.take() {
         Some(b) => b,
-        None => match youtube_bytes(job, off) {
+        None => match youtube_bytes(job, off, generation, active_interrupt) {
             Ok(b) => b,
             Err(o) => return o,
         },
     };
+    if off.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire) {
+        return Outcome::Stopped;
+    }
     let ext = ext.as_str();
     let model = job.model.as_deref().filter(|m| m.ready() && !m.resting()).map(|m| m as &dyn SoundModel);
     let want = Want { bliss: true, model };
@@ -292,13 +403,18 @@ fn work(job: &mut Job, lib: &Library, index: &SoundIndex, off: &AtomicBool, pace
 /// The audio of a YouTube Music job and its container: the disk cache,
 /// else a download (none for a played track), never while the listener's
 /// YouTube Music plays.
-fn youtube_bytes(job: &Job, off: &AtomicBool) -> Result<(Vec<u8>, String), Outcome> {
+fn youtube_bytes(
+    job: &Job,
+    off: &AtomicBool,
+    generation: &AtomicU64,
+    active_interrupt: &ActiveInterrupt,
+) -> Result<(Vec<u8>, String), Outcome> {
     let Some(youtube) = job.youtube.as_ref() else { return Err(Outcome::Failed("no audio".into())) };
     let audio = match (youtube.cached_audio(&job.video), job.origin) {
         (Some(a), _) => a,
         (None, Origin::Played) => return Err(Outcome::NotCached),
         // The listener's YouTube Music came meanwhile: later.
-        (None, Origin::Background | Origin::Preview) if job.listening.load(Ordering::Relaxed) => {
+        (None, Origin::Background | Origin::Preview) if job.listening.load(Ordering::Acquire) => {
             return Err(Outcome::Transient("YouTube Music plays".into()));
         }
         (None, Origin::Background | Origin::Preview) => match youtube.open_audio(&job.video) {
@@ -306,13 +422,20 @@ fn youtube_bytes(job: &Job, off: &AtomicBool) -> Result<(Vec<u8>, String), Outco
             Err(e) => return Err(stream_outcome(e)),
         },
     };
+    if off.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire) {
+        return Err(Outcome::Stopped);
+    }
     // Opening asked nothing yet (the first read does): one more look.
-    if job.origin != Origin::Played && job.listening.load(Ordering::Relaxed) {
+    let listening = (job.origin != Origin::Played).then_some(job.listening.as_ref());
+    if listening.is_some_and(|l| l.load(Ordering::Acquire)) {
         return Err(Outcome::Transient("YouTube Music plays".into()));
     }
     let ext = audio.format_hint().to_owned();
     let max = if job.origin == Origin::Preview { PREVIEW_BYTES } else { MAX_BYTES };
-    Ok((read_all(audio, max, off)?, ext))
+    Ok((
+        read_all(audio, max, job.origin, off, job.generation, generation, listening, active_interrupt)?,
+        ext,
+    ))
 }
 
 /// Drops from `wanted` what needs no preview any more: a song heard already
@@ -344,19 +467,41 @@ fn ext_of(url: &str) -> String {
 }
 
 /// The whole stream (up to `max` bytes) in memory.
-fn read_all(mut audio: Box<dyn AudioStream>, max: usize, off: &AtomicBool) -> Result<Vec<u8>, Outcome> {
+#[allow(clippy::too_many_arguments)]
+fn read_all(
+    mut audio: Box<dyn AudioStream>,
+    max: usize,
+    origin: Origin,
+    off: &AtomicBool,
+    job_generation: u64,
+    generation: &AtomicU64,
+    listening: Option<&AtomicBool>,
+    active_interrupt: &ActiveInterrupt,
+) -> Result<Vec<u8>, Outcome> {
+    let _guard = InterruptGuard::attach(active_interrupt, origin, audio.interrupter());
+    let stopped = || off.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != job_generation;
     let mut bytes = Vec::with_capacity(audio.byte_len().map_or(4 << 20, |n| n as usize).min(max));
     let mut buf = vec![0u8; CHUNK];
     while bytes.len() < max {
-        if off.load(Ordering::Relaxed) {
+        if stopped() {
             return Err(Outcome::Stopped);
         }
-        match audio.read(&mut buf) {
+        if listening.is_some_and(|l| l.load(Ordering::Acquire)) {
+            return Err(Outcome::Transient("YouTube Music plays".into()));
+        }
+        let want = buf.len().min(max - bytes.len());
+        match audio.read(&mut buf[..want]) {
             Ok(0) => break,
             Ok(n) => bytes.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             // A service error comes through the reader as its source.
             Err(e) => {
+                if stopped() {
+                    return Err(Outcome::Stopped);
+                }
+                if listening.is_some_and(|l| l.load(Ordering::Acquire)) {
+                    return Err(Outcome::Transient("YouTube Music plays".into()));
+                }
                 return Err(match e.get_ref().and_then(|x| x.downcast_ref::<StreamError>()) {
                     Some(se) => stream_outcome(se.clone()),
                     None => Outcome::Transient(e.to_string()),
@@ -399,16 +544,41 @@ impl Worker {
         let hears = if job.origin == Origin::Preview { neural.previews } else { neural.library };
         job.model = if hears { self.analysis.effnet() } else { None };
         let a = &mut self.streaming.analysis;
+        job.generation = a.generation.load(Ordering::Acquire);
         if a.jobs.is_none() {
+            if a.thread_running.swap(true, Ordering::AcqRel) {
+                return false;
+            }
             let (tx, rx) = crossbeam_channel::unbounded();
-            let (lib, index, internal, off) =
-                (self.lib.clone(), self.analysis.index().clone(), self.streaming.internal.clone(), a.off.clone());
+            let (lib, index, internal, off, generation, thread_running, in_flight, active_interrupt) = (
+                self.lib.clone(),
+                self.analysis.index().clone(),
+                self.streaming.internal.clone(),
+                a.off.clone(),
+                a.generation.clone(),
+                a.thread_running.clone(),
+                a.in_flight.clone(),
+                a.active_interrupt.clone(),
+            );
             let spawned = std::thread::Builder::new()
                 .name("nikgob-stream-analysis".into())
-                .spawn(move || run(rx, lib, index, internal, off));
+                .spawn(move || {
+                    run(
+                        rx,
+                        lib,
+                        index,
+                        internal,
+                        off,
+                        generation,
+                        thread_running,
+                        in_flight,
+                        active_interrupt,
+                    );
+                });
             match spawned {
                 Ok(_) => a.jobs = Some(tx),
                 Err(e) => {
+                    a.thread_running.store(false, Ordering::Release);
                     log::warn!("stream analysis: cannot start: {e}");
                     return false;
                 }
@@ -544,13 +714,14 @@ impl Worker {
             track,
             video: src.locator,
             origin: Origin::Played,
+            generation: 0,
             youtube: Some(youtube),
             bytes: None,
             listening: self.streaming.held.listening.clone(),
             model: None,
         };
         if self.analysis_job(job) {
-            self.streaming.analysis.played.insert(track);
+            bounded_insert(&mut self.streaming.analysis.played, track, SESSION_SET_MAX);
         }
     }
 
@@ -566,9 +737,11 @@ impl Worker {
     /// once, on starts the queue.
     pub(crate) fn stream_analysis_pref(&mut self, on: bool) {
         let a = &mut self.streaming.analysis;
-        a.off.store(!on, Ordering::Relaxed);
+        a.off.store(!on, Ordering::Release);
         a.idle_until = None;
         if !on {
+            a.generation.fetch_add(1, Ordering::AcqRel);
+            a.interrupt_active(false);
             a.busy = None;
             return;
         }
@@ -582,7 +755,9 @@ impl Worker {
             self.publish_analysis_counts();
         }
         // (Kept for the analysis thread too.)
-        self.youtube_listened();
+        if self.youtube_listened() {
+            self.streaming.analysis.interrupt_active(true);
+        }
         self.stream_analysis_step();
     }
 
@@ -685,6 +860,7 @@ impl Worker {
         let now = Instant::now();
         let a = &self.streaming.analysis;
         if a.busy.is_some()
+            || a.in_flight.load(Ordering::Acquire)
             || a.next_at.is_some_and(|t| now < t)
             || a.idle_until.is_some_and(|t| now < t)
             || !self.stream_analysis_on()
@@ -749,7 +925,7 @@ impl Worker {
         // The tracks set aside stay at the head of the queue: read past them,
         // or they fill every batch and the rest is never reached.
         let mut limit = BATCH;
-        loop {
+        'scan: loop {
             // The analyses first, then the sketches of streams analysed
             // before sketches were (the same downloads, gates and limits).
             let queue = self.lib.streams_needing_analysis(ANALYZED_WITH, retry_before, limit).and_then(|mut t| {
@@ -785,7 +961,10 @@ impl Worker {
                     // Looked up lately without a hit (its miss is marked when
                     // the lookup answers), or YouTube cannot be asked.
                     None => {
-                        self.streaming.analysis.skip.insert(t.track_id);
+                        if self.streaming.analysis.skip.len() >= SESSION_SET_MAX {
+                            break 'scan;
+                        }
+                        bounded_insert(&mut self.streaming.analysis.skip, t.track_id, SESSION_SET_MAX);
                     }
                 }
             }
@@ -842,11 +1021,12 @@ impl Worker {
         let Some((track, video)) = wanted.or_else(|| self.discovery_preview_next(&tried, true, only.as_ref()).map(|(t, s)| (t, s.id.id))) else { return false };
         let Some(youtube) = self.service(Service::Youtube) else { return false };
         log::info!("stream analysis: a preview of new music {track} from YouTube {video}");
-        self.streaming.analysis.previewed.insert(track);
+        bounded_insert(&mut self.streaming.analysis.previewed, track, SESSION_SET_MAX);
         let job = Job {
             track,
             video,
             origin: Origin::Preview,
+            generation: 0,
             youtube: Some(youtube),
             bytes: None,
             listening: self.streaming.held.listening.clone(),
@@ -915,7 +1095,7 @@ impl Worker {
             return false;
         };
         let Some(row) = self.lib.get_track_row(track).ok().flatten() else {
-            self.streaming.analysis.free_tried.insert(track);
+            bounded_insert(&mut self.streaming.analysis.free_tried, track, FREE_TRIED_MAX);
             return false;
         };
         let duration = self.lib.get_track(track).ok().flatten().and_then(|t| t.duration_ms).map(|ms| Duration::from_millis(u64::from(ms)));
@@ -925,7 +1105,7 @@ impl Worker {
         // public lookup, no login).
         let isrc = self.lib.get_track(track).ok().flatten().and_then(|t| t.isrc).or_else(|| refs.iter().find_map(|r| r.isrc.clone()));
         let (artist, title) = (row.artist.clone(), row.title.clone());
-        self.streaming.analysis.free_tried.insert(track);
+        bounded_insert(&mut self.streaming.analysis.free_tried, track, FREE_TRIED_MAX);
         self.streaming.analysis.busy = Some((track, Step::Free));
         self.count_free();
         log::info!("stream analysis: looking for a free preview of new music {track}");
@@ -974,6 +1154,7 @@ impl Worker {
             track,
             video: format!("deezer-preview:{track}"),
             origin: Origin::Preview,
+            generation: 0,
             youtube: None,
             bytes: Some(bytes),
             listening: self.streaming.held.listening.clone(),
@@ -992,6 +1173,7 @@ impl Worker {
             track,
             video,
             origin: Origin::Background,
+            generation: 0,
             youtube: Some(youtube),
             bytes: None,
             listening: self.streaming.held.listening.clone(),
@@ -1050,7 +1232,8 @@ impl Worker {
         if d.origin == Origin::Played {
             a.played.remove(&d.track);
         }
-        let mine = d.origin != Origin::Played && a.busy.is_some_and(|(t, _)| t == d.track);
+        let stale = d.generation != a.generation.load(Ordering::Acquire);
+        let mine = !stale && d.origin != Origin::Played && a.busy.is_some_and(|(t, _)| t == d.track);
         if mine {
             a.busy = None;
         }
@@ -1069,8 +1252,12 @@ impl Worker {
                     self.analysis_after(gap);
                 }
             }
-            Outcome::NotCached
- | Outcome::Stopped => {}
+            Outcome::NotCached => {}
+            Outcome::Stopped => {
+                if stale && self.stream_analysis_on() {
+                    self.stream_analysis_step();
+                }
+            }
             Outcome::RateLimited(retry_after) => {
                 if mine {
                     self.analysis_limited(retry_after);
@@ -1128,5 +1315,105 @@ mod tests {
         let heard: HashSet<TrackId> = wanted.iter().map(|w| w.0).collect();
         prune_wanted(&mut wanted, |t| heard.contains(&t), &HashSet::new(), true);
         assert!(wanted.is_empty());
+    }
+
+    struct BlockingStream {
+        interrupted: Arc<AtomicBool>,
+        entered: Arc<AtomicBool>,
+    }
+
+    impl Read for BlockingStream {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            self.entered.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.interrupted.load(Ordering::Acquire) {
+                assert!(Instant::now() < deadline, "blocking stream was not interrupted");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::io::Error::new(ErrorKind::WouldBlock, "interrupted"))
+        }
+    }
+
+    impl std::io::Seek for BlockingStream {
+        fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    impl AudioStream for BlockingStream {
+        fn byte_len(&self) -> Option<u64> {
+            None
+        }
+
+        fn format_hint(&self) -> &'static str {
+            "webm"
+        }
+
+        fn interrupter(&self) -> Option<StreamInterrupter> {
+            let flag = Arc::clone(&self.interrupted);
+            Some(Arc::new(move |stop| flag.store(stop, Ordering::Release)))
+        }
+    }
+
+    #[test]
+    fn read_all_interrupter_wakes_on_playback_and_toggle_off() {
+        let mut analysis = StreamAnalysis::default();
+        let entered = Arc::new(AtomicBool::new(false));
+        let listening = Arc::new(AtomicBool::new(false));
+        let stream = Box::new(BlockingStream {
+            interrupted: Arc::new(AtomicBool::new(false)),
+            entered: Arc::clone(&entered),
+        });
+        let off = Arc::clone(&analysis.off);
+        let gen_arc = Arc::clone(&analysis.generation);
+        let intr_slot = Arc::clone(&analysis.active_interrupt);
+        let listen_bg = Arc::clone(&listening);
+
+        let handle = std::thread::spawn(move || {
+            read_all(stream, 1024, Origin::Background, &off, 0, &gen_arc, Some(&listen_bg), &intr_slot)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "reader thread did not enter read()");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        listening.store(true, Ordering::Release);
+        analysis.interrupt_active(true);
+        let out = handle.join().unwrap();
+        assert!(matches!(out, Err(Outcome::Transient(ref msg)) if msg == "YouTube Music plays"), "{out:?}");
+
+        // Toggle-off / shutdown interrupts any stream and maps to Outcome::Stopped.
+        let entered = Arc::new(AtomicBool::new(false));
+        let stream = Box::new(BlockingStream {
+            interrupted: Arc::new(AtomicBool::new(false)),
+            entered: Arc::clone(&entered),
+        });
+        let off = Arc::clone(&analysis.off);
+        let gen_arc = Arc::clone(&analysis.generation);
+        let intr_slot = Arc::clone(&analysis.active_interrupt);
+        let handle = std::thread::spawn(move || {
+            read_all(stream, 1024, Origin::Played, &off, 0, &gen_arc, None, &intr_slot)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "reader thread did not enter read()");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // `background_only = true` leaves `Origin::Played` alone; `shutdown()` interrupts it.
+        analysis.interrupt_active(true);
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(!handle.is_finished(), "background-only interrupt must not stop Origin::Played");
+        analysis.shutdown();
+        let out = handle.join().unwrap();
+        assert!(matches!(out, Err(Outcome::Stopped)), "{out:?}");
+    }
+
+    #[test]
+    fn bounded_insert_keeps_session_sets_within_cap() {
+        let mut set = HashSet::new();
+        for _ in 0..(SESSION_SET_MAX + 32) {
+            bounded_insert(&mut set, TrackId::new(), SESSION_SET_MAX);
+            assert!(set.len() <= SESSION_SET_MAX);
+        }
     }
 }

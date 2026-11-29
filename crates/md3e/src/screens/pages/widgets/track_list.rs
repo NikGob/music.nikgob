@@ -108,7 +108,9 @@ pub fn track_list_ext(
     let s = Theme::get(ui.ctx()).scheme;
     let mut nav = None;
     let two_line = lead == Lead::Cover || is_compilation(tracks);
-    let (mut dragging, mut dropped) = (None, None);
+    let (mut dragging, mut dropped, mut dragging_line) = (None, None, None);
+    let drag_key = ui.id().with(("track-list-drag", id));
+    let pinned = if opts.reorder { ui.ctx().data(|d| d.get_temp::<usize>(drag_key)) } else { None };
     let every: Vec<ReleaseLine>;
     let lines = match opts.lines {
         Some(l) => l,
@@ -144,6 +146,10 @@ pub fn track_list_ext(
             *nav = Some(r);
         }
         if let Some(h) = &o.handle {
+            if h.dragged() || h.is_pointer_button_down_on() {
+                crate::set_control_drag(ui.ctx());
+                dragging_line = Some(j);
+            }
             if h.dragged() {
                 dragging = Some(i);
             }
@@ -223,10 +229,18 @@ pub fn track_list_ext(
         rects
     } else {
         let row_h = if two_line { crate::components::list::TWO_LINE } else { crate::components::list::ONE_LINE };
-        virtual_rows(ui, (id, "rows"), lines.len(), row_h, |ui, j| {
+        virtual_rows_pinned(ui, (id, "rows"), lines.len(), row_h, pinned, |ui, j| {
             row(ui, j, &mut nav);
         })
     };
+    if opts.reorder {
+        ui.ctx().data_mut(|d| match dragging_line {
+            Some(j) => {
+                d.insert_temp(drag_key, j);
+            }
+            None => d.remove::<usize>(drag_key),
+        });
+    }
     if let Some((id, on)) = versions_toggle {
         out.push(Command::AlbumVersions { id, on });
     }
@@ -432,6 +446,8 @@ fn track_row(
     }
     let o = item.show(ui);
     if is_cur {
+        let theme = Theme::get(ui.ctx());
+        let rt = crate::glass::surface::row(&theme, false);
         let (center, backdrop) = match lead {
             Lead::Number => (pos2(o.rect.left() + 16.0 + 14.0, o.rect.center().y), None),
             Lead::Cover => {
@@ -440,9 +456,15 @@ fn track_row(
             }
         };
         if let Some(b) = backdrop {
-            paint::container(ui.painter(), b, Radii::all(shape::SMALL), s.secondary_container.gamma_multiply(0.85), Stroke::NONE);
+            let fill = rt.map_or(s.secondary_container.gamma_multiply(0.85), |r| r.cover_scrim);
+            paint::container(ui.painter(), b, Radii::all(shape::SMALL), fill, Stroke::NONE);
         }
-        Equalizer::new(("eq", id, i), s.on_secondary_container)
+        let eq_color = match (lead, rt) {
+            (Lead::Cover, Some(_)) => Color32::WHITE,
+            (_, Some(r)) => r.active_fg,
+            (_, None) => s.on_secondary_container,
+        };
+        Equalizer::new(("eq", id, i), eq_color)
             .playing(playing)
             .paint_at(ui, Rect::from_center_size(center, vec2(24.0, 24.0)));
     }
@@ -588,7 +610,8 @@ fn reorder(
     out: &mut Vec<Command>,
 ) {
     let ctx = ui.ctx();
-    let s = Theme::get(ctx).scheme;
+    let theme = Theme::get(ctx);
+    let s = theme.scheme;
     let Some(pointer) = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())) else {
         return;
     };
@@ -596,6 +619,7 @@ fn reorder(
     let slot = rows.iter().take_while(|r| r.center().y < pointer.y).count();
     let to = if slot > from { slot - 1 } else { slot }.min(tracks.len().saturating_sub(1));
     if live {
+        crate::set_control_drag(ctx);
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
         if to != from {
             let y = match slot {
@@ -606,7 +630,8 @@ fn reorder(
                 pos2(rows[0].left() + 16.0, y - 1.5),
                 pos2(rows[0].right() - 16.0, y + 1.5),
             );
-            paint::container(ui.painter(), line, Radii::all(1.5), s.primary, Stroke::NONE);
+            let line_col = crate::glass::surface::row(&theme, false).map_or(s.primary, |r| r.active_fg);
+            paint::container(ui.painter(), line, Radii::all(1.5), line_col, Stroke::NONE);
         }
         // Scroll while dragging near the edges of the viewport.
         let clip = ui.clip_rect();

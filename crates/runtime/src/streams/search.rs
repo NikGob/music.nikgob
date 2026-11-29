@@ -54,8 +54,8 @@ use crate::Worker;
 
 /// Wait before asking the services, so typing does not fire a request per
 /// key (an older query's task is aborted while it waits). The search bar
-/// already waits ~180 ms before it sends the query: ~350 ms in all.
-const DEBOUNCE: Duration = Duration::from_millis(170);
+/// already waits ~90 ms before it sends the query: ~170 ms in all.
+const DEBOUNCE: Duration = Duration::from_millis(80);
 /// How long a service's answer to a query is reused.
 const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Answers kept (per service and query).
@@ -301,6 +301,15 @@ impl Worker {
             });
             return;
         }
+        if self.effective_offline() {
+            let st = &mut self.streaming.search;
+            st.raw.clear();
+            st.settled = true;
+            st.settling = false;
+            st.started = None;
+            self.rebuild_sections();
+            return;
+        }
         // A Spotify that is not connected is never asked (see
         // `Worker::service`); the UI says so under its chip.
         let mixed = sources.mixed;
@@ -425,6 +434,25 @@ impl Worker {
             if let Ok(r) = &mut result {
                 r.tracks = interleave(std::mem::take(&mut r.tracks), more);
             }
+            // Reverse direction: when the user typed «ё» (e.g. «звёзда») and the
+            // catalogue indexed the song with «е» so no strong track matched,
+            // fall back once to the «е»-folded query.
+            if q.chars().any(|c| matches!(c, 'ё' | 'Ё'))
+                && let Ok(r) = &mut result
+            {
+                let rq = rank::Query::new(&q);
+                let has_good_track = r.tracks.iter().any(|t| {
+                    let names: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+                    rq.track(&t.title, &names, t.album.as_ref().map(|a| a.title.as_str()), t.kind) >= rank::TOP_MIN
+                });
+                if !has_good_track {
+                    let folded = fold_yo(&q);
+                    match svc.search_kind(&folded, SearchKind::Songs).await {
+                        Ok(extra) => r.tracks = interleave(std::mem::take(&mut r.tracks), vec![extra.tracks]),
+                        Err(e) => log::debug!("search #{seq}: {service} «{folded}» failed: {e}"),
+                    }
+                }
+            }
             match &result {
                 Ok(r) => log::debug!(
                     "search #{seq}: {service} answered in {} ms: {} tracks, {} albums, {} artists, {} playlists",
@@ -501,6 +529,9 @@ impl Worker {
     /// A rate-limit pause of `service` ended: it is asked again, if the
     /// query is still the current one.
     pub(crate) fn search_retry(&mut self, seq: u64, service: Service) {
+        if self.effective_offline() {
+            return;
+        }
         let st = &mut self.streaming.search;
         if seq != st.seq {
             return; // a newer query
@@ -932,7 +963,7 @@ impl Worker {
         };
         let gone = st.frozen_top.as_ref().is_some_and(|k| !present(k));
         let first_pick = st.frozen_top.is_none() && st.frozen_tracks.is_empty();
-        if settled && (first_pick || gone) {
+        if settled && (st.frozen_top.is_none() || gone) {
             let t_scores: Vec<f64> = track_order.iter().map(|&i| groups[i].score).collect();
             let a_scores: Vec<f64> = artists.iter().map(|x| x.1).collect();
             let al_scores: Vec<f64> = albums.iter().map(|x| x.1).collect();
@@ -1086,6 +1117,17 @@ impl Worker {
     }
 }
 
+/// Folds Cyrillic «ё»/«Ё» to «е»/«Е» for catalogue fallback queries.
+fn fold_yo(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ё' => 'е',
+            'Ё' => 'Е',
+            other => other,
+        })
+        .collect()
+}
+
 /// The tracks of a query and of its «ё» spellings as one list: taken in
 /// turn (each list's best near the top), each track once.
 fn interleave(first: Vec<StreamTrack>, more: Vec<Vec<StreamTrack>>) -> Vec<StreamTrack> {
@@ -1148,5 +1190,16 @@ mod tests {
         assert!(!SongKey::of_stream(&a).same(&SongKey::of_stream(&live)));
         let other = track(Service::Youtube, "Группа крови", "Ария", 285);
         assert!(!SongKey::of_stream(&a).same(&SongKey::of_stream(&other)));
+    }
+
+    #[test]
+    fn fold_yo_and_interleave_deduplicate_tracks() {
+        assert_eq!(fold_yo("Звёзда и Ёж"), "Звезда и Еж");
+        let a = track(Service::Deezer, "Звезда", "Кино", 200);
+        let b = track(Service::Deezer, "Лёд", "Монеточка", 180);
+        let merged = interleave(vec![a.clone()], vec![vec![a.clone(), b.clone()]]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].title, "Звезда");
+        assert_eq!(merged[1].title, "Лёд");
     }
 }

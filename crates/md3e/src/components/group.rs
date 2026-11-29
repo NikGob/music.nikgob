@@ -181,6 +181,16 @@ impl<'a> ConnectedGroup<'a> {
     }
 
     pub fn show(self, ui: &mut Ui, selected: usize) -> Option<usize> {
+        if crate::glass::on(ui.ctx()) {
+            self.show_glass(ui, selected)
+        } else {
+            self.show_material(ui, selected)
+        }
+    }
+
+    /// The Material 3 connected group: 2 dp gaps, inner corners small, the
+    /// selected member fully round.
+    fn show_material(self, ui: &mut Ui, selected: usize) -> Option<usize> {
         let n = self.labels.len();
         let inner = self.size.connected_inner();
         let pressed_inner = inner * 0.5;
@@ -238,4 +248,143 @@ impl<'a> ConnectedGroup<'a> {
         });
         changed
     }
+
+    /// The glass connected group: a translucent capsule track, and the
+    /// selection carried by a pill that glides between the members on a
+    /// spring (zero GPU glass pass).
+    fn show_glass(self, ui: &mut Ui, selected: usize) -> Option<usize> {
+        let ctx = ui.ctx().clone();
+        let theme = Theme::get(&ctx);
+        let n = self.labels.len();
+        if n == 0 {
+            return None;
+        }
+        // The members' widths, exactly as the widgets take them.
+        let icon_member = self.icons.is_some() || self.glyphs.is_some();
+        let natural = |i: usize| match (icon_member, self.equal_width) {
+            (true, Some(w)) => w,
+            (true, None) => IconButton::new(crate::Icon::GraphicEq).size(self.size).natural_width(),
+            (false, Some(w)) => Button::new(self.labels[i]).size(self.size).natural_width(ui).max(w),
+            (false, None) => Button::new(self.labels[i]).size(self.size).natural_width(ui),
+        };
+        let gap = 2.0;
+        let widths: Vec<f32> = (0..n).map(natural).collect();
+        let row_h = self.size.height();
+        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::hover());
+        let mut rects = Vec::with_capacity(n);
+        let mut x = row.left();
+        for w in &widths {
+            rects.push(egui::Rect::from_min_size(egui::pos2(x, row.top()), egui::vec2(*w, row_h)));
+            x += w + gap;
+        }
+        let track = rects.iter().fold(egui::Rect::NOTHING, |a, b| a.union(*b));
+        let active_rect = track.is_positive().then(|| rects[selected.min(n - 1)]);
+        let Some(tok) = paint_segmented_glass(ui, ui.id().with(self.id), track, active_rect, &theme) else {
+            return None;
+        };
+        // The members: transparent containers, their labels crisp on the
+        // track, the chosen one's carried by the thumb.
+        let mut changed = None;
+        for i in 0..n {
+            let sel = i == selected;
+            let on = self.enabled.is_none_or(|e| e.get(i).copied().unwrap_or(true));
+            let content = if sel { tok.active_fg } else { tok.inactive_fg };
+            let colors = super::button::Colors {
+                container: egui::Color32::TRANSPARENT,
+                content,
+                border: egui::Color32::TRANSPARENT,
+            };
+            let response = if self.icons.is_some() || self.glyphs.is_some() {
+                let icon = self.icons.map_or(crate::Icon::GraphicEq, |icons| icons[i]);
+                let mut b = IconButton::new(icon)
+                    .size(self.size)
+                    .style(super::button::Style::Tonal)
+                    .selected(sel)
+                    .enabled(on)
+                    .tooltip(self.labels[i])
+                    .colors(colors)
+                    .id_salt((self.id, i));
+                if let Some(glyphs) = self.glyphs {
+                    b = b.glyph(glyphs[i]);
+                }
+                if let Some(w) = self.equal_width {
+                    let natural = b.natural_width();
+                    b = b.width_delta(w - natural);
+                }
+                ui.put(rects[i], b)
+            } else {
+                let mut b = Button::new(self.labels[i])
+                    .size(self.size)
+                    .style(super::button::Style::Tonal)
+                    .selected(sel)
+                    .enabled(on)
+                    .colors(colors)
+                    .id_salt((self.id, i));
+                if let Some(w) = self.equal_width {
+                    b = b.min_width(w);
+                }
+                ui.put(rects[i], b)
+            };
+            if on && response.clicked() && (!sel || self.reselect) {
+                changed = Some(i);
+            }
+        }
+        changed
+    }
+}
+
+/// Paints the outer frosted capsule and spring-gliding active thumb for a
+/// segmented control in Sea Glass or Liquid Glass (zero GPU glass pass).
+pub(crate) fn paint_segmented_glass(
+    ui: &egui::Ui,
+    id: egui::Id,
+    group_rect: egui::Rect,
+    active_rect: Option<egui::Rect>,
+    theme: &crate::Theme,
+) -> Option<crate::glass::surface::SegmentedTokens> {
+    let ctx = ui.ctx();
+    let tok = crate::glass::surface::segmented(theme, crate::glass::in_glass(ctx))?;
+    if !group_rect.is_positive() {
+        return Some(tok);
+    }
+    let track_r = group_rect.height() * 0.5;
+    super::paint::container(
+        ui.painter(),
+        group_rect,
+        Radii::all(track_r),
+        tok.track_fill,
+        tok.track_stroke,
+    );
+    if let Some(active) = active_rect.filter(|r| r.is_positive()) {
+        let inset = 2.5_f32.min(active.height() * 0.15).min(active.width() * 0.15);
+        let target = active.shrink(inset);
+        let tid = id.with("thumb");
+        let left = anim::f32(ctx, tid.with("x"), target.left(), theme.motion.default_spatial);
+        let width = anim::f32(ctx, tid.with("w"), target.width(), theme.motion.default_spatial).max(0.0);
+        let height = target.height().max(0.0);
+        let thumb = egui::Rect::from_min_size(
+            egui::pos2(left, group_rect.center().y - height * 0.5),
+            egui::vec2(width, height),
+        );
+        if thumb.is_positive() {
+            if tok.thumb_shadow_alpha > 0.001 {
+                let alpha = (tok.thumb_shadow_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+                let shadow = egui::Shadow {
+                    offset: [0, 1],
+                    blur: 4,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(alpha),
+                };
+                ui.painter().add(shadow.as_shape(thumb, shape::corner(height * 0.5, thumb)));
+            }
+            super::paint::container(
+                ui.painter(),
+                thumb,
+                Radii::all(height * 0.5),
+                tok.thumb_fill,
+                tok.thumb_stroke,
+            );
+        }
+    }
+    Some(tok)
 }

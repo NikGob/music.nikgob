@@ -5,7 +5,7 @@
 //! `surface-container`. The bar is driven by a scroll offset, not a spring,
 //! so it follows the scroll exactly.
 
-use egui::{Color32, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use egui::{Color32, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 
 use super::{
     anim,
@@ -94,6 +94,7 @@ fn paint_bar(
     rect: Rect,
     id: egui::Id,
     fill: Color32,
+    bottom_stroke: Stroke,
     content: &Content<'_>,
     title_style: TypeStyle,
     subtitle_style: TypeStyle,
@@ -101,7 +102,14 @@ fn paint_bar(
     trailing: impl FnOnce(&mut Ui),
 ) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
-    ui.painter().rect_filled(rect, 0.0, fill);
+    if fill.a() > 0 {
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    if !bottom_stroke.is_empty() && bottom_stroke.color.a() > 0 {
+        let y = rect.bottom() - bottom_stroke.width * 0.5;
+        ui.painter()
+            .line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], bottom_stroke);
+    }
 
     // Leading icon.
     let mut leading_clicked = false;
@@ -234,7 +242,19 @@ impl<'a> SmallAppBar<'a> {
             theme.motion.default_effects,
         )
         .clamp(0.0, 1.0);
-        let fill = lerp_color(s.surface, s.surface_container, k);
+        let (fill, bottom_stroke) = if let (Some(rest), Some(scr)) = (
+            crate::glass::surface::app_bar(&theme, false),
+            crate::glass::surface::app_bar(&theme, true),
+        ) {
+            let stroke = if k > 0.01 && !scr.bottom_stroke.is_empty() {
+                Stroke::new(scr.bottom_stroke.width, scr.bottom_stroke.color.gamma_multiply(k))
+            } else {
+                Stroke::NONE
+            };
+            (lerp_color(rest.fill, scr.fill, k), stroke)
+        } else {
+            (lerp_color(s.surface, s.surface_container, k), Stroke::NONE)
+        };
         let x = if self.leading.is_some() { 64.0 } else { 16.0 };
         let y = if self.subtitle.is_some() {
             10.0
@@ -252,6 +272,7 @@ impl<'a> SmallAppBar<'a> {
                 rect,
                 id,
                 fill,
+                bottom_stroke,
                 &content,
                 TypeRole::TitleLarge.style(),
                 TypeRole::LabelMedium.style(),
@@ -311,7 +332,8 @@ impl<'a> FlexibleAppBar<'a> {
         scroll_offset: f32,
         trailing: impl FnOnce(&mut Ui),
     ) -> AppBarOutput {
-        let s = Theme::get(ui.ctx()).scheme;
+        let theme = Theme::get(ui.ctx());
+        let s = theme.scheme;
         let id = ui.id().with(self.id_salt);
         let m = flexible_metrics(
             scroll_offset,
@@ -320,7 +342,22 @@ impl<'a> FlexibleAppBar<'a> {
         );
         let (rect, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), m.height), Sense::hover());
-        let fill = lerp_color(s.surface, s.surface_container, m.fraction);
+        let (fill, bottom_stroke) = if let (Some(rest), Some(scr)) = (
+            crate::glass::surface::app_bar(&theme, false),
+            crate::glass::surface::app_bar(&theme, true),
+        ) {
+            let stroke = if m.fraction > 0.01 && !scr.bottom_stroke.is_empty() {
+                Stroke::new(
+                    scr.bottom_stroke.width,
+                    scr.bottom_stroke.color.gamma_multiply(m.fraction),
+                )
+            } else {
+                Stroke::NONE
+            };
+            (lerp_color(rest.fill, scr.fill, m.fraction), stroke)
+        } else {
+            (lerp_color(s.surface, s.surface_container, m.fraction), Stroke::NONE)
+        };
         let mut title_style = TypeRole::DisplaySmall.style();
         title_style.size = m.title_size;
         title_style.line_height = m.title_line_height;
@@ -340,6 +377,7 @@ impl<'a> FlexibleAppBar<'a> {
                 rect,
                 id,
                 fill,
+                bottom_stroke,
                 &content,
                 title_style,
                 sub_style,

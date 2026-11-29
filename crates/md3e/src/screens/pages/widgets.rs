@@ -105,8 +105,13 @@ pub fn section_header_with(ui: &mut Ui, title: &str, action: Option<(&str, Icon)
     // A fixed-height row so the title and the 40 dp button share a centre
     // (`horizontal` would top-align the title in a shorter row).
     let row = egui::vec2(ui.available_width(), 40.0);
+    let title_style = if crate::glass::liquid(ui.ctx()) {
+        crate::TypeStyle { tracking: -0.2, ..TypeRole::TitleLarge.style().with_weight(600) }
+    } else {
+        TypeRole::TitleLarge.style()
+    };
     ui.allocate_ui_with_layout(row, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-        ui.label(TypeRole::TitleLarge.style().rich(title, s.on_surface));
+        ui.label(title_style.rich(title, s.on_surface));
         if let Some((label, icon)) = action {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 clicked = ui
@@ -158,6 +163,20 @@ pub fn virtual_rows(
     id: impl std::hash::Hash + std::fmt::Debug,
     n: usize,
     row_h: f32,
+    draw: impl FnMut(&mut Ui, usize),
+) -> Vec<Rect> {
+    virtual_rows_pinned(ui, id, n, row_h, None, draw)
+}
+
+/// [`virtual_rows`] that also keeps `pinned` mounted at its true rect when
+/// scrolled outside the viewport, so an active drag-reorder handle never
+/// unmounts during edge auto-scroll.
+pub(super) fn virtual_rows_pinned(
+    ui: &mut Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    n: usize,
+    row_h: f32,
+    pinned: Option<usize>,
     mut draw: impl FnMut(&mut Ui, usize),
 ) -> Vec<Rect> {
     if n == 0 {
@@ -172,37 +191,61 @@ pub fn virtual_rows(
     // A row above and below the viewport stay drawn (focus, menus, hover).
     let first = (((clip.top() - area.top()) / step).floor().max(0.0) as usize).saturating_sub(1);
     let last = ((((clip.bottom() - area.top()) / step).ceil().max(0.0)) as usize + 1).min(n);
+    let range = first..last.max(first);
     let base = Id::new(id);
-    for i in first..last.max(first) {
+    if let Some(p) = pinned
+        && p < n
+        && !range.contains(&p)
+    {
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect_of(p)).id_salt(base.with(p)));
+        draw(&mut child, p);
+    }
+    for i in range {
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect_of(i)).id_salt(base.with(i)));
         draw(&mut child, i);
     }
     (0..n).map(rect_of).collect()
 }
 
+/// An artist's avatar where only the name and the picture are at hand (a
+/// row of Статистика, a tile of the day), never an [`ArtistCard`]: the
+/// photo in a circle, or the initials in the role and shape the name
+/// picks, as `artist_picture` draws it. A picture that does not load
+/// leaves the initials, never a generic person.
+pub fn artist_face(ui: &Ui, name: &str, uri: Option<&str>, rect: Rect) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let (role, shape) = super::shelf::artist_look(name);
+    let (fill, on) = role_colors(role, &s);
+    let shape = if uri.is_some() { MaterialShape::Circle } else { shape };
+    crate::components::paint_shape_avatar(ui, rect, uri, &initials(name), shape, fill, on);
+}
+
 /// A centred empty-state block: icon, title, body, optional button.
 pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, body: &str, action: Option<&str>) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
     let mut clicked = false;
+    let width = ui.available_width().min(ui.clip_rect().width()).max(120.0);
     ui.add_space(48.0);
-    ui.vertical_centered(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
-        shape_image(ui, None, "", r, MaterialShape::Cookie9Sided);
-        icon.widget(false, s.on_tertiary_container, 40.0)
-            .paint_at(ui, Rect::from_center_size(r.center(), vec2(40.0, 40.0)));
-        ui.add_space(16.0);
-        ui.label(TypeRole::TitleLarge.style().rich(title, s.on_surface));
-        // An empty `body`: the title alone, no band under it.
-        if !body.is_empty() {
-            ui.add_space(4.0);
-            ui.label(TypeRole::BodyMedium.style().rich_para(body, s.on_surface_variant));
-        }
-        if let Some(a) = action {
+    ui.allocate_ui(vec2(width, 0.0), |ui| {
+        ui.vertical_centered(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(96.0, 96.0), Sense::hover());
+            shape_image(ui, None, "", r, MaterialShape::Cookie9Sided);
+            icon.widget(false, s.on_tertiary_container, 40.0)
+                .paint_at(ui, Rect::from_center_size(r.center(), vec2(40.0, 40.0)));
             ui.add_space(16.0);
-            clicked = ui
-                .add(crate::components::Button::new(a).style(crate::components::Style::Filled).id_salt(("empty", title)))
-                .clicked();
-        }
+            ui.label(TypeRole::TitleLarge.style().rich(title, s.on_surface));
+            // An empty `body`: the title alone, no band under it.
+            if !body.is_empty() {
+                ui.add_space(4.0);
+                ui.label(TypeRole::BodyMedium.style().rich_para(body, s.on_surface_variant));
+            }
+            if let Some(a) = action {
+                ui.add_space(16.0);
+                clicked = ui
+                    .add(crate::components::Button::new(a).style(crate::components::Style::Filled).id_salt(("empty", title)))
+                    .clicked();
+            }
+        });
     });
     clicked
 }

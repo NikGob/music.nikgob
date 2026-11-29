@@ -104,6 +104,13 @@ impl Worker {
         }
         self.streaming.learn(&save.pool);
         let origin = title.to_queue_origin();
+        let visited: HashSet<u64> = self
+            .queue
+            .history()
+            .iter()
+            .chain(self.queue.current().iter())
+            .map(|e| e.id)
+            .collect();
         let r = &mut self.recs.radio;
         r.run = Some(RadioRun {
             id: r.seq,
@@ -122,6 +129,7 @@ impl Worker {
             vibe_skip: None,
             autoplay: save.autoplay,
             added,
+            visited,
             heard: Vec::new(),
             asked: HashSet::new(),
             queued: (0, 0),

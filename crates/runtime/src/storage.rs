@@ -36,13 +36,15 @@ pub(crate) struct Storage {
     busy: bool,
     /// When the last count was started.
     last: Option<Instant>,
+    /// Background FLAC cleanup/conversion is currently running.
+    cleaning: bool,
 }
 
 impl Default for Storage {
     fn default() -> Self {
         // The first count right after the start.
         let at = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
-        Self { changed: Some(at), pending: Some(at), busy: false, last: None }
+        Self { changed: Some(at), pending: Some(at), busy: false, last: None, cleaning: false }
     }
 }
 
@@ -97,12 +99,225 @@ impl Worker {
 
     fn storage_counted(&mut self, view: Option<v::StorageView>) {
         self.storage.busy = false;
-        let Some(view) = view else { return };
+        let Some(mut view) = view else { return };
+        view.cleaning_lossless = self.storage.cleaning;
         if self.state.read().downloads.storage == view {
             return;
         }
         self.publish(|s| s.downloads.storage = view);
     }
+
+    /// Removes local lossless masters and/or transcodes local lossless track
+    /// files to Opus on a background thread. Strictly local to this device;
+    /// never touches files on remote Mesh peers.
+    pub(crate) fn purge_lossless(&mut self, masters: bool, convert_tracks: bool) {
+        if self.storage.cleaning || (!masters && !convert_tracks) {
+            return;
+        }
+        let (library_dir, masters_dir, opus_bitrate, loc) = {
+            let s = self.state.read();
+            let lib_dir = if s.prefs.library_dir.as_os_str().is_empty() {
+                self.res.root().to_owned()
+            } else {
+                s.prefs.library_dir.clone()
+            };
+            let m_dir = if s.prefs.masters_dir.as_os_str().is_empty() {
+                lib_dir.join(".musiclib").join("masters")
+            } else {
+                s.prefs.masters_dir.clone()
+            };
+            (lib_dir, m_dir, s.prefs.opus_bitrate.clamp(64, 320), s.prefs.resolved_locale())
+        };
+        let root = self.res.root().to_owned();
+        let lib = self.lib.clone();
+        let later = self.later_tx.clone();
+        self.storage.cleaning = true;
+        self.publish(|s| s.downloads.storage.cleaning_lossless = true);
+        let working_msg = match loc {
+            nikgob_core::i18n::Locale::Ru => "Удаление FLAC и перевод в Opus…",
+            nikgob_core::i18n::Locale::En => "Removing FLAC and converting to Opus…",
+        };
+        self.toast_work(working_msg, None);
+        let spawned = std::thread::Builder::new().name("nikgob-purge-lossless".into()).spawn(move || {
+            let report = run_purge_lossless(&lib, &root, &library_dir, &masters_dir, masters, convert_tracks, opus_bitrate);
+            let _ = later.send(Later::new("purge lossless done", move |w| w.purge_lossless_done(report)));
+        });
+        if let Err(e) = spawned {
+            log::warn!("storage: purge_lossless thread failed: {e}");
+            self.storage.cleaning = false;
+            self.publish(|s| s.downloads.storage.cleaning_lossless = false);
+        }
+    }
+
+    fn purge_lossless_done(&mut self, report: PurgeReport) {
+        self.storage.cleaning = false;
+        let loc = self.state.read().prefs.resolved_locale();
+        self.publish(|s| s.downloads.storage.cleaning_lossless = false);
+        // Trigger immediate recount + refresh library UI.
+        let past = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
+        self.storage.changed = Some(past);
+        self.storage.pending = Some(past);
+        self.storage_poll();
+        self.load_library();
+        self.load_home();
+        let freed = v::size_in(loc, report.freed_bytes);
+        let msg = match loc {
+            nikgob_core::i18n::Locale::Ru => {
+                if report.converted > 0 {
+                    format!("Освобождено {freed} · переведено в Opus: {}", report.converted)
+                } else if report.deleted_files > 0 {
+                    format!("Освобождено {freed} · удалено файлов FLAC: {}", report.deleted_files)
+                } else {
+                    "FLAC-файлов для удаления не нашлось".to_owned()
+                }
+            }
+            nikgob_core::i18n::Locale::En => {
+                if report.converted > 0 {
+                    format!("Freed {freed} · converted to Opus: {}", report.converted)
+                } else if report.deleted_files > 0 {
+                    format!("Freed {freed} · removed FLAC files: {}", report.deleted_files)
+                } else {
+                    "No FLAC files found to remove".to_owned()
+                }
+            }
+        };
+        self.toast_ok(msg, None);
+    }
+}
+
+#[derive(Default)]
+struct PurgeReport {
+    freed_bytes: u64,
+    deleted_files: u32,
+    converted: u32,
+}
+
+fn run_purge_lossless(
+    lib: &Library,
+    root: &Path,
+    library_dir: &Path,
+    masters_dir: &Path,
+    masters: bool,
+    convert_tracks: bool,
+    opus_bitrate: u32,
+) -> PurgeReport {
+    let mut rep = PurgeReport::default();
+    if masters && !masters_dir.as_os_str().is_empty() && masters_dir.is_dir() {
+        let mut todo = vec![masters_dir.to_owned()];
+        while let Some(dir) = todo.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_dir() {
+                    todo.push(p);
+                } else if ft.is_file() {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if std::fs::remove_file(&p).is_ok() {
+                        rep.freed_bytes = rep.freed_bytes.saturating_add(len);
+                        rep.deleted_files += 1;
+                    }
+                }
+            }
+        }
+        // Prune empty subfolders inside masters_dir.
+        if let Ok(rd) = std::fs::read_dir(masters_dir) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        if let Err(e) = lib.clear_local_masters() {
+            log::warn!("storage: clear_local_masters: {e}");
+        }
+    }
+    if convert_tracks
+        && let Ok(sources) = lib.local_lossless_sources()
+    {
+        use nikgob_core::model::{Codec, Source, SourceKind};
+        use nikgob_import::encode::{EncodeOptions, Encoder as _, RopusEncoder};
+        for src in sources {
+            let path = resolve(root, &src.locator);
+            if !nikgob_import::fsutil::plain_file_inside(&path, library_dir) {
+                continue;
+            }
+            let old_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(src.size_bytes.unwrap_or(0));
+            // If this track already has another live non-lossless local file on disk,
+            // just drop the redundant lossless copy without re-encoding.
+            let has_lossy = lib
+                .sources_of_track(src.track_id)
+                .ok()
+                .is_some_and(|list| {
+                    list.iter().any(|other| {
+                        other.id != src.id
+                            && other.kind == SourceKind::LocalFile
+                            && other.available
+                            && !other.codec.is_lossless()
+                            && resolve(root, &other.locator).is_file()
+                    })
+                });
+            if has_lossy {
+                if lib.replace_local_source(src.id, src.track_id, None).is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                    rep.freed_bytes = rep.freed_bytes.saturating_add(old_len);
+                    rep.deleted_files += 1;
+                }
+                continue;
+            }
+            let tmp = path.with_extension("opus.nikgobtmp");
+            let encoded = match RopusEncoder.encode_to_opus(&path, &tmp, &EncodeOptions { bitrate_kbps: opus_bitrate }) {
+                Ok(info) => info,
+                Err(e) => {
+                    log::warn!("storage: opus convert {} failed: {e}", path.display());
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+            };
+            if let Ok((mut tags, _)) = nikgob_import::tags::read_tags(&path) {
+                tags.track_id = Some(src.track_id);
+                let _ = nikgob_import::tags::write_tags(&tmp, &tags);
+            }
+            let Ok(opus_hash) = nikgob_import::fsutil::hash_file(&tmp) else {
+                let _ = std::fs::remove_file(&tmp);
+                continue;
+            };
+            let new_len = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(encoded.bytes);
+            let target = nikgob_import::master_files::layout_of_track(lib, src.track_id)
+                .map(|l| l.target_path(library_dir, "opus"))
+                .unwrap_or_else(|| path.with_extension("opus"));
+            let placed = match nikgob_import::fsutil::move_unique_verified(&tmp, &target, &opus_hash) {
+                Ok(p) => p,
+                Err(e) => {
+                    log::warn!("storage: place converted opus {} failed: {e}", target.display());
+                    let _ = std::fs::remove_file(&tmp);
+                    continue;
+                }
+            };
+            let mut new_src = Source::new(src.track_id, SourceKind::LocalFile, placed.to_string_lossy().into_owned(), Codec::Opus);
+            new_src.bitrate = Some(encoded.bitrate_kbps.max(opus_bitrate));
+            new_src.sample_rate = Some(48_000);
+            new_src.quality_score = nikgob_core::model::quality_score(
+                &Codec::Opus,
+                new_src.bitrate,
+                new_src.sample_rate,
+                None,
+                false,
+            );
+            new_src.file_hash = Some(opus_hash);
+            new_src.size_bytes = Some(new_len);
+            new_src.added_at = nikgob_library::now_ms();
+            if lib.replace_local_source(src.id, src.track_id, Some(&new_src)).is_ok() {
+                let _ = std::fs::remove_file(&path);
+                rep.freed_bytes = rep.freed_bytes.saturating_add(old_len.saturating_sub(new_len));
+                rep.deleted_files += 1;
+                rep.converted += 1;
+            } else {
+                let _ = std::fs::remove_file(&placed);
+            }
+        }
+    }
+    rep
 }
 
 /// The count: the library's files (`root` resolves their locators), the
@@ -119,6 +334,8 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
     };
     let unknown: u64 = sizes.unknown.iter().filter_map(|l| file_len(&resolve(root, l))).sum();
     let library = sizes.known.saturating_add(unknown);
+    let lossless_unknown: u64 = sizes.lossless_unknown.iter().filter_map(|l| file_len(&resolve(root, l))).sum();
+    let lossless_bytes = sizes.lossless_known.saturating_add(lossless_unknown);
     // The originals inside the library's folder are not its files either:
     // the walk counts them wherever they are.
     let masters = if masters_dir.as_os_str().is_empty() { 0 } else { folder_size(masters_dir) };
@@ -131,13 +348,22 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
     places.extend(outside_folders(&sizes.absolute, library_dir, masters_dir));
     let disks = disks_of(&places);
     log::debug!(
-        "storage: {} files ({} looked at), originals {masters} B, {} disks, in {:?}",
+        "storage: {} files ({} looked at), originals {masters} B, lossless {} ({lossless_bytes} B), {} disks, in {:?}",
         library,
         sizes.unknown.len(),
+        sizes.lossless_tracks,
         disks.len(),
         started.elapsed()
     );
-    Some(v::StorageView { known: true, library, masters, disks })
+    Some(v::StorageView {
+        known: true,
+        library,
+        masters,
+        lossless_tracks: sizes.lossless_tracks,
+        lossless_bytes,
+        cleaning_lossless: false,
+        disks,
+    })
 }
 
 /// Absolute path of a source locator (relative ones are under the library).
@@ -312,7 +538,7 @@ mod tests {
         assert!(s.due(now), "the first count at once");
         s.busy = true;
         assert!(!s.due(now), "one at a time");
-        s = Storage { changed: None, pending: None, busy: false, last: Some(now) };
+        s = Storage { changed: None, pending: None, busy: false, cleaning: false, last: Some(now) };
         assert!(!s.due(now + Duration::from_secs(60)));
         assert!(s.due(now + REFRESH));
         s.changed = Some(now);
@@ -324,7 +550,7 @@ mod tests {
     #[test]
     fn changes_that_never_go_quiet_are_counted_now_and_then() {
         let now = Instant::now();
-        let mut s = Storage { changed: None, pending: Some(now), busy: false, last: Some(now) };
+        let mut s = Storage { changed: None, pending: Some(now), busy: false, cleaning: false, last: Some(now) };
         // A pulled file every few seconds: never quiet for long.
         s.changed = Some(now + BUSY - Duration::from_secs(1));
         assert!(!s.due(now + BUSY - Duration::from_secs(1)));

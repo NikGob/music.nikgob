@@ -627,6 +627,9 @@ impl Worker {
     /// The track can be looked up on `via`: it is on and plays, the track
     /// has no copy there yet, and it did not miss there within `ttl`.
     pub(super) fn can_resolve_on(&mut self, track: TrackId, ttl: Duration, via: Service) -> bool {
+        if self.effective_offline() {
+            return false;
+        }
         if self.service(via).is_none() || !self.has_audio(via) {
             return false;
         }
@@ -713,7 +716,7 @@ impl Worker {
 
     /// Starts the lookup of `track` on `via` (once).
     fn begin_resolve_on(&mut self, track: TrackId, via: Service) {
-        if self.streaming.resolving.contains(&track) {
+        if self.effective_offline() || self.streaming.resolving.contains(&track) {
             return;
         }
         let Some(yt) = self.service(via) else { return };
@@ -742,6 +745,9 @@ impl Worker {
     /// `e` has nothing playable now but can be looked up: it waits
     /// (Buffering) for the lookup instead of being skipped.
     pub(crate) fn wait_for_youtube(&mut self, e: Entry) -> bool {
+        if self.effective_offline() {
+            return false;
+        }
         // A track being played is looked up again unless it was missed just
         // now: a miss of a lookup ahead (or of a search that failed) must
         // not keep it silent for days.
@@ -769,6 +775,10 @@ impl Worker {
     /// stream does. Nothing changes when YouTube Music cannot play now or
     /// missed the song a moment ago.
     pub(crate) fn play_from_youtube(&mut self) {
+        if self.effective_offline() {
+            self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+            return;
+        }
         let Some(e) = self.playing else { return };
         if self.playing_source.is_some_and(|(_, kind)| kind == SourceKind::Youtube) {
             return;
@@ -808,13 +818,14 @@ impl Worker {
                     log::warn!("attaching the {} copy of {track}: {e}", via.display_name());
                 }
             }
-            // Spotify did not answer (the network, the login): no miss,
-            // asked again in a moment (see `prefer`). YouTube Music's
-            // failures stay misses, as its lookups ahead would repeat.
-            Found::Failed if via == Service::Spotify => {
+            // Network/transport failures must never poison the multi-day miss cache
+            // (for Spotify, YouTube Music, or any other service).
+            Found::Failed => {
                 log::info!("{track}: the {} lookup failed: asked again later", via.display_name());
-                let retry = self.streaming.schedule.prefer_retry;
-                self.streaming.prefer.hold(retry);
+                if via == Service::Spotify {
+                    let retry = self.streaming.schedule.prefer_retry;
+                    self.streaming.prefer.hold(retry);
+                }
             }
             _ => {
                 log::info!("{track}: no copy on {}", via.display_name());
@@ -971,6 +982,9 @@ impl Worker {
     /// answered), whatever the gapless setting; none while YouTube Music
     /// asked to wait.
     pub(crate) fn resolve_ahead(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         // Clips the app queued: their songs first (see `clips::QueueClips`).
         self.clips_ahead();
         // The next track's copy on the service the user prefers (`prefer`).

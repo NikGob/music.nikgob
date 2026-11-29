@@ -216,3 +216,34 @@ fn windows_1251_text_labelled_as_latin1_is_repaired() {
         assert_eq!(fix(same), same);
     }
 }
+
+#[test]
+fn opus_preserves_master_score_and_master_hash_comments() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("in.wav");
+    let opus = dir.path().join("out.opus");
+    write_wav(&wav, &sine(440.0, 48_000, 0.5, 0.4, 2), 48_000, 2);
+    RopusEncoder
+        .encode_to_opus(&wav, &opus, &EncodeOptions { bitrate_kbps: 160 })
+        .unwrap();
+    let id = TrackId::new();
+    let hash = "a".repeat(64);
+    let set = TagSet {
+        title: Some("Master Test".into()),
+        artist: Some("Artist".into()),
+        track_id: Some(id),
+        master_score: Some(1000),
+        master_hash: Some(hash.clone()),
+        ..TagSet::default()
+    };
+    write_tags(&opus, &set).unwrap();
+    let (back, _) = read_tags(&opus).unwrap();
+    assert_eq!(back.track_id, Some(id));
+    assert_eq!(back.master_score, Some(1000));
+    assert_eq!(back.master_hash.as_deref(), Some(hash.as_str()));
+    // Re-writing unrelated tags preserves NIKGOB_MASTER_SCORE and NIKGOB_MASTER_HASH.
+    write_tags(&opus, &TagSet { genre: Some("Rock".into()), ..TagSet::default() }).unwrap();
+    let (back2, _) = read_tags(&opus).unwrap();
+    assert_eq!(back2.master_score, Some(1000));
+    assert_eq!(back2.master_hash.as_deref(), Some(hash.as_str()));
+}

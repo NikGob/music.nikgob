@@ -184,6 +184,26 @@ pub enum WorldGo {
     Stream(RemoteId),
 }
 
+/// One dynamically loaded shelf appended to the endless feed at the bottom of Главная.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct HomeShelf {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub kind: HomeShelfKind,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum HomeShelfKind {
+    /// Track rows laid out in horizontal multi-row columns.
+    Tracks(Vec<TrackRow>),
+    /// Album cards in a horizontal scrollable shelf.
+    Albums(Vec<ReleaseCard>),
+    /// Circular artist cards in a horizontal scrollable shelf.
+    Artists(Vec<ArtistCard>),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HomeView {
     /// Главная is not built yet (the start of a run): the page shows the
@@ -249,6 +269,15 @@ pub struct HomeView {
     pub artist_mixes: Vec<ArtistCard>,
     pub long_unplayed: Vec<ReleaseCard>,
     pub recently_added: Vec<ReleaseCard>,
+    /// Curated shelves dynamically appended as the user scrolls down Главная.
+    #[serde(default)]
+    pub feed: Vec<HomeShelf>,
+    /// True while additional shelves can be loaded by scrolling further down.
+    #[serde(default)]
+    pub feed_has_more: bool,
+    /// True while the next batch of endless-feed shelves is being assembled.
+    #[serde(default)]
+    pub feed_loading: bool,
 }
 
 /// The card at the top of Главная («Миры») is in the app at all: off,

@@ -432,7 +432,14 @@ pub(crate) fn act(ui: &Ui, m: &MeshView, node: Option<&MeshNodeView>, a: Act, me
         // through the view when some would go.
         (Act::Forget, Some(n)) if m.ring_holder => out.push(Command::MeshForget { node_id: n.id.clone() }),
         (Act::Profile(p), Some(n)) if p != n.profile => out.push(Command::MeshSetProfile { node_id: n.id.clone(), profile: p }),
-        (Act::Favorites, Some(n)) => {
+        (Act::Profile(p), None) if !m.this.id.is_empty() && p != m.this.profile => {
+            out.push(Command::MeshSetProfile { node_id: m.this.id.clone(), profile: p });
+        }
+        (Act::Favorites, target) => {
+            let n = target.unwrap_or(&m.this);
+            if n.id.is_empty() {
+                return;
+            }
             let cap = match n.profile {
                 MeshProfile::Favorites { cap_bytes } => cap_bytes,
                 _ => FAVORITES_CAP_DEFAULT,
@@ -440,7 +447,7 @@ pub(crate) fn act(ui: &Ui, m: &MeshView, node: Option<&MeshNodeView>, a: Act, me
             let lists: Vec<PlaylistId> = n.pins.playlists.iter().copied().filter(|p| state.library.playlists.iter().any(|c| c.id == *p)).collect();
             mem.favorites = Some(Favorites {
                 node: n.id.clone(),
-                name: n.name.clone(),
+                name: if n.name.is_empty() { m.name_setting.clone() } else { n.name.clone() },
                 cap_gb: (cap / GB).clamp(FAVORITES_CAP_MIN_GB, FAVORITES_CAP_MAX_GB),
                 // A first choice of «Избранное» keeps «Любимые».
                 liked: n.pins.liked || (!matches!(n.profile, MeshProfile::Favorites { .. }) && n.pins.playlists.is_empty()),
@@ -652,9 +659,9 @@ mod tests {
         assert_eq!(storage_line(&n), Some(("Мало места: свободно 1 ГБ".to_owned(), true)));
         n.profile = MeshProfile::SoundOnly;
         assert_eq!(storage_line(&n), None, "nothing stored, nothing said");
-        let st = StorageView { known: true, library: 184 * GB, masters: 112 * GB, disks: Vec::new() };
+        let st = StorageView { known: true, library: 184 * GB, masters: 112 * GB, disks: Vec::new(), ..StorageView::default() };
         assert_eq!(this_storage_line(&st).as_deref(), Some("296 ГБ · оригиналы 112 ГБ"), "the whole, as the other devices show it");
-        let st = StorageView { known: true, library: 4 * GB + 4 * GB / 5, masters: 11 * GB, disks: Vec::new() };
+        let st = StorageView { known: true, library: 4 * GB + 4 * GB / 5, masters: 11 * GB, disks: Vec::new(), ..StorageView::default() };
         assert_eq!(this_storage_line(&st).as_deref(), Some("15,8 ГБ · оригиналы 11 ГБ"));
         assert_eq!(this_storage_line(&StorageView::default()), None);
         assert_eq!(fraction_in(nikgob_core::i18n::Locale::Ru, 512 << 20, 25 * GB), "512 МБ / 25 ГБ");
@@ -676,7 +683,7 @@ mod tests {
         // A full copy: how much of this computer's music is there, whether
         // files come now or not.
         // «16,2 ГБ · оригиналы 11,4 ГБ» here: the originals are of the 16,2.
-        let here = StorageView { known: true, library: 4 * GB + 4 * GB / 5, masters: 11 * GB + 2 * GB / 5, disks: Vec::new() };
+        let here = StorageView { known: true, library: 4 * GB + 4 * GB / 5, masters: 11 * GB + 2 * GB / 5, disks: Vec::new(), ..StorageView::default() };
         n.profile = MeshProfile::Full;
         n.transfer = None;
         n.storage = Some(MeshStorage { used: 14 * GB, free: 197 * GB });
@@ -724,7 +731,7 @@ mod tests {
         // Not counted here: the disk's use against this computer's music
         // still says, and over its goal it is all there.
         n.copy = None;
-        let here = StorageView { known: true, library: 4 * GB, masters: 2 * GB, disks: Vec::new() };
+        let here = StorageView { known: true, library: 4 * GB, masters: 2 * GB, disks: Vec::new(), ..StorageView::default() };
         assert_eq!(node_bar_and_line(&n, &here).1, Some(("16,5 ГБ".to_owned(), false)));
         // A device's own word of an empty plan is no disk comparison.
         n.copy = Some(MeshCopy { done: 0, goal: 0 });

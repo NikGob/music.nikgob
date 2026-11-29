@@ -499,35 +499,104 @@ async fn details_or_page(i: &Inner, id: &str) -> Result<StreamTrack, StreamError
     }
 }
 
-/// A spawned task, aborted when dropped.
 /// What a save stopped by its caller ends with.
-const CANCELLED: &str = "cancelled";
+pub(crate) const CANCELLED: &str = "cancelled";
+/// Maximum cached refused-video entries kept in memory.
+const REFUSED_MAX: usize = 512;
 
-/// Raises its flag when dropped: the caller of a blocking job went away.
-struct StopOnDrop(Arc<std::sync::atomic::AtomicBool>);
+/// Raises its flag and triggers the stream interrupter when dropped so a
+/// cancelled save returns immediately instead of waiting on a stalled read.
+struct StopOnDrop {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+    interrupt: Option<nikgob_core::streaming::StreamInterrupter>,
+}
 
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(interrupt) = &self.interrupt {
+            interrupt(true);
+        }
     }
 }
 
-/// All of `r`, a chunk at a time, unless `cancel` is raised meanwhile
-/// (then an error, and what was read is let go).
-fn read_unless(r: &mut impl Read, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+/// Removes a temporary file on drop unless disarmed.
+struct RemoveOnDrop(Option<PathBuf>);
+
+impl RemoveOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Copies all of `r` into `w` using a bounded 64 KiB buffer, stopping
+/// immediately if `cancel` is raised.
+fn copy_unless(
+    r: &mut impl Read,
+    w: &mut impl std::io::Write,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<u64> {
+    let mut total = 0u64;
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(std::io::Error::other(CANCELLED));
         }
         match r.read(&mut chunk) {
-            Ok(0) => return Ok(bytes),
-            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+            Ok(0) => return Ok(total),
+            Ok(n) => {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(std::io::Error::other(CANCELLED));
+                }
+                w.write_all(&chunk[..n])?;
+                total += n as u64;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                return Err(std::io::Error::other(CANCELLED));
+            }
             Err(e) => return Err(e),
         }
     }
+}
+
+/// All of `r`, a chunk at a time, unless `cancel` is raised meanwhile
+/// (then an error, and what was read is let go).
+#[cfg(test)]
+fn read_unless(r: &mut impl Read, cancel: &std::sync::atomic::AtomicBool) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    copy_unless(r, &mut bytes, cancel)?;
+    Ok(bytes)
+}
+
+/// Records a refused video while sweeping expired entries and keeping the map
+/// bounded to [`REFUSED_MAX`].
+fn record_refused(
+    map: &mut std::collections::HashMap<String, (std::time::Instant, StreamError)>,
+    id: String,
+    err: StreamError,
+) {
+    let now = std::time::Instant::now();
+    map.retain(|_, (at, _)| now.saturating_duration_since(*at) < REFUSED_TTL);
+    while map.len() >= REFUSED_MAX {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+    map.insert(id, (now, err));
 }
 
 struct Joined<T>(JoinHandle<Result<T, StreamError>>);
@@ -632,13 +701,18 @@ fn stream(inner: &Arc<Inner>, runtime: tokio::runtime::Handle, id: &str, keep: b
                     inner.chain.refused(r);
                 }
             }
-            let known = inner
-                .refused
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&id)
-                .filter(|(at, _)| at.elapsed() < REFUSED_TTL)
-                .map(|(_, e)| e.clone());
+            let known = {
+                let mut refused = inner.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                let found = refused.get(&id).map(|(at, e)| (*at, e.clone()));
+                match found {
+                    Some((at, e)) if at.elapsed() < REFUSED_TTL => Some(e),
+                    Some(_) => {
+                        refused.remove(&id);
+                        None
+                    }
+                    None => None,
+                }
+            };
             if let Some(e) = known {
                 log::info!("youtube: {id}: refused lately ({e}), not asked again");
                 return Err(e);
@@ -652,11 +726,8 @@ fn stream(inner: &Arc<Inner>, runtime: tokio::runtime::Handle, id: &str, keep: b
             }
             if let Err(e @ (StreamError::AgeRestricted | StreamError::RegionBlocked | StreamError::Unavailable)) = &r {
                 log::info!("youtube: {id}: player refused: {e}");
-                inner
-                    .refused
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .insert(id.clone(), (std::time::Instant::now(), e.clone()));
+                let mut refused = inner.refused.lock().unwrap_or_else(PoisonError::into_inner);
+                record_refused(&mut refused, id.clone(), e.clone());
             }
             r
         })
@@ -996,10 +1067,12 @@ impl StreamService for Youtube {
                         q = q.authenticated();
                     }
                     let mut p = q.music_playlist(&id).await.map_err(|e| i.user_err(e))?;
-                    p.tracks
-                        .extend_limit(&q, PLAYLIST_LIMIT)
-                        .await
-                        .map_err(map_err)?;
+                    if let Err(e) = p.tracks.extend_limit(&q, PLAYLIST_LIMIT).await {
+                        log::warn!(
+                            "youtube: playlist {id} continuation failed after {} tracks: {e}",
+                            p.tracks.items.len()
+                        );
+                    }
                     Ok(convert::playlist(&p, i.me().as_deref()))
                 })
                 .await
@@ -1179,15 +1252,20 @@ impl StreamService for Youtube {
                 .run(Lane::SignedIn, async {
                     let q = i.rp.query().authenticated();
                     let mut p = q.music_saved_playlists().await.map_err(|e| i.user_err(e))?;
-                    p.extend_limit(&q, 1000).await.map_err(|e| i.user_err(e))?;
+                    if let Err(e) = p.extend_limit(&q, 1000).await {
+                        log::warn!(
+                            "youtube: saved playlists continuation failed after {} playlists: {e}",
+                            p.items.len()
+                        );
+                    }
                     Ok(p)
                 })
                 .await?;
             let me = inner.me();
             Ok(p.items
                 .iter()
-                // Liked music and "episodes for later" are not playlists here.
-                .filter(|p| p.id != "LM" && p.id != "SE")
+                // Liked music, Watch Later, and "episodes for later" are not playlists here.
+                .filter(|p| !matches!(p.id.as_str(), "LM" | "SE" | "WL"))
                 .map(|p| convert::playlist_item(p, me.as_deref()))
                 .collect())
         })
@@ -1278,35 +1356,16 @@ impl StreamService for Youtube {
                 }
                 None => Box::new(stream(&inner, handle, &id, true)),
             };
-            // The save stops with its caller: a stopped task (✕ on its row)
-            // drops this guard, and the blocking part below sees the flag.
+            // The save stops with its caller: dropping this guard sets the
+            // flag AND interrupts any blocked stream read immediately.
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let _stop = StopOnDrop(Arc::clone(&cancel));
+            let interrupt = s.interrupter();
+            let _stop = StopOnDrop {
+                flag: Arc::clone(&cancel),
+                interrupt,
+            };
             let task = tokio::task::spawn_blocking(move || -> Result<PathBuf, StreamError> {
                 let io = |e: std::io::Error| StreamError::Network(e.to_string());
-                // A stream refused is not a lost connection (see `range`).
-                let bytes = read_unless(&mut s, &cancel).map_err(|e| range::stream_error(&e))?;
-                let ext = if s.format_hint() == format::WEBM {
-                    "opus"
-                } else {
-                    "m4a"
-                };
-                std::fs::create_dir_all(&dir).map_err(io)?;
-                let path = dir.join(format!("{id}.{ext}"));
-                let part = dir.join(format!("{id}.{ext}.part"));
-                let file = std::io::BufWriter::new(std::fs::File::create(&part).map_err(io)?);
-                let written = if ext == "opus" {
-                    let serial = id
-                        .bytes()
-                        .fold(0x6e69_6b67_u32, |h, b| h.rotate_left(5) ^ u32::from(b));
-                    remux::webm_to_ogg(&bytes, &tags, serial, file).map_err(StreamError::Parse)
-                } else {
-                    let mut file = file;
-                    std::io::Write::write_all(&mut file, &bytes)
-                        .and_then(|()| std::io::Write::flush(&mut file))
-                        .map_err(io)
-                };
-                // Stopped while it wrote: the part goes, nothing is kept.
                 let stopped = || {
                     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(StreamError::Network(CANCELLED.into()))
@@ -1314,12 +1373,50 @@ impl StreamService for Youtube {
                         Ok(())
                     }
                 };
-                if let Err(e) = written
-                    .and_then(|()| stopped())
-                    .and_then(|()| std::fs::rename(&part, &path).map_err(io))
+                std::fs::create_dir_all(&dir).map_err(io)?;
+                // Stream through a temporary file with a 64 KiB buffer so we
+                // never buffer the entire audio file in RAM.
+                let raw_path = dir.join(format!("{id}.raw.part"));
+                let mut raw_guard = RemoveOnDrop(Some(raw_path.clone()));
                 {
-                    let _ = std::fs::remove_file(&part);
-                    return Err(e);
+                    let mut raw_file =
+                        std::io::BufWriter::new(std::fs::File::create(&raw_path).map_err(io)?);
+                    // A stream refused is not a lost connection (see `range`).
+                    copy_unless(&mut s, &mut raw_file, &cancel).map_err(|e| range::stream_error(&e))?;
+                    std::io::Write::flush(&mut raw_file).map_err(io)?;
+                }
+                stopped()?;
+                let ext = if s.format_hint() == format::WEBM {
+                    "opus"
+                } else {
+                    "m4a"
+                };
+                let path = dir.join(format!("{id}.{ext}"));
+                if ext == "opus" {
+                    let part = dir.join(format!("{id}.{ext}.part"));
+                    let mut part_guard = RemoveOnDrop(Some(part.clone()));
+                    let mut raw_reader =
+                        std::io::BufReader::new(std::fs::File::open(&raw_path).map_err(io)?);
+                    let out_file =
+                        std::io::BufWriter::new(std::fs::File::create(&part).map_err(io)?);
+                    let serial = id
+                        .bytes()
+                        .fold(0x6e69_6b67_u32, |h, b| h.rotate_left(5) ^ u32::from(b));
+                    remux::webm_reader_to_ogg(&mut raw_reader, &tags, serial, out_file, &cancel)
+                        .map_err(|e| {
+                            if e == CANCELLED {
+                                StreamError::Network(CANCELLED.into())
+                            } else {
+                                StreamError::Parse(e)
+                            }
+                        })?;
+                    drop(raw_reader);
+                    stopped()?;
+                    std::fs::rename(&part, &path).map_err(io)?;
+                    part_guard.disarm();
+                } else {
+                    std::fs::rename(&raw_path, &path).map_err(io)?;
+                    raw_guard.disarm();
                 }
                 Ok(path)
             });
@@ -1472,10 +1569,35 @@ mod tests {
         let mut r = Slow { left: 10_000, reads: 0, stop_after: usize::MAX, cancel: &free };
         assert_eq!(read_unless(&mut r, &free).unwrap().len(), 10_000);
 
-        // The guard raises the flag when its task goes.
+        // The guard raises the flag and fires the stream interrupter when dropped.
         let flag = Arc::new(AtomicBool::new(false));
-        drop(StopOnDrop(Arc::clone(&flag)));
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let intr_clone = Arc::clone(&interrupted);
+        let intr: nikgob_core::streaming::StreamInterrupter = Arc::new(move |on| {
+            intr_clone.store(on, Ordering::Relaxed);
+        });
+        drop(StopOnDrop {
+            flag: Arc::clone(&flag),
+            interrupt: Some(intr),
+        });
         assert!(flag.load(Ordering::Relaxed));
+        assert!(interrupted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn refused_map_sweeps_expired_and_caps_size() {
+        let mut map = std::collections::HashMap::new();
+        let expired = std::time::Instant::now()
+            .checked_sub(REFUSED_TTL + Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        if expired.elapsed() >= REFUSED_TTL {
+            map.insert("stale".to_owned(), (expired, StreamError::Unavailable));
+        }
+        for i in 0..(REFUSED_MAX + 25) {
+            record_refused(&mut map, format!("vid-{i}"), StreamError::Unavailable);
+        }
+        assert!(map.len() <= REFUSED_MAX, "refused map exceeded cap: {}", map.len());
+        assert!(!map.contains_key("stale"));
     }
 
     #[test]
@@ -1584,8 +1706,8 @@ mod tests {
 
     #[test]
     fn web_urls_and_offline_behaviour() {
-        let dir = std::env::temp_dir().join(format!("nikgob-yt-unit-{}", std::process::id()));
-        let yt = Youtube::new(YoutubeConfig::new(&dir)).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let yt = Youtube::new(YoutubeConfig::new(tmp.path())).unwrap();
         assert_eq!(yt.account(), Account::LoggedOut);
         assert_eq!(
             yt.web_url(EntityKind::Track, "xtxjm7ciwmc"),
@@ -1623,6 +1745,5 @@ mod tests {
         // Opening does no network: an id that does not exist still opens.
         assert!(yt.open_audio("does-not-exist").is_ok());
         drop(yt);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

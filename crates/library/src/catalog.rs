@@ -629,18 +629,30 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
           WHERE track_id = ?1 AND deleted = 0",
         params![f, t, now, device],
     )?;
-    let liked: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0)",
-        [&f],
-        |r| r.get(0),
-    )?;
-    if liked {
+    let from_like_at: Option<i64> = tx
+        .query_row(
+            "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+            [&f],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(from_at) = from_like_at {
+        let into_like_at: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+                [&t],
+                |r| r.get(0),
+            )
+            .optional()?;
+        // Preserve the original historical like timestamp so merging duplicate
+        // editions never bumps an older liked song to the top of «Любимые».
+        let keep_at = into_like_at.map_or(from_at, |a| a.min(from_at));
         tx.execute(
             "INSERT INTO likes(target_kind, target_id, updated_at, updated_by, deleted)
              VALUES ('track', ?1, ?2, ?3, 0)
              ON CONFLICT(target_kind, target_id) DO UPDATE SET
                 deleted = 0, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
-            params![t, now, device],
+            params![t, keep_at, device],
         )?;
         tx.execute(
             "UPDATE likes SET deleted = 1, updated_at = ?2, updated_by = ?3
@@ -1027,6 +1039,34 @@ impl Library {
             ))?;
             let rows = stmt.query_map([file_hash], source_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// All live local lossless sources (FLAC/ALAC/WAV/AIFF/APE/WavPack) on this device.
+    pub fn local_lossless_sources(&self) -> Result<Vec<Source>> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {SOURCE_COLS} FROM source
+                  WHERE kind = 'local_file' AND trashed_at IS NULL AND available = 1
+                    AND lower(codec) IN ('flac', 'alac', 'wav', 'aiff', 'ape', 'wavpack')
+                  ORDER BY added_at, id"
+            ))?;
+            let rows = stmt.query_map([], source_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Atomically removes a local `source` row (optionally inserting a replacement
+    /// local source such as a transcoded Opus copy first) and refreshes the track's
+    /// active source. Local only: never touches remote peers' files.
+    pub fn replace_local_source(&self, old: SourceId, track: TrackId, replacement: Option<&Source>) -> Result<()> {
+        self.write(|tx| {
+            if let Some(new_src) = replacement {
+                add_source_in(tx, new_src)?;
+            }
+            tx.execute("DELETE FROM source WHERE id = ?1 AND kind = 'local_file'", [old.to_string()])?;
+            refresh_active(tx, track)?;
+            Ok(())
         })
     }
 

@@ -216,7 +216,7 @@ pub(super) fn dot_phase(ctx: &egui::Context, key: egui::Id, angle: f32, per_radi
 /// the bass, backwards when `ccw`) only while playing: a pause brakes it
 /// in a fraction of a second where it is, and play goes on from there.
 /// `period` 0 = still.
-pub(super) fn turn(ui: &Ui, id: egui::Id, playing: bool, bass: f32, period: f32, ccw: bool) -> f32 {
+pub(crate) fn turn(ui: &Ui, id: egui::Id, playing: bool, bass: f32, period: f32, ccw: bool) -> f32 {
     let ctx = ui.ctx();
     let now = anim::now(ctx);
     // Not the cover morph: that one takes its time, and the ring would

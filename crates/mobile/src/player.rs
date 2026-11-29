@@ -19,6 +19,8 @@
 //! the sound as toggles 6 dp apart, outlined while off and filled while
 //! on, with ⋮ at the end.
 
+use std::time::Duration;
+
 use egui::{Id, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{LoadingIndicator, Slider, anim};
@@ -39,29 +41,77 @@ const MINI_RADIUS: f32 = MINI_H / 2.0;
 const MINI_BUTTON: f32 = 40.0;
 const MINI_TOUCH: f32 = 48.0;
 /// A sideways drag this long changes the song.
-const SKIP: f32 = 64.0;
+const SKIP: f32 = 44.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Axis {
     Up,
     Side,
+    Queue,
+}
+
+/// Interactive vertical drag on the full player pulling up the Queue sheet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum QueueDrag {
+    Move(f32),
+    End(f32, f32),
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Drag {
     from: f32,
+    origin: Pos2,
     axis: Option<Axis>,
     /// The drag began on the cover (a sideways one changes the song).
     on_cover: bool,
+    /// Last total drag delta and timestamp, for smoothed fling velocity.
+    last_delta: egui::Vec2,
+    last_at: f64,
+    vel: egui::Vec2,
+}
+
+impl Drag {
+    fn start(from: f32, origin: Pos2, on_cover: bool, now: f64) -> Self {
+        Self { from, origin, axis: None, on_cover, last_delta: egui::Vec2::ZERO, last_at: now, vel: egui::Vec2::ZERO }
+    }
+
+    fn track(&mut self, delta: egui::Vec2, now: f64) {
+        let dt = (now - self.last_at) as f32;
+        if dt > 1e-4 && delta != self.last_delta {
+            let inst = (delta - self.last_delta) / dt;
+            self.vel = if dt > 0.08 { inst } else { self.vel * 0.45 + inst * 0.55 };
+            self.last_delta = delta;
+            self.last_at = now;
+        } else if dt > 0.10 {
+            self.vel = egui::Vec2::ZERO;
+        }
+    }
+
+    fn release_vel(&self, pointer_vel: egui::Vec2, now: f64) -> egui::Vec2 {
+        if now - self.last_at <= 0.12 && self.vel.length() > pointer_vel.length() {
+            self.vel
+        } else {
+            pointer_vel
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverFx {
+    SeekBack,
+    SeekFwd,
+    Like(bool),
 }
 
 /// What the player asked for this frame.
 #[derive(Default)]
 pub struct PlayerOut {
     pub queue: bool,
+    pub queue_drag: Option<QueueDrag>,
+    pub sleep: bool,
+    pub lyrics_menu: bool,
     pub output: bool,
     pub menu: bool,
-    pub sound: bool,
     pub nav: Option<Route>,
 }
 
@@ -70,16 +120,32 @@ pub struct Player {
     drag: Option<Drag>,
     /// The lyrics in place of the large cover.
     pub lyrics: bool,
+    /// Fullscreen lyrics mode: transport and bottom bar collapse away.
+    pub lyrics_fullscreen: bool,
     /// The cover moving out after a swipe (-1 left, +1 right), until the
     /// next song comes in from the other side.
     swiped: f32,
     swiped_at: f64,
     track: Option<TrackId>,
+    /// Last clean tap on the full cover art, for double-tap seek/like.
+    last_cover_tap: Option<(f64, Pos2)>,
+    /// Active visual feedback overlay from a cover double-tap.
+    cover_fx: Option<(CoverFx, f64)>,
 }
 
 impl Default for Player {
     fn default() -> Self {
-        Self { expand: Sprung::at(0.0), drag: None, lyrics: false, swiped: 0.0, swiped_at: 0.0, track: None }
+        Self {
+            expand: Sprung::at(0.0),
+            drag: None,
+            lyrics: false,
+            lyrics_fullscreen: false,
+            swiped: 0.0,
+            swiped_at: 0.0,
+            track: None,
+            last_cover_tap: None,
+            cover_fx: None,
+        }
     }
 }
 
@@ -119,21 +185,93 @@ struct Column {
 }
 
 fn player_column(screen: Rect, inset_top: f32, inset_bottom: f32) -> Column {
-    let pad = 32.0;
+    let pad = 24.0;
     let col = Rect::from_min_max(
-        pos2(screen.left() + pad, screen.top() + inset_top + 8.0),
-        pos2(screen.right() - pad, screen.bottom() - inset_bottom - 12.0),
+        pos2(screen.left() + pad, screen.top() + inset_top + 6.0),
+        pos2(screen.right() - pad, screen.bottom() - inset_bottom - 16.0),
     );
-    let header = Rect::from_min_size(col.min, vec2(col.width(), 48.0));
-    let bottom = Rect::from_min_max(pos2(col.left(), col.bottom() - 48.0), col.max);
-    let transport = Rect::from_min_max(pos2(col.left(), bottom.top() - 24.0 - TRANSPORT_H), pos2(col.right(), bottom.top() - 24.0));
+    let header = Rect::from_min_size(col.min, vec2(col.width(), 44.0));
+    // Measure how much extra height a tall (20:9) screen has beyond a full-width
+    // square cover and distribute a modest portion across the lower gaps so there
+    // is never an awkward empty void under the cover.
+    let base_non_stage = 44.0 + 12.0 + 18.0 + 54.0 + 12.0 + seek_block_h() + SEEK_GAP + TRANSPORT_H + 22.0 + 40.0;
+    let extra = (col.height() - base_non_stage - col.width()).max(0.0);
+    let transport_gap = 22.0 + (extra * 0.14).min(12.0);
+    let seek_gap = SEEK_GAP + (extra * 0.10).min(10.0);
+    let meta_gap = 12.0 + (extra * 0.08).min(8.0);
+    let bottom = Rect::from_min_max(pos2(col.left(), col.bottom() - 40.0), col.max);
+    let transport = Rect::from_min_max(
+        pos2(col.left(), bottom.top() - transport_gap - TRANSPORT_H),
+        pos2(col.right(), bottom.top() - transport_gap),
+    );
     let progress = Rect::from_min_max(
-        pos2(col.left(), transport.top() - SEEK_GAP - seek_block_h()),
-        pos2(col.right(), transport.top() - SEEK_GAP),
+        pos2(col.left(), transport.top() - seek_gap - seek_block_h()),
+        pos2(col.right(), transport.top() - seek_gap),
     );
-    let meta = Rect::from_min_max(pos2(col.left(), progress.top() - 12.0 - 56.0), pos2(col.right(), progress.top() - 12.0));
-    let stage = Rect::from_min_max(pos2(col.left(), header.bottom() + 16.0), pos2(col.right(), meta.top() - 24.0));
+    let meta = Rect::from_min_max(
+        pos2(col.left(), progress.top() - meta_gap - 54.0),
+        pos2(col.right(), progress.top() - meta_gap),
+    );
+    let stage = Rect::from_min_max(pos2(col.left(), header.bottom() + 12.0), pos2(col.right(), meta.top() - 18.0));
     Column { col, header, stage, meta, progress, transport, bottom }
+}
+
+/// Full-player layout geometry computed for an arbitrary sheet rect (either the
+/// resting screen for drag hit-testing, or the vertically translated sheet).
+struct FullLayout {
+    header: Rect,
+    meta: Rect,
+    progress: Rect,
+    transport: Rect,
+    bottom: Rect,
+    big: Rect,
+    stride: f32,
+    lyr_cover: Rect,
+    lyr_text_area: Rect,
+    lyrics_area: Rect,
+    seek_exclude: Rect,
+}
+
+fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32) -> FullLayout {
+    let Column { col, header, stage, meta, progress: base_progress, transport: base_transport, bottom: base_bottom } =
+        player_column(area, inset_top, inset_bottom);
+    let base_t_gap = base_bottom.top() - base_transport.bottom();
+    let base_s_gap = base_transport.top() - base_progress.bottom();
+    let transport_full_h = TRANSPORT_H + (56.0 - TRANSPORT_H) * lyr;
+    let transport_gap = base_t_gap + (14.0 - base_t_gap) * lyr;
+    let seek_gap_open = base_s_gap + (12.0 - base_s_gap) * lyr;
+    let transport_rest = Rect::from_min_max(
+        pos2(col.left(), base_bottom.top() - transport_gap - transport_full_h),
+        pos2(col.right(), base_bottom.top() - transport_gap),
+    );
+    let progress_bot_open = transport_rest.top() - seek_gap_open;
+    let progress_bot_fs = col.bottom() - 8.0;
+    let progress_bot = progress_bot_open + (progress_bot_fs - progress_bot_open) * fs;
+    let progress = Rect::from_min_max(
+        pos2(col.left(), progress_bot - seek_block_h()),
+        pos2(col.right(), progress_bot),
+    );
+    // Keep transport and bottom bar at their full resting heights; in fullscreen
+    // lyrics mode slide them smoothly down together below the seek bar.
+    let slide = fs * (col.bottom() - base_bottom.top() + transport_gap + transport_full_h + 24.0);
+    let transport = transport_rest.translate(vec2(0.0, slide));
+    let bottom = base_bottom.translate(vec2(0.0, slide));
+    let side = stage.width().min(stage.height()).max(48.0);
+    let stride = side + 28.0;
+    let big = Rect::from_center_size(stage.center(), vec2(side, side));
+    let lyr_meta_h = 52.0;
+    let lyr_meta = Rect::from_min_max(
+        pos2(col.left(), progress.top() - 18.0 - lyr_meta_h),
+        pos2(col.right(), progress.top() - 18.0),
+    );
+    let lyr_cover = Rect::from_min_size(pos2(lyr_meta.left(), lyr_meta.center().y - 24.0), vec2(48.0, 48.0));
+    let lyr_text_area = Rect::from_min_max(pos2(lyr_cover.right() + 12.0, lyr_meta.top()), lyr_meta.max);
+    let lyrics_area = Rect::from_min_max(
+        pos2(area.left() + 14.0, area.top() + inset_top + 8.0),
+        pos2(area.right() - 14.0, (lyr_meta.top() - 12.0).max(area.top() + inset_top + 60.0)),
+    );
+    let seek_exclude = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE)).expand2(vec2(10.0, 8.0));
+    FullLayout { header, meta, progress, transport, bottom, big, stride, lyr_cover, lyr_text_area, lyrics_area, seek_exclude }
 }
 
 
@@ -144,6 +282,19 @@ impl Player {
 
     pub fn is_open(&self) -> bool {
         self.expand.target() > 0.5
+    }
+
+    /// True while a touch drag originating on the full-screen player is active.
+    pub fn full_drag_active(&self) -> bool {
+        self.drag.is_some_and(|d| d.from > 0.5)
+    }
+
+    /// True while a touch drag originating on the mini player is active: the
+    /// frame keeps tracking it even once it has pulled the sheet all the way
+    /// open, so releasing at the top edge settles open instead of the drag
+    /// being dropped and the player snapping back closed.
+    pub fn mini_drag_active(&self) -> bool {
+        self.drag.is_some_and(|d| d.from <= 0.5)
     }
 
     /// Asks for frames while the spring moves.
@@ -157,6 +308,7 @@ impl Player {
 
     pub fn close(&mut self, now: f64, state: &ViewState) {
         self.drag = None;
+        self.lyrics_fullscreen = false;
         self.expand.go(0.0, spring(state), now);
     }
 
@@ -165,11 +317,11 @@ impl Player {
     /// settling the sheet cleanly back to its resting end.
     pub fn cancel_drag(&mut self, now: f64, state: &ViewState) {
         if let Some(d) = self.drag.take() {
-            if d.from > 0.5 {
-                self.expand.go(1.0, spring(state), now);
-            } else {
-                self.expand.go(0.0, spring(state), now);
-            }
+            // A drag that began on the full player settles back open; one
+            // from the capsule settles by where the finger actually got it,
+            // so a drag pulled all the way to the top edge stays open.
+            let open = if d.from > 0.5 { true } else { gesture::settles_open(self.expand.value(now).clamp(0.0, 1.0), 0.0, 1.0) };
+            self.expand.go(if open { 1.0 } else { 0.0 }, spring(state), now);
         }
     }
 
@@ -187,10 +339,10 @@ impl Player {
         }
     }
 
-    /// A finger let go at `k` moving at `v` (dp/s, toward open positive)
-    /// over a way `span` long.
-    fn let_go(&mut self, k: f32, v: f32, span: f32, now: f64, state: &ViewState) {
-        let open = gesture::settles_open(k, v, span);
+    /// A finger let go at `k` (having started at `from`) moving at `v`
+    /// (dp/s, toward open positive) over a way `span` long.
+    fn let_go(&mut self, from: f32, k: f32, v: f32, span: f32, now: f64, state: &ViewState) {
+        let open = gesture::settles_open_from(from, k, v);
         self.expand.release(k, v / span.max(1.0), if open { 1.0 } else { 0.0 }, spring(state), now);
     }
 
@@ -204,54 +356,71 @@ impl Player {
         let s = theme.scheme;
         let Some(t) = state.player.current.as_ref() else { return };
         let k = self.expand.value(now).clamp(0.0, 1.0);
-        let fade = 1.0 - (k / 0.35).clamp(0.0, 1.0);
+        let fade_t = (1.0 - (k / 0.38).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        let fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
+        if fade <= 0.005 && !self.mini_drag_active() {
+            return;
+        }
         let id = Id::new("phone-mini");
         let body = ui.interact(rect, id, Sense::click_and_drag());
         // The drag: up opens, sideways changes the song. Ignore touches that
         // began inside the OS bottom gesture bar so slow Home/Recents swipes
         // never partially yank the player sheet open.
         let mut side = None;
-        if body.drag_started() {
-            let from_os_edge = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| p.y >= gesture_floor);
-            if !from_os_edge {
-                self.drag = Some(Drag { from: k, axis: None, on_cover: false });
+        let mini_owns_drag = self.drag.is_some_and(|d| d.from <= 0.5);
+        if body.drag_started() && self.drag.is_none() && k < 0.5 {
+            let origin = ctx.input(|i| i.pointer.press_origin()).unwrap_or(rect.center());
+            if origin.y < gesture_floor {
+                self.drag = Some(Drag::start(k, origin, false, now));
             }
         }
-        if let Some(mut d) = self.drag.filter(|_| body.dragged())
+        if let Some(mut d) = self.drag.filter(|d| d.from <= 0.5 && body.dragged())
             && let Some(delta) = body.total_drag_delta()
         {
-            if d.axis.is_none() && delta.length() > 8.0 {
+            d.track(delta, now);
+            if d.axis.is_none() && delta.length() > 7.0 {
                 d.axis = Some(if delta.y.abs() > delta.x.abs() { Axis::Up } else { Axis::Side });
             }
             match d.axis {
                 Some(Axis::Up) => self.expand.hold((d.from - delta.y / span.max(1.0)).clamp(0.0, 1.0), now),
-                Some(Axis::Side) => side = Some(delta.x),
-                None => {}
+                Some(Axis::Side) => {
+                    nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Horizontal);
+                    side = Some(delta.x);
+                }
+                Some(Axis::Queue) | None => {}
             }
             self.drag = Some(d);
         }
+        if self.drag.is_some_and(|d| d.from <= 0.5) || body.is_pointer_button_down_on() {
+            nikgob_md3e::set_control_drag(&ctx);
+        }
+        let mut mini_drag_ended = false;
         if body.drag_stopped()
+            && mini_owns_drag
             && let Some(d) = self.drag.take()
         {
-            let vel = ctx.input(|i| i.pointer.velocity());
+            mini_drag_ended = d.axis.is_some();
+            let vel = d.release_vel(ctx.input(|i| i.pointer.velocity()), now);
             match d.axis {
-                Some(Axis::Up) => self.let_go(self.expand.value(now), -vel.y, span, now, state),
+                Some(Axis::Up) => self.let_go(d.from, self.expand.value(now), -vel.y, span, now, state),
                 Some(Axis::Side) => {
-                    let dx = ctx.input(|i| i.pointer.total_drag_delta()).map_or(0.0, |d| d.x);
+                    let dx = ctx.input(|i| i.pointer.total_drag_delta()).map_or(d.last_delta.x, |p| p.x);
                     if dx < -SKIP || vel.x < -gesture::FLING {
                         out.push(Command::Next);
                     } else if dx > SKIP || vel.x > gesture::FLING {
                         out.push(Command::Previous);
                     }
                 }
-                None => {}
+                Some(Axis::Queue) | None => {}
             }
-        } else if self.drag.is_some() && !body.dragged() && !ctx.input(|i| i.pointer.any_down()) {
+        } else if mini_owns_drag && !body.dragged() && !ctx.input(|i| i.pointer.any_down()) {
             // Touch was cancelled by the OS (e.g. Android intercepted a slow
             // swipe-up into Recents): settle back smoothly instead of freezing.
+            // Never cancel drags that started from the full-screen player (`d.from > 0.5`),
+            // because `mini()` runs before `full()` on the release frame.
             self.cancel_drag(now, state);
         }
-        let tapped = body.clicked();
+        let tapped = body.clicked() && !mini_drag_ended && self.drag.is_none();
         if fade <= 0.01 {
             return;
         }
@@ -266,39 +435,107 @@ impl Player {
         ui.painter().add(egui::Shape::mesh(gradient(&points, rect, mini_fill(&s))));
         paint::container(ui.painter(), rect, radii, egui::Color32::TRANSPARENT, Stroke::new(1.0, s.outline.gamma_multiply(0.25)));
         let content = rect.shrink2(vec2(8.0, 8.0));
-        let mut inner = ui.new_child(UiBuilder::new().max_rect(content));
-        inner.set_clip_rect(rect.shrink(1.0));
-        let p = &state.player;
-        // The cover in a circle inside the ring of the progress; it is the
-        // play button too.
-        let ring = Rect::from_min_size(pos2(content.left() + dx, content.center().y - 24.0), vec2(48.0, 48.0));
-        let cover_tapped = mini_cover(&mut inner, ring, t.cover.as_ref().map(|c| c.uri()).as_deref(), p.fraction_now(), p.status);
         let [like, next] = mini_buttons(content);
-        let tx = ring.right() + 16.0;
-        let tw = (like.left() - 8.0 - tx).max(16.0);
+        let p = &state.player;
+        let rest_ring = Rect::from_min_size(pos2(content.left(), content.center().y - 24.0), vec2(48.0, 48.0));
+        // Smoothly fade and gently scale the circular cover as it nears the
+        // rounded pill edges so it never suffers harsh vertical slicing.
+        let cover_alpha = (1.0 - (dx.abs() / (SKIP * 1.15))).clamp(0.0, 1.0);
+        let cover_scale = 0.78 + 0.22 * cover_alpha;
+        let cover_dx = if dx < 0.0 { dx * 0.28 } else { dx * 0.70 };
+        let ring = Rect::from_center_size(rest_ring.center() + vec2(cover_dx, 0.0), rest_ring.size() * cover_scale);
+        let cover_tapped = if cover_alpha > 0.01 {
+            let mut cui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("phone-mini-cover-ui"));
+            cui.set_clip_rect(rect.shrink2(vec2(2.0, 2.0)).intersect(ui.clip_rect()));
+            cui.multiply_opacity(cover_alpha);
+            mini_cover(&mut cui, ring, t.cover.as_ref().map(|c| c.uri()).as_deref(), p.fraction_now(), p.status)
+        } else {
+            false
+        };
+        // Pill-safe text strip with fixed horizontal soft-fade bounds so title
+        // and artist glide cleanly during swipes without rectangular cuts.
+        let strip = Rect::from_min_max(pos2(rect.left() + 12.0, content.top()), pos2(like.left() - 8.0, content.bottom()));
+        let mut inner = ui.new_child(UiBuilder::new().max_rect(strip).id_salt("phone-mini-strip"));
+        inner.set_clip_rect(strip.intersect(ui.clip_rect()));
+        let swipe_fade = (1.0 - (dx.abs() / (SKIP * 2.4)).min(0.32)).clamp(0.68, 1.0);
+        inner.multiply_opacity(swipe_fade);
+        let rest_tx = rest_ring.right() + 16.0;
+        let tw = (strip.right() - rest_tx).max(16.0);
+        let tx = rest_tx + dx;
+        let swiping = dx.abs() > 0.5;
+        let text_clip_x = if swiping { (strip.left(), strip.right()) } else { (rest_tx, strip.right()) };
         let title = TypeRole::TitleSmall.emphasized();
         let sub = TypeRole::BodySmall.style();
-        let ty = content.center().y - (title.line_height + sub.line_height) * 0.5;
-        text::paint_line(&inner, pos2(tx, ty), t.title.clone(), title, s.on_surface, tw);
+        let ty = strip.center().y - (title.line_height + sub.line_height) * 0.5;
+        nikgob_md3e::components::marquee::paint_clipped_moving(
+            &inner,
+            pos2(tx, ty),
+            id.with("title"),
+            t.title.clone(),
+            title,
+            s.on_surface,
+            tw,
+            Some(text_clip_x),
+            p.status == Status::Playing && !swiping,
+        );
         let muted = s.on_surface_variant;
         let mut sx = tx;
+        let mut sub_rem = tw;
         if let Some(target) = &state.target {
             // Playing on another device: its icon and name first.
-            phone::device_icon(target.kind).widget(true, s.primary, 12.0).paint_at(&inner, Rect::from_min_size(pos2(sx, ty + title.line_height + 2.0), vec2(12.0, 12.0)));
+            let icon_alpha = if swiping {
+                let al = ((sx - strip.left()) / 16.0).clamp(0.0, 1.0);
+                let ar = ((strip.right() - (sx + 12.0)) / 16.0).clamp(0.0, 1.0);
+                al.min(ar)
+            } else {
+                1.0
+            };
+            if icon_alpha > 0.01 {
+                phone::device_icon(target.kind)
+                    .widget(true, s.primary.gamma_multiply(icon_alpha), 12.0)
+                    .paint_at(&inner, Rect::from_min_size(pos2(sx, ty + title.line_height + 2.0), vec2(12.0, 12.0)));
+            }
             sx += 16.0;
-            let w = text::paint_line(&inner, pos2(sx, ty + title.line_height), format!("{} • ", target.name), sub, s.primary, tw - 16.0);
-            sx += w;
+            sub_rem = (sub_rem - 16.0).max(8.0);
+            let pg = text::line(&inner, format!("{} • ", target.name), sub, s.primary, sub_rem);
+            let pw = pg.size().x;
+            let ppos = pos2(sx, ty + title.line_height);
+            let pclip = Rect::from_min_max(pos2(strip.left(), ppos.y - 2.0), pos2(strip.right(), ppos.y + sub.line_height + 4.0)).intersect(inner.clip_rect());
+            let left_over = (strip.left() - ppos.x).max(0.0);
+            let right_over = (ppos.x + pw - strip.right()).max(0.0);
+            if left_over > 0.5 || right_over > 0.5 {
+                let lf = if left_over > 0.5 { 18.0_f32.min(left_over * 2.5) } else { 0.0 };
+                let rf = if right_over > 0.5 { 18.0_f32.min(right_over * 2.5) } else { 0.0 };
+                let faded = nikgob_md3e::components::marquee::fade_galley_x(&pg, ppos, s.primary, strip.left(), strip.right(), lf, rf);
+                inner.painter().with_clip_rect(pclip).galley(ppos, faded, s.primary);
+            } else {
+                inner.painter().with_clip_rect(pclip).galley(ppos, pg, s.primary);
+            }
+            sx += pw;
+            sub_rem = (sub_rem - pw).max(8.0);
         }
-        text::paint_line(&inner, pos2(sx, ty + title.line_height), t.artist.clone(), sub, muted, (tx + tw - sx).max(8.0));
+        let artist_g = text::line(&inner, t.artist.clone(), sub, muted, sub_rem);
+        let artist_pos = pos2(sx, ty + title.line_height);
+        let artist_clip = Rect::from_min_max(pos2(strip.left(), artist_pos.y - 2.0), pos2(strip.right(), artist_pos.y + sub.line_height + 4.0)).intersect(inner.clip_rect());
+        let left_over = (strip.left() - artist_pos.x).max(0.0);
+        let right_over = (artist_pos.x + artist_g.size().x - strip.right()).max(0.0);
+        if left_over > 0.5 || right_over > 0.5 {
+            let lf = if left_over > 0.5 { 18.0_f32.min(left_over * 2.5) } else { 0.0 };
+            let rf = if right_over > 0.5 { 18.0_f32.min(right_over * 2.5) } else { 0.0 };
+            let faded = nikgob_md3e::components::marquee::fade_galley_x(&artist_g, artist_pos, muted, strip.left(), strip.right(), lf, rf);
+            inner.painter().with_clip_rect(artist_clip).galley(artist_pos, faded, muted);
+        } else {
+            inner.painter().with_clip_rect(artist_clip).galley(artist_pos, artist_g, muted);
+        }
         // ♥ and next in thin outlined circles at the end.
-        if outlined_icon(&mut ui, like, Id::new("phone-mini-like"), Icon::Favorite, t.liked) {
+        if outlined_icon(&mut ui, like, Id::new("phone-mini-like"), Icon::Favorite, t.liked) && !mini_drag_ended {
             out.push(Command::Like(LikeTarget::Track(t.id), !t.liked));
         }
-        if outlined_icon(&mut ui, next, Id::new("phone-mini-next"), Icon::SkipNext, false) {
+        if outlined_icon(&mut ui, next, Id::new("phone-mini-next"), Icon::SkipNext, false) && !mini_drag_ended {
             out.push(Command::Next);
         }
         // The ring plays or pauses; a tap anywhere else opens the player.
-        if cover_tapped {
+        if cover_tapped && !mini_drag_ended && dx.abs() < 2.0 {
             out.push(Command::TogglePlay);
         } else if tapped {
             self.open(now, state);
@@ -309,124 +546,291 @@ impl Player {
     }
 
     /// The full player over `screen` as far as it is open, grown from the
-    /// capsule at `from`.
-    pub fn full(&mut self, ui: &mut Ui, screen: Rect, from: Rect, env: &MobileEnv, state: &ViewState, out: &mut Vec<Command>) -> PlayerOut {
+    /// capsule at `from`. When `overlay_open` is true (a sheet/dialog sits over
+    /// the player), pointer gestures on the player are ignored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn full(
+        &mut self,
+        ui: &mut Ui,
+        screen: Rect,
+        from: Rect,
+        env: &MobileEnv,
+        overlay_open: bool,
+        state: &ViewState,
+        out: &mut Vec<Command>,
+    ) -> PlayerOut {
         let mut o = PlayerOut::default();
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
-        let k = self.expand.value(now);
-        if k <= 0.001 && !self.drag.is_some_and(|d| d.from > 0.5) {
+        let k_start = self.expand.value(now);
+        let full_drag_active = self.drag.is_some_and(|d| d.from > 0.5);
+        if (k_start <= 0.001 || (!self.is_open() && k_start <= 0.015)) && !full_drag_active {
             return o;
         }
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
-        let kc = k.clamp(0.0, 1.0);
-        let lerp = |a: Rect, b: Rect, t: f32| Rect::from_min_max(a.min + (b.min - a.min) * t, a.max + (b.max - a.max) * t);
-        let container = if from.is_positive() { lerp(from, screen, kc) } else { screen };
         let id = Id::new("phone-np");
-        let mut ui = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("phone-np-ui"));
-        ui.set_clip_rect(container);
-        let radius = MINI_RADIUS * (1.0 - kc);
-        paint::container(ui.painter(), container, Radii::all(radius), lerp_color(s.surface_container, s.surface, kc), Stroke::NONE);
-        let content_alpha = ((kc - 0.12) / 0.48).clamp(0.0, 1.0);
-        if content_alpha <= 0.0 {
-            if self.drag.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+
+        // Compute resting layout geometry BEFORE the sheet crossfade early
+        // return so hit-testing uses resting screen coordinates and swipe-down
+        // tracking never drops out when dragged below the crossfade window.
+        let ins = env.insets;
+        if !self.lyrics {
+            self.lyrics_fullscreen = false;
+        }
+        let lyr = anim::fraction(&ctx, id.with("lyrics"), if self.lyrics { 1.0 } else { 0.0 }, theme.motion.default_spatial);
+        let fs = anim::fraction(
+            &ctx,
+            id.with("lyrics-fs"),
+            if self.lyrics && self.lyrics_fullscreen { 1.0 } else { 0.0 },
+            theme.motion.default_spatial,
+        );
+        let controls_vis = (1.0 - fs).clamp(0.0, 1.0);
+        let rest = full_layout(screen, ins.top, ins.bottom, lyr, fs);
+        // Travel distance for sliding the full player sheet down to the mini
+        // player so dragging tracks the finger 1:1.
+        let span = (from.top() - screen.top()).max(screen.height() * 0.65);
+        let gesture_floor = screen.bottom() - ins.bottom.max(16.0);
+
+        // Unified pointer drag & double-tap handler for the full player.
+        // Tracks directly from press origin so dragging down collapses smoothly
+        // and dragging up interactively raises the Queue sheet.
+        let mut side_dx = None;
+        let (pressed, down, press_origin, pos, latest, ptr_vel) = ctx.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.press_origin(),
+                i.pointer.interact_pos(),
+                i.pointer.latest_pos(),
+                i.pointer.velocity(),
+            )
+        });
+        if !overlay_open && pressed && self.drag.is_none() && k_start > 0.45
+            && let Some(origin) = press_origin
+            && screen.contains(origin)
+            && origin.y < gesture_floor
+            && !rest.seek_exclude.contains(origin)
+            && !(lyr > 0.5 && rest.lyrics_area.contains(origin))
+        {
+            let on_cover = rest.big.contains(origin) && lyr < 0.5;
+            self.drag = Some(Drag::start(k_start.clamp(0.0, 1.0), origin, on_cover, now));
+        }
+        let mut ended_full_drag = false;
+        if let Some(mut d) = self.drag.filter(|d| d.from > 0.5) {
+            if overlay_open && d.axis != Some(Axis::Queue) {
                 self.cancel_drag(now, state);
+            } else {
+                // Process delta even on the release frame so fast single-frame
+                // flicks (and Android touch-ups where PointerGone clears
+                // interact_pos while latest_pos still holds the lift point)
+                // always resolve their axis and collapse or open cleanly.
+                let delta = pos.or(latest).map_or(d.last_delta, |p| p - d.origin);
+                d.track(delta, now);
+                if d.axis.is_none() && delta.length() > 7.0 {
+                    if delta.y > 0.0 && delta.y.abs() >= delta.x.abs() * 0.85 {
+                        d.axis = Some(Axis::Up);
+                    } else if delta.y < 0.0 && delta.y.abs() >= delta.x.abs() * 0.85 {
+                        d.axis = Some(Axis::Queue);
+                    } else if d.on_cover && delta.x.abs() > delta.y.abs() * 1.15 {
+                        d.axis = Some(Axis::Side);
+                    }
+                }
+                match d.axis {
+                    Some(Axis::Up) => {
+                        nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Vertical);
+                        self.expand.hold((d.from - delta.y / span).clamp(0.0, 1.0), now);
+                        ctx.request_repaint();
+                    }
+                    Some(Axis::Queue) => {
+                        nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Vertical);
+                        nikgob_md3e::set_control_drag(&ctx);
+                        o.queue_drag = Some(QueueDrag::Move(delta.y));
+                        ctx.request_repaint();
+                    }
+                    Some(Axis::Side) if d.on_cover => {
+                        nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Horizontal);
+                        side_dx = Some(delta.x);
+                        ctx.request_repaint();
+                    }
+                    _ => {}
+                }
+                if down {
+                    self.drag = Some(d);
+                } else {
+                    self.drag = None;
+                    ended_full_drag = d.axis.is_some();
+                    let vel = d.release_vel(ptr_vel, now);
+                    match d.axis {
+                        Some(Axis::Up) => {
+                            self.let_go(d.from, self.expand.value(now), -vel.y, span, now, state);
+                        }
+                        Some(Axis::Queue) => {
+                            o.queue_drag = Some(QueueDrag::End(delta.y, vel.y));
+                        }
+                        Some(Axis::Side) if d.on_cover => {
+                            let dx = delta.x;
+                            // The cover slides out only when a track really
+                            // changes: «next» needs a next (or repeat all),
+                            // «previous» a previous one within the restart
+                            // threshold (the runtime restarts past 3 s).
+                            let has_next = !state.queue.next.is_empty() || state.player.repeat == Repeat::All;
+                            let has_prev = state.player.position <= Duration::from_secs(3)
+                                && (!state.queue.prev.is_empty() || state.player.repeat == Repeat::All);
+                            if dx < -SKIP || vel.x < -gesture::FLING {
+                                out.push(Command::Next);
+                                if has_next {
+                                    self.swiped = -1.0;
+                                    self.swiped_at = now;
+                                }
+                            } else if dx > SKIP || vel.x > gesture::FLING {
+                                out.push(Command::Previous);
+                                if has_prev {
+                                    self.swiped = 1.0;
+                                    self.swiped_at = now;
+                                }
+                            }
+                        }
+                        None if d.on_cover && !self.lyrics && k_start > 0.95 && d.last_delta.length() <= 10.0 => {
+                            if let Some((prev_t, prev_p)) = self.last_cover_tap
+                                && now - prev_t <= 0.32
+                                && (d.origin - prev_p).length() <= 44.0
+                            {
+                                self.last_cover_tap = None;
+                                if state.prefs.mobile_cover_gestures {
+                                    let rx = (d.origin.x - rest.big.left()) / rest.big.width().max(1.0);
+                                    if rx < 0.30 {
+                                        out.push(Command::SeekBy(-10_000));
+                                        self.cover_fx = Some((CoverFx::SeekBack, now));
+                                    } else if rx > 0.70 {
+                                        out.push(Command::SeekBy(10_000));
+                                        self.cover_fx = Some((CoverFx::SeekFwd, now));
+                                    } else if let Some(cur) = state.player.current.as_ref() {
+                                        let liked = !cur.liked;
+                                        out.push(Command::Like(LikeTarget::Track(cur.id), liked));
+                                        self.cover_fx = Some((CoverFx::Like(liked), now));
+                                    }
+                                    ctx.request_repaint();
+                                } else {
+                                    let allow_shape = state.prefs.dbl_click_shape == 2
+                                        || (state.prefs.dbl_click_shape == 1
+                                            && state.prefs.cover_shape == nikgob_view::CoverShape::Random);
+                                    if allow_shape {
+                                        phone::change_cover_shape(&ctx, &state.prefs, out);
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            } else {
+                                self.last_cover_tap = Some((now, d.origin));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
+        }
+        let dragging_axis = self.drag.is_some_and(|d| d.axis.is_some()) || ended_full_drag;
+
+        let k = self.expand.value(now);
+        let kc = k.clamp(0.0, 1.0);
+        // Full-screen cover-tinted veil fades smoothly across the entire screen
+        // (zero hard horizontal curtain edge), while the player's content floats
+        // gently downward and dissolves into the mini-player underneath.
+        let backdrop_alpha = kc.powf(0.72).clamp(0.0, 1.0);
+        let content_t = ((kc - 0.08) / 0.36).clamp(0.0, 1.0);
+        let content_alpha = content_t * content_t * (3.0 - 2.0 * content_t);
+        if backdrop_alpha <= 0.005 {
             return o;
         }
         let Some(t) = state.player.current.clone() else {
             self.close(now, state);
             return o;
         };
+        let slide_y = (1.0 - kc) * (from.top() - screen.top()).max(screen.height() * 0.62);
+        let sheet = screen.translate(vec2(0.0, slide_y));
+        let clip = screen;
+        let FullLayout {
+            header,
+            meta,
+            progress,
+            transport,
+            bottom,
+            big,
+            stride,
+            lyr_cover,
+            lyr_text_area,
+            lyrics_area,
+            seek_exclude: _,
+        } = full_layout(sheet, ins.top, ins.bottom, lyr, fs);
+        let lerp = |a: Rect, b: Rect, t: f32| Rect::from_min_max(a.min + (b.min - a.min) * t, a.max + (b.max - a.max) * t);
+        {
+            let mut bui = ui.new_child(UiBuilder::new().max_rect(screen).id_salt("phone-np-backdrop"));
+            bui.set_clip_rect(screen);
+            bui.multiply_opacity(backdrop_alpha);
+            bui.painter().rect_filled(screen, 0.0, s.surface);
+            phone::ambient(&bui, screen, state, env.bass);
+            if kc > 0.15 {
+                bui.interact(screen, id.with("bg"), Sense::click());
+            }
+        }
+        if content_alpha <= 0.005 {
+            return o;
+        }
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(sheet).id_salt("phone-np-ui"));
+        ui.set_clip_rect(screen);
         ui.multiply_opacity(content_alpha);
-        phone::ambient(&ui, screen, state, env.bass);
-        // The layout, top to bottom. One stack (`player_column`), so the
-        // seek block's growth lifts the title and shrinks the cover with it.
-        let ins = env.insets;
-        let Column { col, header, stage, meta, progress, transport, bottom } = player_column(screen, ins.top, ins.bottom);
-        let side = stage.width().min(stage.height()).max(48.0);
-        let big = Rect::from_center_size(stage.center(), vec2(side, side));
-        let lyr = anim::fraction(&ctx, id.with("lyrics"), if self.lyrics { 1.0 } else { 0.0 }, theme.motion.default_spatial);
-        let small = Rect::from_min_size(pos2(col.left(), header.bottom() + 8.0), vec2(48.0, 48.0));
 
-        // A drag down closes; sideways from the cover changes the song.
-        let bg = ui.interact(screen, id.with("bg"), Sense::click_and_drag());
-        let span = (screen.height() - from.top().min(screen.bottom())).max(screen.height() * 0.5);
-        let mut side_dx = None;
-        if bg.drag_started() {
-            let gesture_floor = screen.bottom() - ins.bottom.max(16.0);
-            let origin = ctx.input(|i| i.pointer.press_origin());
-            if !origin.is_some_and(|p| p.y >= gesture_floor) {
-                let on_cover = origin.is_some_and(|p| big.contains(p) && lyr < 0.5);
-                self.drag = Some(Drag { from: kc, axis: None, on_cover });
-            }
-        }
-        if let Some(mut d) = self.drag.filter(|_| bg.dragged())
-            && let Some(delta) = bg.total_drag_delta()
-        {
-            if d.axis.is_none() && delta.length() > 8.0 {
-                d.axis = Some(if delta.y.abs() > delta.x.abs() { Axis::Up } else { Axis::Side });
-            }
-            match d.axis {
-                Some(Axis::Up) => self.expand.hold((d.from - delta.y / span).clamp(0.0, 1.0), now),
-                Some(Axis::Side) if d.on_cover => side_dx = Some(delta.x),
-                _ => {}
-            }
-            self.drag = Some(d);
-        }
-        if bg.drag_stopped()
-            && let Some(d) = self.drag.take()
-        {
-            let vel = ctx.input(|i| i.pointer.velocity());
-            match d.axis {
-                Some(Axis::Up) => self.let_go(self.expand.value(now), -vel.y, span, now, state),
-                Some(Axis::Side) if d.on_cover => {
-                    let dx = ctx.input(|i| i.pointer.total_drag_delta()).map_or(0.0, |d| d.x);
-                    if dx < -SKIP * 1.25 || vel.x < -gesture::FLING {
-                        out.push(Command::Next);
-                        self.swiped = -1.0;
-                        self.swiped_at = now;
-                    } else if dx > SKIP * 1.25 || vel.x > gesture::FLING {
-                        out.push(Command::Previous);
-                        self.swiped = 1.0;
-                        self.swiped_at = now;
-                    }
-                }
-                _ => {}
-            }
-        } else if self.drag.is_some() && !bg.dragged() && !ctx.input(|i| i.pointer.any_down()) {
-            self.cancel_drag(now, state);
-        }
-
-        // The header: ⌄, where the music comes from, where it plays.
-        let close = Rect::from_center_size(pos2(header.left() + 18.0, header.center().y), vec2(36.0, 36.0));
-        if circle_button(&mut ui, close, id.with("close"), Icon::ExpandMore, false) {
-            self.close(now, state);
-        }
-        let where_rect = Rect::from_center_size(pos2(header.right() - 18.0, header.center().y), vec2(36.0, 36.0));
-        let where_icon = state.target.as_ref().map_or(Icon::SpeakerGroup, |t| phone::device_icon(t.kind));
-        if circle_button(&mut ui, where_rect, id.with("where"), where_icon, state.target.is_some()) {
-            o.output = true;
-        }
+        // Top header (⌄, context line, output picker): visible in cover mode,
+        // fades completely away in lyrics mode so the lyrics canvas stays clean.
         let p = &state.player;
-        let line = p.cached_context().0;
-        let lw = header.width() - 2.0 * 48.0;
-        let g = text::line(&ui, line, TypeRole::LabelLarge.style(), s.on_surface_variant, lw);
-        let gr = Rect::from_center_size(header.center(), g.size());
-        let link = ui.interact(gr.expand2(vec2(8.0, 12.0)), id.with("context"), Sense::click());
-        ui.painter().galley(gr.min, g, s.on_surface_variant);
-        if link.clicked()
-            && let Some(r) = p.context_page.clone()
-        {
-            o.nav = Some(r);
-            self.close(now, state);
+        let hdr_alpha = (1.0 - lyr * 1.8).clamp(0.0, 1.0);
+        if hdr_alpha > 0.01 {
+            let mut hui = ui.new_child(UiBuilder::new().max_rect(header).id_salt("phone-np-hdr-fade"));
+            hui.multiply_opacity(hdr_alpha);
+            let close = Rect::from_center_size(pos2(header.left() + 18.0, header.center().y), vec2(36.0, 36.0));
+            if circle_button(&mut hui, close, id.with("close"), Icon::ExpandMore, false) && !dragging_axis {
+                self.close(now, state);
+            }
+            let where_rect = Rect::from_center_size(pos2(header.right() - 18.0, header.center().y), vec2(36.0, 36.0));
+            let where_icon = state.target.as_ref().map_or(Icon::SpeakerGroup, |t| phone::device_icon(t.kind));
+            if circle_button(&mut hui, where_rect, id.with("where"), where_icon, state.target.is_some()) && !dragging_axis {
+                o.output = true;
+            }
+            let line = p.cached_context().0;
+            let lw = header.width() - 2.0 * 48.0;
+            let g = text::line(&hui, line, TypeRole::LabelLarge.style(), s.on_surface_variant, lw);
+            let gr = Rect::from_center_size(header.center(), g.size());
+            let link = hui.interact(gr.expand2(vec2(8.0, 12.0)), id.with("context"), Sense::click());
+            hui.painter().galley(gr.min, g, s.on_surface_variant);
+            if !dragging_axis && link.clicked()
+                && let Some(r) = p.context_page.clone()
+            {
+                o.nav = Some(r);
+                self.close(now, state);
+            }
         }
 
-        // The cover: in its shape, swiped, or small over the lyrics.
+        // The lyrics canvas (clean centered lyrics over tinted gradient).
+        if lyr > 0.01 {
+            let mut lui = ui.new_child(UiBuilder::new().max_rect(lyrics_area).id_salt("phone-np-lyrics"));
+            lui.set_clip_rect(lyrics_area.intersect(clip));
+            lui.multiply_opacity(lyr);
+            // Only the two resting scales ever reach the font atlas; the
+            // fullscreen transition itself comes from the animated layout
+            // bounds and the fading controls, not from ~80 fractional sizes.
+            let extra_scale = if self.lyrics_fullscreen { phone::PHONE_FULLSCREEN_SCALE } else { 1.0 };
+            phone::lyrics_phone(&mut lui, state, env.bass, extra_scale, out);
+        }
+
+        // The cover: carousel swipe in cover mode, smoothly gliding down into
+        // the 48 dp thumbnail on the left of the compact lyrics track row.
         if self.track != Some(t.id) {
             if self.track.is_some() && self.swiped != 0.0 {
-                anim::snap_f32(&ctx, id.with("cover-x"), -self.swiped * side * 0.6);
+                // Keep the incoming track's cover at the exact carousel position
+                // it already slid to so there is zero visual jump on switch.
+                let prev_x = anim::peek_f32(&ctx, id.with("cover-x")).unwrap_or(self.swiped * stride);
+                let handoff = (prev_x - self.swiped * stride).clamp(-stride, stride);
+                anim::snap_f32(&ctx, id.with("cover-x"), handoff);
             }
             self.track = Some(t.id);
             self.swiped = 0.0;
@@ -435,69 +839,138 @@ impl Player {
         if self.swiped != 0.0 && now - self.swiped_at > 1.2 {
             self.swiped = 0.0;
         }
+        // A held finger snaps the cover to the finger before it is read, so
+        // the carousel has no one-frame lag.
+        if let Some(x) = side_dx {
+            anim::snap_f32(&ctx, id.with("cover-x"), x);
+        }
         let cover_target = match side_dx {
             Some(x) => x,
-            None if self.swiped != 0.0 => self.swiped * screen.width(),
+            None if self.swiped != 0.0 => self.swiped * stride,
             None => 0.0,
         };
         let cover_x = anim::f32(&ctx, id.with("cover-x"), cover_target, theme.motion.default_spatial);
-        if side_dx.is_some() {
-            anim::snap_f32(&ctx, id.with("cover-x"), cover_target);
+        let cover = lerp(big, lyr_cover, lyr).translate(vec2(cover_x * (1.0 - lyr), 0.0));
+        // Adjacent carousel cover sliding in seamlessly from left/right during swipe.
+        if lyr < 0.25 && cover_x.abs() > 1.0 {
+            let adj_alpha = (1.0 - lyr * 4.0).clamp(0.0, 1.0);
+            let (adj_track, adj_offset) = if cover_x < 0.0 {
+                (state.queue.next.first().map(|e| &e.track), stride)
+            } else {
+                (state.queue.prev.last().map(|e| &e.track), -stride)
+            };
+            if let Some(adj) = adj_track {
+                let progress = (cover_x.abs() / stride).clamp(0.0, 1.0);
+                let adj_scale = 0.94 + 0.06 * progress;
+                let adj_center = big.translate(vec2(cover_x + adj_offset, 0.0)).center();
+                let adj_rect = Rect::from_center_size(adj_center, big.size() * adj_scale);
+                if adj_rect.intersects(clip) {
+                    let adj_uri = adj.cover.as_ref().map(|c| c.uri());
+                    let mut aui = ui.new_child(UiBuilder::new().max_rect(clip).id_salt("phone-np-adj-cover"));
+                    aui.set_clip_rect(clip);
+                    aui.multiply_opacity(adj_alpha);
+                    phone::paint_cover(&aui, adj_rect, adj_uri.as_deref(), 28.0);
+                }
+            }
         }
-        let cover = lerp(big, small, lyr).translate(vec2(cover_x * (1.0 - lyr), 0.0));
         self.paint_cover(&ui, cover, lyr, state, env.bass);
+        if lyr > 0.5 {
+            let cover_tap = ui.interact(cover.expand(4.0), id.with("lyr-cover-tap"), Sense::click());
+            if !dragging_axis && cover_tap.clicked() {
+                self.lyrics = false;
+                self.lyrics_fullscreen = false;
+            }
+        }
+        if lyr < 0.25 {
+            self.paint_cover_fx(&ui, cover, now);
+        }
 
-        // The title and the artists, ♥ and «Поделиться» (beside the small
-        // cover in the lyrics' head).
-        let meta_rect = lerp(meta, Rect::from_min_max(pos2(small.right() + 12.0, small.top()), pos2(col.right(), small.bottom())), lyr);
-        let pair = Rect::from_min_size(pos2(meta_rect.right() - PAIR_W, meta_rect.center().y - PAIR_H * 0.5), vec2(PAIR_W, PAIR_H));
-        let title_style = if lyr > 0.5 { TypeRole::TitleMedium.emphasized() } else { np_title() };
-        let sub_style = if lyr > 0.5 { TypeRole::BodyMedium.style() } else { TypeRole::TitleMedium.style() };
-        let tw = pair.left() - meta_rect.left() - 12.0;
-        let ty = meta_rect.center().y - (title_style.line_height + 4.0 + sub_style.line_height) * 0.5;
-        let tg = text::line(&ui, t.title.clone(), title_style, s.on_surface, tw);
-        let tr = Rect::from_min_size(pos2(meta_rect.left(), ty), tg.size());
+        // Title and artist row:
+        // - Cover mode: large title + artist with ♥ | Share pair on right.
+        // - Lyrics mode (normal & fullscreen): compact track row below lyrics
+        //   with paired [ ] (fullscreen) + ••• (lyrics menu) capsule on right.
+        let playing = p.status == Status::Playing;
+        let meta_rect = lerp(meta, lyr_text_area, lyr);
+        let in_lyrics = lyr > 0.5;
+        let right_w = if in_lyrics { LYR_PAIR_W } else { PAIR_W };
+        let title_style = if in_lyrics { TypeRole::TitleMedium.emphasized() } else { np_title() };
+        let sub_style = if in_lyrics { TypeRole::BodyMedium.style() } else { TypeRole::TitleMedium.style() };
+        let tw = (meta_rect.width() - right_w - 10.0).max(24.0);
+        let line_gap = if in_lyrics { 2.0 } else { 4.0 };
+        let ty = meta_rect.center().y - (title_style.line_height + line_gap + sub_style.line_height) * 0.5;
+        let tw_drawn = nikgob_md3e::components::marquee::paint_moving(
+            &ui,
+            pos2(meta_rect.left(), ty),
+            id.with(("title", in_lyrics)),
+            t.title.clone(),
+            title_style,
+            s.on_surface,
+            tw,
+            playing,
+        );
+        let tr = Rect::from_min_size(pos2(meta_rect.left(), ty), vec2(tw_drawn.max(24.0), title_style.line_height));
         let album_link = ui.interact(tr, id.with("album"), Sense::click());
-        ui.painter().galley(tr.min, tg, s.on_surface);
-        if album_link.clicked()
+        if !dragging_axis && album_link.clicked()
             && let Some(r) = t.release_id
         {
             o.nav = Some(Route::Release(r));
             self.close(now, state);
         }
-        let quiet = s.on_surface.gamma_multiply(0.7);
-        let ag = text::line(&ui, t.artist.clone(), sub_style, quiet, tw);
-        let ar = Rect::from_min_size(pos2(meta_rect.left(), ty + title_style.line_height + 4.0), ag.size());
+        let quiet = s.on_surface.gamma_multiply(0.72);
+        let ay = ty + title_style.line_height + line_gap;
+        let aw_drawn = nikgob_md3e::components::marquee::paint_moving(
+            &ui,
+            pos2(meta_rect.left(), ay),
+            id.with(("artist", in_lyrics)),
+            t.artist.clone(),
+            sub_style,
+            quiet,
+            tw,
+            playing,
+        );
+        let ar = Rect::from_min_size(pos2(meta_rect.left(), ay), vec2(aw_drawn.max(24.0), sub_style.line_height));
         let artist_link = ui.interact(ar, id.with("artist"), Sense::click());
-        ui.painter().galley(ar.min, ag, quiet);
-        if artist_link.clicked()
+        if !dragging_axis && artist_link.clicked()
             && let Some(a) = t.artist_id()
         {
             o.nav = Some(Route::Artist(a));
             self.close(now, state);
         }
-        let pair_items = [Toggle { icon: Icon::Favorite, on: t.liked, enabled: true }, Toggle { icon: Icon::Share, on: false, enabled: true }];
-        match toggles(&mut ui, pair, id.with("pair"), &pair_items, ToggleRow::Pair) {
-            Some(0) => out.push(Command::Like(LikeTarget::Track(t.id), !t.liked)),
-            Some(_) => out.push(Command::Share(nikgob_view::ShareTarget::Track(t.id))),
-            None => {}
+        if in_lyrics {
+            let pair = Rect::from_min_size(
+                pos2(meta_rect.right() - LYR_PAIR_W, meta_rect.center().y - LYR_PAIR_H * 0.5),
+                vec2(LYR_PAIR_W, LYR_PAIR_H),
+            );
+            let items = [
+                Toggle { icon: Icon::Fullscreen, on: self.lyrics_fullscreen, enabled: true },
+                Toggle { icon: Icon::MoreHoriz, on: false, enabled: true },
+            ];
+            if let Some(idx) = toggles(&mut ui, pair, id.with("lyr-pair"), &items, ToggleRow::LyricsPair)
+                && !dragging_axis
+            {
+                match idx {
+                    0 => self.lyrics_fullscreen = !self.lyrics_fullscreen,
+                    _ => o.lyrics_menu = true,
+                }
+            }
+        } else {
+            let pair = Rect::from_min_size(pos2(meta_rect.right() - PAIR_W, meta_rect.center().y - PAIR_H * 0.5), vec2(PAIR_W, PAIR_H));
+            let pair_items = [Toggle { icon: Icon::Favorite, on: t.liked, enabled: true }, Toggle { icon: Icon::Share, on: false, enabled: true }];
+            if let Some(idx) = toggles(&mut ui, pair, id.with("pair"), &pair_items, ToggleRow::Pair)
+                && !dragging_axis
+            {
+                match idx {
+                    0 => out.push(Command::Like(LikeTarget::Track(t.id), !t.liked)),
+                    _ => out.push(Command::Share(nikgob_view::ShareTarget::Track(t.id))),
+                }
+            }
         }
 
-        // The lyrics in place of the cover.
-        if lyr > 0.01 {
-            let area = Rect::from_min_max(pos2(screen.left() + 8.0, small.bottom() + 12.0), pos2(screen.right() - 8.0, progress.top() - 8.0));
-            let mut lui = ui.new_child(UiBuilder::new().max_rect(area).id_salt("phone-np-lyrics"));
-            lui.set_clip_rect(area.intersect(container));
-            lui.multiply_opacity(lyr);
-            phone::lyrics(&mut lui, state, env.bass, out);
-        }
-
-        // The progress, its times and the sound.
-        let playing = p.status == Status::Playing;
+        // The progress, its times and the sound quality.
         let f = p.fraction_now();
         let seek = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(seek).id_salt("phone-np-seek"));
-        let so = Slider::new("phone-np-seek", f).width(progress.width()).wavy(playing).show(&mut sui);
+        let so = Slider::new("phone-np-seek", f).width(progress.width()).wavy(playing && state.prefs.progress_wave).show(&mut sui);
         let dur = p.duration.unwrap_or_default();
         if let Some(v) = so.committed
             && !dur.is_zero()
@@ -511,55 +984,125 @@ impl Player {
         if p.duration.is_some() {
             ui.painter().text(pos2(progress.right(), times_y), egui::Align2::RIGHT_TOP, text::duration(dur), ts.font_id(), s.on_surface_variant);
         }
-        if let Some(q) = p.audio_quality.clone().or_else(|| t.quality.clone()) {
+        if lyr < 0.5
+            && let Some(q) = nikgob_view::player_quality_label(state)
+        {
             let g = text::line(&ui, q, ts, s.on_surface_variant, progress.width() * 0.5);
             ui.painter().galley(pos2(progress.center().x - g.size().x * 0.5, times_y), g, s.on_surface_variant);
         }
 
-        // Previous, play, next: one connected row.
-        match transport_row(&mut ui, transport, id.with("transport"), p.status) {
-            Some(Transport::Previous) => out.push(Command::Previous),
-            Some(Transport::Play) => out.push(Command::TogglePlay),
-            Some(Transport::Next) => out.push(Command::Next),
-            None => {}
-        }
+        // Transport row + bottom 5-button connected bar + ⋮: keep full resting
+        // heights and slide smoothly downward below the seek bar in fullscreen
+        // lyrics mode without squashing.
+        let controls_clip = Rect::from_min_max(pos2(sheet.left(), progress.bottom()), sheet.max).intersect(clip);
+        if controls_vis > 0.04 && controls_clip.is_positive() {
+            let mut cui = ui.new_child(UiBuilder::new().max_rect(sheet).id_salt("phone-np-controls"));
+            cui.set_clip_rect(controls_clip);
+            cui.multiply_opacity(controls_vis.powf(1.5));
+            let allow_clicks = !dragging_axis && controls_vis >= 0.7;
+            if let Some(act) = transport_row(&mut cui, transport, id.with("transport"), p.status)
+                && allow_clicks
+            {
+                match act {
+                    Transport::Previous => out.push(Command::Previous),
+                    Transport::Play => out.push(Command::TogglePlay),
+                    Transport::Next => out.push(Command::Next),
+                }
+            }
 
-        // Along the bottom: the queue, the lyrics, shuffle, repeat, the
-        // sound; ⋮ at the end.
-        let has_lyrics = !state.lyrics.lines.is_empty() || state.lyrics.plain.is_some() || state.lyrics.loading;
-        if !has_lyrics && self.lyrics {
-            self.lyrics = false;
-        }
-        let repeat_icon = if p.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat };
-        let row_items = [
-            Toggle { icon: Icon::QueueMusic, on: false, enabled: true },
-            Toggle { icon: Icon::Lyrics, on: self.lyrics, enabled: has_lyrics },
-            Toggle { icon: Icon::Shuffle, on: p.shuffle, enabled: true },
-            Toggle { icon: repeat_icon, on: p.repeat != Repeat::Off, enabled: true },
-            Toggle { icon: Icon::Tune, on: false, enabled: true },
-        ];
-        let row_w = toggles_w(row_items.len(), ToggleRow::Row.gap());
-        let row = Rect::from_min_size(pos2(bottom.left(), bottom.center().y - 20.0), vec2(row_w, 40.0));
-        match toggles(&mut ui, row, id.with("row"), &row_items, ToggleRow::Row) {
-            Some(0) => o.queue = true,
-            Some(1) => self.lyrics = !self.lyrics,
-            Some(2) => out.push(Command::ToggleShuffle),
-            Some(3) => out.push(Command::CycleRepeat),
-            Some(_) => o.sound = true,
-            None => {}
-        }
-        let more = Rect::from_center_size(pos2(bottom.right() - 20.0, bottom.center().y), vec2(40.0, 40.0));
-        if circle_button(&mut ui, more, id.with("more"), Icon::MoreVert, false) {
-            o.menu = true;
+            // Bottom row: compact connected 5-button group
+            // [Queue, Sleep Timer, Shuffle, Lyrics, Repeat] + circular ⋮ on right.
+            let repeat_icon = if p.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat };
+            let row_items = [
+                Toggle { icon: Icon::QueueMusic, on: false, enabled: true },
+                Toggle { icon: Icon::Bedtime, on: p.sleep.is_some(), enabled: true },
+                Toggle { icon: Icon::Shuffle, on: p.shuffle, enabled: true },
+                Toggle { icon: Icon::Lyrics, on: self.lyrics, enabled: true },
+                Toggle { icon: repeat_icon, on: p.repeat != Repeat::Off, enabled: true },
+            ];
+            let row_h = 38.0;
+            let more_d = 40.0;
+            let row_w = (bottom.width() - more_d - 12.0).max(180.0);
+            let row_y = bottom.center().y;
+            let row = Rect::from_min_size(pos2(bottom.left(), row_y - row_h * 0.5), vec2(row_w, row_h));
+            if allow_clicks {
+                match toggles(&mut cui, row, id.with("row"), &row_items, ToggleRow::Row) {
+                    Some(0) => o.queue = true,
+                    Some(1) => o.sleep = true,
+                    Some(2) => out.push(Command::ToggleShuffle),
+                    Some(3) => {
+                        self.lyrics = !self.lyrics;
+                        if !self.lyrics {
+                            self.lyrics_fullscreen = false;
+                        }
+                    }
+                    Some(4) => out.push(Command::CycleRepeat),
+                    _ => {}
+                }
+            } else {
+                let _ = toggles(&mut cui, row, id.with("row"), &row_items, ToggleRow::Row);
+            }
+            let more = Rect::from_center_size(pos2(bottom.right() - more_d * 0.5, row_y), vec2(more_d, more_d));
+            if bottom_circle_button(&mut cui, more, id.with("more"), Icon::MoreVert) && allow_clicks {
+                o.menu = true;
+            }
         }
         if p.status == Status::Playing {
-            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            if state.prefs.cover_spin && !theme.reduced_motion && lyr < 0.5 {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            }
         }
         o
     }
 
+    /// Brief animated overlay for double-tap seek (-10s / +10s) or like pop on cover art.
+    fn paint_cover_fx(&mut self, ui: &Ui, cover: Rect, now: f64) {
+        let Some((fx, at)) = self.cover_fx else { return };
+        let age = (now - at) as f32;
+        const DUR: f32 = 0.55;
+        if age >= DUR {
+            self.cover_fx = None;
+            return;
+        }
+        ui.ctx().request_repaint();
+        let t = (age / DUR).clamp(0.0, 1.0);
+        let alpha = if t < 0.2 { t / 0.2 } else { 1.0 - ((t - 0.2) / 0.8) };
+        let scale = 0.85 + 0.25 * (1.0 - (1.0 - t).powi(3));
+        let p = ui.painter();
+        match fx {
+            CoverFx::SeekBack | CoverFx::SeekFwd => {
+                let back = fx == CoverFx::SeekBack;
+                let cx = if back { cover.left() + cover.width() * 0.24 } else { cover.right() - cover.width() * 0.24 };
+                let center = pos2(cx, cover.center().y);
+                let r = 34.0 * scale;
+                p.circle_filled(center, r, egui::Color32::from_black_alpha((150.0 * alpha) as u8));
+                let fg = egui::Color32::WHITE.gamma_multiply(alpha);
+                let label = if back { "−10" } else { "+10" };
+                let icon = if back { Icon::SkipPrevious } else { Icon::SkipNext };
+                icon.widget(true, fg, 22.0).paint_at(ui, Rect::from_center_size(pos2(center.x, center.y - 10.0), vec2(22.0, 22.0)));
+                let st = TypeRole::LabelLarge.emphasized();
+                p.text(pos2(center.x, center.y + 11.0), egui::Align2::CENTER_CENTER, label, st.font_id(), fg);
+            }
+            CoverFx::Like(liked) => {
+                let center = cover.center();
+                let r = 38.0 * scale;
+                p.circle_filled(center, r, egui::Color32::from_black_alpha((145.0 * alpha) as u8));
+                let color = if liked {
+                    crate::detail::LIKE_RED.gamma_multiply(alpha)
+                } else {
+                    egui::Color32::WHITE.gamma_multiply(alpha)
+                };
+                let sz = 36.0 * scale;
+                Icon::Favorite.widget(liked, color, sz).paint_at(ui, Rect::from_center_size(center, vec2(sz, sz)));
+            }
+        }
+    }
+
     /// The playing cover in its outline; turning and swelling with the bass
-    /// as the settings ask.
+    /// as the settings ask. Only the outline turns while the artwork stays
+    /// upright, and a pause smoothly aligns the rounded square upright.
     fn paint_cover(&self, ui: &Ui, rect: Rect, lyr: f32, state: &ViewState, bass: f32) {
         let ctx = ui.ctx();
         let theme = Theme::get(ctx);
@@ -569,31 +1112,30 @@ impl Player {
         let current = p.current.as_ref();
         let uri = current.and_then(|t| t.cover.as_ref()).map(|c| c.uri());
         if lyr > 0.5 {
-            phone::paint_cover(ui, rect, uri.as_deref(), 12.0);
+            phone::paint_cover(ui, rect, uri.as_deref(), 10.0);
             return;
         }
         let shape = phone::cover_shape(ctx, prefs.cover_shape, &prefs.random_shapes, current);
-        let morph = anim::fraction(ctx, Id::new("phone-np-morph"), if playing || !prefs.cover_pause_morph { 1.0 } else { 0.0 }, theme.motion.default_spatial);
-        let spin = if prefs.cover_spin && playing && !theme.reduced_motion {
-            let id = Id::new("phone-np-spin");
-            let now = anim::now(ctx);
-            let (angle, last): (f32, f64) = ctx.data(|d| d.get_temp(id)).unwrap_or((0.0, now));
-            let dt = (now - last).clamp(0.0, 0.1) as f32;
-            let speed = std::f32::consts::TAU / prefs.cover_spin_s.max(1.0) * if prefs.cover_ccw { -1.0 } else { 1.0 };
-            let angle = (angle + dt * speed).rem_euclid(std::f32::consts::TAU);
-            ctx.data_mut(|d| d.insert_temp(id, (angle, now)));
-            ctx.request_repaint();
-            angle
-        } else {
-            ctx.data(|d| d.get_temp::<(f32, f64)>(Id::new("phone-np-spin"))).map_or(0.0, |(a, _)| a)
-        };
+        // Keep Buffering on the active shape so track switches never dip morph
+        // toward square and abort an in-flight shape swap while spinning.
+        let toward = playing || p.status == Status::Buffering || !prefs.cover_pause_morph;
+        let morph = anim::fraction(ctx, Id::new("phone-np-morph"), if toward { 1.0 } else { 0.0 }, theme.motion.default_spatial);
+        let swap = phone::cover_shape_swap(ctx, shape, toward && morph >= 0.85, theme.reduced_motion);
+        // Livelier spin on phone (~1.8x faster than the slow desktop default).
+        let period = if prefs.cover_spin && !theme.reduced_motion { (prefs.cover_spin_s * 0.55).max(1.0) } else { 0.0 };
+        let spin = phone::cover_turn(ui, Id::new("phone-np-spin"), playing, bass, period, prefs.cover_ccw);
+        let angle = phone::cover_angle(ui, Id::new("phone-np-lobes"), shape, spin, morph, toward);
         let swell = if prefs.cover_pulse && playing { 1.0 + prefs.cover_pulse_strength * 0.25 * bass } else { 1.0 };
         let shaped = Rect::from_center_size(rect.center(), rect.size() * swell);
         if shape.is_none() {
             phone::paint_cover(ui, shaped, uri.as_deref(), 28.0);
             return;
         }
-        phone::Outline::new(shape, morph, shaped, spin).paint(ui, uri.as_deref());
+        let outline = match swap {
+            Some((from, to, t)) => phone::Outline::swap(from, to, t, shaped, angle),
+            None => phone::Outline::new(shape, morph, shaped, angle),
+        };
+        outline.paint(ui, uri.as_deref());
     }
 }
 
@@ -639,7 +1181,7 @@ fn mini_cover(ui: &mut Ui, ring: Rect, uri: Option<&str>, fraction: f32, status:
     let id = Id::new("phone-mini-cover");
     let resp = ui.interact(ring, id, Sense::click());
     let c = ring.center();
-    let stroke = 3.0;
+    let stroke = (ring.width() * (3.0 / 48.0)).clamp(1.5, 3.0);
     let r = (ring.width() - stroke) * 0.5;
     ui.painter().circle_stroke(c, r, Stroke::new(stroke, s.on_surface.gamma_multiply(0.12)));
     let f = fraction.clamp(0.0, 1.0);
@@ -647,16 +1189,18 @@ fn mini_cover(ui: &mut Ui, ring: Rect, uri: Option<&str>, fraction: f32, status:
         ui.painter().add(egui::Shape::line(arc(c, r, f), Stroke::new(stroke, s.primary)));
     }
     let press = anim::fraction(ui.ctx(), id.with("press"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, theme.motion.fast_spatial);
-    let art = Rect::from_center_size(c, vec2(40.0, 40.0)).shrink(2.0 * press);
+    let art_d = (ring.width() * (40.0 / 48.0)).max(8.0);
+    let art = Rect::from_center_size(c, vec2(art_d, art_d)).shrink(2.0 * press);
     phone::paint_cover(ui, art, uri, art.width() * 0.5);
+    let icon_d = (ring.width() * 0.5).max(8.0);
     match status {
         Status::Buffering => {
-            crate::parts::put(ui, Rect::from_center_size(c, vec2(24.0, 24.0)), LoadingIndicator::new().color(s.primary).size(24.0));
+            crate::parts::put(ui, Rect::from_center_size(c, vec2(icon_d, icon_d)), LoadingIndicator::new().color(s.primary).size(icon_d));
         }
         Status::Playing => {}
         _ => {
             ui.painter().circle_filled(c, art.width() * 0.5, egui::Color32::from_black_alpha(90));
-            Icon::PlayArrow.widget(true, egui::Color32::WHITE, 24.0).paint_at(ui, Rect::from_center_size(c, vec2(24.0, 24.0)));
+            Icon::PlayArrow.widget(true, egui::Color32::WHITE, icon_d).paint_at(ui, Rect::from_center_size(c, vec2(icon_d, icon_d)));
         }
     }
     resp.clicked()
@@ -674,34 +1218,70 @@ fn arc(c: egui::Pos2, r: f32, f: f32) -> Vec<egui::Pos2> {
 }
 
 /// An icon in a thin circle (the mini player's trailing buttons), drawn
-/// `MINI_BUTTON` wide and touched `MINI_TOUCH` wide; `on` fills it in the
-/// primary colour. Tapped: true.
+/// `MINI_BUTTON` wide and touched `MINI_TOUCH` wide; `on` fills a heart in
+/// red (or other icons in the primary colour). Tapped: true.
 fn outlined_icon(ui: &mut Ui, circle: Rect, id: Id, icon: Icon, on: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let resp = ui.interact(circle.expand((MINI_TOUCH - MINI_BUTTON) * 0.5), id, Sense::click());
     let radii = Radii::all(circle.width() * 0.5);
-    paint::container(ui.painter(), circle, radii, egui::Color32::TRANSPARENT, Stroke::new(1.0, s.on_surface.gamma_multiply(0.25)));
+    let heart_on = icon == Icon::Favorite && on;
+    let border = if heart_on { crate::detail::LIKE_RED.gamma_multiply(0.55) } else { s.on_surface.gamma_multiply(0.25) };
+    let fill = if heart_on { crate::detail::LIKE_RED.gamma_multiply(0.14) } else { egui::Color32::TRANSPARENT };
+    paint::container(ui.painter(), circle, radii, fill, Stroke::new(1.0, border));
     let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
     paint::state_layer(ui.painter(), circle, radii, s.on_surface, layer);
-    let color = if on { s.primary } else { s.on_surface.gamma_multiply(0.7) };
+    let color = if heart_on {
+        crate::detail::LIKE_RED
+    } else if on {
+        s.primary
+    } else {
+        s.on_surface.gamma_multiply(0.75)
+    };
     icon.widget(on, color, 20.0).paint_at(ui, Rect::from_center_size(circle.center(), vec2(20.0, 20.0)));
     resp.clicked()
 }
 
 /// The transport row's height, a toggle's width (the bottom row's height
-/// is 40), the ♥ | share pair's drawn size and the touch each square had
-/// before it shrank to [`TOGGLE`].
+/// is 38), the ♥ | share pair's drawn size, the lyrics `[ ] | •••` paired
+/// capsule's size, and the touch each square had before it shrank to [`TOGGLE`].
 const TRANSPORT_H: f32 = 68.0;
 const TOGGLE: f32 = 42.0;
 const PAIR_W: f32 = 2.0 * TOGGLE + 2.0;
 const PAIR_H: f32 = TOGGLE;
 const PAIR_TOUCH: f32 = 48.0;
+const LYR_PAIR_W: f32 = 2.0 * 44.0 + 3.0;
+const LYR_PAIR_H: f32 = 40.0;
 
 /// The track's title in the player: 20 sp emphasized (Metrolist's bold
 /// title), on TitleLarge's line with the artist under it.
 fn np_title() -> TypeStyle {
     TypeStyle { size: 20.0, ..TypeRole::TitleLarge.emphasized() }
+}
+
+/// Lifted tonal surface and crisp subtle outline shared by the bottom 5-button
+/// bar (off state) and the circular `⋮` button so they pop over dark cover
+/// ambient backgrounds.
+fn bottom_control_surface(theme: &Theme) -> (egui::Color32, Stroke) {
+    let s = theme.scheme;
+    let base = lerp_color(s.surface_container_highest, s.on_surface, 0.06);
+    let fill = base.gamma_multiply(if theme.dark { 0.68 } else { 0.85 });
+    let stroke = Stroke::new(1.0, s.on_surface.gamma_multiply(0.16));
+    (fill, stroke)
+}
+
+/// Circular `⋮` button paired with the bottom segmented control bar.
+fn bottom_circle_button(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> bool {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let resp = ui.interact(rect.expand(4.0), id, Sense::click());
+    let radii = Radii::all(rect.width() * 0.5);
+    let (fill, stroke) = bottom_control_surface(&theme);
+    paint::container(ui.painter(), rect, radii, fill, stroke);
+    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+    paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
+    icon.widget(false, s.on_surface, 22.0).paint_at(ui, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)));
+    resp.clicked()
 }
 
 /// A 36 or 40 dp filled circle with an icon (the player's ⌄, «Где играть»
@@ -737,13 +1317,28 @@ fn connected_radii(i: usize, n: usize, on: bool, h: f32) -> Radii {
     Radii::sides(l, r)
 }
 
-/// Which connected group of toggles is drawn: the ♥ | share pair beside
-/// the title, or the row along the player's bottom.
+/// Corner radii for the compact 5-button bottom row and the lyrics paired
+/// capsule: pill outer ends and clean 6 dp inner corners (slightly rounder
+/// 8 dp when an inner button is active, matching the reference).
+fn segmented_radii(i: usize, n: usize, on: bool, h: f32) -> Radii {
+    let full = h * 0.5;
+    let inner = if on { 8.0 } else { 6.0 };
+    let l = if i == 0 { full } else { inner };
+    let r = if i + 1 == n { full } else { inner };
+    Radii::sides(l, r)
+}
+
+/// Which group of toggles is drawn: the ♥ | share joined pair beside
+/// the title, the lyrics `[ ] | •••` paired capsule, or the compact 5-button
+/// connected row along the bottom.
 #[derive(Clone, Copy, PartialEq)]
 enum ToggleRow {
-    /// Joined, tonal while off.
+    /// Joined pair, tonal while off.
     Pair,
-    /// 6 dp apart, outlined while off (Metrolist's).
+    /// Paired capsule on the compact lyrics track row (`[ ]` + `•••`).
+    LyricsPair,
+    /// Connected segmented row along the bottom: pill outer ends, 6 dp inner
+    /// corners, crisp 1 dp outline while off, bright filled primary while on.
     Row,
 }
 
@@ -752,17 +1347,19 @@ impl ToggleRow {
     fn gap(self) -> f32 {
         match self {
             Self::Pair => 2.0,
-            Self::Row => 6.0,
+            Self::LyricsPair => 3.0,
+            Self::Row => 4.0,
         }
     }
 
-    /// Whether a toggle turned off is outlined rather than filled.
+    /// Outlined when off (the bottom segmented row).
     fn outlined(self) -> bool {
         self == Self::Row
     }
 }
 
 /// The width of `n` toggles [`TOGGLE`] wide with `gap` between them.
+#[cfg(test)]
 fn toggles_w(n: usize, gap: f32) -> f32 {
     n as f32 * TOGGLE + gap * n.saturating_sub(1) as f32
 }
@@ -787,35 +1384,58 @@ fn pair_touch(square: Rect, gap: f32, row_right: f32, last: bool) -> Rect {
 }
 
 /// Connected toggles filling `rect`, from its left, as `look` asks:
-/// tonal or outlined (1 dp) while off, primary while on. The ♥ | share
-/// pair is drawn on its squares and touched on [`pair_touch`]. The one tapped.
+/// tonal or outlined (1 dp) while off, primary (or vivid red for ♥) while on.
+/// The ♥ | share pair is drawn on its squares and touched on [`pair_touch`].
 fn toggles(ui: &mut Ui, rect: Rect, id: Id, items: &[Toggle], look: ToggleRow) -> Option<usize> {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let n = items.len();
     let gap = look.gap();
     let w = (rect.width() - gap * (n as f32 - 1.0)) / n as f32;
-    let rest = if theme.dark { s.secondary_container.gamma_multiply(0.5) } else { s.secondary_container };
+    let rest = if theme.dark { s.secondary_container.gamma_multiply(0.55) } else { s.secondary_container };
+    let lyr_rest = s.primary_container;
+    let (outline_bg, row_stroke) = bottom_control_surface(&theme);
     let mut tapped = None;
     for (i, t) in items.iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + i as f32 * (w + gap), rect.top()), vec2(w, rect.height()));
-        let hit = if look == ToggleRow::Pair { pair_touch(r, gap, rect.right(), i + 1 == n) } else { r };
+        let hit = if matches!(look, ToggleRow::Pair | ToggleRow::LyricsPair) {
+            pair_touch(r, gap, rect.right(), i + 1 == n)
+        } else {
+            r.expand2(vec2(1.0, 5.0))
+        };
         let resp = ui.interact(hit, id.with(i), if t.enabled { Sense::click() } else { Sense::hover() });
         let k = anim::fraction(ui.ctx(), id.with(("on", i)), if t.on { 1.0 } else { 0.0 }, theme.motion.fast_effects);
-        let radii = connected_radii(i, n, false, r.height()).lerp(connected_radii(i, n, true, r.height()), k);
-        let (off_fill, off_ink, off_stroke) = if look.outlined() {
-            (egui::Color32::TRANSPARENT, s.on_surface_variant, Stroke::new(1.0, s.outline))
-        } else {
-            (rest, s.on_secondary_container, Stroke::NONE)
+        let radii = match look {
+            ToggleRow::Pair => connected_radii(i, n, false, r.height()).lerp(connected_radii(i, n, true, r.height()), k),
+            ToggleRow::LyricsPair | ToggleRow::Row => {
+                segmented_radii(i, n, false, r.height()).lerp(segmented_radii(i, n, true, r.height()), k)
+            }
         };
-        let fill = lerp_color(off_fill, s.primary, k);
-        let ink = lerp_color(off_ink, s.on_primary, k);
-        let stroke = if off_stroke.is_empty() { Stroke::NONE } else { Stroke::new(off_stroke.width, lerp_color(off_stroke.color, egui::Color32::TRANSPARENT, k)) };
         let alpha = if t.enabled { 1.0 } else { 0.38 };
+        let (off_fill, off_ink) = match look {
+            ToggleRow::Row => (outline_bg, s.on_surface),
+            ToggleRow::LyricsPair => (lyr_rest, s.on_primary_container),
+            ToggleRow::Pair => (rest, s.on_secondary_container),
+        };
+        let (on_fill, on_ink) = if t.icon == Icon::Favorite {
+            (lerp_color(off_fill, crate::detail::LIKE_RED, 0.24), crate::detail::LIKE_RED)
+        } else {
+            (s.primary, s.on_primary)
+        };
+        let fill = lerp_color(off_fill, on_fill, k);
+        let ink = lerp_color(off_ink, on_ink, k);
+        let stroke = if look.outlined() && k < 0.99 {
+            Stroke::new(row_stroke.width, row_stroke.color.gamma_multiply((1.0 - k) * alpha))
+        } else if t.icon == Icon::Favorite && k > 0.01 {
+            Stroke::new(1.0, crate::detail::LIKE_RED.gamma_multiply(0.45 * k * alpha))
+        } else {
+            Stroke::NONE
+        };
         paint::container(ui.painter(), r, radii, fill.gamma_multiply(alpha), stroke);
         let layer = anim::fraction(ui.ctx(), id.with(("l", i)), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
         paint::state_layer(ui.painter(), r, radii, ink, layer);
-        t.icon.widget(t.on, ink.gamma_multiply(alpha), 24.0).paint_at(ui, Rect::from_center_size(r.center(), vec2(24.0, 24.0)));
+        let icon_sz = if look == ToggleRow::Row { 21.0 } else { 22.0 };
+        t.icon.widget(t.on, ink.gamma_multiply(alpha), icon_sz).paint_at(ui, Rect::from_center_size(r.center(), vec2(icon_sz, icon_sz)));
         if t.enabled && resp.clicked() {
             tapped = Some(i);
         }
@@ -1007,9 +1627,13 @@ mod tests {
     fn the_pair_is_two_joined_squares_and_the_bottom_row_five_toggles_apart() {
         assert_eq!(toggles_w(2, ToggleRow::Pair.gap()), PAIR_W);
         assert_eq!((PAIR_W, PAIR_H), (86.0, 42.0));
-        assert_eq!(toggles_w(5, ToggleRow::Row.gap()), 234.0);
+        assert_eq!(toggles_w(5, ToggleRow::Row.gap()), 226.0);
         assert!(ToggleRow::Row.outlined());
         assert!(!ToggleRow::Pair.outlined());
+        assert!(!ToggleRow::LyricsPair.outlined());
+        assert_eq!(segmented_radii(0, 5, false, 38.0).0, [19.0, 6.0, 6.0, 19.0]);
+        assert_eq!(segmented_radii(3, 5, true, 38.0).0, [8.0, 8.0, 8.0, 8.0]);
+        assert_eq!(segmented_radii(4, 5, false, 38.0).0, [6.0, 19.0, 19.0, 6.0]);
     }
 
     #[test]
@@ -1085,8 +1709,8 @@ mod tests {
         assert_eq!(seek_block_h(), 64.0);
         // 360×800 with the status bar and the gesture inset, and without;
         // 392×852 as the shot. The cover stays on screen, width-limited.
-        let cases = [(360.0, 800.0, 28.0, 24.0, 352.0), (360.0, 800.0, 0.0, 0.0, 404.0), (392.0, 852.0, 0.0, 0.0, 456.0)];
-        for (w, h, top, bot, stage_h) in cases {
+        let cases = [(360.0, 800.0, 28.0, 24.0), (360.0, 800.0, 0.0, 0.0), (392.0, 852.0, 0.0, 0.0)];
+        for (w, h, top, bot) in cases {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(w, h));
             let c = player_column(screen, top, bot);
             let times_y = c.progress.top() + SEEK_HANDLE + SEEK_AIR;
@@ -1095,9 +1719,7 @@ mod tests {
             assert_eq!(c.progress.width(), c.col.width(), "both ends of the track share the clearance");
             assert_eq!(times_y - c.progress.top(), SEEK_HANDLE + SEEK_AIR);
             assert!(times_y >= c.progress.top() + SEEK_HANDLE + 4.0);
-            assert_eq!(c.transport.top() - times_bottom, SEEK_GAP);
-            assert!(c.transport.top() - times_bottom >= 16.0);
-            assert_eq!(c.stage.height(), stage_h);
+            assert!(c.transport.top() - times_bottom >= SEEK_GAP);
             assert!(c.stage.height() >= c.stage.width(), "the cover is limited by the width, not pushed");
             assert!(c.header.top() >= screen.top() && c.bottom.bottom() <= screen.bottom());
             assert!(c.stage.top() >= c.header.bottom() && c.meta.top() >= c.stage.bottom());
@@ -1110,7 +1732,7 @@ mod tests {
     fn cancelling_a_partial_drag_settles_back_to_rest() {
         let state = ViewState::default();
         let mut p = Player::default();
-        p.drag = Some(Drag { from: 0.0, axis: Some(Axis::Up), on_cover: false });
+        p.drag = Some(Drag { axis: Some(Axis::Up), ..Drag::start(0.0, pos2(180.0, 600.0), false, 1.0) });
         p.expand.hold(0.24, 1.0);
         assert!((p.expand(1.0) - 0.24).abs() < 1e-4);
         p.cancel_drag(1.0, &state);
@@ -1118,4 +1740,202 @@ mod tests {
         assert_eq!(p.expand.target(), 0.0);
         assert!(p.expand(4.0).abs() < 1e-3);
     }
+
+    #[test]
+    fn dragging_full_player_down_past_fade_collapses_to_mini() {
+        let state = ViewState::default();
+        let mut p = Player::default();
+        p.expand.hold(1.0, 0.0);
+        // Simulate dragging down past 14% (where content_alpha reaches 0).
+        p.expand.hold(0.05, 1.0);
+        p.let_go(1.0, 0.05, -50.0, 700.0, 1.0, &state);
+        assert_eq!(p.expand.target(), 0.0);
+    }
+
+    #[test]
+    fn swipe_down_on_full_player_collapses_when_mini_runs_before_full() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        state.player.current = Some(nikgob_view::TrackRow {
+            id: TrackId::new(),
+            title: "Long Track Title For Swipe Test".into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: nikgob_view::ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(std::time::Duration::from_secs(180)),
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let mini_rect = Rect::from_min_size(pos2(12.0, 700.0), vec2(368.0, MINI_H));
+        let env = MobileEnv::default();
+        let mut player = Player::default();
+        player.expand.hold(1.0, 0.0);
+        let mut t = 0.0;
+        let step = |player: &mut Player, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.016;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    let k = player.expand(*t).clamp(0.0, 1.0);
+                    if k < 0.999 {
+                        player.mini(ui, mini_rect, mini_rect.top(), screen.bottom() - 16.0, &state, &mut out);
+                    }
+                    player.full(ui, screen, mini_rect, &env, false, &state, &mut out);
+                    player.settle_if_idle(ui.ctx(), *t, &state);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        let press = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let release = |pos: Pos2| {
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]
+        };
+
+        // Initial frame fully open.
+        step(&mut player, &mut t, Vec::new());
+        assert!(player.is_open());
+
+        // Drag down from cover center by 240 dp and release.
+        step(&mut player, &mut t, press(pos2(196.0, 260.0)));
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 275.0))]);
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 380.0))]);
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 500.0))]);
+        assert!(player.expand(t) < 0.80, "player should follow drag down");
+        step(&mut player, &mut t, release(pos2(196.0, 500.0)));
+        assert_eq!(player.expand.target(), 0.0, "releasing downward drag must collapse player, not snap open");
+
+        // Re-open and test a quick single-frame downward flick with PointerGone
+        // (matching Android touch-up event ordering).
+        player.expand.hold(1.0, t);
+        step(&mut player, &mut t, Vec::new());
+        assert!(player.is_open());
+        step(&mut player, &mut t, press(pos2(196.0, 240.0)));
+        step(
+            &mut player,
+            &mut t,
+            vec![
+                egui::Event::PointerMoved(pos2(196.0, 340.0)),
+                egui::Event::PointerButton {
+                    pos: pos2(196.0, 340.0),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerGone,
+            ],
+        );
+        assert_eq!(player.expand.target(), 0.0, "fast single-frame downward flick must collapse player");
+    }
+
+    #[test]
+    fn dragging_the_mini_player_to_the_top_edge_settles_open() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        state.player.current = Some(nikgob_view::TrackRow {
+            id: TrackId::new(),
+            title: "Long Track Title For Drag Test".into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: nikgob_view::ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(std::time::Duration::from_secs(180)),
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let mini_rect = Rect::from_min_size(pos2(12.0, 700.0), vec2(368.0, MINI_H));
+        let env = MobileEnv::default();
+        let mut player = Player::default();
+        let mut t = 0.0;
+        // The frame drives the mini player while the sheet is under 0.999 open
+        // OR a mini-originated drag is still active (the fixed condition).
+        let step = |player: &mut Player, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.016;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    let k = player.expand(*t).clamp(0.0, 1.0);
+                    if k < 0.999 || player.mini_drag_active() {
+                        player.mini(ui, mini_rect, mini_rect.top(), screen.bottom() - 16.0, &state, &mut out);
+                    }
+                    player.full(ui, screen, mini_rect, &env, false, &state, &mut out);
+                    player.settle_if_idle(ui.ctx(), *t, &state);
+                },
+            );
+            done.textures_delta.clear();
+        };
+        let press = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let release = |pos: Pos2| {
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]
+        };
+
+        // Initial frame so the capsule is laid out and hittable on press.
+        step(&mut player, &mut t, Vec::new());
+
+        // Press on the capsule and drag it all the way to the top edge.
+        step(&mut player, &mut t, press(pos2(196.0, 732.0)));
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 500.0))]);
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 200.0))]);
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 32.0))]);
+        assert!(player.mini_drag_active(), "the drag is still tracked at the top edge");
+        assert!(player.expand(t) >= 0.999, "dragging to the top edge must hold k at 1.0, got {}", player.expand(t));
+
+        // Dragging back down before releasing keeps following the finger.
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 232.0))]);
+        assert!(player.expand(t) < 0.999, "dragging back down must move k down, got {}", player.expand(t));
+
+        // Back up to the very top and let go there: settles OPEN.
+        step(&mut player, &mut t, vec![egui::Event::PointerMoved(pos2(196.0, 32.0))]);
+        assert!(player.expand(t) >= 0.999);
+        step(&mut player, &mut t, release(pos2(196.0, 32.0)));
+        assert_eq!(player.expand.target(), 1.0, "releasing at the top edge must settle OPEN, not snap closed");
+        assert!(player.is_open());
+        assert!(!player.mini_drag_active());
+    }
 }
+

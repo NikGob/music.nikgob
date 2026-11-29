@@ -131,7 +131,17 @@ pub(crate) fn shelf(
     errors: &mut Vec<&'static str>,
 ) -> (Vec<v::PlaylistCard>, Vec<(usize, v::ReleaseCard)>) {
     let strings = activity_in(loc);
-    let playlists = kept(errors, strings.lib_playlists, lib.list_playlists());
+    let mut playlists = kept(errors, strings.lib_playlists, lib.list_playlists());
+    if only_local {
+        playlists.retain(|p| match p.id {
+            None => true,
+            Some(id) => lib
+                .playlist_entries(id, 0, u32::MAX)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.track.has_local),
+        });
+    }
     let albums = kept(errors, strings.lib_albums, lib.liked_releases(0, 10_000));
     let pinned = playlists.iter().take_while(|p| p.id.is_none()).count();
     let albums = albums
@@ -264,7 +274,7 @@ impl Worker {
                 tracks_asked: self.library_load.tracks_asked,
                 release_sort: s.library.release_sort,
                 track_sort: s.library.track_sort,
-                only_local: s.prefs.library_only_downloaded,
+                only_local: self.offline || s.network_offline || s.prefs.library_only_downloaded,
                 locale: s.prefs.resolved_locale(),
             }
         };

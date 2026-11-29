@@ -190,13 +190,14 @@ mod tests {
     async fn the_routes_refuse_tokens_and_serve_devices() {
         use axum::body::Body;
         use nikgob_library::Library;
+        let lib_tmp = tempfile::tempdir().unwrap();
         let library = Library::open_in_memory().unwrap();
         library.upsert_artist(&nikgob_core::model::Artist::new("Кино")).unwrap();
         let rt = nikgob_runtime::Runtime::start(
             nikgob_runtime::RuntimeConfig {
                 library: library.clone(),
                 streams: Vec::new(),
-                library_dir: std::env::temp_dir(),
+                library_dir: lib_tmp.path().to_path_buf(),
                 prefs: nikgob_view::Prefs::default(),
                 prefs_path: None,
                 settings_path: None,

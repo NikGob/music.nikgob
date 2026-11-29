@@ -121,6 +121,163 @@ pub(crate) fn album_group_dir(path: &Path) -> PathBuf {
     }
 }
 
+/// Like [`album_group_dir`], but never climbs above an explicit import root
+/// (e.g. picking `Album/CD1` directly keeps files grouped inside `Album/CD1`
+/// instead of escaping to `Album`).
+pub(crate) fn album_group_dir_within(path: &Path, roots: &[PathBuf]) -> PathBuf {
+    let dir = path.parent().unwrap_or(path);
+    let grouped = album_group_dir(path);
+    if grouped == dir {
+        return grouped;
+    }
+    for root in roots {
+        if !root.as_os_str().is_empty() && path_within(path, root) && !path_within(&grouped, root) {
+            return dir.to_path_buf();
+        }
+    }
+    grouped
+}
+
+/// Normalised lexical comparison of `path` against `dir` (case-insensitive on
+/// Windows, also tolerating `\\?\` prefixes).
+fn path_starts_with_lexical(path: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || path.as_os_str().is_empty() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let norm = |p: &Path| -> Vec<String> {
+            p.components()
+                .map(|c| {
+                    let s = c.as_os_str().to_string_lossy();
+                    s.strip_prefix(r"\\?\").unwrap_or(&s).to_lowercase()
+                })
+                .collect()
+        };
+        let (a, b) = (norm(path), norm(dir));
+        !b.is_empty() && a.len() >= b.len() && a[..b.len()] == b[..]
+    }
+    #[cfg(not(windows))]
+    {
+        path.starts_with(dir)
+    }
+}
+
+/// Whether `path` equals or lies inside `dir` (lexically or after resolving
+/// canonical paths on disk).
+pub(crate) fn path_within(path: &Path, dir: &Path) -> bool {
+    if dir.as_os_str().is_empty() || path.as_os_str().is_empty() {
+        return false;
+    }
+    if path_starts_with_lexical(path, dir) {
+        return true;
+    }
+    let lp = crate::sanitize::long_path(path);
+    let ld = crate::sanitize::long_path(dir);
+    match (std::fs::canonicalize(&lp), std::fs::canonicalize(&ld)) {
+        (Ok(a), Ok(b)) => path_starts_with_lexical(&a, &b),
+        _ => false,
+    }
+}
+
+/// Whether `path` is equal to or inside any excluded directory (such as the
+/// player's own managed `library_dir`, `inbox_dir`, `downloads_dir`,
+/// `trash_dir`, `masters_dir`, or `work_dir`).
+pub(crate) fn is_excluded_dir(path: &Path, excluded: &[&Path]) -> bool {
+    excluded.iter().any(|ex| path_within(path, ex))
+}
+
+/// True when `path` is a symbolic link or (on Windows) an NTFS reparse point
+/// that redirects to another location (such as a directory junction like
+/// `My Music`), while allowing transparent cloud placeholders whose canonical
+/// path stays at `parent/name`.
+pub(crate) fn is_symlink_or_junction(path: &Path) -> bool {
+    let lp = crate::sanitize::long_path(path);
+    let Ok(meta) = std::fs::symlink_metadata(&lp) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let Ok(real) = std::fs::canonicalize(&lp) else {
+                return true;
+            };
+            let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+                return true;
+            };
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            let Ok(real_parent) = std::fs::canonicalize(crate::sanitize::long_path(parent)) else {
+                return true;
+            };
+            let expected = real_parent.join(name);
+            return !(path_starts_with_lexical(&real, &expected) && path_starts_with_lexical(&expected, &real));
+        }
+    }
+    false
+}
+
+/// System, recycle, and hidden directory names skipped during recursive folder
+/// scans (checked on child entries so an explicitly chosen root still works).
+const SYSTEM_DIR_NAMES: &[&str] = &[
+    "$recycle.bin",
+    "system volume information",
+    "$winreagent",
+    "$windows.~bt",
+    "$windows.~ws",
+    "config.msi",
+    "msocache",
+    "recovery",
+];
+
+/// Whether a child directory or file should be skipped during recursive folder
+/// scans: dot-prefixed entries (`.musiclib`, `.git`, `.tmp`), known OS
+/// trash/system directories (`$RECYCLE.BIN`, `System Volume Information`), or
+/// Windows Hidden/System entries.
+pub(crate) fn is_hidden_or_system_dir(path: &Path) -> bool {
+    if let Some(name) = path.file_name().map(|n| n.to_string_lossy()) {
+        if name.starts_with('.') {
+            return true;
+        }
+        let lower = name.to_lowercase();
+        if SYSTEM_DIR_NAMES.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0002;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x0004;
+        if let Ok(meta) = std::fs::symlink_metadata(crate::sanitize::long_path(path))
+            && meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strict canonical containment: returns `true` only when `path` resolves on
+/// disk to a location inside `root` (preventing symlinks, NTFS junctions, or
+/// `..` segments from pulling files from other folders).
+pub(crate) fn is_within_root(path: &Path, root: &Path) -> bool {
+    if root.as_os_str().is_empty() || path.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(real) = std::fs::canonicalize(crate::sanitize::long_path(path)) else {
+        return false;
+    };
+    let Ok(real_root) = std::fs::canonicalize(crate::sanitize::long_path(root)) else {
+        return false;
+    };
+    path_starts_with_lexical(&real, &real_root)
+}
+
 /// The first name of a credit line: `A`, `A, B`, `A & B` and `A feat. B` are
 /// all filed under `A`.
 pub(crate) fn primary_credit(line: &str) -> &str {
@@ -417,5 +574,66 @@ mod tests {
         assert_eq!(run(mixed.clone(), mixed.clone()), mixed);
         let two = vec![id(&tags("T", 1, "A", Some("A"), "X")), id(&tags("U", 1, "B", Some("B"), "Y"))];
         assert_eq!(run(two.clone(), two.clone()), two);
+    }
+
+    #[test]
+    fn album_group_dir_within_never_escapes_selected_root() {
+        let picked_cd1 = vec![PathBuf::from("/m/Album/CD1")];
+        assert_eq!(
+            album_group_dir_within(Path::new("/m/Album/CD1/01.flac"), &picked_cd1),
+            Path::new("/m/Album/CD1"),
+            "picking CD1 directly must not climb above the picked root"
+        );
+        let picked_album = vec![PathBuf::from("/m/Album")];
+        assert_eq!(
+            album_group_dir_within(Path::new("/m/Album/CD1/01.flac"), &picked_album),
+            Path::new("/m/Album"),
+            "picking the parent album still groups CD1 and CD2 together"
+        );
+    }
+
+    #[test]
+    fn excluded_system_and_root_boundary_checks_enforce_folder_containment() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_music = dir.path().join("Music");
+        let app_root = user_music.join("music.nikgob");
+        let app_lib = app_root.join("Music");
+        let app_inbox = app_root.join("Inbox");
+        let app_trash = app_root.join("Trash");
+        let own_album = user_music.join("Artist").join("Album");
+        let other = dir.path().join("OtherFolder");
+        for d in [&app_lib, &app_inbox, &app_trash, &own_album, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let own_track = own_album.join("01.flac");
+        let lib_track = app_lib.join("existing.opus");
+        let other_track = other.join("stray.mp3");
+        for f in [&own_track, &lib_track, &other_track] {
+            std::fs::write(f, b"x").unwrap();
+        }
+
+        let excluded: Vec<&Path> = vec![&app_lib, &app_inbox, &app_trash];
+        assert!(is_excluded_dir(&app_lib, &excluded));
+        assert!(is_excluded_dir(&lib_track, &excluded));
+        assert!(is_excluded_dir(&app_trash, &excluded));
+        assert!(!is_excluded_dir(&own_album, &excluded));
+        assert!(!is_excluded_dir(&own_track, &excluded));
+
+        assert!(is_hidden_or_system_dir(&user_music.join(".musiclib")));
+        assert!(is_hidden_or_system_dir(&user_music.join("$RECYCLE.BIN")));
+        assert!(is_hidden_or_system_dir(&user_music.join("System Volume Information")));
+        assert!(!is_hidden_or_system_dir(&own_album));
+
+        assert!(is_within_root(&own_track, &user_music));
+        assert!(!is_within_root(&other_track, &user_music));
+        assert!(!is_within_root(&user_music.join("..").join("OtherFolder").join("stray.mp3"), &user_music));
+
+        #[cfg(unix)]
+        {
+            let link = user_music.join("LinkToOther");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            assert!(is_symlink_or_junction(&link));
+            assert!(!is_within_root(&link.join("stray.mp3"), &user_music));
+        }
     }
 }

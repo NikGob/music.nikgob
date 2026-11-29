@@ -43,6 +43,8 @@ use super::Shared;
 
 /// How often the devices are asked when nothing is left to take.
 const EVERY: Duration = Duration::from_secs(5);
+/// How long the loop sleeps when no owner peers are online.
+const OFFLINE_WAIT: Duration = Duration::from_secs(60);
 /// The next turn while a device has more to take.
 const SOON: Duration = Duration::from_millis(250);
 /// The longest wait after errors.
@@ -63,7 +65,7 @@ const INDEX_BATCH: u32 = 100;
 /// A picture file that could not be read is read again after this.
 const INDEX_AGAIN: Duration = Duration::from_secs(3_600);
 /// Pictures fetched a turn.
-const FETCH_BATCH: usize = 20;
+const FETCH_BATCH: usize = 32;
 /// Picture rows looked through for those to fetch, a turn.
 const SCAN_ROWS: u32 = 2_000;
 /// A picture no device gave is asked again after this.
@@ -443,10 +445,10 @@ struct Fetching {
 }
 
 /// Fetches a few pictures this device lacks from `from` (devices that
-/// answered this turn).
-async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, library: &Path, from: &[String], f: &mut Fetching) {
+/// answered this turn). Returns how many pictures were newly saved.
+async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, library: &Path, from: &[String], f: &mut Fetching) -> usize {
     if from.is_empty() {
-        return;
+        return 0;
     }
     let now = Instant::now();
     f.misses.retain(|_, at| now.duration_since(*at) < FETCH_AGAIN);
@@ -460,10 +462,11 @@ async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, libra
             }
             Err(e) => {
                 log::warn!("sync: the pictures to fetch not read: {e}");
-                return;
+                return 0;
             }
         }
     };
+    let mut fetched = 0usize;
     for hash in wanted {
         let mut got = false;
         for id in from {
@@ -476,6 +479,7 @@ async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, libra
             match blocking(move || keep_picture(&l, &d, &h, &bytes)).await {
                 Ok(true) => {
                     got = true;
+                    fetched += 1;
                     break;
                 }
                 Ok(false) => log::info!("sync: the picture {hash} from {id} is not what it should be"),
@@ -489,6 +493,7 @@ async fn fetch_pictures(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, libra
             f.misses.insert(hash, Instant::now());
         }
     }
+    fetched
 }
 
 /// The devices in this turn's order: each turn starts one further, so none
@@ -516,11 +521,16 @@ pub(crate) async fn run(sh: Arc<Shared>) {
     let mut pace = Pacer { last: None };
     let mut fetching = Fetching::default();
     let mut upkeep: Option<Instant> = None;
+    let mut started_upkeep = false;
     let mut wait = EVERY;
     for turn in 0usize.. {
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = sh.sync_poke.notified() => {}
+        }
         wait = EVERY;
         if sh.node.lock().is_none() {
+            wait = OFFLINE_WAIT;
             continue;
         }
         let (owner, members) = {
@@ -534,6 +544,7 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             }
         };
         if !owner || members.is_empty() {
+            wait = OFFLINE_WAIT;
             continue;
         }
         peers.retain(|id, _| members.contains(id));
@@ -544,8 +555,35 @@ pub(crate) async fn run(sh: Arc<Shared>) {
                 p.view.error = Some(blocked());
                 report(&sh, &id, p);
             }
+            wait = OFFLINE_WAIT;
             continue;
         }
+        let any_online = members.iter().any(|id| sh.online(id));
+        if !any_online {
+            for id in &members {
+                if let Some(p) = peers.get_mut(id)
+                    && p.view.running
+                {
+                    p.view.running = false;
+                    report(&sh, id, p);
+                }
+            }
+            // Run picture indexing and conflict retry once on startup even when offline,
+            // then stay quiet until a peer connects or the long offline fallback fires.
+            if !started_upkeep {
+                started_upkeep = true;
+                let library = sh.rt.state().prefs.library_dir.clone();
+                upkeep = Some(Instant::now());
+                index_pictures(&lib, library).await;
+                let l = lib.clone();
+                if let Err(e) = blocking(move || l.sync_retry()).await {
+                    log::warn!("sync: the kept rows not tried again: {e}");
+                }
+            }
+            wait = OFFLINE_WAIT;
+            continue;
+        }
+        started_upkeep = true;
         let library = sh.rt.state().prefs.library_dir.clone();
         // Hashing and the kept rows' retries at their own pace, not at every
         // quick turn of a long pull.
@@ -597,7 +635,13 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             report(&sh, &id, p);
         }
         // The pictures' share of every turn.
-        fetch_pictures(&sh, &mut pace, &lib, &library, &answered, &mut fetching).await;
+        let fetched = fetch_pictures(&sh, &mut pace, &lib, &library, &answered, &mut fetching).await;
+        if fetched > 0 {
+            sh.rt.send(Command::MeshPicturesSynced);
+        }
+        if fetched >= FETCH_BATCH {
+            wait = SOON;
+        }
     }
 }
 

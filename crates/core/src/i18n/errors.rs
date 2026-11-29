@@ -240,6 +240,14 @@ impl ErrorStrings {
         }
     }
 
+    /// Formats `"Could not download “{what}” from {from}"` / `"Не удалось скачать «{what}» из {from}"`.
+    pub fn confirm_download_failed_in(loc: Locale, what: &str, from: &str) -> String {
+        match loc {
+            Locale::Ru => format!("Не удалось скачать «{what}» из {from}"),
+            Locale::En => format!("Could not download “{what}” from {from}"),
+        }
+    }
+
     /// Formats `"Sign in to {service} first"` / `"Сначала войди в {service}"`.
     pub fn sign_in_service_first_in(loc: Locale, service_name: &str) -> String {
         match loc {

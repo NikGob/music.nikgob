@@ -60,8 +60,9 @@ impl Default for Divider {
 
 impl Widget for Divider {
     fn ui(self, ui: &mut Ui) -> Response {
-        let color = Theme::get(ui.ctx()).scheme.outline_variant;
-        let stroke = Stroke::new(1.0, color);
+        let theme = Theme::get(ui.ctx());
+        let stroke = crate::glass::surface::divider(&theme, crate::glass::in_glass(ui.ctx()))
+            .unwrap_or_else(|| Stroke::new(1.0, theme.scheme.outline_variant));
         if self.vertical {
             let h = ui.available_height();
             let (rect, r) =

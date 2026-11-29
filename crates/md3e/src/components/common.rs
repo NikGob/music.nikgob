@@ -28,7 +28,7 @@ pub(crate) fn state_target(r: &Response, enabled: bool, dragged: bool) -> f32 {
         state::PRESSED
     } else if focused(r) {
         state::FOCUS
-    } else if r.hovered() {
+    } else if !crate::suppress_hover(&r.ctx) && r.hovered() {
         state::HOVER
     } else {
         0.0
@@ -174,28 +174,31 @@ pub(crate) fn paint_shape_avatar_turned(
     rotation: f32,
 ) {
     use nikgob_shapes::paint as shape_paint;
-    // The shape is flattened and filled anew each frame: not out of sight.
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let cubics = shape.polygon().cubics();
     let opts = shape_paint::FillOptions::for_ppp(ui.ctx().pixels_per_point());
     let tex = uri
         .and_then(|u| crate::covers::texture(ui.ctx(), u, rect.size(), 1.0))
         .map(|t| t.id);
-    let mesh = match tex {
-        Some(t) => shape_paint::texture_mesh(
-            cubics,
+    let fade = uri.filter(|_| tex.is_some()).map_or(1.0, |u| crate::covers::fade_alpha(ui.ctx(), u));
+    if tex.is_none() || fade < 0.999 {
+        let bg = shape_paint::fill_material_mesh(shape, rect, rotation, fill, &opts);
+        ui.painter().add(egui::Shape::mesh(bg));
+    }
+    if let Some(t) = tex {
+        let tint = if fade < 0.999 { Color32::WHITE.gamma_multiply(fade) } else { Color32::WHITE };
+        let mesh = shape_paint::texture_material_mesh(
+            shape,
             rect,
             rotation,
             t,
             egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-            Color32::WHITE,
+            tint,
             &opts,
-        ),
-        None => shape_paint::fill_mesh(cubics, rect, rotation, fill, &opts),
-    };
-    ui.painter().add(egui::Shape::mesh(mesh));
+        );
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
     if tex.is_none() && !initials.is_empty() {
         // The avatar's size may be moving: laid out at a whole size.
         let size = (rect.height() * 0.32).max(12.0);
@@ -234,6 +237,17 @@ pub(crate) fn paint_image_zoomed(
     if let Some(uri) = uri
         && let Some(texture) = crate::covers::texture(ui.ctx(), uri, rect.size(), zoom)
     {
+        let fade = crate::covers::fade_alpha(ui.ctx(), uri);
+        if fade < 0.999 {
+            let s = Theme::get(ui.ctx()).scheme;
+            let radii = Radii([
+                f32::from(corner.nw),
+                f32::from(corner.ne),
+                f32::from(corner.se),
+                f32::from(corner.sw),
+            ]);
+            paint::container(ui.painter(), rect, radii, s.secondary_container, egui::Stroke::NONE);
+        }
         let (tw, th) = (texture.size.x.max(1.0), texture.size.y.max(1.0));
         let target = rect.width() / rect.height().max(1.0);
         let aspect = tw / th;
@@ -245,11 +259,19 @@ pub(crate) fn paint_image_zoomed(
             Rect::from_min_max(pos2(0.0, (1.0 - f) * 0.5), pos2(1.0, (1.0 + f) * 0.5))
         };
         let uv = Rect::from_center_size(uv.center(), uv.size() / zoom.max(1.0));
-        Image::from_texture(texture)
-            .texture_options(super::PHOTO_TEXTURE)
+        let tex_opts = if crate::is_phone(ui.ctx()) {
+            egui::TextureOptions::LINEAR
+        } else {
+            super::PHOTO_TEXTURE
+        };
+        let mut img = Image::from_texture(texture)
+            .texture_options(tex_opts)
             .uv(uv)
-            .corner_radius(corner)
-            .paint_at(ui, rect);
+            .corner_radius(corner);
+        if fade < 0.999 {
+            img = img.tint(Color32::WHITE.gamma_multiply(fade));
+        }
+        img.paint_at(ui, rect);
         return;
     }
     let s = Theme::get(ui.ctx()).scheme;
@@ -295,6 +317,11 @@ pub(crate) fn paint_image_shaped(
     if let Some(uri) = uri
         && let Some(texture) = crate::covers::texture(ui.ctx(), uri, rect.size(), zoom)
     {
+        let fade = crate::covers::fade_alpha(ui.ctx(), uri);
+        if fade < 0.999 {
+            let s = Theme::get(ui.ctx()).scheme;
+            paint::container(ui.painter(), rect, radii, s.secondary_container, egui::Stroke::NONE);
+        }
         let (tw, th) = (texture.size.x.max(1.0), texture.size.y.max(1.0));
         let target = rect.width() / rect.height().max(1.0);
         let aspect = tw / th;
@@ -308,7 +335,12 @@ pub(crate) fn paint_image_shaped(
         let uv = Rect::from_center_size(uv.center(), uv.size() / zoom.max(1.0));
         let points = paint::rounded_rect_points(rect, radii);
         let feather = 1.0 / ui.ctx().pixels_per_point().max(0.01);
-        let mesh = paint::textured_polygon(&points, rect, uv, texture.id, feather, &|a, b| !seam(a, b));
+        let mut mesh = paint::textured_polygon(&points, rect, uv, texture.id, feather, &|a, b| !seam(a, b));
+        if fade < 0.999 {
+            for v in &mut mesh.vertices {
+                v.color = v.color.gamma_multiply(fade);
+            }
+        }
         if !mesh.is_empty() {
             ui.painter().add(egui::Shape::mesh(mesh));
         }
@@ -331,6 +363,7 @@ pub(crate) fn clear(c: Color32) -> Color32 {
 
 /// Paints a full-window scrim (32 % of `scrim`) at `alpha` in its own layer
 /// and returns its response, which swallows input for everything below.
+#[allow(dead_code)]
 pub(crate) fn scrim(ctx: &Context, id: Id, alpha: f32) -> Response {
     let screen = ctx.content_rect();
     let color = Theme::get(ctx)

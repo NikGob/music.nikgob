@@ -59,7 +59,14 @@ fn facts(lib: &Library, p: &ModelPreview, seed: TrackId) -> Option<SeedFacts> {
 #[ignore = "needs NIKGOB_AUTOPLAY_DB and NIKGOB_AUTOPLAY_SEED"]
 fn autoplay_from_a_seed_of_a_real_library() {
     let (Some(source), Some(seed)) = (std::env::var_os("NIKGOB_AUTOPLAY_DB"), std::env::var("NIKGOB_AUTOPLAY_SEED").ok()) else { return };
-    let dir = std::env::var_os("NIKGOB_AUTOPLAY_WORK").map_or_else(|| std::env::temp_dir().join("nikgob-real-autoplay"), PathBuf::from);
+    let _tmp;
+    let dir = match std::env::var_os("NIKGOB_AUTOPLAY_WORK") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            _tmp = tempfile::tempdir().unwrap();
+            _tmp.path().to_path_buf()
+        }
+    };
     let db = work_copy(&PathBuf::from(source), &dir);
     let seed: TrackId = seed.parse().expect("a track id");
     let lib = Library::open(&db).unwrap();
@@ -131,7 +138,14 @@ fn autoplay_of_a_lone_track_through_the_runtime() {
     use std::time::{Duration, Instant};
 
     let (Some(source), Some(seed)) = (std::env::var_os("NIKGOB_AUTOPLAY_DB"), std::env::var("NIKGOB_AUTOPLAY_SEED").ok()) else { return };
-    let dir = std::env::var_os("NIKGOB_AUTOPLAY_WORK").map_or_else(|| std::env::temp_dir().join("nikgob-real-autoplay"), PathBuf::from);
+    let _tmp;
+    let dir = match std::env::var_os("NIKGOB_AUTOPLAY_WORK") {
+        Some(p) => PathBuf::from(p),
+        None => {
+            _tmp = tempfile::tempdir().unwrap();
+            _tmp.path().to_path_buf()
+        }
+    };
     let db = work_copy(&PathBuf::from(source), &dir);
     let seed: TrackId = seed.parse().expect("a track id");
     let lib = Library::open(&db).unwrap();

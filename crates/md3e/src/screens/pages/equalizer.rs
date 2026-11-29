@@ -155,9 +155,14 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let ctx = ui.ctx().clone();
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H + 24.0), Sense::hover());
-    let (left, right) = (rect.left() + SIDE, rect.right() - SIDE);
-    let (top, bottom) = (rect.top() + EDGE, rect.top() + FIELD_H - EDGE);
+    let phone = crate::is_phone(&ctx) || ui.available_width() < 420.0;
+    let field_h = if phone { 224.0 } else { FIELD_H };
+    let side = if phone { 12.0 } else { SIDE };
+    let handle_r = if phone { 8.5 } else { HANDLE_R };
+    let handle_held_r = if phone { 11.0 } else { HANDLE_HELD_R };
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), field_h + 24.0), Sense::hover());
+    let (left, right) = (rect.left() + side, rect.right() - side);
+    let (top, bottom) = (rect.top() + EDGE, rect.top() + field_h - EDGE);
     let column = ((right - left) / (EQ_BANDS - 1) as f32).min(48.0);
     let id = ui.id().with("eq-field");
 
@@ -166,7 +171,7 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
     let mut hovered: Option<usize> = None;
     for band in 0..EQ_BANDS {
         let x = band_x(left, right, band as f32);
-        let grip = Rect::from_min_max(pos2(x - column * 0.5, rect.top()), pos2(x + column * 0.5, rect.top() + FIELD_H));
+        let grip = Rect::from_min_max(pos2(x - column * 0.5, rect.top()), pos2(x + column * 0.5, rect.top() + field_h));
         let r = ui.interact(grip, ui.id().with(("eq-band", band)), Sense::click_and_drag());
         if r.double_clicked() {
             gains[band] = 0.0;
@@ -177,7 +182,7 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
             *on = true;
             held = Some(band);
         }
-        if r.hovered() {
+        if !crate::suppress_hover(&ctx) && r.hovered() {
             hovered = Some(band);
         }
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, format!("{} {}", band_names()[band], nikgob_core::i18n::pages().hz_unit)));
@@ -224,27 +229,32 @@ fn field(ui: &mut Ui, on: &mut bool, gains: &mut [f32; EQ_BANDS]) {
         let radius = anim::f32(
             &ctx,
             id.with(("radius", band)),
-            if is_held { HANDLE_HELD_R } else { HANDLE_R },
+            if is_held { handle_held_r } else { handle_r },
             theme.motion.fast_spatial,
         )
-        .max(HANDLE_R - 1.0);
+        .max(handle_r - 1.0);
         // A rim of the card's own colour keeps the handle apart from its rail.
         p.circle_filled(at, radius + 2.0, s.surface_container_highest);
         p.circle_filled(at, radius, ink);
 
+        let label_font = if phone {
+            egui::FontId::new(10.0, TypeRole::LabelSmall.font_id().family)
+        } else {
+            TypeRole::LabelSmall.font_id()
+        };
         p.text(
-            pos2(x, rect.top() + FIELD_H + 4.0),
+            pos2(x, rect.top() + field_h + 4.0),
             Align2::CENTER_TOP,
             band_names()[band],
-            TypeRole::LabelSmall.font_id(),
+            label_font,
             s.on_surface_variant,
         );
         if is_held {
             // Above the handle, or under it at the top of the field.
             let (anchor, y) = if at.y - 16.0 - 16.0 < rect.top() {
-                (Align2::CENTER_TOP, at.y + 16.0)
+                (Align2::CENTER_TOP, at.y + 18.0)
             } else {
-                (Align2::CENTER_BOTTOM, at.y - 16.0)
+                (Align2::CENTER_BOTTOM, at.y - 18.0)
             };
             p.text(pos2(x, y), anchor, db_text(gains[band]), TypeRole::LabelMedium.font_id(), s.on_surface);
         }

@@ -25,6 +25,7 @@ mod discography;
 mod export;
 mod held;
 mod likes;
+pub(crate) mod open_link;
 mod pages;
 mod prefer;
 mod rank;
@@ -252,7 +253,7 @@ pub(crate) enum Msg {
 
 /// The worker's streaming state.
 pub(crate) struct Streams {
-    rt: tokio::runtime::Runtime,
+    pub(crate) rt: tokio::runtime::Runtime,
     internal: Sender<Internal>,
     /// Stream tracks seen in results and pages, by remote id.
     pub(crate) known: Known,
@@ -309,6 +310,7 @@ pub(crate) struct Streams {
     /// The «Ищу ссылку…» toast of the share that runs, replaced by its end.
     share_toast: Option<u64>,
     clipboard_id: u64,
+    pub(crate) open_route_seq: u64,
     share_clients: Option<share::Clients>,
     cold: cold::ColdState,
     sync: sync::SyncState,
@@ -366,6 +368,7 @@ impl Streams {
             share_seq: 0,
             share_toast: None,
             clipboard_id: 0,
+            open_route_seq: 0,
             share_clients: None,
             cold: cold::ColdState::default(),
             sync: sync::SyncState::default(),
@@ -565,7 +568,9 @@ impl Worker {
         self.retry_clip_misses_once();
         self.retry_tracklist_misses_once();
         self.publish_accounts();
-        self.likes_tick();
+        if !self.effective_offline() {
+            self.likes_tick();
+        }
         self.publish_wishlist();
     }
 
@@ -581,6 +586,9 @@ impl Worker {
     /// analysis; the wishlist scheduler (it also runs on every event) and
     /// the cache size once a minute.
     pub(crate) fn stream_tick(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let idle = self.streams_idle();
         // Unattended passes wait while a game is in front.
         let quiet = crate::quiet::busy();
@@ -646,7 +654,7 @@ impl Worker {
         self.streaming.window_focused = focused;
         self.streaming.window_known = true;
         log::debug!("window: visible {visible}, focused {focused}");
-        if visible && gained {
+        if visible && gained && !self.effective_offline() {
             self.likes_if_stale();
         }
     }
@@ -725,6 +733,9 @@ impl Worker {
             Command::WishlistAttach { item, what } => self.wish_attach(item, what),
             Command::ImportFromService(service) => self.import_from_service(service),
             Command::ImportExportFiles(path) => self.import_export_files(path),
+            Command::PreviewExportFiles(path) => self.preview_export_files(path),
+            Command::CommitExportFiles { path, options } => self.commit_export_files(path, options),
+            Command::CloseExportPreview => self.close_export_preview(),
             Command::WindowState { visible, focused } => self.window_state(visible, focused),
             Command::PlayFromYoutube => self.play_from_youtube(),
             Command::ClearStreamCache => {
@@ -736,7 +747,11 @@ impl Worker {
                 self.toast_ok(nikgob_core::i18n::misc_toasts_in(loc).stream_cache_cleared, None);
             }
             Command::SetPlaylistSync { playlist, mode } => self.set_playlist_sync(playlist, mode),
-            Command::LoadDiscography(artist) => self.load_discography(artist, true),
+            Command::LoadDiscography(artist) => {
+                if !self.effective_offline() {
+                    self.load_discography(artist, true);
+                }
+            }
             Command::FindSong { track, query } => self.find_song(track, query),
             Command::CloseFindSong => self.publish(|s| s.find_song = None),
             Command::ReplaceTrack { track, with, youtube } => self.replace_track(track, with, youtube),

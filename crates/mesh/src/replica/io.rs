@@ -244,27 +244,44 @@ pub(super) fn header<'a>(r: &'a http::Response<Body>, name: &str) -> Option<&'a 
     r.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
+/// Result of pulling one file across its candidate peers, carrying per-peer
+/// transport feedback for multi-peer load balancing.
+pub(super) struct PullOutcome {
+    pub(super) result: Result<u64, Failed>,
+    pub(super) served_by: Option<String>,
+    pub(super) failed_peers: Vec<String>,
+}
+
 /// Pulls `job` (exactly its file, by its hash) from the devices `from`
-/// (the first that has it), keeps it and makes it this device's own. Its
-/// bytes.
+/// (trying peers in load-balanced order with seamless failover on transport
+/// errors), keeps it and makes it this device's own.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs, job: &Job, from: &[String], era: u64, ctl: &Ctl, room: &mut Reserve) -> Result<u64, Failed> {
+pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs, job: &Job, from: &[String], era: u64, ctl: &Ctl, room: &mut Reserve) -> PullOutcome {
+    let mut failed_peers = Vec::new();
+    let fail = |e: Failed, failed_peers: Vec<String>| PullOutcome { result: Err(e), served_by: None, failed_peers };
     let library = dirs.library.clone();
-    let dir = tokio::task::spawn_blocking(move || parts_dir(&library))
-        .await
-        .map_err(|e| Failed::Bad(e.to_string()))?
-        .map_err(|e| Failed::Bad(format!("parts folder: {e}")))?;
+    let dir = match tokio::task::spawn_blocking(move || parts_dir(&library)).await {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => return fail(Failed::Bad(format!("parts folder: {e}")), failed_peers),
+        Err(e) => return fail(Failed::Bad(e.to_string()), failed_peers),
+    };
     let key = job.key();
     let want = job.hash().to_owned();
     // A part of an earlier try goes on where it stopped when its note says
     // it is of this very file; the others of this job go.
     let found = {
         let (d, k, w) = (dir.clone(), key.clone(), want.clone());
-        tokio::task::spawn_blocking(move || find_part(&d, &k, &w)).await.map_err(|e| Failed::Bad(e.to_string()))?
+        match tokio::task::spawn_blocking(move || find_part(&d, &k, &w)).await {
+            Ok(f) => f,
+            Err(e) => return fail(Failed::Bad(e.to_string()), failed_peers),
+        }
     };
     let (mut part, mut ext, mut offset) = match found {
         Some((p, e, len)) => (p, Some(e), len),
-        None => (Part::new(&dir, &key)?, None, 0),
+        None => match Part::new(&dir, &key) {
+            Ok(p) => (p, None, 0),
+            Err(e) => return fail(e, failed_peers),
+        },
     };
     // A whole part left (kept, then not made the device's own): kept now.
     if let Some(e) = ext.clone()
@@ -272,17 +289,26 @@ pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs,
         && offset == job.size()
     {
         let (p, m, h) = (part.file.clone(), part.note.clone(), want.clone());
-        let whole = tokio::task::spawn_blocking(move || verify_part(&p, &m, &h)).await.map_err(|e| Failed::Bad(e.to_string()))?;
+        let whole = match tokio::task::spawn_blocking(move || verify_part(&p, &m, &h)).await {
+            Ok(w) => w,
+            Err(err) => return fail(Failed::Bad(err.to_string()), failed_peers),
+        };
         if whole.is_ok() {
             ctl.received.fetch_add(offset, Ordering::Relaxed);
             let r = Room { keep: ctl.keep_free, others: room.others() };
-            return keep(lib, me, dirs, job, &part, &want, &e, offset, r).await.map(|()| offset);
+            let res = keep(lib, me, dirs, job, &part, &want, &e, offset, r).await.map(|()| offset);
+            return PullOutcome { result: res, served_by: None, failed_peers };
         }
-        (part, ext, offset) = (Part::new(&dir, &key)?, None, 0);
+        (part, ext, offset) = match Part::new(&dir, &key) {
+            Ok(p) => (p, None, 0),
+            Err(err) => return fail(err, failed_peers),
+        };
     }
     // Exactly the planned file: its size when it is known.
     let limit = if job.size() > 0 { job.size() } else { FILE_MAX };
     let mut not_there = 0usize;
+    let mut last_err: Option<String> = None;
+    let mut counted_initial = false;
     'devices: for peer in from {
         for _ in 0..3 {
             let uri = match job {
@@ -293,14 +319,21 @@ pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs,
             if offset > 0 {
                 b = b.header(http::header::RANGE, format!("bytes={offset}-"));
             }
-            let req = b.body(Body::empty()).map_err(|e| Failed::Bad(e.to_string()))?;
+            let req = match b.body(Body::empty()) {
+                Ok(r) => r,
+                Err(e) => return fail(Failed::Bad(e.to_string()), failed_peers),
+            };
             let resp = match tokio::time::timeout(HEAD_WAIT, sh.request(peer, req)).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => {
                     log::debug!("replica: {key} from {peer}: {e}");
+                    failed_peers.push(peer.clone());
                     continue 'devices;
                 }
-                Err(_) => continue 'devices,
+                Err(_) => {
+                    failed_peers.push(peer.clone());
+                    continue 'devices;
+                }
             };
             let status = resp.status();
             if status == http::StatusCode::NOT_FOUND {
@@ -313,39 +346,86 @@ pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs,
             if status == http::StatusCode::RANGE_NOT_SATISFIABLE || wrong_part {
                 drop(resp);
                 part.remove();
-                (part, ext, offset) = (Part::new(&dir, &key)?, None, 0);
+                (part, ext, offset) = match Part::new(&dir, &key) {
+                    Ok(p) => (p, None, 0),
+                    Err(e) => return fail(e, failed_peers),
+                };
                 continue;
             }
             if !status.is_success() {
-                return Err(Failed::Bad(format!("answer {status}")));
+                last_err = Some(format!("answer {status}"));
+                failed_peers.push(peer.clone());
+                continue 'devices;
             }
             let Some(hash) = header(&resp, nikgob_api::HASH_HEADER).and_then(clean_hash) else {
-                return Err(Failed::Bad("that device did not say the file's hash".to_owned()));
+                last_err = Some("that device did not say the file's hash".to_owned());
+                failed_peers.push(peer.clone());
+                continue 'devices;
             };
             if hash != want {
-                return Err(Failed::Bad("not this file".to_owned()));
+                last_err = Some("not this file".to_owned());
+                failed_peers.push(peer.clone());
+                continue 'devices;
             }
             let e = clean_ext(header(&resp, nikgob_api::EXT_HEADER).unwrap_or(""));
             let from_byte = if status == http::StatusCode::PARTIAL_CONTENT { offset } else { 0 };
             if ext.is_none() {
                 let (n, h, x) = (part.note.clone(), hash.clone(), e.clone());
-                tokio::task::spawn_blocking(move || write_note(&n, &h, &x))
-                    .await
-                    .map_err(|e| Failed::Bad(e.to_string()))?
-                    .map_err(|err| Failed::Bad(format!("{}: {err}", part.note.display())))?;
+                match tokio::task::spawn_blocking(move || write_note(&n, &h, &x)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => return fail(Failed::Bad(format!("{}: {err}", part.note.display())), failed_peers),
+                    Err(err) => return fail(Failed::Bad(err.to_string()), failed_peers),
+                }
                 ext = Some(e.clone());
             }
-            ctl.received.fetch_add(from_byte, Ordering::Relaxed);
-            let len = receive_paced(resp, &part.file, from_byte, limit, era, ctl, room).await?;
+            if !counted_initial {
+                ctl.received.fetch_add(from_byte, Ordering::Relaxed);
+                counted_initial = true;
+            }
+            let len = match receive_paced(resp, &part.file, from_byte, limit, era, ctl, room).await {
+                Ok(n) => n,
+                Err(Failed::Stopped) => return fail(Failed::Stopped, failed_peers),
+                Err(Failed::NoRoom) => return fail(Failed::NoRoom, failed_peers),
+                Err(Failed::NotThere) => {
+                    not_there += 1;
+                    continue 'devices;
+                }
+                Err(Failed::Bad(msg)) => {
+                    log::debug!("replica: {key} stream from {peer} failed: {msg}");
+                    last_err = Some(msg);
+                    failed_peers.push(peer.clone());
+                    offset = std::fs::metadata(&part.file).map(|m| m.len()).unwrap_or(0);
+                    continue 'devices;
+                }
+            };
             let (p, m, h) = (part.file.clone(), part.note.clone(), hash.clone());
-            tokio::task::spawn_blocking(move || verify_part(&p, &m, &h)).await.map_err(|e| Failed::Bad(e.to_string()))?.map_err(Failed::Bad)?;
+            match tokio::task::spawn_blocking(move || verify_part(&p, &m, &h)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(msg)) => {
+                    last_err = Some(msg);
+                    failed_peers.push(peer.clone());
+                    (part, ext, offset) = match Part::new(&dir, &key) {
+                        Ok(p) => (p, None, 0),
+                        Err(err) => return fail(err, failed_peers),
+                    };
+                    continue 'devices;
+                }
+                Err(err) => return fail(Failed::Bad(err.to_string()), failed_peers),
+            }
             let e = ext.clone().unwrap_or(e);
             let r = Room { keep: ctl.keep_free, others: room.others() };
-            keep(lib, me, dirs, job, &part, &hash, &e, len, r).await?;
-            return Ok(len);
+            return match keep(lib, me, dirs, job, &part, &hash, &e, len, r).await {
+                Ok(()) => PullOutcome { result: Ok(len), served_by: Some(peer.clone()), failed_peers },
+                Err(err) => fail(err, failed_peers),
+            };
         }
     }
-    if not_there > 0 { Err(Failed::NotThere) } else { Err(Failed::Bad("no device gave the file".to_owned())) }
+    let err = if not_there > 0 && last_err.is_none() {
+        Failed::NotThere
+    } else {
+        Failed::Bad(last_err.unwrap_or_else(|| "no device gave the file".to_owned()))
+    };
+    fail(err, failed_peers)
 }
 
 /// The checked part put in its place and made this device's own (on the
@@ -355,7 +435,7 @@ async fn keep(lib: &Library, me: &str, dirs: &Dirs, job: &Job, part: &Part, hash
     let (lib, me, dirs, job, part, hash, ext) = (lib.clone(), me.to_owned(), dirs.clone(), job.clone(), part.clone(), hash.to_owned(), ext.to_owned());
     tokio::task::spawn_blocking(move || -> Result<(), Failed> {
         let placed = match &job {
-            Job::Track(w) => place_song(&lib, &dirs.library, &me, w, &part.file, &hash, &ext, size, room),
+            Job::Track(w) => place_song_with_mode(&lib, &dirs.library, &me, w, &part.file, &hash, &ext, size, room, dirs.opus_only, dirs.opus_bitrate),
             Job::Master { item, .. } => place_master(&lib, &dirs.masters, &me, item, &part.file, &ext, room),
         }?;
         let _ = std::fs::remove_file(&part.note);
@@ -423,11 +503,72 @@ fn put_flat(part: &Path, root: &Path, hash: &str, ext: &str, size: u64, room: Ro
 /// back to its part (kept for the next try).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place_song(lib: &Library, library: &Path, me: &str, want: &Want, part: &Path, hash: &str, ext: &str, size: u64, room: Room) -> Result<PathBuf, Failed> {
+    place_song_with_mode(lib, library, me, want, part, hash, ext, size, room, false, 160)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_song_with_mode(
+    lib: &Library,
+    library: &Path,
+    me: &str,
+    want: &Want,
+    part: &Path,
+    hash: &str,
+    ext: &str,
+    size: u64,
+    room: Room,
+    opus_only: bool,
+    opus_bitrate: u32,
+) -> Result<PathBuf, Failed> {
     let layout = nikgob_import::master_files::layout_of_track(lib, want.track_id).ok_or_else(|| Failed::Bad("the song is not in the library yet".to_owned()))?;
+    let of = lib.offer_of_hash(hash).ok().flatten().or_else(|| want.offers.first().cloned());
+    let orig_codec = of.as_ref().map_or_else(|| Codec::parse(ext), |o| Codec::parse(&o.codec));
+
+    if opus_only && orig_codec.is_lossless() {
+        use nikgob_import::encode::{EncodeOptions, Encoder as _, RopusEncoder};
+        let opus_part = part.with_extension("opus.part");
+        let bitrate_kbps = opus_bitrate.clamp(64, 320);
+        let encoded = RopusEncoder
+            .encode_to_opus(part, &opus_part, &EncodeOptions { bitrate_kbps })
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&opus_part);
+                Failed::Bad(format!("opus encode: {e}"))
+            })?;
+        if let Ok((mut tags, _)) = nikgob_import::tags::read_tags(part) {
+            tags.track_id = Some(want.track_id);
+            let _ = nikgob_import::tags::write_tags(&opus_part, &tags);
+        }
+        let opus_hash = blake3_plain(&opus_part).map_err(|e| {
+            let _ = std::fs::remove_file(&opus_part);
+            Failed::Bad(e.to_string())
+        })?;
+        let opus_size = std::fs::metadata(&opus_part).map(|m| m.len()).unwrap_or(encoded.bytes);
+        let target = layout.target_path(library, "opus");
+        let (placed, moved) = put_in_place(&opus_part, &target, &opus_hash, opus_size, library, room).map_err(|e| {
+            let _ = std::fs::remove_file(&opus_part);
+            e
+        })?;
+        let _ = std::fs::remove_file(part);
+        let mut s = Source::new(want.track_id, SourceKind::LocalFile, placed.to_string_lossy().into_owned(), Codec::Opus);
+        s.bitrate = Some(encoded.bitrate_kbps.max(bitrate_kbps));
+        s.sample_rate = Some(48_000);
+        s.quality_score = nikgob_core::model::quality_score(&Codec::Opus, s.bitrate, s.sample_rate, None, false);
+        s.file_hash = Some(opus_hash.clone());
+        s.size_bytes = Some(opus_size);
+        s.added_at = nikgob_library::now_ms();
+        if let Err(e) = lib.put_pulled_file(&s, me) {
+            if moved {
+                let _ = std::fs::remove_file(&placed);
+            }
+            return Err(Failed::Bad(e.to_string()));
+        }
+        stamp(lib, &placed, &opus_hash);
+        return Ok(placed);
+    }
+
     let target = layout.target_path(library, ext);
     let (placed, moved) = put_in_place(part, &target, hash, size, library, room)?;
-    let of = lib.offer_of_hash(hash).ok().flatten().or_else(|| want.offers.first().cloned());
-    let codec = of.as_ref().map_or_else(|| Codec::parse(ext), |o| Codec::parse(&o.codec));
+    let codec = orig_codec;
     let mut s = Source::new(want.track_id, SourceKind::LocalFile, placed.to_string_lossy().into_owned(), codec);
     if let Some(o) = &of {
         s.bitrate = o.bitrate;

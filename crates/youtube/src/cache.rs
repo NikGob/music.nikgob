@@ -284,11 +284,10 @@ mod tests {
 
     #[test]
     fn complete_files_are_served_and_the_oldest_go_first() {
-        let dir = std::env::temp_dir().join(format!("nikgob-yt-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let tmp = tempfile::tempdir().unwrap();
         let c = AudioCache::new();
         assert!(c.open("abc").is_none(), "off without a folder");
-        c.set_dir(dir.clone());
+        c.set_dir(tmp.path().to_path_buf());
         c.set_limit(25);
         // A short read is not complete: nothing is kept.
         c.store("abc", &resolved(10), &mut &[1; 9][..]);
@@ -316,6 +315,5 @@ mod tests {
         assert!(c.open("../x").is_none());
         c.clear();
         assert_eq!(c.size(), 0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -109,15 +109,26 @@ fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &
     mem.primed = true;
     let old = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 2.0;
-    // This computer.
+    // This device (PC, Phone, Pi, ...).
+    let this_line = if let Some(t) = m.this.transfer {
+        Some((mesh_ui::transfer_line(&t), false))
+    } else if let Some(c) = m.this.copy
+        && c.goal > 0
+        && c.done < c.goal
+    {
+        let t = MeshTransfer { done: c.done, total: c.goal, paused: false, speed: 0 };
+        Some((mesh_ui::transfer_line(&t), false))
+    } else {
+        mesh_ui::this_storage_line(&state.downloads.storage).map(|t| (t, false))
+    };
     let this = Spec {
         salt: "this".to_owned(),
-        kind: MeshKind::Pc,
+        kind: m.this.kind,
         look: mesh_ui::this_look(state),
         name: this_name(m),
-        line: mesh_ui::this_storage_line(&state.downloads.storage).map(|t| (t, false)),
+        line: this_line,
         position: Position::of(0, n),
-        transfer: None,
+        transfer: m.this.transfer,
         clickable: map,
         fresh: false,
     };
@@ -126,6 +137,10 @@ fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &
         act = mesh_ui::more_menu(ui, "this", true, false);
         if let Some(code) = &m.code {
             code_chip(ui, code, s);
+        } else if m.paired && !m.this.id.is_empty()
+            && let Some(a) = mesh_ui::profile_chip(ui, "this", &m.this, true)
+        {
+            act = Some(a);
         }
     });
     if let Some(a) = act {
@@ -226,7 +241,7 @@ fn device_row(ui: &mut Ui, spec: &Spec, trailing: impl FnOnce(&mut Ui)) -> Respo
     let radii = spec.position.radii().clamped(rect);
     painter.set_opacity(grown.min(1.0));
     paint::container(&painter, rect, radii, s.surface_container_low, Stroke::NONE);
-    let hover = spec.clickable && response.hovered();
+    let hover = !crate::suppress_hover(&ctx) && spec.clickable && response.hovered();
     let pressed = spec.clickable && response.is_pointer_button_down_on();
     let layer_target = if pressed { state::PRESSED } else if hover { state::HOVER } else { 0.0 };
     let layer = anim::fraction(&ctx, id.with("layer"), layer_target, motion.fast_effects);

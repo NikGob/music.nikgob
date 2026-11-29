@@ -385,11 +385,12 @@ impl Queue {
     }
 
     /// Moves `entry` right after (or before) `anchor`, anywhere in the queue:
-    /// a played track can go back among the upcoming ones and the other way
-    /// round. The current item itself never moves and stays current.
+    /// a played track can go back among the upcoming ones, the current track
+    /// can move to a new position without interrupting playback, and the other
+    /// way round.
     pub fn move_next_to(&mut self, entry: u64, anchor: u64, after: bool) -> bool {
         let current = self.current().map(|c| c.id);
-        if entry == anchor || current == Some(entry) {
+        if entry == anchor {
             return false;
         }
         let Some(i) = self.items.iter().position(|e| e.id == entry) else {
@@ -653,9 +654,33 @@ mod tests {
         assert!(q.remove(all[1]));
         assert_eq!(q.history().iter().map(|e| e.track).collect::<Vec<_>>(), vec![t[4]]);
         assert_eq!(q.current().map(|e| e.id), Some(cur));
-        // The current item never moves.
-        assert!(!q.move_next_to(cur, all[4], false));
+        // Moving an item onto itself is a no-op.
+        assert!(!q.move_next_to(cur, cur, false));
         assert!(!q.move_next_to(all[4], all[4], true));
+    }
+
+    #[test]
+    fn current_track_can_move_without_interrupting_playback() {
+        let t = ids(5);
+        let mut q = Queue::default();
+        q.set(&t, 1, QueueOrigin::None);
+        // Initial: history=[t0], current=t1, upcoming=[t2, t3, t4]
+        let all: Vec<u64> = q.history().iter().chain(q.current().iter()).chain(q.upcoming()).map(|e| e.id).collect();
+        let cur = all[1];
+        // Drag current track down past t3 (after all[3]).
+        assert!(q.move_next_to(cur, all[3], true));
+        assert_eq!(q.current().map(|e| e.id), Some(cur), "current track stays playing");
+        assert_eq!(q.current().map(|e| e.track), Some(t[1]));
+        assert_eq!(q.history().iter().map(|e| e.track).collect::<Vec<_>>(), vec![t[0], t[2], t[3]]);
+        assert_eq!(q.upcoming().iter().map(|e| e.track).collect::<Vec<_>>(), vec![t[4]]);
+        // Drag current track back up before t0 (before all[0]).
+        assert!(q.move_next_to(cur, all[0], false));
+        assert_eq!(q.current().map(|e| e.id), Some(cur));
+        assert!(q.history().is_empty());
+        assert_eq!(q.upcoming().iter().map(|e| e.track).collect::<Vec<_>>(), vec![t[0], t[2], t[3], t[4]]);
+        // Advancing plays the track immediately after its new position (t0).
+        let next = q.advance_auto().expect("next track after moved current");
+        assert_eq!(next.track, t[0]);
     }
 
     #[test]

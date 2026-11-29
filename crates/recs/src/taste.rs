@@ -463,6 +463,7 @@ impl Weigher {
         kind: EventType,
         pos: Option<u32>,
         context: EventContext,
+        end_reason: Option<EndReason>,
         duration: Option<u32>,
         w: f32,
         add: &mut impl FnMut(usize, UnixMs, f32),
@@ -492,6 +493,10 @@ impl Weigher {
             }
             EventType::Skip => {
                 self.open[i] = None;
+                // Closing the app mid-track is not a rejection signal.
+                if end_reason == Some(EndReason::AppClosed) {
+                    return false;
+                }
                 match pos {
                     Some(p) if p < EARLY_SKIP_MS => {
                         self.streak += 1;
@@ -554,7 +559,7 @@ pub fn hot_affinity(events: &[Play], duration: impl Fn(TrackId) -> Option<u32>, 
     for k in sorted {
         let p = &events[k];
         let i = pos[&p.track];
-        weigher.event(i, p.ts, p.kind, p.position_ms, p.context, duration(p.track), weights[k], &mut add);
+        weigher.event(i, p.ts, p.kind, p.position_ms, p.context, p.end_reason, duration(p.track), weights[k], &mut add);
     }
     weigher.finish(&mut add);
     ids.into_iter().zip(hot).collect()
@@ -702,7 +707,7 @@ impl Taste {
         let mut year_ago = vec![0u16; n];
         let mut hot = vec![0.0f32; n];
 
-        type Ev = (UnixMs, usize, EventType, Option<u32>, EventContext, f32, PlayDevice);
+        type Ev = (UnixMs, usize, EventType, Option<u32>, EventContext, Option<EndReason>, f32, PlayDevice);
         let mut events: Vec<Ev> = Vec::new();
         let mut imported: Vec<Ev> = Vec::new();
         for (k, p) in input.events.iter().enumerate() {
@@ -715,7 +720,7 @@ impl Taste {
                 continue;
             }
             let Some(i) = catalog.position(p.track) else { continue };
-            let e = (p.ts, i, p.kind, p.position_ms, p.context, w, p.device);
+            let e = (p.ts, i, p.kind, p.position_ms, p.context, p.end_reason, w, p.device);
             if p.origin == Some(EventOrigin::Import) { imported.push(e) } else { events.push(e) }
         }
         events.sort_by_key(|e| e.0);
@@ -758,8 +763,8 @@ impl Taste {
             }
         };
 
-        for &(ts, i, kind, pos, context, w, device) in &events {
-            let counted_play = weigher.event(i, ts, kind, pos, context, catalog.tracks[i].duration_ms, w, &mut add);
+        for &(ts, i, kind, pos, context, end_reason, w, device) in &events {
+            let counted_play = weigher.event(i, ts, kind, pos, context, end_reason, catalog.tracks[i].duration_ms, w, &mut add);
             if kind == EventType::Complete {
                 if w >= FULL_PLAY && now - ts < ON_REPEAT_MS {
                     recent_completes[i] = recent_completes[i].saturating_add(1);
@@ -805,8 +810,8 @@ impl Taste {
                 part_mass[i][DayPart::at(ts, input.offset_at(ts)).index()] += crate::model::IMPORT_SHARE * w * decay(now, ts, SLOT_HALF_LIFE_MS);
             }
         };
-        for &(ts, i, kind, pos, context, w, _) in &imported {
-            let play = weigher.event(i, ts, kind, pos, context, catalog.tracks[i].duration_ms, w, &mut add_long);
+        for &(ts, i, kind, pos, context, end_reason, w, _) in &imported {
+            let play = weigher.event(i, ts, kind, pos, context, end_reason, catalog.tracks[i].duration_ms, w, &mut add_long);
             if play || kind == EventType::Complete {
                 count(i, ts, play, w);
             }
@@ -1498,6 +1503,32 @@ mod tests {
         // On the speaker itself its own radio weighs more.
         let room = Taste::build(&cat, &TasteInput { events, target_device: PlayDevice::Ambient, ..TasteInput::default() }, now);
         assert!(radio(&room) > 2.0 * radio(&taste), "{} {}", radio(&room), radio(&taste));
+    }
+
+    #[test]
+    fn closing_the_app_mid_song_is_not_penalized_as_early_skip() {
+        let cat = Catalog::new([
+            info(1, &[1], Some(1)).with_duration(Some(180_000)),
+            info(2, &[1], Some(1)).with_duration(Some(180_000)),
+        ]);
+        let now = 1_750_000_000_000;
+        let events = vec![
+            play(tid(1), now - 20_000, EventType::Start, Some(0)),
+            Play {
+                end_reason: Some(EndReason::AppClosed),
+                ..play(tid(1), now - 15_000, EventType::Skip, Some(5_000))
+            },
+            play(tid(2), now - 10_000, EventType::Start, Some(0)),
+            Play {
+                end_reason: Some(EndReason::UserNext),
+                ..play(tid(2), now - 5_000, EventType::Skip, Some(5_000))
+            },
+        ];
+        let taste = Taste::build(&cat, &TasteInput { events, ..TasteInput::default() }, now);
+        let a_closed = taste.affinity_at(cat.position(tid(1)).unwrap());
+        let a_skipped = taste.affinity_at(cat.position(tid(2)).unwrap());
+        assert_eq!(a_closed, 0.0, "AppClosed must not apply early-skip penalty, got {a_closed}");
+        assert!(a_skipped < -0.5, "real early UserNext skip must still penalize, got {a_skipped}");
     }
 
     #[test]

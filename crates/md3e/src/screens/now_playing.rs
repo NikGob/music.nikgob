@@ -33,11 +33,11 @@ mod ring;
 mod shapes;
 
 pub use shapes::{Outline, cover_shape};
-pub(crate) use ring::preview;
-pub(crate) use shapes::{material, pair_morph, random_pool, reroll_shape, shape_cubics};
+pub(crate) use ring::{preview, turn as cover_turn};
+pub(crate) use shapes::{change_shape, cover_angle, material, pair_morph, random_pool, reroll_shape, shape_cubics, shape_swap};
 
 use self::ring::{RING_PAD, RingInput, cava, pulse, ring, ring_on, ring_shown, turn};
-use self::shapes::{change_shape, cover_angle, cover_shape_in, shape_swap};
+use self::shapes::cover_shape_in;
 
 #[cfg(test)]
 use self::ring::{BAR_COUNT, Cava, cava_targets, circle_path, dot_phase};
@@ -57,14 +57,40 @@ enum Tap {
 /// The container under Now Playing: the floating pill's colour and radius
 /// turning into the full surface as `k` goes 0 → 1.
 pub fn container(ui: &Ui, rect: Rect, k: f32) {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
     let kc = k.clamp(0.0, 1.0);
+    if theme.glass.is_some() {
+        let liquid = theme.glass.is_some_and(crate::glass::GlassLook::liquid);
+        let start_radius = if liquid { 22.0 } else { crate::components::toolbar::HEIGHT * 0.5 };
+        let radius = start_radius.min(rect.height() * 0.5) * (1.0 - kc);
+        let origin = crate::glass::surface::transition_origin(&theme).unwrap_or_else(|| crate::glass::tone(&theme));
+        let t = (kc / 0.24).clamp(0.0, 1.0);
+        let alpha = t * t * (3.0 - 2.0 * t);
+        let bg = crate::lerp_color(origin, s.surface, kc).gamma_multiply(alpha);
+        paint::container(ui.painter(), rect, Radii::all(radius), bg, Stroke::NONE);
+        return;
+    }
     // The pill's own radius going to square corners; a full radius on the
     // growing rect would leave the content's rectangular clip poking out
     // of big round ends.
     let radius = (crate::components::toolbar::HEIGHT * 0.5).min(rect.height() * 0.5) * (1.0 - kc);
     let bg = crate::lerp_color(s.primary_container, s.surface, kc);
     paint::container(ui.painter(), rect, Radii::all(radius), bg, Stroke::NONE);
+}
+
+/// Floating glass over Now Playing's ambient clouds: uses [`GlassVariant::Clear`]
+/// in Liquid Glass unless the user explicitly selected [`GlassVariant::Tinted`].
+fn np_glass(theme: &Theme, rect: Rect) -> crate::glass::Glass {
+    let g = crate::glass::Glass::new(rect);
+    if let Some(look) = theme.glass
+        && look.liquid()
+        && look.variant != crate::glass::GlassVariant::Tinted
+    {
+        g.variant(crate::glass::GlassVariant::Clear)
+    } else {
+        g
+    }
 }
 
 /// `r` with its corner on the pixel grid (crisp text, no "Unaligned").
@@ -188,30 +214,76 @@ pub fn show_on(
             // row for the button) and this computer plays: another
             // device's pill stands under the progress bar then.
             let output = (chrome.np_slot != NpSlot::None && state.target.is_none() && super::output::available(state)).then_some(Act::Output);
-            let top: Vec<Act> = lyrics.into_iter().chain(output).chain([Act::Visualizer, Act::SleepMenu]).collect();
+            let top: Vec<Act> = lyrics.into_iter().chain(output).chain([Act::Visualizer, Act::SleepMenu, Act::SonicRoute]).collect();
             let rows = Chrome::player_rows(&ctx, t, state, &top, true, true);
             chrome.track_menu(&more, "np-more", rows, t, state, Where::Np, out);
         }
-        super::sleep_ui::chip(ui, state, "np-sleep", s.secondary_container, s.on_secondary_container, class == crate::tokens::SizeClass::Compact, out);
+        let (sleep_bg, sleep_fg) = if crate::glass::liquid(&ctx) {
+            (crate::glass::inner_fill(&theme, 1.0), crate::glass::label(&theme))
+        } else if crate::glass::sea(&ctx) {
+            crate::glass::surface::chip(&theme, true, true, true)
+                .map_or((s.secondary_container, s.on_secondary_container), |c| (c.fill, c.fg))
+        } else {
+            (s.secondary_container, s.on_secondary_container)
+        };
+        super::sleep_ui::chip(ui, state, "np-sleep", sleep_bg, sleep_fg, class == crate::tokens::SizeClass::Compact, out);
         // Q and L work with the buttons hidden (Settings → Вид).
         let buttons = state.prefs.player_buttons;
-        if buttons.queue && ui.add(
-            IconButton::new(Icon::QueueMusic)
-                .style(Style::Tonal)
-                .selected(chrome.np_slot == NpSlot::Queue)
-                .tooltip(nikgob_core::i18n::player().queue_tooltip)
-                .id_salt("np-queue-btn"),
-        ).clicked() {
-            chrome.np_slot.toggle(NpSlot::Queue);
+        let on_glass = theme.glass.is_some();
+        let liquid = theme.glass.is_some_and(crate::glass::GlassLook::liquid);
+        let under = on_glass.then(|| ui.painter().add(egui::Shape::Noop));
+        let switch = |icon: Icon, on: bool| {
+            let b = IconButton::new(icon).style(Style::Tonal).selected(on);
+            if liquid {
+                let colors = if on {
+                    Colors { container: crate::glass::inner_fill(&theme, 1.0), content: s.primary, border: Color32::TRANSPARENT }
+                } else {
+                    Colors { container: Color32::TRANSPARENT, content: crate::glass::label(&theme), border: Color32::TRANSPARENT }
+                };
+                b.colors(colors)
+            } else if on_glass {
+                b.colors(
+                    crate::glass::surface::toggle_in_glass(&theme, on)
+                        .unwrap_or_else(|| crate::glass::button_colors(&theme, on)),
+                )
+            } else {
+                b
+            }
+        };
+        let mut switches = Rect::NOTHING;
+        let mut draw_switches = |ui: &mut Ui| {
+            if buttons.queue {
+                let r = ui.add(
+                    switch(Icon::QueueMusic, chrome.np_slot == NpSlot::Queue)
+                        .tooltip(nikgob_core::i18n::player().queue_tooltip)
+                        .id_salt("np-queue-btn"),
+                );
+                switches = switches.union(r.rect);
+                if r.clicked() {
+                    chrome.np_slot.toggle(NpSlot::Queue);
+                }
+            }
+            if buttons.lyrics {
+                let r = ui.add(
+                    switch(Icon::Lyrics, chrome.np_slot == NpSlot::Lyrics)
+                        .tooltip(nikgob_core::i18n::player().lyrics_tooltip)
+                        .id_salt("np-lyrics-btn"),
+                );
+                switches = switches.union(r.rect);
+                if r.clicked() {
+                    chrome.np_slot.toggle(NpSlot::Lyrics);
+                }
+            }
+        };
+        if on_glass {
+            crate::glass::with_glass_scope(&ctx, || draw_switches(ui));
+        } else {
+            draw_switches(ui);
         }
-        if buttons.lyrics && ui.add(
-            IconButton::new(Icon::Lyrics)
-                .style(Style::Tonal)
-                .selected(chrome.np_slot == NpSlot::Lyrics)
-                .tooltip(nikgob_core::i18n::player().lyrics_tooltip)
-                .id_salt("np-lyrics-btn"),
-        ).clicked() {
-            chrome.np_slot.toggle(NpSlot::Lyrics);
+        if let Some(at) = under
+            && switches.is_positive()
+        {
+            np_glass(&theme, switches.expand(4.0)).paint_at(ui.painter(), at);
         }
         header.right() - ui.min_rect().left()
     }).inner;
@@ -284,10 +356,11 @@ pub fn show_on(
     // форму на паузе» off it keeps the shape, only still); the ring follows
     // the outline through the morph.
     let prefs = &state.prefs;
+    let toward = playing || p.status == Status::Buffering || !prefs.cover_pause_morph;
     let morph = anim::fraction(
         &ctx,
         stage.id("np-cover-morph"),
-        if playing || !prefs.cover_pause_morph { 1.0 } else { 0.0 },
+        if toward { 1.0 } else { 0.0 },
         theme.motion.default_spatial,
     );
     let mega = mega_layout(body);
@@ -299,7 +372,7 @@ pub fn show_on(
     let pad = if bars { (cover_box.width() * 0.13).clamp(RING_PAD, 80.0) } else { RING_PAD };
     let normal_cover = cover_box.shrink(pad);
     let cover_rect = if theme.reduced_motion { normal_cover } else { lerp_rect(normal_cover, mega.cover, mega_k) };
-    let swap = shape_swap(&ctx, stage, shape, morph >= 0.999, theme.reduced_motion);
+    let swap = shape_swap(&ctx, stage, shape, toward && morph >= 0.85, theme.reduced_motion);
     let uri = current.and_then(|t| t.cover.as_ref()).map(|c| c.uri());
     // «Обложка → Скорость» and «Пульсация → Сила».
     let period = if prefs.cover_spin && motion { prefs.cover_spin_s.max(1.0) } else { 0.0 };
@@ -323,7 +396,6 @@ pub fn show_on(
     let swell = swell * (1.0 - 0.04 * press);
     let shaped = Rect::from_center_size(cover_rect.center(), cover_rect.size() * swell);
     // No spin through the morph; the shape turns once it is reached.
-    let toward = playing || !prefs.cover_pause_morph;
     let angle = cover_angle(ui, stage.id("np-cover-lobes"), shape, spin, morph, toward);
     let outline = match swap {
         Some((from, to, t)) => Outline::swap(from, to, t, shaped, angle),
@@ -476,12 +548,12 @@ pub fn show_on(
         if mega.wide {
             info(&mut mega_ui, mega.info, false, InfoMode::Compact, state, pages, chrome, stage, out);
         } else {
-            thumbnail_info(&mut mega_ui, mega.cover, state, chrome);
+            thumbnail_info(&mut mega_ui, mega.cover, state, chrome, stage);
             info(&mut mega_ui, mega.info, false, InfoMode::Transport, state, pages, chrome, stage, out);
         }
         let slide = if theme.reduced_motion { 0.0 } else { 32.0 * (1.0 - mega_k) };
         let content = mega.content.translate(vec2(slide, 0.0));
-        mega_ui.interact(content, mega_ui.id().with("np-content-bg"), Sense::click());
+        mega_ui.interact(content, mega_ui.id().with("np-content-bg"), Sense::click_and_drag());
         if stage.live {
             chrome.wheel_block(content);
         }
@@ -602,10 +674,18 @@ fn volume_pop(ui: &mut Ui, area: Rect, state: &ViewState, chrome: &mut Chrome, s
         let radii = Radii::all(pill.height() * 0.5);
         let mut pui = ui.new_child(UiBuilder::new().max_rect(pill).id_salt("np-vol-pop-ui"));
         pui.multiply_opacity(k.clamp(0.0, 1.0));
-        // Clicks on the pill must not close the player under it.
-        let back = pui.interact(pill, id.with("bg"), Sense::click());
-        paint::shadow(pui.painter(), pill, radii, crate::tokens::Elevation::Level3);
-        paint::container(pui.painter(), pill, radii, s.surface_container_high, Stroke::NONE);
+        // Clicks and drags on the pill must not close the player under it.
+        let on_glass = crate::glass::on(&ctx);
+        let liquid = crate::glass::liquid(&ctx);
+        let back = pui.interact(pill, id.with("bg"), Sense::click_and_drag());
+        if on_glass {
+            // A floating glass capsule over the ambient, not a flat Material
+            // container.
+            np_glass(&theme, pill).paint(pui.painter());
+        } else {
+            paint::shadow(pui.painter(), pill, radii, crate::tokens::Elevation::Level3);
+            paint::container(pui.painter(), pill, radii, s.surface_container_high, Stroke::NONE);
+        }
         let inner = pill.shrink2(vec2(12.0, 8.0));
         let mut row = pui.new_child(
             UiBuilder::new()
@@ -613,20 +693,67 @@ fn volume_pop(ui: &mut Ui, area: Rect, state: &ViewState, chrome: &mut Chrome, s
                 .layout(egui::Layout::left_to_right(egui::Align::Center))
                 .id_salt("np-vol-pop-row"),
         );
-        if row
-            .add(IconButton::new(super::output::volume_icon(state, volume, p.muted)).tooltip(nikgob_core::i18n::player().sound_tip).id_salt("np-vol-pop-mute"))
-            .clicked()
-        {
-            out.push(Command::ToggleMute);
+        let mut dragging_vol = false;
+        let mut draw_row = |row: &mut Ui| {
+            let mut mute = IconButton::new(super::output::volume_icon(state, volume, p.muted))
+                .tooltip(nikgob_core::i18n::player().sound_tip)
+                .id_salt("np-vol-pop-mute");
+            if on_glass {
+                mute = mute.colors(Colors {
+                    container: Color32::TRANSPARENT,
+                    content: crate::glass::label(&theme),
+                    border: Color32::TRANSPARENT,
+                });
+            }
+            if row.add(mute).clicked() {
+                out.push(Command::ToggleMute);
+            }
+            let max_vol = state.prefs.volume_boost.max_volume();
+            let label_w = 48.0;
+            let w = (row.available_width() - label_w - 8.0).max(64.0);
+            dragging_vol = if liquid {
+                let (line, _) = row.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+                let sid = row.make_persistent_id("np-vol-pop-line");
+                let label = crate::glass::label(&theme);
+                let fill = if volume > 1.005 { s.tertiary } else { label };
+                let track = label.gamma_multiply(if theme.dark { 0.22 } else { 0.16 });
+                let vo = super::liquid::thin_slider(row, line, sid, (volume / max_vol).clamp(0.0, 1.0), fill, track);
+                if let Some(f) = vo.held.or(vo.committed) {
+                    chrome.push_volume(state, f * max_vol, out);
+                }
+                vo.held.is_some()
+            } else {
+                let mut sl = Slider::new("np-vol-pop-slider", (volume / max_vol).clamp(0.0, 1.0)).track(12.0).width(w);
+                if volume > 1.005 {
+                    let inactive = if on_glass {
+                        crate::glass::surface::slider(&theme, true)
+                            .map_or(s.surface_container_highest, |t| t.inactive)
+                    } else {
+                        s.surface_container_highest
+                    };
+                    sl = sl.colors(s.tertiary, inactive);
+                }
+                let vo = sl.show(row);
+                if let Some(f) = vo.dragging.or(vo.committed) {
+                    chrome.push_volume(state, f * max_vol, out);
+                }
+                vo.dragging.is_some()
+            };
+            let pct_color = if volume > 1.005 {
+                s.tertiary
+            } else if on_glass {
+                crate::glass::label(&theme)
+            } else {
+                s.on_surface
+            };
+            common::label(row, &format!("{:.0}%", volume * 100.0), TypeRole::LabelLarge, pct_color);
+        };
+        if on_glass {
+            crate::glass::with_glass_scope(&ctx, || draw_row(&mut row));
+        } else {
+            draw_row(&mut row);
         }
-        let label_w = 44.0;
-        let w = (row.available_width() - label_w - 8.0).max(64.0);
-        let vo = Slider::new("np-vol-pop-slider", volume).track(12.0).width(w).show(&mut row);
-        if let Some(v) = vo.dragging.or(vo.committed) {
-            chrome.push_volume(state, v, out);
-        }
-        common::label(&mut row, &format!("{:.0}%", volume * 100.0), TypeRole::LabelLarge, s.on_surface);
-        hovered = stage.live && (back.contains_pointer() || vo.dragging.is_some());
+        hovered = stage.live && (back.contains_pointer() || dragging_vol);
         if stage.live {
             chrome.volume_zone(pill, WheelZone::Np);
         }
@@ -746,12 +873,15 @@ fn lerp_rect(from: Rect, to: Rect, k: f32) -> Rect {
     Rect::from_min_max(from.min.lerp(to.min, k), from.max.lerp(to.max, k))
 }
 
-fn thumbnail_info(ui: &mut Ui, cover: Rect, state: &ViewState, chrome: &mut Chrome) {
+fn thumbnail_info(ui: &mut Ui, cover: Rect, state: &ViewState, chrome: &mut Chrome, stage: &Stage) {
     let Some(t) = &state.player.current else { return };
     let s = Theme::get(ui.ctx()).scheme;
     let rect = Rect::from_min_max(pos2(cover.right() + 16.0, cover.top()), pos2(ui.max_rect().right(), cover.bottom()));
     let mut tui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("mega-title"));
-    tui.add(egui::Label::new(TypeRole::TitleLarge.emphasized().rich(&t.title, s.on_surface)).truncate());
+    let style = TypeRole::TitleLarge.emphasized();
+    let avail_w = tui.available_width().max(1.0);
+    let (_, r) = tui.allocate_space(vec2(avail_w, style.line_height));
+    crate::components::marquee::paint_moving(&tui, r.min, stage.id("np-mega-title"), &t.title, style, s.on_surface, avail_w, stage.moving);
     let format = TypeRole::TitleMedium.style().text_format(s.on_surface_variant);
     if let Some(r) = super::artist_links::label(&mut tui, "mega-artists", &t.artist, &t.artists, format) {
         chrome.nav = Some(r);
@@ -813,7 +943,12 @@ fn info(
     out: &mut Vec<Command>,
 ) {
     let ctx = ui.ctx().clone();
-    let s = Theme::get(&ctx).scheme;
+    let glass_theme = Theme::get(&ctx);
+    let s = glass_theme.scheme;
+    let on_glass = glass_theme.glass.is_some();
+    let liquid = glass_theme.glass.is_some_and(crate::glass::GlassLook::liquid);
+    let sea = on_glass && !liquid;
+    let sea_hero = sea.then(|| crate::glass::surface::hero_button(&glass_theme)).flatten();
     let p = &state.player;
     // Another device's music while its link is lost is not shown as
     // playing; while its state comes late, the loading indicator.
@@ -841,7 +976,10 @@ fn info(
         let title_role = if compact { TypeRole::HeadlineSmall } else if wide { TypeRole::DisplaySmall } else { TypeRole::HeadlineLarge };
         match current {
             Some(t) => {
-                tui.add(egui::Label::new(title_role.emphasized().rich(&t.title, s.on_surface)).truncate());
+                let style = title_role.emphasized();
+                let avail_w = tui.available_width().max(1.0);
+                let (_, r) = tui.allocate_space(vec2(avail_w, style.line_height));
+                crate::components::marquee::paint_moving(&tui, r.min, stage.id("np-title"), &t.title, style, s.on_surface, avail_w, stage.moving);
                 // The artists, « · » and the album are laid out alike, so
                 // they share one baseline.
                 tui.with_layout(egui::Layout::left_to_right(egui::Align::Min), |ui| {
@@ -908,15 +1046,28 @@ fn info(
     let prog_rect = Rect::from_min_size(pos2(col.left(), y), vec2(col.width(), 64.0));
     part(Part::Progress, prog_rect);
     let mut pui = ui.new_child(UiBuilder::new().max_rect(prog_rect).id_salt("np-progress"));
-    let so = Slider::new("np-slider", p.fraction_now())
-        .width(col.width())
-        .wavy(playing && state.prefs.progress_wave)
-        .value_label(move |v| common::fmt_time(nikgob_view::heard_time(dur.mul_f32(v), speed)))
-        .show(&mut pui);
-    if let Some(v) = so.committed {
+    // Liquid Glass: a hairline that thickens under the pointer.
+    let (committed, dragging) = if crate::glass::liquid(&ctx) {
+        let (line, _) = pui.allocate_exact_size(vec2(col.width(), 28.0), egui::Sense::hover());
+        let id = pui.make_persistent_id("np-line");
+        let on = s.on_surface;
+        let o = super::liquid::thin_slider(&mut pui, line, id, p.fraction_now(), on, on.gamma_multiply(if crate::Theme::get(&ctx).dark { 0.22 } else { 0.16 }));
+        (o.committed, o.held)
+    } else {
+        let mut sl = Slider::new("np-slider", p.fraction_now())
+            .width(col.width())
+            .wavy(playing && state.prefs.progress_wave)
+            .value_label(move |v| common::fmt_time(nikgob_view::heard_time(dur.mul_f32(v), speed)));
+        if stage.live {
+            sl = sl.wave_group("live-player-progress");
+        }
+        let so = sl.show(&mut pui);
+        (so.committed, so.dragging)
+    };
+    if let Some(v) = committed {
         out.push(Command::Seek(dur.mul_f32(v)));
     }
-    let shown = so.dragging.map_or_else(|| p.position_now(), |v| dur.mul_f32(v));
+    let shown = dragging.map_or_else(|| p.position_now(), |v| dur.mul_f32(v));
     pui.horizontal(|ui| {
         let shown = nikgob_view::heard_time(shown, speed);
         ui.label(TypeRole::LabelMedium.style().rich(common::fmt_time(shown), s.on_surface_variant));
@@ -939,7 +1090,7 @@ fn info(
                     circle: 0.0,
                     pill: 22.0,
                     content: s.on_surface_variant,
-                    accent: (s.primary, s.on_primary),
+                    accent: sea_hero.map_or((s.primary, s.on_primary), |hc| (hc.container, hc.content)),
                     collapsed: false,
                 };
                 let wanted = state.target.is_some();
@@ -963,7 +1114,7 @@ fn info(
             + IconButton::new(Icon::PlayArrow).size(hero).natural_width()
             + side * button.group_gap()
     };
-    let tiers: &[(Size, Size)] = if compact {
+    let tiers: &[(Size, Size)] = if compact || on_glass {
         &[(Size::S, Size::M), (Size::Xs, Size::S)]
     } else {
         &[(Size::M, Size::L), (Size::S, Size::L), (Size::S, Size::M)]
@@ -977,10 +1128,15 @@ fn info(
         .find(|&(b, h)| row_w(b, h) + ends <= col.width())
         .unwrap_or(tiers[tiers.len() - 1]);
     let group_w = row_w(button_size, hero_size);
+    let cy_off = if on_glass && !compact {
+        (CONTROLS_H - hero_size.height()).max(0.0) * 0.5
+    } else {
+        0.0
+    };
     let controls = snap(
         ui,
         Rect::from_min_size(
-            pos2(col.left() + ((col.width() - group_w) * 0.5).max(0.0), y),
+            pos2(col.left() + ((col.width() - group_w) * 0.5).max(0.0), y + cy_off),
             vec2(group_w.min(col.width()), hero_size.height()),
         ),
     );
@@ -990,28 +1146,73 @@ fn info(
             .layout(egui::Layout::left_to_right(egui::Align::Center))
             .id_salt("np-controls"),
     );
-    let tonal = |icon: Icon| IconButton::new(icon).size(button_size).style(Style::Tonal);
+    // Liquid Glass: plain white glyphs on the glass, what is on in the
+    // accent over a soft fill of light; play no different but bigger.
+    let plain = |selected: bool| {
+        let label = crate::glass::label(&glass_theme);
+        if selected {
+            Colors { container: crate::glass::inner_fill(&glass_theme, 1.0), content: s.primary, border: Color32::TRANSPARENT }
+        } else {
+            Colors { container: Color32::TRANSPARENT, content: label, border: Color32::TRANSPARENT }
+        }
+    };
+    let tonal_on = |icon: Icon, selected: bool| {
+        let b = IconButton::new(icon).size(button_size).style(Style::Tonal);
+        if liquid {
+            b.colors(plain(selected))
+        } else if sea {
+            b.colors(
+                crate::glass::surface::toggle_in_glass(&glass_theme, selected)
+                    .unwrap_or_else(|| crate::glass::button_colors(&glass_theme, selected)),
+            )
+        } else {
+            b
+        }
+    };
+    let tonal = |icon: Icon| {
+        let b = IconButton::new(icon).size(button_size).style(Style::Tonal);
+        if liquid {
+            b.colors(plain(false))
+        } else if sea {
+            b.colors(Colors {
+                container: Color32::TRANSPARENT,
+                content: crate::glass::label(&glass_theme),
+                border: Color32::TRANSPARENT,
+            })
+        } else {
+            b
+        }
+    };
     let repeat_icon = if p.repeat == Repeat::One { Icon::RepeatOne } else { Icon::Repeat };
-    let hero = IconButton::new(Icon::PlayArrow)
+    let mut hero = IconButton::new(Icon::PlayArrow)
         .selected_icon(Icon::Pause)
         .size(hero_size)
         .style(Style::Filled)
         .shape(BtnShape::Round)
         .selected(playing || buffering)
         .filled_icon(true)
-        .colors(Colors {
+        .tooltip(nikgob_core::i18n::player().play_tip);
+    if on_glass && buffering {
+        hero = hero.glyph(|_, _, _| {});
+    }
+    let hero = if liquid {
+        hero.colors(plain(false))
+    } else if let Some(hc) = sea_hero {
+        hero.colors(hc)
+    } else {
+        hero.colors(Colors {
             container: s.primary,
             content: s.on_primary,
             border: Color32::TRANSPARENT,
         })
-        .tooltip(nikgob_core::i18n::player().play_tip);
+    };
     let mut items = Vec::with_capacity(5);
     // «Моя волна» turns to another cluster in the shuffle's slot.
     let wave = super::wave_plays(state);
     if buttons.shuffle && wave {
         items.push(Item::from(tonal(Icon::Refresh).tooltip(nikgob_core::i18n::player().wave_direction)));
     } else if buttons.shuffle {
-        items.push(Item::from(tonal(Icon::Shuffle).selected(p.shuffle).tooltip(nikgob_core::i18n::common().shuffle)));
+        items.push(Item::from(tonal_on(Icon::Shuffle, p.shuffle).selected(p.shuffle).tooltip(nikgob_core::i18n::common().shuffle)));
     }
     // Where «Назад» stands; play and «Далее» follow it.
     let prev = items.len();
@@ -1020,12 +1221,24 @@ fn info(
     items.push(Item::from(tonal(Icon::SkipNext).tooltip(nikgob_core::i18n::player().next_tooltip)));
     if buttons.repeat {
         items.push(Item::from(
-            tonal(repeat_icon)
+            tonal_on(repeat_icon, p.repeat != Repeat::Off)
                 .selected(p.repeat != Repeat::Off)
                 .tooltip(super::player_bar::repeat_tip(p.repeat)),
         ));
     }
-    let r = ButtonGroup::new("np-group", button_size).show(&mut cui, items);
+    let under = on_glass.then(|| ui.painter().add(egui::Shape::Noop));
+    let r = if on_glass {
+        crate::glass::with_glass_scope(&ctx, || ButtonGroup::new("np-group", button_size).show(&mut cui, items))
+    } else {
+        ButtonGroup::new("np-group", button_size).show(&mut cui, items)
+    };
+    if let Some(at) = under {
+        let group = r.iter().fold(Rect::NOTHING, |a, b| a.union(b.rect));
+        if group.is_positive() {
+            let capsule = group.expand2(vec2(10.0, 8.0));
+            np_glass(&glass_theme, capsule).paint_at(ui.painter(), at);
+        }
+    }
     if buttons.shuffle && r[0].clicked() {
         out.push(if wave { Command::OtherVibe } else { Command::ToggleShuffle });
     }
@@ -1033,7 +1246,13 @@ fn info(
         chrome::press_previous(&ctx, state, out);
     }
     if buffering {
-        common::buffering_overlay(ui, r[prev + 1].rect, s.primary, s.on_primary);
+        if liquid {
+            common::buffering_overlay(ui, r[prev + 1].rect, Color32::TRANSPARENT, crate::glass::label(&glass_theme));
+        } else if let Some(hc) = sea_hero {
+            common::buffering_overlay(ui, r[prev + 1].rect, Color32::TRANSPARENT, hc.content);
+        } else {
+            common::buffering_overlay(ui, r[prev + 1].rect, s.primary, s.on_primary);
+        }
     }
     if r[prev + 1].clicked() {
         out.push(Command::TogglePlay);
@@ -1054,7 +1273,11 @@ fn info(
             UiBuilder::new().max_rect(ends).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("np-compact-like"),
         );
         let like_tip = format!("{} (Ctrl+L)", super::pages::like_label(t.liked));
-        if buttons.like && lui.add(IconButton::new(Icon::Favorite).selected(t.liked).tooltip(like_tip).id_salt("np-like-compact")).clicked() {
+        let mut like = IconButton::new(Icon::Favorite).selected(t.liked).tooltip(like_tip).id_salt("np-like-compact");
+        if liquid {
+            like = like.colors(plain(t.liked));
+        }
+        if buttons.like && lui.add(like).clicked() {
             out.push(Command::Like(LikeTarget::Track(t.id), !t.liked));
         }
         if state.prefs.dislike_button {
@@ -1062,7 +1285,11 @@ fn info(
             let mut dui = ui.new_child(
                 UiBuilder::new().max_rect(ends).layout(egui::Layout::right_to_left(egui::Align::Center)).id_salt("np-compact-dislike"),
             );
-            if dui.add(IconButton::new(Icon::ThumbDown).selected(disliked).tooltip(nikgob_core::i18n::player().dislike_tip).id_salt("np-dislike-compact")).clicked() {
+            let mut down = IconButton::new(Icon::ThumbDown).selected(disliked).tooltip(nikgob_core::i18n::player().dislike_tip).id_salt("np-dislike-compact");
+            if liquid {
+                down = down.colors(plain(disliked));
+            }
+            if dui.add(down).clicked() {
                 out.push(Command::Dislike { track: t.id, dislike: !disliked, sure: false, relike: false });
             }
         }
@@ -1082,20 +1309,24 @@ fn info(
             .id_salt("np-actions"),
     );
     if let Some(t) = current {
-        if buttons.like
-            && aui
-                .add(
-                    IconButton::new(Icon::Favorite)
-                        .selected(t.liked)
-                        .tooltip(format!("{} (Ctrl+L)", super::pages::like_label(t.liked)))
-                        .id_salt("np-like"),
-                )
-                .clicked()
-        {
+        let mut like = IconButton::new(Icon::Favorite)
+            .selected(t.liked)
+            .tooltip(format!("{} (Ctrl+L)", super::pages::like_label(t.liked)))
+            .id_salt("np-like");
+        if liquid {
+            like = like.colors(plain(t.liked));
+        }
+        if buttons.like && aui.add(like).clicked() {
             out.push(Command::Like(LikeTarget::Track(t.id), !t.liked));
         }
         if buttons.add_to_playlist {
-            let add = aui.add(IconButton::new(Icon::PlaylistAdd).tooltip(nikgob_core::i18n::player().add_playlist_tip).id_salt("np-add"));
+            let mut add_btn = IconButton::new(Icon::PlaylistAdd)
+                .tooltip(nikgob_core::i18n::player().add_playlist_tip)
+                .id_salt("np-add");
+            if liquid {
+                add_btn = add_btn.colors(plain(false));
+            }
+            let add = aui.add(add_btn);
             pages.playlist_menu(&add, vec![t.id]);
         }
     }
@@ -1110,7 +1341,7 @@ fn info(
         circle: 40.0,
         pill: 28.0,
         content: s.on_surface_variant,
-        accent: (s.primary, s.on_primary),
+        accent: sea_hero.map_or((s.primary, s.on_primary), |hc| (hc.container, hc.content)),
         collapsed: false,
     };
     let output_on = super::output::available(state);
@@ -1119,44 +1350,71 @@ fn info(
         let output_w = if stage.live { super::output::slot_width(ui, state, "np-output", output_look, output_on) } else { 0.0 };
         // The slider is optional; the wheel sets the volume either way.
         if state.prefs.np_volume {
+            let max_vol = state.prefs.volume_boost.max_volume();
             let buttons = 48.0 * (1.0 + f32::from(u8::from(dislike.is_some())) + f32::from(u8::from(sound_changed.is_some())))
                 + if output_w > 0.0 { output_w + 8.0 } else { 0.0 };
             let w = (ui.available_width() - buttons).clamp(96.0, 220.0);
-            let vo = Slider::new("np-vol", volume)
-                .track(8.0)
-                .width(w)
-                .value_label(|v| format!("{:.0}%", v * 100.0))
-                .show(ui);
-            if let Some(v) = vo.dragging.or(vo.committed) {
-                chrome.push_volume(state, v, out);
+            if liquid {
+                let (line, _) = ui.allocate_exact_size(vec2(w, 28.0), Sense::hover());
+                let sid = ui.make_persistent_id("np-vol-line");
+                let on = s.on_surface;
+                let fill = if volume > 1.005 { s.tertiary } else { on };
+                let track = on.gamma_multiply(if glass_theme.dark { 0.22 } else { 0.16 });
+                let vo = super::liquid::thin_slider(ui, line, sid, (volume / max_vol).clamp(0.0, 1.0), fill, track);
+                if let Some(f) = vo.held.or(vo.committed) {
+                    chrome.push_volume(state, f * max_vol, out);
+                }
+            } else {
+                let mut sl = Slider::new("np-vol", (volume / max_vol).clamp(0.0, 1.0))
+                    .track(8.0)
+                    .width(w)
+                    .value_label(move |f| format!("{:.0}%", f * max_vol * 100.0));
+                if volume > 1.005 {
+                    let inactive = if sea {
+                        crate::glass::surface::slider(&glass_theme, false)
+                            .map_or(s.surface_container_highest, |t| t.inactive)
+                    } else {
+                        s.surface_container_highest
+                    };
+                    sl = sl.colors(s.tertiary, inactive);
+                }
+                let vo = sl.show(ui);
+                if let Some(f) = vo.dragging.or(vo.committed) {
+                    chrome.push_volume(state, f * max_vol, out);
+                }
             }
         }
-        if ui
-            .add(
-                IconButton::new(Icon::volume(volume, p.muted))
-                    .tooltip(nikgob_core::i18n::player().volume_wheel_tip)
-                    .id_salt("np-mute"),
-            )
-            .clicked()
-        {
+        let mut mute_btn = IconButton::new(Icon::volume(volume, p.muted))
+            .tooltip(nikgob_core::i18n::player().volume_wheel_tip)
+            .id_salt("np-mute");
+        if liquid {
+            mute_btn = mute_btn.colors(plain(false));
+        }
+        if ui.add(mute_btn).clicked() {
             out.push(Command::ToggleMute);
         }
         if stage.live {
             super::output::button(ui, state, "np-output", output_look, output_on, chrome);
         }
         if let Some(changed) = sound_changed {
-            let button = ui.add(IconButton::new(Icon::Tune).selected(changed).tooltip(nikgob_core::i18n::screens().sound_window).id_salt("np-sound"));
+            let mut tune = IconButton::new(Icon::Tune).selected(changed).tooltip(nikgob_core::i18n::screens().sound_window).id_salt("np-sound");
+            if liquid {
+                tune = tune.colors(plain(changed));
+            }
+            let button = ui.add(tune);
             if button.clicked() {
                 // The window grows out of its button.
                 sound::open_from(ui.ctx(), sound::first_tab(state), None, button.rect);
             }
         }
-        if let Some((track, disliked)) = dislike
-            && ui
-                .add(IconButton::new(Icon::ThumbDown).selected(disliked).tooltip(nikgob_core::i18n::player().dislike_tip).id_salt("np-dislike"))
-                .clicked()
-        {
-            out.push(Command::Dislike { track, dislike: !disliked, sure: false, relike: false });
+        if let Some((track, disliked)) = dislike {
+            let mut down = IconButton::new(Icon::ThumbDown).selected(disliked).tooltip(nikgob_core::i18n::player().dislike_tip).id_salt("np-dislike");
+            if liquid {
+                down = down.colors(plain(disliked));
+            }
+            if ui.add(down).clicked() {
+                out.push(Command::Dislike { track, dislike: !disliked, sure: false, relike: false });
+            }
         }
     });
     part(Part::Volume, volume_row.response.rect);

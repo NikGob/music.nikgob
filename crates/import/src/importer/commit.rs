@@ -59,6 +59,7 @@ pub(super) fn analyze_track(cfg: &ImportConfig, path: &Path, origin: SourceOrigi
         came_hash,
         job_started: nikgob_library::now_ms(),
         cue,
+        album_loudness_lufs: None,
     })
 }
 
@@ -257,7 +258,7 @@ pub(super) fn convert(inner: &Inner, a: &Analyzed, album_dir: &Path) -> Result<P
     fsutil::create_dir_all(album_dir)?;
     // Audio saved from a stream is kept exactly as it came.
     let lossless = a.info.codec.is_lossless() && a.origin != SourceOrigin::Stream;
-    let encode = lossless && !a.fake_lossless;
+    let encode = lossless && (!a.fake_lossless || inner.cfg.skip_masters);
     // A plain fake becomes an MP3 that keeps all it has, when the user lets
     // that happen without asking; without ffmpeg (or a doubtful cut) it
     // stays as it is, labelled for what it is.
@@ -330,6 +331,7 @@ fn build_tagset(
     a: &Analyzed,
     id: &Identity,
     track_id: TrackId,
+    prep: &Prepared,
     cover: Option<&ProcessedCover>,
 ) -> TagSet {
     TagSet {
@@ -356,6 +358,9 @@ fn build_tagset(
         track_id: Some(track_id),
         lyrics: a.tags.lyrics.clone(),
         loudness_lufs: a.audio.loudness_lufs,
+        album_loudness_lufs: a.album_loudness_lufs,
+        master_score: prep.converted.then_some(a.score),
+        master_hash: prep.converted.then(|| prep.original_hash.clone()).flatten(),
         cover: cover.map(|c| c.jpeg.clone()),
         ..TagSet::default()
     }
@@ -424,7 +429,7 @@ fn commit_locked(
             .unwrap_or_default(),
     };
 
-    tags::write_tags(&prep.tmp, &build_tagset(a, id, track_id, cover))?;
+    tags::write_tags(&prep.tmp, &build_tagset(a, id, track_id, prep, cover))?;
 
     // The replaced file goes to Trash first: it may sit exactly where the new one lands.
     let mut replaced = Replaced::default();
@@ -557,7 +562,7 @@ fn commit_locked(
         let mut master_file = None;
         let mut sidecar_before = None;
         let mut sidecar_written = None;
-        let master = match (&prep.original_hash, prep.converted || a.cue.is_some()) {
+        let master = match (&prep.original_hash, !cfg.skip_masters && (prep.converted || a.cue.is_some())) {
             (Some(hash), true) => {
                 sidecar_before = std::fs::read(long_path(&cfg.masters_dir().join(format!("{hash}.json")))).ok();
                 let album_cover = album_dir.join(COVER_FILE);
@@ -588,6 +593,12 @@ fn commit_locked(
             }
             _ => None,
         };
+        let superseded_master_files = match (&decision, &master_before, &master) {
+            (Decision::Upgrade(_), Some(old), Some(new)) => {
+                super::masters::cleanup_superseded_master(lib, cfg, old, new)
+            }
+            _ => Vec::new(),
+        };
 
         // From here on the track is in the library: nothing below may fail the import.
         // Palette and ambient texture, once per release (or when the cover grew).
@@ -613,7 +624,7 @@ fn commit_locked(
 
         // A lossy file taken from the Inbox now lives in the library; the
         // fake lossless file an MP3 was made from goes to the Trash.
-        if !prep.converted && a.path.starts_with(&cfg.inbox_dir) {
+        if (!prep.converted || cfg.skip_masters) && a.path.starts_with(&cfg.inbox_dir) {
             let gone = if prep.fake_mp3 {
                 trash_file(&cfg.trash_dir, &a.path).map(|to| {
                     log::info!("import: {} came as an MP3, the fake FLAC is in the Trash at {}", a.path.display(), to.display());
@@ -641,6 +652,7 @@ fn commit_locked(
                 master_registered: master.clone(),
                 sidecar_before,
                 sidecar_written,
+                superseded_master_files,
                 replaced: Replaced::default(),
             }),
         })

@@ -76,7 +76,7 @@ impl QualityLabel {
 pub enum PlaybackEvent {
     Started { id: u64 },
     /// The preloaded next item took over at the sample boundary.
-    TrackChanged { to: u64 },
+    TrackChanged { from: Option<u64>, to: u64 },
     Position { id: u64, position: Duration },
     /// [`Self::Position`] as read at `at`: it moved on while the event
     /// waited to be taken, which is made up for.

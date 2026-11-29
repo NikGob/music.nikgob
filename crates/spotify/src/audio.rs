@@ -199,20 +199,30 @@ pub async fn open(session: &Session, id: &str, premium: Option<bool>) -> Result<
         }
     };
     // The first range is fetched in random-access mode, then streaming
-    // mode prefetches ahead of the read position. A header read cannot be
-    // stopped once it runs (librespot gives it up by itself): at most
-    // `MAX_HEADER_READS` run at once, a given-up open's one included.
-    let permit = header_reads()
+    // mode prefetches ahead of the read position. Keep the semaphore permit
+    // and a cancel-close guard in this async frame so aborting or timing out
+    // an open immediately closes the stream loader and releases the permit
+    // instead of permanently exhausting `MAX_HEADER_READS`.
+    struct CloseOnCancel(Option<StreamLoaderController>);
+    impl Drop for CloseOnCancel {
+        fn drop(&mut self) {
+            if let Some(ctl) = self.0.take() {
+                ctl.close();
+            }
+        }
+    }
+    let _permit = header_reads()
         .acquire_owned()
         .await
         .map_err(|e| failed(StreamError::Network(e.to_string())))?;
+    let mut cancel_guard = CloseOnCancel(Some(controller.0.clone()));
     let header = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         let decrypted = AudioDecrypt::new(Some(key), file);
         OggBody::new(decrypted, size).map(|(body, gain)| (body, gain, controller))
     })
     .await
     .map_err(|e| failed(StreamError::Network(e.to_string())))?;
+    cancel_guard.0 = None;
     let (body, gain_db, controller) =
         header.map_err(|e| failed(StreamError::Network(e.to_string())))?;
     controller.0.set_stream_mode();
@@ -287,8 +297,6 @@ pub struct SpotifyStream {
     /// The engine interrupted the stream (the open looks at this).
     interrupted: Arc<AtomicBool>,
     reader: Arc<Reader>,
-    /// The opened track read on this thread: no reader thread was free.
-    direct: Option<Body>,
     info: Option<Info>,
     failure: Option<String>,
     /// Where the next read starts, on the plain Ogg stream.
@@ -352,7 +360,6 @@ impl SpotifyStream {
             opener: Some(opener),
             interrupted: Arc::new(AtomicBool::new(false)),
             reader: Arc::new(Reader::default()),
-            direct: None,
             info: None,
             failure: None,
             pos: 0,
@@ -371,17 +378,24 @@ impl SpotifyStream {
         if let Some(opener) = self.opener.take() {
             match opener(&self.interrupted) {
                 Ok(o) => {
-                    self.info = Some(Info {
+                    let info = Info {
                         len: o.body.len(),
                         gain_db: o.gain_db,
                         duration: o.duration,
                         kbps: o.kbps,
-                    });
+                    };
                     let keep = self.keep.clone();
                     let done = move |body: Body, dropped: u64| keep_recent(keep, body.0, dropped);
-                    if let Err(body) = Reader::start(&self.reader, Body(o), done) {
-                        log::debug!("spotify: every reader thread is busy, reading on this thread");
-                        self.direct = Some(body);
+                    // Never fall back to uninterruptible direct reads on the
+                    // decoder thread: wait briefly (interruptibly) for a reader
+                    // slot, and fail cleanly if all slots stay occupied.
+                    match start_reader_waiting(&self.reader, Body(o), done, &self.interrupted) {
+                        Ok(()) => self.info = Some(info),
+                        Err(StartSlotError::Interrupted) => return Err(interrupted_read()),
+                        Err(StartSlotError::Busy) => {
+                            log::warn!("spotify: all reader threads busy, refusing uninterruptible read");
+                            self.failure = Some("Spotify: reader threads busy".into());
+                        }
                     }
                 }
                 Err(e) => self.failure = Some(describe(&e)),
@@ -422,13 +436,7 @@ impl Read for SpotifyStream {
         if buf.is_empty() || self.pos >= info.len {
             return Ok(0);
         }
-        let n = match &mut self.direct {
-            Some(body) => {
-                body.seek(SeekFrom::Start(self.pos))?;
-                body.read(buf)?
-            }
-            None => self.reader.read_at(self.pos, buf)?,
-        };
+        let n = self.reader.read_at(self.pos, buf)?;
         self.pos += n as u64;
         Ok(n)
     }
@@ -489,9 +497,6 @@ impl Drop for SpotifyStream {
         } else {
             0
         };
-        if let Some(body) = self.direct.take() {
-            keep_recent(self.keep.take(), body.0, dropped);
-        }
         // The reader thread ends once a read librespot still waits in is
         // over, and keeps the track if nothing newer was kept meanwhile.
         self.reader.close(dropped);
@@ -519,18 +524,80 @@ const READ_MAX: usize = 64 * 1024;
 pub const MAX_READERS: usize = 4;
 /// Reader threads alive now.
 static READERS: AtomicUsize = AtomicUsize::new(0);
+/// Maximum time a caller waits for a reader thread to finish a stalled read
+/// before timing out cleanly instead of blocking forever.
+const READ_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Maximum time [`SpotifyStream::open`] waits for a busy reader slot to free.
+const READER_SLOT_WAIT: Duration = Duration::from_secs(2);
 /// What is read is kept in pieces of this size.
 const KEPT_BLOCK: u64 = 64 * 1024;
 /// At most this much of a track is kept (a long mix keeps its start).
 const KEPT_MAX: u64 = 16 * 1024 * 1024;
 
+fn reader_slots() -> &'static (Mutex<()>, Condvar) {
+    static SLOTS: std::sync::OnceLock<(Mutex<()>, Condvar)> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(()), Condvar::new()))
+}
+
+fn release_reader_slot() {
+    READERS.fetch_sub(1, Ordering::SeqCst);
+    let (lock, cv) = reader_slots();
+    let _g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    cv.notify_all();
+}
+
+enum StartSlotError {
+    Interrupted,
+    Busy,
+}
+
+fn start_reader_waiting<B: Read + Seek + Send + 'static>(
+    reader: &Arc<Reader>,
+    mut body: B,
+    done: impl FnOnce(B, u64) + Send + 'static,
+    interrupted: &AtomicBool,
+) -> Result<(), StartSlotError> {
+    let mut done = Some(done);
+    let deadline = Instant::now() + READER_SLOT_WAIT;
+    loop {
+        if interrupted.load(Ordering::SeqCst) {
+            return Err(StartSlotError::Interrupted);
+        }
+        let d = done.take().expect("done callback");
+        match Reader::start_returning(reader, body, d) {
+            Ok(()) => return Ok(()),
+            Err((b, d)) => {
+                body = b;
+                done = Some(d);
+            }
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(StartSlotError::Busy);
+        }
+        let (lock, cv) = reader_slots();
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = cv.wait_timeout(guard, left.min(OPEN_POLL));
+    }
+}
+
 /// Reads of a source done on a thread of its own (see [`SpotifyStream`]):
 /// one read at a time, asked by position; the caller's wait for the answer
 /// gives way to an interrupt, and what was read is kept and answered from.
-#[derive(Default)]
 struct Reader {
     state: Mutex<ReadState>,
     changed: Condvar,
+    read_timeout: Duration,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ReadState::default()),
+            changed: Condvar::new(),
+            read_timeout: READ_WAIT_TIMEOUT,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -618,35 +685,47 @@ impl Reader {
     /// Starts the thread over `body` (at position 0); `done` gets it back,
     /// with the number of its stream, when the thread ends. `body` back
     /// when no reader thread is free ([`MAX_READERS`]).
+    #[cfg(test)]
     fn start<B: Read + Seek + Send + 'static>(
         this: &Arc<Self>,
         body: B,
         done: impl FnOnce(B, u64) + Send + 'static,
     ) -> Result<(), B> {
+        Self::start_returning(this, body, done).map_err(|(b, _)| b)
+    }
+
+    fn start_returning<B, F>(this: &Arc<Self>, body: B, done: F) -> Result<(), (B, F)>
+    where
+        B: Read + Seek + Send + 'static,
+        F: FnOnce(B, u64) + Send + 'static,
+    {
         if READERS.fetch_add(1, Ordering::SeqCst) >= MAX_READERS {
-            READERS.fetch_sub(1, Ordering::SeqCst);
-            return Err(body);
+            release_reader_slot();
+            return Err((body, done));
         }
         let me = Arc::clone(this);
-        let body = Arc::new(Mutex::new(Some(body)));
-        let mine = Arc::clone(&body);
+        let payload = Arc::new(Mutex::new(Some((body, done))));
+        let mine = Arc::clone(&payload);
         let spawned = std::thread::Builder::new()
             .name("nikgob-spotify-read".into())
             .spawn(move || {
-                let body = mine.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(body) = body {
+                let item = mine.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some((body, done)) = item {
                     let body = me.serve(body);
                     let dropped = me.lock().closed.unwrap_or(0);
                     done(body, dropped);
                 }
-                READERS.fetch_sub(1, Ordering::SeqCst);
+                release_reader_slot();
             });
         match spawned {
             Ok(_) => Ok(()),
             Err(_) => {
-                READERS.fetch_sub(1, Ordering::SeqCst);
-                let body = body.lock().unwrap_or_else(PoisonError::into_inner).take();
-                body.map_or(Ok(()), Err)
+                release_reader_slot();
+                let item = payload.lock().unwrap_or_else(PoisonError::into_inner).take();
+                match item {
+                    Some(pair) => Err(pair),
+                    None => Ok(()),
+                }
             }
         }
     }
@@ -693,30 +772,27 @@ impl Reader {
     }
 
     /// Reads at `pos` into `buf`: from what was read before, else from the
-    /// thread, waiting for it unless interrupted.
+    /// thread, superseding any unstarted request immediately and waiting at
+    /// most `self.read_timeout` (giving way at once on interrupt) so a seek
+    /// never blocks forever behind a stalled read.
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
         let mut st = self.lock();
         let kept = st.kept.get(pos, buf);
         if kept > 0 {
             return Ok(kept);
         }
-        // One read at a time: one interrupted earlier may still be running.
-        while st.ask.is_some() || st.busy {
-            if st.interrupted {
-                return Err(interrupted_read());
-            }
-            st = self.wait(st);
-            // It may have brought the bytes asked for now.
-            let kept = st.kept.get(pos, buf);
-            if kept > 0 {
-                return Ok(kept);
-            }
+        if st.interrupted {
+            return Err(interrupted_read());
         }
         st.asked += 1;
         let n = st.asked;
         st.answer = None;
+        // Supersede any queued unstarted read immediately; if an older read
+        // is still running (`st.busy`), the reader thread will pick `n` up as
+        // soon as it finishes, bounded below by `self.read_timeout`.
         st.ask = Some((n, pos, buf.len().min(READ_MAX)));
         self.changed.notify_all();
+        let deadline = Instant::now() + self.read_timeout;
         loop {
             if st.answer.as_ref().is_some_and(|(m, _)| *m == n) {
                 let (_, read) = st.answer.take().expect("just seen");
@@ -724,10 +800,37 @@ impl Reader {
                 buf[..bytes.len()].copy_from_slice(&bytes);
                 return Ok(bytes.len());
             }
+            let kept = st.kept.get(pos, buf);
+            if kept > 0 {
+                if st.ask.as_ref().is_some_and(|(m, _, _)| *m == n) {
+                    st.ask = None;
+                }
+                return Ok(kept);
+            }
             if st.interrupted {
+                if st.ask.as_ref().is_some_and(|(m, _, _)| *m == n) {
+                    st.ask = None;
+                }
                 return Err(interrupted_read());
             }
-            st = self.wait(st);
+            if st.closed.is_some() {
+                return Err(io::Error::other("Spotify stream closed"));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                if st.ask.as_ref().is_some_and(|(m, _, _)| *m == n) {
+                    st.ask = None;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Spotify: read timed out waiting on stalled stream",
+                ));
+            }
+            st = self
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -830,7 +933,14 @@ mod tests {
 
     impl Read for Stalling {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let started = Instant::now();
             while self.bytes.position() >= self.stall && !self.go.load(Ordering::SeqCst) {
+                if started.elapsed() >= Duration::from_secs(15) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "test stall gate timed out",
+                    ));
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
             self.bytes.read(buf)
@@ -967,6 +1077,37 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(2), "the open's task is stopped");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn seek_after_stalled_read_times_out_cleanly_instead_of_hanging_forever() {
+        let data: Vec<u8> = (0..=255).collect();
+        let go = Arc::new(AtomicBool::new(false));
+        let reader = Arc::new(Reader {
+            read_timeout: Duration::from_millis(120),
+            ..Reader::default()
+        });
+        let body = Stalling { bytes: Cursor::new(data.clone()), stall: 100, go: Arc::clone(&go) };
+        assert!(Reader::start(&reader, body, |_, _| {}).is_ok());
+        // Start a stalled read at 150, then interrupt it.
+        let r = Arc::clone(&reader);
+        let t = std::thread::spawn(move || {
+            let mut buf = [0u8; 20];
+            r.read_at(150, &mut buf)
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        reader.interrupt(true);
+        assert!(t.join().unwrap().is_err());
+        // Clear interrupt and seek to unbuffered offset 0 while 150 is still stalled:
+        // must time out cleanly rather than hanging indefinitely.
+        reader.interrupt(false);
+        let mut buf = [0u8; 20];
+        let started = Instant::now();
+        let err = reader.read_at(0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        go.store(true, Ordering::SeqCst);
+        reader.close(0);
     }
 
     #[test]

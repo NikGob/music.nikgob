@@ -24,6 +24,12 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     let autostart = p.autostart;
     child(ui, !autostart, |ui| switch(ui, Id::AutostartHidden, &mut p.autostart_hidden));
 
+    if cfg!(windows) {
+        group(ui, st.g_links);
+        switch(ui, Id::ProtocolNikgob, &mut p.protocol_nikgob);
+        switch(ui, Id::ProtocolSpotify, &mut p.protocol_spotify);
+    }
+
     load(ui, state, p);
 
     group(ui, st.g_notifications);

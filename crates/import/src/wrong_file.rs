@@ -5,7 +5,7 @@
 //! the Soulseek peer's file, the service) are never taken for the track
 //! again. [`undo_wrong_file`] takes all of it back.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use nikgob_core::model::{Master, SourceId, SourceOrigin, TrackId};
@@ -132,9 +132,10 @@ pub fn mark_wrong_file(
 }
 
 /// Takes the track's master out with its lossless original (when that is in
-/// the masters folder): the file to the Trash (noted in `moved`), then the
-/// row. False when the master stays (the file could not move, or the row
-/// could not go and the file came back).
+/// the masters folder): the file plus unreferenced `{hash}.json` / `{hash}.cue`
+/// go to the Trash (noted in `moved`), then the row, and empty album folders in
+/// `masters_dir` are pruned. False when the master stays (a file could not
+/// move, or the row could not go and the files came back).
 fn take_master(
     lib: &Library,
     cfg: &ImportConfig,
@@ -147,24 +148,47 @@ fn take_master(
     let _writes = crate::importer::master_writes();
     // An image other tracks have as their master too stays for them: only
     // this track's row goes. So does a file another master row keeps by name.
-    let shared = lib.master_users(&m.file_hash).unwrap_or(1) > 1
+    let hash_shared = lib.master_users(&m.file_hash).unwrap_or(1) > 1;
+    let file_shared = hash_shared
         || m.file_path.as_deref().is_some_and(|p| lib.masters_at(p).unwrap_or(2) > 1);
-    let file = match crate::master_files::master_file(cfg, m).filter(|_| !shared) {
-        Some(file) => match trash_file(&cfg.trash_dir, &file) {
-            Ok(to) => Some((file, to)),
+    let mut taken: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let masters = cfg.masters_dir();
+    if let Some(file) = crate::master_files::master_file(cfg, m).filter(|_| !file_shared) {
+        match trash_file(&cfg.trash_dir, &file) {
+            Ok(to) => taken.push((file, to)),
             Err(e) => {
                 log::warn!("wrong file: the original {} stays with its row: {e}", file.display());
                 return false;
             }
-        },
-        None => None,
-    };
+        }
+    }
+    if !hash_shared {
+        for ext in ["json", "cue"] {
+            let side = masters.join(format!("{}.{ext}", m.file_hash));
+            if long_path(&side).is_file() {
+                match trash_file(&cfg.trash_dir, &side) {
+                    Ok(to) => taken.push((side, to)),
+                    Err(e) => {
+                        log::warn!("wrong file: {} stays with its row: {e}", side.display());
+                        put_back(&taken);
+                        return false;
+                    }
+                }
+            }
+        }
+    }
     if let Err(e) = lib.delete_master(track) {
         log::warn!("wrong file: the master of {track} stays: {e}");
-        put_back(file.as_slice());
+        put_back(&taken);
         return false;
     }
-    moved.extend(file);
+    if !file_shared
+        && let Some(p) = m.file_path.as_deref()
+        && let Some(parent) = Path::new(p).parent()
+    {
+        crate::fsutil::prune_empty_dirs(parent, &masters);
+    }
+    moved.extend(taken);
     true
 }
 

@@ -630,7 +630,7 @@ pub fn artist_card(ui: &mut Ui, a: &StreamArtistCard, size: f32, out: &mut Vec<C
     ui.painter().galley(pos2(rect.center().x - g.size().x * 0.5, img.bottom() + 6.0), g, s.on_surface);
     let id = ui.id().with(("st-artist", &a.remote));
     let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
-    let hover = resp.hovered() || menu_open;
+    let hover = (!crate::suppress_hover(ui.ctx()) && resp.hovered()) || menu_open;
     if hover {
         ui.painter().circle_filled(img.center(), size * 0.5, s.on_surface.gamma_multiply(0.06));
     }

@@ -75,6 +75,30 @@ pub struct ListeningReport {
     pub by_context: Vec<(String, u32)>,
 }
 
+/// A single UTC day's compact aggregated listening counters (stored in `stats_daily`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DailyStat {
+    /// UTC day index (`unix_ms / 86_400_000`).
+    pub day: i64,
+    pub plays: u32,
+    pub completes: u32,
+    pub skips: u32,
+    pub early_skips: u32,
+    pub listened_ms: i64,
+}
+
+/// Compact summary over a range of UTC days `[from_day, to_day]` from `stats_daily`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DailyRollupSummary {
+    pub days: Vec<DailyStat>,
+    pub total_plays: u32,
+    pub total_completes: u32,
+    pub total_skips: u32,
+    pub total_early_skips: u32,
+    pub total_listened_ms: i64,
+    pub active_days: u32,
+}
+
 /// Files of one kind of format.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FormatCount {
@@ -368,6 +392,44 @@ impl Library {
             Ok(h)
         })
     }
+
+    /// Reads the compact daily listening rollup over `[from_day, to_day]` (inclusive,
+    /// where `day = unix_ms / 86_400_000`), avoiding full scans of the `event` table.
+    pub fn stats_daily_summary(&self, from_day: i64, to_day: i64) -> Result<DailyRollupSummary> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT day, plays, completes, skips, early_skips, listened_ms
+                   FROM stats_daily
+                  WHERE day >= ?1 AND day <= ?2
+                  ORDER BY day ASC",
+            )?;
+            let days: Vec<DailyStat> = stmt
+                .query_map(params![from_day, to_day], |r| {
+                    Ok(DailyStat {
+                        day: r.get(0)?,
+                        plays: u(r.get(1)?),
+                        completes: u(r.get(2)?),
+                        skips: u(r.get(3)?),
+                        early_skips: u(r.get(4)?),
+                        listened_ms: r.get::<_, i64>(5)?.max(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut sum = DailyRollupSummary::default();
+            for d in &days {
+                sum.total_plays = sum.total_plays.saturating_add(d.plays);
+                sum.total_completes = sum.total_completes.saturating_add(d.completes);
+                sum.total_skips = sum.total_skips.saturating_add(d.skips);
+                sum.total_early_skips = sum.total_early_skips.saturating_add(d.early_skips);
+                sum.total_listened_ms = sum.total_listened_ms.saturating_add(d.listened_ms);
+                if d.plays > 0 || d.completes > 0 || d.skips > 0 {
+                    sum.active_days += 1;
+                }
+            }
+            sum.days = days;
+            Ok(sum)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +457,104 @@ mod tests {
         let mut e = Event::new(t.id, end, ts + i64::from(at), dev);
         e.position_ms = Some(at);
         lib.record_event_raw(&e).unwrap();
+    }
+
+    #[test]
+    fn stats_daily_tracks_owner_plays_ignores_guests_and_duplicates() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.upsert_artist(&Artist::new("Кино")).unwrap();
+        let rel = lib.upsert_release(&Release::new("Группа крови", ArtistCredit::single("Кино", Some(a.id)))).unwrap();
+        let x = song(&lib, &a, &rel, "Группа крови", 200_000, Codec::Flac);
+        let y = song(&lib, &a, &rel, "Закрой за мной дверь", 180_000, Codec::Mp3);
+        let d1 = 20_000i64;
+        let d2 = 20_001i64;
+        play(&lib, &x, d1 * DAY + 1_000, EventType::Complete, 200_000);
+        play(&lib, &y, d1 * DAY + 500_000, EventType::Skip, 12_000);
+        play(&lib, &x, d2 * DAY + 2_000, EventType::Skip, 90_000);
+
+        // Guest event must NOT affect daily stats.
+        let mut guest_start = Event::new(x.id, EventType::Start, d1 * DAY + 900_000, DeviceId("api".into()));
+        guest_start.actor = Some(nikgob_core::settings::ApiActor::Guest);
+        lib.record_event_raw(&guest_start).unwrap();
+        let mut guest_done = Event::new(x.id, EventType::Complete, d1 * DAY + 1_100_000, DeviceId("api".into()));
+        guest_done.actor = Some(nikgob_core::settings::ApiActor::Guest);
+        lib.record_event_raw(&guest_done).unwrap();
+
+        // Duplicate event id must be ignored idempotently.
+        let dup = Event::new(x.id, EventType::Start, d2 * DAY + 5_000, DeviceId("pc".into()));
+        assert!(lib.record_event_raw(&dup).unwrap());
+        assert!(!lib.record_event_raw(&dup).unwrap());
+
+        let sum = lib.stats_daily_summary(d1, d2).unwrap();
+        assert_eq!(sum.active_days, 2);
+        assert_eq!(sum.days.len(), 2);
+        assert_eq!(sum.days[0], DailyStat { day: d1, plays: 2, completes: 1, skips: 1, early_skips: 1, listened_ms: 212_000 });
+        assert_eq!(sum.days[1], DailyStat { day: d2, plays: 2, completes: 0, skips: 1, early_skips: 0, listened_ms: 90_000 });
+        assert_eq!(sum.total_plays, 4);
+        assert_eq!(sum.total_completes, 1);
+        assert_eq!(sum.total_skips, 2);
+        assert_eq!(sum.total_early_skips, 1);
+        assert_eq!(sum.total_listened_ms, 302_000);
+
+        // Device-sync style SQL upsert (insert + update) and delete must also keep stats_daily exact.
+        let sync_id = "00000000-0000-0000-0000-000000000099";
+        let d3 = 20_002i64;
+        lib.write(|tx| {
+            tx.execute(
+                "INSERT INTO event (id, ts, track_id, type, position_ms, context, device, actor)
+                 VALUES (?1, ?2, ?3, 'complete', 200000, 'library', 'phone', NULL)
+                 ON CONFLICT(id) DO UPDATE SET ts = excluded.ts, type = excluded.type, actor = excluded.actor",
+                params![sync_id, d3 * DAY + 10_000, x.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let sum = lib.stats_daily_summary(d1, d3).unwrap();
+        assert_eq!(sum.active_days, 3);
+        assert_eq!(sum.days[2], DailyStat { day: d3, plays: 0, completes: 1, skips: 0, early_skips: 0, listened_ms: 200_000 });
+
+        // Sync update reclassifying event as guest removes its rollup contribution and prunes empty day.
+        lib.write(|tx| {
+            tx.execute(
+                "INSERT INTO event (id, ts, track_id, type, position_ms, context, device, actor)
+                 VALUES (?1, ?2, ?3, 'complete', 200000, 'library', 'phone', 'guest')
+                 ON CONFLICT(id) DO UPDATE SET ts = excluded.ts, type = excluded.type, actor = excluded.actor",
+                params![sync_id, d3 * DAY + 10_000, x.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let sum = lib.stats_daily_summary(d1, d3).unwrap();
+        assert_eq!(sum.active_days, 2);
+        assert_eq!(sum.days.len(), 2);
+
+        // Re-promote back to owner and then DELETE via sync.
+        lib.write(|tx| {
+            tx.execute("UPDATE event SET actor = NULL WHERE id = ?1", [sync_id])?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(lib.stats_daily_summary(d1, d3).unwrap().active_days, 3);
+        lib.write(|tx| {
+            tx.execute("DELETE FROM event WHERE id = ?1", [sync_id])?;
+            Ok(())
+        })
+        .unwrap();
+        let sum = lib.stats_daily_summary(d1, d3).unwrap();
+        assert_eq!(sum.active_days, 2);
+        assert_eq!(sum.total_listened_ms, 302_000);
+
+        // A day with only a skip event (0 plays, 0 completes, 1 skip) must still count as active.
+        let d4 = 20_003i64;
+        let mut only_skip = Event::new(x.id, EventType::Skip, d4 * DAY + 30_000, DeviceId("pc".into()));
+        only_skip.position_ms = Some(15_000);
+        lib.record_event_raw(&only_skip).unwrap();
+        let sum = lib.stats_daily_summary(d1, d4).unwrap();
+        assert_eq!(sum.active_days, 3);
+        assert_eq!(
+            sum.days.last().copied(),
+            Some(DailyStat { day: d4, plays: 0, completes: 0, skips: 1, early_skips: 1, listened_ms: 15_000 })
+        );
     }
 
     #[test]

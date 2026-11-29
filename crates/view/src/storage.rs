@@ -17,6 +17,12 @@ pub struct StorageView {
     /// The lossless originals kept for the backup (the masters folder),
     /// bytes.
     pub masters: u64,
+    /// Local lossless track files directly in the library folder (e.g. FLAC).
+    pub lossless_tracks: u32,
+    /// Total bytes of those local lossless track files.
+    pub lossless_bytes: u64,
+    /// Background FLAC cleanup/conversion is currently running on this device.
+    pub cleaning_lossless: bool,
     /// The disks the library and the originals are on, the library's
     /// first; empty when their free space could not be read.
     pub disks: Vec<DiskSpace>,

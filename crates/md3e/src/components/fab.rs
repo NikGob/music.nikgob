@@ -165,7 +165,20 @@ impl Widget for Fab {
         let ctx = ui.ctx().clone();
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
-        let (container, on, _, _) = self.color.roles(&s);
+        let in_glass = crate::glass::in_glass(&ctx);
+        let (container, on, stroke, elevate) = if in_glass {
+            if let Some(rt) = crate::glass::surface::rail(&theme) {
+                (rt.fab_fill, rt.fab_fg, rt.fab_stroke, false)
+            } else {
+                let (c, on, _, _) = self.color.roles(&s);
+                (c, on, Stroke::NONE, false)
+            }
+        } else if let Some(pal) = crate::glass::surface::palette(&theme) {
+            (pal.accent_fill, pal.on_accent_fill, Stroke::NONE, true)
+        } else {
+            let (c, on, _, _) = self.color.roles(&s);
+            (c, on, Stroke::NONE, true)
+        };
         let h = self.size.height();
         let w = self
             .label
@@ -187,6 +200,8 @@ impl Widget for Fab {
                 self.size,
                 container,
                 on,
+                stroke,
+                elevate,
                 self.icon,
                 self.label.as_deref(),
                 0.0,
@@ -212,19 +227,23 @@ fn paint_fab(
     size: FabSize,
     container: Color32,
     on: Color32,
+    border: Stroke,
+    elevate: bool,
     icon: Icon,
     label: Option<&str>,
     morph: f32,
 ) {
     let ctx = ui.ctx();
     let radii = Radii::all(size.radius());
-    let elevation = if r.hovered() {
-        Elevation::Level4
-    } else {
-        Elevation::Level3
-    };
-    paint::shadow(ui.painter(), rect, radii, elevation);
-    paint::container(ui.painter(), rect, radii, container, Stroke::NONE);
+    if elevate {
+        let elevation = if !crate::suppress_hover(ctx) && r.hovered() {
+            Elevation::Level4
+        } else {
+            Elevation::Level3
+        };
+        paint::shadow(ui.painter(), rect, radii, elevation);
+    }
+    paint::container(ui.painter(), rect, radii, container, border);
     let layer = common::layer_opacity(ctx, id, r, true);
     paint::state_layer(ui.painter(), rect, radii, on, layer);
     let icon_c = pos2(
@@ -354,6 +373,12 @@ impl<'a> FabMenu<'a> {
         let (s, motion) = (theme.scheme, theme.motion);
         let id = self.id;
         let (container, on, solid, on_solid) = self.color.roles(&s);
+        // On tinted glass the container is the glass's own tint: the closed
+        // button takes the solid accent so it does not melt into it.
+        let on_tint = theme
+            .glass
+            .is_some_and(|g| g.variant == crate::glass::GlassVariant::Tinted);
+        let (closed, on_closed) = if on_tint { (solid, on_solid) } else { (container, on) };
         let size = FabSize::Standard;
         let now = anim::now(&ctx);
 
@@ -394,29 +419,56 @@ impl<'a> FabMenu<'a> {
             ctx.memory_mut(|m| m.request_focus(fab_id));
         }
 
+        let in_glass = crate::glass::in_glass(&ctx);
+        let glass_on = crate::glass::on(&ctx);
+        let rail_tok = crate::glass::surface::rail(&theme);
+        let pal = crate::glass::surface::palette(&theme);
+        let (closed_bg, closed_fg, closed_stroke, open_bg, open_fg) = if let Some(rt) = rail_tok {
+            let (obg, ofg) = pal.map_or((solid, on_solid), |p| (p.accent_fill, p.on_accent_fill));
+            (rt.fab_fill, rt.fab_fg, rt.fab_stroke, obg, ofg)
+        } else {
+            (closed, on_closed, Stroke::NONE, solid, on_solid)
+        };
         let bg = anim::color(
             &ctx,
             id.with("bg"),
-            if open { solid } else { container },
+            if open { open_bg } else { closed_bg },
             motion.fast_effects,
         );
         let fg = anim::color(
             &ctx,
             id.with("fg"),
-            if open { on_solid } else { on },
+            if open { open_fg } else { closed_fg },
+            motion.fast_effects,
+        );
+        let bd_col = anim::color(
+            &ctx,
+            id.with("bd"),
+            if open {
+                common::clear(closed_stroke.color)
+            } else {
+                closed_stroke.color
+            },
             motion.fast_effects,
         );
         let radius = size.radius() + (28.0 - size.radius()) * k.clamp(0.0, 1.0);
         if ui.is_rect_visible(vis) {
             // The shared painter uses the size's radius; morph it here.
             let radii = Radii::all(radius.max(0.0));
-            let elevation = if response.hovered() {
-                Elevation::Level4
+            if !glass_on && !in_glass {
+                let elevation = if !crate::suppress_hover(&ctx) && response.hovered() {
+                    Elevation::Level4
+                } else {
+                    Elevation::Level3
+                };
+                paint::shadow(ui.painter(), vis, radii, elevation);
+            }
+            let stroke = if bd_col.a() > 0 && closed_stroke.width > 0.0 {
+                Stroke::new(closed_stroke.width, bd_col)
             } else {
-                Elevation::Level3
+                Stroke::NONE
             };
-            paint::shadow(ui.painter(), vis, radii, elevation);
-            paint::container(ui.painter(), vis, radii, bg, Stroke::NONE);
+            paint::container(ui.painter(), vis, radii, bg, stroke);
             let layer = common::layer_opacity(&ctx, fab_id, &response, true);
             paint::state_layer(ui.painter(), vis, radii, fg, layer);
             let kk = k.clamp(0.0, 1.0);
@@ -558,17 +610,26 @@ impl<'a> FabMenu<'a> {
                         let a = p.alpha();
                         let radii = Radii::all(shape::FULL);
                         let painter = ui.painter();
-                        paint::shadow(painter, rect, radii, Elevation::Level3);
-                        paint::container(
-                            painter,
-                            rect,
-                            radii,
-                            common::fade(container, a),
-                            Stroke::NONE,
-                        );
+                        let item_fg = if glass_on {
+                            crate::glass::Glass::new(rect)
+                                .radii(radii)
+                                .materialize(a)
+                                .paint(painter);
+                            crate::glass::label(&theme)
+                        } else {
+                            paint::shadow(painter, rect, radii, Elevation::Level3);
+                            paint::container(
+                                painter,
+                                rect,
+                                radii,
+                                common::fade(container, a),
+                                Stroke::NONE,
+                            );
+                            on
+                        };
                         let layer = common::layer_opacity(ui.ctx(), iid, &r, active);
-                        paint::state_layer(painter, rect, radii, on, layer);
-                        it.icon.widget(false, common::fade(on, a), 24.0).paint_at(
+                        paint::state_layer(painter, rect, radii, item_fg, layer);
+                        it.icon.widget(false, common::fade(item_fg, a), 24.0).paint_at(
                             ui,
                             Rect::from_center_size(
                                 pos2(rect.left() + 24.0 + 12.0, rect.center().y),
@@ -579,7 +640,7 @@ impl<'a> FabMenu<'a> {
                             painter,
                             &it.label,
                             TypeRole::TitleMedium.style(),
-                            common::fade(on, a),
+                            common::fade(item_fg, a),
                         );
                         painter.galley(
                             pos2(
@@ -587,7 +648,7 @@ impl<'a> FabMenu<'a> {
                                 rect.center().y - g.size().y * 0.5,
                             ),
                             g,
-                            on,
+                            item_fg,
                         );
                         if active && common::focused(&r) {
                             paint::focus_ring(painter, rect, radii, s.secondary);

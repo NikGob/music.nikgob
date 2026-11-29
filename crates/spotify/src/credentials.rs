@@ -149,12 +149,12 @@ pub struct Profile {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
-    #[cfg_attr(windows, error("хранилище учётных данных Windows недоступно"))]
-    #[cfg_attr(not(windows), error("хранилище паролей системы недоступно"))]
+    #[cfg_attr(windows, error("Windows Credential Manager is unavailable"))]
+    #[cfg_attr(not(windows), error("system credential store is unavailable"))]
     Unavailable,
-    #[error("хранилище учётных данных не ответило")]
+    #[error("credential store did not respond")]
     Timeout,
-    #[error("вход изменился, пока данные сохранялись")]
+    #[error("sign-in changed while saving credentials")]
     Stale,
 }
 
@@ -183,19 +183,132 @@ fn log_native(operation: &str, error: &keyring_core::Error) {
     log::warn!("spotify: credential store {operation} failed: {kind}");
 }
 
-#[derive(Default)]
+/// Restricted-permissions file store used as a fallback on headless Linux
+/// when the D-Bus Secret Service is unavailable.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone)]
+struct FileFallback {
+    dir: PathBuf,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl FileFallback {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: dir.join("credentials") }
+    }
+
+    fn path(&self, key: &str) -> PathBuf {
+        let safe: String = key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
+            .collect();
+        self.dir.join(format!("{safe}.bin"))
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Backend for FileFallback {
+    fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        match std::fs::read(self.path(key)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => {
+                log::warn!("spotify: fallback credential read failed: {e}");
+                Err(StoreError::Unavailable)
+            }
+        }
+    }
+
+    fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), StoreError> {
+        use std::io::Write;
+        if let Err(e) = std::fs::create_dir_all(&self.dir) {
+            log::warn!("spotify: fallback credential dir failed: {e}");
+            return Err(StoreError::Unavailable);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let target = self.path(key);
+        let tmp = target.with_extension("bin.part");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp).map_err(|e| {
+            log::warn!("spotify: fallback credential create failed: {e}");
+            StoreError::Unavailable
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = file.write_all(secret).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("spotify: fallback credential write failed: {e}");
+            return Err(StoreError::Unavailable);
+        }
+        drop(file);
+        if let Err(e) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            log::warn!("spotify: fallback credential rename failed: {e}");
+            return Err(StoreError::Unavailable);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, key: &str) -> Result<(), StoreError> {
+        match std::fs::remove_file(self.path(key)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => {
+                log::warn!("spotify: fallback credential delete failed: {e}");
+                Err(StoreError::Unavailable)
+            }
+        }
+    }
+}
+
 struct Native {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
+    #[cfg(target_os = "linux")]
+    fallback: FileFallback,
+    #[cfg(target_os = "linux")]
+    fallback_noted: bool,
 }
 
 impl Native {
+    fn new(_dir: PathBuf) -> Self {
+        Self {
+            store: None,
+            #[cfg(target_os = "linux")]
+            fallback: FileFallback::new(_dir),
+            #[cfg(target_os = "linux")]
+            fallback_noted: false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_fallback(&mut self) {
+        if !self.fallback_noted {
+            self.fallback_noted = true;
+            log::info!("spotify: Secret Service unavailable, using restricted-permissions file store");
+        }
+    }
+
     fn entry(&mut self, key: &str) -> Result<keyring_core::Entry, StoreError> {
         if self.store.is_none() {
             #[cfg(windows)]
             let store = windows_native_keyring_store::Store::new()
                 .map(|s| s as Arc<keyring_core::api::CredentialStore>);
             // No Secret Service on the session bus (no keyring daemon, or no
-            // session bus at all) fails here, as an unavailable store.
+            // session bus at all) fails here and triggers the file fallback on Linux.
             #[cfg(target_os = "linux")]
             let store = zbus_secret_service_keyring_store::Store::new()
                 .map(|s| s as Arc<keyring_core::api::CredentialStore>);
@@ -241,31 +354,94 @@ impl Native {
 
 impl Backend for Native {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        match self.entry(key)?.get_secret() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(e) => {
-                log_native("read", &e);
-                Err(StoreError::Unavailable)
+        match self.entry(key) {
+            Ok(entry) => match entry.get_secret() {
+                Ok(secret) => Ok(Some(secret)),
+                Err(keyring_core::Error::NoEntry) => {
+                    #[cfg(target_os = "linux")]
+                    if let Ok(Some(secret)) = self.fallback.read(key) {
+                        return Ok(Some(secret));
+                    }
+                    Ok(None)
+                }
+                Err(e) => {
+                    log_native("read", &e);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.note_fallback();
+                        return self.fallback.read(key);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err(StoreError::Unavailable)
+                }
+            },
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = err;
+                    self.note_fallback();
+                    return self.fallback.read(key);
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(err)
             }
         }
     }
 
     fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), StoreError> {
-        self.entry(key)?.set_secret(secret).map_err(|e| {
-            log_native("write", &e);
-            StoreError::Unavailable
-        })
+        match self.entry(key) {
+            Ok(entry) => match entry.set_secret(secret) {
+                Ok(()) => {
+                    #[cfg(target_os = "linux")]
+                    let _ = self.fallback.delete(key);
+                    Ok(())
+                }
+                Err(e) => {
+                    log_native("write", &e);
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.note_fallback();
+                        return self.fallback.write(key, secret);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    Err(StoreError::Unavailable)
+                }
+            },
+            Err(err) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = err;
+                    self.note_fallback();
+                    return self.fallback.write(key, secret);
+                }
+                #[cfg(not(target_os = "linux"))]
+                Err(err)
+            }
+        }
     }
 
     fn delete(&mut self, key: &str) -> Result<(), StoreError> {
-        match self.entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(e) => {
-                log_native("delete", &e);
-                Err(StoreError::Unavailable)
+        let native_res = match self.entry(key) {
+            Ok(entry) => match entry.delete_credential() {
+                Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+                Err(e) => {
+                    log_native("delete", &e);
+                    Err(StoreError::Unavailable)
+                }
+            },
+            Err(e) => Err(e),
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let file_res = self.fallback.delete(key);
+            if native_res.is_ok() {
+                return Ok(());
             }
+            self.note_fallback();
+            return file_res;
         }
+        #[cfg(not(target_os = "linux"))]
+        native_res
     }
 }
 
@@ -304,7 +480,8 @@ pub struct Store {
 impl Store {
     /// The platform's credential store for the app data in `dir`.
     pub fn native(dir: PathBuf) -> Self {
-        Self::with_backend(dir, Box::new(Native::default()))
+        let fallback_dir = dir.clone();
+        Self::with_backend(dir, Box::new(Native::new(fallback_dir)))
     }
 
     pub(crate) fn with_backend(dir: PathBuf, mut backend: Box<dyn Backend>) -> Self {
@@ -454,10 +631,29 @@ mod tests {
         })
     }
 
+    struct TestDir(PathBuf);
+    impl TestDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "nikgob-spotify-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            Self(dir)
+        }
+    }
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[tokio::test]
     async fn secrets_round_trip_and_logout_wins_over_a_late_save() {
-        let dir = std::env::temp_dir().join(format!("nikgob-spotify-cred-{}", std::process::id()));
-        let store = Store::with_backend(dir.clone(), Box::new(Memory::default()));
+        let dir = TestDir::new("cred");
+        let store = Store::with_backend(dir.0.clone(), Box::new(Memory::default()));
         let g = store.generation(Slot::Personal);
         store
             .save(Slot::Personal, g, web("test-client-id"))
@@ -498,6 +694,28 @@ mod tests {
         };
         store.save_state(&state);
         assert_eq!(store.load_state().await, state);
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn file_fallback_stores_credentials_and_errors_are_english() {
+        for err in [StoreError::Unavailable, StoreError::Timeout, StoreError::Stale] {
+            assert!(err.to_string().is_ascii(), "expected English message: {err}");
+        }
+        let dir = TestDir::new("fallback");
+        let store = Store::with_backend(dir.0.clone(), Box::new(FileFallback::new(dir.0.clone())));
+        let g = store.generation(Slot::Personal);
+        let tok = web("fallback-client");
+        store.save(Slot::Personal, g, tok.clone()).await.unwrap();
+        assert!(store.load(Slot::Personal).await.unwrap() == Some(tok));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let entries: Vec<_> = std::fs::read_dir(dir.0.join("credentials")).unwrap().collect();
+            assert_eq!(entries.len(), 1);
+            let mode = entries[0].as_ref().unwrap().metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        store.clear(Slot::Personal);
+        assert!(store.load(Slot::Personal).await.unwrap().is_none());
     }
 }

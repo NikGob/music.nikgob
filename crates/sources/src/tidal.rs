@@ -1,9 +1,11 @@
 //! Tidal through a public hifi-api instance
 //! (github.com/uimaxbai/hifi-api, the API behind Monochrome and its kin):
 //! `GET /search/?s=` (tracks) and `?al=` (albums), `GET /album/?id=` lists
-//! an album, `GET /track/?id=&quality=LOSSLESS` gives a manifest
-//! (`application/vnd.tidal.bts`: base64 JSON with the file's `urls`). The
-//! CD-quality tier is asked: hi-res comes as a DASH manifest of segments.
+//! an album, `GET /track/?id=&quality=HI_RES_LOSSLESS` (falling back to
+//! `LOSSLESS`) gives either a BTS manifest (`application/vnd.tidal.bts`:
+//! base64 JSON with the file's `urls`) or an MPEG-DASH manifest
+//! (`application/dash+xml`: base64 MPD remuxed into `.flac` by
+//! [`crate::dash`]).
 //!
 //! Instances come and go (Tidal bans their accounts): several are asked in
 //! turn, and the answers are read loosely (older instances wrap them in a
@@ -244,10 +246,28 @@ fn title_of(v: &Value) -> Option<String> {
     })
 }
 
-/// What the LOSSLESS tier gives: CD FLAC (an item that is only HIGH, AAC).
+fn has_tag(v: &Value, tag: &str) -> bool {
+    v.get("mediaMetadata")
+        .and_then(|m| m.get("tags"))
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().any(|t| t.as_str() == Some(tag)))
+}
+
+/// What the track or album offers: 24-bit Hi-Res FLAC when the catalogue
+/// flags `HIRES_LOSSLESS` / `HI_RES_LOSSLESS`, CD FLAC for `LOSSLESS`, and
+/// AAC when only HIGH/LOW is available.
 fn format_of(v: &Value) -> Format {
-    match s(v, "audioQuality").as_deref() {
-        Some("HIGH" | "LOW") => Format { bitrate_kbps: Some(320), ..Format::new(Codec::Aac) },
+    let quality = s(v, "audioQuality");
+    let hi_res = quality.as_deref() == Some("HI_RES_LOSSLESS")
+        || has_tag(v, "HIRES_LOSSLESS")
+        || has_tag(v, "HI_RES_LOSSLESS");
+    if hi_res {
+        return Format { bit_depth: Some(24), sample_rate: None, ..Format::new(Codec::Flac) };
+    }
+    match quality.as_deref() {
+        Some("HIGH" | "LOW") if !has_tag(v, "LOSSLESS") => {
+            Format { bitrate_kbps: Some(320), ..Format::new(Codec::Aac) }
+        }
         _ => Format { bit_depth: Some(16), sample_rate: Some(44_100), ..Format::new(Codec::Flac) },
     }
 }
@@ -302,33 +322,72 @@ fn album_offer(v: &Value) -> Option<Offer> {
     })
 }
 
-/// The file's URL in a `/track/` answer: a BTS manifest's first URL, or
-/// the `OriginalTrackUrl` older instances add. DRM and DASH are refused.
-pub fn file_url(answer: &Value) -> Result<String, SourceError> {
+/// How a `/track/` answer delivers the audio: a direct file URL (BTS
+/// manifest or `OriginalTrackUrl`), or an MPEG-DASH MPD of FLAC frames.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Direct { url: String, ext: &'static str },
+    Dash(crate::dash::Plan),
+}
+
+fn ext_of_mime(mime: Option<&str>) -> &'static str {
+    match mime {
+        Some(m) if m.contains("mp4") || m.contains("aac") => "m4a",
+        _ => "flac",
+    }
+}
+
+/// Parses a `/track/` answer into a direct URL or a DASH FLAC plan.
+/// Previews, DRM streams, and non-FLAC DASH manifests are refused.
+pub fn stream_of(answer: &Value) -> Result<Stream, SourceError> {
     if let Some(m) = find_with(answer, "OriginalTrackUrl")
         && let Some(Value::String(u)) = m.get("OriginalTrackUrl")
+        && !u.trim().is_empty()
     {
-        return Ok(u.clone());
+        return Ok(Stream::Direct { url: u.clone(), ext: ext_of(answer) });
     }
     let m = find_with(answer, "manifest").ok_or_else(|| SourceError::Parse("no manifest".into()))?;
-    let mime = m.get("manifestMimeType").and_then(Value::as_str).unwrap_or("application/vnd.tidal.bts");
-    if mime != "application/vnd.tidal.bts" {
-        return Err(SourceError::Parse(format!("a {mime} manifest")));
+    let presentation = m
+        .get("assetPresentation")
+        .or_else(|| m.get("trackPresentation"))
+        .and_then(Value::as_str)
+        .unwrap_or("FULL");
+    if presentation != "FULL" {
+        return Err(SourceError::NothingToFetch);
     }
+    let mime = m.get("manifestMimeType").and_then(Value::as_str).unwrap_or("application/vnd.tidal.bts");
     let raw = m.get("manifest").and_then(Value::as_str).unwrap_or_default();
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(raw.trim())
         .map_err(|e| SourceError::Parse(format!("manifest: {e}")))?;
-    let bts: Value = serde_json::from_slice(&bytes).map_err(|e| SourceError::Parse(format!("manifest: {e}")))?;
-    if bts.get("encryptionType").and_then(Value::as_str).is_some_and(|e| e != "NONE") {
-        return Err(SourceError::Parse("an encrypted stream".into()));
+    match mime {
+        "application/vnd.tidal.bts" => {
+            let bts: Value = serde_json::from_slice(&bytes).map_err(|e| SourceError::Parse(format!("manifest: {e}")))?;
+            if bts.get("encryptionType").and_then(Value::as_str).is_some_and(|e| e != "NONE") {
+                return Err(SourceError::Parse("an encrypted stream".into()));
+            }
+            let url = bts
+                .get("urls")
+                .and_then(Value::as_array)
+                .and_then(|u| u.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| SourceError::Parse("a manifest without URLs".into()))?;
+            let ext = ext_of_mime(s(&bts, "mimeType").as_deref());
+            Ok(Stream::Direct { url, ext })
+        }
+        "application/dash+xml" => Ok(Stream::Dash(crate::dash::Plan::of(&bytes)?)),
+        other => Err(SourceError::Parse(format!("a {other} manifest"))),
     }
-    bts.get("urls")
-        .and_then(Value::as_array)
-        .and_then(|u| u.first())
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| SourceError::Parse("a manifest without URLs".into()))
+}
+
+/// The direct file URL in a `/track/` answer: a BTS manifest's first URL,
+/// or the `OriginalTrackUrl` older instances add. DRM and DASH are refused.
+pub fn file_url(answer: &Value) -> Result<String, SourceError> {
+    match stream_of(answer)? {
+        Stream::Direct { url, .. } => Ok(url),
+        Stream::Dash(_) => Err(SourceError::Parse("a DASH manifest has no single URL".into())),
+    }
 }
 
 /// The extension of the manifest's codec.
@@ -339,10 +398,7 @@ fn ext_of(answer: &Value) -> &'static str {
         .and_then(|raw| base64::engine::general_purpose::STANDARD.decode(raw.trim()).ok())
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| s(&v, "mimeType"));
-    match mime.as_deref() {
-        Some(m) if m.contains("mp4") || m.contains("aac") => "m4a",
-        _ => "flac",
-    }
+    ext_of_mime(mime.as_deref())
 }
 
 fn enc(s: &str) -> String {
@@ -520,6 +576,28 @@ impl Tidal {
             .await
     }
 
+    /// One track's manifest at `quality`, parsed into a direct URL or DASH
+    /// FLAC plan.
+    async fn ask_track(&self, id: &str, quality: &str) -> Result<Stream, SourceError> {
+        let answer = self.ask_of(&self.files, format!("/track/?id={}&quality={quality}", enc(id))).await?;
+        stream_of(&answer)
+    }
+
+    /// Resolves one track's stream: asks `HI_RES_LOSSLESS` first for lossless
+    /// items (24-bit DASH FLAC or automatic CD downgrade), and falls back to
+    /// `LOSSLESS` only when the hi-res tier itself is rejected or has no FLAC
+    /// stream (never on an outage, rate limit or ban).
+    async fn track_stream(&self, id: &str, try_hires: bool) -> Result<Stream, SourceError> {
+        if try_hires {
+            match self.ask_track(id, "HI_RES_LOSSLESS").await {
+                Ok(stream) => return Ok(stream),
+                Err(e) if e.is_refusal() => return Err(e),
+                Err(e) => log::debug!("tidal: HI_RES_LOSSLESS for {id} fell back to LOSSLESS: {e}"),
+            }
+        }
+        self.ask_track(id, "LOSSLESS").await
+    }
+
     /// The user's own instances, probed at most every [`UPTIME_EVERY`], so
     /// a dead one is skipped. The uptime list is that probe when it is followed.
     async fn health(&self) {
@@ -612,10 +690,10 @@ impl Source for Tidal {
             if self.no_files.load(Ordering::Relaxed) {
                 return Err(SourceError::NothingToFetch);
             }
-            let tracks: Vec<(String, String)> = match offer.handle.strip_prefix("album:") {
+            let tracks: Vec<((String, bool), String)> = match offer.handle.strip_prefix("album:") {
                 Some(album) => {
                     let v = self.ask(format!("/album/?id={}", enc(album))).await?;
-                    let all: Vec<(String, String, String)> = find_array(&v, "items")
+                    let all: Vec<((String, bool), String, String)> = find_array(&v, "items")
                         .cloned()
                         .unwrap_or_default()
                         .iter()
@@ -626,22 +704,27 @@ impl Source for Tidal {
                             let disc = t.get("volumeNumber").and_then(Value::as_u64).unwrap_or(1);
                             let no = t.get("trackNumber").and_then(Value::as_u64).unwrap_or(0);
                             let title = title_of(t)?;
-                            Some((id, crate::http::track_file_name(disc as u32, no as u32, &title), title))
+                            Some(((id, format_of(t).lossless()), crate::http::track_file_name(disc as u32, no as u32, &title), title))
                         })
                         .collect();
                     left_out(all, &want.got)
                 }
-                None => vec![(offer.handle.clone(), safe_name(offer.track_title.as_deref().unwrap_or(&offer.title)))],
+                None => {
+                    let try_hires = offer.format.as_ref().is_none_or(Format::lossless);
+                    vec![((offer.handle.clone(), try_hires), safe_name(offer.track_title.as_deref().unwrap_or(&offer.title)))]
+                }
             };
             let before = Arc::new(AtomicU64::new(0));
-            fetch_each(tracks, Patience::default(), |id, name| {
+            fetch_each(tracks, Patience::default(), |(id, try_hires), name| {
                 let (before, progress) = (before.clone(), progress.clone());
                 async move {
-                    let answer = self.ask_of(&self.files, format!("/track/?id={}&quality=LOSSLESS", enc(&id))).await?;
-                    let url = file_url(&answer)?;
+                    let stream = self.track_stream(&id, try_hires).await?;
                     let base = before.load(Ordering::Relaxed);
                     let step: Progress = Arc::new(move |done, _| progress(base + done, None));
-                    let path = download(&self.http, &url, &dest.join(format!("{name}.{}", ext_of(&answer))), &step).await?;
+                    let path = match stream {
+                        Stream::Direct { url, ext } => download(&self.http, &url, &dest.join(format!("{name}.{ext}")), &step).await?,
+                        Stream::Dash(plan) => crate::dash::write_flac(&self.http, &plan, &dest.join(format!("{name}.flac")), &step).await?,
+                    };
                     before.fetch_add(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0), Ordering::Relaxed);
                     Ok(path)
                 }
@@ -729,5 +812,61 @@ mod tests {
             assert!(attempt + 1 <= RETRIES, "one instance is not tried more than {RETRIES} times");
         }
         panic!("the cap did not stop the item: spent {spent}, instances {instances}");
+    }
+
+    #[test]
+    fn hi_res_metadata_ranks_above_cd_flac() {
+        use nikgob_core::model::score;
+        let cd = serde_json::json!({"id": 1, "title": "A", "audioQuality": "LOSSLESS", "mediaMetadata": {"tags": ["LOSSLESS"]}});
+        let hires = serde_json::json!({"id": 2, "title": "B", "audioQuality": "LOSSLESS", "mediaMetadata": {"tags": ["LOSSLESS", "HIRES_LOSSLESS"]}});
+        let legacy = serde_json::json!({"id": 3, "title": "C", "audioQuality": "HI_RES", "mediaMetadata": {"tags": ["LOSSLESS", "HIRES_LOSSLESS"]}});
+        let lossy = serde_json::json!({"id": 4, "title": "D", "audioQuality": "HIGH"});
+        let cd_o = track_offer(&cd).unwrap();
+        let hi_o = track_offer(&hires).unwrap();
+        let leg_o = track_offer(&legacy).unwrap();
+        let lo_o = track_offer(&lossy).unwrap();
+        assert_eq!(cd_o.quality(), score::CD_LOSSLESS);
+        assert_eq!(hi_o.quality(), score::HI_RES_LOSSLESS);
+        assert_eq!(hi_o.format.as_ref().and_then(|f| f.bit_depth), Some(24));
+        assert_eq!(hi_o.format.as_ref().and_then(|f| f.sample_rate), None);
+        assert_eq!(leg_o.quality(), score::HI_RES_LOSSLESS);
+        assert!(!lo_o.lossless());
+    }
+
+    #[test]
+    fn stream_of_reads_dash_and_bts_and_refuses_preview_and_drm() {
+        let mpd = r#"<MPD type="static" mediaPresentationDuration="PT1M0S"><Period><AdaptationSet><Representation id="FLAC_HIRES,96000,24" codecs="flac" bandwidth="2700000" audioSamplingRate="96000"><SegmentTemplate initialization="https://cdn/0.mp4" media="https://cdn/$Number$.mp4" startNumber="1"><SegmentTimeline><S d="1" r="1"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
+        let dash = serde_json::json!({
+            "data": {
+                "assetPresentation": "FULL",
+                "manifestMimeType": "application/dash+xml",
+                "manifest": base64::engine::general_purpose::STANDARD.encode(mpd)
+            }
+        });
+        let Stream::Dash(plan) = stream_of(&dash).unwrap() else { panic!("expected DASH plan") };
+        assert_eq!(plan.init, "https://cdn/0.mp4");
+        assert_eq!(plan.count, 2);
+
+        let preview = serde_json::json!({
+            "data": {
+                "assetPresentation": "PREVIEW",
+                "manifestMimeType": "application/dash+xml",
+                "manifest": base64::engine::general_purpose::STANDARD.encode(mpd)
+            }
+        });
+        assert_eq!(stream_of(&preview).unwrap_err(), SourceError::NothingToFetch);
+
+        let bts_aac = serde_json::json!({
+            "data": {
+                "manifestMimeType": "application/vnd.tidal.bts",
+                "manifest": base64::engine::general_purpose::STANDARD.encode(
+                    r#"{"mimeType":"audio/mp4","encryptionType":"NONE","urls":["https://cdn/a.m4a"]}"#
+                )
+            }
+        });
+        assert_eq!(
+            stream_of(&bts_aac).unwrap(),
+            Stream::Direct { url: "https://cdn/a.m4a".into(), ext: "m4a" }
+        );
     }
 }

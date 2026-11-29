@@ -1,7 +1,7 @@
 //! Navigation bar: the destinations of a phone in a row along the bottom,
-//! each an icon over its label. The bar is 80 dp tall above the gesture
-//! area: the 56×32 selection pill at +12, the 24 dp icon centred in it,
-//! the 12 sp label at +48 with 16 dp under it. The selected pill grows
+//! each an icon over its label. The bar is 68 dp tall above the gesture
+//! area: the 54×30 selection pill at +8, the 22 dp icon centred in it,
+//! the 12 sp label at +41 with 11 dp under it. The selected pill grows
 //! from its centre on the fast spatial spring; a press lays the state layer
 //! over the pill's place. The bar runs down under the gesture area
 //! (`bottom_inset`) in its own colour.
@@ -15,13 +15,13 @@ use crate::{
 };
 
 /// The bar's height above the gesture area.
-pub const HEIGHT: f32 = 80.0;
+pub const HEIGHT: f32 = 68.0;
 /// The selection pill.
-const PILL: egui::Vec2 = egui::Vec2::new(56.0, 32.0);
+const PILL: egui::Vec2 = egui::Vec2::new(54.0, 30.0);
 /// Space over the pill.
-const TOP_PAD: f32 = 12.0;
+const TOP_PAD: f32 = 8.0;
 /// Space between the pill and the label.
-const LABEL_GAP: f32 = 4.0;
+const LABEL_GAP: f32 = 3.0;
 
 pub struct NavBarItem<'a> {
     pub icon: Icon,
@@ -97,10 +97,10 @@ impl<'a> NavBar<'a> {
                 theme.motion.fast_effects,
             );
             paint::state_layer(ui.painter(), pill, Radii::all(shape::FULL), content, layer);
-            let icon = Rect::from_center_size(pill.center(), vec2(24.0, 24.0));
-            item.icon.widget(selected, content, 24.0).paint_at(ui, icon);
+            let icon = Rect::from_center_size(pill.center(), vec2(22.0, 22.0));
+            item.icon.widget(selected, content, 22.0).paint_at(ui, icon);
             if let Some(count) = item.badge.filter(|&c| c > 0) {
-                rail::badge(ui, icon.center() + vec2(6.0, -12.0), count, &s);
+                rail::badge(ui, icon.center() + vec2(6.0, -11.0), count, &s);
             }
             let style = if selected { TypeRole::LabelMedium.emphasized() } else { TypeRole::LabelMedium.style() };
             ui.painter().text(
@@ -123,9 +123,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_label_sits_at_48_with_16_dp_under_it_within_the_bar() {
+    fn the_label_fits_compactly_within_the_bar() {
         let label = TypeRole::LabelMedium.style().line_height;
-        assert_eq!(TOP_PAD + PILL.y + LABEL_GAP, 48.0);
-        assert!(TOP_PAD + PILL.y + LABEL_GAP + label + 16.0 <= HEIGHT);
+        assert_eq!(TOP_PAD + PILL.y + LABEL_GAP, 41.0);
+        assert!(TOP_PAD + PILL.y + LABEL_GAP + label + 8.0 <= HEIGHT);
     }
 }

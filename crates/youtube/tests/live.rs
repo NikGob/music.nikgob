@@ -56,7 +56,8 @@ fn rms(s: &[f32]) -> f32 {
 #[test]
 #[ignore = "network"]
 fn live_smoke() {
-    let dir = std::env::temp_dir().join(format!("nikgob-yt-live-{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let yt = Youtube::new(YoutubeConfig::new(dir.join("data"))).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -252,7 +253,6 @@ fn live_smoke() {
 
     drop(player);
     drop(yt);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// How long a search takes, cold and warm: `cargo test -p nikgob-youtube
@@ -261,8 +261,8 @@ fn live_smoke() {
 #[ignore = "network"]
 fn live_search_timing() {
     let _ = env_logger::builder().is_test(true).filter_level(log::LevelFilter::Debug).try_init();
-    let dir = std::env::temp_dir().join(format!("nikgob-yt-timing-{}", std::process::id()));
-    let yt = Youtube::new(YoutubeConfig::new(dir.join("data"))).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let yt = Youtube::new(YoutubeConfig::new(tmp.path().join("data"))).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -291,7 +291,6 @@ fn live_search_timing() {
             r.playlists.len()
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Opens the first songs of a search and reports what fails:
@@ -302,8 +301,8 @@ fn live_search_timing() {
 fn live_open_search() {
     let _ = env_logger::builder().is_test(true).filter_module("nikgob_youtube", log::LevelFilter::Debug).try_init();
     let q = std::env::var("QUERY").unwrap_or_else(|_| "MORGENSHTERN ARISTOCRAT".into());
-    let dir = std::env::temp_dir().join(format!("nikgob-yt-open-{}", std::process::id()));
-    let yt = Youtube::new(YoutubeConfig::new(dir.join("data"))).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let yt = Youtube::new(YoutubeConfig::new(tmp.path().join("data"))).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let found = rt.block_on(yt.search(&q)).unwrap();
     let tracks = if std::env::var_os("ALBUM").is_some() {
@@ -328,7 +327,6 @@ fn live_open_search() {
             r.map(|()| format!("ok in {} ms, {:?}", started.elapsed().as_millis(), s.quality()))
         );
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Discovery calls and what they give: `cargo test -p nikgob-youtube --test

@@ -6,7 +6,10 @@
 //! says until when (a blocker); nothing else explains itself.
 
 use egui::{Sense, Stroke, Ui, Widget as _, vec2};
-use nikgob_core::{i18n, streaming::SPOTIFY_PREMIUM_REQUIRED};
+use nikgob_core::{
+    i18n,
+    streaming::{SPOTIFY_PREMIUM_REQUIRED, premium_required_in},
+};
 use nikgob_view::{
     Account, AccountView, Command, LoginInput, LoginPrompt, Prefs, Service, SoloistAction, SoloistPhase, SoloistStatus, ViewState,
 };
@@ -42,6 +45,7 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     youtube(ui, state, p, pages, out);
     soundcloud(ui, state, p, pages, out);
     deezer(ui, state, p);
+    integrations(ui, p, pages, out);
 
     let st = i18n::settings_tabs();
     group(ui, st.g_likes);
@@ -601,8 +605,11 @@ pub(crate) fn login_error(ui: &mut Ui, a: &AccountView) {
         _ => None,
     });
     if let Some(t) = text {
-        // No Premium is not a fault to fix here: said quietly.
-        let (icon, color) = if t == SPOTIFY_PREMIUM_REQUIRED { (Icon::Info, s.on_surface_variant) } else { (Icon::Error, s.error) };
+        // No Premium is not a fault to fix here: said quietly in every locale.
+        let is_premium_note = t == SPOTIFY_PREMIUM_REQUIRED
+            || t == premium_required_in(i18n::Locale::Ru)
+            || t == premium_required_in(i18n::Locale::En);
+        let (icon, color) = if is_premium_note { (Icon::Info, s.on_surface_variant) } else { (Icon::Error, s.error) };
         ui.horizontal(|ui| {
             icon.widget(false, color, 18.0).ui(ui);
             ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(t, color)).wrap());
@@ -620,6 +627,173 @@ fn deezer(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
         && let Some(a) = state.account(Service::Deezer)
     {
         paused_line(ui, a);
+    }
+}
+
+/// Discord Rich Presence and Scrobbling (ListenBrainz + Last.fm).
+fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
+    let st = i18n::settings_tabs();
+    group(ui, st.g_integrations);
+
+    switch(ui, Id::DiscordRpc, &mut p.discord_rpc);
+
+    // ListenBrainz scrobbling.
+    switch(ui, Id::ScrobbleListenbrainz, &mut p.scrobble_listenbrainz);
+    if p.scrobble_listenbrainz {
+        let s = Theme::get(ui.ctx()).scheme;
+        Card::outlined().id_salt("lb-scrobble-card").show(ui, |ui| {
+            ui.set_width(ui.available_width().min(640.0));
+            ui.label(TypeRole::BodySmall.style().rich_para(st.lb_token_hint, s.on_surface_variant));
+            ui.add_space(6.0);
+            let mut field = TextField::new(&mut pages.listenbrainz_token, st.token_label).password(true);
+            if p.listenbrainz_configured {
+                field = field.placeholder(st.saved);
+            }
+            field.width(ui.available_width().min(420.0)).id_salt("svc-lb-token").show(ui);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui
+                    .add(
+                        Button::new(i18n::common().save)
+                            .style(Style::Tonal)
+                            .size(Size::S)
+                            .enabled(!pages.listenbrainz_token.trim().is_empty())
+                            .id_salt("svc-lb-save"),
+                    )
+                    .clicked()
+                {
+                    out.push(Command::SetListenbrainzToken(std::mem::take(&mut pages.listenbrainz_token).trim().to_owned()));
+                }
+                if p.listenbrainz_configured
+                    && ui
+                        .add(Button::new(st.remove_token).style(Style::Text).size(Size::S).id_salt("svc-lb-clear"))
+                        .clicked()
+                {
+                    pages.listenbrainz_token.clear();
+                    out.push(Command::SetListenbrainzToken(String::new()));
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+
+    // Last.fm scrobbling.
+    switch(ui, Id::ScrobbleLastfm, &mut p.scrobble_lastfm);
+    let lfm_note = if p.lastfm_session_configured {
+        Some(Note::Value(st.connected))
+    } else if p.lastfm_auth_pending {
+        Some(Note::Value(st.lfm_waiting_browser))
+    } else {
+        None
+    };
+    let has_lfm_creds = p.lastfm_configured || p.lastfm_secret_configured;
+    fn clear_lfm_creds(p: &Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
+        pages.lastfm_key.clear();
+        pages.lastfm_secret.clear();
+        if p.lastfm_session_configured || p.lastfm_auth_pending {
+            out.push(Command::LastfmLogout);
+        }
+        if p.lastfm_configured {
+            out.push(Command::SetLastfmKey(String::new()));
+        }
+        if p.lastfm_secret_configured {
+            out.push(Command::SetLastfmSecret(String::new()));
+        }
+    }
+    if p.scrobble_lastfm || p.lastfm_session_configured || p.lastfm_auth_pending {
+        row_note(ui, Id::LastfmAuth, lfm_note, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if p.lastfm_session_configured {
+                    if ui
+                        .add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("lfm-logout"))
+                        .clicked()
+                    {
+                        out.push(Command::LastfmLogout);
+                    }
+                    if has_lfm_creds
+                        && ui
+                            .add(Button::new(st.remove_keys).style(Style::Text).size(Size::S).id_salt("lfm-clear-creds"))
+                            .clicked()
+                    {
+                        clear_lfm_creds(p, pages, out);
+                    }
+                } else {
+                    let can_auth = p.lastfm_configured && p.lastfm_secret_configured;
+                    if p.lastfm_auth_pending {
+                        if ui
+                            .add(Button::new(st.lfm_confirm_signin).icon(Icon::Check).style(Style::Filled).id_salt("lfm-auth-finish"))
+                            .clicked()
+                        {
+                            out.push(Command::LastfmAuthFinish);
+                        }
+                    }
+                    let start_lbl = if p.lastfm_auth_pending { st.lfm_open_again } else { st.lfm_signin };
+                    let btn_style = if p.lastfm_auth_pending { Style::Text } else { Style::Filled };
+                    if ui
+                        .add(Button::new(start_lbl).icon(Icon::Login).style(btn_style).enabled(can_auth).id_salt("lfm-auth-start"))
+                        .clicked()
+                    {
+                        out.push(Command::LastfmAuthStart);
+                    }
+                }
+            });
+        });
+
+        if !p.lastfm_session_configured {
+            let s = Theme::get(ui.ctx()).scheme;
+            Card::outlined().id_salt("lfm-scrobble-card").show(ui, |ui| {
+                ui.set_width(ui.available_width().min(640.0));
+                ui.label(TypeRole::BodySmall.style().rich_para(st.lfm_api_hint, s.on_surface_variant));
+                ui.add_space(6.0);
+                let mut key_field = TextField::new(&mut pages.lastfm_key, st.api_key_label).password(true);
+                if p.lastfm_configured {
+                    key_field = key_field.placeholder(st.saved);
+                }
+                key_field.width(ui.available_width().min(420.0)).id_salt("svc-lfm-key").show(ui);
+                ui.add_space(6.0);
+                rows::block(ui, Id::LastfmSecret, |ui| {
+                    let mut sec_field = TextField::new(&mut pages.lastfm_secret, "Shared Secret").password(true);
+                    if p.lastfm_secret_configured {
+                        sec_field = sec_field.placeholder(st.saved);
+                    }
+                    sec_field.width(ui.available_width().min(420.0)).id_salt("svc-lfm-secret").show(ui);
+                });
+                ui.add_space(6.0);
+                let can_save = !pages.lastfm_key.trim().is_empty() || !pages.lastfm_secret.trim().is_empty();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(Button::new(i18n::common().save).style(Style::Tonal).size(Size::S).enabled(can_save).id_salt("svc-lfm-save"))
+                        .clicked()
+                    {
+                        let k = std::mem::take(&mut pages.lastfm_key).trim().to_owned();
+                        if !k.is_empty() {
+                            out.push(Command::SetLastfmKey(k));
+                        }
+                        let sec = std::mem::take(&mut pages.lastfm_secret).trim().to_owned();
+                        if !sec.is_empty() {
+                            out.push(Command::SetLastfmSecret(sec));
+                        }
+                    }
+                    if has_lfm_creds
+                        && ui
+                            .add(Button::new(st.remove_keys).style(Style::Text).size(Size::S).id_salt("svc-lfm-clear"))
+                            .clicked()
+                    {
+                        clear_lfm_creds(p, pages, out);
+                    }
+                    if ui
+                        .add(Button::new("last.fm/api").icon(Icon::OpenInNew).style(Style::Text).size(Size::S).id_salt("svc-lfm-open"))
+                        .clicked()
+                    {
+                        open_url("https://www.last.fm/api/account/create");
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
     }
 }
 
@@ -854,17 +1028,21 @@ pub(crate) fn cookies_fields(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can:
 /// them is in the ⓘ) and the YouTube Music library's songs.
 fn imports(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     let t = i18n::settings_tabs();
+    let exp = i18n::export_import();
     group(ui, t.g_import_history);
     row(ui, Id::ImportFiles, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if ui.add(Button::new(t.folder_btn).icon(Icon::Folder).style(Style::Tonal).id_salt("import-dir")).clicked() {
-                super::super::dialogs::folder(|d| d.set_title(t.import_dir_title), Command::ImportExportFiles, out);
+                super::super::dialogs::folder(|d| d.set_title(t.import_dir_title), Command::PreviewExportFiles, out);
             }
-            if ui.add(Button::new(".zip…").icon(Icon::UploadFile).style(Style::Outlined).id_salt("import-zip")).clicked() {
+            if ui.add(Button::new(exp.pick_file_btn).icon(Icon::UploadFile).style(Style::Outlined).id_salt("import-zip")).clicked() {
                 super::super::dialogs::file(
-                    |d| d.set_title(t.import_zip_title).add_filter(t.archive_filter, &["zip"]),
-                    Command::ImportExportFiles,
+                    |d| {
+                        d.set_title(exp.pick_file_title)
+                            .add_filter(exp.pick_file_filter, &["zip", "json", "csv", "html", "htm", "m3u", "m3u8"])
+                    },
+                    Command::PreviewExportFiles,
                     out,
                 );
             }

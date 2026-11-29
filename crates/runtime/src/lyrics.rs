@@ -907,6 +907,33 @@ impl Worker {
         self.embed_lyrics(track);
     }
 
+    /// Publishes already-cached/saved lyrics immediately while a local file's
+    /// embedded tags are still being read off the loop; falls back to the
+    /// loading placeholder only when no saved lyrics exist yet.
+    pub(crate) fn publish_cached_lyrics_preview(&mut self, track: TrackId, path: Option<&Path>) {
+        if let Some(tl) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track))
+            && (!tl.failed || !tl.pending.is_empty())
+        {
+            let view = tl.view(track);
+            self.publish(|s| s.lyrics = view);
+            return;
+        }
+        let genius = self.state.read().prefs.lyrics_genius;
+        let kept = if path.is_none() { self.kept_text(track) } else { None };
+        let mut tl = cached_lyrics(&self.lib, track, path, None, genius, kept.as_deref());
+        if tl.chosen().is_some() {
+            tl.show = Shown::of(&self.state.read().prefs);
+            tl.place = self.lyrics_place(track);
+            tl.clip = self.clip_audio(track).is_some();
+            tl.pending.clear();
+            let view = tl.view(track);
+            self.publish(|s| s.lyrics = view);
+        } else {
+            let loading = !self.effective_offline() || path.is_some();
+            self.publish(|s| s.lyrics = v::LyricsView { track: Some(track), loading, ..Default::default() });
+        }
+    }
+
     /// Shows the track's lyrics, starting lookups for the sources not known yet.
     pub(crate) fn load_lyrics(
         &mut self,
@@ -914,10 +941,27 @@ impl Worker {
         path: Option<PathBuf>,
         tags: Option<&nikgob_import::tags::TagSet>,
     ) {
+        let offline = self.effective_offline();
         if let Some(tl) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track))
             && (!tl.failed || !tl.pending.is_empty())
         {
-            let view = tl.view(track);
+            // If file tags just arrived after a cached entry without file lyrics,
+            // merge them into the cached entry.
+            if tags.is_some()
+                && !tl.texts.contains_key(&LyricsSource::File)
+                && let Some((synced, plain)) = path.as_deref().and_then(|p| crate::enrich::local_lyrics(p, tags))
+                && let Some(svc) = self.import.as_mut()
+                && let Some(entry) = svc.lyrics_cache.get_mut(&track)
+            {
+                entry.insert(LyricsSource::File, Text::from_lrc(synced.as_deref(), plain.as_deref()));
+            }
+            if offline
+                && let Some(svc) = self.import.as_mut()
+                && let Some(entry) = svc.lyrics_cache.get_mut(&track)
+            {
+                entry.pending.clear();
+            }
+            let view = self.import.as_ref().unwrap().lyrics_cache[&track].view(track);
             // Used again: the last to be forgotten.
             if let Some(svc) = self.import.as_mut() {
                 touch(&mut svc.lyrics_order, track);
@@ -933,15 +977,20 @@ impl Worker {
         tl.show = Shown::of(&self.state.read().prefs);
         tl.place = self.lyrics_place(track);
         tl.clip = self.clip_audio(track).is_some();
-        if let Some(svc) = self.import.as_mut() {
-            if svc.metadata().is_none() {
-                tl.pending.clear();
+        if offline {
+            tl.pending.clear();
+        } else {
+            match self.import.as_mut() {
+                Some(svc) if svc.metadata().is_some() => {}
+                _ => tl.pending.clear(),
             }
         }
         if self.import.is_some() {
             self.cache_lyrics(track, tl.clone());
         }
-        self.start_lyrics_lookups(track);
+        if !offline {
+            self.start_lyrics_lookups(track);
+        }
         let view = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).unwrap_or(&tl).view(track);
         self.publish(|s| s.lyrics = view);
         self.embed_lyrics(track);
@@ -950,6 +999,9 @@ impl Worker {
 
     /// After a check: when no text with timing fits, Genius is asked too.
     pub(crate) fn start_lyrics_lookups_again(&mut self, track: TrackId) {
+        if self.effective_offline() {
+            return;
+        }
         let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else { return };
         if tl.genius_wanted() && tl.pending.insert(LyricsSource::Genius) {
             self.start_lyrics_lookups(track);
@@ -959,6 +1011,9 @@ impl Worker {
     /// `Command::SearchLyricsAgain`: the track's lyrics are looked up online
     /// again, whatever the cache holds ([`TrackLyrics::search_again`]).
     pub(crate) fn search_lyrics_again(&mut self, track: TrackId) {
+        if self.effective_offline() {
+            return;
+        }
         let Some(svc) = self.import.as_mut() else { return };
         if svc.metadata().is_none() {
             return;
@@ -982,7 +1037,18 @@ impl Worker {
     }
 
     fn start_lyrics_lookups(&mut self, track: TrackId) {
-        let Some(row) = self.lib.get_track_row(track).ok().flatten() else { return };
+        if self.effective_offline() {
+            if let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) {
+                tl.pending.clear();
+            }
+            return;
+        }
+        let Some(row) = self.lib.get_track_row(track).ok().flatten() else {
+            if let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) {
+                tl.pending.clear();
+            }
+            return;
+        };
         let Some(svc) = self.import.as_mut() else { return };
         let Some(meta) = svc.metadata() else { return };
         let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };

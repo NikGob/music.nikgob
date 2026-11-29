@@ -383,8 +383,11 @@ impl Worker {
         let (new, unliked) = if adds.is_empty() && gone.is_empty() {
             (Vec::new(), Vec::new())
         } else {
-            self.log_err(activity_in(self.locale()).likes_err, self.lib.take_remote_likes_with(&adds, songs, &gone, now))
-                .unwrap_or_default()
+            self.log_err(
+                activity_in(self.locale()).likes_err,
+                self.lib.take_remote_likes_ordered(&adds, songs, &gone, now, first),
+            )
+            .unwrap_or_default()
         };
         if !import {
             self.wish_for_likes(&new, origin);
@@ -407,7 +410,23 @@ impl Worker {
             if partial { " (new ones)" } else { "" }
         );
         if changed > 0 {
+            // The hearts of everything shown: the player and the queue, the
+            // pages open, the home and the search results.
+            self.publish_now_playing();
             self.after_like_change(crate::Held::Tracks(None), Vec::new());
+            self.load_home();
+            self.streaming.search.forget_links();
+            self.rebuild_sections();
+            let (artist, playlist) = {
+                let s = self.state.read();
+                (s.artist.as_ref().map(|a| a.card.id), s.playlist.as_ref().map(|p| p.card.id))
+            };
+            if let Some(id) = artist {
+                self.load_artist(id);
+            }
+            if let Some(id) = playlist {
+                self.load_playlist(id);
+            }
             self.publish_wishlist();
             self.wish_tick();
         }

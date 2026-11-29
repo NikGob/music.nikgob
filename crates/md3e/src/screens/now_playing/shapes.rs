@@ -412,7 +412,7 @@ impl CoverTurn {
 
 /// The angle the cover outline is turned by ([`CoverTurn`]); `toward`:
 /// the morph heads to the shape.
-pub(super) fn cover_angle(ui: &Ui, id: egui::Id, shape: Option<MaterialShape>, spin: f32, morph: f32, toward: bool) -> f32 {
+pub(crate) fn cover_angle(ui: &Ui, id: egui::Id, shape: Option<MaterialShape>, spin: f32, morph: f32, toward: bool) -> f32 {
     let ctx = ui.ctx();
     let mut turn: CoverTurn = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
     // The spin comes in only once the shape is reached, gently.
@@ -433,7 +433,7 @@ pub(super) fn cover_angle(ui: &Ui, id: egui::Id, shape: Option<MaterialShape>, s
 /// just shows the new shape, and a pause drops a swap under way, so a
 /// resume never jumps back to a half-way blend. Remembers the last shape
 /// shown, so call it every frame.
-pub(super) fn shape_swap(
+pub(crate) fn shape_swap(
     ctx: &egui::Context,
     stage: &Stage,
     shape: Option<MaterialShape>,
@@ -461,7 +461,7 @@ pub(super) fn shape_swap(
 
 /// The double click gesture: another outline for the cover. The random
 /// mode draws a new one; a fixed shape steps to the next one in the range.
-pub(super) fn change_shape(ctx: &egui::Context, prefs: &nikgob_view::Prefs, out: &mut Vec<Command>) {
+pub(crate) fn change_shape(ctx: &egui::Context, prefs: &nikgob_view::Prefs, out: &mut Vec<Command>) {
     if prefs.cover_shape == CoverShape::Random {
         reroll_shape(ctx);
         return;

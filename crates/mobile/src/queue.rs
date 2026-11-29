@@ -4,45 +4,111 @@
 //! плейлист» and «Очистить»; the song playing first, then what comes, each
 //! with its handle to move it and a swipe to the left to take it out.
 
+use std::collections::HashMap;
+use std::time::Duration;
+
 use egui::{Area, Context, Id, Order, Rect, Sense, Stroke, pos2, vec2};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{IconButton, TextInputDialog, TextInputResult, anim};
+use nikgob_md3e::components::{IconButton, Style, TextInputDialog, TextInputResult, anim};
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{Command, Route, TrackRow, ViewState};
 
 use nikgob_core::i18n::{common, mobile};
 
-use crate::gesture::Sprung;
+use crate::gesture::{self, Sprung};
 use crate::rows::{self, Look, ROW_H};
 use crate::text;
+use nikgob_motion::{Animated, Spring};
 
 /// The sheet's heights, as parts of the screen.
 const LOW: f32 = 0.62;
 const HIGH: f32 = 0.92;
 const HANDLE_H: f32 = 28.0;
-const HEAD_H: f32 = 48.0;
+const HEAD_H: f32 = 60.0;
+/// Edge zone (dp) inside the queue list where dragging triggers gentle auto-scroll.
+const AUTO_SCROLL_ZONE: f32 = 48.0;
+/// Max edge auto-scroll speed (dp/s).
+const AUTO_SCROLL_SPEED: f32 = 360.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Reorder {
     entry: u64,
     from: usize,
-    /// The pointer's height on screen.
+    is_current: bool,
+    /// Pointer offset from the grabbed row's vertical center so the card never jumps on pickup.
+    grab_offset_y: f32,
+    /// Current pointer y in screen coordinates.
     y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDrop {
+    from: usize,
+    to: usize,
+    at: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SheetDrag {
+    origin: egui::Pos2,
+    from: f32,
+    in_header: bool,
+    active: bool,
+    last_y: f32,
+    last_at: f64,
+    vel_y: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ExternalDrag {
+    Moving(f32),
+    Released { dy: f32, vel_y: f32, open: bool },
 }
 
 pub struct QueueSheet {
     height: Sprung,
     open: bool,
-    drag_from: Option<f32>,
+    sheet_drag: Option<SheetDrag>,
+    external_drag: Option<ExternalDrag>,
+    last_screen_h: f32,
+    last_now: f64,
+    last_spring: Spring,
+    scroll_y: f32,
+    auto_scroll_target: Option<f32>,
+    /// A fresh open still owes the list the offset that puts the current
+    /// track at the top of its viewport: the played history sits above it.
+    focus_current: bool,
     reorder: Option<Reorder>,
+    pending_drop: Option<PendingDrop>,
+    shifts: HashMap<u64, Sprung>,
+    prev_y: HashMap<u64, f32>,
+    last_order: Vec<u64>,
     naming: bool,
     name: String,
 }
 
 impl Default for QueueSheet {
     fn default() -> Self {
-        Self { height: Sprung::at(0.0), open: false, drag_from: None, reorder: None, naming: false, name: String::new() }
+        Self {
+            height: Sprung::at(0.0),
+            open: false,
+            sheet_drag: None,
+            external_drag: None,
+            last_screen_h: 800.0,
+            last_now: 0.0,
+            last_spring: Spring::new(0.85, 380.0),
+            scroll_y: 0.0,
+            auto_scroll_target: None,
+            focus_current: false,
+            reorder: None,
+            pending_drop: None,
+            shifts: HashMap::new(),
+            prev_y: HashMap::new(),
+            last_order: Vec::new(),
+            naming: false,
+            name: String::new(),
+        }
     }
 }
 
@@ -52,7 +118,7 @@ impl Default for QueueSheet {
 /// still at ([`AT_STOP`]: one pulled a little off its stop and flung goes
 /// on, not back to where it was); else the nearest.
 pub fn stop_for(at: f32, v: f32) -> f32 {
-    const FLING: f32 = 0.9;
+    const FLING: f32 = 0.45;
     let stops = [0.0, LOW, HIGH];
     if v > FLING {
         stops.into_iter().find(|s| *s > at + AT_STOP).unwrap_or(HIGH)
@@ -75,6 +141,13 @@ pub fn drop_index(y: f32, top: f32, n: usize) -> usize {
     (((y - top) / ROW_H).floor().max(0.0) as usize).min(n - 1)
 }
 
+struct QueueItem<'a> {
+    entry: Option<u64>,
+    key: u64,
+    track: &'a TrackRow,
+    is_current: bool,
+}
+
 impl QueueSheet {
     pub fn is_open(&self) -> bool {
         self.open || self.naming
@@ -82,16 +155,62 @@ impl QueueSheet {
 
     pub fn open(&mut self, ctx: &Context) {
         self.open = true;
+        self.external_drag = None;
         let now = anim::now(ctx);
         let spring = Theme::get(ctx).motion.default_spatial;
         self.height.go(LOW, spring, now);
+        self.focus_current = true;
     }
 
     pub fn close(&mut self, ctx: &Context) {
         let now = anim::now(ctx);
         let spring = Theme::get(ctx).motion.default_spatial;
         self.height.go(0.0, spring, now);
+        // Off at once, like TrackMenu: an arriving Back press must ask the
+        // sheet, not spend itself on one already going. The height keeps
+        // settling in the background; the sheet still paints while it does.
+        self.open = false;
         self.naming = false;
+        self.sheet_drag = None;
+        self.external_drag = None;
+        self.reorder = None;
+        self.pending_drop = None;
+        self.auto_scroll_target = None;
+        self.shifts.clear();
+        self.prev_y.clear();
+        self.last_order.clear();
+    }
+
+    /// Interactively raises the Queue sheet from the bottom of the screen as
+    /// the user swipes up on Now Playing (`dy` in dp, negative upward).
+    pub fn external_drag_move(&mut self, dy: f32) {
+        let was_moving = matches!(self.external_drag, Some(ExternalDrag::Moving(_)));
+        if !was_moving && !self.open {
+            self.focus_current = true;
+        }
+        self.open = true;
+        self.sheet_drag = None;
+        self.external_drag = Some(ExternalDrag::Moving(dy));
+        let h = (-dy / self.last_screen_h.max(1.0)).clamp(0.0, HIGH + 0.04);
+        self.height.hold(h, self.last_now);
+    }
+
+    /// Finishes an interactive upward drag from Now Playing, springing open if
+    /// pulled past the threshold or flung upward, otherwise snapping closed.
+    pub fn external_drag_end(&mut self, dy: f32, vel_y: f32) {
+        let should_open = dy < -56.0 || vel_y < -gesture::FLING;
+        let screen_h = self.last_screen_h.max(1.0);
+        let at = (-dy / screen_h).clamp(0.0, HIGH + 0.04);
+        let v = -vel_y / screen_h;
+        let dst = if should_open {
+            if at > (LOW + HIGH) * 0.5 { HIGH } else { LOW }
+        } else {
+            0.0
+        };
+        self.open = should_open;
+        self.sheet_drag = None;
+        self.height.release(at, v, dst, self.last_spring, self.last_now);
+        self.external_drag = Some(ExternalDrag::Released { dy, vel_y, open: should_open });
     }
 
     /// Draws the sheet; a long press on a row asks for its menu.
@@ -115,87 +234,266 @@ impl QueueSheet {
         let now = anim::now(ctx);
         let theme = Theme::get(ctx);
         let s = theme.scheme;
+        let screen = ctx.content_rect();
+        let screen_h = screen.height().max(1.0);
+        self.last_now = now;
+        self.last_screen_h = screen_h;
+        self.last_spring = theme.motion.default_spatial;
+        let ext_moving = match self.external_drag {
+            Some(ExternalDrag::Moving(dy)) => {
+                self.height.hold((-dy / screen_h).clamp(0.0, HIGH + 0.04), now);
+                ctx.request_repaint();
+                true
+            }
+            Some(ExternalDrag::Released { dy, vel_y, open }) => {
+                self.external_drag = None;
+                let at = (-dy / screen_h).clamp(0.0, HIGH + 0.04);
+                let v = -vel_y / screen_h;
+                let dst = if open {
+                    if at > (LOW + HIGH) * 0.5 { HIGH } else { LOW }
+                } else {
+                    0.0
+                };
+                self.height.release(at, v, dst, theme.motion.default_spatial, now);
+                ctx.request_repaint();
+                false
+            }
+            None => false,
+        };
         let k = self.height.value(now).max(0.0);
         if !self.height.settled(now) {
             ctx.request_repaint();
         }
-        if self.height.target() == 0.0 && self.height.settled(now) {
+        if self.height.target() == 0.0 && self.height.settled(now) && !ext_moving {
             self.open = false;
             self.reorder = None;
+            self.pending_drop = None;
+            self.auto_scroll_target = None;
+            self.shifts.clear();
+            self.prev_y.clear();
+            self.last_order.clear();
             return None;
         }
-        let screen = ctx.content_rect();
+        if k <= 0.0005 && ext_moving {
+            return None;
+        }
         let h = screen.height() * k;
         let rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), pos2(screen.right(), screen.bottom() + 40.0));
         let mut menu = None;
         let mut close = false;
         let shown = (k / LOW).clamp(0.0, 1.0);
-        Area::new(Id::new("phone-queue-scrim")).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
+        let scrim_id = Id::new("phone-queue-scrim");
+        let sheet_id = Id::new("phone-queue");
+        if !self.naming {
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, scrim_id));
+            ctx.move_to_top(egui::LayerId::new(Order::Foreground, sheet_id));
+        }
+        Area::new(scrim_id).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
             ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.32 * 255.0 * shown) as u8));
             if ui.interact(screen, Id::new("phone-queue-scrim-tap"), Sense::click()).clicked() {
                 close = true;
             }
         });
-        Area::new(Id::new("phone-queue")).order(Order::Foreground).fixed_pos(rect.min).fade_in(false).constrain(false).show(ctx, |ui| {
+        Area::new(sheet_id).order(Order::Foreground).fixed_pos(rect.min).fade_in(false).constrain(false).show(ctx, |ui| {
             let radii = Radii::top(28.0);
             paint::shadow(ui.painter(), rect, radii, Elevation::Level1);
             paint::container(ui.painter(), rect, radii, s.surface_container_low, Stroke::NONE);
             ui.interact(rect, Id::new("phone-queue-bg"), Sense::click());
-            // The handle drags the sheet.
             let strip = Rect::from_min_size(rect.min, vec2(rect.width(), HANDLE_H));
-            let grab = ui.interact(strip, Id::new("phone-queue-grab"), Sense::drag());
+            let head = Rect::from_min_size(pos2(rect.left() + 16.0, strip.bottom()), vec2(rect.width() - 24.0, HEAD_H));
+
+            // Allow dragging the sheet by its handle/header (up or down),
+            // expanding from anywhere on the list body while below full height,
+            // or pulling down directly on the song list when scrolled to the top.
+            let can_expand = k < HIGH - 0.02;
+            let (pressed, down, press_origin, pos, latest, pvy) = ctx.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.press_origin(),
+                    i.pointer.interact_pos(),
+                    i.pointer.latest_pos(),
+                    i.pointer.velocity().y,
+                )
+            });
+            if !ext_moving && pressed && self.reorder.is_none()
+                && let Some(origin) = press_origin
+                && rect.contains(origin)
+            {
+                let in_header = origin.y < head.bottom();
+                let on_head_buttons = in_header && origin.y >= strip.bottom() && origin.x >= head.right() - 140.0;
+                let on_reorder_handle = !in_header && origin.x >= rect.right() - 54.0;
+                if !on_head_buttons && !on_reorder_handle && (in_header || can_expand || self.scroll_y <= 1.0) {
+                    self.sheet_drag = Some(SheetDrag {
+                        origin,
+                        from: k,
+                        in_header,
+                        active: false,
+                        last_y: 0.0,
+                        last_at: now,
+                        vel_y: 0.0,
+                    });
+                }
+            }
+            let mut ended_sheet_drag = false;
+            if let Some(mut d) = self.sheet_drag {
+                if self.reorder.is_some() || nikgob_md3e::is_horizontal_drag(ctx) {
+                    self.sheet_drag = None;
+                } else {
+                    let delta = pos.or(latest).map_or(vec2(0.0, d.last_y), |p| p - d.origin);
+                    let mut cancelled = false;
+                    if !d.active {
+                        if d.in_header && delta.y.abs() > 6.0 && delta.y.abs() >= delta.x.abs() * 0.85 {
+                            d.active = true;
+                        } else if !d.in_header && can_expand && delta.y < -6.0 && delta.y.abs() > delta.x.abs() * 1.1 {
+                            d.active = true;
+                        } else if !d.in_header && self.scroll_y <= 1.0 && delta.y > 6.0 && delta.y > delta.x.abs() * 1.1 {
+                            d.active = true;
+                        } else if !d.in_header && self.scroll_y > 1.0 && delta.y > 6.0 && delta.y > delta.x.abs() * 1.1 {
+                            // The list body is scrolled: a downward swipe
+                            // scrolls the list back up instead of holding
+                            // both the sheet and its list still.
+                            cancelled = true;
+                        } else if !d.in_header && (delta.y < -6.0 || delta.x.abs() > 8.0) {
+                            cancelled = true;
+                        }
+                    }
+                    if d.active && !cancelled {
+                        let dt = (now - d.last_at) as f32;
+                        if dt > 1e-4 && (delta.y - d.last_y).abs() > 1e-4 {
+                            let v = (delta.y - d.last_y) / dt;
+                            d.vel_y = if dt > 0.08 { v } else { d.vel_y * 0.45 + v * 0.55 };
+                            d.last_y = delta.y;
+                            d.last_at = now;
+                        }
+                        self.height.hold((d.from - delta.y / screen.height().max(1.0)).clamp(0.0, HIGH + 0.04), now);
+                        ctx.request_repaint();
+                    }
+                    if down && !cancelled {
+                        self.sheet_drag = Some(d);
+                    } else {
+                        self.sheet_drag = None;
+                        if d.active && !cancelled {
+                            ended_sheet_drag = true;
+                            let vy = if now - d.last_at <= 0.12 && d.vel_y.abs() > pvy.abs() { d.vel_y } else { pvy };
+                            let v = -vy / screen.height().max(1.0);
+                            let at = self.height.value(now);
+                            self.height.release(at, v, stop_for(at, v), theme.motion.default_spatial, now);
+                        }
+                    }
+                }
+            }
+            let dragging_sheet = self.sheet_drag.is_some_and(|d| d.active);
+            let suppress_clicks = dragging_sheet || ended_sheet_drag;
+
             paint::container(
                 ui.painter(),
                 Rect::from_center_size(pos2(strip.center().x, strip.top() + 14.0), vec2(32.0, 4.0)),
                 Radii::all(2.0),
-                s.on_surface_variant.gamma_multiply(if grab.dragged() { 1.0 } else { 0.4 }),
+                s.on_surface_variant.gamma_multiply(if dragging_sheet { 1.0 } else { 0.4 }),
                 Stroke::NONE,
             );
-            if grab.drag_started() {
-                self.drag_from = Some(k);
-            }
-            if grab.dragged()
-                && let (Some(from), Some(d)) = (self.drag_from, grab.total_drag_delta())
-            {
-                self.height.hold((from - d.y / screen.height()).clamp(0.0, 1.0), now);
-            }
-            if grab.drag_stopped() {
-                self.drag_from = None;
-                let v = -ctx.input(|i| i.pointer.velocity().y) / screen.height().max(1.0);
-                let at = self.height.value(now);
-                self.height.release(at, v, stop_for(at, v), theme.motion.default_spatial, now);
-            }
-            // The head.
-            let head = Rect::from_min_size(pos2(rect.left() + 16.0, strip.bottom()), vec2(rect.width() - 24.0, HEAD_H));
+            // The head: context title, track count & total duration, and Shuffle / Save / Clear actions.
             let title = state.queue.radio.as_ref().map_or_else(|| state.player.cached_context().0, |r| r.header_text.as_str());
-            let clear = Rect::from_min_size(pos2(head.right() - 48.0, head.top()), vec2(48.0, 48.0));
-            let save = clear.translate(vec2(-48.0, 0.0));
-            let style = TypeRole::TitleMedium.style();
-            text::paint_line(ui, pos2(head.left(), head.center().y - style.line_height * 0.5), title, style, s.on_surface, save.left() - head.left() - 8.0);
+            let mut total_count: u64 = 0;
+            let mut total_dur = Duration::ZERO;
+            for tr in state
+                .queue
+                .prev
+                .iter()
+                .map(|e| &e.track)
+                .chain(state.queue.current.iter())
+                .chain(state.queue.next.iter().map(|e| &e.track))
+            {
+                total_count += 1;
+                if let Some(d) = tr.duration {
+                    total_dur += d;
+                }
+            }
+            let loc = state.prefs.resolved_locale();
+            let sub = if total_count == 0 {
+                String::new()
+            } else if total_dur >= Duration::from_secs(60) {
+                format!("{} • {}", text::tracks_in(loc, total_count), text::total_in(loc, total_dur))
+            } else if !total_dur.is_zero() {
+                format!("{} • {}", text::tracks_in(loc, total_count), text::duration(total_dur))
+            } else {
+                text::tracks_in(loc, total_count)
+            };
+            let btn_w = 44.0;
+            let btn_y = head.center().y - btn_w * 0.5;
+            let clear = Rect::from_min_size(pos2(head.right() - btn_w, btn_y), vec2(btn_w, btn_w));
+            let save = clear.translate(vec2(-btn_w, 0.0));
+            let shuffle = save.translate(vec2(-btn_w, 0.0));
+            let title_style = TypeRole::TitleMedium.emphasized();
+            let sub_style = TypeRole::BodySmall.style();
+            let text_w = (shuffle.left() - head.left() - 8.0).max(24.0);
+            if sub.is_empty() {
+                text::paint_line(ui, pos2(head.left(), head.center().y - title_style.line_height * 0.5), title, title_style, s.on_surface, text_w);
+            } else {
+                let block_h = title_style.line_height + 2.0 + sub_style.line_height;
+                let ty = head.center().y - block_h * 0.5;
+                text::paint_line(ui, pos2(head.left(), ty), title, title_style, s.on_surface, text_w);
+                text::paint_line(ui, pos2(head.left(), ty + title_style.line_height + 2.0), &sub, sub_style, s.on_surface_variant, text_w);
+            }
+            let shuffle_btn = IconButton::new(Icon::Shuffle)
+                .style(if state.player.shuffle { Style::Filled } else { Style::Standard })
+                .selected(state.player.shuffle)
+                .id_salt("phone-queue-shuffle");
+            if crate::parts::put(ui, shuffle, shuffle_btn).clicked() && !suppress_clicks {
+                out.push(Command::ToggleShuffle);
+            }
             let has_next = !state.queue.next.is_empty();
-            if crate::parts::put(ui, save, IconButton::new(Icon::PlaylistAdd).enabled(state.queue.current.is_some()).id_salt("phone-queue-save")).clicked() {
+            if crate::parts::put(ui, save, IconButton::new(Icon::PlaylistAdd).enabled(state.queue.current.is_some()).id_salt("phone-queue-save")).clicked() && !suppress_clicks {
                 self.name.clear();
                 self.naming = true;
             }
-            if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked() {
+            if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked() && !suppress_clicks {
                 out.push(Command::ClearQueue);
             }
             let list = Rect::from_min_max(pos2(rect.left(), head.bottom()), pos2(rect.right(), screen.bottom()));
+            // A fresh open with played history above the current track
+            // starts with the current row cleanly at the viewport's top.
+            if self.focus_current {
+                self.focus_current = false;
+                let above = state.queue.prev.len() as f32 * ROW_H;
+                if above > 0.5 {
+                    self.auto_scroll_target = Some(above);
+                }
+            }
             let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
             lui.set_clip_rect(list);
-            crate::scroll("phone-queue-list", false).show(&mut lui, |ui| {
-                if let Some(t) = &state.queue.current {
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-                    let look = Look { swipe_next: false, ..Look::list(t, state) };
-                    let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r));
-                    let o = rows::track(&mut cui, r, Id::new("phone-queue-current"), t, look, state);
-                    if o.menu {
-                        menu = Some((t.clone(), Route::Home));
-                    }
+            let lock_list_for_expand = can_expand && self.sheet_drag.is_some();
+            let on_handle_col = (pressed || down)
+                && press_origin.is_some_and(|p| p.y >= head.bottom() && p.x >= rect.right() - 56.0);
+            let drag = !dragging_sheet && !lock_list_for_expand && !on_handle_col && self.reorder.is_none() && !nikgob_md3e::is_horizontal_drag(ctx);
+            let mut scroll_area = crate::scroll_drag(&lui, "phone-queue-list", false, drag);
+            let forced = self.auto_scroll_target.take();
+            if let Some(y) = forced {
+                scroll_area = scroll_area.vertical_scroll_offset(y);
+            }
+            let so = scroll_area.show(&mut lui, |ui| {
+                let row_menu = self.queue_rows(ui, list, state, out, suppress_clicks);
+                if !suppress_clicks {
+                    menu = menu.take().or(row_menu);
                 }
-                menu = menu.take().or(self.next_rows(ui, state, out));
                 ui.add_space(24.0);
             });
+            // While a press on the list body is still watching for the axis
+            // it commits to, the list is pinned to where it was pressed;
+            // sub-threshold jitter belongs to that pin, not to scroll_y,
+            // which decides whether the body pulls the sheet down.
+            let pin_watching = self.sheet_drag.is_some_and(|d| !d.active)
+                && nikgob_md3e::drag_axis(ctx) == nikgob_md3e::DragAxis::Undecided;
+            if !pin_watching {
+                self.scroll_y = so.state.offset.y;
+            }
+            // Edge auto-scroll moves the list under the axis lock's feet:
+            // keep its anchor with the real offset, or releasing the handle
+            // teleports the list back to where the drag was pinned.
+            if forced.is_some() || self.reorder.is_some() {
+                nikgob_md3e::sync_scroll_lock_anchor(&lui, "phone-queue-list", so.state.offset.y);
+            }
         });
         if close {
             self.close(ctx);
@@ -203,96 +501,334 @@ impl QueueSheet {
         menu
     }
 
-    /// The rows of what comes, movable by their handles.
-    fn next_rows(&mut self, ui: &mut egui::Ui, state: &ViewState, out: &mut Vec<Command>) -> Option<(TrackRow, Route)> {
+    /// The whole queue (history, current track, upcoming), all reorderable via
+    /// their drag handles with spring-smoothed sibling displacement, FLIP drop
+    /// settle, and gentle edge auto-scroll.
+    fn queue_rows(&mut self, ui: &mut egui::Ui, viewport: Rect, state: &ViewState, out: &mut Vec<Command>, suppress_clicks: bool) -> Option<(TrackRow, Route)> {
         let ctx = ui.ctx().clone();
+        let now = anim::now(&ctx);
         let theme = Theme::get(&ctx);
-        let next = &state.queue.next;
-        let n = next.len();
+        let s = theme.scheme;
+        let spring = theme.motion.default_spatial;
+
+        let mut items: Vec<QueueItem<'_>> = Vec::with_capacity(
+            state.queue.prev.len() + usize::from(state.queue.current.is_some()) + state.queue.next.len(),
+        );
+        // The whole queue in its played order — the history, the current
+        // track, then what is to come — so tracks the playhead passed
+        // stay on the sheet: a drag that pulls the current track down can
+        // pass them, and any row moves cleanly across the whole queue.
+        for e in &state.queue.prev {
+            items.push(QueueItem {
+                entry: Some(e.entry),
+                key: e.entry,
+                track: &e.track,
+                is_current: false,
+            });
+        }
+        if let Some(t) = &state.queue.current {
+            items.push(QueueItem {
+                entry: state.queue.current_entry,
+                key: state.queue.current_entry.unwrap_or(0),
+                track: t,
+                is_current: true,
+            });
+        }
+        for e in &state.queue.next {
+            items.push(QueueItem {
+                entry: Some(e.entry),
+                key: e.entry,
+                track: &e.track,
+                is_current: false,
+            });
+        }
+
+        let n = items.len();
         let width = ui.available_width();
         let (area, _) = ui.allocate_exact_size(vec2(width, n as f32 * ROW_H), Sense::hover());
-        // A row moved by its handle stays under the finger; those between
-        // its place and where it would land make room for it.
-        let target = self.reorder.map(|r| drop_index(r.y, area.top(), n));
+        if n == 0 {
+            self.reorder = None;
+            self.pending_drop = None;
+            self.last_order.clear();
+            return None;
+        }
+
+        // Detect queue order updates (including after drop) and launch FLIP
+        // settle springs from each row's last painted y so rows glide smoothly
+        // into their new slots without a jump or double-bounce.
+        let order: Vec<u64> = items.iter().map(|it| it.key).collect();
+        if !self.last_order.is_empty() && order != self.last_order {
+            self.pending_drop = None;
+            if self.reorder.is_none() {
+                for (i, it) in items.iter().enumerate() {
+                    let new_y = i as f32 * ROW_H;
+                    if let Some(&old_y) = self.prev_y.get(&it.key) {
+                        let delta = old_y - new_y;
+                        if delta.abs() > 1.0 && !theme.reduced_motion {
+                            let mut sp = Sprung::at(delta);
+                            sp.go(0.0, spring, now);
+                            self.shifts.insert(it.key, sp);
+                        } else {
+                            self.shifts.remove(&it.key);
+                        }
+                    }
+                }
+            }
+        }
+        self.last_order = order;
+
+        // Expire stale pending drop if runtime did not change the order.
+        if let Some(pd) = self.pending_drop
+            && now - pd.at > 0.25
+        {
+            self.pending_drop = None;
+        }
+
+        // Keep active reorder index aligned with its entry id.
+        if let Some(r) = self.reorder.as_mut() {
+            if let Some(pos) = items.iter().position(|it| it.entry == Some(r.entry)) {
+                r.from = pos;
+                r.is_current = items[pos].is_current;
+            } else {
+                self.reorder = None;
+            }
+        }
+
+        // The slot a dragged row lands in: the row under the finger, over
+        // the whole queue, so the current track drags down past «Далее»
+        // and any row moves back up above the played history.
+        let target_for = |r: Reorder| -> usize { drop_index(r.y - r.grab_offset_y, area.top(), n) };
+        let active_target = self.reorder.map(target_for);
+
+        // Edge auto-scroll while dragging near the top/bottom of the queue viewport.
+        if let Some(r) = self.reorder {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+            let max_scroll = (area.height() + 24.0 - viewport.height()).max(0.0);
+            let top_dist = r.y - viewport.top();
+            let bot_dist = viewport.bottom() - r.y;
+            let mut scroll_delta = 0.0;
+            if top_dist < AUTO_SCROLL_ZONE && self.scroll_y > 0.5 {
+                let k = (1.0 - (top_dist / AUTO_SCROLL_ZONE).clamp(0.0, 1.0)).powi(2);
+                scroll_delta = -AUTO_SCROLL_SPEED * k * dt;
+            } else if bot_dist < AUTO_SCROLL_ZONE && self.scroll_y < max_scroll - 0.5 {
+                let k = (1.0 - (bot_dist / AUTO_SCROLL_ZONE).clamp(0.0, 1.0)).powi(2);
+                scroll_delta = AUTO_SCROLL_SPEED * k * dt;
+            }
+            if scroll_delta.abs() > 0.01 {
+                self.auto_scroll_target = Some((self.scroll_y + scroll_delta).clamp(0.0, max_scroll));
+                ctx.request_repaint();
+            }
+        }
+
+        // Paint subtle recessed drop-target highlight behind the moving rows.
+        if let (Some(r), Some(j)) = (self.reorder, active_target) {
+            let slot_rect = Rect::from_min_size(pos2(area.left(), area.top() + j as f32 * ROW_H), vec2(width, ROW_H))
+                .shrink2(vec2(rows::CURRENT_INSET, 3.0));
+            let accent = if j != r.from { 0.10 } else { 0.05 };
+            paint::container(
+                ui.painter(),
+                slot_rect,
+                Radii::all(rows::CURRENT_R),
+                s.primary.gamma_multiply(accent),
+                Stroke::NONE,
+            );
+        }
+
         let range = rows::in_sight(ui.clip_rect(), area.top(), ROW_H, n);
+        let first = range.start.saturating_sub(1);
+        let last = (range.end + 1).min(n);
         let mut menu = None;
         let mut started: Option<Reorder> = None;
         let mut moving: Option<f32> = None;
         let mut dropped = false;
-        let mut lifted: Option<usize> = None;
-        let first = range.start.saturating_sub(1);
-        let last = (range.end + 1).min(n);
+        let mut any_animating = false;
+        let can_reorder = n > 1;
+        // The dragged row floats wherever the pointer carries it, clamped
+        // into the sheet's list: it may or may not be among the rows in
+        // sight (edge auto-scroll can scroll it far out of the viewport),
+        // so it never depends on the sight range to be painted, moved,
+        // or let go of.
+        let lifted = self.reorder.filter(|r| r.from < n).map(|r| r.from);
+
         for i in first..last {
-            let e = &next[i];
-            let shift = match (self.reorder, target) {
-                (Some(r), Some(j)) if r.from < j && i > r.from && i <= j => -ROW_H,
-                (Some(r), Some(j)) if j < r.from && i >= j && i < r.from => ROW_H,
-                _ => 0.0,
-            };
-            if self.reorder.is_some_and(|r| r.from == i) {
-                lifted = Some(i);
+            let it = &items[i];
+            if lifted == Some(i) {
                 continue;
             }
-            let shift = anim::f32(&ctx, Id::new(("phone-queue-shift", e.entry)), shift, theme.motion.fast_spatial);
-            let r = Rect::from_min_size(pos2(area.left(), area.top() + i as f32 * ROW_H + shift), vec2(width, ROW_H));
-            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("phone-queue-row", e.entry)));
-            let look = Look { swipe_next: false, swipe_remove: true, more: false, handle: true, ..Look::list(&e.track, state) };
-            let o = rows::track(&mut cui, r, Id::new(("phone-queue-row", e.entry)), &e.track, look, state);
-            if o.tap {
-                out.push(Command::PlayQueueEntry(e.entry));
-            }
-            if o.remove {
-                out.push(Command::RemoveFromQueue(e.entry));
-            }
-            if o.menu {
-                menu = Some((e.track.clone(), Route::Home));
+            let target_shift = if let (Some(r), Some(j)) = (self.reorder, active_target) {
+                if r.from < j && i > r.from && i <= j {
+                    -ROW_H
+                } else if j < r.from && i >= j && i < r.from {
+                    ROW_H
+                } else {
+                    0.0
+                }
+            } else if let Some(pd) = self.pending_drop {
+                if pd.from == i {
+                    (pd.to as f32 - pd.from as f32) * ROW_H
+                } else if pd.from < pd.to && i > pd.from && i <= pd.to {
+                    -ROW_H
+                } else if pd.to < pd.from && i >= pd.to && i < pd.from {
+                    ROW_H
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let shift = if theme.reduced_motion {
+                self.shifts.remove(&it.key);
+                target_shift
+            } else if let Some(entry_shift) = self.shifts.get_mut(&it.key) {
+                entry_shift.go(target_shift, spring, now);
+                let val = entry_shift.value(now);
+                let settled = entry_shift.settled(now);
+                if !settled {
+                    any_animating = true;
+                } else if target_shift == 0.0 {
+                    self.shifts.remove(&it.key);
+                }
+                val
+            } else if target_shift == 0.0 {
+                // At rest rows leave the spring map alone: an idle sheet
+                // must not churn a HashMap entry per row per frame.
+                0.0
+            } else {
+                let mut sp = Sprung::at(0.0);
+                sp.go(target_shift, spring, now);
+                let val = sp.value(now);
+                self.shifts.insert(it.key, sp);
+                any_animating = true;
+                val
+            };
+
+            let y_rel = i as f32 * ROW_H + shift;
+            self.prev_y.insert(it.key, y_rel);
+            let r = Rect::from_min_size(pos2(area.left(), area.top() + y_rel), vec2(width, ROW_H));
+            let row_id = Id::new(("phone-queue-row", it.key));
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(("phone-queue-row", it.key)));
+            let handle = can_reorder && it.entry.is_some();
+            let look = Look {
+                swipe_next: false,
+                swipe_remove: !it.is_current,
+                more: false,
+                handle,
+                ..Look::list(it.track, state)
+            };
+            let o = rows::track(&mut cui, r, row_id, it.track, look, state);
+            if !suppress_clicks {
+                if o.tap && !it.is_current
+                    && let Some(entry) = it.entry
+                {
+                    out.push(Command::PlayQueueEntry(entry));
+                }
+                if o.remove && !it.is_current
+                    && let Some(entry) = it.entry
+                {
+                    out.push(Command::RemoveFromQueue(entry));
+                }
+                if o.menu {
+                    menu = Some((it.track.clone(), Route::Home));
+                }
             }
             if let Some(h) = o.handle
-                && h.drag_started()
+                && (h.drag_started() || (self.reorder.is_none() && h.dragged()))
+                && let Some(entry) = it.entry
             {
-                let y = ctx.input(|i| i.pointer.interact_pos()).map_or(r.center().y, |p| p.y);
-                started = Some(Reorder { entry: e.entry, from: i, y });
+                let py = ctx.input(|inp| inp.pointer.interact_pos().or(inp.pointer.latest_pos())).map_or(r.center().y, |p| p.y);
+                started = Some(Reorder {
+                    entry,
+                    from: i,
+                    is_current: it.is_current,
+                    grab_offset_y: (py - r.center().y).clamp(-ROW_H * 0.45, ROW_H * 0.45),
+                    y: py,
+                });
             }
         }
-        // The lifted row, over the others.
+
+        // The lifted row, painted last so it floats cleanly above all
+        // siblings — always, whether or not it is among the rows in sight.
         if let (Some(i), Some(r)) = (lifted, self.reorder) {
-            let e = &next[i];
-            let y = r.y.clamp(area.top(), area.bottom().max(area.top() + ROW_H)) - ROW_H * 0.5;
-            let rect = Rect::from_min_size(pos2(area.left(), y), vec2(width, ROW_H));
-            let s = theme.scheme;
-            let plate = rect.shrink2(vec2(rows::CURRENT_INSET, 0.0));
-            paint::shadow(ui.painter(), plate, Radii::all(rows::CURRENT_R), Elevation::Level2);
-            paint::container(ui.painter(), plate, Radii::all(rows::CURRENT_R), s.surface_container, Stroke::NONE);
-            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("phone-queue-row", e.entry)));
-            let look = Look { swipe_next: false, swipe_remove: false, more: false, handle: true, ..Look::list(&e.track, state) };
-            let o = rows::track(&mut cui, rect, Id::new(("phone-queue-row", e.entry)), &e.track, look, state);
+            let it = &items[i];
+            let min_top = area.top();
+            let max_top = (area.bottom() - ROW_H).max(min_top);
+            let top_y = (r.y - r.grab_offset_y - ROW_H * 0.5).clamp(min_top, max_top);
+            self.prev_y.insert(it.key, top_y - area.top());
+            let lift = anim::fraction(&ctx, Id::new(("phone-queue-lift", it.key)), 1.0, theme.motion.fast_spatial);
+            let rect = Rect::from_min_size(pos2(area.left(), top_y), vec2(width, ROW_H));
+            let inset_x = (rows::CURRENT_INSET * (1.0 - 0.35 * lift)).max(4.0);
+            let plate = rect.shrink2(vec2(inset_x, -1.5 * lift));
+            let radii = Radii::all(rows::CURRENT_R + 4.0 * lift);
+            paint::shadow(ui.painter(), plate, radii, Elevation::Level3);
+            paint::container(
+                ui.painter(),
+                plate,
+                radii,
+                s.surface_container_high,
+                Stroke::NONE,
+            );
+            let row_id = Id::new(("phone-queue-row", it.key));
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("phone-queue-row", it.key)));
+            let look = Look { swipe_next: false, swipe_remove: false, more: false, handle: true, ..Look::list(it.track, state) };
+            let o = rows::track(&mut cui, rect, row_id, it.track, look, state);
             if let Some(h) = o.handle {
-                if h.dragged() {
-                    moving = ctx.input(|i| i.pointer.interact_pos()).map(|p| p.y);
+                if h.dragged() || h.drag_stopped() {
+                    moving = ctx.input(|inp| inp.pointer.interact_pos().or(inp.pointer.latest_pos())).map(|p| p.y);
                 }
                 if h.drag_stopped() {
                     dropped = true;
                 }
             }
-            if !ctx.input(|i| i.pointer.primary_down()) {
+            if !ctx.input(|inp| inp.pointer.primary_down()) {
                 dropped = true;
             }
         }
+
         if let Some(r) = started {
+            self.pending_drop = None;
             self.reorder = Some(r);
+            // The lift fade springs up from zero on each pick, not from
+            // whatever the last drag of this row left behind.
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new(("phone-queue-lift", r.entry)),
+                    Animated::new(0.0, Spring::new(1.0, 1.0)).with_threshold(0.001),
+                );
+            });
         }
         if let (Some(r), Some(y)) = (self.reorder.as_mut(), moving) {
             r.y = y;
         }
         if dropped && let Some(r) = self.reorder.take() {
-            let j = drop_index(r.y, area.top(), n);
+            let j = target_for(r);
             if j != r.from
-                && let Some(anchor) = next.get(j)
+                && let Some(anchor) = items.get(j).and_then(|it| it.entry)
             {
-                out.push(Command::MoveInQueue { entry: r.entry, anchor: anchor.entry, after: j > r.from });
+                let after = j > r.from;
+                out.push(Command::MoveInQueue { entry: r.entry, anchor, after });
+                // Hold the visual layout for ~1 frame until runtime replies, and
+                // glide the dropped row from its lifted position to the target slot.
+                let from_rel = self.prev_y.get(&r.entry).copied().unwrap_or(r.from as f32 * ROW_H);
+                let base_rel = r.from as f32 * ROW_H;
+                let mut sp = Sprung::at(from_rel - base_rel);
+                sp.go((j as f32 - r.from as f32) * ROW_H, spring, now);
+                self.shifts.insert(r.entry, sp);
+                self.pending_drop = Some(PendingDrop { from: r.from, to: j, at: now });
+                any_animating = true;
+            } else {
+                // Dropped back in its original slot: glide gently back home.
+                let from_rel = self.prev_y.get(&r.entry).copied().unwrap_or(r.from as f32 * ROW_H);
+                let delta = from_rel - r.from as f32 * ROW_H;
+                if delta.abs() > 1.0 && !theme.reduced_motion {
+                    let mut sp = Sprung::at(delta);
+                    sp.go(0.0, spring, now);
+                    self.shifts.insert(r.entry, sp);
+                    any_animating = true;
+                }
             }
         }
-        if self.reorder.is_some() {
+        if self.reorder.is_some() || any_animating {
             ctx.request_repaint();
         }
         menu
@@ -327,4 +863,302 @@ mod tests {
         assert_eq!(drop_index(0.0, 100.0, 5), 0);
         assert_eq!(drop_index(0.0, 100.0, 0), 0);
     }
+
+    #[test]
+    fn swipe_up_on_list_body_expands_sheet_without_scrolling_list() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        for i in 0..20 {
+            let t = TrackRow {
+                id: nikgob_view::TrackId::new(),
+                title: format!("Track {i}"),
+                artist: "Artist".into(),
+                album: None,
+                release_id: None,
+                artists: nikgob_view::ArtistLinks::default(),
+                disc_no: 1,
+                track_no: i + 1,
+                duration: None,
+                quality: None,
+                source: None,
+                has_local: true,
+                liked: false,
+                cover: None,
+                clip: false,
+                in_library: true,
+                temporary: false,
+            };
+            if i == 0 {
+                state.queue.current = Some(t);
+            } else {
+                state.queue.next.push(nikgob_view::QueueEntry { entry: i as u64, track: t, guest: false, why: None });
+            }
+        }
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 852.0));
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(LOW, 0.0);
+        let mut t = 0.0;
+        let step = |sheet: &mut QueueSheet, t: &mut f64, events: Vec<egui::Event>| {
+            *t += 0.016;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
+                |ui| {
+                    nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+                    sheet.show(ui.ctx(), &state, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        // Initial render at LOW height (~y=323..852).
+        step(&mut sheet, &mut t, Vec::new());
+        // Swipe UP starting directly on the list body (y=600, well below header).
+        let press = |pos: egui::Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let release = |pos: egui::Pos2| {
+            vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]
+        };
+        step(&mut sheet, &mut t, press(pos2(160.0, 620.0)));
+        step(&mut sheet, &mut t, vec![egui::Event::PointerMoved(pos2(160.0, 600.0))]);
+        step(&mut sheet, &mut t, vec![egui::Event::PointerMoved(pos2(160.0, 440.0))]);
+        assert_eq!(sheet.scroll_y, 0.0, "list must not scroll while expanding sheet");
+        assert!(sheet.height.value(t) > LOW + 0.1, "sheet must expand upward");
+        step(&mut sheet, &mut t, release(pos2(160.0, 440.0)));
+        assert_eq!(sheet.height.target(), HIGH, "releasing upward swipe on list body must settle to HIGH");
+    }
+
+    fn track_row(i: u32) -> TrackRow {
+        TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: format!("Track {i}"),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: nikgob_view::ArtistLinks::default(),
+            disc_no: 1,
+            track_no: i + 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
+
+    fn queue_entry(entry: u64, track: u32) -> nikgob_view::QueueEntry {
+        nikgob_view::QueueEntry { entry, track: track_row(track), guest: false, why: None }
+    }
+
+    fn test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        ctx
+    }
+
+    const SCREEN: Rect = Rect { min: egui::Pos2::ZERO, max: egui::Pos2 { x: 392.0, y: 852.0 } };
+
+    /// Runs one frame of the sheet on `state`; returns what it asked for.
+    fn step(ctx: &egui::Context, sheet: &mut QueueSheet, state: &ViewState, t: &mut f64, events: Vec<egui::Event>) -> Vec<Command> {
+        *t += 0.016;
+        let mut out = Vec::new();
+        let mut done = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(SCREEN), time: Some(*t), events, ..Default::default() },
+            |ui| {
+                nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+                sheet.show(ui.ctx(), state, &mut out);
+            },
+        );
+        done.textures_delta.clear();
+        out
+    }
+
+    fn press(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]
+    }
+
+    fn release(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]
+    }
+
+    fn move_to(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos)]
+    }
+
+    #[test]
+    fn dragging_current_track_down_emits_move_in_queue() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        state.queue.current = Some(track_row(0));
+        state.queue.current_entry = Some(100);
+        for k in 1..=5 {
+            state.queue.next.push(queue_entry(100 + k, k as u32));
+        }
+
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(HIGH, 0.0);
+        let mut t = 0.0;
+
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        let list_top = SCREEN.bottom() - SCREEN.height() * HIGH + HANDLE_H + HEAD_H;
+        let handle_x = SCREEN.right() - 28.0;
+        let start = pos2(handle_x, list_top + ROW_H * 0.5);
+        let target = pos2(handle_x, list_top + ROW_H * 2.5);
+        step(&ctx, &mut sheet, &state, &mut t, move_to(start));
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        step(&ctx, &mut sheet, &state, &mut t, press(start));
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(handle_x, start.y + 12.0)));
+        assert!(sheet.reorder.is_some(), "reorder should start when dragging current track handle");
+        step(&ctx, &mut sheet, &state, &mut t, move_to(target));
+        let mut out = step(&ctx, &mut sheet, &state, &mut t, release(target));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, Vec::new()));
+        assert!(
+            out.contains(&Command::MoveInQueue { entry: 100, anchor: 102, after: true }),
+            "expected MoveInQueue for current track 100 after 102, got {out:?}"
+        );
+
+        // The runtime answers: the two tracks it passed move into the
+        // played history, the current track stays. Nothing the sheet shows
+        // may vanish with them, and the current track stays in its slot.
+        let mut updated = ViewState::default();
+        updated.queue.prev = vec![queue_entry(101, 1), queue_entry(102, 2)];
+        updated.queue.current = Some(track_row(0));
+        updated.queue.current_entry = Some(100);
+        for k in 3..=5 {
+            updated.queue.next.push(queue_entry(100 + k, k as u32));
+        }
+        step(&ctx, &mut sheet, &updated, &mut t, Vec::new());
+        step(&ctx, &mut sheet, &updated, &mut t, Vec::new());
+        assert_eq!(sheet.last_order, vec![101, 102, 100, 103, 104, 105], "passed tracks stay on the sheet above the current one");
+        let current_y = sheet.prev_y.get(&100).copied().expect("the current row stays painted");
+        for passed in [101, 102] {
+            let y = sheet.prev_y.get(&passed).copied().unwrap_or_else(|| panic!("passed track {passed} vanished"));
+            assert!(y < current_y, "passed track {passed} must stay above the current one: {y} vs {current_y}");
+        }
+    }
+
+    #[test]
+    fn a_drag_scrolled_out_of_sight_still_lands() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        state.queue.current = Some(track_row(0));
+        state.queue.current_entry = Some(100);
+        for k in 1..=40 {
+            state.queue.next.push(queue_entry(100 + k, k as u32));
+        }
+
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(HIGH, 0.0);
+        let mut t = 0.0;
+
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        let list_top = SCREEN.bottom() - SCREEN.height() * HIGH + HANDLE_H + HEAD_H;
+        let handle_x = SCREEN.right() - 28.0;
+        // Grab the current track, the first row.
+        let start = pos2(handle_x, list_top + ROW_H * 0.5);
+        step(&ctx, &mut sheet, &state, &mut t, move_to(start));
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        step(&ctx, &mut sheet, &state, &mut t, press(start));
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(handle_x, start.y + 12.0)));
+        assert!(sheet.reorder.is_some(), "reorder should start on the handle");
+
+        // The list scrolls far under the drag: the grabbed row leaves the
+        // rows in sight, which must not end the drag or lose its row.
+        sheet.auto_scroll_target = Some(1400.0);
+        let held = pos2(handle_x - 120.0, 400.0);
+        step(&ctx, &mut sheet, &state, &mut t, move_to(held));
+        assert!(sheet.scroll_y > 700.0, "the list should have scrolled: {}", sheet.scroll_y);
+        assert!(sheet.reorder.is_some(), "the drag must survive its row leaving the viewport");
+
+        sheet.auto_scroll_target = None;
+        let mut out = step(&ctx, &mut sheet, &state, &mut t, release(held));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, Vec::new()));
+        assert!(
+            out.iter().any(|c| matches!(c, Command::MoveInQueue { entry: 100, after: true, .. })),
+            "letting go far from the grabbed row must still move it, got {out:?}"
+        );
+        assert!(sheet.reorder.is_none(), "the drop must clear the drag");
+        assert!(sheet.scroll_y > 700.0, "the drop must not teleport the list back to the press offset: {}", sheet.scroll_y);
+    }
+
+    #[test]
+    fn a_scrolled_low_sheet_lets_a_downward_swipe_scroll_its_list() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        for k in 1..=20 {
+            state.queue.next.push(queue_entry(k, k as u32));
+        }
+
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(LOW, 0.0);
+        let mut t = 0.0;
+
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        sheet.auto_scroll_target = Some(800.0);
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        assert!(sheet.scroll_y > 700.0, "the list should start scrolled: {}", sheet.scroll_y);
+
+        // A downward swipe on the scrolled list body scrolls it back up
+        // instead of freezing both the sheet and the list.
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(160.0, 500.0)));
+        step(&ctx, &mut sheet, &state, &mut t, press(pos2(160.0, 500.0)));
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(160.0, 540.0)));
+        step(&ctx, &mut sheet, &state, &mut t, move_to(pos2(160.0, 580.0)));
+        assert!(sheet.scroll_y < 780.0, "the list must scroll with the swipe: {}", sheet.scroll_y);
+        assert!((sheet.height.value(t) - LOW).abs() < 0.02, "the sheet must stay at LOW, got {}", sheet.height.value(t));
+        step(&ctx, &mut sheet, &state, &mut t, release(pos2(160.0, 580.0)));
+        assert_eq!(sheet.height.target(), LOW, "the released swipe must not change the stop");
+    }
+
+    #[test]
+    fn opening_over_played_history_puts_the_current_track_at_the_top() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        state.queue.prev = vec![queue_entry(1, 1), queue_entry(2, 2), queue_entry(3, 3)];
+        state.queue.current = Some(track_row(4));
+        state.queue.current_entry = Some(4);
+        state.queue.next = vec![queue_entry(5, 5), queue_entry(6, 6)];
+
+        let mut sheet = QueueSheet::default();
+        sheet.open(&ctx);
+        let mut t = 0.0;
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        for _ in 0..4 {
+            step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        }
+        assert!(
+            (sheet.scroll_y - 3.0 * ROW_H).abs() < 2.0,
+            "the list should start with the history above: expected {}, got {}",
+            3.0 * ROW_H,
+            sheet.scroll_y
+        );
+        assert_eq!(sheet.last_order, vec![1, 2, 3, 4, 5, 6], "the history, the current track and what comes next");
+    }
 }
+

@@ -98,10 +98,14 @@ pub(crate) fn guess_format(title: &str) -> Option<String> {
     Some(out)
 }
 
+fn fold_yo(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е")
+}
+
 /// Higher is better for automatic download.
 pub(crate) fn score(c: &Candidate, query: &str) -> f64 {
-    let t = c.title.to_lowercase();
-    let q = query.to_lowercase();
+    let t = fold_yo(&c.title);
+    let q = fold_yo(query);
     let wanted = |w: &str| has_stem(&q, w);
     let mut s = 0.0;
     match guess_format(&c.title).as_deref().map(|f| f.split(' ').next().unwrap_or(f)) {
@@ -377,5 +381,13 @@ mod tests {
         assert_eq!(text(Err(E::Unauthorized)), (false, "Prowlarr не принял ключ — проверь API-ключ".to_owned()));
         assert_eq!(text(Err(E::Unreachable("refused".into()))).1, "Prowlarr не отвечает по этому адресу");
         assert_eq!(text(Err(E::Http { status: 500 })).1, "Prowlarr ответил ошибкой 500");
+    }
+
+    #[test]
+    fn torrent_score_folds_yo_and_ye() {
+        let a = cand("Кино - Звезда по имени Солнце FLAC", 20, 0.4);
+        let b = cand("Кино - Звёзды FLAC", 20, 0.4);
+        assert_eq!(score(&a, "звёзда"), score(&a, "звезда"));
+        assert_eq!(score(&b, "звезды"), score(&b, "звёзды"));
     }
 }

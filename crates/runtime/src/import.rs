@@ -258,6 +258,18 @@ pub(crate) fn kept_history(entries: Vec<nikgob_library::JobLogEntry>) -> Vec<nik
         .collect()
 }
 
+/// How an import job was started, used to decide whether a successful
+/// completion emits a user-facing toast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImportJobKind {
+    /// Explicit manual user import (`Command::ImportFiles` / `ImportFolder`).
+    Manual,
+    /// Background / automatic import (wishlist, torrent, Soulseek, Inbox watcher).
+    Background,
+    /// Stream fallback save (`SourceOrigin::Stream`).
+    YtFallback,
+}
+
 pub(crate) struct ImportService {
     rt: tokio::runtime::Runtime,
     importer: Importer,
@@ -267,6 +279,8 @@ pub(crate) struct ImportService {
     internal: Sender<Internal>,
     jobs: BTreeMap<u64, Progress>,
     titles: HashMap<u64, String>,
+    /// Origin classification of tracked jobs, for completion toast gating.
+    job_kinds: HashMap<u64, ImportJobKind>,
     /// Jobs started but whose `Started` event has not reached the worker yet.
     launching: HashMap<u64, Instant>,
     /// Jobs of «Хочу скачать» items: the item settles when its job ends.
@@ -359,6 +373,7 @@ impl ImportService {
             internal,
             jobs: BTreeMap::new(),
             titles: HashMap::new(),
+            job_kinds: HashMap::new(),
             launching: HashMap::new(),
             wish_jobs: HashMap::new(),
             resolving: 0,
@@ -787,6 +802,13 @@ impl Worker {
         }
         let Some(svc) = &mut self.import else { return false };
         let wishlist = targets.wishlist;
+        let kind = if matches!(origin, SourceOrigin::Stream) {
+            ImportJobKind::YtFallback
+        } else if wishlist.is_some() || !matches!(origin, SourceOrigin::Inbox) {
+            ImportJobKind::Background
+        } else {
+            ImportJobKind::Manual
+        };
         let job = {
             let _guard = svc.rt.enter();
             svc.importer.import_paths_for(paths, origin, targets)
@@ -794,6 +816,7 @@ impl Worker {
         if let Some(w) = wishlist {
             svc.wish_jobs.insert(job.id.0, w);
         }
+        svc.job_kinds.insert(job.id.0, kind);
         svc.titles.insert(job.id.0, title);
         svc.launching.insert(job.id.0, Instant::now());
         // Events arrive through the broadcast subscription; the per-job
@@ -927,6 +950,12 @@ impl Worker {
                     Ok(report) => {
                         let loc = self.locale();
                         if let Some(svc) = &mut self.import {
+                            let mut cfg = svc
+                                .reconfigure
+                                .take()
+                                .unwrap_or_else(|| svc.config().clone());
+                            cfg.masters_dir = new_dir.clone();
+                            svc.reconfigure = Some(cfg);
                             let subtitle = StoredLine::MovedMasters {
                                 moved: report.audio_moved,
                                 dir: new_dir.display().to_string(),
@@ -949,6 +978,8 @@ impl Worker {
                             svc.history.truncate(100);
                             svc.apply_reconfigure();
                         }
+                        self.publish(|s| s.prefs.masters_dir = new_dir.clone());
+                        self.save_prefs();
                         self.publish_downloads();
                         if report.audio_moved > 0 {
                             self.toast_ok(nikgob_core::i18n::ErrorStrings::fmt_masters_moved_in(loc, report.audio_moved), None);
@@ -959,16 +990,12 @@ impl Worker {
                     Err(err) => {
                         log::error!("moving masters from {} to {}: {err}", old_dir.display(), new_dir.display());
                         if let Some(svc) = &mut self.import {
-                            let mut cfg = svc
-                                .reconfigure
-                                .take()
-                                .unwrap_or_else(|| svc.config().clone());
-                            cfg.masters_dir = old_dir.clone();
-                            svc.reconfigure = Some(cfg);
                             svc.apply_reconfigure();
                         }
-                        self.publish(|s| s.prefs.masters_dir = old_dir);
-                        self.save_prefs();
+                        if self.state.read().prefs.masters_dir != old_dir {
+                            self.publish(|s| s.prefs.masters_dir = old_dir);
+                            self.save_prefs();
+                        }
                         self.publish_downloads();
                         let loc = self.locale();
                         let detail = err.message_in(loc);
@@ -1133,10 +1160,18 @@ impl Worker {
                     at: nikgob_library::now_ms(),
                 });
                 svc.history.truncate(100);
-                finished = Some((summary, cancelled, failed > 0, svc.wish_jobs.remove(&job.0)));
+                let job_kind = svc.job_kinds.remove(&job.0).unwrap_or(ImportJobKind::Background);
+                finished = Some((summary, cancelled, failed > 0, svc.wish_jobs.remove(&job.0), job_kind));
             }
             ImportEvent::TorrentFound(path) => {
-                self.command(Command::AddTorrentFile(path));
+                // Only auto-start torrents dropped into Inbox; stray `.torrent`
+                // files found during manual folder imports must never be added.
+                let from_inbox = path.starts_with(&svc.config().inbox_dir);
+                if from_inbox {
+                    self.command(Command::AddTorrentFile(path));
+                } else {
+                    log::info!("import: ignoring torrent outside inbox: {}", path.display());
+                }
                 return;
             }
             ImportEvent::MasterRegistered(m) => {
@@ -1146,7 +1181,7 @@ impl Worker {
         if let Some(w) = parked_for {
             self.wish_parked(w);
         }
-        if let Some((summary, cancelled, has_failed, wishlist)) = finished {
+        if let Some((summary, cancelled, has_failed, wishlist, job_kind)) = finished {
             match wishlist {
                 // Cancelled: the item does not go on by itself (it can be
                 // brought back from the toast).
@@ -1162,7 +1197,14 @@ impl Worker {
             if has_failed {
                 self.toast_err(format!("{import}: {summary}"), None);
             } else {
-                self.toast_info(format!("{import}: {summary}"), None);
+                let show_toast = match job_kind {
+                    ImportJobKind::Manual => wishlist.is_none() || self.state.read().prefs.download_toasts,
+                    ImportJobKind::YtFallback => false,
+                    ImportJobKind::Background => self.state.read().prefs.download_toasts,
+                };
+                if show_toast {
+                    self.toast_info(format!("{import}: {summary}"), None);
+                }
             }
             if let Some(svc) = &mut self.import {
                 svc.apply_reconfigure();
@@ -1217,7 +1259,8 @@ impl Worker {
     // ------------------------------------------------------------- trash
 
     /// Deletes tracks: into the Trash (30 days), or for good when the Trash
-    /// is off in the settings.
+    /// is off in the settings. File moves run off the main worker thread so
+    /// trashing whole albums never stalls UI commands.
     pub(crate) fn delete_tracks(&mut self, tracks: Vec<TrackId>, what: &str) {
         if tracks.is_empty() {
             return;
@@ -1235,15 +1278,47 @@ impl Worker {
             self.command(Command::Next);
         }
         let albums = self.wish_drop_deleted(&tracks);
-        let mut failed = 0;
-        for &t in &tracks {
-            if let Err(e) = nikgob_import::delete_track_to_trash(&self.lib, &cfg.trash_dir, &cfg.library_dir, t) {
-                log::error!("trash {t}: {e}");
-                self.api_skip(format!("{t} not moved to the Trash: {e}"));
-                failed += 1;
+        let trash_all = |lib: &nikgob_library::Library, cfg: &nikgob_import::ImportConfig, tracks: &[TrackId]| {
+            let mut failed = 0usize;
+            let mut skips = Vec::new();
+            for &t in tracks {
+                if let Err(e) = nikgob_import::delete_track_to_trash(lib, &cfg.trash_dir, &cfg.library_dir, t) {
+                    log::error!("trash {t}: {e}");
+                    skips.push(format!("{t} not moved to the Trash: {e}"));
+                    failed += 1;
+                }
             }
+            (failed, skips)
+        };
+        if self.api.in_run {
+            let (failed, skips) = trash_all(&self.lib, &cfg, &tracks);
+            self.tracks_deleted(&albums, tracks, what, failed, skips);
+            return;
         }
-        self.wish_settle_albums(&albums);
+        let Some(svc) = &self.import else { return };
+        let (lib, later) = (self.lib.clone(), self.later_tx.clone());
+        let what = what.to_owned();
+        svc.spawn_blocking(move || {
+            let (failed, skips) = trash_all(&lib, &cfg, &tracks);
+            let _ = later.send(crate::Later::new("the trash", move |w| {
+                w.tracks_deleted(&albums, tracks, &what, failed, skips);
+            }));
+        });
+    }
+
+    /// [`Self::delete_tracks`] is done.
+    fn tracks_deleted(
+        &mut self,
+        albums: &[nikgob_core::model::ReleaseId],
+        tracks: Vec<TrackId>,
+        what: &str,
+        failed: usize,
+        skips: Vec<String>,
+    ) {
+        for msg in skips {
+            self.api_skip(msg);
+        }
+        self.wish_settle_albums(albums);
         let strings = nikgob_core::i18n::errors_in(self.locale());
         if failed == tracks.len() {
             self.toast_err(strings.could_not_delete, None);
@@ -1254,18 +1329,53 @@ impl Worker {
         self.after_delete();
     }
 
-    /// Takes deleted tracks back out of the Trash.
+    /// Takes deleted tracks back out of the Trash off the main worker thread.
     pub(crate) fn restore_tracks(&mut self, tracks: Vec<TrackId>) {
-        let mut ok = true;
-        for t in tracks {
-            match nikgob_import::restore_track(&self.lib, t) {
-                Ok(r) => ok &= r.files_failed == 0,
-                Err(e) => {
-                    log::error!("restore {t}: {e}");
-                    ok = false;
+        if tracks.is_empty() {
+            return;
+        }
+        let restore_all = |lib: &nikgob_library::Library, tracks: &[TrackId]| -> bool {
+            let mut ok = true;
+            for &t in tracks {
+                match nikgob_import::restore_track(lib, t) {
+                    Ok(r) => ok &= r.files_failed == 0,
+                    Err(e) => {
+                        log::error!("restore {t}: {e}");
+                        ok = false;
+                    }
                 }
             }
+            ok
+        };
+        if self.api.in_run {
+            let ok = restore_all(&self.lib, &tracks);
+            self.tracks_restored(ok);
+            return;
         }
+        let (lib, later) = (self.lib.clone(), self.later_tx.clone());
+        if let Some(svc) = &self.import {
+            svc.spawn_blocking(move || {
+                let ok = restore_all(&lib, &tracks);
+                let _ = later.send(crate::Later::new("the restore", move |w| w.tracks_restored(ok)));
+            });
+        } else {
+            let (lib2, tracks2, later2) = (lib.clone(), tracks.clone(), later.clone());
+            if std::thread::Builder::new()
+                .name("nikgob-restore".into())
+                .spawn(move || {
+                    let ok = restore_all(&lib2, &tracks2);
+                    let _ = later2.send(crate::Later::new("the restore", move |w| w.tracks_restored(ok)));
+                })
+                .is_err()
+            {
+                let ok = restore_all(&lib, &tracks);
+                self.tracks_restored(ok);
+            }
+        }
+    }
+
+    /// [`Self::restore_tracks`] is done.
+    fn tracks_restored(&mut self, ok: bool) {
         let strings = nikgob_core::i18n::errors_in(self.locale());
         if ok {
             self.toast_ok(strings.restored, None);
@@ -1418,6 +1528,7 @@ impl Worker {
             let old = svc.reconfigure.as_ref().unwrap_or(svc.config());
             let mut cfg = old.clone();
             cfg.opus_bitrate_kbps = p.opus_bitrate;
+            cfg.skip_masters = p.phone_opus_only;
             cfg.check_fake_lossless = p.check_fake_lossless;
             cfg.convert_fake_lossless = p.convert_fake_lossless && p.fake_flac_auto;
             cfg.fallback_seed_argb = p.fallback_seed;
@@ -1434,6 +1545,7 @@ impl Worker {
                 None
             };
             let same = cfg.opus_bitrate_kbps == old.opus_bitrate_kbps
+                && cfg.skip_masters == old.skip_masters
                 && cfg.check_fake_lossless == old.check_fake_lossless
                 && cfg.convert_fake_lossless == old.convert_fake_lossless
                 && cfg.fallback_seed_argb == old.fallback_seed_argb
@@ -1487,12 +1599,13 @@ impl Worker {
             self.toast_info(nikgob_core::i18n::errors_in(self.locale()).masters_folder_in_use, None);
             return;
         }
+        if svc.jobs.keys().any(|k| k & MOVE_JOB != 0) {
+            return;
+        }
 
-        let mut cfg = cur_cfg;
-        cfg.masters_dir = new_dir.clone();
-        svc.reconfigure = Some(cfg);
-        svc.apply_reconfigure();
-
+        // Keep `old_dir` active in config and prefs until relocation succeeds so
+        // a failed or interrupted move never leaves the runtime pointing at an
+        // unpopulated target directory.
         svc.next_move_id += 1;
         let job_id = MOVE_JOB | svc.next_move_id;
         svc.jobs.insert(
@@ -1513,7 +1626,7 @@ impl Worker {
 
         let lib = self.lib.clone();
         let tx = svc.internal.clone();
-        let (from, to) = (old_dir, new_dir.clone());
+        let (from, to) = (old_dir, new_dir);
         svc.spawn_blocking(move || {
             let tx_prog = tx.clone();
             let result = nikgob_import::relocate_masters(&lib, &from, &to, |done, total, path| {
@@ -1532,8 +1645,6 @@ impl Worker {
             });
         });
 
-        self.publish(|s| s.prefs.masters_dir = new_dir);
-        self.save_prefs();
         self.publish_downloads();
     }
 
@@ -1571,15 +1682,19 @@ impl Worker {
             .ok()
             .flatten()
             .filter(|s| s.kind.is_local());
-        let path = src.as_ref().map(|s| self.res.path(&s.locator));
+        let path = src
+            .as_ref()
+            .map(|s| self.res.path(&s.locator))
+            .filter(|p| p.exists());
         // Read when the track started (or ahead of it, off the loop); a
         // read still on its way brings them when it is done.
         let tags = match path.as_deref() {
             Some(p) => match self.res.facts().get(p) {
                 Some(f) => f.tags.map(|t| (*t).clone()),
                 None if self.details_after_read(p, track) => {
-                    // Meanwhile not the text of the track before it.
-                    self.publish(|s| s.lyrics = v::LyricsView { track: Some(track), loading: true, ..Default::default() });
+                    // Show any already saved/cached lyrics immediately while the
+                    // file's embedded tags are read off the loop.
+                    self.publish_cached_lyrics_preview(track, Some(p));
                     return;
                 }
                 None => self.res.facts().tags(p),

@@ -316,9 +316,28 @@ pub struct Scanned {
 
 /// [`scan`] that also finds cue sheets.
 pub fn scan_import(roots: &[PathBuf]) -> Scanned {
+    scan_import_excluding(roots, &[])
+}
+
+/// Like [`scan_import`], additionally skipping any directory in `excluded`
+/// unless the scan root itself is inside that directory (so picking a user's
+/// `Music/` folder never walks into `Music/music.nikgob/{Music,Inbox,Downloads,Trash}`,
+/// while watching `Inbox/` directly still scans `Inbox/`).
+///
+/// Symlinks, Windows NTFS directory junctions, hidden/system directories, and
+/// any path whose canonical target escapes the chosen root are never followed.
+pub fn scan_import_excluding(roots: &[PathBuf], excluded: &[PathBuf]) -> Scanned {
     let mut found = Scanned::default();
     for root in roots {
-        walk(root, &mut found, 0);
+        if root.as_os_str().is_empty() {
+            continue;
+        }
+        let active_excluded: Vec<&Path> = excluded
+            .iter()
+            .filter(|ex| !ex.as_os_str().is_empty() && !crate::folder::path_within(root, ex))
+            .map(PathBuf::as_path)
+            .collect();
+        walk(root, root, &active_excluded, &mut found, 0);
     }
     for list in [&mut found.audio, &mut found.torrents, &mut found.cues, &mut found.images] {
         list.sort();
@@ -336,9 +355,22 @@ pub fn is_sheet_image_file(path: &Path) -> bool {
     has_extension(path, &["ape", "wv"])
 }
 
-fn walk(path: &Path, found: &mut Scanned, depth: usize) {
+fn walk(path: &Path, root: &Path, excluded: &[&Path], found: &mut Scanned, depth: usize) {
+    if depth > 0
+        && (crate::folder::is_excluded_dir(path, excluded)
+            || crate::folder::is_hidden_or_system_dir(path)
+            || crate::folder::is_symlink_or_junction(path)
+            || !crate::folder::is_within_root(path, root))
+    {
+        return;
+    }
     let p = long_path(path);
-    let Ok(meta) = fs::metadata(&p) else {
+    let meta = if depth == 0 {
+        fs::metadata(&p)
+    } else {
+        fs::symlink_metadata(&p)
+    };
+    let Ok(meta) = meta else {
         return;
     };
     if meta.is_file() {
@@ -365,7 +397,7 @@ fn walk(path: &Path, found: &mut Scanned, depth: usize) {
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
-        walk(&path.join(&name), found, depth + 1);
+        walk(&path.join(&name), root, excluded, found, depth + 1);
     }
 }
 
@@ -521,6 +553,39 @@ mod tests {
         // A single file path is taken as is.
         let (one, _) = scan(&[album.join("01.flac")]);
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn scan_import_excluding_enforces_folder_boundaries_and_skips_managed_and_system_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let music = dir.path().join("Music");
+        let managed_root = music.join("music.nikgob");
+        let managed_lib = managed_root.join("Music");
+        let managed_inbox = managed_root.join("Inbox");
+        let managed_trash = managed_root.join("Trash");
+        let recycle = music.join("$RECYCLE.BIN");
+        let album = music.join("MyBand").join("Album");
+        let outside = dir.path().join("Elsewhere");
+        for d in [&managed_lib, &managed_inbox, &managed_trash, &recycle, &album, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(album.join("01.flac"), b"x").unwrap();
+        std::fs::write(managed_lib.join("already.opus"), b"x").unwrap();
+        std::fs::write(managed_inbox.join("queued.flac"), b"x").unwrap();
+        std::fs::write(managed_trash.join("deleted.mp3"), b"x").unwrap();
+        std::fs::write(recycle.join("trashed.mp3"), b"x").unwrap();
+        std::fs::write(outside.join("other.mp3"), b"x").unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, music.join("LinkedElsewhere")).unwrap();
+
+        let excluded = vec![managed_lib.clone(), managed_inbox.clone(), managed_trash.clone()];
+        let found = scan_import_excluding(&[music.clone()], &excluded);
+        assert_eq!(found.audio, vec![album.join("01.flac")], "only the user's own music is scanned");
+
+        // Scanning `Inbox` directly still finds files inside `Inbox` while excluding other managed dirs.
+        let inbox_found = scan_import_excluding(&[managed_inbox.clone()], &excluded);
+        assert_eq!(inbox_found.audio, vec![managed_inbox.join("queued.flac")]);
     }
 
     #[test]

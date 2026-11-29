@@ -41,6 +41,7 @@ struct Sizes {
 }
 
 const PANE: Sizes = Sizes { big: 26.0, small: 20.0, sub: 15.0, gap: 18.0, anchor: 0.38 };
+const PHONE: Sizes = Sizes { big: 29.0, small: 21.0, sub: 15.0, gap: 22.0, anchor: 0.36 };
 const MEGA: Sizes = Sizes { big: 44.0, small: 32.0, sub: 20.0, gap: 28.0, anchor: 0.4 };
 /// How bright the not-yet-sung part of the current line gets at most.
 const UNSUNG: f32 = 0.45;
@@ -114,25 +115,52 @@ pub fn show(ui: &mut Ui, state: &ViewState, bass: f32, mega: bool, out: &mut Vec
     show_on(ui, state, bass, mega, &Stage::REAL, out)
 }
 
+/// The scale boost of the phone's fullscreen lyrics. Only the two resting
+/// scales (1.0 and this) may ever reach the font atlas: an animated
+/// in-between value would rasterize a new font size into it on every frame.
+pub const PHONE_FULLSCREEN_SCALE: f32 = 1.14;
+
+/// Phone lyrics view: clean canvas without the desktop source bar (sources and
+/// settings live in the mobile `•••` sheet) and optional fullscreen scale boost.
+pub fn show_phone(ui: &mut Ui, state: &ViewState, bass: f32, extra_scale: f32, out: &mut Vec<Command>) {
+    // Snap to a resting scale: the smooth fullscreen transition comes from
+    // the animated layout bounds, not from fractional font sizes.
+    let extra_scale = if extra_scale > (1.0 + PHONE_FULLSCREEN_SCALE) * 0.5 { PHONE_FULLSCREEN_SCALE } else { 1.0 };
+    let _ = show_on_scaled(ui, state, bass, false, extra_scale, &Stage::REAL, out);
+}
+
 /// [`show`] for the real view or the settings' stage ([`Stage`]): the copy
 /// reads no pointer (its scene's hand scrolls it), asks for frames only
 /// while it moves and notes where its line, its pause indicator, its
 /// column and its soft bands are.
 pub fn show_on(ui: &mut Ui, state: &ViewState, bass: f32, mega: bool, stage: &Stage, out: &mut Vec<Command>) -> bool {
+    show_on_scaled(ui, state, bass, mega, 1.0, stage, out)
+}
+
+fn show_on_scaled(
+    ui: &mut Ui,
+    state: &ViewState,
+    bass: f32,
+    mega: bool,
+    extra_scale: f32,
+    stage: &Stage,
+    out: &mut Vec<Command>,
+) -> bool {
     let look = style_for(&state.prefs, &state.lyrics.lines);
+    let phone = !mega && crate::is_phone(ui.ctx());
     let size = vec2(ui.available_width(), ui.available_height().max(80.0));
     let full = Rect::from_min_size(ui.cursor().min, size);
     ui.allocate_rect(full, Sense::hover());
-    // The mega view's control has a row of its own under the lyrics: no
-    // line ever lies under it.
+    // Desktop mega mode keeps the lyrics control in a row under the lyrics;
+    // phone keeps the canvas clean and puts sources/settings in its `•••` sheet.
     let (live, row) = if mega { control_row(full) } else { (full, None) };
-    if mega && state.lyrics.lines.is_empty() {
-        let left = plain(ui, live, state);
+    if (mega || phone) && state.lyrics.lines.is_empty() {
+        let left = plain(ui, live, state, phone, extra_scale);
         return stage.live && row.is_some_and(|r| control_in(ui, r, left, state, out));
     }
     let resp = ui.interact(live, ui.id().with("lyrics-live"), Sense::click_and_drag());
-    let mut sizes = if mega { MEGA } else { PANE };
-    let scale = state.prefs.lyrics_scale.clamp(0.8, 1.4);
+    let mut sizes = if mega { MEGA } else if phone { PHONE } else { PANE };
+    let scale = state.prefs.lyrics_scale.clamp(0.8, 1.4) * extra_scale;
     sizes.big *= scale;
     sizes.small *= scale;
     sizes.sub *= scale;
@@ -165,20 +193,55 @@ fn control_in(ui: &mut Ui, row: Rect, left: Option<f32>, state: &ViewState, out:
 }
 
 /// How `lines` are drawn: the look the settings ask for over real times
-/// (syllables or words). A text with line times only has its words paced
-/// from the line, which looks wrong under any look and unit, so with
-/// «Спокойный Фокус» it becomes bright instead (the calm Focus, the line as
-/// a whole; Focus by letters is that already).
+/// (syllables or words). On line-synced tracks, `wave_syllables_only` only
+/// falls back to calm Focus for Wave (`Style::Wave`) so Karaoke still sweeps
+/// smoothly with the chosen step unit.
 fn style_for(prefs: &Prefs, lines: &[LyricLine]) -> Look {
+    let look = Look::of(prefs);
     let guessed = LyricsSync::of(lines) == Some(LyricsSync::Line);
-    if prefs.wave_syllables_only && guessed {
+    if prefs.wave_syllables_only && guessed && look.style == Style::Wave {
         return CALM;
     }
-    Look::of(prefs)
+    look
 }
 
 /// The calm Focus: the line being sung becomes bright as a whole.
 const CALM: Look = Look { style: Style::Focus, by: By::Letters };
+
+/// Smooth touch kinetic fling state for manual lyrics scrolling.
+#[derive(Clone, Copy, Debug, Default)]
+struct LyricsFling {
+    /// Smoothed pointer Y velocity during an active drag (dp/s).
+    vel: f32,
+    /// Active post-release coasting velocity (dp/s).
+    coast: f32,
+    /// Frame timestamp of the previous fling update.
+    last_t: f64,
+    /// Timestamp when the pointer last actually moved during a drag.
+    last_move_t: f64,
+}
+
+/// Centers each individual row of a multi-row galley horizontally within its
+/// overall width so wrapped lines stay balanced when center-aligned.
+fn center_galley_rows(g: &Arc<Galley>) -> Arc<Galley> {
+    if g.rows.len() <= 1 {
+        return g.clone();
+    }
+    let w = g.size().x;
+    let mut out = (**g).clone();
+    let mut bounds = Rect::NOTHING;
+    for placed in &mut out.rows {
+        let dx = ((w - placed.row.size.x) * 0.5).max(0.0);
+        if dx > 0.01 {
+            placed.pos.x += dx;
+        }
+        bounds = bounds.union(placed.row.visuals.mesh_bounds.translate(placed.pos.to_vec2()));
+    }
+    if bounds.is_positive() {
+        out.mesh_bounds = bounds;
+    }
+    Arc::new(out)
+}
 
 
 /// Paints `lines` over `rect` (the view, clipped there; the soft bands
@@ -264,10 +327,8 @@ fn paint(
     // Slots are laid out at the big size, so nothing moves when a line
     // grows; the drawn size flows inside its slot.
     let wrap = (rect.width() - 24.0).clamp(1.0, 900.0);
-    let sub_layout = |text: &str| -> Arc<Galley> {
-        let mut job = LayoutJob::single_section(text.to_owned(), style_at(sizes.sub).text_format(Color32::WHITE));
-        job.wrap.max_width = wrap;
-        crate::typography::layout(&painter, job)
+    let sub_layout = |line_idx: usize, text: &str| -> Arc<Galley> {
+        cached_sub_galley(&painter, id.with(("sub-g", line_idx)), text, wrap, sizes.sub)
     };
     let scale = |l: &LyricLine| if l.background { BG_SCALE } else { 1.0 };
     let breaks: Vec<_> = lines.iter().enumerate().map(|(i, l)| {
@@ -281,7 +342,7 @@ fn paint(
             };
             let l = &lines[i];
             let main = breaks[i].height;
-            let extra = sub(l).map_or(0.0, |t| sub_layout(t).size().y + 4.0);
+            let extra = sub(l).map_or(0.0, |t| sub_layout(i, t).size().y + 4.0);
             (main, extra)
         })
         .collect();
@@ -291,7 +352,7 @@ fn paint(
         let widest = lines
             .iter()
             .enumerate()
-            .map(|(i, l)| breaks[i].width.max(sub(l).map_or(0.0, |t| sub_layout(t).size().x)))
+            .map(|(i, l)| breaks[i].width.max(sub(l).map_or(0.0, |t| sub_layout(i, t).size().x)))
             .fold(0.0, f32::max);
         // Another text moves the block to its new place on the spatial
         // spring instead of jumping there; a resize (another wrap) moves
@@ -371,16 +432,70 @@ fn paint(
 
     // Keep the user's offset, then ease it back over half a second.
     let manual_id = id.with("manual");
+    let fling_id = id.with("fling");
+    let dragged = stage.live && resp.dragged();
+    let mut coasting = false;
+    let mut fling = if stage.live {
+        ctx.data(|d| d.get_temp::<LyricsFling>(fling_id)).unwrap_or_default()
+    } else {
+        LyricsFling::default()
+    };
     let mut dy = if !stage.live {
         // The stage's scene scrolls it, not the pointer.
         stage.hand
-    } else if resp.dragged() {
-        ctx.input(|i| i.pointer.delta().y)
     } else {
-        0.0
+        if resp.is_pointer_button_down_on() && ctx.input(|i| i.pointer.primary_pressed()) {
+            fling.coast = 0.0;
+            fling.vel = 0.0;
+            fling.last_t = now;
+            fling.last_move_t = now;
+        }
+        if dragged {
+            let raw_dy = ctx.input(|i| i.pointer.delta().y);
+            let dt = ((now - fling.last_t) as f32).clamp(1.0 / 240.0, 0.05);
+            if raw_dy.abs() > 0.01 {
+                let inst_v = (raw_dy / dt).clamp(-4500.0, 4500.0);
+                fling.vel = if fling.vel == 0.0 || now - fling.last_move_t > 0.08 {
+                    inst_v
+                } else {
+                    fling.vel * 0.45 + inst_v * 0.55
+                };
+                fling.last_move_t = now;
+            } else if now - fling.last_move_t > 0.05 {
+                fling.vel = 0.0;
+            }
+            fling.coast = 0.0;
+            fling.last_t = now;
+            raw_dy
+        } else if resp.drag_stopped() {
+            let fresh = now - fling.last_move_t <= 0.08;
+            fling.coast = if fresh && fling.vel.abs() >= 60.0 { fling.vel } else { 0.0 };
+            fling.vel = 0.0;
+            fling.last_t = now;
+            0.0
+        } else if fling.coast.abs() >= 8.0 {
+            const FRICTION: f32 = 4.2;
+            let dt = ((now - fling.last_t) as f32).clamp(1.0 / 240.0, 0.05);
+            let decay = (-FRICTION * dt).exp();
+            let coast_dy = fling.coast * (1.0 - decay) / FRICTION;
+            fling.coast *= decay;
+            if fling.coast.abs() < 8.0 {
+                fling.coast = 0.0;
+            }
+            fling.last_t = now;
+            coasting = true;
+            coast_dy
+        } else {
+            fling.coast = 0.0;
+            0.0
+        }
     };
     if stage.live && resp.hovered() {
-        dy += ctx.input(|i| i.smooth_scroll_delta.y);
+        let wheel_dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        if wheel_dy.abs() > 0.01 {
+            fling.coast = 0.0;
+        }
+        dy += wheel_dy;
         ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
     }
     // Scrolling stops at the text's ends: the first line (or wait) with
@@ -388,7 +503,8 @@ fn paint(
     let centre = |i: usize| tops[i] + slots[i].0 * 0.5;
     let first = rooms.iter().position(|r| *r >= ROOMLESS).unwrap_or(0);
     let last = tops.len().saturating_sub(1);
-    let manual = ctx.data(|d| d.get_temp::<Manual>(manual_id)).unwrap_or_default().step(
+    let prev_manual = ctx.data(|d| d.get_temp::<Manual>(manual_id)).unwrap_or_default();
+    let manual = prev_manual.step(
         follow,
         dy,
         now,
@@ -396,13 +512,33 @@ fn paint(
         (centre(first) - centre(ci), centre(last) - centre(ci)),
     );
     let manual_on = manual.on(now);
+    let applied = manual.offset - prev_manual.offset;
+    if coasting && applied.abs() < 0.05 {
+        fling.coast = 0.0;
+    }
+    if stage.live {
+        ctx.data_mut(|d| d.insert_temp(fling_id, fling));
+    }
     ctx.data_mut(|d| d.insert_temp(manual_id, manual));
-    if manual_on {
+    if dy != 0.0 || fling.coast.abs() >= 8.0 {
+        stage.repaint(&ctx);
+    } else if manual_on {
         stage.repaint_after(&ctx, Duration::from_secs_f64((manual.until - now).max(0.0)));
     } else if manual.offset != 0.0 && now < manual.until + 0.5 {
         stage.repaint(&ctx);
     }
     let scroll = follow + manual.shift(now);
+    // While directly dragging or coasting by touch, shift the spring by the
+    // exact applied delta so scrolling tracks 1:1 without elastic lag.
+    if (dragged || coasting) && applied.abs() > 1e-4 {
+        if state.prefs.lyrics_cascade {
+            for i in 0..items.len() {
+                anim::shift_f32(&ctx, id.with(("y", slot_of[i])), -applied);
+            }
+        } else {
+            anim::shift_f32(&ctx, id.with("scroll"), applied);
+        }
+    }
     // A text swapped for another (the same song's from another source,
     // timing made, a wait more or less) is laid out anew at once: the
     // text's spring is moved by as much as the line it was on moved, so
@@ -437,22 +573,30 @@ fn paint(
     }
     ctx.data_mut(|d| d.insert_temp(frame_id, frame));
 
-    // A scroll by hand follows the hand as closely in both modes; the
-    // text's own moves take the calmer spring. The springs go to whole
-    // pixels: the text comes to rest sharp without a last step onto them
-    // (drawn to the pixel it stepped all the way, most visibly as it slowed).
+    // A scroll by hand follows smoothly without per-tick pixel quantization
+    // (afloat handles sub-pixel placement in motion and crisp resting pixels);
+    // auto-follow targets whole pixels so lines rest sharply.
     let together = if !state.prefs.lyrics_cascade {
-        let rest = rect.top() - to_px(rect.top() - scroll);
-        anim::f32(&ctx, id.with("scroll"), rest, if manual_on { HAND } else { FOLLOW })
+        let target = if manual_on { scroll } else { rect.top() - to_px(rect.top() - scroll) };
+        anim::f32(&ctx, id.with("scroll"), target, if manual_on { HAND } else { FOLLOW })
     } else { scroll };
 
-    // Where each item is drawn this frame.
+    // Where each item is drawn this frame. In cascade mode, skip spring work
+    // for far off-screen lines during manual scrolling to keep long songs silky.
+    let margin = rect.height().max(400.0) * 1.5;
     let ys: Vec<f32> = (0..items.len())
         .map(|i| {
             let far = (i as i32 - ci as i32).unsigned_abs().min(8) as f32;
             if state.prefs.lyrics_cascade {
-                let spring = if manual_on { HAND } else { follow_spring(far) };
-                anim::f32(&ctx, id.with(("y", slot_of[i])), to_px(rect.top() + tops[i] - scroll), spring)
+                let raw_y = rect.top() + tops[i] - scroll;
+                let target_y = if manual_on { raw_y } else { to_px(raw_y) };
+                if manual_on && (raw_y + slots[i].0 < rect.top() - margin || raw_y > rect.bottom() + margin) {
+                    anim::snap_f32(&ctx, id.with(("y", slot_of[i])), target_y);
+                    target_y
+                } else {
+                    let spring = if manual_on { HAND } else { follow_spring(far) };
+                    anim::f32(&ctx, id.with(("y", slot_of[i])), target_y, spring)
+                }
             } else {
                 rect.top() + tops[i] - together
             }
@@ -480,7 +624,7 @@ fn paint(
             hit_target(&hits, p.y, gap * 0.5)
         })
     };
-    let target = item_at(resp.hover_pos());
+    let target = if crate::suppress_hover(&ctx) { None } else { item_at(resp.hover_pos()) };
     // A tap on a touch screen ends with the pointer gone, so nothing is
     // hovered in the frame of its click: the click is placed where it was.
     let clicked = if stage.live && resp.clicked() { item_at(resp.interact_pointer_pos().or(resp.hover_pos())) } else { None };
@@ -511,9 +655,12 @@ fn paint(
             DisplayLine::Line(j) => lines[j].duet,
             DisplayLine::Interlude { duet, .. } => duet,
         };
-        // The second voice of a duet sings from the other side.
+        let center_align = state.prefs.lyrics_align_center;
+        // The second voice of a duet sings from the other side (unless center-aligned).
         let side = |w: f32| {
-            if duet {
+            if center_align {
+                left + (wrap - w).max(0.0) * 0.5
+            } else if duet {
                 left + (wrap - w).max(0.0)
             } else {
                 left
@@ -574,20 +721,22 @@ fn paint(
         let l = &lines[j];
         let rest_sizes = (sizes.small * scale(l), sizes.big * scale(l));
         let size = rest_sizes.0 + (rest_sizes.1 - rest_sizes.0) * focus;
-        let (small, big) = (fixed_layout(&painter, &breaks[j].forced, rest_sizes.0), fixed_layout(&painter, &breaks[j].forced, rest_sizes.1));
+        let galleys = cached_line_galleys(&painter, id.with(("line-g", slot_of[i])), &breaks[j].forced, rest_sizes.0, rest_sizes.1);
+        let (small, big) = (&galleys.small, &galleys.big);
         // Between the two resting sizes the size moves every frame.
         let g = if focus <= 0.0 {
             small.clone()
         } else if focus >= 1.0 {
             big.clone()
         } else {
-            moving_layout(&painter, &breaks[j].forced, rest_sizes, focus)
+            moving_layout_between(small, big, rest_sizes, focus)
         };
+        let g = if center_align { center_galley_rows(&g) } else { g };
         // In the middle of its slot: on whole pixels at either resting
         // size and evenly from one to the other, so the line is sharp where
         // it rests and never steps on its way there.
         let inset = |g: &Galley| to_px((slot_h - g.size().y) * 0.5);
-        let inset = inset(&*small) + (inset(&*big) - inset(&*small)) * focus;
+        let inset = inset(small) + (inset(big) - inset(small)) * focus;
         let line = Rect::from_min_size(pos2(side(g.size().x), y + inset), g.size());
         if is_cur && !l.background {
             stage.part(&ctx, Part::LyricsLine, line);
@@ -609,7 +758,8 @@ fn paint(
         let lit = s.on_surface.gamma_multiply(edge * if l.background { 0.8 } else { 1.0 });
 
         if let Some(t) = sub(l) {
-            let sg = sub_layout(t);
+            let sg = sub_layout(j, t);
+            let sg = if center_align { center_galley_rows(&sg) } else { sg };
             let c = crate::lerp_color(dim, lit, focus * 0.6).gamma_multiply(0.8);
             fade_galley(&painter, pos2(side(sg.size().x), y + to_px(slot_h + 4.0)), &sg, c, fade);
         }
@@ -695,10 +845,39 @@ fn paint(
         ctx.data_mut(|d| {
             d.insert_temp(jump_id, Jump { item: items[i], to, at: now });
             d.insert_temp(manual_id, Manual::default());
+            d.insert_temp(fling_id, LyricsFling::default());
         });
         ctx.request_repaint();
     }
-    if stage.live && resp.hovered() {
+    // On phone, show a floating "Sync" pill while manually scrolled away so
+    // the listener can jump straight back to the active sung line.
+    if stage.live && crate::is_phone(&ctx) && manual_on && manual.offset.abs() > 24.0 {
+        let label = match nikgob_core::i18n::locale() {
+            nikgob_core::i18n::Locale::Ru => "Синхр.",
+            nikgob_core::i18n::Locale::En => "Sync",
+        };
+        let style = crate::TypeRole::LabelLarge.style();
+        let g = crate::typography::layout(&painter, style.job(label, s.on_primary_container));
+        let pill_w = 14.0 + 18.0 + 6.0 + g.size().x + 16.0;
+        let pill_h = 34.0;
+        let pill = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - pill_h * 0.5 - 8.0), vec2(pill_w, pill_h));
+        let sync_resp = ui.interact(pill, id.with("sync-pill"), Sense::click());
+        let radii = crate::components::Radii::all(pill_h * 0.5);
+        crate::components::paint::shadow(&painter, pill, radii, crate::Elevation::Level2);
+        crate::components::paint::container(&painter, pill, radii, s.primary_container, egui::Stroke::NONE);
+        crate::Icon::Sync
+            .widget(false, s.on_primary_container, 18.0)
+            .paint_at(ui, Rect::from_center_size(pos2(pill.left() + 14.0 + 9.0, pill.center().y), vec2(18.0, 18.0)));
+        painter.galley(pos2(pill.left() + 14.0 + 18.0 + 6.0, pill.center().y - g.size().y * 0.5), g, s.on_primary_container);
+        if sync_resp.clicked() {
+            ctx.data_mut(|d| {
+                d.insert_temp(manual_id, Manual::default());
+                d.insert_temp(fling_id, LyricsFling::default());
+            });
+            ctx.request_repaint();
+        }
+    }
+    if stage.live && !crate::suppress_hover(&ctx) && resp.hovered() {
         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     if playing {
@@ -715,8 +894,9 @@ fn held_moved(held: Option<(u64, f32)>, slot_of: &[u64], tops: &[f32]) -> Option
     Some(tops.get(i)? - top)
 }
 
-/// The spring the text follows a scroll by hand on.
-const HAND: Spring = Spring::new(1.0, 1600.0);
+/// The spring the text follows a scroll by hand on: critically damped for
+/// velvety wheel glide without harsh micro-snaps.
+const HAND: Spring = Spring::new(1.0, 420.0);
 
 /// The spring the text follows the current line on: that of a line's focus
 /// ([`AWAY`]), so the line comes to its place as it grows and lights, in
@@ -809,18 +989,43 @@ const ROOM_OVERSHOOT: f32 = 0.1;
 /// kept outside the scroll area (the control in its row under it, in line
 /// with the text) so changing providers never requires scrolling to the
 /// end. Returns the text's left edge (none for the centred «Текста нет»).
-fn plain(ui: &mut Ui, rect: Rect, state: &ViewState) -> Option<f32> {
+fn plain(ui: &mut Ui, rect: Rect, state: &ViewState, phone: bool, extra_scale: f32) -> Option<f32> {
     let s = Theme::get(ui.ctx()).scheme;
-    let column = Rect::from_center_size(rect.center(), vec2(rect.width().min(900.0), rect.height()));
+    let base = if phone { PHONE.small } else { MEGA.small };
+    let pad = if phone { 12.0 } else { 0.0 };
+    let column = Rect::from_center_size(rect.center(), vec2((rect.width() - pad * 2.0).clamp(1.0, 900.0), rect.height()));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(column).id_salt("mega-plain"));
     if let Some(text) = state.lyrics.plain.as_deref().filter(|t| !t.trim().is_empty()) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(&mut child, |ui| {
-            ui.label(style_at(MEGA.small * state.prefs.lyrics_scale.clamp(0.8, 1.4)).rich_para(text, s.on_surface));
+        let scroll = if phone {
+            crate::vertical_scroll(&child, "phone-plain-lyrics", false, true)
+        } else {
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .auto_shrink([false, false])
+        };
+        scroll.show(&mut child, |ui| {
+            let style = style_at(base * state.prefs.lyrics_scale.clamp(0.8, 1.4) * extra_scale);
+            if state.prefs.lyrics_align_center {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    ui.label(style.rich_para(text, s.on_surface));
+                });
+            } else {
+                ui.label(style.rich_para(text, s.on_surface));
+            }
             ui.add_space(16.0);
         });
+    } else if state.lyrics.loading && phone {
+        let ind = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+        let mut iui = child.new_child(
+            egui::UiBuilder::new()
+                .max_rect(ind)
+                .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown))
+                .id_salt("phone-lyrics-loading"),
+        );
+        iui.add(crate::components::LoadingIndicator::new().contained(true).size(48.0));
     } else {
         let text = if state.lyrics.loading { nikgob_core::i18n::lyrics().searching } else { nikgob_core::i18n::lyrics().no_text };
-        child.painter().text(rect.center(), Align2::CENTER_CENTER, text, style_at(MEGA.small).font_id(), s.on_surface_variant);
+        child.painter().text(rect.center(), Align2::CENTER_CENTER, text, style_at(base).font_id(), s.on_surface_variant);
     }
     let text = state.lyrics.plain.as_deref().is_some_and(|t| !t.trim().is_empty());
     text.then_some(column.left())

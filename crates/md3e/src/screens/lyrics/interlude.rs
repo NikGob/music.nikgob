@@ -59,6 +59,7 @@ pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Durati
     let reveal = 1.0 - (1.0 - reveal).powi(3);
     let thick_form = prefs.lyrics_gap_style >= 2;
     let base_radius = if thick_form { 16.0 } else { 13.0 } * k;
+    let base_thick = if thick_form { 6.0 } else { 3.0 } * k;
     let c = pos2(line.left() + 2.0 * k + base_radius, line.center().y);
     if countdown {
         let ease = 1.0 - (1.0 - (age / 0.22).clamp(0.0, 1.0)).powi(3);
@@ -105,15 +106,17 @@ pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Durati
     // it is still when paused and goes on from there.
     let ramp = (progress / 0.1).min((1.0 - progress) / 0.05).clamp(0.0, 1.0);
     let height = prefs.lyrics_gap_height.clamp(0.5, 2.0);
-    // About half the stroke: anything less reads as a lumpy polygon, and
-    // the tip (where the wave comes out) looks straight half the time.
-    // Fewer crests stand taller, more lie lower: «Количество волн» shows as
-    // a few big waves or a fine ripple, not the same ring.
-    let count = (8.0 / prefs.lyrics_gap_waves.clamp(3.0, 16.0)).sqrt().clamp(0.7, 1.6);
+    // Crest count is chosen automatically from the ring's proportions and the
+    // user's wave height so every height stays smooth, balanced and fold-free.
+    let base_amp_factor = if thick_form { 0.105 } else { 0.12 };
+    let bass_boost = if motion && playing { 0.28 * bass.clamp(0.0, 1.0) } else { 0.0 };
     let requested_amp = if prefs.lyrics_gap_style % 2 == 1 {
-        ramp * k * shrink * height * count * (1.4 + 0.5 * if motion && playing { bass.clamp(0.0, 1.0) } else { 0.0 })
-    } else { 0.0 };
-    let (waves, amp) = wave_geometry(prefs.lyrics_gap_waves, radius, thick, requested_amp, height);
+        ramp * radius * base_amp_factor * height * (1.0 + bass_boost)
+    } else {
+        0.0
+    };
+    let auto_waves = auto_wave_count(base_radius, base_thick, height);
+    let (waves, amp) = wave_geometry(auto_waves, radius, thick, requested_amp, height);
     let amp = amp * (1.0 - close);
     // The song's own time: it stops where it is on a pause and goes on from
     // there (the wall clock while playing and 0 when paused made the wave
@@ -244,9 +247,30 @@ pub(super) fn ribbon(pts: &[egui::Pos2], width: f32, closed: bool, color: Color3
     egui::Shape::mesh(mesh)
 }
 
-/// The crests and their height for a ring of `radius` and `stroke`: at
-/// most `height` × 12 % of a wavelength, and never so high that the thick
-/// stroke folds over itself.
+/// Automatically picks the most balanced integer crest count for a ring of
+/// `base_radius` and `base_stroke` at `height` (0.5..=2.0), keeping waves
+/// proportional and guaranteed free of inner-stroke folding.
+pub(super) fn auto_wave_count(base_radius: f32, base_stroke: f32, height: f32) -> f32 {
+    let h = height.clamp(0.5, 2.0);
+    let radius = base_radius.max(1.0);
+    let stroke = base_stroke.max(0.5);
+    let thick_form = stroke > radius * 0.30;
+    let desired_amp = radius * (if thick_form { 0.105 } else { 0.12 }) * h;
+    let target_wl = (desired_amp / 0.135).max(stroke * 2.45).max(radius * 0.72);
+    let circ = std::f32::consts::TAU * radius;
+    let mut n = (circ / target_wl).round().clamp(4.0, 9.0);
+    while n > 4.0 {
+        let fold = (2.0 * radius * radius / stroke - radius).max(0.0) / (n * n + 1.0);
+        if fold >= desired_amp * 1.05 {
+            break;
+        }
+        n -= 1.0;
+    }
+    n
+}
+
+/// The crests and their height for a ring of `radius` and `stroke`: smooth
+/// organic proportions without ever letting the thick stroke fold over itself.
 pub(super) fn wave_geometry(waves: f32, radius: f32, stroke: f32, requested_amp: f32, height: f32) -> (f32, f32) {
     let waves = waves.clamp(3.0, 16.0).round();
     let wavelength = std::f32::consts::TAU * radius / waves;

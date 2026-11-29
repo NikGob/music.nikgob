@@ -239,6 +239,7 @@ impl Worker {
             w.retry_only.remove(&id);
             w.asked.remove(&id);
             w.offer_keys.remove(&id);
+            w.confirmed_fetch.remove(&id);
             self.wish_line_drop(id);
         }
         self.set_item(id, |i| {
@@ -500,17 +501,50 @@ impl Worker {
 
     // ------------------------------------------------------------- view
 
+    /// Priority ordering of wishlist rows: active/confirmation items first,
+    /// then user-requested items (including real «Не нашлось» misses, with
+    /// truly missing items ahead of YouTube fallback copies), and background
+    /// quality upgrades (such as «FLAC не нашлось») after them.
+    pub(super) fn wish_sort_key(
+        status: WishlistStatus,
+        origin: WishlistOrigin,
+        has_copy: bool,
+        created_at: i64,
+    ) -> (u8, u8, std::cmp::Reverse<i64>) {
+        let upgrade = origin == WishlistOrigin::Upgrade;
+        let (band, sub) = match status {
+            WishlistStatus::Confirm => (0, u8::from(upgrade)),
+            WishlistStatus::Downloading => (1, u8::from(upgrade)),
+            WishlistStatus::Searching if !upgrade => (2, 0),
+            WishlistStatus::New if !upgrade => (2, 1),
+            WishlistStatus::Waiting if !upgrade => (2, 2),
+            WishlistStatus::NoTorrent | WishlistStatus::Failed if !upgrade => (3, u8::from(has_copy)),
+            WishlistStatus::Searching => (4, 0),
+            WishlistStatus::New => (4, 1),
+            WishlistStatus::Waiting => (4, 2),
+            WishlistStatus::NoTorrent | WishlistStatus::Failed => (5, 0),
+            WishlistStatus::Done => (6, u8::from(upgrade)),
+            WishlistStatus::Dismissed => (7, u8::from(upgrade)),
+        };
+        (band, sub, std::cmp::Reverse(created_at))
+    }
+
     pub(crate) fn publish_wishlist(&mut self) {
         // Downloaded already, or a track of an album item: not a row of
         // its own.
         let covered = self.lib.wishlist_covered().unwrap_or_default();
-        let mut items = self.lib.list_wishlist().unwrap_or_default();
-        items.retain(|i| !covered.contains(&i.id));
-        items.sort_by(|a, b| {
-            status_rank(a.status)
-                .cmp(&status_rank(b.status))
-                .then(b.created_at.cmp(&a.created_at))
-        });
+        let raw_items = self.lib.list_wishlist().unwrap_or_default();
+        let mut items: Vec<(WishlistItem, bool)> = raw_items
+            .into_iter()
+            .filter(|i| !covered.contains(&i.id))
+            .map(|item| {
+                let copy = item.scope == WishlistScope::Track
+                    && !matches!(item.status, WishlistStatus::Done | WishlistStatus::Dismissed)
+                    && self.copy_quality(&item).is_some();
+                (item, copy)
+            })
+            .collect();
+        items.sort_by_key(|(item, copy)| Self::wish_sort_key(item.status, item.origin, *copy, item.created_at));
         let now = Self::now();
         let loc = self.locale();
         let youtube = self.service(Service::Youtube).is_some();
@@ -531,7 +565,8 @@ impl Worker {
         let mut seen: HashMap<WishlistId, (WishlistStatus, bool)> = HashMap::new();
         let recovering = !self.streaming.wish.unstuck.0.is_empty();
         let mut covers = Vec::new();
-        for item in &items {
+        for (item, copy) in &items {
+            let copy = *copy;
             let track = item.track_id.and_then(|t| self.lib.get_track(t).ok().flatten());
             let release_id = item.release_id.or(track.as_ref().and_then(|t| t.release_id));
             let release = release_id.and_then(|r| {
@@ -589,9 +624,6 @@ impl Worker {
                 }
             }
             let files_wait = item.status == WishlistStatus::Confirm && self.files_wait(item.id);
-            let copy = item.scope == WishlistScope::Track
-                && !matches!(item.status, WishlistStatus::Done | WishlistStatus::Dismissed)
-                && self.copy_quality(item).is_some();
             let source = (item.status == WishlistStatus::Downloading)
                 .then(|| self.streaming.wish.from.get(&item.id).cloned())
                 .flatten();

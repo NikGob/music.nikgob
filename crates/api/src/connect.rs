@@ -178,10 +178,10 @@ pub async fn load(
     paired: Option<Extension<Paired>>,
     bytes: Bytes,
 ) -> Result<Json<ZoneLoaded>, ApiError> {
-    // A token with the player's right, or a device of the owner's: a
-    // guest's device does not replace this queue.
+    // Block both Guest API tokens and paired Guest devices from overwriting
+    // this zone's queue.
     let paired = paired.is_some();
-    if paired && !owner_device(paired, &caller) {
+    if caller.actor == nikgob_view::ApiActor::Guest || (paired && !owner_device(paired, &caller)) {
         return Err(not_for("Only for the owner's devices"));
     }
     let snap: ZoneSnapshot = body(&bytes)?;
@@ -251,11 +251,13 @@ mod tests {
         sh: Arc<Shared>,
         local: crate::LocalApi,
         tracks: Vec<TrackId>,
+        _tmp: tempfile::TempDir,
     }
 
     /// A player whose library has `with` tracks with a file and `without`
     /// tracks without one, its API in this process.
     fn fixture(with: usize, without: usize) -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
         let lib = Library::open_in_memory().unwrap();
         let mut tracks = Vec::new();
         for i in 0..with + without {
@@ -271,7 +273,7 @@ mod tests {
             nikgob_runtime::RuntimeConfig {
                 library: lib.clone(),
                 streams: Vec::new(),
-                library_dir: std::env::temp_dir(),
+                library_dir: tmp.path().to_path_buf(),
                 prefs: nikgob_view::Prefs::default(),
                 prefs_path: None,
                 settings_path: None,
@@ -283,7 +285,7 @@ mod tests {
         let ctx = crate::ApiContext { runtime: rt.handle(), library: lib, wake, media_roots: Vec::new() };
         let sh = Arc::new(Shared::new(ctx));
         let local = crate::LocalApi::new(sh.clone());
-        Fixture { rt, sh, local, tracks }
+        Fixture { rt, sh, local, tracks, _tmp: tmp }
     }
 
     fn caller() -> Caller {
@@ -415,6 +417,15 @@ mod tests {
         assert!(f.rt.state().queue.current.is_none(), "nothing loaded");
         let r = ask(Request::get("/v1/player/snapshot").body(Body::empty()).unwrap()).await;
         assert_eq!(r.status(), StatusCode::OK, "reading is fine");
+
+        // A non-paired Guest API token is also blocked from overwriting the queue.
+        let guest_token = Caller { token_id: "tok_guest".into(), name: "Guest token".into(), preset: ApiPreset::Full, actor: ApiActor::Guest };
+        let payload = Bytes::from(serde_json::json!({"tracks": [f.tracks[0]], "index": 0}).to_string());
+        let Err(err) = load(State(f.sh.clone()), Extension(guest_token), None, payload).await else {
+            panic!("expected forbidden for guest token");
+        };
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert!(f.rt.state().queue.current.is_none(), "guest token must not overwrite queue");
     }
 
     /// The output route answers a target change when it is done: a device

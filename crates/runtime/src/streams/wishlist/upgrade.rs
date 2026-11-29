@@ -44,6 +44,12 @@ fn bar_words_in(bar: UpgradeBar, loc: Locale) -> &'static str {
 const PER_HOUR: usize = 4;
 /// …and how many of them search or download at once.
 const AT_ONCE: usize = 1;
+/// Maximum open unreviewed upgrade proposals waiting in «Подтверди» before
+/// background upgrade searches pause until the user reviews them.
+const MAX_PENDING_CONFIRM: usize = 3;
+/// Minimum spacing between automatic background upgrade searches so proposals
+/// trickle in calmly instead of bursting all at once.
+const MIN_GAP: Duration = Duration::from_secs(15 * 60);
 /// The first one starts this long after the app did (it has enough to do then).
 const FIRST_AFTER: Duration = Duration::from_secs(10 * 60);
 const HOUR: Duration = Duration::from_secs(3600);
@@ -60,6 +66,25 @@ const CANDIDATES: u32 = 50;
 pub(crate) fn upgrade_slots(recent: &[Instant], busy: usize, now: Instant) -> usize {
     let last_hour = recent.iter().filter(|t| now.saturating_duration_since(**t) < HOUR).count();
     PER_HOUR.saturating_sub(last_hour).min(AT_ONCE.saturating_sub(busy))
+}
+
+/// [`upgrade_slots`] with background throttling: pauses new background upgrade
+/// searches while `pending_confirm >= MAX_PENDING_CONFIRM` unreviewed upgrade
+/// proposals are already waiting in «Подтверди», and spaces consecutive
+/// starts by at least [`MIN_GAP`].
+pub(crate) fn upgrade_slots_capped(
+    recent: &[Instant],
+    busy: usize,
+    pending_confirm: usize,
+    now: Instant,
+) -> usize {
+    if pending_confirm >= MAX_PENDING_CONFIRM {
+        return 0;
+    }
+    if recent.iter().any(|t| now.saturating_duration_since(*t) < MIN_GAP) {
+        return 0;
+    }
+    upgrade_slots(recent, busy, now)
 }
 
 /// When an item searched at `now_ms` is searched again (unix ms); `None`:
@@ -465,8 +490,21 @@ impl Worker {
                 busy_upgrades += usize::from(i.origin == WishlistOrigin::Upgrade);
             }
         }
+        let pending_confirm = self
+            .lib
+            .list_wishlist_by_status(WishlistStatus::Confirm)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|i| i.origin == WishlistOrigin::Upgrade)
+            .count();
         self.streaming.wish.upgrade_runs.retain(|t| now.saturating_duration_since(*t) < HOUR);
-        let mut free = upgrade_slots(&self.streaming.wish.upgrade_runs, busy_upgrades, now).min(limit.saturating_sub(busy));
+        let mut free = upgrade_slots_capped(
+            &self.streaming.wish.upgrade_runs,
+            busy_upgrades,
+            pending_confirm,
+            now,
+        )
+        .min(limit.saturating_sub(busy));
         let now_ms = Self::now();
         for _ in 0..ROUNDS {
             if free == 0 {
@@ -558,6 +596,8 @@ impl Worker {
         w.upgrade_from.remove(&id);
         w.upgrade_have.remove(&id);
         w.upgrade_dups.remove(&id);
+        w.offer_keys.remove(&id);
+        w.confirmed_fetch.remove(&id);
     }
 
     /// «Никогда»: the items that wait for their next search go (one the
@@ -603,6 +643,7 @@ impl Worker {
         self.set_item(id, |i| {
             i.status = WishlistStatus::NoTorrent;
             i.next_try_at = Some(next);
+            i.candidates_json = None;
             i.note = Some(super::note_code(nikgob_core::i18n::status::WishNote::NothingBetter));
             if found_nothing {
                 asked = i.better_than.take().is_some();
@@ -619,13 +660,13 @@ impl Worker {
         self.publish_wishlist();
     }
 
-    /// «Оставить как есть» on a copy the user asked for by hand: it is
-    /// turned down (a click on «Найти качество лучше…» asks again); never
-    /// handed to the schedule, which may replace files without asking.
-    /// False for any other item.
+    /// «Оставить как есть» on a quality upgrade card (manual or automatic):
+    /// dismisses the upgrade so it is not re-offered in the background (a
+    /// manual click on «Найти качество лучше…» still searches again).
+    /// False for non-upgrade items.
     pub(super) fn upgrade_kept(&mut self, id: WishlistId) -> bool {
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return false };
-        if item.origin != WishlistOrigin::Upgrade || item.better_than.is_none() {
+        if item.origin != WishlistOrigin::Upgrade {
             return false;
         }
         log::info!("upgrade: the user keeps the file of {}", item.title.as_deref().unwrap_or("?"));
@@ -774,9 +815,14 @@ impl Worker {
         }
     }
 
-    /// Better copies wait in «Подтверди»: «История» says what was found.
+    /// Better copies wait in «Подтверди»: only user-initiated lookups log an
+    /// entry in «История» before replacement; background proposals stay quiet
+    /// in «Подтверди» until the user decides.
     pub(super) fn upgrade_offered(&mut self, id: WishlistId, shown: &[Offer]) {
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
+        if item.better_than.is_none() {
+            return;
+        }
         let have = self.upgrade_worst(&item);
         let found = shown.first().and_then(|o| o.format.clone());
         let what = StoredLine::FoundInstead { found, have }.encode();
@@ -880,6 +926,10 @@ impl Worker {
         // What came did not make it better (another release, the same
         // quality, a fake, not the song): the next offer, else the next search.
         if matches!(item.status, WishlistStatus::Downloading | WishlistStatus::Confirm) {
+            self.streaming.wish.confirmed_fetch.remove(&id);
+            if let Some(key) = self.streaming.wish.offer_keys.remove(&id) {
+                self.note_failed_offer_key(item, &key);
+            }
             self.streaming.wish.from.remove(&id);
             self.streaming.wish.turned.remove(&id);
             let next = self.wish_next_candidate(id);
@@ -970,6 +1020,42 @@ mod tests {
         assert_eq!(upgrade_slots(&four, 0, now), 0, "{PER_HOUR} an hour");
         let old = [now - 70 * MIN, now - 65 * MIN, now - 61 * MIN, now - 60 * MIN];
         assert_eq!(upgrade_slots(&old, 0, now), 1, "the hour went by");
+    }
+
+    /// Background upgrades pause while unreviewed proposals wait in Confirm
+    /// and space consecutive searches apart by MIN_GAP.
+    #[test]
+    fn background_upgrades_cap_pending_confirms_and_pace_starts() {
+        let now = Instant::now() + 2 * HOUR;
+        assert_eq!(upgrade_slots_capped(&[], 0, 0, now), AT_ONCE);
+        assert_eq!(upgrade_slots_capped(&[], 0, MAX_PENDING_CONFIRM - 1, now), AT_ONCE);
+        assert_eq!(
+            upgrade_slots_capped(&[], 0, MAX_PENDING_CONFIRM, now),
+            0,
+            "pending confirm cap reached"
+        );
+        assert_eq!(
+            upgrade_slots_capped(&[], 0, MAX_PENDING_CONFIRM + 2, now),
+            0,
+            "above pending confirm cap"
+        );
+
+        // A recent search within MIN_GAP holds the next start even if hourly
+        // quota and pending confirm cap still have room.
+        let just_ran = [now - (MIN_GAP - Duration::from_secs(1))];
+        assert_eq!(upgrade_slots_capped(&just_ran, 0, 0, now), 0, "paced by MIN_GAP");
+
+        let spaced = [now - MIN_GAP];
+        assert_eq!(upgrade_slots_capped(&spaced, 0, 0, now), AT_ONCE, "MIN_GAP elapsed");
+
+        // Hourly cap still holds when spaced out.
+        let four_spaced = [
+            now - 59 * MIN,
+            now - 44 * MIN,
+            now - 29 * MIN,
+            now - 15 * MIN,
+        ];
+        assert_eq!(upgrade_slots_capped(&four_spaced, 0, 0, now), 0, "hourly limit");
     }
 
     /// The next search of a file: a day, a week or a month on; never.

@@ -10,17 +10,17 @@ use nikgob_motion::Spring;
 /// A press held this long without moving is a long press.
 pub const LONG_PRESS: f64 = 0.38;
 /// A row swiped this far to the right does its swipe action.
-pub const SWIPE_TRIGGER: f32 = 72.0;
+pub const SWIPE_TRIGGER: f32 = 56.0;
 /// Movement under this is still a tap (or a long press).
-const SLOP: f32 = 8.0;
-/// A swipe starts once the finger went this far sideways (and mostly so).
-const SWIPE_START: f32 = 14.0;
+const SLOP: f32 = 7.0;
+/// A swipe starts once the finger went this far sideways (and clearly horizontally).
+const SWIPE_START: f32 = 16.0;
 /// A fling faster than this (dp/s) decides by its direction alone.
-pub const FLING: f32 = 650.0;
+pub const FLING: f32 = 220.0;
 /// The left edge a back swipe starts from.
 pub const EDGE: f32 = 24.0;
 /// A back swipe this long goes back.
-pub const BACK_TRIGGER: f32 = 96.0;
+pub const BACK_TRIGGER: f32 = 68.0;
 
 /// A value on a spring that a finger can hold and let go of with its
 /// speed: the spring starts from that speed, so a fling carries on.
@@ -104,6 +104,21 @@ pub fn settles_open(fraction: f32, velocity: f32, span: f32) -> bool {
     }
 }
 
+/// Directional settle decision from `from` (0 closed … 1 open): starting open,
+/// pulling down past ~18% of the span (or a downward fling) closes cleanly;
+/// starting closed, pulling up past ~18% (or an upward fling) opens cleanly.
+pub fn settles_open_from(from: f32, fraction: f32, velocity: f32) -> bool {
+    if velocity > FLING {
+        true
+    } else if velocity < -FLING {
+        false
+    } else if from > 0.5 {
+        fraction > 0.82
+    } else {
+        fraction > 0.18
+    }
+}
+
 /// A drag past where it acts goes on with resistance.
 pub fn rubber(x: f32, limit: f32) -> f32 {
     if x <= limit { x } else { limit + (x - limit) * 0.35 }
@@ -138,33 +153,62 @@ struct Press {
 pub fn row(ui: &Ui, rect: Rect, id: Id, right: bool, left: bool) -> RowGesture {
     let response = ui.interact(rect, id, Sense::click());
     let ctx = ui.ctx().clone();
-    let (pressed, down, origin, pos, now) = ctx.input(|i| {
-        (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(), i.time)
+    let blocked = nikgob_md3e::is_control_drag(&ctx) || nikgob_md3e::is_scroll_blocked(&ctx);
+    let (pressed, down, origin, pos, latest, now) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+            i.pointer.latest_pos(),
+            i.time,
+        )
     });
     let key = id.with("press");
+    if blocked {
+        ctx.data_mut(|d| d.remove::<Press>(key));
+        return RowGesture { tap: false, long: false, offset: 0.0, swiped: false, swiped_left: false, response };
+    }
     let mut st: Option<Press> = ctx.data(|d| d.get_temp(key));
     if pressed
         && let Some(o) = origin
+        && !nikgob_md3e::is_pointer_occluded(&ctx, o)
         && ui.clip_rect().intersect(rect).contains(o)
     {
         st = Some(Press { origin: o, t0: now, long: false, swipe: false, moved: false });
     }
-    let mut g = RowGesture { tap: false, long: response.secondary_clicked(), offset: 0.0, swiped: false, swiped_left: false, response };
+    let occluded_now = origin.or(pos).or(latest).is_some_and(|p| nikgob_md3e::is_pointer_occluded(&ctx, p));
+    let mut g = RowGesture {
+        tap: false,
+        long: !occluded_now && response.secondary_clicked(),
+        offset: 0.0,
+        swiped: false,
+        swiped_left: false,
+        response,
+    };
     match st {
         Some(mut p) if down => {
-            let d = pos.map_or(Vec2::ZERO, |q| q - p.origin);
+            let d = pos.or(latest).map_or(Vec2::ZERO, |q| q - p.origin);
+            let locked = nikgob_md3e::drag_axis(&ctx);
             if !p.swipe && !p.long && !p.moved {
-                let sideways = d.x.abs() > SWIPE_START && d.x.abs() > d.y.abs() * 1.4;
-                if sideways && ((right && d.x > 0.0) || (left && d.x < 0.0)) {
-                    p.swipe = true;
-                } else if d.length() > SLOP {
+                if locked == nikgob_md3e::DragAxis::Vertical {
                     p.moved = true;
-                } else if now - p.t0 >= LONG_PRESS {
-                    p.long = true;
-                    g.long = true;
+                } else {
+                    let sideways = d.x.abs() > SWIPE_START && d.x.abs() > d.y.abs() * 1.8;
+                    if sideways && ((right && d.x > 0.0) || (left && d.x < 0.0)) {
+                        p.swipe = true;
+                    } else if d.y.abs() > SLOP && d.y.abs() > d.x.abs() {
+                        p.moved = true;
+                    } else if d.length() > SWIPE_START * 1.5 {
+                        p.moved = true;
+                    } else if now - p.t0 >= LONG_PRESS {
+                        p.long = true;
+                        g.long = true;
+                    }
                 }
             }
             if p.swipe {
+                nikgob_md3e::set_drag_axis(&ctx, nikgob_md3e::DragAxis::Horizontal);
                 let x = if right { d.x.max(if left { f32::MIN } else { 0.0 }) } else { d.x.min(0.0) };
                 g.offset = rubber(x.abs(), SWIPE_TRIGGER) * x.signum();
             }
@@ -176,7 +220,7 @@ pub fn row(ui: &Ui, rect: Rect, id: Id, right: bool, left: bool) -> RowGesture {
             ctx.data_mut(|d| d.insert_temp(key, p));
         }
         Some(p) => {
-            let d = pos.map_or(Vec2::ZERO, |q| q - p.origin);
+            let d = pos.or(latest).map_or(Vec2::ZERO, |q| q - p.origin);
             if p.swipe {
                 g.swiped = right && d.x >= SWIPE_TRIGGER;
                 g.swiped_left = left && d.x <= -SWIPE_TRIGGER;
@@ -185,7 +229,7 @@ pub fn row(ui: &Ui, rect: Rect, id: Id, right: bool, left: bool) -> RowGesture {
             }
             ctx.data_mut(|d| d.remove::<Press>(key));
         }
-        None => g.tap = g.response.clicked(),
+        None => g.tap = !occluded_now && g.response.clicked(),
     }
     g
 }
@@ -221,23 +265,31 @@ struct Edge {
 /// The back swipe over `area` (only while there is somewhere to go back).
 pub fn edge_back(ctx: &Context, area: Rect, id: Id, enabled: bool) -> EdgeSwipe {
     let key = id.with("edge");
-    if !enabled {
+    if !enabled || nikgob_md3e::is_control_drag(ctx) || nikgob_md3e::is_scroll_blocked(ctx) {
         ctx.data_mut(|d| d.remove::<Edge>(key));
         return EdgeSwipe::default();
     }
-    let (pressed, down, origin, pos, vx) = ctx.input(|i| {
-        (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.interact_pos(), i.pointer.velocity().x)
+    let (pressed, down, origin, pos, latest, vx) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.press_origin(),
+            i.pointer.interact_pos(),
+            i.pointer.latest_pos(),
+            i.pointer.velocity().x,
+        )
     });
     let mut st: Option<Edge> = ctx.data(|d| d.get_temp(key));
     if pressed
         && let Some(o) = origin
+        && !nikgob_md3e::is_pointer_occluded(ctx, o)
         && area.contains(o)
         && o.x < area.left() + EDGE
     {
         st = Some(Edge { origin: o, swipe: false, dead: false });
     }
     let Some(mut e) = st else { return EdgeSwipe::default() };
-    let d = pos.map_or(Vec2::ZERO, |q| q - e.origin);
+    let d = pos.or(latest).map_or(Vec2::ZERO, |q| q - e.origin);
     if down {
         if !e.swipe && !e.dead {
             if d.x > SWIPE_START && d.x > d.y.abs() * 1.4 {
@@ -267,6 +319,12 @@ mod tests {
         assert!(!settles_open(0.9, -FLING - 1.0, 800.0));
         assert!(settles_open(0.6, 0.0, 800.0));
         assert!(!settles_open(0.4, 100.0, 800.0));
+        // Starting open: dragging down past 22% closes even without fling.
+        assert!(!settles_open_from(1.0, 0.72, 0.0));
+        assert!(settles_open_from(1.0, 0.85, 0.0));
+        // Starting closed: dragging up past 18% opens even without fling.
+        assert!(settles_open_from(0.0, 0.22, 0.0));
+        assert!(!settles_open_from(0.0, 0.12, 0.0));
     }
 
     #[test]

@@ -52,6 +52,7 @@ mod roll_back_tests {
             sidecar_before: None,
             sidecar_written: None,
             replaced: Replaced::default(),
+            superseded_master_files: Vec::new(),
         }
     }
 

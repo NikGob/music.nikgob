@@ -47,6 +47,19 @@ pub struct HomeRecsStrings {
     pub where_to_start: &'static str,
     /// A shelf album never played.
     pub not_heard: &'static str,
+    /// Endless feed shelves at the bottom of Главная.
+    pub feed_recently_added: &'static str,
+    pub feed_top_artists: &'static str,
+    pub feed_forgotten_tracks: &'static str,
+    pub feed_continue: &'static str,
+    pub feed_fresh_likes: &'static str,
+    pub feed_forgotten_albums: &'static str,
+    pub feed_deep_cuts: &'static str,
+    pub feed_discover_artists: &'static str,
+    pub feed_short_tracks: &'static str,
+    pub feed_long_tracks: &'static str,
+    pub feed_explore_albums: &'static str,
+    pub feed_explore_tracks: &'static str,
 }
 
 pub static RU: HomeRecsStrings = HomeRecsStrings {
@@ -78,6 +91,18 @@ pub static RU: HomeRecsStrings = HomeRecsStrings {
     from_your_library: "Из твоей библиотеки",
     where_to_start: "С чего начать",
     not_heard: "не слушал",
+    feed_recently_added: "Недавно добавлено",
+    feed_top_artists: "Твои исполнители",
+    feed_forgotten_tracks: "Давно не слушал",
+    feed_continue: "Продолжить слушать",
+    feed_fresh_likes: "Свежие лайки",
+    feed_forgotten_albums: "Забытые альбомы",
+    feed_deep_cuts: "Глубже у любимых",
+    feed_discover_artists: "Открыть в библиотеке",
+    feed_short_tracks: "Короткие и яркие",
+    feed_long_tracks: "Длинные композиции",
+    feed_explore_albums: "Ещё из коллекции",
+    feed_explore_tracks: "Ещё треки для тебя",
 };
 
 pub static EN: HomeRecsStrings = HomeRecsStrings {
@@ -109,6 +134,18 @@ pub static EN: HomeRecsStrings = HomeRecsStrings {
     from_your_library: "From your library",
     where_to_start: "Where to start",
     not_heard: "not played",
+    feed_recently_added: "Recently added",
+    feed_top_artists: "Your artists",
+    feed_forgotten_tracks: "Forgotten favorites",
+    feed_continue: "Continue listening",
+    feed_fresh_likes: "Recent likes",
+    feed_forgotten_albums: "Long unplayed albums",
+    feed_deep_cuts: "Artist deep cuts",
+    feed_discover_artists: "Artists to explore",
+    feed_short_tracks: "Quick listens",
+    feed_long_tracks: "Extended cuts",
+    feed_explore_albums: "More from your library",
+    feed_explore_tracks: "More tracks for you",
 };
 
 locale_table! {
@@ -133,6 +170,30 @@ pub fn fmt_heard_of_in(loc: Locale, heard: u32, total: u32) -> String {
     match loc {
         Locale::Ru => format!("слушал {heard} из {total}"),
         Locale::En => format!("played {heard} of {total}"),
+    }
+}
+
+/// «Ещё от Kevin Penkin» / "More from Kevin Penkin".
+pub fn fmt_feed_artist_tracks_in(loc: Locale, artist: &str) -> String {
+    match loc {
+        Locale::Ru => format!("Ещё от {artist}"),
+        Locale::En => format!("More from {artist}"),
+    }
+}
+
+/// «Альбомы Kevin Penkin» / "Albums by Kevin Penkin".
+pub fn fmt_feed_artist_albums_in(loc: Locale, artist: &str) -> String {
+    match loc {
+        Locale::Ru => format!("Альбомы {artist}"),
+        Locale::En => format!("Albums by {artist}"),
+    }
+}
+
+/// «Релизы 2024 года» / "Releases from 2024".
+pub fn fmt_feed_year_in(loc: Locale, year: i32) -> String {
+    match loc {
+        Locale::Ru => format!("Релизы {year} года"),
+        Locale::En => format!("Releases from {year}"),
     }
 }
 

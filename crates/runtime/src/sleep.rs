@@ -63,11 +63,21 @@ pub(crate) struct Sleep {
     /// How long the entries after the playing one, up to the timer's, last
     /// (None: not counted yet, or one of them has no known length).
     after_current: Option<Duration>,
+    /// Monotonically incremented whenever the sleep timer changes or ends so
+    /// stale background sleep-ramp builds are discarded cleanly.
+    pub(crate) ramp_gen: u64,
 }
 
 impl Default for Sleep {
     fn default() -> Self {
-        Self { timer: None, choice: SleepChoice::Off, level: 1.0, counted: None, after_current: None }
+        Self {
+            timer: None,
+            choice: SleepChoice::Off,
+            level: 1.0,
+            counted: None,
+            after_current: None,
+            ramp_gen: 0,
+        }
     }
 }
 
@@ -122,11 +132,18 @@ pub(crate) fn minutes_step(deadline: Instant, now: Instant, playing: bool) -> Mi
 }
 
 impl Worker {
+    /// Whether the active sleep timer is running in «Плавно ко сну» (Sleep Ramp) mode.
+    pub(crate) fn sleep_is_ramp(&self) -> bool {
+        self.sleep.timer.is_some() && self.sleep.choice.is_ramp()
+    }
+
     /// `Command::SleepTimer`.
     pub(crate) fn sleep_set(&mut self, choice: SleepChoice) {
         let timer = match choice {
             SleepChoice::Off => None,
-            SleepChoice::Minutes(m) => Some(Timer::At(Instant::now() + Duration::from_secs(u64::from(m) * 60))),
+            SleepChoice::Minutes(m) | SleepChoice::RampMinutes(m) => {
+                Some(Timer::At(Instant::now() + Duration::from_secs(u64::from(m.max(1)) * 60)))
+            }
             SleepChoice::TrackEnd if self.queue.current().is_some() => Some(Timer::TrackEnd),
             SleepChoice::ContextEnd => match self.sleep_context_end() {
                 Some(e) => Some(Timer::After(e)),
@@ -135,12 +152,20 @@ impl Worker {
             SleepChoice::TrackEnd => return,
         };
         log::info!("sleep timer: {choice:?}");
+        self.sleep.ramp_gen = self.sleep.ramp_gen.wrapping_add(1);
         self.sleep.timer = timer;
         self.sleep.choice = choice;
         self.sleep.counted = None;
+        if matches!(choice, SleepChoice::RampMinutes(_)) && self.queue.repeat == Repeat::One {
+            self.queue.repeat = Repeat::Off;
+            self.publish_player();
+        }
         self.sleep_come_back();
         self.sleep_preload();
         self.sleep_publish();
+        if let SleepChoice::RampMinutes(m) = choice {
+            self.start_sleep_ramp(m);
+        }
     }
 
     /// The last entry of the queue that autoplay did not add, neither its
@@ -293,6 +318,7 @@ impl Worker {
                 MinutesStep::Fade(level) => self.sleep_fade(level, STEP),
                 MinutesStep::End => {
                     log::info!("sleep timer: time is up");
+                    self.sleep.ramp_gen = self.sleep.ramp_gen.wrapping_add(1);
                     self.sleep.timer = None;
                     self.sleep.choice = SleepChoice::Off;
                     if matches!(self.status, Status::Playing | Status::Buffering) {
@@ -405,6 +431,7 @@ impl Worker {
     /// its start, silent until played again.
     pub(crate) fn sleep_crossed(&mut self) {
         log::info!("sleep timer: the next track had begun, paused at its start");
+        self.sleep.ramp_gen = self.sleep.ramp_gen.wrapping_add(1);
         self.sleep.timer = None;
         self.sleep.choice = SleepChoice::Off;
         self.sleep_fade(0.0, Duration::ZERO);
@@ -425,6 +452,7 @@ impl Worker {
             return false;
         }
         log::info!("sleep timer: the music it waited for ended");
+        self.sleep.ramp_gen = self.sleep.ramp_gen.wrapping_add(1);
         self.sleep.timer = None;
         self.sleep.choice = SleepChoice::Off;
         match self.queue.advance_auto() {

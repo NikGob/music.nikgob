@@ -111,15 +111,31 @@ fn devices<'a>(state: &'a ViewState, wall: i64) -> Vec<Dev<'a>> {
         let progress = p.duration.filter(|d| !d.is_zero()).map(|d| (p.position_now().as_secs_f32() / d.as_secs_f32()).clamp(0.0, 1.0));
         (t.title.clone(), t.artist.clone(), progress)
     });
+    let (this_bar, this_number) = if let Some(t) = m.this.transfer {
+        let f = if t.total == 0 { 0.0 } else { (t.done as f64 / t.total as f64).clamp(0.0, 1.0) as f32 };
+        (Some((f, 0.0)), Some((mesh_ui::transfer_line(&t), false)))
+    } else if let Some(c) = m.this.copy
+        && c.goal > 0
+        && c.done < c.goal
+    {
+        let f = (c.done as f64 / c.goal as f64).clamp(0.0, 1.0) as f32;
+        let t = nikgob_view::MeshTransfer { done: c.done, total: c.goal, paused: false, speed: 0 };
+        (Some((f, 0.0)), Some((mesh_ui::transfer_line(&t), false)))
+    } else {
+        (
+            mesh_ui::this_bar_parts(&state.downloads.storage),
+            mesh_ui::this_storage_line(&state.downloads.storage).map(|t| (t, false)),
+        )
+    };
     let mut out = vec![Dev {
         id: "",
         name: this_name(m),
-        kind: MeshKind::Pc,
+        kind: m.this.kind,
         look: mesh_ui::this_look(state),
         node: None,
         playing: here,
-        bar: mesh_ui::this_bar_parts(&state.downloads.storage),
-        number: mesh_ui::this_storage_line(&state.downloads.storage).map(|t| (t, false)),
+        bar: this_bar,
+        number: this_number,
     }];
     for n in &m.nodes {
         let playing = n.playing.as_ref().filter(|_| n.online).map(|pl| {
@@ -286,7 +302,30 @@ fn map_fits(width: f32, passport: bool) -> bool {
 
 /// Each transfer's speed, smoothed, from how its bytes moved.
 fn track_speeds(map: &mut MapState, m: &MeshView, now: f64) {
-    map.speeds.retain(|id, _| m.node(id).is_some_and(|n| n.transfer.is_some()));
+    map.speeds.retain(|id, _| {
+        if id.is_empty() {
+            m.this.transfer.is_some()
+        } else {
+            m.node(id).is_some_and(|n| n.transfer.is_some())
+        }
+    });
+    if let Some(t) = m.this.transfer {
+        let e = map.speeds.entry(String::new()).or_insert((t.done, now, t.speed as f64));
+        if t.speed > 0 {
+            e.2 = t.speed as f64;
+            e.0 = t.done;
+            e.1 = now;
+        } else if t.done != e.0 {
+            let dt = (now - e.1).max(0.05);
+            let inst = t.done.saturating_sub(e.0) as f64 / dt;
+            e.2 = if e.2 == 0.0 { inst } else { e.2 * 0.7 + inst * 0.3 };
+            e.0 = t.done;
+            e.1 = now;
+        } else if now - e.1 > 3.0 {
+            e.2 *= 0.5;
+            e.1 = now;
+        }
+    }
     for n in &m.nodes {
         let Some(t) = n.transfer else { continue };
         let e = map.speeds.entry(n.id.clone()).or_insert((t.done, now, 0.0));
@@ -369,7 +408,7 @@ fn map(ui: &mut Ui, area: Rect, state: &ViewState, devs: &[Dev<'_>], mem: &mut M
     // What flows, under the cards.
     if let Some(this) = rects.first().copied() {
         for (i, d) in devs.iter().enumerate().skip(1) {
-            links(ui, this, rects[i], d, mem, state.target.as_ref().is_some_and(|t| t.node_id == d.id));
+            links(ui, this, rects[i], d, mem, state.target.as_ref().is_some_and(|t| t.node_id == d.id), state.mesh.this.transfer);
         }
     }
     let mut clicked = None;
@@ -448,6 +487,7 @@ fn column(ui: &mut Ui, area: Rect, state: &ViewState, devs: &[Dev<'_>], mem: &mu
         }
         let (foot_rect, _) = ui.allocate_exact_size(vec2(w, FOOT_H), Sense::hover());
         foot(ui, foot_rect, state, mem, out);
+        ui.add_space(16.0);
     });
     let mut open = mem.map.selected.is_some();
     let sel = mem.map.selected.clone();
@@ -492,7 +532,7 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, selected: bool, m: &MeshView, mova
     let layer = anim::fraction(
         &ctx,
         id.with("layer"),
-        if response.is_pointer_button_down_on() { state::PRESSED } else if response.hovered() { state::HOVER } else { 0.0 },
+        if response.is_pointer_button_down_on() { state::PRESSED } else if !crate::suppress_hover(&ctx) && response.hovered() { state::HOVER } else { 0.0 },
         motion.fast_effects,
     );
     paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
@@ -553,14 +593,15 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, selected: bool, m: &MeshView, mova
     if let Some((music, masters)) = d.bar {
         mesh_ui::paint_bar(&clip_ui, Rect::from_min_size(bottom.min, vec2(bottom.width(), 6.0)), music, masters);
     }
+    let profile_label = d.node.map(|n| n.profile.label()).or_else(|| m.paired.then(|| m.this.profile.label()));
     if let Some((text, error)) = &d.number {
         let color = if *error { s.error } else { s.on_surface_variant };
-        let w = if d.node.is_some() { bottom.width() * 0.62 } else { bottom.width() };
+        let w = if profile_label.is_some() { bottom.width() * 0.62 } else { bottom.width() };
         let g = mesh_ui::text_line(clip_ui.painter(), text, TypeRole::LabelSmall, color, w);
         clip_ui.painter().galley(pos2(bottom.left(), bottom.bottom() - g.size().y), g, color);
     }
-    if let Some(n) = d.node {
-        let g = mesh_ui::text_line(clip_ui.painter(), n.profile.label(), TypeRole::LabelSmall, s.on_surface_variant, bottom.width() * 0.36);
+    if let Some(label) = profile_label {
+        let g = mesh_ui::text_line(clip_ui.painter(), label, TypeRole::LabelSmall, s.on_surface_variant, bottom.width() * 0.36);
         clip_ui.painter().galley(pos2(bottom.right() - g.size().x, bottom.bottom() - g.size().y), g, s.on_surface_variant);
     }
     (response, act)
@@ -580,7 +621,7 @@ fn guest_mark(ui: &mut Ui) {
 /// playing there (`ours`: its remote; music the device plays on its own is
 /// only on its card). Each grows from this computer and fades away when it
 /// ends.
-fn links(ui: &mut Ui, from: Rect, to: Rect, d: &Dev<'_>, mem: &MeshUi, ours: bool) {
+fn links(ui: &mut Ui, from: Rect, to: Rect, d: &Dev<'_>, mem: &MeshUi, ours: bool, this_transfer: Option<nikgob_view::MeshTransfer>) {
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let (s, motion) = (theme.scheme, theme.motion);
@@ -588,21 +629,33 @@ fn links(ui: &mut Ui, from: Rect, to: Rect, d: &Dev<'_>, mem: &MeshUi, ours: boo
     let id = egui::Id::new(("mesh-map-link", d.id));
     let a = edge_point(from, to.center(), 8.0);
     let b = edge_point(to, from.center(), 8.0);
-    // Files: a wave, its phase running toward the device.
-    let files = anim::fraction(&ctx, id.with("files"), if n.transfer.is_some() { 1.0 } else { 0.0 }, motion.default_spatial).clamp(0.0, 1.0);
+    // Files: either the remote device is pulling from us (a -> b), OR this
+    // device is pulling from an online owner peer (b -> a).
+    let incoming = n.transfer.is_none() && this_transfer.is_some() && n.online && n.scope == nikgob_view::MeshScope::Owner;
+    let active_transfer = n.transfer.or(if incoming { this_transfer } else { None });
+    let (src_pt, dst_pt) = if incoming { (b, a) } else { (a, b) };
+    let files = anim::fraction(&ctx, id.with("files"), if active_transfer.is_some() { 1.0 } else { 0.0 }, motion.default_spatial).clamp(0.0, 1.0);
     if files > 0.002 {
-        let paused = n.transfer.is_some_and(|t| t.paused);
-        let running = !paused && n.transfer.is_some() && !theme.reduced_motion;
+        let paused = active_transfer.is_some_and(|t| t.paused);
+        let running = !paused && active_transfer.is_some() && !theme.reduced_motion;
         let calm = anim::fraction(&ctx, id.with("calm"), if running { 1.0 } else { 0.0 }, motion.default_effects);
         let phase = mesh_ui::spin(&ctx, id.with("phase"), running, 1.0 / 0.8);
-        let end = a + (b - a) * files;
-        mesh_ui::wave_between(ui, a, end, 3.0 * calm, 36.0, phase, Stroke::new(4.0, s.primary.gamma_multiply(files)));
+        let end = src_pt + (dst_pt - src_pt) * files;
+        mesh_ui::wave_between(ui, src_pt, end, 3.0 * calm, 36.0, phase, Stroke::new(4.0, s.primary.gamma_multiply(files)));
         // The capsule on the line: the speed, while bytes come.
-        let speed = mem.map.speeds.get(&n.id).map_or(0.0, |e| e.2);
+        let speed = if incoming {
+            active_transfer
+                .map(|t| t.speed as f64)
+                .filter(|v| *v > 0.0)
+                .or_else(|| mem.map.speeds.get("").map(|e| e.2))
+                .unwrap_or(0.0)
+        } else {
+            mem.map.speeds.get(&n.id).map_or(0.0, |e| e.2)
+        };
         if files > 0.6 && !paused && speed > 0.0 {
             let alpha = ((files - 0.6) / 0.4).clamp(0.0, 1.0);
             let g = ui.painter().layout_no_wrap(speed_text(speed), TypeRole::LabelSmall.font_id(), s.on_surface);
-            let mid = a + (b - a) * 0.5;
+            let mid = src_pt + (dst_pt - src_pt) * 0.5;
             let cap = Rect::from_center_size(mid, vec2(g.size().x + 24.0, 28.0));
             let mut p = ui.painter().clone();
             p.set_opacity(alpha);
@@ -692,7 +745,8 @@ fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: 
     ui.painter().galley(pos2(x, head.center().y + 4.0), kind, s.on_surface_variant);
     ui.add_space(20.0);
     // What it stores, and how full it is.
-    if let Some(n) = d.node {
+    let stores_node = d.node.or_else(|| (m.paired && !m.this.id.is_empty()).then_some(&m.this));
+    if let Some(n) = stores_node {
         fact(ui, nikgob_core::i18n::mesh().stores, |ui| {
             if let Some(a) = mesh_ui::profile_chip(ui, &salt, n, true) {
                 act = Some(a);

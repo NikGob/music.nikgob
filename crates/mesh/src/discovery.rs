@@ -16,7 +16,7 @@
 //! from before.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
 use iroh::PublicKey;
@@ -69,26 +69,47 @@ pub fn instance_name(fullname: &str) -> String {
     base.trim_end_matches('.').replace("\\.", ".").replace("\\032", " ")
 }
 
-/// The addresses to dial, the home network's only ([`lan_ip_ok`]), IPv4
-/// before IPv6.
+/// The addresses to dial, home LAN and Tailscale only ([`mesh_ip_ok`]):
+/// LAN IPv4 first, then Tailscale IPv4, then LAN IPv6, then Tailscale IPv6.
 pub fn dial_order(ips: impl IntoIterator<Item = IpAddr>, port: u16) -> Vec<SocketAddr> {
-    let mut v: Vec<SocketAddr> = ips.into_iter().map(|ip| ip.to_canonical()).filter(|ip| lan_ip_ok(*ip)).map(|ip| SocketAddr::new(ip, port)).collect();
-    v.sort_by_key(|a| (!a.is_ipv4(), a.ip().to_string()));
+    let mut v: Vec<SocketAddr> =
+        ips.into_iter().map(|ip| ip.to_canonical()).filter(|ip| mesh_ip_ok(*ip)).map(|ip| SocketAddr::new(ip, port)).collect();
+    v.sort_by_key(|a| (a.is_ipv6(), is_tailscale(a.ip()), a.ip().to_string()));
     v.dedup();
     v
 }
 
+/// Tailscale's CGNAT IPv4 range, `100.64.0.0/10`.
+pub fn is_tailscale_v4(v: Ipv4Addr) -> bool {
+    let o = v.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
+}
+
 /// Tailscale's IPv6 range, `fd7a:115c:a1e0::/48`.
-fn is_tailscale_v6(v: Ipv6Addr) -> bool {
+pub fn is_tailscale_v6(v: Ipv6Addr) -> bool {
     v.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
 }
 
-/// Whether `ip` is one the owner's devices may reach each other at on the
-/// home network: a private one ([`is_private`]; an IPv4 one written as
-/// IPv6 counts as itself). Public, loopback, link-local and Tailscale's
-/// addresses never are.
+/// Whether `ip` belongs to Tailscale (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+pub fn is_tailscale(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v) => is_tailscale_v4(v),
+        IpAddr::V6(v) => is_tailscale_v6(v),
+    }
+}
+
+/// Whether `ip` is one the owner's devices may announce on home-LAN mDNS:
+/// a private RFC 1918 or non-Tailscale ULA address.
 pub fn lan_ip_ok(ip: IpAddr) -> bool {
     is_private(ip.to_canonical())
+}
+
+/// Whether `ip` is one the owner's devices may reach each other at over the
+/// mesh: either a private home-LAN address or a Tailscale tailnet address.
+/// Public, loopback, link-local and other VPN/virtual addresses never are.
+pub fn mesh_ip_ok(ip: IpAddr) -> bool {
+    let c = ip.to_canonical();
+    is_private(c) || is_tailscale(c)
 }
 
 /// A private address: RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), or an
@@ -146,29 +167,47 @@ fn same_prefix(a: u128, b: u128, bits: u8) -> bool {
     bits == 0 || (a ^ b) >> (128 - u32::from(bits)) == 0
 }
 
-/// The home network's subnets among `ifaces` (name, address, prefix
-/// length, usable: up and not point-to-point): private addresses of real
-/// cards whose prefix names a network (IPv4 /8 or longer, IPv6 /16 or
-/// longer).
+/// The reachable mesh subnets among `ifaces` (name, address, prefix length,
+/// usable): private addresses of real cards whose prefix names a network
+/// (IPv4 /8+, IPv6 /16+), plus Tailscale's tailnet (`/10` IPv4, `/48` IPv6)
+/// whenever this device has an active Tailscale interface.
 pub fn subnets_in(ifaces: &[(&str, IpAddr, u8, bool)]) -> Vec<Subnet> {
-    let mut out: Vec<Subnet> = ifaces
-        .iter()
-        .filter(|(name, ip, prefix, usable)| *usable && lan_ip_ok(*ip) && !virtual_iface(name) && *prefix >= if ip.is_ipv4() { 8 } else { 16 })
-        .map(|(_, ip, prefix, _)| Subnet { ip: *ip, prefix: *prefix })
-        .collect();
-    out.dedup();
+    let mut out: Vec<Subnet> = Vec::new();
+    for &(name, ip, prefix, usable) in ifaces {
+        if !usable {
+            continue;
+        }
+        let canon = ip.to_canonical();
+        if is_tailscale(canon) {
+            let sub = match canon {
+                IpAddr::V4(_) => Subnet { ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), prefix: 10 },
+                IpAddr::V6(_) => Subnet { ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0)), prefix: 48 },
+            };
+            if !out.contains(&sub) {
+                out.push(sub);
+            }
+            continue;
+        }
+        if lan_ip_ok(canon) && !virtual_iface(name) && prefix >= if canon.is_ipv4() { 8 } else { 16 } {
+            let sub = Subnet { ip: canon, prefix };
+            if !out.contains(&sub) {
+                out.push(sub);
+            }
+        }
+    }
     out
 }
 
 /// Whether another device's address `ip` may be dialled or remembered: a
-/// private address inside one of this device's home network `subnets`.
+/// private LAN address or Tailscale address inside one of this device's
+/// active `subnets`.
 pub fn on_lan(ip: IpAddr, subnets: &[Subnet]) -> bool {
     let ip = ip.to_canonical();
-    lan_ip_ok(ip) && subnets.iter().any(|s| s.contains(ip))
+    mesh_ip_ok(ip) && subnets.iter().any(|s| s.contains(ip))
 }
 
 /// This computer's interface addresses: name, address, prefix length,
-/// usable (up and not a point-to-point link).
+/// usable (up and not point-to-point, except active Tailscale tunnels).
 fn local_ifaces() -> Vec<(String, IpAddr, u8, bool)> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -179,13 +218,14 @@ fn local_ifaces() -> Vec<(String, IpAddr, u8, bool)> {
                 if_addrs::IfAddr::V4(a) => a.prefixlen,
                 if_addrs::IfAddr::V6(a) => a.prefixlen,
             };
-            let usable = !down && !i.is_p2p;
-            (i.name.clone(), i.ip(), prefix, usable)
+            let ip = i.ip();
+            let usable = !down && (!i.is_p2p || is_tailscale(ip));
+            (i.name.clone(), ip, prefix, usable)
         })
         .collect()
 }
 
-/// This computer's home network subnets ([`subnets_in`]).
+/// This computer's home network and Tailscale subnets ([`subnets_in`]).
 pub fn lan_subnets() -> Vec<Subnet> {
     let ifaces = local_ifaces();
     let list: Vec<(&str, IpAddr, u8, bool)> = ifaces.iter().map(|(n, ip, p, u)| (n.as_str(), *ip, *p, *u)).collect();
@@ -208,12 +248,40 @@ pub fn pick_lan(ifaces: &[(&str, IpAddr, bool)], route: Option<IpAddr>) -> Vec<I
     out.into_iter().map(|(.., ip)| ip).collect()
 }
 
-/// This computer's LAN addresses, best first ([`pick_lan`]; a
-/// point-to-point link counts as down).
+/// Active Tailscale addresses among `ifaces` (name, address, up), IPv4 first.
+pub fn pick_tailscale(ifaces: &[(&str, IpAddr, bool)]) -> Vec<IpAddr> {
+    let mut out: Vec<(bool, IpAddr)> = ifaces
+        .iter()
+        .filter(|(_, ip, up)| *up && is_tailscale(*ip))
+        .map(|(_, ip, _)| {
+            let c = ip.to_canonical();
+            (c.is_ipv6(), c)
+        })
+        .collect();
+    out.sort();
+    out.dedup_by_key(|(_, ip)| *ip);
+    out.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// This computer's LAN addresses, best first ([`pick_lan`]; used for mDNS).
 pub fn lan_addrs() -> Vec<IpAddr> {
     let ifaces = local_ifaces();
     let list: Vec<(&str, IpAddr, bool)> = ifaces.iter().map(|(n, ip, _, u)| (n.as_str(), *ip, *u)).collect();
     pick_lan(&list, default_route_ip())
+}
+
+/// All reachable mesh addresses of this device: home LAN first, then active
+/// Tailscale addresses (used for presence gossip and pairing tickets).
+pub fn mesh_addrs() -> Vec<IpAddr> {
+    let ifaces = local_ifaces();
+    let list: Vec<(&str, IpAddr, bool)> = ifaces.iter().map(|(n, ip, _, u)| (n.as_str(), *ip, *u)).collect();
+    let mut out = pick_lan(&list, default_route_ip());
+    for ip in pick_tailscale(&list) {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 /// The virtual interfaces mDNS keeps quiet on: all of them.
@@ -385,10 +453,10 @@ mod tests {
         assert_eq!(t.removed("Кухня._nikgob._udp.local."), Change::Nothing);
     }
 
-    /// Only the home network's addresses: private ones of real cards, the
-    /// default route's first; never Tailscale's, a virtual adapter's (one
-    /// the default route goes through too), public, loopback or
-    /// link-local ones.
+    /// Home LAN addresses are announced on mDNS (real cards only); dialing
+    /// accepts both home LAN and Tailscale (LAN IPv4 before Tailscale IPv4,
+    /// then LAN IPv6 before Tailscale IPv6), while virtual switches, public
+    /// IPs, loopback and link-local remain rejected.
     #[test]
     fn only_lan_addresses_are_announced_and_dialled() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -404,26 +472,40 @@ mod tests {
         ];
         assert_eq!(pick_lan(&ifaces, Some(ip("192.168.0.157"))), [ip("192.168.0.157"), ip("10.0.0.7")]);
         assert_eq!(pick_lan(&ifaces, Some(ip("100.101.1.2"))), [ip("10.0.0.7"), ip("192.168.0.157")], "an exit node: no route to prefer");
+        assert_eq!(pick_tailscale(&ifaces), [ip("100.101.1.2")]);
         let bridged = [("vEthernet (External)", ip("192.168.0.20"), true), ("vEthernet (WSL)", ip("172.28.80.1"), true)];
         assert!(pick_lan(&bridged, Some(ip("192.168.0.20"))).is_empty(), "a virtual switch never, the default route through it or not");
         let public = [("Ethernet", ip("85.64.1.2"), true), ("Wi-Fi", ip("2a02::5"), true), ("Wi-Fi", ip("fd12::5"), true)];
         assert_eq!(pick_lan(&public, Some(ip("85.64.1.2"))), [ip("fd12::5")]);
         assert!(!lan_ip_ok(ip("100.64.0.1")) && !lan_ip_ok(ip("100.128.0.1")) && !lan_ip_ok(ip("8.8.8.8")));
+        assert!(mesh_ip_ok(ip("100.64.0.1")) && mesh_ip_ok(ip("100.127.255.254")) && !mesh_ip_ok(ip("100.128.0.1")) && !mesh_ip_ok(ip("8.8.8.8")));
         assert!(lan_ip_ok(ip("10.1.2.3")) && lan_ip_ok(ip("172.16.0.1")) && !lan_ip_ok(ip("172.32.0.1")) && lan_ip_ok(ip("192.168.1.1")));
-        assert!(!lan_ip_ok(ip("fd7a:115c:a1e0::1")) && lan_ip_ok(ip("fd00::1")) && !lan_ip_ok(ip("2a02::5")));
-        assert!(lan_ip_ok(ip("::ffff:192.168.0.5")) && !lan_ip_ok(ip("::ffff:8.8.8.8")));
-        assert!(!lan_ip_ok(ip("127.0.0.1")) && !lan_ip_ok(ip("169.254.1.1")) && !lan_ip_ok(ip("fe80::1")));
+        assert!(!lan_ip_ok(ip("fd7a:115c:a1e0::1")) && mesh_ip_ok(ip("fd7a:115c:a1e0::1")) && lan_ip_ok(ip("fd00::1")) && !mesh_ip_ok(ip("2a02::5")));
+        assert!(lan_ip_ok(ip("::ffff:192.168.0.5")) && !mesh_ip_ok(ip("::ffff:8.8.8.8")));
+        assert!(!mesh_ip_ok(ip("127.0.0.1")) && !mesh_ip_ok(ip("169.254.1.1")) && !mesh_ip_ok(ip("fe80::1")));
         for name in ["tailscale0", "vEthernet (Default Switch)", "VirtualBox Host-Only Network", "VMware Network Adapter VMnet8", "docker0", "wg0", "tun0", "tap0", "utun3", "ZeroTier One [abc]", "zt7nnig26"] {
             assert!(virtual_iface(name), "{name}");
         }
         assert!(!virtual_iface("Wi-Fi") && !virtual_iface("eth0") && !virtual_iface("Ethernet 2") && !virtual_iface("wlan0") && !virtual_iface("enp3s0"));
-        let order = dial_order([ip("100.101.1.2"), ip("fe80::2"), ip("2a02::5"), ip("fd00::9"), ip("192.168.0.157"), ip("::ffff:10.0.0.4")], 47220);
-        assert_eq!(order, [SocketAddr::new(ip("10.0.0.4"), 47220), SocketAddr::new(ip("192.168.0.157"), 47220), SocketAddr::new(ip("fd00::9"), 47220)]);
+        let order = dial_order(
+            [ip("fd7a:115c:a1e0::9"), ip("100.101.1.2"), ip("fe80::2"), ip("2a02::5"), ip("fd00::9"), ip("192.168.0.157"), ip("::ffff:10.0.0.4")],
+            47220,
+        );
+        assert_eq!(
+            order,
+            [
+                SocketAddr::new(ip("10.0.0.4"), 47220),
+                SocketAddr::new(ip("192.168.0.157"), 47220),
+                SocketAddr::new(ip("100.101.1.2"), 47220),
+                SocketAddr::new(ip("fd00::9"), 47220),
+                SocketAddr::new(ip("fd7a:115c:a1e0::9"), 47220),
+            ]
+        );
     }
 
-    /// Another device is dialled or remembered only inside the subnet of
-    /// one of this device's real cards: a private address routed
-    /// elsewhere, a VPN's or a virtual switch's is not the home network.
+    /// Another device is dialled or remembered only inside a real card's
+    /// subnet or Tailscale's tailnet (when this device has Tailscale active);
+    /// generic VPNs and virtual switches stay blocked.
     #[test]
     fn only_this_networks_subnets_are_dialled() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
@@ -433,16 +515,19 @@ mod tests {
             ("Tailscale", ip("100.101.1.2"), 32, true),
             ("vEthernet (WSL)", ip("172.28.80.1"), 20, true),
             ("OpenVPN Data Channel", ip("10.8.0.6"), 24, false),
+            ("tun0", ip("10.8.0.2"), 24, true),
             ("Wi-Fi", ip("fd12:3456:789a:1::5"), 64, true),
             ("Wi-Fi", ip("fe80::1"), 64, true),
             ("Ethernet 3", ip("192.168.7.2"), 0, true),
         ];
         let subnets = subnets_in(&ifaces);
-        assert_eq!(subnets.len(), 3, "{subnets:?}");
+        assert_eq!(subnets.len(), 4, "{subnets:?}");
         assert!(on_lan(ip("192.168.0.20"), &subnets) && on_lan(ip("::ffff:192.168.0.20"), &subnets));
         assert!(on_lan(ip("10.0.0.200"), &subnets));
+        assert!(on_lan(ip("100.116.205.23"), &subnets), "peer in the same Tailscale tailnet");
+        assert!(!on_lan(ip("100.116.205.23"), &[Subnet { ip: ip("192.168.0.157"), prefix: 24 }]), "Tailscale blocked when inactive here");
         assert!(!on_lan(ip("192.168.1.20"), &subnets), "private, another network: routed");
-        assert!(!on_lan(ip("10.8.0.1"), &subnets), "a VPN's");
+        assert!(!on_lan(ip("10.8.0.1"), &subnets), "a generic VPN's");
         assert!(!on_lan(ip("172.28.80.5"), &subnets), "a virtual switch's");
         assert!(!on_lan(ip("192.168.7.9"), &subnets), "a prefix that names no network");
         assert!(on_lan(ip("fd12:3456:789a:1::9"), &subnets) && !on_lan(ip("fd12:3456:789a:2::9"), &subnets));

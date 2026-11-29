@@ -781,7 +781,7 @@ fn route(e: Event, generation: u64, current: u64) -> Routed {
         Event::DeviceOpened => (!heard).then_some(PlaybackEvent::DeviceReady { generation }),
         _ if !heard => None,
         Event::Started { id, .. } => Some(PlaybackEvent::Started { id }),
-        Event::TrackChanged { to, .. } => Some(PlaybackEvent::TrackChanged { to }),
+        Event::TrackChanged { from, to, .. } => Some(PlaybackEvent::TrackChanged { from: Some(from), to }),
         Event::Position { id, pos, at } => Some(PlaybackEvent::PositionAt { id, position: pos, at }),
         Event::Paused => Some(PlaybackEvent::Paused),
         Event::Resumed => Some(PlaybackEvent::Resumed),

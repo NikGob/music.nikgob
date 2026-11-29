@@ -208,6 +208,17 @@ pub fn show(ui: &mut Ui, grid: Grid, state: &ViewState, n: usize, pages: &mut Pa
     let world = worlds.iter().find(|w| w.key == focus)?;
     let target = scheme_of(&ctx, state, world);
     let mut s = flowing(&ctx, &target);
+    let page_theme = Theme::get(&ctx);
+    let stage_stroke = if let Some(tw) = crate::glass::surface::tile_wash(&page_theme, s.secondary_container, false, false) {
+        s.secondary_container = tw.fill;
+        s.on_secondary_container = tw.fg;
+        tw.stroke
+    } else if let Some(ct) = crate::glass::surface::card(&page_theme, 0, false) {
+        s.secondary_container = ct.fill;
+        ct.stroke
+    } else {
+        egui::Stroke::NONE
+    };
     // On the card the widgets stand on secondary_container: what they draw
     // in the surface's roles takes the card's.
     s.on_surface = s.on_secondary_container;
@@ -222,16 +233,25 @@ pub fn show(ui: &mut Ui, grid: Grid, state: &ViewState, n: usize, pages: &mut Pa
             c.set_opacity(alpha);
         }
         // Widgets inside take the card's colours.
-        let page_theme = Theme::get(&ctx);
         Theme::set(&ctx, page_theme.with_scheme(s));
-        nav = stage(&mut c, full, state, world, &s, pages, out);
+        nav = stage(&mut c, full, state, world, &s, stage_stroke, pages, out);
         Theme::set(&ctx, page_theme);
     });
     nav
 }
 
 /// The card's content in `card` (its full height; folding clips it).
-fn stage(ui: &mut Ui, card: Rect, state: &ViewState, world: &World, s: &ColorScheme, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
+#[allow(clippy::too_many_arguments)]
+fn stage(
+    ui: &mut Ui,
+    card: Rect,
+    state: &ViewState,
+    world: &World,
+    s: &ColorScheme,
+    stage_stroke: egui::Stroke,
+    pages: &mut PageState,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let worlds = &state.home.worlds;
@@ -350,7 +370,7 @@ fn stage(ui: &mut Ui, card: Rect, state: &ViewState, world: &World, s: &ColorSch
     // The stage cover: the old one fading under a copy of the new one
     // flying in from its tile; then the cover itself, drifting.
     let corners = CornerRadius { nw: 0, ne: r as u8, se: r as u8, sw: 0 };
-    let cover_hover = ui.rect_contains_pointer(cover);
+    let cover_hover = !crate::is_phone(&ctx) && ui.rect_contains_pointer(cover);
     let flying = sw.as_ref().filter(|_| t < 0.7);
     match (flying, old) {
         (Some(w), Some(o)) => {
@@ -379,7 +399,7 @@ fn stage(ui: &mut Ui, card: Rect, state: &ViewState, world: &World, s: &ColorSch
     let cover_play = cards::grow_button(
         ui,
         Id::new("home-world-cover-play"),
-        cover_resp.contains_pointer(),
+        !crate::is_phone(&ctx) && cover_resp.contains_pointer(),
         slot,
         IconButton::new(Icon::PlayArrow).size(Size::M).style(Style::Filled).filled_icon(true).tooltip(&play_tip).id_salt("home-world-cover-play-btn"),
     )
@@ -433,6 +453,9 @@ fn stage(ui: &mut Ui, card: Rect, state: &ViewState, world: &World, s: &ColorSch
         }
     }
 
+    if stage_stroke.width > 0.0 && stage_stroke.color.a() > 0 {
+        paint::container(ui.painter(), card, Radii::all(r), Color32::TRANSPARENT, stage_stroke);
+    }
     if let Some((key, rect)) = pick
         && key != world.key
     {
@@ -460,7 +483,7 @@ fn tile(ui: &mut Ui, rect: Rect, radius: f32, w: &World, s: &ColorScheme, i: usi
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &w.title));
     let resp = resp.md3_tooltip(&w.title, None);
     let pressed = resp.is_pointer_button_down_on();
-    let hover = resp.contains_pointer() || resp.has_focus();
+    let hover = !crate::is_phone(ui.ctx()) && (resp.contains_pointer() || resp.has_focus());
     let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { 0.96 } else { 1.0 }, theme.motion.fast_spatial);
     let zoom = 1.0 + 0.06 * anim::fraction(ui.ctx(), id.with("zoom"), f32::from(u8::from(hover)), theme.motion.default_effects);
     let layer = anim::fraction(
@@ -799,7 +822,7 @@ fn world_card(ui: &mut Ui, rect: Rect, c: &WorldCard, s: &ColorScheme, salt: imp
     let id = Id::new(("home-world-card-btn", salt));
     let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let pressed = resp.is_pointer_button_down_on();
-    let hover = resp.contains_pointer() || resp.has_focus();
+    let hover = !crate::is_phone(ui.ctx()) && (resp.contains_pointer() || resp.has_focus());
     let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { 0.98 } else { 1.0 }, theme.motion.fast_spatial);
     let layer = anim::fraction(
         ui.ctx(),
@@ -808,8 +831,9 @@ fn world_card(ui: &mut Ui, rect: Rect, c: &WorldCard, s: &ColorScheme, salt: imp
         theme.motion.fast_effects,
     );
     let r = shape::LARGE;
+    let card_stroke = crate::glass::surface::card(&theme, 0, true).map_or(egui::Stroke::NONE, |c| c.stroke);
     cards::scaled(ui, rect.center(), squish, |ui| {
-        paint::container(ui.painter(), rect, Radii::all(r), s.on_secondary_container.gamma_multiply(0.08), egui::Stroke::NONE);
+        paint::container(ui.painter(), rect, Radii::all(r), s.on_secondary_container.gamma_multiply(0.08), card_stroke);
         paint::state_layer(ui.painter(), rect, Radii::all(r), s.on_secondary_container, layer);
         let icon = match c.icon {
             WorldIcon::NowPlaying => Icon::GraphicEq,

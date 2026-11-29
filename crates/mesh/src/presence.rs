@@ -22,19 +22,27 @@ pub struct Presence {
     #[serde(default)]
     pub transfer: Option<MeshTransfer>,
     /// This device holds the ring: what it gives the devices to store is
-    /// what they store.
+    /// what they store (subject to per-device Last-Write-Wins timestamps).
     #[serde(default)]
     pub holder: bool,
-    /// What each owner's device stores (the ring holder's choice).
+    /// What each owner's device stores (advertised by the holder for all
+    /// owner devices, and by any owner device for itself).
     #[serde(default)]
     pub assign: Vec<Assigned>,
     /// The devices whose pulls the owner paused here.
     #[serde(default)]
     pub pause: Vec<String>,
+    /// Reachable mesh addresses of this device (LAN + Tailscale) so peers
+    /// can connect across VPNs / Tailscale.
+    #[serde(default)]
+    pub addrs: Vec<String>,
+    /// Known reachable addresses of other owner devices gossiped across peers.
+    #[serde(default)]
+    pub peer_addrs: Vec<(String, Vec<String>)>,
 }
 
-/// What a device stores, as the ring holder chose it: its profile and, for
-/// «Избранное», what it keeps pinned.
+/// What a device stores: its profile, pins for «Избранное», and the unix ms
+/// timestamp when this assignment was last modified (0 for legacy builds).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assigned {
     pub node: String,
@@ -43,6 +51,8 @@ pub struct Assigned {
     pub liked: bool,
     #[serde(default)]
     pub playlists: Vec<PlaylistId>,
+    #[serde(default)]
+    pub updated_ms: i64,
 }
 
 /// A transfer's bytes that moved this far are told at once (the heartbeat
@@ -100,17 +110,45 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
     let s = &st.downloads.storage;
     let storage = s.known.then(|| MeshStorage { used: s.music(), free: s.disks.first().map_or(0, |d| d.free) });
     let holder = st.mesh.ring_holder;
-    let assign = if holder {
+    let mut assign: Vec<Assigned> = if holder {
         st.mesh
             .nodes
             .iter()
             .filter(|n| n.scope == MeshScope::Owner)
-            .map(|n| Assigned { node: n.id.clone(), profile: n.profile, liked: n.pins.liked, playlists: n.pins.playlists.clone() })
+            .map(|n| Assigned {
+                node: n.id.clone(),
+                profile: n.profile,
+                liked: n.pins.liked,
+                playlists: n.pins.playlists.clone(),
+                updated_ms: n.profile_updated_ms,
+            })
             .collect()
     } else {
         Vec::new()
     };
-    Presence { name: name.to_owned(), kind, version: version.to_owned(), storage, copy: None, playing, transfer: None, holder, assign, pause: Vec::new() }
+    if !st.mesh.this.id.is_empty() && st.mesh.this.scope == MeshScope::Owner {
+        assign.push(Assigned {
+            node: st.mesh.this.id.clone(),
+            profile: st.mesh.this.profile,
+            liked: st.mesh.this.pins.liked,
+            playlists: st.mesh.this.pins.playlists.clone(),
+            updated_ms: st.mesh.this.profile_updated_ms,
+        });
+    }
+    Presence {
+        name: name.to_owned(),
+        kind,
+        version: version.to_owned(),
+        storage,
+        copy: None,
+        playing,
+        transfer: None,
+        holder,
+        assign,
+        pause: Vec::new(),
+        addrs: Vec::new(),
+        peer_addrs: Vec::new(),
+    }
 }
 
 /// Whether a transfer changed enough to tell at once: begun or ended, its
@@ -140,7 +178,13 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
     if old.name != new.name || old.kind != new.kind || old.version != new.version || old.storage != new.storage || old.copy != new.copy {
         return true;
     }
-    if old.holder != new.holder || old.assign != new.assign || old.pause != new.pause || transfer_differs(&old.transfer, &new.transfer) {
+    if old.holder != new.holder
+        || old.assign != new.assign
+        || old.pause != new.pause
+        || old.addrs != new.addrs
+        || old.peer_addrs != new.peer_addrs
+        || transfer_differs(&old.transfer, &new.transfer)
+    {
         return true;
     }
     match (&old.playing, &new.playing) {
@@ -250,7 +294,10 @@ mod tests {
         st.mesh.ring_holder = true;
         let p = of_view(&st, "PC", MeshKind::Pc, "0.0.5", 1);
         assert!(p.holder);
-        assert_eq!(p.assign, vec![Assigned { node: "phone".into(), profile: MeshProfile::Favorites { cap_bytes: 8 << 30 }, liked: true, playlists: vec![list] }]);
+        assert_eq!(
+            p.assign,
+            vec![Assigned { node: "phone".into(), profile: MeshProfile::Favorites { cap_bytes: 8 << 30 }, liked: true, playlists: vec![list], updated_ms: 0 }]
+        );
         let back: Presence = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         let old: Presence = serde_json::from_str(r#"{"name":"Pi","kind":"pi","version":"0.0.4","storage":null,"playing":null}"#).unwrap();

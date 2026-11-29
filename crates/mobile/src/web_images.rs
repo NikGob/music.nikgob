@@ -2,8 +2,8 @@
 //! Android): bounded concurrency, disk cache, and Google/Deezer URL sizing so
 //! thumbnails never download full-size artwork over mobile data.
 
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,19 +11,24 @@ use std::time::{Duration, Instant};
 use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError};
 
 /// Un-decoded bytes kept in memory at once.
-const BUDGET: usize = 6 << 20;
+const BUDGET: usize = 48 << 20;
 /// Largest single cover accepted.
 const MAX_BYTES: usize = 4 << 20;
 /// Concurrent cover fetches (gentle on mobile radios).
-const PARALLEL: usize = 4;
+const PARALLEL: usize = 6;
 /// Retry delay after a transient failure.
 const RETRY: Duration = Duration::from_secs(60);
 
 enum Slot {
     Reading,
     Queued { seen: Instant },
-    Fetching,
+    /// A download is running; `serial` says which one, so a result that arrives
+    /// after the cover was asked anew is dropped instead of overwriting it.
+    Fetching { serial: u64 },
     Ready { bytes: Arc<[u8]> },
+    /// Uncached while the device is offline: returns an error without scheduling
+    /// HTTP fetches or 60-second retry repaints until connectivity returns.
+    Offline,
     Failed { error: String, at: Instant, gone: bool },
 }
 
@@ -34,6 +39,12 @@ struct State {
     size: usize,
     queue: Vec<String>,
     running: usize,
+    /// Counts the downloads started: a result is kept only by the download
+    /// its slot still waits for.
+    serial: u64,
+    /// Covers asked anew while their download ran: their bytes are not
+    /// written to the disk cache.
+    stale: HashSet<String>,
 }
 
 struct Inner {
@@ -41,6 +52,8 @@ struct Inner {
     http: reqwest::Client,
     cache_dir: Option<PathBuf>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    offline: Arc<AtomicBool>,
+    on_stored: Option<Arc<dyn Fn() + Send + Sync>>,
     repaint_asked: AtomicBool,
 }
 
@@ -71,7 +84,13 @@ impl WebImages {
     pub const ID: &'static str = egui::generate_loader_id!(MobileWebImages);
 
     /// Installs the web cover loader and URL sizer on `ctx`.
-    pub fn install(ctx: &egui::Context, cache_dir: PathBuf, wake: Arc<dyn Fn() + Send + Sync>) {
+    pub fn install(
+        ctx: &egui::Context,
+        cache_dir: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        offline: Arc<AtomicBool>,
+        on_stored: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         let Some(rt) = runtime() else { return };
         let http = match reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
@@ -91,6 +110,8 @@ impl WebImages {
             http,
             cache_dir,
             wake,
+            offline,
+            on_stored,
             repaint_asked: AtomicBool::new(false),
         });
         let me = Arc::clone(&inner);
@@ -101,6 +122,10 @@ impl WebImages {
 }
 
 impl Inner {
+    fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
     fn repaint(&self) {
         if !self.repaint_asked.swap(true, Ordering::Relaxed) {
             (self.wake)();
@@ -125,39 +150,83 @@ impl Inner {
     }
 
     fn pump(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        if self.is_offline() {
+            return;
+        }
         let mut to_start = Vec::new();
         {
             let mut s = lock(&self.state);
             while s.running < PARALLEL && !s.queue.is_empty() {
-                // Most recently drawn first (LIFO) so scrolling settles fast.
-                let uri = s.queue.pop().unwrap();
-                if matches!(s.slots.get(&uri), Some(Slot::Queued { .. })) {
-                    s.slots.insert(uri.clone(), Slot::Fetching);
-                    s.running += 1;
-                    to_start.push(uri);
+                // The cover drawn most recently first, so what is on screen
+                // settles before what was scrolled past.
+                let seen = |s: &State, u: &str| match s.slots.get(u) {
+                    Some(Slot::Queued { seen }) => Some(*seen),
+                    _ => None,
+                };
+                let Some(i) = (0..s.queue.len()).max_by_key(|&i| seen(&s, &s.queue[i])) else { break };
+                let uri = s.queue.swap_remove(i);
+                if seen(&s, &uri).is_none() {
+                    continue;
                 }
+                s.serial += 1;
+                let serial = s.serial;
+                s.slots.insert(uri.clone(), Slot::Fetching { serial });
+                s.running += 1;
+                to_start.push((uri, serial));
             }
         }
-        for uri in to_start {
+        for (uri, serial) in to_start {
             let me = Arc::clone(self);
             let rt_handle = rt.clone();
             rt.spawn(async move {
                 let res = me.fetch(&uri).await;
+                let mut write = None;
                 {
                     let mut s = lock(&me.state);
                     s.running = s.running.saturating_sub(1);
-                    if matches!(s.slots.get(&uri), Some(Slot::Fetching)) {
+                    // Asked anew, or forgotten, while it ran: its bytes are
+                    // not what is wanted any more.
+                    let current = matches!(s.slots.get(&uri), Some(Slot::Fetching { serial: g }) if *g == serial);
+                    let stale = s.stale.remove(&uri);
+                    if current {
                         match res {
-                            Ok(bytes) => me.ready(&mut s, uri, bytes),
+                            Ok(bytes) => {
+                                if !stale {
+                                    write = Some(Arc::clone(&bytes));
+                                }
+                                me.ready(&mut s, uri.clone(), bytes);
+                            }
                             Err((error, gone)) => {
-                                s.slots.insert(uri, Slot::Failed { error, at: Instant::now(), gone });
+                                s.slots.insert(uri.clone(), Slot::Failed { error, at: Instant::now(), gone });
                             }
                         }
                     }
                 }
+                if let Some(bytes) = write {
+                    // Off the async threads: the cover shows meanwhile.
+                    let (me2, uri2) = (Arc::clone(&me), uri.clone());
+                    rt_handle.spawn_blocking(move || me2.store(&uri2, &bytes, serial));
+                }
                 me.repaint();
                 me.pump(&rt_handle);
             });
+        }
+    }
+
+    /// Writes the cover to the disk cache, off the async threads. The
+    /// temporary name carries the download's generation, so two downloads of
+    /// one cover never write the same file.
+    fn store(&self, uri: &str, bytes: &[u8], serial: u64) {
+        let Some(path) = self.cache_path(uri) else { return };
+        let tmp = path.with_extension(format!("{serial}.tmp"));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            if std::fs::rename(&tmp, &path).is_ok() {
+                if let Some(cb) = &self.on_stored {
+                    cb();
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
@@ -178,12 +247,6 @@ impl Inner {
             }
             buf.extend_from_slice(&chunk);
         }
-        if let Some(path) = self.cache_path(uri) {
-            let tmp = path.with_extension("tmp");
-            if std::fs::write(&tmp, &buf).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
-        }
         Ok(Arc::from(buf))
     }
 }
@@ -193,11 +256,12 @@ impl BytesLoader for WebImages {
         Self::ID
     }
 
-    fn load(&self, _ctx: &egui::Context, uri: &str) -> BytesLoadResult {
+    fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
         if !uri.starts_with("https://") && !uri.starts_with("http://") {
             return Err(LoadError::NotSupported);
         }
         let now = Instant::now();
+        let offline = self.inner.is_offline();
         let start_read = {
             let mut s = lock(&self.inner.state);
             match s.slots.get_mut(uri) {
@@ -208,13 +272,36 @@ impl BytesLoader for WebImages {
                         mime: None,
                     });
                 }
-                Some(Slot::Reading | Slot::Fetching) => return Ok(BytesPoll::Pending { size: None }),
+                Some(Slot::Reading | Slot::Fetching { .. }) => return Ok(BytesPoll::Pending { size: None }),
                 Some(Slot::Queued { seen }) => {
+                    if offline {
+                        s.slots.insert(uri.to_owned(), Slot::Offline);
+                        s.queue.retain(|u| u != uri);
+                        return Err(LoadError::Loading("offline".to_owned()));
+                    }
                     *seen = now;
                     return Ok(BytesPoll::Pending { size: None });
                 }
+                Some(Slot::Offline) => {
+                    if offline {
+                        return Err(LoadError::Loading("offline".to_owned()));
+                    }
+                    s.slots.insert(uri.to_owned(), Slot::Queued { seen: now });
+                    s.queue.push(uri.to_owned());
+                    false
+                }
                 Some(Slot::Failed { error, at, gone }) => {
-                    if *gone || now.saturating_duration_since(*at) < RETRY {
+                    if *gone {
+                        return Err(LoadError::Loading(error.clone()));
+                    }
+                    if offline {
+                        return Err(LoadError::Loading(error.clone()));
+                    }
+                    if now.saturating_duration_since(*at) < RETRY {
+                        // Drawn now (only a drawn cover is loaded): a frame
+                        // when it may be asked again, so an idle screen does
+                        // not keep the placeholder after the network is back.
+                        ctx.request_repaint_after(RETRY.saturating_sub(at.elapsed()));
                         return Err(LoadError::Loading(error.clone()));
                     }
                     s.slots.insert(uri.to_owned(), Slot::Queued { seen: now });
@@ -225,6 +312,9 @@ impl BytesLoader for WebImages {
                     if self.inner.cache_dir.is_some() {
                         s.slots.insert(uri.to_owned(), Slot::Reading);
                         true
+                    } else if offline {
+                        s.slots.insert(uri.to_owned(), Slot::Offline);
+                        return Err(LoadError::Loading("offline".to_owned()));
                     } else {
                         s.slots.insert(uri.to_owned(), Slot::Queued { seen: now });
                         s.queue.push(uri.to_owned());
@@ -247,6 +337,9 @@ impl BytesLoader for WebImages {
                     } else if let Some(bytes) = hit.filter(|b| !b.is_empty() && b.len() <= MAX_BYTES) {
                         me.ready(&mut s, uri_owned, Arc::from(bytes));
                         false
+                    } else if me.is_offline() {
+                        s.slots.insert(uri_owned, Slot::Offline);
+                        false
                     } else {
                         s.slots.insert(uri_owned.clone(), Slot::Queued { seen: Instant::now() });
                         s.queue.push(uri_owned);
@@ -265,17 +358,62 @@ impl BytesLoader for WebImages {
         Ok(BytesPoll::Pending { size: None })
     }
 
+    /// A cover no longer drawn: its bytes leave memory (the disk keeps
+    /// them), and if it still waits for a download it leaves the queue.
     fn forget(&self, uri: &str) {
+        // Asked anew: gone from memory and the disk.
+        if let Some(url) = uri.strip_prefix(nikgob_md3e::covers::REFETCH) {
+            {
+                let mut s = lock(&self.inner.state);
+                if matches!(s.slots.get(url), Some(Slot::Fetching { .. })) {
+                    // A download running: its result is dropped, and the
+                    // cover is asked again once that one is back.
+                    s.stale.insert(url.to_owned());
+                    if self.inner.is_offline() {
+                        s.slots.insert(url.to_owned(), Slot::Offline);
+                    } else {
+                        s.slots.insert(url.to_owned(), Slot::Queued { seen: Instant::now() });
+                        s.queue.push(url.to_owned());
+                    }
+                } else {
+                    if let Some(Slot::Ready { bytes }) = s.slots.remove(url) {
+                        s.size = s.size.saturating_sub(bytes.len());
+                    }
+                    s.slots.remove(url);
+                    s.order.retain(|u| u != url);
+                    s.queue.retain(|u| u != url);
+                }
+            }
+            // The disk off the UI thread.
+            let (inner, url) = (Arc::clone(&self.inner), url.to_owned());
+            self.rt.spawn_blocking(move || {
+                if let Some(path) = inner.cache_path(&url) {
+                    let _ = std::fs::remove_file(path);
+                }
+            });
+            return;
+        }
         let mut s = lock(&self.inner.state);
-        if let Some(Slot::Ready { bytes }) = s.slots.remove(uri) {
-            s.size = s.size.saturating_sub(bytes.len());
-            s.order.retain(|u| u != uri);
+        match s.slots.get(uri) {
+            Some(Slot::Ready { .. }) => {
+                if let Some(Slot::Ready { bytes }) = s.slots.remove(uri) {
+                    s.size = s.size.saturating_sub(bytes.len());
+                    s.order.retain(|u| u != uri);
+                }
+            }
+            Some(Slot::Queued { .. } | Slot::Reading | Slot::Offline) => {
+                s.slots.remove(uri);
+                s.queue.retain(|u| u != uri);
+            }
+            // A download running finishes and its bytes leave by the budget;
+            // a cover gone for good stays gone (asking it again only fails).
+            _ => {}
         }
     }
 
     fn forget_all(&self) {
         let mut s = lock(&self.inner.state);
-        s.slots.clear();
+        s.slots.retain(|_, x| matches!(x, Slot::Fetching { .. } | Slot::Failed { gone: true, .. }));
         s.order.clear();
         s.queue.clear();
         s.size = 0;
@@ -284,6 +422,24 @@ impl BytesLoader for WebImages {
     fn byte_size(&self) -> usize {
         lock(&self.inner.state).size
     }
+}
+
+/// Returns the disk-cached `.img` path for `url` if any rendered resolution
+/// tier has already been stored in `cache_dir`.
+pub fn cached_file(cache_dir: &Path, url: &str) -> Option<PathBuf> {
+    let candidates = [
+        sized_url(url, Some(544)),
+        Some(url.to_owned()),
+        sized_url(url, Some(256)),
+        sized_url(url, None),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        let path = cache_dir.join(cache_key(&candidate));
+        if path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Stable 128-bit FNV-1a hex filename for disk-caching `uri`.
@@ -378,6 +534,66 @@ fn deezer_sized(url: &str, tier: Option<u32>) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// A loader with no disk cache and no network: only what it keeps in
+    /// memory is looked at.
+    fn loader() -> (WebImages, Arc<Inner>) {
+        let inner = Arc::new(Inner {
+            state: Mutex::default(),
+            http: reqwest::Client::new(),
+            cache_dir: None,
+            wake: Arc::new(|| {}),
+            offline: Arc::new(AtomicBool::new(false)),
+            on_stored: None,
+            repaint_asked: AtomicBool::new(false),
+        });
+        let rt = runtime().expect("a runtime").handle().clone();
+        (WebImages { inner: Arc::clone(&inner), rt }, inner)
+    }
+
+    /// Scrolling a cover off screen frees its bytes and drops it from the
+    /// queue, but a download running finishes and a cover gone for good is
+    /// not asked again.
+    #[test]
+    fn a_cover_scrolled_off_keeps_what_must_stay() {
+        let (loader, inner) = loader();
+        let (gone, running, ready) = ("https://x.invalid/gone.jpg", "https://x.invalid/running.jpg", "https://x.invalid/ready.jpg");
+        {
+            let mut s = lock(&inner.state);
+            s.slots.insert(gone.to_owned(), Slot::Failed { error: "HTTP 404".to_owned(), at: Instant::now(), gone: true });
+            s.slots.insert(running.to_owned(), Slot::Fetching { serial: 1 });
+            s.slots.insert(ready.to_owned(), Slot::Ready { bytes: Arc::from(vec![0u8; 8]) });
+            s.size = 8;
+            s.order.push_back(ready.to_owned());
+        }
+        for uri in [gone, running, ready] {
+            loader.forget(uri);
+        }
+        let s = lock(&inner.state);
+        assert!(matches!(s.slots.get(gone), Some(Slot::Failed { gone: true, .. })), "gone for good stays gone");
+        assert!(matches!(s.slots.get(running), Some(Slot::Fetching { .. })), "a download running is not dropped");
+        assert!(s.slots.get(ready).is_none(), "bytes leave memory");
+        assert_eq!(s.size, 0);
+        assert!(s.order.is_empty());
+    }
+
+    /// «Обновить обложку» while the cover downloads: the result on its way is
+    /// dropped (and not cached) and the cover is asked again.
+    #[test]
+    fn a_cover_asked_anew_while_it_downloads_is_asked_again() {
+        let (loader, inner) = loader();
+        let url = "https://x.invalid/refetch.jpg";
+        {
+            let mut s = lock(&inner.state);
+            s.slots.insert(url.to_owned(), Slot::Fetching { serial: 7 });
+            s.running = 1;
+        }
+        loader.forget(&format!("{}{url}", nikgob_md3e::covers::REFETCH));
+        let s = lock(&inner.state);
+        assert!(matches!(s.slots.get(url), Some(Slot::Queued { .. })), "asked again");
+        assert!(s.queue.contains(&url.to_owned()));
+        assert!(s.stale.contains(url), "the bytes on their way are not cached");
+    }
+
     #[test]
     fn google_and_deezer_urls_resize_by_tier() {
         let yt = "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj";
@@ -400,5 +616,59 @@ mod tests {
         assert_eq!(a, cache_key("https://example.com/a.jpg"));
         assert_ne!(a, b);
         assert!(a.ends_with(".img"));
+    }
+
+    #[test]
+    fn cached_file_checks_sized_and_exact_tiers_and_ignores_empty_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let yt = "https://lh3.googleusercontent.com/testcover=w1200-h1200-l90-rj";
+        assert!(cached_file(dir.path(), yt).is_none());
+
+        // Empty file is ignored.
+        let p256 = dir.path().join(cache_key(&sized_url(yt, Some(256)).expect("256")));
+        std::fs::write(&p256, b"").expect("write empty");
+        assert!(cached_file(dir.path(), yt).is_none());
+
+        // Non-empty 256 tier is found.
+        std::fs::write(&p256, b"img256").expect("write 256");
+        assert_eq!(cached_file(dir.path(), yt), Some(p256.clone()));
+
+        // Higher-priority 544 tier wins when present.
+        let p544 = dir.path().join(cache_key(&sized_url(yt, Some(544)).expect("544")));
+        std::fs::write(&p544, b"img544").expect("write 544");
+        assert_eq!(cached_file(dir.path(), yt), Some(p544));
+    }
+
+    #[test]
+    fn offline_mode_skips_http_queue_and_store_notifies_callback() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let offline = Arc::new(AtomicBool::new(true));
+        let stored = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stored_cb = Arc::clone(&stored);
+        let inner = Arc::new(Inner {
+            state: Mutex::default(),
+            http: reqwest::Client::new(),
+            cache_dir: Some(dir.path().to_path_buf()),
+            wake: Arc::new(|| {}),
+            offline: Arc::clone(&offline),
+            on_stored: Some(Arc::new(move || {
+                stored_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+            repaint_asked: AtomicBool::new(false),
+        });
+        let url = "https://example.com/offline-test.jpg";
+        // Writing to disk invokes `on_stored` and makes `cached_file` hit.
+        inner.store(url, b"jpeg-data", 1);
+        assert_eq!(stored.load(Ordering::Relaxed), 1);
+        assert!(cached_file(dir.path(), url).is_some());
+
+        // When offline without a disk cache, `load` fails immediately without queueing HTTP.
+        let (loader, loader_inner) = loader();
+        loader_inner.offline.store(true, Ordering::Release);
+        let ctx = egui::Context::default();
+        assert!(loader.load(&ctx, "https://example.com/uncached.jpg").is_err());
+        let s = lock(&loader_inner.state);
+        assert!(s.queue.is_empty(), "must not enqueue HTTP downloads while offline");
+        assert!(matches!(s.slots.get("https://example.com/uncached.jpg"), Some(Slot::Offline)));
     }
 }

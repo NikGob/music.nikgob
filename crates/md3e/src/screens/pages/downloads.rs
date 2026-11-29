@@ -47,28 +47,66 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     let s = Theme::get(ui.ctx()).scheme;
     let d = &state.downloads;
     let words = nikgob_core::i18n::downloads();
+    let phone = crate::is_phone(ui.ctx());
     let mut nav = None;
-    ui.add_space(8.0);
+    ui.add_space(if phone { 4.0 } else { 8.0 });
     ui.horizontal(|ui| {
-        ui.label(TypeRole::HeadlineMedium.style().rich(words.title, s.on_surface));
+        let title_style = if phone { TypeRole::TitleLarge.emphasized() } else { TypeRole::HeadlineMedium.style() };
+        ui.label(title_style.rich(words.title, s.on_surface));
         storage(ui, &d.storage);
     });
     ui.add_space(8.0);
     let tabs = tabs();
     let labels = tabs.map(|(_, l)| l);
     let tab = pages.downloads_tab.min(TAB_COUNT - 1);
-    let (picked, rects) = connected(ui, egui::Id::new("dl-tabs"), &labels, tab, &[]);
+    let asks = d.confirm.iter().filter(|c| c.answerable()).count();
+    let picked = if phone {
+        let view_w = ui.available_width().min(ui.clip_rect().width()).max(120.0);
+        // A 16 dp count badge is centred on the tab's top edge: the strip
+        // keeps 8 dp above the tabs for its upper half.
+        let strip_h = Size::S.height() + 12.0;
+        let (strip_rect, _) = ui.allocate_exact_size(vec2(view_w, strip_h), egui::Sense::hover());
+        let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(strip_rect).id_salt("dl-tabs-strip"));
+        sui.set_clip_rect(strip_rect.intersect(ui.clip_rect()));
+        let mut inner_picked = None;
+        let so = crate::horizontal_scroll(&sui, "dl-tabs-scroll").show(&mut sui, |ui| {
+            ui.add_space(8.0);
+            let (p, rects) = connected(ui, egui::Id::new("dl-tabs"), &labels, tab, &[]);
+            inner_picked = p;
+            if asks > 0
+                && let Some(r) = rects.get(tab_index(DownloadsTab::Confirm))
+            {
+                badge::count(ui.painter(), badge::large_anchor(*r), asks as u32);
+            }
+        });
+        let scroll_x = so.state.offset.x;
+        let max_x = (so.content_size.x - strip_rect.width()).max(0.0);
+        if scroll_x > 2.0 {
+            paint_edge_fade(ui.painter(), Rect::from_min_size(strip_rect.min, vec2(22.0, strip_rect.height())), s.surface, true);
+        }
+        if max_x - scroll_x > 2.0 {
+            paint_edge_fade(
+                ui.painter(),
+                Rect::from_min_size(egui::pos2(strip_rect.right() - 22.0, strip_rect.top()), vec2(22.0, strip_rect.height())),
+                s.surface,
+                false,
+            );
+        }
+        inner_picked
+    } else {
+        let (p, rects) = connected(ui, egui::Id::new("dl-tabs"), &labels, tab, &[]);
+        if asks > 0
+            && let Some(r) = rects.get(tab_index(DownloadsTab::Confirm))
+        {
+            badge::count(ui.painter(), badge::large_anchor(*r), asks as u32);
+        }
+        p
+    };
     if let Some(i) = picked {
         pages.downloads_tab = i;
         if tabs[i].0 == DownloadsTab::Wishlist {
             out.push(Command::LoadWishlist);
         }
-    }
-    let asks = d.confirm.iter().filter(|c| c.answerable()).count();
-    if asks > 0
-        && let Some(r) = rects.get(tab_index(DownloadsTab::Confirm))
-    {
-        badge::count(ui.painter(), badge::large_anchor(*r), asks as u32);
     }
     ui.add_space(16.0);
     match tabs[tab].0 {
@@ -93,6 +131,24 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
         }
     }
     nav
+}
+
+/// Paints a smooth horizontal alpha gradient from `bg` (opaque) to transparent
+/// (`left_to_right`) or transparent to `bg` (`!left_to_right`) over `rect`.
+fn paint_edge_fade(painter: &egui::Painter, rect: Rect, bg: egui::Color32, left_to_right: bool) {
+    let mut mesh = egui::epaint::Mesh::default();
+    let opaque = bg;
+    let clear = egui::Color32::TRANSPARENT;
+    let (l, r) = if left_to_right { (opaque, clear) } else { (clear, opaque) };
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.extend([
+        egui::epaint::Vertex { pos: rect.left_top(), uv, color: l },
+        egui::epaint::Vertex { pos: rect.right_top(), uv, color: r },
+        egui::epaint::Vertex { pos: rect.right_bottom(), uv, color: r },
+        egui::epaint::Vertex { pos: rect.left_bottom(), uv, color: l },
+    ]);
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// The header's right end: how much the music takes and what is left of
@@ -258,7 +314,7 @@ fn confirm(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
                 }
                 let fill = if choice == i {
                     s.secondary_container.gamma_multiply(0.6)
-                } else if hit.hovered() {
+                } else if !crate::suppress_hover(ui.ctx()) && hit.hovered() {
                     s.on_surface.gamma_multiply(0.06)
                 } else {
                     egui::Color32::TRANSPARENT
@@ -337,7 +393,7 @@ fn pick_card(ui: &mut Ui, c: &Confirm, pick: &ConfirmPick, out: &mut Vec<Command
         let toggled = line.inner.changed() || hit.clicked();
         let fill = if highlight && on != toggled {
             s.secondary_container.gamma_multiply(0.6)
-        } else if hit.hovered() {
+        } else if !crate::suppress_hover(ui.ctx()) && hit.hovered() {
             s.on_surface.gamma_multiply(0.06)
         } else {
             egui::Color32::TRANSPARENT

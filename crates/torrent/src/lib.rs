@@ -26,8 +26,10 @@ mod state;
 
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +51,14 @@ type ManagedTorrentHandle = Arc<ManagedTorrent>;
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `add` waits for a magnet's metadata.
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How often the background health task probes DHT / session liveness.
+const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a localhost BEP-5 DHT ping waits for a reply.
+const DHT_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Consecutive missed DHT probes before restarting the session.
+const DHT_MISS_LIMIT: u32 = 2;
+/// Minimal BEP-5 `ping` query sent to the local DHT socket.
+const DHT_PING: &[u8] = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TorrentError {
@@ -174,11 +184,20 @@ pub struct TorrentStatus {
 }
 
 struct Inner {
-    session: Arc<Session>,
+    session: Mutex<Arc<Session>>,
+    net: NetOptions,
     cfg: Mutex<TorrentConfig>,
     state: Mutex<StateFile>,
     /// Writes the sidecar off the polling thread.
     saver: state::Saver,
+    /// Consecutive missed localhost DHT probes.
+    dht_misses: AtomicU32,
+    /// Prevents overlapping session recovery restarts.
+    recovering: AtomicBool,
+    /// Set once `shutdown` begins so background recovery does not restart.
+    stopped: AtomicBool,
+    /// Periodic health check task (aborted in `shutdown`).
+    health_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// Cheap to clone; all clones share one librqbit session.
@@ -215,6 +234,112 @@ fn add_torrent(payload: TorrentPayload) -> AddTorrent<'static> {
     }
 }
 
+/// Errors indicating that the uTP or DHT UDP dispatcher died (e.g. an unhandled
+/// socket error beyond Windows ICMP port-unreachable).
+fn is_dispatcher_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("dispatcher dead")
+        || lower.contains("dispatcherdead")
+        || lower.contains("framer failed")
+        || lower.contains("dht finished")
+        || lower.contains("utp socket")
+        || lower.contains("utp dispatcher")
+        || lower.contains("session stopped")
+}
+
+fn ping_udp(bind: SocketAddr, target: SocketAddr) -> bool {
+    let Ok(sock) = UdpSocket::bind(bind) else {
+        return false;
+    };
+    let _ = sock.set_read_timeout(Some(DHT_PROBE_TIMEOUT));
+    if sock.send_to(DHT_PING, target).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let deadline = std::time::Instant::now() + DHT_PROBE_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) if n > 0 && from.port() == target.port() => return true,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+fn probe_dht_blocking(addr: SocketAddr) -> bool {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let ip = if v4.ip().is_unspecified() {
+                Ipv4Addr::LOCALHOST
+            } else {
+                *v4.ip()
+            };
+            ping_udp((Ipv4Addr::LOCALHOST, 0).into(), (ip, v4.port()).into())
+        }
+        SocketAddr::V6(v6) => {
+            let ip = if v6.ip().is_unspecified() {
+                Ipv6Addr::LOCALHOST
+            } else {
+                *v6.ip()
+            };
+            if ping_udp((Ipv6Addr::LOCALHOST, 0).into(), (ip, v6.port()).into()) {
+                return true;
+            }
+            v6.ip().is_unspecified()
+                && ping_udp(
+                    (Ipv4Addr::LOCALHOST, 0).into(),
+                    (Ipv4Addr::LOCALHOST, v6.port()).into(),
+                )
+        }
+    }
+}
+
+async fn open_session(
+    cfg: &TorrentConfig,
+    net: NetOptions,
+    listener_mode: ListenerMode,
+) -> Result<Arc<Session>> {
+    let dht = net.dht.then(|| DhtSessionConfig {
+        persistence: Some(librqbit::dht::DhtPersistenceConfig {
+            config_filename: Some(cfg.state_dir.join("dht.json")),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let listen = net.listen.then(|| ListenerOptions {
+        mode: listener_mode,
+        enable_upnp_port_forwarding: net.upnp,
+        ..Default::default()
+    });
+    let opts = SessionOptions {
+        dht,
+        listen,
+        fastresume: true,
+        persistence: Some(SessionPersistenceConfig::Json {
+            folder: Some(cfg.state_dir.join("session")),
+        }),
+        ratelimits: limits(cfg),
+        disable_local_service_discovery: !net.local_discovery,
+        ..Default::default()
+    };
+    Session::new_with_opts(cfg.downloads_dir.clone(), opts)
+        .await
+        .map_err(engine)
+}
+
+async fn start_session(cfg: &TorrentConfig, net: NetOptions) -> Result<Arc<Session>> {
+    match open_session(cfg, net, ListenerMode::TcpAndUtp).await {
+        Ok(s) => Ok(s),
+        Err(err) if net.listen => {
+            log::warn!("torrent: TcpAndUtp listener failed ({err}), falling back to TcpOnly");
+            open_session(cfg, net, ListenerMode::TcpOnly).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// A status plus what the policy needs, computed in one pass over a handle.
 struct Snapshot {
     status: TorrentStatus,
@@ -239,41 +364,150 @@ impl TorrentClient {
             log::warn!("torrent state not saved: {e}");
         }
 
-        let dht = net.dht.then(|| DhtSessionConfig {
-            persistence: Some(librqbit::dht::DhtPersistenceConfig {
-                config_filename: Some(cfg.state_dir.join("dht.json")),
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let listen = net.listen.then(|| ListenerOptions {
-            mode: ListenerMode::TcpAndUtp,
-            enable_upnp_port_forwarding: net.upnp,
-            ..Default::default()
-        });
-        let opts = SessionOptions {
-            dht,
-            listen,
-            fastresume: true,
-            persistence: Some(SessionPersistenceConfig::Json {
-                folder: Some(cfg.state_dir.join("session")),
-            }),
-            ratelimits: limits(&cfg),
-            disable_local_service_discovery: !net.local_discovery,
-            ..Default::default()
-        };
-        let session = Session::new_with_opts(cfg.downloads_dir.clone(), opts)
-            .await
-            .map_err(engine)?;
+        let session = start_session(&cfg, net).await?;
 
-        Ok(Self {
+        let client = Self {
             inner: Arc::new(Inner {
-                session,
+                session: Mutex::new(session),
+                net,
                 cfg: Mutex::new(cfg),
                 state: Mutex::new(state),
                 saver,
+                dht_misses: AtomicU32::new(0),
+                recovering: AtomicBool::new(false),
+                stopped: AtomicBool::new(false),
+                health_task: Mutex::new(None),
             }),
-        })
+        };
+
+        if net.dht || net.listen {
+            let weak = Arc::downgrade(&client.inner);
+            let handle = tokio::spawn(async move {
+                let mut tick = tokio::time::interval(HEALTH_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let c = TorrentClient { inner };
+                    if c.inner.stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    c.check_health().await;
+                }
+            });
+            *lock(&client.inner.health_task) = Some(handle);
+        }
+
+        Ok(client)
+    }
+
+    fn session(&self) -> Arc<Session> {
+        Arc::clone(&lock(&self.inner.session))
+    }
+
+    /// Checks whether the session, DHT, and uTP dispatchers are still alive,
+    /// restarting the session automatically if an unhandled socket/dispatcher
+    /// error killed them. Returns `true` when healthy or recovered.
+    pub async fn check_health(&self) -> bool {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        let session = self.session();
+        if session.cancellation_token().is_cancelled() {
+            return self.recover("session cancelled", &session).await.is_ok();
+        }
+        if self.inner.net.dht {
+            match session.get_dht() {
+                None => {
+                    return self.recover("DHT missing", &session).await.is_ok();
+                }
+                Some(dht) if dht.cancellation_token().is_cancelled() => {
+                    return self
+                        .recover("DHT dispatcher stopped", &session)
+                        .await
+                        .is_ok();
+                }
+                Some(dht) => {
+                    let addr = dht.listen_addr();
+                    let alive = tokio::task::spawn_blocking(move || probe_dht_blocking(addr))
+                        .await
+                        .unwrap_or(false);
+                    if alive {
+                        self.inner.dht_misses.store(0, Ordering::Relaxed);
+                    } else {
+                        let misses = self.inner.dht_misses.fetch_add(1, Ordering::Relaxed) + 1;
+                        if misses >= DHT_MISS_LIMIT {
+                            return self
+                                .recover("DHT stopped answering", &session)
+                                .await
+                                .is_ok();
+                        }
+                    }
+                }
+            }
+        }
+        let dispatcher_err = session.with_torrents(|it| {
+            for (_, h) in it {
+                let st = h.stats();
+                if matches!(st.state, TorrentStatsState::Error)
+                    && st.error.as_deref().is_some_and(is_dispatcher_error)
+                {
+                    return true;
+                }
+            }
+            false
+        });
+        if dispatcher_err {
+            return self
+                .recover("uTP/DHT dispatcher error", &session)
+                .await
+                .is_ok();
+        }
+        true
+    }
+
+    async fn recover(&self, reason: &str, unhealthy: &Arc<Session>) -> Result<()> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(TorrentError::Engine("session shut down".into()));
+        }
+        if self
+            .inner
+            .recovering
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(());
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset(&self.inner.recovering);
+
+        if !Arc::ptr_eq(&self.session(), unhealthy) {
+            return Ok(());
+        }
+        log::warn!("torrent: {reason}; restarting session to recover uTP/DHT");
+        self.flush();
+        self.inner.saver.wait();
+        unhealthy.stop().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(TorrentError::Engine("session shut down".into()));
+        }
+        let cfg = lock(&self.inner.cfg).clone();
+        let fresh = start_session(&cfg, self.inner.net).await?;
+        let latest = limits(&lock(&self.inner.cfg));
+        fresh.ratelimits.set_download_bps(latest.download_bps);
+        fresh.ratelimits.set_upload_bps(latest.upload_bps);
+        *lock(&self.inner.session) = fresh;
+        self.inner.dht_misses.store(0, Ordering::Relaxed);
+        log::info!("torrent: session recovered");
+        Ok(())
     }
 
     /// Lists a torrent's files without downloading. Magnets resolve metadata
@@ -283,14 +517,23 @@ impl TorrentClient {
             list_only: true,
             ..Default::default()
         };
-        let fut = self
-            .inner
-            .session
-            .add_torrent(add_torrent(payload), Some(opts));
-        let resp = tokio::time::timeout(INSPECT_TIMEOUT, fut)
+        let session = self.session();
+        let fut = session.add_torrent(add_torrent(payload), Some(opts));
+        let resp = match tokio::time::timeout(INSPECT_TIMEOUT, fut)
             .await
             .map_err(|_| TorrentError::Timeout)?
-            .map_err(engine)?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let err = engine(e);
+                if let TorrentError::Engine(ref msg) = err
+                    && is_dispatcher_error(msg)
+                {
+                    let _ = self.recover("dispatcher error during inspect", &session).await;
+                }
+                return Err(err);
+            }
+        };
         let AddTorrentResponse::ListOnly(r) = resp else {
             return Err(TorrentError::Engine("unexpected add response".into()));
         };
@@ -332,14 +575,23 @@ impl TorrentClient {
             only_files: only_files.clone(),
             ..Default::default()
         };
-        let fut = self
-            .inner
-            .session
-            .add_torrent(add_torrent(payload), Some(opts));
-        let resp = tokio::time::timeout(ADD_TIMEOUT, fut)
+        let session = self.session();
+        let fut = session.add_torrent(add_torrent(payload), Some(opts));
+        let resp = match tokio::time::timeout(ADD_TIMEOUT, fut)
             .await
             .map_err(|_| TorrentError::Timeout)?
-            .map_err(engine)?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let err = engine(e);
+                if let TorrentError::Engine(ref msg) = err
+                    && is_dispatcher_error(msg)
+                {
+                    let _ = self.recover("dispatcher error during add", &session).await;
+                }
+                return Err(err);
+            }
+        };
         match resp {
             AddTorrentResponse::Added(id, _) => {
                 self.flush();
@@ -379,17 +631,17 @@ impl TorrentClient {
             .await
             .map_err(|_| TorrentError::Timeout)?
             .map_err(engine)?;
-        self.inner
-            .session
+        self.session()
             .update_only_files(handle, &merged)
             .await
             .map_err(engine)
     }
 
     fn handle(&self, id: u64) -> Result<ManagedTorrentHandle> {
+        let session = self.session();
         usize::try_from(id)
             .ok()
-            .and_then(|i| self.inner.session.get(TorrentIdOrHash::Id(i)))
+            .and_then(|i| session.get(TorrentIdOrHash::Id(i)))
             .ok_or(TorrentError::NotFound(id))
     }
 
@@ -400,8 +652,7 @@ impl TorrentClient {
 
     fn snapshots(&self) -> Vec<Snapshot> {
         let handles: Vec<ManagedTorrentHandle> = self
-            .inner
-            .session
+            .session()
             .with_torrents(|it| it.map(|(_, h)| h.clone()).collect());
         let cfg = lock(&self.inner.cfg).clone();
         let now = unix_now();
@@ -438,7 +689,7 @@ impl TorrentClient {
         if h.is_paused() {
             return Ok(());
         }
-        self.inner.session.pause(&h).await.map_err(engine)
+        self.session().pause(&h).await.map_err(engine)
     }
 
     pub async fn resume(&self, id: u64) -> Result<()> {
@@ -446,15 +697,14 @@ impl TorrentClient {
         if h.with_state(|s| matches!(s, ManagedTorrentState::Live(_))) {
             return Ok(());
         }
-        self.inner.session.unpause(&h).await.map_err(engine)
+        self.session().unpause(&h).await.map_err(engine)
     }
 
     /// Removes from the session; `delete_files` also deletes the payload.
     pub async fn remove(&self, id: u64, delete_files: bool) -> Result<()> {
         let h = self.handle(id)?;
         let hash = h.info_hash().as_string();
-        self.inner
-            .session
+        self.session()
             .delete(TorrentIdOrHash::Id(id as usize), delete_files)
             .await
             .map_err(engine)?;
@@ -476,11 +726,9 @@ impl TorrentClient {
     /// `state_dir` are fixed at start.
     pub fn set_config(&self, cfg: TorrentConfig) {
         let lim = limits(&cfg);
-        self.inner
-            .session
-            .ratelimits
-            .set_download_bps(lim.download_bps);
-        self.inner.session.ratelimits.set_upload_bps(lim.upload_bps);
+        let session = self.session();
+        session.ratelimits.set_download_bps(lim.download_bps);
+        session.ratelimits.set_upload_bps(lim.upload_bps);
         *lock(&self.inner.cfg) = cfg;
     }
 
@@ -501,13 +749,12 @@ impl TorrentClient {
             .collect();
 
         let mut stopped = Vec::new();
+        let session = self.session();
         for id in policy::torrents_to_stop(&items, &policy) {
             let Some(snap) = snaps.iter().find(|s| s.status.id == id) else {
                 continue;
             };
-            match self
-                .inner
-                .session
+            match session
                 .delete(TorrentIdOrHash::Id(id as usize), false)
                 .await
             {
@@ -526,9 +773,13 @@ impl TorrentClient {
 
     /// Saves state and stops the session. Torrents resume on the next start.
     pub async fn shutdown(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        if let Some(h) = lock(&self.inner.health_task).take() {
+            h.abort();
+        }
         self.flush();
         self.inner.saver.wait();
-        self.inner.session.stop().await;
+        self.session().stop().await;
     }
 }
 
@@ -669,4 +920,53 @@ fn selected_files(handle: &ManagedTorrentHandle) -> Vec<Selected> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dispatcher_error_detection_matches_utp_and_dht_failures() {
+        assert!(is_dispatcher_error("uTP error: DispatcherDead"));
+        assert!(is_dispatcher_error("dispatcher dead while sending"));
+        assert!(is_dispatcher_error("DHT framer failed: network unreachable"));
+        assert!(is_dispatcher_error("session stopped"));
+        assert!(!is_dispatcher_error("piece hash mismatch"));
+    }
+
+    #[tokio::test]
+    async fn health_check_recovers_cancelled_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = TorrentConfig {
+            downloads_dir: dir.path().join("downloads"),
+            state_dir: dir.path().join("state"),
+            no_seed: true,
+            seed_ratio: 0.0,
+            seed_days: 0,
+            seed_limit_gb: 0,
+            download_limit_kbps: 512,
+            upload_limit_kbps: 128,
+        };
+        let net = NetOptions {
+            dht: false,
+            listen: false,
+            upnp: false,
+            local_discovery: false,
+        };
+        let client = TorrentClient::start_with(cfg, net).await.unwrap();
+        let before = client.session();
+        assert!(client.check_health().await);
+        assert!(Arc::ptr_eq(&client.session(), &before));
+
+        // Simulating a fatal dispatcher / session cancellation triggers recovery.
+        before.cancellation_token().cancel();
+        assert!(client.check_health().await);
+        let after = client.session();
+        assert!(!Arc::ptr_eq(&after, &before));
+        assert!(!after.cancellation_token().is_cancelled());
+
+        client.shutdown().await;
+        assert!(!client.check_health().await);
+    }
 }

@@ -581,7 +581,7 @@ pub fn artist_avatar(
     let img = Rect::from_min_size(rect.min, vec2(size, size));
     let id = ui.id().with(("artist-card", a.id));
     let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
-    let hover = resp.contains_pointer() || menu_open;
+    let hover = (!crate::is_phone(ui.ctx()) && resp.contains_pointer()) || menu_open;
     let grow = anim::f32(
         ui.ctx(),
         ui.id().with(("artist-hover", a.id)),

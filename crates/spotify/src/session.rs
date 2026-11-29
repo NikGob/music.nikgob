@@ -675,8 +675,22 @@ mod tests {
         assert!(found.contains_key(&id_of(1)));
     }
 
-    fn sessions() -> Sessions {
-        Sessions::new("0".repeat(40), std::env::temp_dir().join("nikgob-spotify-session-test"))
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sessions() -> (Sessions, TestDir) {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "nikgob-spotify-session-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        (Sessions::new("0".repeat(40), dir.clone()), TestDir(dir))
     }
 
     /// A session as a connect would hand it over (never connected here).
@@ -686,7 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_close_voids_connects_in_flight_and_never_a_newer_session() {
-        let s = sessions();
+        let (s, _dir) = sessions();
         let g = s.generation();
         let first = s.install(session(), g).unwrap();
         assert_eq!(s.current().unwrap().session_id(), first.session_id());
@@ -718,7 +732,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_reconnect_uses_a_session_another_caller_connected_meanwhile() {
-        let s = sessions();
+        let (s, _dir) = sessions();
         let g = s.generation();
         let dropped = session();
         let fresh = s.install(session(), g).unwrap();

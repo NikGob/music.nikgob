@@ -541,7 +541,7 @@ pub(crate) fn chip(ui: &mut Ui, state: &ViewState, open: f32, at: Option<f32>, o
         paint::container(painter, visual, radii, s.secondary_container, Stroke::NONE);
         let layer_target = if pressed {
             state::PRESSED
-        } else if response.hovered() {
+        } else if !crate::suppress_hover(&ctx) && response.hovered() {
             state::HOVER
         } else {
             0.0

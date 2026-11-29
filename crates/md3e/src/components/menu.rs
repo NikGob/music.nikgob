@@ -666,71 +666,114 @@ fn submenu_pos(menu: Rect, row: Rect, size: Vec2, screen: Rect) -> (Pos2, bool) 
 /// row `highlight` has the keyboard's layer, the row `expanded` its open
 /// submenu.
 fn panel(ui: &mut Ui, size: Vec2, entries: &[Entry], id: Id, highlight: Option<usize>, expanded: Option<usize>) -> PanelOut {
-    let s = Theme::get(ui.ctx()).scheme;
-    let mut out = PanelOut { hovered: None, clicked: None, rects: Vec::new() };
+    let ctx = ui.ctx().clone();
+    let theme = Theme::get(&ctx);
+    let s = theme.scheme;
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let radii = Radii::all(shape::LARGE);
-    paint::shadow(ui.painter(), rect, radii, Elevation::Level2);
-    paint::container(ui.painter(), rect, radii, s.surface_container_low, Stroke::NONE);
-    let mut y = rect.top() + PAD;
-    let mut index = 0;
-    for entry in entries {
-        match entry {
-            Entry::Divider => {
-                let cy = y + DIVIDER_HEIGHT * 0.5;
-                ui.painter().line_segment(
-                    [pos2(rect.left() + PAD, cy), pos2(rect.right() - PAD, cy)],
-                    Stroke::new(1.0, s.outline_variant),
-                );
-                y += DIVIDER_HEIGHT;
-            }
-            Entry::Label(text) => {
-                let galley = common::plain(ui.painter(), text, TypeRole::LabelLarge.style(), s.on_surface_variant);
-                let at = pos2(rect.left() + PAD + 12.0, y + (LABEL_HEIGHT - galley.size().y) * 0.5);
-                ui.painter().galley(at, galley, s.on_surface_variant);
-                y += LABEL_HEIGHT;
-            }
-            Entry::Item(item) => {
-                let row = Rect::from_min_size(pos2(rect.left() + PAD, y), vec2(rect.width() - 2.0 * PAD, ITEM_HEIGHT));
-                let sense = if item.enabled { Sense::click() } else { Sense::hover() };
-                out.rects.push(row);
-                let r = ui.interact(row, id.with(("item", index)), sense);
-                if item.enabled && r.hovered() {
-                    out.hovered = Some(index);
+    // Glass: a squircle crystal (Liquid Glass) / frosted sea-pebble (Sea
+    // Glass) panel, not thin; its corner stays concentric with its rows'
+    // (see `paint_item`).
+    let glass = crate::glass::Glass::new(rect)
+        .squircle(crate::glass::PANEL_RADIUS)
+        .large(true)
+        .thin(false);
+    crate::glass::or_material(ui.painter(), glass, radii, s.surface_container_low, Elevation::Level2);
+    let run = |ui: &mut Ui| -> PanelOut {
+        let mut out = PanelOut { hovered: None, clicked: None, rects: Vec::new() };
+        let mut y = rect.top() + PAD;
+        let mut index = 0;
+        for entry in entries {
+            match entry {
+                Entry::Divider => {
+                    let cy = y + DIVIDER_HEIGHT * 0.5;
+                    let stroke = crate::glass::surface::divider(&theme, true)
+                        .unwrap_or_else(|| Stroke::new(1.0, s.outline_variant));
+                    ui.painter().line_segment(
+                        [pos2(rect.left() + PAD, cy), pos2(rect.right() - PAD, cy)],
+                        stroke,
+                    );
+                    y += DIVIDER_HEIGHT;
                 }
-                if item.enabled && r.clicked() {
-                    out.clicked = Some(index);
+                Entry::Label(text) => {
+                    let ink = if theme.glass.is_some() { crate::glass::label_variant(&theme) } else { s.on_surface_variant };
+                    let galley = common::plain(ui.painter(), text, TypeRole::LabelLarge.style(), ink);
+                    let at = pos2(rect.left() + PAD + 12.0, y + (LABEL_HEIGHT - galley.size().y) * 0.5);
+                    ui.painter().galley(at, galley, ink);
+                    y += LABEL_HEIGHT;
                 }
-                let lit = highlight == Some(index) || expanded == Some(index);
-                paint_item(ui, row, item, &r, lit, id.with(("item", index)));
-                y += ITEM_HEIGHT;
-                index += 1;
+                Entry::Item(item) => {
+                    let row = Rect::from_min_size(pos2(rect.left() + PAD, y), vec2(rect.width() - 2.0 * PAD, ITEM_HEIGHT));
+                    let sense = if item.enabled { Sense::click() } else { Sense::hover() };
+                    out.rects.push(row);
+                    let r = ui.interact(row, id.with(("item", index)), sense);
+                    if item.enabled && !crate::suppress_hover(ui.ctx()) && r.hovered() {
+                        out.hovered = Some(index);
+                    }
+                    if item.enabled && r.clicked() {
+                        out.clicked = Some(index);
+                    }
+                    let lit = highlight == Some(index) || expanded == Some(index);
+                    paint_item(ui, row, item, &r, lit, id.with(("item", index)));
+                    y += ITEM_HEIGHT;
+                    index += 1;
+                }
             }
         }
+        out
+    };
+    if theme.glass.is_some() {
+        crate::glass::with_glass_scope(&ctx, || run(ui))
+    } else {
+        run(ui)
     }
-    out
 }
 
 fn paint_item(ui: &Ui, row: Rect, item: &MenuItem, r: &Response, highlighted: bool, id: Id) {
     let ctx = ui.ctx();
     let theme = Theme::get(ctx);
     let (s, motion) = (theme.scheme, theme.motion);
-    let radii = Radii::all(shape::MEDIUM);
+    let glass = theme.glass.is_some();
+    // On glass the row's highlight is concentric with the panel's squircle.
+    let radii = if glass {
+        Radii::all(crate::glass::concentric(crate::glass::PANEL_RADIUS, PAD, shape::MEDIUM))
+    } else {
+        Radii::all(shape::MEDIUM)
+    };
+    // On glass the chosen row is a tonal fill, not another container, and
+    // its mark takes the accent: crimson in Liquid Glass, the jewel tone
+    // in Sea Glass (the tinted variant keeps its own content colour).
+    let (selected_bg, selected_fg) = if glass {
+        let fg = if theme.glass.is_some_and(|g| g.variant == crate::glass::GlassVariant::Tinted) {
+            crate::glass::label(&theme)
+        } else {
+            crate::glass::surface::palette(&theme).map_or(s.primary, |p| p.accent_stroke)
+        };
+        (crate::glass::inner_fill(&theme, 1.4), fg)
+    } else {
+        (s.tertiary_container, s.on_tertiary_container)
+    };
+    // Sharp monochrome labels on glass.
+    let ink = if glass { crate::glass::label(&theme) } else { s.on_surface };
+    let ink_variant = if glass { crate::glass::label_variant(&theme) } else { s.on_surface_variant };
     let (content, variant) = if !item.enabled {
-        let c = common::fade(s.on_surface, state::DISABLED_CONTENT);
+        let c = common::fade(ink, state::DISABLED_CONTENT);
         (c, c)
     } else if item.selected {
-        (s.on_tertiary_container, s.on_tertiary_container)
+        (selected_fg, selected_fg)
     } else {
-        (s.on_surface, s.on_surface_variant)
+        (ink, ink_variant)
     };
     let bg = anim::color(
         ctx,
         id.with("bg"),
         if item.selected {
-            s.tertiary_container
+            selected_bg
+        } else if glass && item.enabled && highlighted {
+            // A smooth tonal inner fill under the pointer / the keys.
+            crate::glass::inner_fill(&theme, 1.2)
         } else {
-            common::clear(s.tertiary_container)
+            common::clear(selected_bg)
         },
         motion.fast_effects,
     );
@@ -739,13 +782,13 @@ fn paint_item(ui: &Ui, row: Rect, item: &MenuItem, r: &Response, highlighted: bo
         0.0
     } else if r.is_pointer_button_down_on() {
         state::PRESSED
-    } else if highlighted {
+    } else if !glass && highlighted {
         state::FOCUS
     } else {
         0.0
     };
     let layer = anim::fraction(ctx, id.with("hl-layer"), target, motion.fast_effects);
-    paint::state_layer(ui.painter(), row, radii, content, layer);
+    paint::state_layer(ui.painter(), row, radii, if glass { ink } else { content }, layer);
 
     let mut x = row.left() + 12.0;
     if let Some(icon) = item.icon {

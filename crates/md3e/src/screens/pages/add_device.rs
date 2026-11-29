@@ -918,7 +918,7 @@ mod tests {
         m.ring_holder = true;
         assert_eq!(cannot_pair(&m), None);
         m.running = false;
-        assert_eq!(cannot_pair(&m).as_deref(), Some("Межсеть не запущена"));
+        assert_eq!(cannot_pair(&m).as_deref(), Some("Mesh-сеть не запущена"));
     }
 
     /// The ticket's QR is square with its quiet zone, and dark modules in

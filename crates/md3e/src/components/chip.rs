@@ -64,9 +64,18 @@ fn chip(ui: &mut Ui, spec: Spec) -> Painted {
     .max(0.0);
     let slot_k = (slot / ICON_SLOT).clamp(0.0, 1.0);
 
-    let content_color = if !spec.enabled {
+    let selected_look = spec.selected && spec.kind != Kind::Assist;
+    let glass_chip = crate::glass::surface::chip(
+        &theme,
+        selected_look,
+        spec.enabled,
+        crate::glass::in_glass(&ctx),
+    );
+    let content_color = if let Some(ct) = glass_chip {
+        ct.fg
+    } else if !spec.enabled {
         common::fade(s.on_surface, state::DISABLED_CONTENT)
-    } else if spec.selected && spec.kind != Kind::Assist {
+    } else if selected_look {
         s.on_secondary_container
     } else {
         s.on_surface_variant
@@ -94,32 +103,38 @@ fn chip(ui: &mut Ui, spec: Spec) -> Painted {
 
     let mut trailing_clicked = false;
     if ui.is_rect_visible(visual) {
-        let selected_look = spec.selected && spec.kind != Kind::Assist;
         // Colours.
-        let container = if !spec.enabled {
-            if selected_look {
-                common::fade(s.on_surface, state::DISABLED_CONTAINER)
+        let (container, border, stroke_w) = if let Some(ct) = glass_chip {
+            (ct.fill, ct.stroke.color, ct.stroke.width)
+        } else {
+            let container = if !spec.enabled {
+                if selected_look {
+                    common::fade(s.on_surface, state::DISABLED_CONTAINER)
+                } else {
+                    Color32::TRANSPARENT
+                }
+            } else if selected_look {
+                s.secondary_container
+            } else if spec.elevated {
+                s.surface_container_low
             } else {
-                Color32::TRANSPARENT
-            }
-        } else if selected_look {
-            s.secondary_container
-        } else if spec.elevated {
-            s.surface_container_low
-        } else {
-            common::clear(s.secondary_container)
-        };
-        let border = if selected_look || spec.elevated {
-            common::clear(s.outline_variant)
-        } else if spec.enabled {
-            s.outline_variant
-        } else {
-            common::fade(s.on_surface, state::DISABLED_CONTAINER)
+                common::clear(s.secondary_container)
+            };
+            let border = if selected_look || spec.elevated {
+                common::clear(s.outline_variant)
+            } else if spec.enabled {
+                s.outline_variant
+            } else {
+                common::fade(s.on_surface, state::DISABLED_CONTAINER)
+            };
+            (container, border, 1.0)
         };
         let container = anim::color(&ctx, id.with("bg"), container, motion.fast_effects);
         let border = anim::color(&ctx, id.with("bd"), border, motion.fast_effects);
         let content = anim::color(&ctx, id.with("fg"), content_color, motion.fast_effects);
-        let icon_color = if !spec.enabled {
+        let icon_color = if let Some(ct) = glass_chip {
+            ct.fg
+        } else if !spec.enabled {
             content
         } else if spec.kind == Kind::Assist {
             s.primary
@@ -130,29 +145,27 @@ fn chip(ui: &mut Ui, spec: Spec) -> Painted {
         };
         let icon_color = anim::color(&ctx, id.with("ic"), icon_color, motion.fast_effects);
 
-        let radius = anim::f32(
-            &ctx,
-            id.with("radius"),
-            if selected_look && spec.kind == Kind::Filter {
-                shape::FULL.min(HEIGHT * 0.5)
-            } else {
-                shape::SMALL
-            },
-            motion.fast_spatial,
-        );
+        let target_radius = if let Some(ct) = glass_chip {
+            ct.radius.min(HEIGHT * 0.5)
+        } else if selected_look && spec.kind == Kind::Filter {
+            shape::FULL.min(HEIGHT * 0.5)
+        } else {
+            shape::SMALL
+        };
+        let radius = anim::f32(&ctx, id.with("radius"), target_radius, motion.fast_spatial);
         let radii = Radii::all(radius).clamped(visual);
 
         let painter = ui.painter();
-        if spec.enabled && spec.elevated {
-            let e = if response.hovered() {
+        if glass_chip.is_none() && spec.enabled && spec.elevated {
+            let e = if !crate::suppress_hover(&ctx) && response.hovered() {
                 Elevation::Level2
             } else {
                 Elevation::Level1
             };
             paint::shadow(painter, visual, radii, e);
         }
-        let stroke = if border.a() > 0 {
-            Stroke::new(1.0, border)
+        let stroke = if border.a() > 0 && stroke_w > 0.0 {
+            Stroke::new(stroke_w, border)
         } else {
             Stroke::NONE
         };

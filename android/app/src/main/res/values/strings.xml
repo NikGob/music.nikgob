@@ -2,8 +2,13 @@
     <string name="app_name">music.nikgob</string>
     <string name="channel_playback_name">Playback</string>
     <string name="channel_playback_desc">Now playing controls and lock-screen artwork</string>
+    <string name="channel_sync_name">Library sync</string>
+    <string name="channel_sync_desc">Background downloads from your other devices</string>
+    <string name="sync_title">Syncing library</string>
     <string name="action_prev">Previous</string>
     <string name="action_play">Play</string>
     <string name="action_pause">Pause</string>
     <string name="action_next">Next</string>
+    <string name="action_like">Like</string>
+    <string name="action_unlike">Remove from liked</string>
 </resources>

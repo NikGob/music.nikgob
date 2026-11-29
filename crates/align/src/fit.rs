@@ -377,6 +377,9 @@ pub fn fit_text(em: &Emissions, vocab: &Vocab, lines: &[LyricLine], timed: bool)
 /// line within its source times when they sit on the voice, lets voice
 /// the text lacks go between lines and times hums by the voice.
 pub fn fit_text_with(em: &Emissions, vocab: &Vocab, foreign: &[Foreign<'_>], lines: &[LyricLine], timed: bool, voice: Option<Voice<'_>>, tuning: &Tuning) -> Option<Fit> {
+    if em.frames() == 0 || em.vocab == 0 || em.blank >= em.vocab || !em.fps.is_finite() || em.fps <= 0.0 {
+        return None;
+    }
     // Pieces: a word-timed source keeps its own; others are cut here.
     let mut placed: Vec<Placed> = Vec::new();
     let mut tokens: Vec<i32> = Vec::new();
@@ -617,6 +620,9 @@ fn place_on_path(
     tuning: &Tuning,
 ) -> bool {
     use crate::ctc::{Gap, Path, Tok, align_path};
+    if em.frames() == 0 || em.vocab == 0 || em.blank >= em.vocab || !em.fps.is_finite() || em.fps <= 0.0 {
+        return false;
+    }
     let frame = |s: f32| ((s * em.fps).round().max(0.0) as usize).min(em.frames().saturating_sub(1));
     // A model of characters hears the right ones far under its best: a
     // filler would take the text's own voice (Japanese: 93 % of words
@@ -742,6 +748,9 @@ fn place_foreign(
     bands: Option<&[Option<Band>]>,
     costs: Option<(Costs, Option<&[bool]>)>,
 ) {
+    if f.em.frames() == 0 || f.em.vocab == 0 || f.em.blank >= f.em.vocab || !f.em.fps.is_finite() || f.em.fps <= 0.0 {
+        return;
+    }
     let span_of = |placed: &[Placed], li: usize| {
         placed.iter().filter(|p| p.line == li).filter_map(|p| p.span).fold(None, |acc: Option<(f32, f32)>, (a, b)| {
             Some(acc.map_or((a, b), |(s, e)| (s.min(a), e.max(b))))
@@ -792,6 +801,9 @@ fn align_banded(
     costs: Option<(Costs, Option<&[bool]>)>,
 ) -> bool {
     use crate::ctc::{Gap, Path, Tok, align_path};
+    if em.vocab == 0 || em.blank >= em.vocab || !em.fps.is_finite() || em.fps <= 0.0 {
+        return false;
+    }
     let (slice, at) = em.slice(from, to);
     let n = slice.frames();
     if n == 0 {
@@ -935,7 +947,10 @@ fn breathes(text: &str) -> bool {
 /// its own start.
 fn timed_lines(lines: &[LyricLine], placed: &[Placed], tuning: &Tuning) -> Vec<LyricLine> {
     let mut out: Vec<LyricLine> = Vec::with_capacity(lines.len());
-    let d = |s: f32| Duration::from_secs_f32((s - LATE).max(0.0));
+    let d = |s: f32| {
+        let v = s - LATE;
+        if v.is_finite() && v > 0.0 { Duration::from_secs_f32(v) } else { Duration::ZERO }
+    };
     for (li, l) in lines.iter().enumerate() {
         let mine: Vec<&Placed> = placed.iter().filter(|p| p.line == li).collect();
         let mut line = LyricLine { words: Vec::new(), ..l.clone() };
@@ -1017,4 +1032,28 @@ pub fn plain_lines(text: &str) -> Vec<LyricLine> {
         .filter(|l| !(l.starts_with('[') && l.ends_with(']')))
         .map(|l| LyricLine::new(Duration::ZERO, l))
         .collect()
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use crate::text::Letters;
+
+    #[test]
+    fn fit_text_guards_against_invalid_fps_and_blank() {
+        let vocab = Vocab::from_json(r#"{"<pad>":0,"|":1,"а":2}"#, Letters::Native).unwrap();
+        let lines = [LyricLine::new(Duration::ZERO, "а")];
+        let logp = vec![0.1f32.ln(), 0.1f32.ln(), 0.8f32.ln()].repeat(6);
+
+        for fps in [0.0, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let em = Emissions { logp: logp.clone(), vocab: 3, fps, blank: 0 };
+            assert!(fit_text(&em, &vocab, &lines, false).is_none());
+        }
+
+        let bad_blank = Emissions { logp: logp.clone(), vocab: 3, fps: 50.0, blank: 3 };
+        assert!(fit_text(&bad_blank, &vocab, &lines, false).is_none());
+
+        let zero_vocab = Emissions { logp, vocab: 0, fps: 50.0, blank: 0 };
+        assert!(fit_text(&zero_vocab, &vocab, &lines, false).is_none());
+    }
 }

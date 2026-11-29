@@ -19,6 +19,9 @@ pub struct Theme {
     pub motion: Motion,
     /// Reduced motion removes spring overshoot; `motion` already reflects it.
     pub reduced_motion: bool,
+    /// Liquid Glass ([`crate::glass`]): the floating layer is glass. `None`
+    /// is Material 3 Expressive, exactly as without it.
+    pub glass: Option<crate::glass::GlassLook>,
 }
 
 impl Default for Theme {
@@ -39,7 +42,32 @@ impl Theme {
             dark,
             motion: Motion::expressive(),
             reduced_motion: false,
+            glass: None,
         }
+    }
+
+    /// The same theme with glass on (`Some`) or off. Liquid Glass trades the
+    /// cover's colours for its neutral palette; Sea Glass harmonizes them into
+    /// calm coastal mineral tones.
+    #[must_use]
+    pub fn with_glass(self, glass: Option<crate::glass::GlassLook>) -> Self {
+        let scheme = match glass.map(|g| g.style) {
+            Some(crate::glass::GlassStyle::Liquid) => crate::glass::neutral_scheme(&self.scheme, self.dark),
+            Some(crate::glass::GlassStyle::Sea) => crate::glass::sea_scheme(&self.scheme, self.dark),
+            None => self.scheme,
+        };
+        Self { glass, scheme, ..self }
+    }
+
+    /// The glass `prefs` ask for: one of the glass styles chosen.
+    pub fn glass_of(prefs: &nikgob_view::Prefs) -> Option<crate::glass::GlassLook> {
+        use crate::glass::{GlassLook, GlassStyle};
+        let style = match prefs.design {
+            nikgob_view::Design::Glass => GlassStyle::Liquid,
+            nikgob_view::Design::SeaGlass => GlassStyle::Sea,
+            _ => return None,
+        };
+        Some(GlassLook::new(style, prefs.glass_variant, prefs.reduce_transparency))
     }
 
     /// The same theme with reduced motion on or off (choosing the motion set).
@@ -230,5 +258,40 @@ mod tests {
         );
         Theme::default().install(&ctx);
         assert_eq!(ctx.theme(), egui::Theme::Dark);
+    }
+
+    #[test]
+    fn glass_follows_the_style_and_material_stays_bare() {
+        let mut prefs = nikgob_view::Prefs::default();
+        assert_eq!(Theme::glass_of(&prefs), None);
+        assert_eq!(Theme::default().glass, None);
+        prefs.design = nikgob_view::Design::SeaGlass;
+        prefs.glass_variant = nikgob_view::GlassVariant::Clear;
+        prefs.reduce_transparency = true;
+        let g = Theme::glass_of(&prefs).expect("glass");
+        assert_eq!(g.style, crate::glass::GlassStyle::Sea);
+        assert_eq!(g.variant, nikgob_view::GlassVariant::Clear);
+        assert!(g.reduce_transparency);
+        // Material 3 Expressive (`None`) stays byte-for-byte untouched.
+        let t = Theme::new(ColorScheme::baseline(true), true);
+        assert_eq!(t.visuals(), t.with_glass(None).visuals());
+        // Sea Glass harmonizes the palette toward calm mineral tones while
+        // keeping cover hue and WCAG AA contrast.
+        let sea = t.with_glass(Some(g));
+        assert_ne!(sea.scheme.surface, t.scheme.surface);
+        let [pr, pg, pb, _] = sea.scheme.primary.to_array();
+        assert!(pr.max(pg).max(pb) - pr.min(pg).min(pb) > 3, "Sea Glass preserves dynamic hue: {:?}", sea.scheme.primary);
+        assert!(contrast_ratio(sea.scheme.on_surface, sea.scheme.surface) >= 4.5);
+        assert!(contrast_ratio(sea.scheme.on_primary, sea.scheme.primary) >= 4.5);
+        assert!(contrast_ratio(sea.scheme.on_primary_container, sea.scheme.primary_container) >= 4.5);
+        assert!(contrast_ratio(sea.scheme.on_secondary_container, sea.scheme.secondary_container) >= 4.5);
+        // …Liquid Glass trades it for neutral greys.
+        prefs.design = nikgob_view::Design::Glass;
+        let liquid = t.with_glass(Theme::glass_of(&prefs));
+        assert!(liquid.glass.is_some_and(crate::glass::GlassLook::liquid));
+        for c in [liquid.scheme.surface, liquid.scheme.surface_container, liquid.scheme.primary_container] {
+            let [r, g, b, _] = c.to_array();
+            assert!(r.max(g).max(b) - r.min(g).min(b) <= 3, "{c:?}");
+        }
     }
 }

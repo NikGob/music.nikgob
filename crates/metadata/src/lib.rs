@@ -38,7 +38,7 @@ pub use itunes::{Itunes, ItunesAlbum, ItunesSong};
 pub use error::{MetadataError, Result};
 pub use http::{Http, RateLimiter, RateLimits, RetryPolicy, in_background};
 pub use lastfm::{LastFm, LastFmSimilar};
-pub use listenbrainz::{ListenBrainz, Similar};
+pub use listenbrainz::{ListenBrainz, ScrobbleTrack, Similar};
 pub use lrc::{parse_lrc, parse_lrc_lines};
 pub use lrclib::{Lrclib, Lyrics};
 pub use matcher::{

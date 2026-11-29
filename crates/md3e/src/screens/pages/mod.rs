@@ -6,7 +6,7 @@ pub(super) mod detail;
 mod dialogs;
 mod downloads;
 mod equalizer;
-mod cards;
+pub(super) mod cards;
 pub(crate) mod first_run;
 pub(crate) mod home;
 mod library;
@@ -21,7 +21,8 @@ mod settings;
 pub(crate) mod sound;
 pub(crate) mod settings_help;
 mod sources;
-mod streams;
+mod stats;
+pub(super) mod streams;
 mod track_menu;
 mod wishlist;
 mod world;
@@ -31,8 +32,9 @@ pub mod widgets;
 #[cfg(test)]
 mod speed_tests;
 
-pub use search::{restore_search_scroll, search_results, search_scroll};
+pub use search::{ensure_mixed_sources, restore_search_scroll, search_preview, search_results, search_scroll};
 pub use settings_help::SettingId;
+pub(super) use overlays::name_dialog_open;
 pub use track_menu::{TrackAct, TrackMenuOf, track_rows};
 pub(crate) use track_menu::{
     LibraryRowsOf, can_trash, download_item, is_playing, library_item, library_track_rows, pick_release_command, placed,
@@ -360,6 +362,11 @@ struct ScrollRestore {
 pub struct PageState {
     /// How far the page on screen is scrolled (last frame).
     pub(crate) scroll_now: f32,
+    /// Room the page leaves at its top for a bar floating over it (Liquid
+    /// Glass's search capsule); set by the shell every frame.
+    pub(crate) top_inset: f32,
+    /// Scrolled detail page title handed up to the Liquid Glass top bar.
+    pub liquid_bar_title: Option<String>,
     scroll_restore: Option<ScrollRestore>,
     /// The library tab came back from the history: it loads what it shows.
     reopen_library_tab: bool,
@@ -425,6 +432,14 @@ pub struct PageState {
     files_sel: std::collections::BTreeSet<usize>,
     /// The picker already answered; waiting for the runtime to close it.
     files_done: bool,
+    /// Interactive export import preview selections keyed by `(path, playlist count)`.
+    export_key: Option<(std::path::PathBuf, usize, usize, usize, usize)>,
+    export_history: bool,
+    export_likes: bool,
+    export_saved: bool,
+    export_wishlist: bool,
+    export_playlists: std::collections::BTreeSet<usize>,
+    export_done: bool,
     indexer_url: String,
     indexer_key: String,
     /// «Soulseek» on «Загрузки»: what is typed (the password and the
@@ -439,6 +454,8 @@ pub struct PageState {
     acoustid_key: String,
     /// What is typed into «Ключ Last.fm» before «Сохранить».
     lastfm_key: String,
+    /// What is typed into «Секрет Last.fm» before «Сохранить».
+    lastfm_secret: String,
     /// What is typed into «Токен ListenBrainz» before «Сохранить».
     listenbrainz_token: String,
     metadata_contact: String,
@@ -520,6 +537,11 @@ pub(crate) fn set_library_list(ctx: &Context, list: bool) {
 }
 
 impl PageState {
+    /// What the library's filter holds.
+    pub(crate) fn library_filter(&self) -> &str {
+        &self.library_filter
+    }
+
     pub(crate) fn set_library_filter(&mut self, text: &str) {
         self.library_filter = text.to_owned();
     }
@@ -582,6 +604,7 @@ impl PageState {
 
     /// «Просто» (false) or «Подробно» (true) on Settings for this session,
     /// whatever the prefs say (the settings sweep shoots both).
+    #[cfg(any(feature = "dev", test))]
     pub(crate) fn set_settings_deep(&mut self, deep: bool) {
         self.settings_deep = Some(deep);
     }
@@ -596,6 +619,7 @@ impl PageState {
     /// The typed fields of Settings («Как к тебе обращаться», the
     /// MusicBrainz contact) read the prefs again when next shown (the
     /// settings sweep changes the prefs under them).
+    #[cfg(any(feature = "dev", test))]
     pub(crate) fn forget_typed(&mut self) {
         self.name_synced = false;
         self.metadata_synced = false;
@@ -628,8 +652,11 @@ impl PageState {
     /// menu takes its place so it can morph.
     pub fn add_menu(&mut self, ui: &mut Ui, fab: &Response, out: &mut Vec<Command>) {
         let s = Theme::get(ui.ctx()).scheme;
-        ui.painter()
-            .rect_filled(fab.rect.expand2(vec2(20.0, 20.0)), 0, s.surface);
+        // The rail's own button goes under the menu's (on glass the rail
+        // does not draw it: a patch of surface would cut the island).
+        if !crate::glass::on(ui.ctx()) {
+            ui.painter().rect_filled(fab.rect.expand2(vec2(20.0, 20.0)), 0, s.surface);
+        }
         let extended = fab.rect.width() > 76.0;
         let items = [
             FabMenuItem::new(Icon::UploadFile, i18n::pages().fab_files),
@@ -637,6 +664,7 @@ impl PageState {
             FabMenuItem::new(Icon::AttachFile, i18n::pages().fab_torrent),
             FabMenuItem::new(Icon::Link, i18n::pages().fab_magnet),
             FabMenuItem::new(Icon::PlaylistAdd, i18n::pages().fab_new_playlist),
+            FabMenuItem::new(Icon::CloudDownload, i18n::export_import().fab_import_export),
         ];
         let mut menu = FabMenu::new("add-fab-menu", Icon::Add, &items);
         if extended {
@@ -645,6 +673,29 @@ impl PageState {
         let slot = Rect::from_min_size(fab.rect.min, vec2(260.0, 56.0));
         let mut cui = ui.new_child(UiBuilder::new().max_rect(slot).id_salt("add-fab-slot"));
         let picked = menu.show(&mut cui).clicked;
+        self.add_picked(picked, out);
+    }
+
+    /// The same menu dropping from a compact add button (Liquid Glass's
+    /// sidebar head).
+    pub fn add_dropdown(&mut self, anchor: &Response, out: &mut Vec<Command>) {
+        let p = i18n::pages();
+        let items = [
+            (Icon::UploadFile, p.fab_files),
+            (Icon::Folder, p.fab_folder),
+            (Icon::AttachFile, p.fab_torrent),
+            (Icon::Link, p.fab_magnet),
+            (Icon::PlaylistAdd, p.fab_new_playlist),
+        ];
+        let mut menu = crate::components::Menu::new("add-dropdown");
+        for (icon, label) in items {
+            menu = menu.item(crate::components::MenuItem::new(label).icon(icon));
+        }
+        let picked = menu.align_right(true).attach(anchor);
+        self.add_picked(picked, out);
+    }
+
+    fn add_picked(&mut self, picked: Option<usize>, out: &mut Vec<Command>) {
         match picked {
             Some(0) => dialogs::files(
                 |d| {
@@ -662,6 +713,15 @@ impl PageState {
             ),
             Some(3) => self.open_ask(Ask::Magnet),
             Some(4) => self.open_ask(Ask::NewPlaylist { then_add: Vec::new() }),
+            Some(5) => dialogs::file(
+                |d| {
+                    let t = i18n::export_import();
+                    d.set_title(t.pick_file_title)
+                        .add_filter(t.pick_file_filter, &["zip", "json", "csv", "html", "htm", "m3u", "m3u8"])
+                },
+                Command::PreviewExportFiles,
+                out,
+            ),
             _ => {}
         }
     }
@@ -807,39 +867,63 @@ pub fn search_bar(
     rect: Rect,
     query: &mut String,
     focus: &mut bool,
-    torrents: bool,
-    out: &mut Vec<Command>,
+    back: bool,
 ) -> SearchBarOutput {
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("search-bar"));
     let before = query.clone();
+    let esc_before = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
     let o = SearchBar::new("main-search")
         .placeholder(i18n::common().search)
         .width(rect.width())
+        .height(rect.height())
         .shortcut(true)
+        .back(back)
         .show(&mut cui, query);
     if std::mem::take(focus) {
         o.response.request_focus();
     }
-    // Enter looks for torrents (Prowlarr is slow, so never on typing) when
-    // Prowlarr is set up; the chip stays, the results land in «Торренты».
-    if o.submitted && torrents && !query.trim().is_empty() {
-        out.push(Command::SearchTorrents(query.trim().to_owned()));
+    let escaped = esc_before && (o.response.lost_focus() || o.focused);
+    SearchBarOutput {
+        edited: *query != before,
+        submitted: o.submitted,
+        focused: o.focused,
+        cleared: o.cleared,
+        back_clicked: o.back_clicked,
+        escaped,
     }
-    SearchBarOutput { edited: *query != before, submitted: o.submitted }
 }
 
 /// The search bar on Библиотека: the library's instant filter of the tab
 /// shown (placeholder «Найти в библиотеке», …), live as it is typed; Enter
-/// looks for the text everywhere (`pages.search_everywhere`).
-pub fn library_bar(ui: &mut Ui, rect: Rect, pages: &mut PageState, focus: &mut bool) {
+/// looks for the text everywhere (`pages.search_everywhere`), while pasted or
+/// submitted music URLs open directly in the player.
+pub fn library_bar(ui: &mut Ui, rect: Rect, pages: &mut PageState, focus: &mut bool, out: &mut Vec<Command>) {
     let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("search-bar"));
+    let before = pages.library_filter.clone();
+    let esc_before = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+    let pasted = ui.ctx().input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
     let o = SearchBar::new("main-search")
         .placeholder(library::filter_hint(pages.library_tab))
         .width(rect.width())
+        .height(rect.height())
         .shortcut(true)
         .show(&mut cui, &mut pages.library_filter);
     if std::mem::take(focus) {
         o.response.request_focus();
+    }
+    if esc_before && (o.response.lost_focus() || o.focused) && !pages.library_filter.is_empty() {
+        pages.library_filter.clear();
+        ui.ctx().input_mut(|i| {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+        });
+        return;
+    }
+    let edited = pages.library_filter != before;
+    if (o.submitted || (edited && pasted)) && super::looks_like_music_url(&pages.library_filter) {
+        let url = pages.library_filter.trim().to_owned();
+        pages.library_filter.clear();
+        out.push(Command::OpenUrl(url));
+        return;
     }
     let q = pages.library_filter.trim();
     if o.submitted && !q.is_empty() {
@@ -848,10 +932,14 @@ pub fn library_bar(ui: &mut Ui, rect: Rect, pages: &mut PageState, focus: &mut b
 }
 
 /// What the search bar did this frame: the text changed (sent once typing
-/// pauses), Enter (sent at once).
+/// pauses), Enter (sent at once), Escape while focused, clear, or back arrow.
 pub struct SearchBarOutput {
     pub edited: bool,
     pub submitted: bool,
+    pub focused: bool,
+    pub cleared: bool,
+    pub back_clicked: bool,
+    pub escaped: bool,
 }
 
 /// The page for `route`, inside a vertical scroll area that leaves room
@@ -884,18 +972,36 @@ pub fn page(
         pages.scroll_restore = None;
         return network::show(ui, state, bottom_inset, pages, out);
     }
-    let mut area = egui::ScrollArea::vertical().id_salt(("page-scroll", id)).auto_shrink([false, false]);
+    let phone = crate::is_phone(ui.ctx());
+    let scroll_salt = ("page-scroll", id);
+    let mut area = if phone {
+        crate::vertical_scroll(ui, &scroll_salt, false, !crate::is_horizontal_drag(ui.ctx()))
+    } else {
+        use egui::containers::scroll_area::ScrollSource;
+        egui::ScrollArea::vertical()
+            .id_salt(&scroll_salt)
+            .auto_shrink([false, false])
+            .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
+    };
     if let Some(y) = restore {
+        let scroll_id = ui.make_persistent_id(&scroll_salt);
+        crate::halt_scroll_momentum(ui.ctx(), scroll_id);
         area = area.vertical_scroll_offset(y);
     }
     // The bar's gutter is kept while nothing scrolls too, so what sits at
     // the right edge does not move when the page grows long enough to scroll.
+    // On phone the scroll bar is always hidden, so don't waste right margin.
     let full = ui.available_width();
+    let top_inset = pages.top_inset;
     let o = area
         .show(ui, |ui| {
-            let room = full - crate::components::scrollbars::GUTTER;
+            let room = if phone { full } else { full - crate::components::scrollbars::GUTTER };
             if ui.available_width() > room {
                 ui.set_max_width(room);
+            }
+            // Liquid Glass: the page starts under the floating search.
+            if top_inset > 0.0 {
+                ui.add_space(top_inset);
             }
             ui.spacing_mut().item_spacing.y = 8.0;
             let r = match route {
@@ -905,6 +1011,8 @@ pub fn page(
                 Route::Artist(id) => detail::artist(ui, *id, state, pages, out),
                 Route::Playlist(id) => detail::playlist(ui, *id, state, pages, out),
                 Route::Downloads(_) => downloads::show(ui, state, pages, out),
+                Route::Stats => stats::show(ui, state, pages, out),
+                Route::History => history_page(ui, state, pages, out),
                 Route::Settings => None,
                 Route::Lyrics => crate::screens::lyrics_ui::page::show(ui, state, bottom_inset, out),
                 Route::Stream(page) => streams::page(ui, page, state, pages, out),
@@ -919,6 +1027,45 @@ pub fn page(
         });
     settle_scroll(ui, pages, restore, o.state.offset.y, (o.content_size.y - o.inner_rect.height()).max(0.0));
     nav
+}
+
+/// Chronological listening history page (`Route::History`).
+fn history_page(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
+    let (title, empty_title, empty_body) = match i18n::locale() {
+        i18n::Locale::Ru => (
+            "История прослушиваний",
+            "История пока пуста",
+            "Треки, которые ты слушаешь, будут появляться здесь.",
+        ),
+        i18n::Locale::En => (
+            "Listening history",
+            "No listening history yet",
+            "Tracks you play will appear here.",
+        ),
+    };
+    detail::with_bar(ui, title, pages, |ui, pages| {
+        if state.history.loading && state.history.entries.is_empty() {
+            ui.add_space(64.0);
+            ui.vertical_centered(|ui| ui.add(crate::components::LoadingIndicator::new()));
+            return None;
+        }
+        if state.history.entries.is_empty() {
+            widgets::empty_state(ui, Icon::History, empty_title, empty_body, None);
+            return None;
+        }
+        let tracks: Vec<TrackRow> = state.history.entries.iter().map(|e| e.track.clone()).collect();
+        let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
+        widgets::track_list(
+            ui,
+            "history-tracks",
+            &tracks,
+            widgets::Lead::Cover,
+            &widgets::PlayFrom::Tracks(ids, nikgob_view::QueueOrigin::Library),
+            state,
+            pages,
+            out,
+        )
+    })
 }
 
 /// Keeps how far the page is scrolled (`offset`, of `max`), and lets go of
@@ -965,6 +1112,59 @@ pub(super) fn connected_shown(
     shown: usize,
 ) -> (Option<usize>, Vec<Rect>) {
     let n = labels.len();
+    if n == 0 {
+        return (None, Vec::new());
+    }
+    let ctx = ui.ctx().clone();
+    let theme = Theme::get(&ctx);
+    if theme.glass.is_some() {
+        let gap = 2.0;
+        let row_h = Size::S.height();
+        let widths: Vec<f32> = labels.iter().map(|l| Button::new(*l).size(Size::S).natural_width(ui)).collect();
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), egui::Sense::hover());
+        let mut rects = Vec::with_capacity(n);
+        let mut x = row.left();
+        for w in &widths {
+            rects.push(Rect::from_min_size(egui::pos2(x, row.top()), vec2(*w, row_h)));
+            x += w + gap;
+        }
+        let track = rects.iter().fold(Rect::NOTHING, |a, b| a.union(*b));
+        let sel = shown.min(n - 1);
+        let tok = if track.is_positive() {
+            crate::components::group::paint_segmented_glass(ui, ui.id().with(id), track, Some(rects[sel]), &theme)
+        } else {
+            None
+        };
+        let mut picked = None;
+        for (i, label) in labels.iter().enumerate() {
+            let sel = i == shown;
+            let off = disabled.contains(&i);
+            let content = match tok {
+                Some(t) if sel => t.active_fg,
+                Some(t) => t.inactive_fg,
+                None if sel => theme.scheme.on_surface,
+                None => theme.scheme.on_surface_variant,
+            };
+            let colors = crate::components::button::Colors {
+                container: egui::Color32::TRANSPARENT,
+                content,
+                border: egui::Color32::TRANSPARENT,
+            };
+            let b = Button::new(*label)
+                .size(Size::S)
+                .style(Style::Tonal)
+                .selected(sel)
+                .enabled(!off)
+                .colors(colors)
+                .radii(Radii::all(shape::FULL), Radii::all(shape::FULL))
+                .id_salt((id, i));
+            let resp = ui.put(rects[i], b);
+            if resp.clicked() && i != selected && !off {
+                picked = Some(i);
+            }
+        }
+        return (picked, rects);
+    }
     let inner = Size::S.connected_inner();
     let mut picked = None;
     let mut rects = Vec::with_capacity(n);

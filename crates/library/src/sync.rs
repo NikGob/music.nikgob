@@ -1657,14 +1657,14 @@ impl Library {
     }
 }
 
-/// Takes a test database back before the mesh's, sync's and replicas'
-/// migrations (34–37): their triggers, tables and columns go, so older migrations
-/// can run again on it.
+/// Takes a test database back before the mesh's, sync's, replicas' and
+/// stats rollup migrations (34–38): their triggers, tables and columns go,
+/// so older migrations can run again on it.
 #[cfg(test)]
 pub(crate) fn rewind_before_mesh(conn: &Connection) {
     let triggers: Vec<String> = {
         let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'sync!_%' ESCAPE '!' OR name LIKE 'node!_file!_%' ESCAPE '!')")
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND (name LIKE 'sync!_%' ESCAPE '!' OR name LIKE 'node!_file!_%' ESCAPE '!' OR name LIKE 'stats!_daily!_%' ESCAPE '!')")
             .unwrap();
         stmt.query_map([], |r| r.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap()
     };
@@ -1672,7 +1672,8 @@ pub(crate) fn rewind_before_mesh(conn: &Connection) {
         conn.execute_batch(&format!("DROP TRIGGER \"{t}\"")).unwrap();
     }
     conn.execute_batch(
-        "DROP TABLE change_log; DROP TABLE sync_clock; DROP TABLE sync_peer; DROP TABLE sync_node; DROP TABLE sync_conflict;
+        "DROP TABLE IF EXISTS stats_daily;
+         DROP TABLE change_log; DROP TABLE sync_clock; DROP TABLE sync_peer; DROP TABLE sync_node; DROP TABLE sync_conflict;
          DROP TABLE picture; DROP TABLE picture_file; DROP TABLE picture_src; DROP TABLE node_file;
          ALTER TABLE event DROP COLUMN actor; ALTER TABLE lyrics_align DROP COLUMN fits;
          ALTER TABLE node DROP COLUMN alias; ALTER TABLE node DROP COLUMN scope;

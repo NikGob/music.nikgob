@@ -361,7 +361,7 @@ impl SnackbarHost {
         items: &[SnackbarItem<'_>],
     ) -> SnackbarEvents {
         let theme = Theme::get(ctx);
-        let (s, motion) = (theme.scheme, theme.motion);
+        let (s, motion) = (snack_scheme(&theme), theme.motion);
         let now = anim::now(ctx);
         let state_id = self.id.with("queue");
         let hover_id = self.id.with("hover");
@@ -380,8 +380,18 @@ impl SnackbarHost {
         let mut hovering = false;
         let mut user_dismissed: Option<(u64, bool)> = None;
 
+        let phone = crate::is_phone(ctx);
+        let show_close = self.show_close && (!phone || !self.duration.is_finite());
+        let chip_sz = if phone { PHONE_CHIP } else { CHIP };
+        let chip_pad_l = if phone { 10.0 } else { 12.0 };
+        let text_left = text_left_for(phone);
+
         // Newest at the bottom: lay the stack out upwards from there.
-        let max_w = (area.width() - 32.0).clamp(200.0, 600.0);
+        let max_w = if phone {
+            (area.width() - 32.0).clamp(180.0, 360.0)
+        } else {
+            (area.width() - 32.0).clamp(200.0, 600.0)
+        };
         let mut bottom = area.bottom() - bottom_inset;
         for cur in queue.shown.iter().rev() {
             let leaving = cur.leaving_at.is_some();
@@ -394,7 +404,7 @@ impl SnackbarHost {
             );
             let k = pres.spatial.clamp(0.0, 1.2);
             let painter = ctx.layer_painter(egui::LayerId::new(LAYER, self.id.with("measure")));
-            let lay = layout(&painter, &cur.text, cur.action.as_deref(), self.show_close, max_w);
+            let lay = layout(&painter, &cur.text, cur.action.as_deref(), show_close, max_w, phone);
             // The slot collapses as a snackbar leaves, so the rest glide down.
             let slot = (lay.size.y + GAP) * if leaving { k.min(1.0) } else { 1.0 };
             let target = bottom;
@@ -410,8 +420,16 @@ impl SnackbarHost {
                 motion.default_spatial.without_bounce(),
             );
             // Rises from below on entry; shrinks in place on exit.
-            let rise = if leaving { 0.0 } else { (1.0 - k) * (lay.size.y * 0.5 + 24.0) };
-            let scale = 0.86 + 0.14 * k.min(1.0);
+            let rise = if leaving {
+                0.0
+            } else {
+                (1.0 - k) * (lay.size.y * 0.5 + if phone { 16.0 } else { 24.0 })
+            };
+            let scale = if phone {
+                0.90 + 0.10 * k.min(1.0)
+            } else {
+                0.86 + 0.14 * k.min(1.0)
+            };
             // A new area (Now Playing opening, say) is glided to as well.
             let x = anim::f32(
                 ctx,
@@ -433,33 +451,69 @@ impl SnackbarHost {
                     ui.set_opacity(alpha);
                     let (rect, _) = ui.allocate_exact_size(lay.size, Sense::hover());
                     let id = self.id.with(("bar", cur.id));
-                    let bar = ui.interact(rect, id, Sense::hover());
-                    hovering |= bar.contains_pointer();
-                    // Corners settle from extra-large to large as it lands.
-                    let radius = shape::LARGE + (shape::EXTRA_LARGE - shape::LARGE) * (1.0 - k.min(1.0));
+                    let bar_sense = if phone { Sense::click_and_drag() } else { Sense::hover() };
+                    let bar = ui.interact(rect, id, bar_sense);
+                    // On touch screens do not freeze the auto-dismiss timer when a finger last rested here.
+                    hovering |= !phone && bar.contains_pointer();
+                    // On phone: sleek pill capsule for single-line toasts, softly rounded card for 2-line.
+                    // On glass: always a clean capsule.
+                    let radius = if theme.glass.is_some() {
+                        rect.height() * 0.5
+                    } else if phone {
+                        if lay.lines > 1.5 {
+                            20.0
+                        } else {
+                            rect.height() * 0.5
+                        }
+                    } else {
+                        shape::LARGE + (shape::EXTRA_LARGE - shape::LARGE) * (1.0 - k.min(1.0))
+                    };
                     let radii = Radii::all(radius);
-                    let elevation = if bar.contains_pointer() { Elevation::Level4 } else { Elevation::Level3 };
-                    paint::shadow(ui.painter(), rect, radii, elevation);
-                    paint::container(ui.painter(), rect, radii, s.inverse_surface, Stroke::NONE);
+                    let elevation = if phone {
+                        Elevation::Level2
+                    } else if bar.contains_pointer() {
+                        Elevation::Level4
+                    } else {
+                        Elevation::Level3
+                    };
+                    let outline = if phone {
+                        Stroke::new(1.0, s.inverse_on_surface.gamma_multiply(0.10))
+                    } else {
+                        Stroke::NONE
+                    };
+                    if theme.glass.is_some() {
+                        // A glass capsule (or card); the light gathers under the pointer.
+                        let touch = crate::glass::Touch::of(ui, id.with("glass"), &bar);
+                        crate::glass::Glass::new(rect).radii(radii).touch(crate::glass::Touch { press: 0.0, ..touch }).paint(ui.painter());
+                    } else {
+                        paint::shadow(ui.painter(), rect, radii, elevation);
+                        paint::container(ui.painter(), rect, radii, s.inverse_surface, outline);
+                    }
 
                     // Leading chip: the shape turns into place.
                     let chip = Rect::from_center_size(
-                        pos2(rect.left() + 12.0 + CHIP * 0.5, rect.center().y),
-                        Vec2::splat(CHIP),
+                        pos2(rect.left() + chip_pad_l + chip_sz * 0.5, rect.center().y),
+                        Vec2::splat(chip_sz),
                     );
-                    paint_chip(ui, chip, cur.kind, (1.0 - k) * 1.2);
+                    if theme.glass.is_some() {
+                        crate::glass::with_glass_scope(ctx, || {
+                            paint_chip(ui, chip, cur.kind, (1.0 - k) * 1.2);
+                        });
+                    } else {
+                        paint_chip(ui, chip, cur.kind, (1.0 - k) * 1.2);
+                    }
 
                     ui.painter().galley(
                         pos2(
-                            rect.left() + TEXT_LEFT,
+                            rect.left() + text_left,
                             rect.center().y - lay.text.size().y * 0.5,
                         ),
                         lay.text.clone(),
                         s.inverse_on_surface,
                     );
                     let mut right = rect.right();
-                    if self.show_close {
-                        let c = pos2(right - 28.0, rect.center().y);
+                    if show_close {
+                        let c = pos2(right - if phone { 22.0 } else { 28.0 }, rect.center().y);
                         let hit = Rect::from_center_size(c, Vec2::splat(48.0));
                         let r = ui.interact(hit, id.with("close"), Sense::click());
                         if r.clicked() {
@@ -468,24 +522,28 @@ impl SnackbarHost {
                         let l = common::layer_opacity(ctx, id.with("close"), &r, true);
                         paint::state_layer(
                             ui.painter(),
-                            Rect::from_center_size(c, Vec2::splat(40.0)),
+                            Rect::from_center_size(c, Vec2::splat(if phone { 32.0 } else { 40.0 })),
                             Radii::all(shape::FULL),
                             s.inverse_on_surface,
                             l,
                         );
+                        let icon_sz = if phone { 16.0 } else { 20.0 };
                         Icon::Close
-                            .widget(false, s.inverse_on_surface.gamma_multiply(0.8), 20.0)
-                            .paint_at(ui, Rect::from_center_size(c, Vec2::splat(20.0)));
+                            .widget(false, s.inverse_on_surface.gamma_multiply(0.8), icon_sz)
+                            .paint_at(ui, Rect::from_center_size(c, Vec2::splat(icon_sz)));
                         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Close"));
-                        right -= 52.0;
+                        right -= if phone { 40.0 } else { 52.0 };
                     }
                     if let Some(g) = &lay.action {
-                        let w = g.size().x + 24.0;
+                        let pad_x = if phone { 18.0 } else { 24.0 };
+                        let gap_r = if phone { 6.0 } else { 8.0 };
+                        let btn_h = if phone { 32.0 } else { 40.0 };
+                        let w = g.size().x + pad_x;
                         let btn = Rect::from_min_size(
-                            pos2(right - 8.0 - w, rect.center().y - 20.0),
-                            vec2(w, 40.0),
+                            pos2(right - gap_r - w, rect.center().y - btn_h * 0.5),
+                            vec2(w, btn_h),
                         );
-                        let hit = Rect::from_center_size(btn.center(), vec2(w, 48.0));
+                        let hit = Rect::from_center_size(btn.center(), vec2(w.max(44.0), 48.0));
                         let r = ui.interact(hit, id.with("action"), Sense::click());
                         if r.clicked() {
                             user_dismissed = Some((cur.id, true));
@@ -499,7 +557,7 @@ impl SnackbarHost {
                             l,
                         );
                         ui.painter().galley(
-                            pos2(btn.left() + 12.0, btn.center().y - g.size().y * 0.5),
+                            pos2(btn.center().x - g.size().x * 0.5, btn.center().y - g.size().y * 0.5),
                             g.clone(),
                             s.inverse_primary,
                         );
@@ -509,31 +567,54 @@ impl SnackbarHost {
                         let label = cur.action.clone().unwrap_or_default();
                         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &label));
                     }
+                    // On phone: tap or a flick either way on the capsule body
+                    // dismisses it cleanly. The flick is measured from where
+                    // the finger went down, not from one frame's movement: a
+                    // slow 18 dp swipe at 60 Hz has none of the 6 dp a frame
+                    // a quick flick has, and it is just as clear a dismissal.
+                    if phone
+                        && user_dismissed.is_none()
+                        && (bar.clicked()
+                            || (bar.dragged()
+                                && ctx.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos()))
+                                    .is_some_and(|(o, p)| swipe_dismisses(o.y, p.y))))
+                    {
+                        user_dismissed = Some((cur.id, false));
+                    }
 
                     // Time left: a thin line along the bottom, inside the
                     // corners (none when it stays until closed).
                     let left = cur.left(now, self.duration);
                     if left > 0.0 && cur.kind != SnackbarKind::Working {
+                        let inset = if phone {
+                            radius.min(rect.width() * 0.22).max(14.0)
+                        } else {
+                            radius
+                        };
+                        let y_bot = if phone { rect.bottom() - 2.0 } else { rect.bottom() - 3.0 };
+                        let y_top = y_bot - 2.0;
                         let track = Rect::from_min_max(
-                            pos2(rect.left() + radius, rect.bottom() - 5.0),
-                            pos2(rect.right() - radius, rect.bottom() - 3.0),
+                            pos2(rect.left() + inset, y_top),
+                            pos2(rect.right() - inset, y_bot),
                         );
-                        paint::container(
-                            ui.painter(),
-                            track,
-                            Radii::all(shape::FULL),
-                            s.inverse_on_surface.gamma_multiply(0.12),
-                            Stroke::NONE,
-                        );
-                        let mut fill = track;
-                        fill.set_width(track.width() * left);
-                        paint::container(
-                            ui.painter(),
-                            fill,
-                            Radii::all(shape::FULL),
-                            s.inverse_primary.gamma_multiply(0.85),
-                            Stroke::NONE,
-                        );
+                        if track.width() > 4.0 {
+                            paint::container(
+                                ui.painter(),
+                                track,
+                                Radii::all(shape::FULL),
+                                s.inverse_on_surface.gamma_multiply(0.12),
+                                Stroke::NONE,
+                            );
+                            let mut fill = track;
+                            fill.set_width(track.width() * left);
+                            paint::container(
+                                ui.painter(),
+                                fill,
+                                Radii::all(shape::FULL),
+                                s.inverse_primary.gamma_multiply(0.85),
+                                Stroke::NONE,
+                            );
+                        }
                     }
                     bar.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &cur.text));
                 });
@@ -560,33 +641,67 @@ impl SnackbarHost {
     }
 }
 
-/// Where the text starts: after the chip.
+/// How far a finger has to travel from where it went down to count as a
+/// flick that puts a phone's snackbar away. Eighteen dp is a clear
+/// intention at any frame rate; a frame's own movement is not (a slow swipe
+/// moves 3–4 dp a frame at 60 Hz, a quick one 20+).
+const SWIPE_DISMISS: f32 = 18.0;
+
+/// Whether the finger that went down at `origin_y` and is now at `at_y`
+/// has flicked the capsule away: either way, as far as [`SWIPE_DISMISS`].
+fn swipe_dismisses(origin_y: f32, at_y: f32) -> bool {
+    (at_y - origin_y).abs() >= SWIPE_DISMISS
+}
+
+/// Compact leading chip on phones.
+const PHONE_CHIP: f32 = 22.0;
+
+/// Where the text starts: after the chip (desktop).
 const TEXT_LEFT: f32 = 12.0 + CHIP + 14.0;
+
+fn text_left_for(phone: bool) -> f32 {
+    if phone { 10.0 + PHONE_CHIP + 10.0 } else { TEXT_LEFT }
+}
 
 /// The leading chip: a Material shape in the kind's container colour with
 /// its icon, or a morphing loading shape for work in progress. `turn` is the
 /// extra rotation (radians) it still has to turn into place.
 fn paint_chip(ui: &mut egui::Ui, rect: Rect, kind: SnackbarKind, turn: f32) {
-    let s = Theme::get(ui.ctx()).scheme;
-    // Container tones are the opposite of the inverse surface's in either
-    // theme, so they stand out on it.
-    let (shape, fill, on, icon) = match kind {
-        SnackbarKind::Info => (MaterialShape::Circle, s.secondary_container, s.on_secondary_container, Icon::Info),
-        SnackbarKind::Success => (MaterialShape::Cookie9Sided, s.inverse_primary, s.inverse_surface, Icon::Check),
-        SnackbarKind::Error => (MaterialShape::Cookie4Sided, s.error_container, s.on_error_container, Icon::Error),
-        SnackbarKind::Working => {
-            ui.put(rect, LoadingIndicator::new().size(rect.width()).color(s.inverse_primary));
-            return;
+    let theme = Theme::get(ui.ctx());
+    let s = snack_scheme(&theme);
+    let (shape, fill, on, icon) = if let Some(pal) = crate::glass::surface::palette(&theme) {
+        match kind {
+            SnackbarKind::Info => (MaterialShape::Circle, pal.accent_soft, pal.on_accent_soft, Icon::Info),
+            SnackbarKind::Success => (MaterialShape::Cookie9Sided, pal.accent_fill, pal.on_accent_fill, Icon::Check),
+            SnackbarKind::Error => (MaterialShape::Cookie4Sided, s.error_container, s.on_error_container, Icon::Error),
+            SnackbarKind::Working => {
+                ui.put(rect, LoadingIndicator::new().size(rect.width()).color(pal.accent_stroke));
+                return;
+            }
+        }
+    } else {
+        // Container tones are the opposite of the inverse surface's in either
+        // theme, so they stand out on it.
+        match kind {
+            SnackbarKind::Info => (MaterialShape::Circle, s.secondary_container, s.on_secondary_container, Icon::Info),
+            SnackbarKind::Success => (MaterialShape::Cookie9Sided, s.inverse_primary, s.inverse_surface, Icon::Check),
+            SnackbarKind::Error => (MaterialShape::Cookie4Sided, s.error_container, s.on_error_container, Icon::Error),
+            SnackbarKind::Working => {
+                ui.put(rect, LoadingIndicator::new().size(rect.width()).color(s.inverse_primary));
+                return;
+            }
         }
     };
     let cubics = shape.polygon().cubics().to_vec();
     fill_shape(ui.painter(), &cubics, rect, turn, fill);
-    icon.widget(false, on, 20.0)
-        .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(20.0)));
+    let icon_sz = if rect.width() <= 26.0 { 14.0 } else { 20.0 };
+    icon.widget(false, on, icon_sz)
+        .paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(icon_sz)));
 }
 
 struct Layout {
     size: Vec2,
+    lines: f32,
     text: std::sync::Arc<egui::Galley>,
     action: Option<std::sync::Arc<egui::Galley>>,
 }
@@ -597,20 +712,22 @@ fn layout(
     action: Option<&str>,
     close: bool,
     max_w: f32,
+    phone: bool,
 ) -> Layout {
-    let s = Theme::get(painter.ctx()).scheme;
+    let s = snack_scheme(&Theme::get(painter.ctx()));
+    let text_left = text_left_for(phone);
     let action_g =
         action.map(|a| common::plain(painter, a, TypeRole::LabelLarge.style(), s.inverse_primary));
     let right = action_g
         .as_ref()
-        .map_or(0.0, |g| g.size().x + 24.0 + 8.0 + 8.0)
-        + if close { 52.0 } else { 0.0 }
+        .map_or(0.0, |g| g.size().x + if phone { 18.0 + 12.0 } else { 24.0 + 16.0 })
+        + if close { if phone { 40.0 } else { 52.0 } } else { 0.0 }
         + if action_g.is_none() && !close {
-            20.0
+            if phone { 16.0 } else { 20.0 }
         } else {
             0.0
         };
-    let avail_text = (max_w - TEXT_LEFT - right).max(80.0);
+    let avail_text = (max_w - text_left - right).max(80.0);
     // Natural width first, then wrap at the available width (max 2 lines).
     let natural = common::plain(
         painter,
@@ -618,8 +735,13 @@ fn layout(
         TypeRole::BodyMedium.style(),
         s.inverse_on_surface,
     );
-    let width = (TEXT_LEFT + natural.size().x + right).clamp(320.0_f32.min(max_w), max_w);
-    let text_w = (width - TEXT_LEFT - right).min(avail_text).max(80.0);
+    let min_w: f32 = if phone {
+        if action_g.is_some() { 196.0 } else { 120.0 }
+    } else {
+        320.0
+    };
+    let width = (text_left + natural.size().x + right).clamp(min_w.min(max_w), max_w);
+    let text_w = (width - text_left - right).min(avail_text).max(80.0);
     let mut job = LayoutJob::single_section(
         text.to_owned(),
         TypeRole::BodyMedium
@@ -633,10 +755,36 @@ fn layout(
     };
     let galley = painter.layout_job(job);
     let lines: f32 = if galley.size().y > 24.0 { 2.0 } else { 1.0 };
+    let height = if phone {
+        if lines > 1.5 { 56.0 } else { 42.0 }
+    } else {
+        (32.0 + 20.0 * lines).max(60.0)
+    };
     Layout {
-        size: vec2(width, (32.0 + 20.0 * lines).max(60.0)),
+        size: vec2(width, height),
+        lines,
         text: galley,
         action: action_g,
+    }
+}
+
+/// The scheme a snackbar paints with: Material's inverse surface, or on
+/// glass the glass's own tone with the glass's crisp monochrome labels on
+/// it (an inverse dark bar does not float as glass); on the tinted
+/// variant the action takes the tint's own content colour.
+fn snack_scheme(theme: &Theme) -> crate::ColorScheme {
+    let s = theme.scheme;
+    if let Some(g) = theme.glass {
+        let tinted = g.variant == crate::glass::GlassVariant::Tinted;
+        let accent = crate::glass::surface::palette(theme).map_or(s.primary, |p| p.accent_stroke);
+        crate::ColorScheme {
+            inverse_surface: crate::glass::tone(theme),
+            inverse_on_surface: crate::glass::label(theme),
+            inverse_primary: if tinted { crate::glass::label(theme) } else { accent },
+            ..s
+        }
+    } else {
+        s
     }
 }
 
@@ -784,5 +932,55 @@ mod tests {
         assert_eq!(replacing(&mut q, &list, 0.5), vec![4]);
         replacing(&mut q, &list[1..], 0.51 + EXIT);
         assert_eq!(ids(&q), vec![5]);
+    }
+
+    /// A slow swipe puts the capsule away: 4 dp a frame at 60 Hz never
+    /// reaches the 6 dp of a single frame the old rule wanted, and the
+    /// finger's whole travel is what counts.
+    #[test]
+    fn a_slow_multi_frame_swipe_still_dismisses() {
+        let press = 300.0;
+        let mut travelled = 0.0;
+        let mut dismissed = None;
+        for _ in 0..6 {
+            // A finger moving 4 dp a frame: no frame alone is the 6 dp the
+            // old single-frame rule asked for.
+            let frame = 4.0;
+            assert!(frame <= 6.0);
+            travelled += frame;
+            if swipe_dismisses(press, press + travelled) {
+                dismissed = Some(travelled);
+                break;
+            }
+        }
+        assert_eq!(dismissed, Some(20.0), "five 4 dp frames are a swipe");
+
+        // Either way, and not before the threshold.
+        assert!(!swipe_dismisses(press, press + 17.0));
+        assert!(swipe_dismisses(press, press + 18.0));
+        assert!(swipe_dismisses(press, press - 18.0), "an upward flick too");
+        assert!(!swipe_dismisses(press, press - 12.0));
+        // A tap (no travel) is a dismissal of its own, never a flick.
+        assert!(!swipe_dismisses(press, press));
+    }
+
+    #[test]
+    fn phone_capsule_layout_is_compact_and_hugs_short_text() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        Theme::default().install(&ctx);
+        let mut checked = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let desktop = layout(ui.painter(), "Обложка обновлена", None, true, 560.0, false);
+            let phone = layout(ui.painter(), "Обложка обновлена", None, false, 360.0, true);
+            assert!(phone.size.y < desktop.size.y, "phone={} desktop={}", phone.size.y, desktop.size.y);
+            assert!(phone.size.x < desktop.size.x, "phone_w={} desktop_w={}", phone.size.x, desktop.size.x);
+            assert_eq!(phone.size.y, 42.0);
+            checked = true;
+        });
+        out.textures_delta.clear();
+        assert!(checked);
     }
 }

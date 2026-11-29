@@ -793,6 +793,9 @@ impl Worker {
     /// in the background, those whose own cover is small and that were not
     /// asked lately.
     pub(crate) fn kick_hd_covers(&mut self, albums: impl IntoIterator<Item = ReleaseId>) {
+        if self.effective_offline() {
+            return;
+        }
         let now = now_ms();
         let mut wants = Vec::new();
         for id in albums {
@@ -875,6 +878,14 @@ impl Worker {
                 w.world.cover_hd = Some(cover.clone());
             }
         });
+        if self
+            .playing
+            .and_then(|e| self.lib.get_track(e.track).ok().flatten())
+            .and_then(|t| t.release_id)
+            == Some(id)
+        {
+            self.discord_update();
+        }
     }
 }
 

@@ -51,11 +51,16 @@ dbg_macro = "warn"
 # times bigger and every link slower. Dependencies carry none at all.
 [profile.dev]
 debug = "line-tables-only"
+codegen-units = 32
 
 [profile.dev.build-override]
 debug = false
 
+# Test builds inherit codegen-units and external dependency settings from dev so
+# third-party rlibs are shared, while dropping debug symbols and incremental
+# caches to avoid per-binary PDB bloat and excessive disk churn.
 [profile.test]
+debug = false
 incremental = false
 
 [profile.dev.package."*"]
@@ -119,6 +124,39 @@ opt-level = 2
 
 [profile.dev.package.nikgob-sources]
 opt-level = 2
+
+# Non-DSP workspace crates only need optimisation for interactive UI frame rates
+# and responsiveness in dev; keeping them at opt-level 0 in test builds cuts
+# compile time and object size while DSP/analysis crates stay at opt-level 3.
+[profile.test.package.nikgob]
+opt-level = 0
+
+[profile.test.package.nikgob-md3e]
+opt-level = 0
+
+[profile.test.package.nikgob-shapes]
+opt-level = 0
+
+[profile.test.package.nikgob-motion]
+opt-level = 0
+
+[profile.test.package.nikgob-view]
+opt-level = 0
+
+[profile.test.package.nikgob-runtime]
+opt-level = 0
+
+[profile.test.package.nikgob-library]
+opt-level = 0
+
+[profile.test.package.nikgob-core]
+opt-level = 0
+
+[profile.test.package.nikgob-metadata]
+opt-level = 0
+
+[profile.test.package.nikgob-sources]
+opt-level = 0
 
 [profile.release]
 lto = "thin"

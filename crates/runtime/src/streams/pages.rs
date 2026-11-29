@@ -63,6 +63,10 @@ pub(crate) type Key = (Kind, RemoteId);
 /// Pages kept at most.
 const PAGES_MAX: usize = 400;
 
+/// Web cover urls a UI is told to ask anew at most: the newest ones, so a
+/// long run of refreshes does not grow the list for the window's life.
+const REFETCH_KEPT: usize = 64;
+
 /// The album `id` is being fetched (`inflight`: the fetches running).
 fn album_fetching<W>(inflight: &HashMap<Key, W>, id: &RemoteId) -> bool {
     inflight.contains_key(&(Kind::Album, id.clone()))
@@ -89,13 +93,19 @@ fn key_of_data(d: &PageData) -> Key {
 pub(crate) enum Waiter {
     Page { seq: u64, page: v::StreamPage },
     Then(Then),
+    /// Explicit «Обновить обложку» waiting for its outcome toast.
+    CoverRefresh,
 }
 
 /// Fetched pages, and the fetches running with who waits for them.
 #[derive(Default)]
 pub(crate) struct PageCache {
-    entries: HashMap<Key, (Instant, PageData)>,
+    /// When each page was fetched; `None` once it is stale (asked for anew),
+    /// which is never a time: nothing here counts back from the clock, so a
+    /// machine that has been up for less than a page's life cannot underflow.
+    entries: HashMap<Key, (Option<Instant>, PageData)>,
     inflight: HashMap<Key, Vec<Waiter>>,
+    cover_refreshes: std::collections::HashSet<RemoteId>,
 }
 
 impl PageCache {
@@ -108,7 +118,7 @@ impl PageCache {
     pub(crate) fn fresh(&self, key: &Key, ttl: Duration) -> Option<&PageData> {
         self.entries
             .get(key)
-            .filter(|(at, _)| at.elapsed() < ttl)
+            .filter(|(at, _)| at.is_some_and(|at| at.elapsed() < ttl))
             .map(|(_, d)| d)
     }
 
@@ -129,7 +139,7 @@ impl PageCache {
         {
             self.entries.remove(&oldest);
         }
-        self.entries.insert(key_of_data(&data), (Instant::now(), data));
+        self.entries.insert(key_of_data(&data), (Some(Instant::now()), data));
     }
 
     /// The playlist changed in its service: the next open fetches it.
@@ -145,7 +155,7 @@ impl PageCache {
 
     fn stale(&mut self, key: &Key) {
         if let Some((at, _)) = self.entries.get_mut(key) {
-            *at = Instant::now() - Duration::from_secs(365 * 24 * 3600);
+            *at = None;
         }
     }
 }
@@ -264,20 +274,21 @@ impl Worker {
 
     /// «Обновить обложку» of a service's album: what the service, the page
     /// cache and the UI keep of it and of its cover goes, its page is
-    /// fetched again (now, when it is open), and so is the discography of
-    /// the open artist that shows it (the artist too, in every service).
-    /// It says at once that it looks, unless the album is being fetched
-    /// already (a press before, the fetch it starts only joins that one);
-    /// the new cover showing is its answer.
+    /// fetched again (now, when it is open, or as a background album fetch),
+    /// and so is the discography of the open artist that shows it.
+    /// Reports an explicit toast on completion (updated / not found / error).
     pub(crate) fn refresh_stream_album_cover(&mut self, id: RemoteId) {
+        let Some(svc) = self.service(id.service) else {
+            let s = nikgob_core::i18n::activity_in(self.locale());
+            self.toast_err(s.cover_refresh_failed, None);
+            return;
+        };
         if !album_fetching(&self.streaming.pages.inflight, &id) {
             self.toast_work(crate::cover_refresh::looking(self.locale()), None);
         }
-        let mut covers: Vec<String> = self.streaming.pages.album(&id).and_then(|a| a.cover_url.clone()).into_iter().collect();
+        self.streaming.pages.cover_refreshes.insert(id.clone());
         self.streaming.pages.stale_album(&id);
-        if let Some(svc) = self.service(id.service) {
-            svc.forget(EntityKind::Album, &id.id);
-        }
+        svc.forget(EntityKind::Album, &id.id);
         let (page, artist) = {
             let s = self.state.read();
             let page = s.stream_page.as_ref().filter(|p| *p.page.remote() == id).map(|p| (p.page.clone(), p.cover_url.clone()));
@@ -287,20 +298,40 @@ impl Worker {
             });
             (page, artist)
         };
-        covers.extend(page.as_ref().and_then(|(_, c)| c.clone()));
-        covers.extend(artist.as_ref().and_then(|(_, c)| c.clone()));
-        covers.sort_unstable();
-        covers.dedup();
-        if !covers.is_empty() {
-            self.publish(|s| s.refetch_covers = (s.refetch_covers.0 + 1, covers));
-        }
+        // The covers are asked anew once the fetch says what the album's is
+        // now ([`Self::loaded`]): asking the old one here would be a second
+        // `refetch_covers` in the same frame, and the UI takes only the last.
         if let Some((page @ v::StreamPage::Album(_), _)) = page {
             self.load_stream(page);
+        } else {
+            self.fetch_page((Kind::Album, id.clone()), Waiter::CoverRefresh, svc);
         }
         if let Some((artist, _)) = artist {
             let _ = self.lib.cache_drop(&super::discography::cache_key(artist));
             self.load_discography(artist, false);
         }
+    }
+
+    /// Web covers a UI asks anew: added to the ones it has not taken yet, so
+    /// two refreshes in one frame both reach it (it reads the list once per
+    /// change of the count).
+    pub(crate) fn refetch_covers(&mut self, urls: impl IntoIterator<Item = String>) {
+        let urls: Vec<String> = urls.into_iter().filter(|u| !u.is_empty()).collect();
+        if urls.is_empty() {
+            return;
+        }
+        self.publish(|s| {
+            let mut all = std::mem::take(&mut s.refetch_covers.1);
+            for url in urls {
+                if !all.contains(&url) {
+                    all.push(url);
+                }
+            }
+            if all.len() > REFETCH_KEPT {
+                all.drain(..all.len() - REFETCH_KEPT);
+            }
+            s.refetch_covers = (s.refetch_covers.0 + 1, all);
+        });
     }
 
     /// How long a page of this kind is shown without asking again.
@@ -342,6 +373,22 @@ impl Worker {
             match w {
                 Waiter::Page { seq, page } => self.page_loaded(seq, page, result.clone()),
                 Waiter::Then(then) => self.fetched(then, result.clone()),
+                Waiter::CoverRefresh => {}
+            }
+        }
+        if key.0 == Kind::Album && self.streaming.pages.cover_refreshes.remove(&key.1) {
+            let s = nikgob_core::i18n::activity_in(self.locale());
+            match &result {
+                Ok(PageData::Album(a)) => {
+                    if let Some(url) = &a.cover_url {
+                        self.refetch_covers([url.clone()]);
+                        self.toast_ok(s.cover_updated, None);
+                    } else {
+                        self.toast_info(s.no_better_cover, None);
+                    }
+                }
+                Ok(_) => self.toast_info(s.no_better_cover, None),
+                Err(_) => self.toast_err(s.cover_refresh_failed, None),
             }
         }
     }
@@ -900,6 +947,20 @@ impl Worker {
 mod tests {
     use super::*;
 
+    fn album(id: &str) -> PageData {
+        PageData::Album(StreamAlbum {
+            id: RemoteId::new(Service::Deezer, id),
+            title: format!("album {id}"),
+            artists: Vec::new(),
+            year: None,
+            release_date: None,
+            release_type: Default::default(),
+            cover_url: Some(format!("https://cdn-images.dzcdn.net/images/cover/{id}/1000x1000-000000-80-0-0.jpg")),
+            total_tracks: Some(1),
+            tracks: Vec::new(),
+        })
+    }
+
     #[test]
     fn a_refresh_says_it_looks_only_when_its_album_is_not_being_fetched() {
         let album = RemoteId::new(Service::Deezer, "1");
@@ -911,5 +972,38 @@ mod tests {
         assert!(!album_fetching(&inflight, &album));
         inflight.insert((Kind::Album, album.clone()), ());
         assert!(album_fetching(&inflight, &album));
+    }
+
+    /// «Обновить обложку» marks the album stale: the next open fetches it
+    /// again. It must not count back from the clock — a machine up for less
+    /// than a year has no instant that far behind `Instant::now()`.
+    #[test]
+    fn a_stale_album_is_fetched_again() {
+        let mut pages = PageCache::default();
+        let id = RemoteId::new(Service::Deezer, "1");
+        let key = (Kind::Album, id.clone());
+        pages.put(album("1"));
+        assert!(pages.fresh(&key, Duration::from_secs(3600)).is_some());
+        pages.stale_album(&id);
+        assert!(pages.fresh(&key, Duration::from_secs(3600)).is_none(), "stale: fetched again");
+        // Still shown while it is fetched again.
+        assert!(pages.album(&id).is_some());
+        // Fetched again: fresh once more.
+        pages.put(album("1"));
+        assert!(pages.fresh(&key, Duration::from_secs(3600)).is_some());
+    }
+
+    /// A stale page is the first one dropped when the cache is full.
+    #[test]
+    fn a_stale_page_is_dropped_before_a_fresh_one() {
+        let mut pages = PageCache::default();
+        for i in 0..PAGES_MAX {
+            pages.put(album(&i.to_string()));
+        }
+        let stale = RemoteId::new(Service::Deezer, "0");
+        pages.stale_album(&stale);
+        pages.put(album("new"));
+        assert!(pages.album(&stale).is_none(), "the stale page went");
+        assert!(pages.album(&RemoteId::new(Service::Deezer, "1")).is_some());
     }
 }

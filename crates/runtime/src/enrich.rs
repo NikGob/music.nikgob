@@ -13,8 +13,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nikgob_core::model::ArtistId;
-use nikgob_core::streaming::{EntityKind, Service};
+use nikgob_core::names::is_latin;
+use nikgob_core::streaming::{EntityKind, SearchKind, Service, StreamError, StreamService};
 use nikgob_library::{Library, ROMAJI, StoredLyrics, TrackRow, now_ms};
+use nikgob_metadata::text::{SHARED_TITLES_PROOF, artist_key, titles_shared};
 use nikgob_metadata::{ArtistPicture, Deezer, Lrclib, Lyrics, Metadata, MetadataError};
 use nikgob_view as v;
 
@@ -328,26 +330,204 @@ enum Named {
     Not(Verdict),
 }
 
-/// The names Deezer is asked by: the artist's own, then its Latin name
-/// when one was identified (an alias or a service, not a romaji guess,
-/// which proves nobody).
+/// Maximum distinct name/alias candidates tried per artist for photo lookup.
+const MAX_PHOTO_NAMES: usize = 6;
+/// Same-named service candidates checked during alias fallback.
+const ALIAS_SERVICE_CANDIDATES: usize = 3;
+
+/// Turns a MusicBrainz-style sort name (`"Saso, Ayako"`) into display order
+/// (`"Ayako Saso"`), or returns the trimmed name as-is when it has no comma.
+fn sort_name_alias(sort: &str) -> Option<String> {
+    let sort = sort.trim();
+    if sort.is_empty() {
+        return None;
+    }
+    if let Some((last, first)) = sort.split_once(',') {
+        let (last, first) = (last.trim(), first.trim());
+        if !last.is_empty() && !first.is_empty() && !first.contains(',') {
+            return Some(format!("{first} {last}"));
+        }
+    }
+    Some(sort.to_owned())
+}
+
+/// Strips common Latin macrons and diacritics (e.g. `"Yōko Hikasa"` → `"Yoko Hikasa"`,
+/// `"Håkan Hellström"` → `"Hakan Hellstrom"`, `"MØ"` → `"MO"`)
+/// so artist photo lookups on Deezer/YouTube also match plain ASCII artist names.
+fn strip_latin_diacritics(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ā' | 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ą' | 'ă' => 'a',
+            'Ā' | 'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' | 'Ą' | 'Ă' => 'A',
+            'ē' | 'é' | 'è' | 'ê' | 'ë' | 'ę' | 'ě' => 'e',
+            'Ē' | 'É' | 'È' | 'Ê' | 'Ë' | 'Ę' | 'Ě' => 'E',
+            'ī' | 'í' | 'ì' | 'î' | 'ï' | 'ı' => 'i',
+            'Ī' | 'Í' | 'Ì' | 'Î' | 'Ï' | 'İ' => 'I',
+            'ō' | 'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ő' => 'o',
+            'Ō' | 'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' | 'Ő' => 'O',
+            'ū' | 'ú' | 'ù' | 'û' | 'ü' | 'ů' | 'ű' => 'u',
+            'Ū' | 'Ú' | 'Ù' | 'Û' | 'Ü' | 'Ů' | 'Ű' => 'U',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'Ñ' | 'Ń' | 'Ň' => 'N',
+            'ç' | 'ć' | 'č' => 'c',
+            'Ç' | 'Ć' | 'Č' => 'C',
+            'š' | 'ś' => 's',
+            'Š' | 'Ś' => 'S',
+            'ž' | 'ź' | 'ż' => 'z',
+            'Ž' | 'Ź' | 'Ż' => 'Z',
+            'ý' | 'ÿ' => 'y',
+            'Ý' | 'Ÿ' => 'Y',
+            'ł' => 'l',
+            'Ł' => 'L',
+            'đ' | 'ð' => 'd',
+            'Đ' | 'Ð' => 'D',
+            'ř' => 'r',
+            'Ř' => 'R',
+            'ť' => 't',
+            'Ť' => 'T',
+            'ď' => 'd',
+            'Ď' => 'D',
+            _ => c,
+        })
+        .collect()
+}
+
+/// The names asked by when looking up an artist's photo: the artist's own
+/// and its plain ASCII spelling, its verified Latin name (never a romaji
+/// guess), stored aliases, flipped `sort_name`, and swapped two-word Latin
+/// variants (`"Ayako Saso"` ↔ `"Saso Ayako"`), deduplicated by spelling:
+/// `"Yōko Hikasa"` and `"Yoko Hikasa"` are one name to the library and two
+/// to a catalogue.
 fn photo_names(lib: &Library, id: ArtistId, name: &str) -> Vec<String> {
-    let mut names = vec![name.to_owned()];
-    let latin = lib.artist_latin(id).ok().flatten().filter(|l| l.source != ROMAJI).and_then(|l| l.name);
-    names.extend(latin.filter(|l| !l.trim().is_empty() && l != name));
+    fn push(names: &mut Vec<String>, seen: &mut HashSet<String>, cand: String) {
+        if names.len() >= MAX_PHOTO_NAMES {
+            return;
+        }
+        let trimmed = cand.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        // The key keeps the diacritics: the plain spelling of a name is a
+        // name of its own to ask for, not a repeat of the first.
+        let key = nikgob_core::names::name_key(trimmed);
+        if key.is_empty() || !seen.insert(key) {
+            return;
+        }
+        names.push(trimmed.to_owned());
+    }
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    push(&mut names, &mut seen, name.to_owned());
+    // A name written with diacritics is asked without them too: Deezer and
+    // the services spell «Yōko Hikasa» either way.
+    let own_plain = strip_latin_diacritics(name);
+    push(&mut names, &mut seen, own_plain);
+    if let Some(latin) = lib
+        .artist_latin(id)
+        .ok()
+        .flatten()
+        .filter(|l| l.source != ROMAJI)
+        .and_then(|l| l.name)
+    {
+        let plain = strip_latin_diacritics(&latin);
+        push(&mut names, &mut seen, plain);
+        push(&mut names, &mut seen, latin);
+    }
+    for alias in lib.aliases_of_artist(id).unwrap_or_default() {
+        let plain = strip_latin_diacritics(&alias);
+        push(&mut names, &mut seen, plain);
+        push(&mut names, &mut seen, alias);
+    }
+    if let Some(sort) = lib
+        .get_artist(id)
+        .ok()
+        .flatten()
+        .and_then(|a| sort_name_alias(&a.sort_name))
+    {
+        let plain = strip_latin_diacritics(&sort);
+        push(&mut names, &mut seen, plain);
+        push(&mut names, &mut seen, sort);
+    }
+    let base = names.clone();
+    for cand in base {
+        if is_latin(&cand) {
+            let mut parts = cand.split_whitespace();
+            if let (Some(a), Some(b), None) = (parts.next(), parts.next(), parts.next()) {
+                push(&mut names, &mut seen, format!("{b} {a}"));
+            }
+        }
+    }
     names
+}
+
+/// Collects track titles, album titles, and track aliases of `id` for
+/// cross-script verification on Deezer and connected services.
+fn artist_known_titles(tracks: &[TrackRow], track_aliases: &[Vec<String>]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut known = Vec::new();
+    let mut push = |s: &str| {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            known.push(trimmed.to_owned());
+        }
+    };
+    for (t, aliases) in tracks.iter().zip(track_aliases) {
+        push(&t.title);
+        if let Some(al) = &t.album {
+            push(al);
+        }
+        for alias in aliases {
+            push(alias);
+        }
+    }
+    known
+}
+
+/// Ordered `(title, duration)` anchor pairs for looking up `who`: local tracks
+/// first, and when `who` is Latin, tracks/aliases with Latin titles are tried
+/// ahead of non-Latin ones so cross-script catalogues match cleanly.
+fn anchors_for(who: &str, tracks: &[TrackRow], track_aliases: &[Vec<String>]) -> Vec<(String, Option<Duration>)> {
+    let mut ordered: Vec<(usize, &TrackRow)> = tracks.iter().enumerate().filter(|(_, t)| t.has_local).collect();
+    ordered.extend(tracks.iter().enumerate().filter(|(_, t)| !t.has_local));
+    let mut entries: Vec<(String, Option<Duration>)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push = |title: &str, duration: Option<Duration>| {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_lowercase()) {
+            entries.push((trimmed.to_owned(), duration));
+        }
+    };
+    for (idx, t) in ordered {
+        let dur = t.duration_ms.map(|ms| Duration::from_millis(ms.into()));
+        push(&t.title, dur);
+        for alias in &track_aliases[idx] {
+            push(alias, dur);
+        }
+    }
+    if is_latin(who) {
+        let (mut latin, mut other): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(|(title, _)| is_latin(title));
+        latin.append(&mut other);
+        latin
+    } else {
+        entries
+    }
 }
 
 /// One name's lookup: an anchor on the artist's own tracks (local ones
 /// first), else the name search whose candidates' albums / top tracks must
 /// overlap ours. With nothing proved, an anchor that failed makes it
 /// [`Verdict::Failed`], a 404 on the way [`Verdict::Later`].
-async fn named_lookup(deezer: &Deezer, anchors: &[&TrackRow], known: &[String], who: &str) -> Result<Named, MetadataError> {
+async fn named_lookup(
+    deezer: &Deezer,
+    anchors: &[(String, Option<Duration>)],
+    known: &[String],
+    who: &str,
+) -> Result<Named, MetadataError> {
     let mut gap = false;
     let mut failed = false;
-    for t in anchors.iter().take(ANCHOR_TRACKS) {
-        let duration = t.duration_ms.map(|ms| Duration::from_millis(ms.into()));
-        match deezer.artist_picture_by_track(who, &t.title, duration).await {
+    for (title, duration) in anchors.iter().take(ANCHOR_TRACKS) {
+        match deezer.artist_picture_by_track(who, title, *duration).await {
             Ok(Some(u)) => return Ok(Named::Url(u)),
             Ok(None) => {}
             Err(MetadataError::NotFound) => gap = true,
@@ -376,17 +556,18 @@ async fn named_lookup(deezer: &Deezer, anchors: &[&TrackRow], known: &[String], 
 /// Deezer artist the library has linked it to, one of the artist's own
 /// tracks (its `artist.id`), or a name search, the linked one and the
 /// searched ones only when their albums / top tracks overlap the local
-/// titles. No proof, no photo. When the own name brings no photo, the
-/// identified Latin name is asked the same way. Each lookup has its own
+/// titles. No proof, no photo. When the own name brings no photo, known
+/// Latin names and aliases are asked the same way. Each lookup has its own
 /// time. Nothing found while one of them did not finish is never «no
 /// photo» nor «not proved»: [`Verdict::Later`] after a 404 or out of time,
 /// else [`Verdict::Failed`].
 async fn deezer_verdict(deezer: &Deezer, lib: &Library, id: ArtistId, name: &str) -> Verdict {
     let tracks = lib.tracks_of_artist(id, 0, VERIFY_TITLES).unwrap_or_default();
-    let mut anchors: Vec<&TrackRow> = tracks.iter().filter(|t| t.has_local).collect();
-    anchors.extend(tracks.iter().filter(|t| !t.has_local));
-    let mut known: Vec<String> = tracks.iter().map(|t| t.title.clone()).collect();
-    known.extend(tracks.iter().filter_map(|t| t.album.clone()));
+    let track_aliases: Vec<Vec<String>> = tracks
+        .iter()
+        .map(|t| lib.track_aliases(t.id).unwrap_or_default())
+        .collect();
+    let known = artist_known_titles(&tracks, &track_aliases);
     let linked = lib
         .external_ids(EntityKind::Artist, *id.as_uuid())
         .unwrap_or_default()
@@ -411,6 +592,7 @@ async fn deezer_verdict(deezer: &Deezer, lib: &Library, id: ArtistId, name: &str
         if url.is_some() {
             break;
         }
+        let anchors = anchors_for(who, &tracks, &track_aliases);
         match tokio::time::timeout(NAME_BUDGET, named_lookup(deezer, &anchors, &known, who)).await {
             Ok(Ok(Named::Url(u))) => url = Some(u),
             Ok(Ok(Named::Not(v))) => best = sooner(best, v),
@@ -441,7 +623,7 @@ async fn deezer_verdict(deezer: &Deezer, lib: &Library, id: ArtistId, name: &str
 fn record_verdict(lib: &Library, id: ArtistId, verdict: &Verdict) -> PhotoOutcome {
     match verdict {
         Verdict::Missing => {
-            let _ = lib.set_artist_photo(id, None);
+            let _ = lib.set_artist_photo_miss(id);
             PhotoOutcome::NotFound
         }
         Verdict::Unverified => {
@@ -499,6 +681,173 @@ fn save_photo(lib: &Library, id: ArtistId, name: &str, dir: &Path, bytes: &[u8],
     PhotoOutcome::Saved(path)
 }
 
+fn service_transient(e: &StreamError) -> bool {
+    matches!(
+        e,
+        StreamError::RateLimited { .. } | StreamError::Network(_) | StreamError::Http { status: 500..=599 }
+    )
+}
+
+/// Alias-aware fallback over connected services when [`crate::artist_names::photo_after_deezer`]
+/// found nothing: checks linked artists whose service name matches a flipped
+/// `sort_name` or swapped Latin alias (`"Saso Ayako"` ↔ `"Ayako Saso"`), and
+/// searches extra alias candidates (`artist_alias`, `sort_name`, swapped) with
+/// strict multi-title verification to prevent namesake collisions.
+async fn photo_from_service_aliases(
+    after: &After,
+    lib: &Library,
+    id: ArtistId,
+    name: &str,
+) -> Option<(Vec<u8>, &'static str)> {
+    let meta = after.meta.as_ref()?;
+    if after.services.is_empty() {
+        return None;
+    }
+    let all_names = photo_names(lib, id, name);
+    let keys: HashSet<String> = all_names
+        .iter()
+        .map(|n| artist_key(n))
+        .filter(|k| !k.is_empty())
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let mut base_keys = HashSet::new();
+    let base = artist_key(name);
+    if !base.is_empty() {
+        base_keys.insert(base);
+    }
+    if let Some(l) = lib
+        .artist_latin(id)
+        .ok()
+        .flatten()
+        .filter(|l| l.source != ROMAJI)
+        .and_then(|l| l.name)
+    {
+        let k = artist_key(&l);
+        if !k.is_empty() {
+            base_keys.insert(k);
+        }
+    }
+    let extra_names: Vec<&str> = all_names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !base_keys.contains(&artist_key(n)))
+        .collect();
+    let tracks = lib.tracks_of_artist(id, 0, VERIFY_TITLES).unwrap_or_default();
+    let track_aliases: Vec<Vec<String>> = tracks
+        .iter()
+        .map(|t| lib.track_aliases(t.id).unwrap_or_default())
+        .collect();
+    let known = artist_known_titles(&tracks, &track_aliases);
+    let external = lib.external_ids(EntityKind::Artist, *id.as_uuid()).unwrap_or_default();
+
+    for svc in &after.services {
+        let kind = svc.service();
+        let key = kind.as_str();
+        if !after.gate.open(key) {
+            continue;
+        }
+        let linked = external.iter().find(|r| r.service == kind);
+        let url = if let Some(remote) = linked {
+            match svc.artist(&remote.id).await {
+                Ok(a) => {
+                    after.gate.ok(key);
+                    if keys.contains(&artist_key(&a.name)) {
+                        a.image_url
+                    } else {
+                        None
+                    }
+                }
+                Err(e) if service_transient(&e) => {
+                    after.gate.failed(key);
+                    None
+                }
+                Err(_) => None,
+            }
+        } else if !extra_names.is_empty() && !known.is_empty() {
+            service_alias_search(&**svc, lib, id, &extra_names, &keys, &known, after).await
+        } else {
+            None
+        };
+        let Some(url) = url else { continue };
+        match meta.web_images.download(&url).await {
+            Ok(bytes) if looks_like_image(&bytes) => return Some((bytes, key)),
+            Ok(_) => {}
+            Err(e) => log::debug!("{kind} alias photo of {name}: {e}"),
+        }
+    }
+    None
+}
+
+async fn service_alias_search(
+    svc: &dyn StreamService,
+    lib: &Library,
+    id: ArtistId,
+    extra_names: &[&str],
+    keys: &HashSet<String>,
+    known: &[String],
+    after: &After,
+) -> Option<String> {
+    let key = svc.service().as_str();
+    let mut asked = HashSet::new();
+    for alias in extra_names {
+        let hits = match svc.search_kind(alias, SearchKind::Artists).await {
+            Ok(s) => {
+                after.gate.ok(key);
+                s.artists
+            }
+            Err(e) if service_transient(&e) => {
+                after.gate.failed(key);
+                return None;
+            }
+            Err(_) => continue,
+        };
+        let matching: Vec<_> = hits
+            .into_iter()
+            .filter(|h| keys.contains(&artist_key(&h.name)) && asked.insert(h.id.id.clone()))
+            .take(ALIAS_SERVICE_CANDIDATES)
+            .collect();
+        let mut proved = Vec::new();
+        for hit in matching {
+            let full = match svc.artist(&hit.id.id).await {
+                Ok(f) => f,
+                Err(e) if service_transient(&e) => {
+                    after.gate.failed(key);
+                    return None;
+                }
+                Err(_) => continue,
+            };
+            let mut theirs: Vec<String> = full.albums.iter().map(|al| al.title.clone()).collect();
+            let mut shared = titles_shared(known, &theirs);
+            if shared < SHARED_TITLES_PROOF {
+                match svc.artist_top(&full.id.id).await {
+                    Ok(top) => {
+                        theirs.extend(top.into_iter().map(|t| t.title));
+                        shared = titles_shared(known, &theirs);
+                    }
+                    Err(e) if service_transient(&e) => {
+                        after.gate.failed(key);
+                        return None;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if shared >= SHARED_TITLES_PROOF {
+                proved.push((hit, full));
+            }
+        }
+        if proved.len() > 1 {
+            return None;
+        }
+        if let Some((hit, full)) = proved.pop() {
+            let _ = lib.set_external_id(EntityKind::Artist, &hit.id, *id.as_uuid());
+            return hit.image_url.or(full.image_url);
+        }
+    }
+    None
+}
+
 /// The photo of an artist from every source ([`crate::artist_names`]):
 ///
 /// 1. who it is is settled first: a role gets no lookup at all, and when
@@ -537,7 +886,14 @@ pub(crate) async fn fetch_photo(
     let more = crate::artist_names::photo_after_deezer(after, lib, id, name, &known);
     match tokio::time::timeout(Duration::from_secs(90), more).await {
         Ok(Ok(Some((bytes, source)))) => save_photo(lib, id, name, dir, &bytes, source),
-        Ok(Ok(None)) => record_verdict(lib, id, &verdict),
+        Ok(Ok(None)) => {
+            if let Ok(Some((bytes, source))) =
+                tokio::time::timeout(Duration::from_secs(30), photo_from_service_aliases(after, lib, id, name)).await
+            {
+                return save_photo(lib, id, name, dir, &bytes, source);
+            }
+            record_verdict(lib, id, &verdict)
+        }
         Ok(Err(_)) | Err(_) if matches!(verdict, Verdict::Later) => record_verdict(lib, id, &verdict),
         Ok(Err(_)) | Err(_) => record_verdict(lib, id, &Verdict::Unverified),
     }
@@ -704,12 +1060,18 @@ fn mark_roles(lib: &Library, found: &dyn Fn(Found)) -> usize {
 impl Worker {
     /// Starts the background jobs that make sense right now (idempotent).
     pub(crate) fn start_enrich(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         self.kick_lyrics_backfill();
         self.kick_photos(None);
         self.kick_better_covers(None);
     }
 
     pub(crate) fn kick_lyrics_backfill(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let lib = self.lib.clone();
         let Some(svc) = &mut self.import else { return };
         let Some(meta) = svc.metadata() else { return };
@@ -730,6 +1092,9 @@ impl Worker {
     /// names of the artists that need one ([`crate::artist_names`]); `first`
     /// (an artist page that was just opened) goes ahead of the photo queue.
     pub(crate) fn kick_photos(&mut self, first: Option<ArtistId>) {
+        if self.effective_offline() {
+            return;
+        }
         let lib = self.lib.clone();
         // The connected services are photo sources after Deezer.
         let services: Vec<Arc<dyn nikgob_core::streaming::StreamService>> =
@@ -836,7 +1201,18 @@ impl Worker {
 
     pub(crate) fn enrich_event(&mut self, ev: Event) {
         match ev {
-            Event::Found(Found::Photo(id) | Found::Name(id)) => self.artist_card_changed(id),
+            Event::Found(Found::Photo(id)) => self.artist_card_changed(id),
+            Event::Found(Found::Name(id)) => {
+                self.artist_card_changed(id);
+                if self.lib.artist_photo(id).ok().flatten().is_none()
+                    && self
+                        .lib
+                        .artist_photo_due(id, now_ms() - PHOTO_RETRY_MS, session_start())
+                        .unwrap_or(false)
+                {
+                    self.kick_photos(Some(id));
+                }
+            }
             Event::Found(Found::Reload) => {
                 self.res.invalidate_photos();
                 self.home_input_changed();
@@ -1707,5 +2083,83 @@ mod tests {
         assert_eq!(out, PhotoOutcome::NotFound);
         assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(lib.artist_photo(a.id).unwrap(), Some(mine.display().to_string()));
+    }
+
+    /// Japanese artists with known Latin aliases (`佐宗綾子` / `Ayako Saso`,
+    /// `江口孝宏` / `Takahiro Eguchi`) resolve photos via `artist_alias`,
+    /// flipped `sort_name`, swapped Latin order, and track aliases, and retry
+    /// previously cached primary-name misses once an alias exists.
+    #[tokio::test]
+    async fn japanese_artist_photo_uses_aliases_sort_name_and_retries_cached_miss() {
+        let server = MockServer::start().await;
+        let jpeg_saso = vec![0xFF, 0xD8, 0xFF, 0xE0, 11];
+        let jpeg_eguchi = vec![0xFF, 0xD8, 0xFF, 0xE0, 12];
+        // Deezer lists Ayako Saso in swapped order ("Saso Ayako") with an
+        // English track title that matches a local track alias.
+        deezer_artist(&server, 41, "Saso Ayako", "Midnight Drive").await;
+        picture(&server, 41, &jpeg_saso).await;
+        // Deezer lists Takahiro Eguchi by his Latin alias from artist_alias.
+        deezer_artist(&server, 42, "Takahiro Eguchi", "Ridge Racer").await;
+        picture(&server, 42, &jpeg_eguchi).await;
+        empty_searches(&server).await;
+
+        let deezer = Deezer::with_base_url(http(), &server.uri()).unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. 佐宗綾子 with sort_name "Saso, Ayako" and a Japanese primary title
+        //    plus English track alias; previously cached as a legacy miss.
+        let mut saso = Artist::new("佐宗綾子");
+        saso.sort_name = "Saso, Ayako".into();
+        let saso = lib.upsert_artist(&saso).unwrap();
+        let t1 = lib
+            .upsert_track(&Track::new("真夜中のドライブ", ArtistCredit::single("佐宗綾子", Some(saso.id))))
+            .unwrap();
+        lib.add_source(
+            &Source::new(t1.id, SourceKind::LocalFile, "/nonexistent/saso.flac", Codec::Flac)
+                .with_quality(false),
+        )
+        .unwrap();
+        lib.add_track_alias(t1.id, "Midnight Drive", "service").unwrap();
+        lib.set_artist_photo(saso.id, None).unwrap();
+        let retry = now_ms() - PHOTO_RETRY_MS;
+        assert!(
+            lib.artist_photo_due(saso.id, retry, now_ms() - 1000).unwrap(),
+            "legacy miss with distinct sort_name is due for retry"
+        );
+        let names = photo_names(&lib, saso.id, "佐宗綾子");
+        assert!(names.contains(&"Ayako Saso".to_owned()), "{names:?}");
+        assert!(names.contains(&"Saso Ayako".to_owned()), "{names:?}");
+
+        let out = fetch_artist_photo(&deezer, &lib, saso.id, "佐宗綾子", dir.path()).await;
+        let PhotoOutcome::Saved(saved) = out else { panic!("expected saved photo for 佐宗綾子, got {out:?}") };
+        assert_eq!(std::fs::read(saved).unwrap(), jpeg_saso);
+
+        // 2. 江口孝宏 with Latin name stored in artist_alias.
+        let (eguchi, _) = library_track(&lib, "江口孝宏", "Ridge Racer");
+        lib.add_artist_alias(eguchi.id, "Takahiro Eguchi", "merged").unwrap();
+        let out = fetch_artist_photo(&deezer, &lib, eguchi.id, "江口孝宏", dir.path()).await;
+        let PhotoOutcome::Saved(saved) = out else { panic!("expected saved photo for 江口孝宏, got {out:?}") };
+        assert_eq!(std::fs::read(saved).unwrap(), jpeg_eguchi);
+    }
+
+    /// A Latin name written with diacritics is asked in plain ASCII too: its
+    /// own spelling first, then the plain one, both kept as candidates
+    /// though the library's keys call them one name.
+    #[test]
+    fn a_diacritic_name_is_asked_plain_as_well() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.upsert_artist(&Artist::new("Yōko Hikasa")).unwrap();
+        let names = photo_names(&lib, a.id, "Yōko Hikasa");
+        assert_eq!(&names[..2], ["Yōko Hikasa", "Yoko Hikasa"], "{names:?}");
+        assert!(names.contains(&"Hikasa Yoko".to_owned()), "{names:?}");
+        // A name without diacritics is asked once (and its two words the
+        // other way round), not twice.
+        let plain = photo_names(&lib, a.id, "Christopher Larkin");
+        assert_eq!(plain.iter().filter(|n| n.as_str() == "Christopher Larkin").count(), 1, "{plain:?}");
+        assert_eq!(strip_latin_diacritics("Håkan Hellström"), "Hakan Hellstrom");
+        assert_eq!(strip_latin_diacritics("Sigur Rós"), "Sigur Ros");
+        // A ligature a one-letter fold cannot spell keeps its own name.
+        assert_eq!(strip_latin_diacritics("Kælan Mikla"), "Kælan Mikla");
     }
 }

@@ -199,6 +199,53 @@ fn dash_parts(t: &str) -> Option<(&str, &str)> {
         .filter(|(l, r)| !l.trim().is_empty() && !r.trim().is_empty())
 }
 
+/// Restricted Damerau-Levenshtein edit distance (substitutions, insertions,
+/// deletions, and adjacent transpositions each count as 1).
+fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+    let (n, m) = (a.len(), b.len());
+    if n == 0 {
+        return m;
+    }
+    if m == 0 {
+        return n;
+    }
+    let mut d = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=m {
+        d[0][j] = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(d[i - 2][j - 2] + 1);
+            }
+            d[i][j] = best;
+        }
+    }
+    d[n][m]
+}
+
+/// Edit distance between two normalised words when within the typo budget
+/// (`<= 1` for 4+ chars with matching first char on 4-char words, `<= 2` for 8+ chars).
+fn word_typo_distance(q: &str, w: &str) -> Option<usize> {
+    let qc: Vec<char> = q.chars().collect();
+    let wc: Vec<char> = w.chars().collect();
+    let ql = qc.len();
+    let max_d = if ql >= 8 { 2 } else if ql >= 4 { 1 } else { 0 };
+    if max_d == 0 || wc.len().abs_diff(ql) > max_d {
+        return None;
+    }
+    if ql == 4 && qc.first() != wc.first() {
+        return None;
+    }
+    let d = damerau_levenshtein(&qc, &wc);
+    (d <= max_d).then_some(d)
+}
+
 impl Query {
     pub(crate) fn new(q: &str) -> Self {
         let norm = norm(q);
@@ -224,38 +271,115 @@ impl Query {
             return 1.0;
         }
         if text.len() > self.norm.len() && text.starts_with(&self.norm) && text[self.norm.len()..].starts_with(' ') {
-            return 0.8;
+            return 0.82;
+        }
+        // Whole-string 1- or 2-edit typo (also catches missing/extra spaces).
+        let qc: Vec<char> = self.norm.chars().collect();
+        let tc: Vec<char> = text.chars().collect();
+        let ql = qc.len();
+        let whole_max = if ql >= 8 { 2 } else if ql >= 4 { 1 } else { 0 };
+        let mut whole_typo = 0.0_f64;
+        if whole_max > 0 && tc.len().abs_diff(ql) <= whole_max && (ql >= 5 || qc.first() == tc.first()) {
+            let d = damerau_levenshtein(&qc, &tc);
+            if d == 1 {
+                return 0.78;
+            }
+            if d == 2 && ql >= 8 {
+                whole_typo = 0.66;
+            }
         }
         let words: Vec<&str> = text.split(' ').collect();
-        let have = self.words.iter().filter(|w| words.contains(&w.as_str())).count();
-        if have == self.words.len() {
-            // Every word: the fewer extra words, the better.
-            return 0.6 + 0.15 * self.words.len() as f64 / words.len().max(1) as f64;
+        let exact = self.words.iter().filter(|w| words.contains(&w.as_str())).count();
+        if exact == self.words.len() {
+            // Every word exact: the fewer extra words, the better.
+            return (0.60 + 0.15 * self.words.len() as f64 / words.len().max(1) as f64).max(whole_typo);
         }
-        if self.words.iter().all(|w| words.iter().any(|t| t.starts_with(w.as_str()))) {
-            return 0.5;
+        // All query words matched via exact, typo, or prefix.
+        let mut all_ok = true;
+        let mut used_typo = false;
+        let mut sum_q = 0.0_f64;
+        for qw in &self.words {
+            if words.contains(&qw.as_str()) {
+                sum_q += 1.0;
+            } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(1)) {
+                used_typo = true;
+                sum_q += 0.78;
+            } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(2)) {
+                used_typo = true;
+                sum_q += 0.65;
+            } else if words.iter().any(|tw| tw.starts_with(qw.as_str())) {
+                sum_q += 0.50;
+            } else {
+                all_ok = false;
+                break;
+            }
         }
-        0.3 * have as f64 / self.words.len() as f64
+        if all_ok {
+            let score = if used_typo {
+                let avg = sum_q / self.words.len() as f64;
+                let density = self.words.len() as f64 / words.len().max(1) as f64;
+                (0.50 + 0.22 * avg * (0.5 + 0.5 * density)).min(0.74)
+            } else {
+                0.50 + 0.10 * (exact as f64 / self.words.len() as f64)
+            };
+            return score.max(whole_typo);
+        }
+        let partial: f64 = self
+            .words
+            .iter()
+            .map(|qw| {
+                if words.contains(&qw.as_str()) {
+                    1.0
+                } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(1)) {
+                    0.7
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        (0.3 * partial / self.words.len() as f64).max(whole_typo)
     }
 
     /// The query's words split between two fields (artist + title), each
-    /// giving at least one: «кино группа крови».
+    /// giving at least one: «кино группа крови» (also tolerates a single typo).
     fn split(&self, a: &str, b: &str) -> f64 {
         if self.words.len() < 2 || a.is_empty() || b.is_empty() {
             return 0.0;
         }
         let wa: Vec<&str> = a.split(' ').collect();
         let wb: Vec<&str> = b.split(' ').collect();
-        let in_a = |w: &String| wa.contains(&w.as_str());
-        let in_b = |w: &String| wb.contains(&w.as_str());
-        let all = self.words.iter().all(|w| in_a(w) || in_b(w));
-        let both = self.words.iter().any(in_a) && self.words.iter().any(in_b);
-        if !(all && both) {
+        let mut any_a = false;
+        let mut any_b = false;
+        let mut typos = 0usize;
+        for w in &self.words {
+            let ea = wa.contains(&w.as_str());
+            let eb = wb.contains(&w.as_str());
+            if ea || eb {
+                any_a |= ea;
+                any_b |= eb;
+                continue;
+            }
+            let fa = wa.iter().any(|tw| word_typo_distance(w, tw) == Some(1));
+            let fb = wb.iter().any(|tw| word_typo_distance(w, tw) == Some(1));
+            if fa || fb {
+                typos += 1;
+                any_a |= fa;
+                any_b |= fb;
+                continue;
+            }
+            return 0.0;
+        }
+        if !any_a || !any_b || typos > 1 {
             return 0.0;
         }
         // The fields hold nothing but the query: as good as exact.
         let extra = (wa.len() + wb.len()).saturating_sub(self.words.len());
-        if extra == 0 { 0.95 } else { 0.85 }
+        match (typos, extra) {
+            (0, 0) => 0.95,
+            (0, _) => 0.85,
+            (_, 0) => 0.82,
+            _ => 0.74,
+        }
     }
 
     /// The hit is in the other script only (a transliteration's false
@@ -274,25 +398,41 @@ impl Query {
     ///
     /// The title proper counts most; what its brackets add («(Daft Punk
     /// Remix)», «(feat. X)») less; a clip's «Artist - Title» counts by its
-    /// title side, its artist side only a little. A song by the artist
-    /// named in the query comes before songs that merely mention it.
+    /// title side, its artist side only a little. For official songs whose
+    /// dash holds an edition («Title - Remastered 2019»), the left side is
+    /// still the title unless it matches the track's artist. A song by the
+    /// artist named in the query comes before songs that merely mention it.
     pub(crate) fn track(&self, title: &str, artists: &[&str], album: Option<&str>, kind: TrackKind) -> f64 {
         let full = norm(title);
+        let artist_norms: Vec<String> = artists.iter().map(|a| norm(a)).collect();
         let (left, right) = match dash_parts(title) {
             Some((l, r)) => (norm(l), norm(base_title(r))),
             None => (String::new(), norm(base_title(title))),
         };
+        let left_is_artist = !left.is_empty()
+            && (kind != TrackKind::Song
+                || artist_norms.iter().any(|a| {
+                    !a.is_empty()
+                        && (a.contains(left.as_str())
+                            || left.contains(a.as_str())
+                            || nikgob_core::translit::same_translit(a, &left))
+                }));
         let mut title_s = self.field(&right).max(0.8 * self.field(&full));
         if !left.is_empty() {
-            title_s = title_s.max(0.6 * self.field(&left));
+            let left_weight = if left_is_artist { 0.6 } else { 0.95 };
+            title_s = title_s.max(left_weight * self.field(&left));
         }
-        let artist_norms: Vec<String> = artists.iter().map(|a| norm(a)).collect();
         let artist_s = artist_norms.iter().map(|a| self.field(a)).fold(0.0, f64::max);
         let split_s = artist_norms
             .iter()
             .map(|a| {
                 let who = if left.is_empty() { a.clone() } else { format!("{a} {left}") };
-                self.split(&who, &right).max(0.9 * self.split(a, &full))
+                let base_split = self.split(&who, &right).max(0.9 * self.split(a, &full));
+                if !left.is_empty() && !left_is_artist {
+                    base_split.max(0.95 * self.split(a, &left))
+                } else {
+                    base_split
+                }
             })
             .fold(0.0, f64::max);
         let album_s = album.map_or(0.0, |a| self.field(&norm(a)));
@@ -381,7 +521,7 @@ pub(crate) fn top(artists: &[f64], tracks: &[f64], albums: &[f64]) -> Option<Top
     let ts = t.map_or(0.0, |(_, s)| s);
     let als = al.map_or(0.0, |(_, s)| s);
     let as_ = a.map_or(0.0, |(_, s)| s);
-    if as_ > ts && as_ > als && as_ >= 0.8 {
+    if as_ > ts && as_ > als && as_ >= 0.75 {
         return a.map(|(i, _)| Top::Artist(i));
     }
     if ts >= als && ts >= TOP_MIN {
@@ -588,5 +728,43 @@ mod tests {
         let tracks = [q.track("Something", &["Else"], None, TrackKind::Song)];
         assert_eq!(top(&[], &tracks, &[]), None);
         assert!(Query::new("  ").is_empty());
+    }
+
+    #[test]
+    fn single_char_typo_and_yo_find_song_over_loose_artist() {
+        // User types a 1-char typo in a song title: matching song beats unrelated
+        // songs and beats an artist whose name only partially matches.
+        let q = Query::new("група крови");
+        let tracks = [
+            q.track("Группа", &["Кто-то"], None, TrackKind::Song),
+            q.track("Группа крови", &["Кино"], Some("Группа крови"), TrackKind::Song),
+        ];
+        let artists = [q.artist("Кино"), q.artist("Группа крови Tribute")];
+        assert_eq!(top(&artists, &tracks, &[]), Some(Top::Track(1)), "{tracks:?} {artists:?}");
+
+        // Single-word song title with 1-char typo ties with artist of the same name -> Track wins.
+        let q2 = Query::new("зведа");
+        let t2 = [q2.track("Звезда", &["Кино"], None, TrackKind::Song)];
+        let a2 = [q2.artist("Звезда")];
+        assert_eq!(top(&a2, &t2, &[]), Some(Top::Track(0)), "{t2:?} {a2:?}");
+
+        // Typing ё instead of е matches exact song title at 1.0.
+        let q3 = Query::new("звёзда");
+        let s3 = q3.track("Звезда", &["Кино"], None, TrackKind::Song);
+        assert!((s3 - 1.0).abs() < 1e-6, "{s3}");
+    }
+
+    #[test]
+    fn remastered_song_with_dash_beats_loose_artist() {
+        let q = Query::new("группа крови");
+        let tracks = [q.track("Группа крови - Remastered 2019", &["Кино"], None, TrackKind::Song)];
+        let artists = [q.artist("Группа крови Tribute Band")];
+        assert_eq!(top(&artists, &tracks, &[]), Some(Top::Track(0)), "{tracks:?} {artists:?}");
+
+        // A 1-char typo in an artist name still picks the artist over its tracks.
+        let qa = Query::new("radiehead");
+        let ta = [qa.track("Creep", &["Radiohead"], None, TrackKind::Song)];
+        let aa = [qa.artist("Radiohead")];
+        assert_eq!(top(&aa, &ta, &[]), Some(Top::Artist(0)), "{aa:?} {ta:?}");
     }
 }

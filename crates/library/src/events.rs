@@ -2,9 +2,11 @@
 //! repair of the contexts older plays were recorded in
 //! ([`Library::fix_event_contexts`]).
 
-use nikgob_core::model::{DeviceId, Event, EventContext, EventId, EventMeta, EventType, SourceKind, TrackId};
-use rusqlite::{Connection, Row, Transaction, params};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use nikgob_core::model::{DeviceId, Event, EventContext, EventId, EventMeta, EventType, SourceKind, TrackId};
+use rusqlite::{Connection, Row, Transaction, params, params_from_iter};
 
 use crate::db::Library;
 use crate::error::Result;
@@ -139,9 +141,10 @@ impl Library {
         self.record_event_with(track, event_type, source_kind, position_ms, context, EventMeta::default())
     }
 
-    /// [`Self::record_event`] with who chose the play, what played it, why
-    /// it ended and how it was heard.
-    pub fn record_event_with(
+    /// Builds an event stamped with this device and a strictly monotonic
+    /// timestamp without touching SQLite, so callers can persist it off-thread
+    /// via [`Self::record_event_raw`] or [`Self::record_events_raw`].
+    pub fn make_event(
         &self,
         track: TrackId,
         event_type: EventType,
@@ -149,8 +152,8 @@ impl Library {
         position_ms: Option<u32>,
         context: EventContext,
         meta: EventMeta,
-    ) -> Result<Event> {
-        let event = Event {
+    ) -> Event {
+        Event {
             id: EventId::new(),
             ts: self.tick(),
             track_id: track,
@@ -165,7 +168,21 @@ impl Library {
             attention: meta.attention,
             volume: meta.volume,
             actor: meta.actor,
-        };
+        }
+    }
+
+    /// [`Self::record_event`] with who chose the play, what played it, why
+    /// it ended and how it was heard.
+    pub fn record_event_with(
+        &self,
+        track: TrackId,
+        event_type: EventType,
+        source_kind: Option<SourceKind>,
+        position_ms: Option<u32>,
+        context: EventContext,
+        meta: EventMeta,
+    ) -> Result<Event> {
+        let event = self.make_event(track, event_type, source_kind, position_ms, context, meta);
         self.record_event_raw(&event)?;
         Ok(event)
     }
@@ -174,6 +191,51 @@ impl Library {
     /// an existing id is left untouched). Returns `true` if it was new.
     pub fn record_event_raw(&self, event: &Event) -> Result<bool> {
         self.write(|tx| insert_event(tx, event))
+    }
+
+    /// Non-blocking variant of [`Self::record_event_raw`]: returns `Ok(None)`
+    /// immediately when another thread currently holds the SQLite writer lock.
+    pub fn try_record_event_raw(&self, event: &Event) -> Result<Option<bool>> {
+        self.try_write(|tx| insert_event(tx, event))
+    }
+
+    /// Stores a batch of fully formed events in one SQLite write transaction.
+    /// Returns how many rows were newly inserted.
+    pub fn record_events_raw(&self, events: &[Event]) -> Result<usize> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            let mut inserted = 0usize;
+            for event in events {
+                if insert_event(tx, event)? {
+                    inserted += 1;
+                }
+            }
+            Ok(inserted)
+        })
+    }
+
+    /// Records the same event kind for many tracks in a single SQLite write
+    /// transaction.
+    pub fn record_track_events_batch(
+        &self,
+        tracks: &[TrackId],
+        event_type: EventType,
+        source_kind: Option<SourceKind>,
+        position_ms: Option<u32>,
+        context: EventContext,
+        meta: &EventMeta,
+    ) -> Result<Vec<Event>> {
+        if tracks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let events: Vec<Event> = tracks
+            .iter()
+            .map(|&track| self.make_event(track, event_type, source_kind, position_ms, context, meta.clone()))
+            .collect();
+        self.record_events_raw(&events)?;
+        Ok(events)
     }
 
     /// Once per library (`event_contexts_fixed.v1`, a backup first): the
@@ -220,6 +282,61 @@ impl Library {
                         AND {NOT_GUEST}"
                 ))?
                 .query_row([track.to_string()], |r| stats_from_row_at(r, 0))?)
+        })
+    }
+
+    /// Batched [`Self::track_stats`] over `tracks` in a single read snapshot,
+    /// counting recording twins once per requested track and excluding guest
+    /// plays. Tracks with no matching events are omitted (equivalent to
+    /// [`TrackStats::default`]).
+    pub fn track_stats_many(&self, tracks: &[TrackId]) -> Result<HashMap<TrackId, TrackStats>> {
+        if tracks.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut seen = HashSet::with_capacity(tracks.len());
+        let unique: Vec<String> = tracks
+            .iter()
+            .filter(|id| seen.insert(**id))
+            .map(ToString::to_string)
+            .collect();
+        const CHUNK: usize = 400;
+        self.read(|c| {
+            let mut out = HashMap::with_capacity(unique.len());
+            for chunk in unique.chunks(CHUNK) {
+                let values = (1..=chunk.len())
+                    .map(|i| format!("(?{i})"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "WITH req(req_id) AS (VALUES {values}),
+                          expanded(req_id, tid) AS (
+                              SELECT req_id, req_id FROM req
+                              UNION
+                              SELECT r.req_id, b.track_id
+                                FROM req r
+                                JOIN recording_link a ON a.track_id = r.req_id
+                                JOIN recording_link b ON b.recording = a.recording
+                          )
+                     SELECT x.req_id,
+                            coalesce(SUM(e.type = 'start'), 0),
+                            coalesce(SUM(e.type = 'complete'), 0),
+                            coalesce(SUM(e.type = 'skip'), 0),
+                            MAX(CASE WHEN e.type IN ('start', 'complete') THEN e.ts END)
+                       FROM expanded x
+                       JOIN event e ON e.track_id = x.tid
+                      WHERE coalesce(e.actor, 'owner') <> 'guest'
+                      GROUP BY x.req_id"
+                );
+                let mut stmt = c.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+                    Ok((get_id(r, 0)?, stats_from_row_at(r, 1)?))
+                })?;
+                for row in rows {
+                    let (id, stats) = row?;
+                    out.insert(id, stats);
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -301,5 +418,68 @@ mod tests {
         play(on_album.id, EventContext::Album, EventOrigin::Manual, "mix:Другой");
         assert_eq!(lib.fix_event_contexts().unwrap(), 0);
         assert!(lib.meta_value(CONTEXTS_KEY).unwrap().is_some());
+    }
+
+    #[test]
+    fn track_stats_many_matches_single_including_recording_twins_and_guest_filter() {
+        let lib = Library::open_in_memory().unwrap();
+        let credit = ArtistCredit::single("Кино", None);
+        let t1 = lib.upsert_track(&Track::new("Кукушка", credit.clone())).unwrap();
+        let t2 = lib.upsert_track(&Track::new("Кукушка (Live)", credit.clone())).unwrap();
+        let t3 = lib.upsert_track(&Track::new("Спокойная ночь", credit.clone())).unwrap();
+        let unplayed = lib.upsert_track(&Track::new("Не играла", credit)).unwrap();
+
+        // Link t1 and t2 as the same recording.
+        lib.link_recording(t1.id, t2.id, "test").unwrap();
+
+        lib.record_event(t1.id, EventType::Start, None, Some(0), EventContext::Library).unwrap();
+        lib.record_event(t1.id, EventType::Complete, None, Some(200_000), EventContext::Library).unwrap();
+        lib.record_event(t2.id, EventType::Start, None, Some(0), EventContext::Album).unwrap();
+        lib.record_event(t2.id, EventType::Skip, None, Some(10_000), EventContext::Album).unwrap();
+        // Guest play must not count for either twin.
+        let guest = EventMeta { actor: Some(nikgob_core::settings::ApiActor::Guest), ..EventMeta::default() };
+        lib.record_event_with(t1.id, EventType::Start, None, Some(0), EventContext::Library, guest).unwrap();
+        // Separate track t3.
+        lib.record_event(t3.id, EventType::Start, None, Some(0), EventContext::Library).unwrap();
+
+        assert!(lib.track_stats_many(&[]).unwrap().is_empty());
+        let many = lib.track_stats_many(&[t1.id, t2.id, t3.id, unplayed.id, t1.id]).unwrap();
+        for id in [t1.id, t2.id, t3.id, unplayed.id] {
+            let expected = lib.track_stats(id).unwrap();
+            let got = many.get(&id).copied().unwrap_or_default();
+            assert_eq!(got, expected, "mismatch for {id}");
+        }
+        assert_eq!(many[&t1.id].plays, 2);
+        assert_eq!(many[&t1.id].completes, 1);
+        assert_eq!(many[&t1.id].skips, 1);
+        assert_eq!(many[&t2.id], many[&t1.id]);
+        assert_eq!(many[&t3.id].plays, 1);
+        assert!(!many.contains_key(&unplayed.id));
+    }
+
+    #[test]
+    fn record_track_events_batch_stores_all_tracks_in_one_transaction() {
+        let lib = Library::open_in_memory().unwrap();
+        let credit = ArtistCredit::single("Кино", None);
+        let a = lib.upsert_track(&Track::new("A", credit.clone())).unwrap();
+        let b = lib.upsert_track(&Track::new("B", credit.clone())).unwrap();
+        let c = lib.upsert_track(&Track::new("C", credit)).unwrap();
+
+        let written = lib
+            .record_track_events_batch(
+                &[a.id, b.id, c.id],
+                EventType::Like,
+                None,
+                None,
+                EventContext::Album,
+                &EventMeta::default(),
+            )
+            .unwrap();
+        assert_eq!(written.len(), 3);
+        assert!(written[0].ts < written[1].ts && written[1].ts < written[2].ts);
+        let recent = lib.recent_events(10).unwrap();
+        assert_eq!(recent.len(), 3);
+        // Idempotent re-insert returns 0 new rows.
+        assert_eq!(lib.record_events_raw(&written).unwrap(), 0);
     }
 }

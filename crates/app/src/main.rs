@@ -18,6 +18,7 @@ mod fallback_fonts;
 #[cfg(feature = "dev")]
 mod frames;
 mod geometry;
+mod links;
 mod logfile;
 mod memory;
 mod pacing;
@@ -228,6 +229,8 @@ fn load_prefs(
         p.metadata_contact = s.metadata.contact.clone();
         p.acoustid_configured = s.metadata.acoustid_key.as_ref().is_some_and(|k| !k.trim().is_empty());
         p.lastfm_configured = s.metadata.lastfm_key.as_ref().is_some_and(|k| !k.trim().is_empty());
+        p.lastfm_secret_configured = s.metadata.lastfm_secret.as_ref().is_some_and(|k| !k.trim().is_empty());
+        p.lastfm_session_configured = s.metadata.lastfm_session_key.as_ref().is_some_and(|k| !k.trim().is_empty());
         p.listenbrainz_configured = s.metadata.listenbrainz_token.as_ref().is_some_and(|k| !k.trim().is_empty());
         p.spotify_personal_app = s.streaming.spotify_client_id.is_some();
         p.youtube_cookies_set = s.streaming.youtube_cookies.is_some();
@@ -242,6 +245,7 @@ fn load_prefs(
 /// Everything that outlives a window.
 struct Core {
     ui: Md3eUi,
+    mobile: nikgob_mobile::MobileUi,
     /// The owner's devices (before the API, whose routes its tunnel uses:
     /// it stops first).
     mesh: Option<nikgob_mesh::MeshHandle>,
@@ -279,10 +283,17 @@ struct Core {
     window: Option<(bool, bool)>,
     /// The «Запускать вместе с Windows» switch, put into the system.
     autostart: autostart::Keeper,
+    /// Opt-in desktop protocol handlers (`nikgob://`, `spotify:`).
+    proto_nikgob: links::Keeper,
+    proto_spotify: links::Keeper,
     /// A second launch asked for the window.
     show_asked: Arc<AtomicBool>,
     /// A `--quit` launch asked the player to quit, as «Выход» does.
     quit_asked: Arc<AtomicBool>,
+    /// Music URLs forwarded by a second launch (protocol handler / CLI).
+    urls_asked: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Cold-launch music URL deferred until initial async `relogin` settles (or times out).
+    pending_launch_url: Option<(String, nikgob_core::streaming::Service, bool, Instant)>,
 }
 
 impl Core {
@@ -304,8 +315,49 @@ impl Core {
         };
         self.quit |= req.quit || self.quit_asked.swap(false, Ordering::Relaxed);
         self.wants_show |= req.show || req.toggle || self.show_asked.swap(false, Ordering::Relaxed);
+        {
+            let mut urls = self.urls_asked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for url in urls.drain(..) {
+                self.commands.push(Command::OpenUrl(url));
+            }
+        }
+        let release_launch = if let Some((_, svc, seen_busy, started)) = self.pending_launch_url.as_mut() {
+            let state = self.runtime.state();
+            let acc = state.accounts.iter().find(|a| a.service == *svc);
+            let is_busy = acc.is_some_and(|a| a.busy);
+            let is_usable = acc.is_some_and(|a| a.usable);
+            if is_busy {
+                *seen_busy = true;
+            }
+            is_usable || (*seen_busy && !is_busy) || started.elapsed() >= Duration::from_secs(5)
+        } else {
+            false
+        };
+        if release_launch
+            && let Some((url, _, _, _)) = self.pending_launch_url.take()
+        {
+            self.commands.push(Command::OpenUrl(url));
+        }
         self.sync_autostart();
+        self.sync_protocols();
         send_commands(&self.runtime, &mut self.commands);
+    }
+
+    /// Puts changed opt-in URL protocol handler switches into the OS.
+    fn sync_protocols(&mut self) {
+        let (nik_sys, sp_sys) = {
+            let state = self.runtime.state();
+            (
+                self.proto_nikgob.sync(state.prefs.protocol_nikgob),
+                self.proto_spotify.sync(state.prefs.protocol_spotify),
+            )
+        };
+        if let Some(actual) = nik_sys {
+            self.commands.push(Command::SetPref(nikgob_view::PrefPatch::ProtocolNikgob(actual)));
+        }
+        if let Some(actual) = sp_sys {
+            self.commands.push(Command::SetPref(nikgob_view::PrefPatch::ProtocolSpotify(actual)));
+        }
     }
 
     /// Puts a changed autostart switch into the system; one it refused
@@ -537,14 +589,24 @@ impl eframe::App for Window {
         self.showing = None;
         self.scrolling.apply(ui.ctx());
         let core = &mut *self.core;
+        #[cfg(feature = "dev")]
+        let in_shot = core.shot.is_some();
+        #[cfg(not(feature = "dev"))]
+        let in_shot = false;
+        let is_fullscreen = ui.ctx().input(|i| i.viewport().fullscreen == Some(true));
+        let compact = !in_shot && !is_fullscreen && ui.max_rect().width() < 540.0;
         let levels = nikgob_md3e::prof::scope("levels");
-        if core.ui.wants_levels()
+        let mut mobile_bass = 0.0_f32;
+        let mut mobile_bands: Vec<f32> = Vec::new();
+        if (compact || core.ui.wants_levels())
             && let Some(slot) = &core.analyzer
             && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
         {
             a.update();
-            core.ui.set_levels(a.bass_energy());
-            core.ui.set_bands(a.bands());
+            mobile_bass = a.bass_energy();
+            mobile_bands = a.bands().to_vec();
+            core.ui.set_levels(mobile_bass);
+            core.ui.set_bands(&mobile_bands);
         }
         drop(levels);
         let fps = {
@@ -557,7 +619,27 @@ impl eframe::App for Window {
             #[cfg(not(feature = "dev"))]
             let faked: Option<nikgob_view::ViewState> = None;
             let draw = nikgob_md3e::prof::scope("frame");
-            core.ui.frame(ui, faked.as_ref().unwrap_or(&*state), &mut core.commands);
+            let shown = faked.as_ref().unwrap_or(&*state);
+            if compact {
+                let wants_kbd = ui.ctx().egui_wants_keyboard_input();
+                let back_pressed = ui.ctx().input_mut(|i| {
+                    (!wants_kbd && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                        || i.pointer.button_clicked(egui::PointerButton::Extra1)
+                });
+                let env = nikgob_mobile::MobileEnv {
+                    insets: nikgob_mobile::SafeInsets::default(),
+                    back_pressed,
+                    bass: mobile_bass,
+                    bands: mobile_bands,
+                    reduced_motion: state.prefs.reduced_motion,
+                    desktop_mouse: true,
+                };
+                core.mobile.frame_out(ui, &env, shown, &mut core.commands);
+            } else {
+                nikgob_md3e::set_phone(ui.ctx(), false);
+                nikgob_md3e::set_touch_mode(ui.ctx(), false);
+                core.ui.frame(ui, shown, &mut core.commands);
+            }
             drop(draw);
             // The runtime asks for the clipboard (a share link); copied once.
             if let Some(c) = state.clipboard.as_ref().filter(|c| c.id != core.copied) {
@@ -769,15 +851,29 @@ fn main() -> eframe::Result {
     // the first waits in the tray) shows the running one's window and ends.
     // Demo and screenshot runs live beside the real app; the profile has a
     // slot of its own.
+    let launch_url = links::extract_launch_url();
     let show_asked = Arc::new(AtomicBool::new(false));
     let quit_asked = Arc::new(AtomicBool::new(false));
+    let urls_asked: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let waker = Waker::default();
     let _instance = if demo {
         None
     } else {
-        let (asked, quit) = (Arc::clone(&show_asked), Arc::clone(&quit_asked));
+        let (asked, quit, urls) = (Arc::clone(&show_asked), Arc::clone(&quit_asked), Arc::clone(&urls_asked));
         let w = waker.clone();
-        match slot.claim("show", move |request| {
+        let claim_msg = match &launch_url {
+            Some(u) => format!("{}{u}", links::SLOT_OPEN_PREFIX),
+            None => "show".to_owned(),
+        };
+        match slot.claim(&claim_msg, move |request| {
+            if let Some(url) = request.strip_prefix(links::SLOT_OPEN_PREFIX) {
+                if !url.trim().is_empty() {
+                    urls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(url.trim().to_owned());
+                }
+                asked.store(true, Ordering::Relaxed);
+                w.wake();
+                return Some("ok".to_owned());
+            }
             let flag = match request {
                 "show" => &asked,
                 "quit" => {
@@ -871,6 +967,14 @@ fn main() -> eframe::Result {
     let autostart_system = (!beside).then(|| autostart::reconcile(prefs.autostart));
     if let Some(on) = autostart_system {
         prefs.autostart = on;
+    }
+    let proto_nikgob_sys = links::Keeper::detect("nikgob", !beside);
+    if let Some(on) = proto_nikgob_sys {
+        prefs.protocol_nikgob = on;
+    }
+    let proto_spotify_sys = links::Keeper::detect("spotify", !beside);
+    if let Some(on) = proto_spotify_sys {
+        prefs.protocol_spotify = on;
     }
     let start_hidden = at_sign_in && !beside && prefs.autostart_hidden;
 
@@ -1059,9 +1163,21 @@ fn main() -> eframe::Result {
     if let Some(page) = khpage::HiddenPage::new(&data_dir.join("khinsider")) {
         runtime.set_khinsider_browser(Arc::new(page));
     }
+    let relogin_service = match &relogin {
+        Some(Command::StreamLogin { service, .. }) => Some(*service),
+        _ => None,
+    };
     if let Some(c) = relogin {
         runtime.send(c);
     }
+    let pending_launch_url = match (launch_url, relogin_service) {
+        (Some(url), Some(svc)) => Some((url, svc, false, Instant::now())),
+        (Some(url), None) => {
+            runtime.send(Command::OpenUrl(url));
+            None
+        }
+        (None, _) => None,
+    };
     if let Some(s) = streams::soundcloud_originals() {
         runtime.add_source(s);
     }
@@ -1086,6 +1202,7 @@ fn main() -> eframe::Result {
     let with_tray = true;
     let core = Core {
         ui,
+        mobile: nikgob_mobile::MobileUi::new(),
         mesh,
         api,
         runtime,
@@ -1108,8 +1225,12 @@ fn main() -> eframe::Result {
         copied: 0,
         window: None,
         autostart: autostart::Keeper::new(autostart_system),
+        proto_nikgob: links::Keeper::new("nikgob", proto_nikgob_sys),
+        proto_spotify: links::Keeper::new("spotify", proto_spotify_sys),
         show_asked,
         quit_asked,
+        urls_asked,
+        pending_launch_url,
         geometry: geometry::Keeper::load(geom_path),
     };
 

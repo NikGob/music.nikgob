@@ -258,6 +258,10 @@ pub struct MeshNodeView {
     pub storage: Option<MeshStorage>,
     pub playing: Option<MeshPlaying>,
     pub profile: MeshProfile,
+    /// Unix ms when `profile` / `pins` were last changed (0 = legacy / unset).
+    pub profile_updated_ms: i64,
+    /// True when this device holds the ring's private key (owns the master library).
+    pub holder: bool,
     pub transfer: Option<MeshTransfer>,
     /// What the replica plan gives this device of this computer's music
     /// and how much of it the device holds (bytes: done, goal). This
@@ -604,7 +608,7 @@ mod tests {
     /// reads in both languages.
     #[test]
     fn failures_read_in_both_languages() {
-        assert_eq!(MeshPairingError::MeshOff.text_in(Locale::Ru), "Межсеть выключена");
+        assert_eq!(MeshPairingError::MeshOff.text_in(Locale::Ru), "Mesh-сеть выключена");
         assert_eq!(MeshPairingError::MeshOff.text_in(Locale::En), "Mesh is off");
         assert_eq!(MeshPairingError::NoLink.text_in(Locale::Ru), "Нет связи с устройством");
         assert_eq!(MeshPairingError::NoLink.text_in(Locale::En), "Cannot connect to the device");

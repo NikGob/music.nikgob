@@ -7,6 +7,8 @@
 //! `xforward:x,y` (the mouse's side buttons), `drag:x1,y1,x2,y2`, `wheel:x,y,dy`,
 //! `hwheel:x,y,dx` (a sideways wheel), `swheel:x,y,dy` (Shift + the wheel),
 //! `key:space|escape|l|q|f11|f12` (`key:ctrl+2` and other egui key names too), `toasts` (a few snackbars).
+//! `focus` makes the window count as focused (the search's dropdown closes
+//! on an unfocused one).
 //! `prefs:{json}` merges into the prefs.
 //! `type:text,frames` types into the search bar one character every
 //! `frames` frames (like a person; the bar's debounce applies).
@@ -106,6 +108,8 @@ pub struct Shot {
     saved: bool,
     /// Fixed-rate synthetic clock `(time_s, dt_s)` set by `clock:fps`.
     clock: Option<(f64, f64)>,
+    /// `focus`: every frame says the window has the focus.
+    focused: bool,
 }
 
 fn nums(arg: &str) -> Vec<f32> {
@@ -167,6 +171,7 @@ impl Shot {
             last_tick: None,
             saved: false,
             clock: None,
+            focused: false,
         })
     }
 
@@ -192,6 +197,7 @@ impl Shot {
             last_tick: None,
             saved: false,
             clock: None,
+            focused: false,
         }
     }
 
@@ -237,6 +243,9 @@ impl Shot {
     pub fn raw_input(&mut self, raw: &mut egui::RawInput) {
         if let Some(events) = self.input.pop_front() {
             raw.events.extend(events);
+        }
+        if self.focused {
+            raw.focused = true;
         }
     }
 
@@ -359,7 +368,9 @@ impl Shot {
                     "wishlist" => Route::Downloads(DownloadsTab::Wishlist),
                     "confirm" => Route::Downloads(DownloadsTab::Confirm),
                     "history" => Route::Downloads(DownloadsTab::History),
+                    "listening_history" => Route::History,
                     "seeding" => Route::Downloads(DownloadsTab::Seeding),
+                    "stats" => Route::Stats,
                     "settings" => Route::Settings,
                     "new_releases" => Route::NewReleases,
                     "devices" => Route::Devices,
@@ -691,6 +702,13 @@ impl Shot {
             "search" => {
                 ui.set_search(arg, out);
                 self.wait = 20;
+            }
+            // The window as if focused (a run's window never is): what
+            // closes when the window loses the focus stays open.
+            "focus" => {
+                self.focused = true;
+                self.input.push_back(vec![Event::WindowFocused(true)]);
+                self.wait = 2;
             }
             "type" => {
                 let (text, frames) = match arg.rsplit_once(',') {

@@ -75,6 +75,8 @@ impl Worker {
             w.later.remove(&id);
             w.upgrade_dups.remove(&id);
             w.from.remove(&id);
+            w.offer_keys.remove(&id);
+            w.confirmed_fetch.remove(&id);
             w.live.lock().remove(&id);
             w.yt_queue.retain(|q| *q != id);
             // A saved copy the importer is still taking goes with it.
@@ -262,9 +264,13 @@ impl Worker {
         let offers = item.candidates_json.as_deref().map(offers_of_json).unwrap_or_default();
         match option.and_then(|i| offers.get(i).cloned()) {
             Some(c) => {
-                self.set_item(id, |i| i.status = WishlistStatus::Searching);
+                self.set_item(id, |i| {
+                    i.status = WishlistStatus::Searching;
+                    i.candidates_json = None;
+                });
                 self.streaming.wish.cands.insert(id, vec![c.clone()]);
                 self.streaming.wish.doubtful.remove(&id);
+                self.streaming.wish.confirmed_fetch.insert(id);
                 self.wish_fetch(id, c);
             }
             // A copy asked for by hand that the user keeps: turned down.

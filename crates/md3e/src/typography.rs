@@ -197,15 +197,19 @@ pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
         painter.pixels_per_point().to_bits().hash(&mut h);
         h.finish()
     };
+    let atlas = ctx.fonts(|f| (f.font_image_size()[1], f.font_atlas_fill_ratio()));
     {
         let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // One atlas only grows (its height and fill): less than at the last
+        // call is a new one. Checked at every call, not once a pass: a new
+        // atlas filled past the old one's mark by the next pass's first
+        // call went unnoticed, and its glyphs moved under the kept galleys.
+        if atlas.0 < k.atlas.0 || atlas.1 < k.atlas.1 {
+            k.galleys.clear();
+        }
+        k.atlas = atlas;
         if k.pass != pass {
             k.pass = pass;
-            let atlas = ctx.fonts(|f| (f.font_image_size()[1], f.font_atlas_fill_ratio()));
-            if atlas.0 < k.atlas.0 || atlas.1 < k.atlas.1 {
-                k.galleys.clear();
-            }
-            k.atlas = atlas;
             if now - k.swept > 1.0 {
                 k.swept = now;
                 k.galleys.retain(|_, (_, used)| now - *used < KEEP_S);

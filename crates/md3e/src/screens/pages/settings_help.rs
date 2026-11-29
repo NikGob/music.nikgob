@@ -36,7 +36,14 @@ pub enum SettingId {
     Theme,
     Contrast,
     Scheme,
+    /// «Стиль интерфейса»: Material 3 or Liquid Glass.
+    DesignStyle,
+    /// «Стекло»: the glass of Liquid Glass.
+    GlassVariant,
+    /// «Снизить прозрачность».
+    ReduceTransparency,
     ProgressWave,
+    ShowBitrate,
     NpVolume,
     NpVolumeHold,
     CoverShape,
@@ -81,7 +88,6 @@ pub enum SettingId {
     /// «Подъём спетого»: under karaoke the sung words float up a little.
     LyricsLift,
     LyricsGap,
-    LyricsGapWaves,
     /// «Высота волн» and «Размер индикатора» of the pause ring.
     LyricsGapHeight,
     LyricsGapSize,
@@ -153,6 +159,8 @@ pub enum SettingId {
     Gapless,
     Crossfade,
     Normalization,
+    NormalizationMode,
+    VolumeBoost,
     /// «Эквалайзер»: its switch, and the sheet with the curve.
     Equalizer,
     /// «Скорость трека»: the «Скорость» item of a track's menu.
@@ -263,8 +271,22 @@ pub enum SettingId {
     LibraryAsTaste,
     /// «Ключ Last.fm».
     LastfmKey,
+    /// «Секрет Last.fm».
+    LastfmSecret,
+    /// «Аккаунт Last.fm» (OAuth sign-in for scrobbling).
+    LastfmAuth,
     /// «Токен ListenBrainz».
     ListenbrainzToken,
+    /// Discord Rich Presence toggle.
+    DiscordRpc,
+    /// ListenBrainz scrobbling toggle.
+    ScrobbleListenbrainz,
+    /// Last.fm scrobbling toggle.
+    ScrobbleLastfm,
+    /// Desktop `nikgob://` protocol handler toggle.
+    ProtocolNikgob,
+    /// Desktop `spotify:` protocol handler toggle.
+    ProtocolSpotify,
     // Источники.
     SpotifyEnabled,
     SpotifyPlayback,
@@ -356,7 +378,7 @@ pub const TAB_NET: usize = 5;
 pub const TAB_SYSTEM: usize = 6;
 /// Labels of the tab switch, in [`SettingId::tab`] order. In Russian on
 /// purpose: sweep configs match the tabs by these names.
-pub const TABS: [&str; 7] = ["Музыка", "Тексты", "Вид", "Сервисы", "Загрузки", "Межсеть", "Система"];
+pub const TABS: [&str; 7] = ["Музыка", "Тексты", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"];
 
 /// The tabs beside which the live stage stands (the lyrics and the looks).
 pub fn stage_tab(tab: usize) -> bool {
@@ -380,7 +402,7 @@ pub use card::{
     report_choices, report_control, report_menu, BTN, DrawnRow,
 };
 
-pub use catalog::{radio_source_line_of, radio_source_of, radio_source_patches};
+pub use catalog::{ALL, radio_source_line_of, radio_source_of, radio_source_patches};
 
 pub(crate) use preview::beat;
 

@@ -265,9 +265,11 @@ impl Whisper {
             inputs.push((name.clone(), value));
         }
         let mut out = session.run(inputs).map_err(model_err)?;
-        let (shape, logits) = out["logits"].try_extract_tensor::<f32>().map_err(model_err)?;
-        let vocab = *shape.last().unwrap_or(&0) as usize;
-        let last = logits[logits.len() - vocab..].to_vec();
+        let logits_val = out
+            .get("logits")
+            .ok_or_else(|| Error::Model("decoder output has no logits".into()))?;
+        let (shape, logits) = logits_val.try_extract_tensor::<f32>().map_err(model_err)?;
+        let last = last_logits(shape, logits)?;
         let mut values = cache.take().map(|c| c.values).unwrap_or_default();
         let keys: Vec<String> = out.keys().filter(|k| k.starts_with("present.")).map(str::to_owned).collect();
         for k in keys {
@@ -289,26 +291,32 @@ impl Whisper {
         let encoded = self.encode(samples)?;
         let mut cache = None;
         let logits = self.step(&[self.tokenizer.sot], &encoded, &mut cache)?;
-        let best = self
-            .tokenizer
-            .languages
-            .iter()
-            .filter(|(code, _)| allowed.is_empty() || allowed.contains(&code.as_str()))
-            .max_by(|a, b| logits[a.1 as usize].total_cmp(&logits[b.1 as usize]))
-            .map(|(c, _)| c.clone());
-        best.ok_or_else(|| Error::Model("no language".into()))
+        pick_language(&self.tokenizer.languages, &logits, allowed)
+            .ok_or_else(|| Error::Model("no language".into()))
     }
 
     /// Decodes one stretch of voice (at most 30 s) greedily, without
-    /// timestamps: its text.
-    fn text_of(&mut self, samples: &[f32], lang: u32) -> Result<String, Error> {
+    /// timestamps: its text. Checks `keep_going` on every token step so
+    /// cancellation stops immediately instead of waiting for all 200 tokens.
+    fn text_of(
+        &mut self,
+        samples: &[f32],
+        lang: u32,
+        keep_going: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<String, Error> {
         let tk = &self.tokenizer;
         let prompt = vec![tk.sot, lang, tk.transcribe, tk.no_timestamps];
+        if !keep_going(0) {
+            return Err(Error::Stopped);
+        }
         let encoded = self.encode(samples)?;
         let mut cache = None;
         let mut tokens: Vec<u32> = Vec::new();
         let mut feed = prompt;
-        for _ in 0..MAX_TOKENS {
+        for step in 0..MAX_TOKENS {
+            if !keep_going(step) {
+                return Err(Error::Stopped);
+            }
             let logits = self.step(&feed, &encoded, &mut cache)?;
             let next = pick(&logits, self.tokenizer.eot);
             if next == self.tokenizer.eot {
@@ -337,12 +345,21 @@ impl Whisper {
     ) -> Result<Vec<Segment>, Error> {
         let lang = self.tokenizer.language(language).ok_or_else(|| Error::Model(format!("no language {language}")))?;
         let mut out: Vec<Segment> = Vec::new();
+        let total_spans = spans.len().max(1) as f32;
         for (i, &(a, b)) in spans.iter().enumerate() {
-            let (x, y) = ((a * RATE as f32) as usize, ((b * RATE as f32) as usize).min(samples.len()));
+            if !a.is_finite() || !b.is_finite() || b <= a {
+                continue;
+            }
+            let x = ((a.max(0.0) * RATE as f32) as usize).min(samples.len());
+            let y = ((b.max(0.0) * RATE as f32) as usize).min(samples.len());
             if y <= x {
                 continue;
             }
-            let text = self.text_of(&samples[x..y], lang)?;
+            let mut keep_going = |step: usize| {
+                let frac = (i as f32 + (step as f32 / MAX_TOKENS as f32).min(0.99)) / total_spans;
+                progress(frac)
+            };
+            let text = self.text_of(&samples[x..y], lang, &mut keep_going)?;
             for line in lines_of(&text) {
                 // Whisper's habit on music: subtitle credits and sign-offs.
                 if hallucinated(&line) {
@@ -353,12 +370,39 @@ impl Whisper {
                 }
                 out.push(Segment { start: a, end: b, text: line });
             }
-            if !progress((i + 1) as f32 / spans.len() as f32) {
+            if !progress((i + 1) as f32 / total_spans) {
                 return Err(Error::Stopped);
             }
         }
         Ok(out)
     }
+}
+
+/// Extracts the final position's vocabulary logits after validating tensor
+/// shape and length so malformed outputs cannot panic.
+fn last_logits(shape: &[i64], logits: &[f32]) -> Result<Vec<f32>, Error> {
+    let raw_vocab = *shape
+        .last()
+        .ok_or_else(|| Error::Model("decoder logits have empty shape".into()))?;
+    let vocab = usize::try_from(raw_vocab)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| Error::Model(format!("invalid decoder vocab size {raw_vocab}")))?;
+    let start = logits
+        .len()
+        .checked_sub(vocab)
+        .ok_or_else(|| Error::Model(format!("decoder logits shorter ({}) than vocab ({vocab})", logits.len())))?;
+    Ok(logits[start..].to_vec())
+}
+
+/// Picks the highest-scoring allowed language token whose id is within `logits`.
+fn pick_language(languages: &[(String, u32)], logits: &[f32], allowed: &[&str]) -> Option<String> {
+    languages
+        .iter()
+        .filter(|(code, _)| allowed.is_empty() || allowed.contains(&code.as_str()))
+        .filter_map(|(code, id)| logits.get(*id as usize).map(|score| (code, *score)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(code, _)| code.clone())
 }
 
 /// The sung stretches of a track from its voice's energy (one value a
@@ -595,6 +639,19 @@ mod tests {
         assert!(repeating(&[1, 2, 1, 2, 1, 2, 1, 2, 1, 2]));
         assert!(repeating(&[1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5]));
         assert!(!repeating(&[1, 2, 3, 4, 5, 6, 7, 8]));
+    }
+
+    #[test]
+    fn logits_and_language_selection_guard_against_out_of_bounds_shapes() {
+        assert!(last_logits(&[], &[1.0]).is_err());
+        assert!(last_logits(&[1, 0], &[1.0]).is_err());
+        assert!(last_logits(&[1, -4], &[1.0]).is_err());
+        assert!(last_logits(&[1, 10], &[1.0, 2.0]).is_err());
+        assert_eq!(last_logits(&[1, 2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap(), vec![4.0, 5.0, 6.0]);
+
+        let langs = vec![("en".to_owned(), 2u32), ("ja".to_owned(), 999u32)];
+        assert_eq!(pick_language(&langs, &[0.1, 0.2, 0.9], &[]).as_deref(), Some("en"));
+        assert_eq!(pick_language(&langs, &[0.1, 0.2, 0.9], &["ja"]), None);
     }
 }
 

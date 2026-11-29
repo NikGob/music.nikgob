@@ -185,6 +185,7 @@ pub(super) struct QueueMotion {
     pub frame: u64,
     pub current: Option<u64>,
     pub shuffle: bool,
+    pub next_was_empty: bool,
     /// The scroll offset and the view's height last frame.
     pub scroll: f32,
     pub view_h: f32,

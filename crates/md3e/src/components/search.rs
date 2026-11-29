@@ -47,10 +47,17 @@ fn header(
 ) -> HeaderOut {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
+    let glass = theme.glass.is_some();
+    let ink = if glass { crate::glass::label(&theme) } else { s.on_surface };
+    let ink_variant = if glass { crate::glass::label_variant(&theme) } else { s.on_surface_variant };
     let edit_id = id.with("edit");
 
+    // A compact pill (Liquid Glass's top bar) sets everything a size down.
+    let compact = rect.height() < 48.0;
+    let (edge, glyph, text_x, font) =
+        if compact { (20.0, 18.0, 38.0, TypeRole::BodyMedium) } else { (28.0, 24.0, 56.0, TypeRole::BodyLarge) };
     // Leading icon (a back arrow inside the expanded view).
-    let lead_c = pos2(rect.left() + 28.0, rect.center().y);
+    let lead_c = pos2(rect.left() + edge, rect.center().y);
     let mut back_clicked = false;
     if back {
         let r = ui.interact(
@@ -64,24 +71,24 @@ fn header(
             ui.painter(),
             Rect::from_center_size(lead_c, vec2(40.0, 40.0)),
             Radii::all(shape::FULL),
-            s.on_surface,
+            ink,
             l,
         );
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close search"));
     }
     let lead_icon = if back { Icon::ArrowBack } else { Icon::Search };
     lead_icon
-        .widget(false, s.on_surface, 24.0)
-        .paint_at(ui, Rect::from_center_size(lead_c, vec2(24.0, 24.0)));
+        .widget(false, if compact { ink_variant } else { ink }, glyph)
+        .paint_at(ui, Rect::from_center_size(lead_c, vec2(glyph, glyph)));
 
     // Input.
     // One row tall: TextEdit draws its hint at the top of the rect.
     let has_text = !text.is_empty();
-    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&TypeRole::BodyLarge.font_id()));
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font.font_id()));
     let text_rect = Rect::from_min_max(
-        pos2(rect.left() + 56.0, rect.center().y - row_h * 0.5),
+        pos2(rect.left() + text_x, rect.center().y - row_h * 0.5),
         pos2(
-            rect.right() - if has_text { 56.0 } else { 16.0 },
+            rect.right() - if has_text { text_x } else { 16.0 },
             rect.center().y + row_h * 0.5,
         ),
     );
@@ -91,11 +98,11 @@ fn header(
                 .id(edit_id)
                 .frame(Frame::NONE)
                 .margin(Margin::ZERO)
-                .font(TypeRole::BodyLarge.font_id())
-                .text_color(s.on_surface)
+                .font(font.font_id())
+                .text_color(ink)
                 .desired_width(text_rect.width())
                 .vertical_align(Align::Center)
-                .hint_text(RichText::new(placeholder).color(s.on_surface_variant))
+                .hint_text(RichText::new(placeholder).color(ink_variant))
                 .show(ui)
         })
         .inner
@@ -109,24 +116,25 @@ fn header(
     // Clear button.
     let mut clear_clicked = false;
     if has_text {
-        let c = pos2(rect.right() - 28.0, rect.center().y);
+        let c = pos2(rect.right() - edge, rect.center().y);
         let r = ui.interact(
-            Rect::from_center_size(c, vec2(48.0, 48.0)),
+            Rect::from_center_size(c, vec2(48.0, 48.0).min(vec2(rect.height(), rect.height()))),
             id.with("clear"),
             Sense::click(),
         );
         clear_clicked = r.clicked();
         let l = common::layer_opacity(ui.ctx(), id.with("clear"), &r, true);
+        let disc = if compact { 30.0 } else { 40.0 };
         paint::state_layer(
             ui.painter(),
-            Rect::from_center_size(c, vec2(40.0, 40.0)),
+            Rect::from_center_size(c, vec2(disc, disc)),
             Radii::all(shape::FULL),
-            s.on_surface_variant,
+            ink_variant,
             l,
         );
         Icon::Close
-            .widget(false, s.on_surface_variant, 24.0)
-            .paint_at(ui, Rect::from_center_size(c, vec2(24.0, 24.0)));
+            .widget(false, ink_variant, glyph)
+            .paint_at(ui, Rect::from_center_size(c, vec2(glyph, glyph)));
         r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Clear"));
     }
     HeaderOut {
@@ -155,6 +163,7 @@ pub struct SearchBar {
     id: Id,
     placeholder: String,
     width: Option<f32>,
+    height: f32,
     shortcut: bool,
     back: bool,
 }
@@ -165,6 +174,7 @@ impl SearchBar {
             id: Id::new(id_salt),
             placeholder: String::new(),
             width: None,
+            height: HEIGHT,
             shortcut: true,
             back: false,
         }
@@ -187,6 +197,13 @@ impl SearchBar {
         self
     }
 
+    /// Another height than Material's 56 dp (under 48: the compact pill,
+    /// smaller glyphs and text).
+    pub fn height(mut self, h: f32) -> Self {
+        self.height = h;
+        self
+    }
+
     /// Ctrl+K / Ctrl+F focus the bar (default on).
     pub fn shortcut(mut self, on: bool) -> Self {
         self.shortcut = on;
@@ -198,34 +215,58 @@ impl SearchBar {
         let theme = Theme::get(&ctx);
         let (s, motion) = (theme.scheme, theme.motion);
         let width = self.width.unwrap_or_else(|| ui.available_width());
-        let (rect, _) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::hover());
-        let bg = ui.interact(rect, self.id.with("bg"), Sense::click());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, self.height), Sense::hover());
+        let bg = ui.interact(rect, self.id.with("bg"), Sense::click_and_drag());
         let edit_id = self.id.with("edit");
         let focus = self.shortcut && shortcut_pressed(&ctx);
         if bg.clicked() {
             ctx.memory_mut(|m| m.request_focus(edit_id));
         }
         let radii = Radii::all(shape::FULL);
-        paint::container(
-            ui.painter(),
-            rect,
-            radii,
-            s.surface_container_high,
-            Stroke::NONE,
-        );
-        let layer = anim::fraction(
-            &ctx,
-            self.id.with("layer"),
-            if bg.contains_pointer() { 0.08 } else { 0.0 },
-            motion.fast_effects,
-        );
-        paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
-        let out = header(ui, rect, self.id, text, &self.placeholder, self.back, focus);
+        let glass = theme.glass.is_some();
+        if glass {
+            // A glass capsule floating over the content; the light
+            // gathers under the pointer instead of a state layer.
+            let touch = crate::glass::Touch::of(ui, self.id.with("glass"), &bg);
+            crate::glass::Glass::new(rect).touch(touch).paint(ui.painter());
+        } else {
+            paint::container(
+                ui.painter(),
+                rect,
+                radii,
+                s.surface_container_high,
+                Stroke::NONE,
+            );
+            let layer = anim::fraction(
+                &ctx,
+                self.id.with("layer"),
+                if bg.contains_pointer() { 0.08 } else { 0.0 },
+                motion.fast_effects,
+            );
+            paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
+        }
+        let out = if glass {
+            crate::glass::with_glass_scope(&ctx, || {
+                header(ui, rect, self.id, text, &self.placeholder, self.back, focus)
+            })
+        } else {
+            header(ui, rect, self.id, text, &self.placeholder, self.back, focus)
+        };
         let mut cleared = false;
         if out.clear_clicked {
             text.clear();
             cleared = true;
             out.edit.request_focus();
+        }
+        // Liquid Glass: a subtle focus rim glow around the crystal capsule.
+        if crate::glass::liquid(&ctx) && out.edit.has_focus() {
+            let rim = s.primary.gamma_multiply(if theme.dark { 0.55 } else { 0.45 });
+            ui.painter().rect_stroke(
+                rect,
+                rect.height() * 0.5,
+                egui::Stroke::new(1.5, rim),
+                egui::StrokeKind::Middle,
+            );
         }
         SearchBarOutput {
             focused: out.edit.has_focus(),
@@ -345,29 +386,41 @@ impl Search {
 
         let mut changed = false;
         let mut submitted = false;
+        let glass = theme.glass.is_some();
         if !showing_view {
             // Collapsed: an ordinary bar in the layout.
-            let bg = ui.interact(bar, id.with("bg"), Sense::click());
+            let bg = ui.interact(bar, id.with("bg"), Sense::click_and_drag());
             if bg.clicked() {
                 expanded = true;
             }
             let radii = Radii::all(shape::FULL);
-            paint::container(
-                ui.painter(),
-                bar,
-                radii,
-                s.surface_container_high,
-                Stroke::NONE,
-            );
-            let layer = anim::fraction(
-                &ctx,
-                id.with("layer"),
-                if bg.contains_pointer() { 0.08 } else { 0.0 },
-                motion.fast_effects,
-            );
-            paint::state_layer(ui.painter(), bar, radii, s.on_surface, layer);
+            if glass {
+                let touch = crate::glass::Touch::of(ui, id.with("glass"), &bg);
+                crate::glass::Glass::new(bar).touch(touch).paint(ui.painter());
+            } else {
+                paint::container(
+                    ui.painter(),
+                    bar,
+                    radii,
+                    s.surface_container_high,
+                    Stroke::NONE,
+                );
+                let layer = anim::fraction(
+                    &ctx,
+                    id.with("layer"),
+                    if bg.contains_pointer() { 0.08 } else { 0.0 },
+                    motion.fast_effects,
+                );
+                paint::state_layer(ui.painter(), bar, radii, s.on_surface, layer);
+            }
             let before = text.clone();
-            let out = header(ui, bar, id, text, &self.placeholder, false, false);
+            let out = if glass {
+                crate::glass::with_glass_scope(&ctx, || {
+                    header(ui, bar, id, text, &self.placeholder, false, false)
+                })
+            } else {
+                header(ui, bar, id, text, &self.placeholder, false, false)
+            };
             changed |= *text != before;
             if out.clear_clicked {
                 text.clear();
@@ -391,56 +444,75 @@ impl Search {
                 .interactable(true)
                 .show(&ctx, |ui| {
                     let (rect, _) = ui.allocate_exact_size(view_rect.size(), Sense::hover());
-                    let shadow = if ke > 0.05 {
-                        Elevation::Level3
+                    if glass {
+                        crate::glass::Glass::new(rect)
+                            .squircle(RADIUS)
+                            .large(true)
+                            .paint(ui.painter());
                     } else {
-                        Elevation::Level0
-                    };
-                    paint::shadow(ui.painter(), rect, radii, shadow);
-                    paint::container(
-                        ui.painter(),
-                        rect,
-                        radii,
-                        s.surface_container_high,
-                        Stroke::NONE,
-                    );
-                    // Swallow clicks on the container.
-                    ui.interact(rect, id.with("view-bg"), Sense::click());
-                    let header_rect = Rect::from_min_size(rect.min, vec2(width, HEIGHT));
-                    let before = text.clone();
-                    let out = header(
-                        ui,
-                        header_rect,
-                        id,
-                        text,
-                        &self.placeholder,
-                        ke > 0.5,
-                        focus,
-                    );
-                    changed |= *text != before;
-                    submitted |= out.submitted;
-                    if out.clear_clicked {
-                        text.clear();
-                        changed = true;
-                        out.edit.request_focus();
-                    }
-                    clicked_close = out.back_clicked;
-                    if ke > 0.01 {
-                        let body = Rect::from_min_max(
-                            pos2(rect.left(), rect.top() + HEIGHT),
-                            pos2(rect.right(), rect.bottom() - 8.0),
+                        let shadow = if ke > 0.05 {
+                            Elevation::Level3
+                        } else {
+                            Elevation::Level0
+                        };
+                        paint::shadow(ui.painter(), rect, radii, shadow);
+                        paint::container(
+                            ui.painter(),
+                            rect,
+                            radii,
+                            s.surface_container_high,
+                            Stroke::NONE,
                         );
-                        if body.height() > 8.0 {
-                            ui.painter().line_segment(
-                                [body.left_top(), body.right_top()],
-                                Stroke::new(1.0, common::fade(s.outline_variant, ke)),
-                            );
-                            let mut child = ui
-                                .new_child(UiBuilder::new().max_rect(body.shrink2(vec2(0.0, 1.0))));
-                            child.set_clip_rect(body.intersect(ui.clip_rect()));
-                            child.set_opacity(ke);
-                            results(&mut child);
+                    }
+                    // Swallow clicks and drags on the container.
+                    ui.interact(rect, id.with("view-bg"), Sense::click_and_drag());
+                    let header_rect = Rect::from_min_size(rect.min, vec2(width, HEIGHT));
+                    let run_inner = |ui: &mut Ui| {
+                        let before = text.clone();
+                        let out = header(
+                            ui,
+                            header_rect,
+                            id,
+                            text,
+                            &self.placeholder,
+                            ke > 0.5,
+                            focus,
+                        );
+                        changed |= *text != before;
+                        submitted |= out.submitted;
+                        if out.clear_clicked {
+                            text.clear();
+                            changed = true;
+                            out.edit.request_focus();
                         }
+                        clicked_close = out.back_clicked;
+                        if ke > 0.01 {
+                            let body = Rect::from_min_max(
+                                pos2(rect.left(), rect.top() + HEIGHT),
+                                pos2(rect.right(), rect.bottom() - 8.0),
+                            );
+                            if body.height() > 8.0 {
+                                let sep = crate::glass::surface::divider(&theme, true)
+                                    .map_or_else(
+                                        || Stroke::new(1.0, common::fade(s.outline_variant, ke)),
+                                        |st| Stroke::new(st.width, common::fade(st.color, ke)),
+                                    );
+                                ui.painter().line_segment(
+                                    [body.left_top(), body.right_top()],
+                                    sep,
+                                );
+                                let mut child = ui
+                                    .new_child(UiBuilder::new().max_rect(body.shrink2(vec2(0.0, 1.0))));
+                                child.set_clip_rect(body.intersect(ui.clip_rect()));
+                                child.set_opacity(ke);
+                                results(&mut child);
+                            }
+                        }
+                    };
+                    if glass {
+                        crate::glass::with_glass_scope(&ctx, || run_inner(ui));
+                    } else {
+                        run_inner(ui);
                     }
                 });
             let _ = area;

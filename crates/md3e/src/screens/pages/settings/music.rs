@@ -59,6 +59,13 @@ fn sound(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
         });
     });
     switch(ui, Id::Normalization, &mut p.normalization);
+    let norm = p.normalization;
+    child(ui, !norm, |ui| {
+        row(ui, Id::NormalizationMode, |ui| {
+            ui.add_enabled_ui(norm, |ui| rows::choice_menu(ui, Id::NormalizationMode, p));
+        });
+    });
+    volume_boost_row(ui, p);
     row(ui, Id::Equalizer, |ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
         ui.add(Switch::new(&mut p.eq_on).id_salt(("set-switch", Id::Equalizer)));
@@ -69,6 +76,50 @@ fn sound(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
     switch(ui, Id::TrackSpeed, &mut p.speed_enabled);
     let speed = p.speed_enabled;
     child(ui, !speed, |ui| switch(ui, Id::KeepTimbre, &mut p.keep_timbre));
+}
+
+/// «Усиление громкости»: raising past 100% requires explicit confirmation
+/// via a warning dialog; lowering applies immediately.
+fn volume_boost_row(ui: &mut Ui, p: &mut Prefs) {
+    let pending_id = egui::Id::new("set-volume-boost-pending");
+    let ctx = ui.ctx().clone();
+    let current = p.volume_boost;
+    row(ui, Id::VolumeBoost, |ui| {
+        let choices = Id::VolumeBoost.choices();
+        let chosen = Id::VolumeBoost.chosen(p);
+        let cur_label = choices.get(chosen).map_or("", |c| c.label);
+        let options: Vec<(String, bool)> = choices
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.label.to_owned(), i == chosen))
+            .collect();
+        if let Some(n) = rows::dropdown(ui, "set-volume-boost", cur_label, &options) {
+            let next = nikgob_view::VolumeBoost::ALL[n.min(nikgob_view::VolumeBoost::ALL.len() - 1)];
+            if next.percent() > current.percent() && next.percent() > 100 {
+                ctx.data_mut(|d| d.insert_temp(pending_id, next));
+            } else {
+                p.volume_boost = next;
+                ctx.data_mut(|d| d.remove_temp::<nikgob_view::VolumeBoost>(pending_id));
+            }
+        }
+    });
+    if let Some(target) = ctx.data(|d| d.get_temp::<nikgob_view::VolumeBoost>(pending_id)) {
+        let misc = i18n::settings::settings_misc();
+        let common = i18n::common();
+        let mut open = true;
+        let res = crate::components::Dialog::new("md3e-volume-boost-confirm", misc.volume_boost_warn_title)
+            .icon(crate::Icon::VolumeUp)
+            .supporting(misc.volume_boost_warn_body)
+            .action(common.cancel)
+            .action(misc.volume_boost_confirm)
+            .show(&ctx, &mut open);
+        if res.action == Some(1) {
+            p.volume_boost = target;
+            ctx.data_mut(|d| d.remove_temp::<nikgob_view::VolumeBoost>(pending_id));
+        } else if res.action == Some(0) || res.dismissed || !open {
+            ctx.data_mut(|d| d.remove_temp::<nikgob_view::VolumeBoost>(pending_id));
+        }
+    }
 }
 
 

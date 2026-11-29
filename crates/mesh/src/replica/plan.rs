@@ -207,9 +207,9 @@ fn ground(lib: &Library, a: &Assigned, peers: &[String], dirs: &Dirs) -> nikgob_
 /// that were not asked about yet (`known`), in its order, at most
 /// [`SIZE_ASKS`]; a track held (or whose file here waits to be read) is
 /// not asked about.
-fn sizes_to_ask(g: &Ground, known: &HashMap<String, Option<u64>>) -> Vec<Offer> {
+fn sizes_to_ask(g: &Ground, known: &HashMap<String, Option<u64>>, opus_only: bool) -> Vec<Offer> {
     let Keep::Ordered { order, .. } = &g.keep else { return Vec::new() };
-    let best = best_offers(&g.offers);
+    let best = best_offers_for(&g.offers, opus_only);
     let none: Vec<HeldFile> = Vec::new();
     let mut seen = HashSet::new();
     order
@@ -217,7 +217,7 @@ fn sizes_to_ask(g: &Ground, known: &HashMap<String, Option<u64>>) -> Vec<Offer> 
         .filter(|t| seen.insert(**t) && !g.pending.contains_key(t))
         .filter_map(|t| best.get(t))
         .filter(|o| o.size == 0 && !known.contains_key(&o.file_hash))
-        .filter(|o| !held_satisfies(o, g.held.get(&o.track_id).unwrap_or(&none)))
+        .filter(|o| !held_satisfies_for(o, g.held.get(&o.track_id).unwrap_or(&none), opus_only))
         .take(SIZE_ASKS)
         .cloned()
         .collect()
@@ -311,6 +311,10 @@ pub(super) fn masters_bytes(masters: &[(String, u64)], verified: &HashSet<String
 /// `held` its checked files, a better quality satisfying as
 /// [`plan_tracks`] has it. None: «Избранное»'s cap is another measure.
 pub(super) fn songs_progress(keep: &Keep, offers: &[Offer], held: &HashMap<TrackId, Vec<HeldFile>>) -> Option<(u64, u64)> {
+    songs_progress_for(keep, offers, held, false)
+}
+
+pub(super) fn songs_progress_for(keep: &Keep, offers: &[Offer], held: &HashMap<TrackId, Vec<HeldFile>>, opus_only: bool) -> Option<(u64, u64)> {
     if !matches!(keep, Keep::All) {
         return None;
     }
@@ -324,10 +328,10 @@ pub(super) fn songs_progress(keep: &Keep, offers: &[Offer], held: &HashMap<Track
     let none: Vec<HeldFile> = Vec::new();
     let mut done = 0u64;
     let mut goal = 0u64;
-    for best in best_offers(offers).into_values() {
+    for best in best_offers_for(offers, opus_only).into_values() {
         let size = sizes.get(&(best.track_id, best.file_hash.as_str())).copied().unwrap_or(best.size);
         goal = goal.saturating_add(size);
-        if held_satisfies(&best, held.get(&best.track_id).unwrap_or(&none)) {
+        if held_satisfies_for(&best, held.get(&best.track_id).unwrap_or(&none), opus_only) {
             done = done.saturating_add(size);
         }
     }
@@ -404,7 +408,8 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
             // asked in vain is asked again once all the others were); one
             // still not known is never taken as free.
             learn(&mut g.offers, &st.sizes);
-            let ask = sizes_to_ask(&g, &st.sizes);
+            let opus_only = dirs.opus_only;
+            let ask = sizes_to_ask(&g, &st.sizes, opus_only);
             if ask.is_empty() {
                 st.sizes.retain(|_, n| n.is_some());
             }
@@ -420,8 +425,8 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
             // What the plan gives this device and what of it it holds, as
             // its own disk tells (the cards' numbers).
             match tokio::task::spawn_blocking(move || {
-                let seen = songs_progress(&g.keep, &g.offers, &g.held);
-                (plan_tracks(&g.keep, g.offers, &g.held, &g.pending), seen)
+                let seen = songs_progress_for(&g.keep, &g.offers, &g.held, opus_only);
+                (plan_tracks_for(&g.keep, g.offers, &g.held, &g.pending, opus_only), seen)
             })
             .await
             {
@@ -437,9 +442,9 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
     let mut jobs: Vec<Job> = songs.into_iter().map(Job::Track).collect();
     // The masters' part of the numbers, once every device the plan pulls
     // from said what it has (None while one has not: the numbers stay as
-    // they were).
+    // they were). Never pull lossless masters when Opus-only mode is enabled.
     let mut masters_seen = Some((0u64, 0u64));
-    if a.profile == MeshProfile::Full {
+    if a.profile == MeshProfile::Full && !dirs.opus_only {
         for peer in peers {
             let fresh = st.masters.get(peer).is_some_and(|(at, _)| at.elapsed() < MASTERS_AGAIN);
             if fresh {
@@ -488,6 +493,7 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
     st.queue = jobs.into();
     st.planned_at = Some(Instant::now());
     st.plan_for = Some(a.clone());
+    st.plan_opus_only = dirs.opus_only;
     if let (Some((done, goal)), Some((masters_done, masters_goal))) = (songs_seen, masters_seen) {
         st.copy = Some(MeshCopy {
             done: done.saturating_add(masters_done),

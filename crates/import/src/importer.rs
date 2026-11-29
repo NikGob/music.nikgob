@@ -34,7 +34,7 @@ use crate::decide::{Decision, ImportTargets, Incoming, decide, find_existing, st
 use crate::encode::{EncodeOptions, Encoder, RopusEncoder};
 use crate::error::{ImportError, Result};
 use crate::events::{ConfirmItem, ImportEvent, ItemId, JobId, Stage};
-use crate::folder::{Anchor, Member, album_group_dir, plan};
+use crate::folder::{Anchor, Member, album_group_dir_within, plan};
 use crate::fsutil;
 use crate::identity::{
     Identity, Lookup, apply_candidate, evidence, identity_from_tags, identity_of_track,
@@ -167,6 +167,8 @@ struct Analyzed {
     job_started: i64,
     /// A track cut out of a single-file rip: the image is its master.
     cue: Option<Arc<Segment>>,
+    /// Integrated loudness of the folder's album when imported as a batch.
+    album_loudness_lufs: Option<f64>,
 }
 
 impl Analyzed {
@@ -397,10 +399,19 @@ impl Importer {
 
     async fn run_job(self, ctx: Ctx, paths: Vec<PathBuf>, origin: SourceOrigin) {
         lock(&self.inner.journal).insert(ctx.job.0, Vec::new());
+        let scan_roots = paths.clone();
+        let managed = vec![
+            self.inner.cfg.library_dir.clone(),
+            self.inner.cfg.inbox_dir.clone(),
+            self.inner.cfg.downloads_dir.clone(),
+            self.inner.cfg.trash_dir.clone(),
+            self.inner.cfg.masters_dir(),
+            self.inner.cfg.work_dir(),
+        ];
         // Single-file rips with a cue sheet are cut into their tracks
         // folder by folder below; the rest imports as it is.
         let scanned = tokio::task::spawn_blocking(move || {
-            let found = fsutil::scan_import(&paths);
+            let found = fsutil::scan_import_excluding(&paths, &managed);
             let mut given = found.audio;
             given.extend(found.images);
             (cue_import::plan(given, &found.cues), found.torrents)
@@ -444,10 +455,10 @@ impl Importer {
         // one album, agree on a single release, then import them.
         let mut folders: BTreeMap<PathBuf, (Vec<PathBuf>, Vec<Image>)> = BTreeMap::new();
         for path in files {
-            folders.entry(album_group_dir(&path)).or_default().0.push(path);
+            folders.entry(album_group_dir_within(&path, &scan_roots)).or_default().0.push(path);
         }
         for image in images {
-            folders.entry(album_group_dir(&image.path)).or_default().1.push(image);
+            folders.entry(album_group_dir_within(&image.path, &scan_roots)).or_default().1.push(image);
         }
         let (mut imported, mut duplicates, mut failed, mut pending, mut left_out) = (0, 0, 0, 0, 0);
         let mut cut_no = 0usize;
@@ -513,7 +524,7 @@ impl Importer {
             }
             // Task completion order is arbitrary; the folder's vote must not be.
             read.sort_by(|a, b| a.analyzed.path.cmp(&b.analyzed.path));
-            let (ready, done, settled) = self.identify_folder(&ctx, &dir, read, reference.as_ref()).await;
+            let (mut ready, done, settled) = self.identify_folder(&ctx, &dir, read, reference.as_ref()).await;
             outcomes.extend(done);
             let members: Vec<_> = ready
                 .iter()
@@ -526,6 +537,43 @@ impl Importer {
             // no vote.
             let anchor = if settled { None } else { plan(&members).map(Arc::new) };
             drop(members);
+            // Compute integrated album loudness for tracks belonging to the same release.
+            if ready.len() >= 2 {
+                let mut by_album: HashMap<String, Vec<usize>> = HashMap::new();
+                for (idx, r) in ready.iter().enumerate() {
+                    let key = if anchor.as_deref().is_some_and(|a| a.fits(&r.identity, &r.base)) {
+                        "anchor".to_owned()
+                    } else if let Some(mbid) = r.identity.release_mbid.as_deref() {
+                        format!("mbid:{mbid}")
+                    } else if let Some(alb) = r.identity.album.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let aa = r.identity.album_artist.as_deref().unwrap_or(&r.identity.artist_line);
+                        format!("alb:{}:{}", aa.to_lowercase(), alb.to_lowercase())
+                    } else {
+                        continue;
+                    };
+                    by_album.entry(key).or_default().push(idx);
+                }
+                for indices in by_album.into_values() {
+                    if indices.len() < 2 {
+                        continue;
+                    }
+                    let samples: Vec<(f64, f64)> = indices
+                        .iter()
+                        .filter_map(|&i| {
+                            let r = &ready[i];
+                            let lufs = r.analyzed.audio.loudness_lufs?;
+                            let dur = r.analyzed.info.duration.as_secs_f64();
+                            let dur = if dur > 0.0 { dur } else { r.analyzed.audio.duration().as_secs_f64() };
+                            Some((dur.max(1.0), lufs))
+                        })
+                        .collect();
+                    if let Some(alb_lufs) = crate::analysis::album_loudness_lufs(&samples) {
+                        for i in indices {
+                            ready[i].analyzed.album_loudness_lufs = Some(alb_lufs);
+                        }
+                    }
+                }
+            }
             let mut set = tokio::task::JoinSet::new();
             for r in ready {
                 let Ok(permit) = self.inner.permits.clone().acquire_owned().await else {

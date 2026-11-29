@@ -21,6 +21,9 @@ pub struct ImportConfig {
     pub masters_dir: PathBuf,
     /// Opus VBR target for lossless inputs. Default 160.
     pub opus_bitrate_kbps: u32,
+    /// When true (phone Opus-only mode), lossless inputs are always encoded to
+    /// Opus and lossless masters are never saved into `masters_dir`.
+    pub skip_masters: bool,
     /// Run the spectrum check on lossless inputs.
     pub check_fake_lossless: bool,
     /// Longest edge of `cover.jpg` and of the embedded cover. Default 1200.
@@ -61,6 +64,7 @@ impl ImportConfig {
             trash_dir: trash_dir.into(),
             masters_dir: PathBuf::new(),
             opus_bitrate_kbps: 160,
+            skip_masters: false,
             check_fake_lossless: true,
             cover_max_edge: 1200,
             convert_fake_lossless: false,

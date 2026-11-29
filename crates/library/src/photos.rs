@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use nikgob_core::model::{ArtistId, UnixMs};
+use nikgob_core::model::{ArtistId, ReleaseId, UnixMs};
 use rusqlite::{OptionalExtension, params};
 
 use crate::db::Library;
@@ -16,6 +16,10 @@ const UNVERIFIED: &str = "unverified";
 /// `artist_photo.source` of a lookup the source could not answer for now
 /// (a 404, out of time): asked again after [`later_wait`].
 const LATER: &str = "later";
+/// `artist_photo.source` of a miss recorded after trying all known aliases
+/// and Latin names of the artist (distinguished from legacy primary-name
+/// `'deezer'` misses so those retry once aliases are known).
+const MISS_WITH_ALIASES: &str = "deezer+alias";
 const DAY_MS: UnixMs = 86_400_000;
 
 /// How long a lookup recorded [`LATER`] `tries` times in a row waits: a
@@ -74,9 +78,60 @@ impl Library {
             Ok(match row {
                 None => true,
                 Some((open, at, source, tries)) => {
-                    open && (at < retry_before
+                    if !open {
+                        false
+                    } else if at < retry_before
                         || (source == UNVERIFIED && at < unverified_before)
-                        || (source == LATER && at < now_ms() - later_wait(tries)))
+                        || (source == LATER && at < now_ms() - later_wait(tries))
+                    {
+                        true
+                    } else {
+                        let id = artist.to_string();
+                        // Retry cached misses once a newer verified Latin name or Wikidata
+                        // identity arrives, or when a legacy `'deezer'` miss has untried
+                        // alias / sort-name candidates.
+                        let newer_identity: bool = c.query_row(
+                            "SELECT EXISTS(
+                                SELECT 1 FROM artist_latin l
+                                 WHERE l.artist_id = ?1 AND l.character = 0
+                                   AND ((l.name IS NOT NULL AND trim(l.name) != '' AND l.source != 'romaji')
+                                        OR l.wikidata IS NOT NULL)
+                                   AND max(l.identified_at, l.fetched_at) > ?2
+                             )",
+                            params![&id, at],
+                            |r| r.get(0),
+                        )?;
+                        if newer_identity {
+                            true
+                        } else if source == "deezer" {
+                            c.query_row(
+                                "SELECT EXISTS(
+                                    SELECT 1 FROM artist a
+                                     WHERE a.id = ?1
+                                       AND (
+                                           EXISTS (
+                                               SELECT 1 FROM artist_latin l
+                                                WHERE l.artist_id = a.id AND l.character = 0
+                                                  AND l.name IS NOT NULL AND trim(l.name) != '' AND l.source != 'romaji'
+                                                  AND lower(trim(l.name)) != lower(trim(a.name))
+                                           )
+                                           OR EXISTS (
+                                               SELECT 1 FROM artist_alias al
+                                                WHERE al.artist_id = a.id AND al.source != 'reading'
+                                                  AND trim(al.name) != ''
+                                                  AND lower(trim(al.name)) != lower(trim(a.name))
+                                           )
+                                           OR (coalesce(trim(a.sort_name), '') != ''
+                                               AND lower(trim(a.sort_name)) != lower(trim(a.name)))
+                                       )
+                                 )",
+                                [&id],
+                                |r| r.get(0),
+                            )?
+                        } else {
+                            false
+                        }
+                    }
                 }
             })
         })
@@ -91,6 +146,45 @@ impl Library {
                 Ok((get_id::<ArtistId>(r, 0)?, r.get::<_, String>(1)?))
             })?;
             Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })
+    }
+
+    /// Fallback release cover (`(release_id, cover_ref)`) for artists that have
+    /// no dedicated portrait photo yet, preferring releases credited directly
+    /// to the artist (newest first) and then releases containing their tracks.
+    pub fn artist_fallback_covers(&self) -> Result<HashMap<ArtistId, (ReleaseId, String)>> {
+        self.read(|c| {
+            let mut map: HashMap<ArtistId, (ReleaseId, String)> = HashMap::new();
+            let mut stmt = c.prepare_cached(
+                "SELECT ra.artist_id, r.id, r.cover_ref
+                 FROM release_artist ra
+                 JOIN release r ON r.id = ra.release_id
+                 WHERE r.cover_ref IS NOT NULL AND r.cover_ref != ''
+                 ORDER BY r.added_at DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((get_id::<ArtistId>(r, 0)?, get_id::<ReleaseId>(r, 1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (aid, rid, cover) = row?;
+                map.entry(aid).or_insert((rid, cover));
+            }
+            let mut stmt2 = c.prepare_cached(
+                "SELECT ta.artist_id, r.id, r.cover_ref
+                 FROM track_artist ta
+                 JOIN track t ON t.id = ta.track_id
+                 JOIN release r ON r.id = t.release_id
+                 WHERE r.cover_ref IS NOT NULL AND r.cover_ref != ''
+                 ORDER BY r.added_at DESC",
+            )?;
+            let rows2 = stmt2.query_map([], |r| {
+                Ok((get_id::<ArtistId>(r, 0)?, get_id::<ReleaseId>(r, 1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows2 {
+                let (aid, rid, cover) = row?;
+                map.entry(aid).or_insert((rid, cover));
+            }
+            Ok(map)
         })
     }
 
@@ -109,6 +203,13 @@ impl Library {
     /// A photo the user locked is never touched (see [`Library::set_custom_artist_photo`]).
     pub fn set_artist_photo(&self, artist: ArtistId, path: Option<&str>) -> Result<()> {
         self.set_artist_photo_from(artist, path, "deezer")
+    }
+
+    /// Records "looked up with all known aliases and Latin names, none found".
+    /// Prevents legacy alias-recovery retries from looping until a newer
+    /// identity arrives or the normal retry period expires.
+    pub fn set_artist_photo_miss(&self, artist: ArtistId) -> Result<()> {
+        self.set_artist_photo_from(artist, None, MISS_WITH_ALIASES)
     }
 
     /// [`Library::set_artist_photo`] of a photo from `source` (`deezer`,
@@ -270,7 +371,30 @@ impl Library {
                     AND (p.artist_id IS NULL
                          OR (p.path IS NULL AND p.photo_locked = 0
                              AND (p.fetched_at < ?1 OR (p.source = ?4 AND p.fetched_at < ?3)
-                                  OR (p.source = ?5 AND p.fetched_at < ?6 - (?7 << min(max(p.tries - 1, 0), 4))))))
+                                  OR (p.source = ?5 AND p.fetched_at < ?6 - (?7 << min(max(p.tries - 1, 0), 4)))
+                                  OR EXISTS (
+                                      SELECT 1 FROM artist_latin l
+                                       WHERE l.artist_id = a.id AND l.character = 0
+                                         AND ((l.name IS NOT NULL AND trim(l.name) != '' AND l.source != 'romaji')
+                                              OR l.wikidata IS NOT NULL)
+                                         AND max(l.identified_at, l.fetched_at) > p.fetched_at
+                                  )
+                                  OR (p.source = 'deezer' AND (
+                                      EXISTS (
+                                          SELECT 1 FROM artist_latin l
+                                           WHERE l.artist_id = a.id AND l.character = 0
+                                             AND l.name IS NOT NULL AND trim(l.name) != '' AND l.source != 'romaji'
+                                             AND lower(trim(l.name)) != lower(trim(a.name))
+                                      )
+                                      OR EXISTS (
+                                          SELECT 1 FROM artist_alias al
+                                           WHERE al.artist_id = a.id AND al.source != 'reading'
+                                             AND trim(al.name) != ''
+                                             AND lower(trim(al.name)) != lower(trim(a.name))
+                                      )
+                                      OR (coalesce(trim(a.sort_name), '') != ''
+                                          AND lower(trim(a.sort_name)) != lower(trim(a.name)))
+                                  )))))
                   ORDER BY p.fetched_at IS NOT NULL,
                            NOT EXISTS (SELECT 1 FROM track_artist ta JOIN track t ON t.id = ta.track_id
                                         WHERE ta.artist_id = a.id AND t.has_local = 1),
@@ -585,5 +709,98 @@ mod tests {
         .unwrap();
         assert_eq!(lib.artists_needing_photo(retry, now_ms() - 1000, 10).unwrap().len(), 1);
         assert!(lib.artist_photo_due(a.id, retry, now_ms() - 1000).unwrap());
+    }
+
+    #[test]
+    fn cached_miss_retries_when_latin_name_or_alias_becomes_available() {
+        let lib = Library::open_in_memory().unwrap();
+        let saso = artist_with_file(&lib, "佐宗綾子", true);
+        let eguchi = artist_with_file(&lib, "江口孝宏", true);
+        let kana_only = artist_with_file(&lib, "ふじさわ", true);
+        let retry = now_ms() - 14 * DAY_MS;
+        let session = now_ms() - 1000;
+
+        // Record legacy misses (source = 'deezer') before aliases/Latin names exist.
+        for a in [&saso, &eguchi, &kana_only] {
+            lib.set_artist_photo(a.id, None).unwrap();
+            assert!(!lib.artist_photo_due(a.id, retry, session).unwrap());
+        }
+        assert!(lib.artists_needing_photo(retry, session, 10).unwrap().is_empty());
+
+        // A romaji guess alone does not invalidate a cached miss.
+        lib.set_artist_latin(
+            kana_only.id,
+            &crate::LatinFound {
+                name: Some("Fujisawa".into()),
+                source: crate::ROMAJI.into(),
+                complete: true,
+                ..crate::LatinFound::default()
+            },
+        )
+        .unwrap();
+        assert!(!lib.artist_photo_due(kana_only.id, retry, session).unwrap());
+
+        // A verified Latin name on a legacy miss makes the artist due again.
+        lib.set_artist_latin(
+            saso.id,
+            &crate::LatinFound {
+                name: Some("Ayako Saso".into()),
+                source: "musicbrainz".into(),
+                complete: true,
+                ..crate::LatinFound::default()
+            },
+        )
+        .unwrap();
+        // A merged/known alias on a legacy miss also makes the artist due again.
+        lib.write(|tx| crate::aliases::add_alias(tx, &eguchi.id.to_string(), "Takahiro Eguchi", "merged"))
+            .unwrap();
+
+        assert!(lib.artist_photo_due(saso.id, retry, session).unwrap());
+        assert!(lib.artist_photo_due(eguchi.id, retry, session).unwrap());
+        let queued: Vec<ArtistId> = lib
+            .artists_needing_photo(retry, session, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert!(queued.contains(&saso.id));
+        assert!(queued.contains(&eguchi.id));
+        assert!(!queued.contains(&kana_only.id));
+
+        // Recording a full alias-aware miss stops immediate retries (no retry loop).
+        lib.set_artist_photo_miss(saso.id).unwrap();
+        lib.set_artist_photo_miss(eguchi.id).unwrap();
+        assert!(!lib.artist_photo_due(saso.id, retry, session).unwrap());
+        assert!(!lib.artist_photo_due(eguchi.id, retry, session).unwrap());
+        assert!(lib.artists_needing_photo(retry, session, 10).unwrap().is_empty());
+
+        // When a newer verified Latin name arrives after a full miss, retry once.
+        let earlier = now_ms() - 60_000;
+        lib.write(|tx| {
+            tx.execute(
+                "UPDATE artist_photo SET fetched_at = ?1 WHERE artist_id = ?2",
+                params![earlier, eguchi.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        lib.set_artist_latin(
+            eguchi.id,
+            &crate::LatinFound {
+                name: Some("Takahiro Eguchi".into()),
+                source: "musicbrainz".into(),
+                complete: true,
+                ..crate::LatinFound::default()
+            },
+        )
+        .unwrap();
+        assert!(lib.artist_photo_due(eguchi.id, retry, session).unwrap());
+        let queued: Vec<ArtistId> = lib
+            .artists_needing_photo(retry, session, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(queued, vec![eguchi.id]);
     }
 }

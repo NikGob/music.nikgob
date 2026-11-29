@@ -702,6 +702,9 @@ impl Worker {
     /// `current` (the track that started); what was looked at in this run
     /// is not looked at again.
     pub(crate) fn kick_better_covers(&mut self, current: Option<TrackId>) {
+        if self.effective_offline() {
+            return;
+        }
         let Some(meta) = self.import.as_ref().filter(|s| s.config().fetch_cover_online).and_then(|s| s.metadata()) else {
             return;
         };
@@ -780,6 +783,7 @@ impl Worker {
     pub(crate) fn better_covers_found(&mut self) {
         self.reload_after_import();
         self.publish_now_playing();
+        self.discord_update();
     }
 }
 

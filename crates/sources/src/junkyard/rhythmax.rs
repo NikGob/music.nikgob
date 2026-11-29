@@ -21,11 +21,9 @@ use nikgob_core::indexer::BoxFuture;
 use nikgob_core::model::Codec;
 use nikgob_core::source::{Fetched, Format, Offer, OfferScope, Progress, SourceError, SourceKey, Want, WantScope};
 use serde::Deserialize;
-use tokio::io::AsyncWriteExt as _;
 
-use crate::http::{
-    BOT_CHECK, PAGE_TIMEOUT, Pace, Reply, client, is_bot_check, is_daily_limit, safe_name, unreachable, until_utc_midnight,
-};
+use crate::dash::{Plan, classify, read_bytes, write_flac};
+use crate::http::{PAGE_TIMEOUT, Pace, Reply, client, safe_name, unreachable};
 use crate::instances::Instances;
 use crate::text::catalogue_queries;
 
@@ -36,17 +34,16 @@ use super::{Backend, DEFAULT_RHYTHMAX};
 const CATALOGUE_TOKEN: &str = "https://auth.odskyler.workers.dev/token";
 /// Tidal's own catalogue, as the web app asks it.
 const CATALOGUE: &str = "https://api.tidal.com/v1";
-/// The quality asked of the manifest: CD FLAC. A hi-res item is asked at
-/// this tier too, so the answer is always a FLAC manifest.
-const QUALITY: &str = "LOSSLESS";
+/// The quality asked of the manifest: up to 24-bit Hi-Res FLAC. Tidal's
+/// adaptive MPD lists every available tier; [`Plan::of`] picks the best
+/// FLAC representation (24-bit hi-res when the track has one, CD FLAC
+/// otherwise).
+const QUALITY: &str = "HI_RES_LOSSLESS";
 /// A token is fetched again this long before it expires.
 const TOKEN_SLACK: Duration = Duration::from_secs(30);
 /// A token is never trusted for longer than this, whatever it says: an
 /// `expires_in` of `u64::MAX` is not a date.
 const LONGEST_TOKEN: Duration = Duration::from_secs(24 * 3600);
-/// A track's manifest is a few hundred segments; a timeline that names
-/// more than this is not one.
-const MOST_SEGMENTS: u64 = 10_000;
 /// The base is probed at most this often.
 const HEALTH_EVERY: Duration = Duration::from_secs(30 * 60);
 /// One request to one site per this.
@@ -100,9 +97,17 @@ struct Item {
     #[serde(default)]
     audio_quality: Option<String>,
     #[serde(default)]
+    media_metadata: Option<MediaMetadata>,
+    #[serde(default)]
     artist: Option<Named>,
     #[serde(default)]
     album: Option<Album>,
+}
+
+#[derive(Deserialize, Default)]
+struct MediaMetadata {
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -317,15 +322,30 @@ impl Backend for Rhythmax {
     }
 }
 
+fn has_tag(item: &Item, tag: &str) -> bool {
+    item.media_metadata.as_ref().is_some_and(|m| m.tags.iter().any(|t| t == tag))
+}
+
 /// The offer of one catalogue item, `None` for one that has no lossless
-/// version (the manifest would give an AAC file, not a FLAC).
+/// version (the manifest would give only AAC, not a FLAC).
 fn offer_of(item: &Item) -> Option<Offer> {
-    if !matches!(item.audio_quality.as_deref(), Some("LOSSLESS" | "HI_RES_LOSSLESS")) {
+    let hi_res = item.audio_quality.as_deref() == Some("HI_RES_LOSSLESS")
+        || has_tag(item, "HIRES_LOSSLESS")
+        || has_tag(item, "HI_RES_LOSSLESS");
+    let lossless = hi_res || item.audio_quality.as_deref() == Some("LOSSLESS") || has_tag(item, "LOSSLESS");
+    if !lossless {
         return None;
     }
     let id = id_text(&item.id)?;
     let title = with_version(&item.title, item.version.as_deref());
     let artist = item.artist.as_ref().map(|a| a.name.clone()).filter(|n| !n.is_empty());
+    let format = if hi_res {
+        // Tidal's catalogue flags hi-res without naming the sample rate
+        // (44.1–192 kHz); 24-bit ranks it as hi-res without guessing a rate.
+        Format { bit_depth: Some(24), sample_rate: None, ..Format::new(Codec::Flac) }
+    } else {
+        Format { bit_depth: Some(16), sample_rate: Some(44_100), ..Format::new(Codec::Flac) }
+    };
     Some(Offer {
         source: SourceKey::Junkyard,
         provider: "Rhythmax".into(),
@@ -337,7 +357,7 @@ fn offer_of(item: &Item) -> Option<Offer> {
         duration_ms: item.duration.map(|d| d * 1000),
         isrc: item.isrc.clone(),
         scope: OfferScope::Track,
-        format: Some(Format { bit_depth: Some(16), sample_rate: Some(44_100), ..Format::new(Codec::Flac) }),
+        format: Some(format),
         size_bytes: None,
         seeders: None,
         info_url: None,
@@ -384,207 +404,6 @@ fn manifest_uri(body: &str) -> Result<String, SourceError> {
         .ok_or(SourceError::NothingToFetch)
 }
 
-/// What the MPD says to fetch.
-struct Plan {
-    init: String,
-    /// The media template, with `$Number$` in it.
-    media: String,
-    start: u64,
-    count: u64,
-    /// The file's size as the MPD estimates it (bandwidth × duration).
-    total: Option<u64>,
-}
-
-impl Plan {
-    fn of(mpd: &[u8]) -> Result<Self, SourceError> {
-        let text = std::str::from_utf8(mpd).map_err(|e| SourceError::Parse(format!("the MPD: {e}")))?;
-        let init = attr(text, "initialization").ok_or_else(|| SourceError::Parse("an MPD without an initialization".into()))?;
-        let media = attr(text, "media").ok_or_else(|| SourceError::Parse("an MPD without media segments".into()))?;
-        let start: u64 = attr(text, "startNumber").and_then(|v| v.parse().ok()).unwrap_or(1);
-        let timeline = between(text, "<SegmentTimeline>", "</SegmentTimeline>")
-            .ok_or_else(|| SourceError::Parse("an MPD without a segment timeline".into()))?;
-        let count = segments(timeline)?;
-        if count == 0 {
-            return Err(SourceError::Parse("an MPD with no segment".into()));
-        }
-        if start.checked_add(count).is_none() {
-            return Err(SourceError::Parse("a segment numbering that does not fit".into()));
-        }
-        let total = attr(text, "bandwidth")
-            .and_then(|v| v.parse::<u64>().ok())
-            .zip(duration_secs(text))
-            .map(|(bandwidth, secs)| (bandwidth as f64 * secs / 8.0) as u64);
-        Ok(Self { init: unescape(init), media: unescape(media), start, count, total })
-    }
-
-    /// The URL of the `n`th segment (from 0).
-    fn segment(&self, n: u64) -> String {
-        self.media.replace("$Number$", &self.start.saturating_add(n).to_string())
-    }
-}
-
-/// The value of the attribute `name` in `text`: `name="…"` after the
-/// whitespace that separates it from the tag or the attribute before it, so
-/// an attribute that merely ends in the same letters is not it.
-fn attr<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let at = text.find(&format!(" {name}=\""))? + name.len() + 3;
-    let end = text[at..].find('"')?;
-    Some(&text[at..at + end])
-}
-
-/// What sits between `open` and the next `close`.
-fn between<'a>(text: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let at = text.find(open)? + open.len();
-    let end = text[at..].find(close)?;
-    Some(&text[at..at + end])
-}
-
-/// How many segments a `SegmentTimeline` names: each `<S>` is one, plus its
-/// `r` repeats. A repeat that is not a number, or a timeline longer than
-/// [`MOST_SEGMENTS`], is a shape this does not read.
-fn segments(timeline: &str) -> Result<u64, SourceError> {
-    let mut count = 0u64;
-    let mut rest = timeline;
-    while let Some(at) = rest.find("<S ") {
-        let Some(end) = rest[at..].find('>') else { break };
-        let tag = &rest[at..at + end];
-        let repeats = match attr(tag, "r") {
-            Some(v) => v.parse::<u64>().map_err(|_| SourceError::Parse(format!("a segment repeat: {v}")))?,
-            None => 0,
-        };
-        let one = repeats.checked_add(1).ok_or_else(|| SourceError::Parse("a segment repeat: too many".into()))?;
-        count = count
-            .checked_add(one)
-            .filter(|n| *n <= MOST_SEGMENTS)
-            .ok_or_else(|| SourceError::Parse("a timeline of too many segments".into()))?;
-        rest = &rest[at + end..];
-    }
-    Ok(count)
-}
-
-/// `PT2M41.25S` → 161.25 seconds.
-fn duration_secs(text: &str) -> Option<f64> {
-    let rest = attr(text, "mediaPresentationDuration")?.strip_prefix("PT")?;
-    let mut total = 0.0;
-    let mut number = String::new();
-    for c in rest.chars() {
-        match c {
-            '0'..='9' | '.' => number.push(c),
-            'H' => {
-                total += number.parse::<f64>().ok()? * 3600.0;
-                number.clear();
-            }
-            'M' => {
-                total += number.parse::<f64>().ok()? * 60.0;
-                number.clear();
-            }
-            'S' => {
-                total += number.parse::<f64>().ok()?;
-                number.clear();
-            }
-            _ => return None,
-        }
-    }
-    Some(total)
-}
-
-/// The XML escapes an attribute value carries.
-fn unescape(s: &str) -> String {
-    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'")
-}
-
-/// The payload of the first box of `kind` in `data` (a list of boxes).
-fn box_of<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
-    let mut at = 0usize;
-    while at + 8 <= data.len() {
-        let size = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]) as usize;
-        let name = &data[at + 4..at + 8];
-        let (header, size) = match size {
-            0 => (8, data.len() - at),
-            1 => {
-                let large = u64::from_be_bytes(data.get(at + 8..at + 16)?.try_into().ok()?);
-                (16, usize::try_from(large).ok()?)
-            }
-            n => (8, n),
-        };
-        // A size the file cannot hold is not a box: a largesize of
-        // `u64::MAX` must not wrap the walk into itself.
-        let end = at.checked_add(size)?;
-        if size < header || end > data.len() {
-            return None;
-        }
-        if name == kind.as_slice() {
-            return Some(&data[at + header..end]);
-        }
-        at = end;
-    }
-    None
-}
-
-/// The head of the `.flac`: `fLaC` and the metadata blocks the init
-/// segment's `dfLa` box carries (STREAMINFO first).
-fn flac_header(init: &[u8]) -> Result<Vec<u8>, SourceError> {
-    let missing = |what: &str| SourceError::Parse(format!("the init segment has no {what}"));
-    let moov = box_of(init, b"moov").ok_or_else(|| missing("moov"))?;
-    let trak = box_of(moov, b"trak").ok_or_else(|| missing("trak"))?;
-    let mdia = box_of(trak, b"mdia").ok_or_else(|| missing("mdia"))?;
-    let minf = box_of(mdia, b"minf").ok_or_else(|| missing("minf"))?;
-    let stbl = box_of(minf, b"stbl").ok_or_else(|| missing("stbl"))?;
-    let stsd = box_of(stbl, b"stsd").ok_or_else(|| missing("stsd"))?;
-    // A FullBox: version and flags, then the entry count.
-    let entries = stsd.get(8..).ok_or_else(|| missing("stsd entries"))?;
-    let entry = box_of(entries, b"fLaC").ok_or_else(|| missing("fLaC sample entry"))?;
-    // The audio sample entry's own fields, before its child boxes.
-    let children = entry.get(28..).ok_or_else(|| missing("fLaC sample entry fields"))?;
-    let dfla = box_of(children, b"dfLa").ok_or_else(|| missing("dfLa"))?;
-    // A FullBox: version and flags, then the FLAC metadata blocks.
-    let blocks = dfla.get(4..).ok_or_else(|| missing("dfLa blocks"))?;
-    let mut out = Vec::with_capacity(4 + blocks.len());
-    out.extend_from_slice(b"fLaC");
-    out.extend_from_slice(blocks);
-    Ok(out)
-}
-
-/// The FLAC frames of one media segment: its `mdat` payload.
-fn frames(segment: &[u8]) -> Result<&[u8], SourceError> {
-    box_of(segment, b"mdat").ok_or_else(|| SourceError::Parse("a segment without mdat".into()))
-}
-
-/// The `.flac` of `plan` into `dest`, through a `.part` file renamed when
-/// whole.
-async fn write_flac(http: &reqwest::Client, plan: &Plan, dest: &Path, progress: &Progress) -> Result<PathBuf, SourceError> {
-    let io = |e: std::io::Error| SourceError::Io(e.to_string());
-    let init = read_bytes(http, &plan.init, None).await?;
-    let header = flac_header(&init)?;
-    if let Some(dir) = dest.parent() {
-        tokio::fs::create_dir_all(dir).await.map_err(io)?;
-    }
-    let part = dest.with_extension("flac.part");
-    let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
-    let mut done = header.len() as u64;
-    let result: Result<(), SourceError> = async {
-        file.write_all(&header).await.map_err(io)?;
-        progress(done, plan.total);
-        for n in 0..plan.count {
-            let segment = read_bytes(http, &plan.segment(n), None).await?;
-            let payload = frames(&segment)?;
-            file.write_all(payload).await.map_err(io)?;
-            done += payload.len() as u64;
-            progress(done, plan.total);
-        }
-        file.flush().await.map_err(io)?;
-        Ok(())
-    }
-    .await;
-    drop(file);
-    if let Err(e) = result {
-        let _ = tokio::fs::remove_file(&part).await;
-        return Err(e);
-    }
-    tokio::fs::rename(&part, dest).await.map_err(io)?;
-    Ok(dest.to_owned())
-}
-
 /// The health answer of a base: no active account is a refusal, so the
 /// base sits out.
 async fn probe(http: &reqwest::Client, base: &str) -> Result<(), SourceError> {
@@ -605,21 +424,6 @@ fn checked(reply: Reply) -> Result<String, SourceError> {
     Err(classify(status, &reply.body, reply.retry_after))
 }
 
-/// A bot check, a daily quota, a wait asked for, or the status.
-fn classify(status: reqwest::StatusCode, body: &str, retry_after: Option<Duration>) -> SourceError {
-    if is_bot_check(status, body) {
-        return SourceError::Blocked(BOT_CHECK.into());
-    }
-    if is_daily_limit(status, body) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        return SourceError::RateLimited { retry_after: Some(until_utc_midnight(now)) };
-    }
-    match status {
-        reqwest::StatusCode::TOO_MANY_REQUESTS => SourceError::RateLimited { retry_after },
-        s => SourceError::Http { status: s.as_u16() },
-    }
-}
-
 /// `url` with a bearer token, as [`crate::http::read`] reads it.
 async fn read_with(http: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Reply, SourceError> {
     let mut req = http.get(url).timeout(PAGE_TIMEOUT);
@@ -638,27 +442,6 @@ async fn read_with(http: &reqwest::Client, url: &str, token: Option<&str>) -> Re
     Ok(Reply { status, body, retry_after })
 }
 
-/// The bytes of `url` (a segment, an MPD), with a bearer token when given.
-async fn read_bytes(http: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Vec<u8>, SourceError> {
-    let mut req = http.get(url).timeout(PAGE_TIMEOUT);
-    if let Some(token) = token {
-        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-    }
-    let resp = req.send().await.map_err(unreachable)?;
-    let status = resp.status();
-    if !status.is_success() {
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(Duration::from_secs);
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify(status, &body, retry_after));
-    }
-    resp.bytes().await.map(|b| b.to_vec()).map_err(unreachable)
-}
-
 fn enc(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
@@ -668,13 +451,10 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use nikgob_core::model::score;
     use nikgob_core::source::Source;
-    use wiremock::matchers::path;
+    use wiremock::matchers::{path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    /// The MPD of a real answer, trimmed: two `<S>` (40 + 1 segments), the
-    /// URLs XML-escaped.
-    const MPD: &str = r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2M41.25S"><Period id="0"><AdaptationSet id="0" contentType="audio" mimeType="audio/mp4"><Representation id="FLAC,44100,16" codecs="flac" bandwidth="838204" audioSamplingRate="44100"><AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="2"/><SegmentTemplate timescale="44100" initialization="https://sp-ad-fa.audio.tidal.com/mediatracks/GisI/0.mp4?token=1795206429~L21l&amp;info=UExB" media="https://sp-ad-fa.audio.tidal.com/mediatracks/GisI/$Number$.mp4?token=1795206429~L21l&amp;info=UExB" startNumber="1"><SegmentTimeline><S d="176128" r="39"/><S d="66005"/></SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#;
 
     /// One real item of `/search/tracks`, trimmed.
     const ITEM: &str = r#"{"id":172802834,"title":"Warum warum (Supraland Credits Song)","version":null,"duration":161,"trackNumber":1,"volumeNumber":1,"isrc":"DEHY11900690","audioQuality":"LOSSLESS","mediaMetadata":{"tags":["LOSSLESS"]},"artist":{"id":8563652,"name":"Con Fetti Pesto","type":"MAIN"},"artists":[{"id":8563652,"name":"Con Fetti Pesto","type":"MAIN"}],"album":{"id":172802830,"title":"Warum Warum (Supraland Credits Song)","cover":"f287eadb-b7d0-40a8-875a-d3fbe4bec7e6"}}"#;
@@ -693,13 +473,6 @@ mod tests {
         }
     }
 
-    /// An MPD of `segments` segments, pointing at `init` and `media`.
-    fn mpd(init: &str, media: &str, segments: &str) -> String {
-        format!(
-            r#"<MPD type="static" mediaPresentationDuration="PT0M2S"><Period><AdaptationSet><Representation id="FLAC,44100,16" codecs="flac" bandwidth="1000"><SegmentTemplate timescale="44100" initialization="{init}" media="{media}" startNumber="1"><SegmentTimeline>{segments}</SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>"#
-        )
-    }
-
     fn boxed(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut out = ((payload.len() + 8) as u32).to_be_bytes().to_vec();
         out.extend_from_slice(kind);
@@ -707,9 +480,6 @@ mod tests {
         out
     }
 
-    /// An init segment shaped like the real one: `ftyp` + `moov` whose
-    /// `stsd` carries a `fLaC` sample entry with a `dfLa` box holding a
-    /// 34-byte STREAMINFO block.
     fn init_segment() -> Vec<u8> {
         let mut streaminfo = vec![0x80, 0x00, 0x00, 0x22];
         streaminfo.extend_from_slice(&[0x11; 34]);
@@ -738,95 +508,14 @@ mod tests {
         Arc::new(|_, _| {})
     }
 
-    /// The MPD's init URL and its 41 segment URLs, the escapes undone.
     #[test]
-    fn the_mpd_names_the_init_and_every_segment() {
-        let plan = Plan::of(MPD.as_bytes()).unwrap();
-        assert_eq!(plan.init, "https://sp-ad-fa.audio.tidal.com/mediatracks/GisI/0.mp4?token=1795206429~L21l&info=UExB");
-        assert_eq!(plan.count, 41, "40 repeats and one");
-        assert_eq!(plan.start, 1);
-        assert_eq!(
-            plan.segment(0),
-            "https://sp-ad-fa.audio.tidal.com/mediatracks/GisI/1.mp4?token=1795206429~L21l&info=UExB"
-        );
-        assert_eq!(
-            plan.segment(40),
-            "https://sp-ad-fa.audio.tidal.com/mediatracks/GisI/41.mp4?token=1795206429~L21l&info=UExB"
-        );
-        assert_eq!(plan.total, Some((838_204.0 * 161.25 / 8.0) as u64), "the estimate of the size");
-        assert_eq!(duration_secs(MPD), Some(161.25));
-        assert!(Plan::of(b"<MPD></MPD>").is_err(), "an MPD without segments is not a plan");
+    fn a_token_that_claims_forever_is_capped() {
+        assert!(Token::of(r#"{"access_token":"x","expires_in":18446744073709551615}"#).is_ok());
     }
 
-    /// A timeline or a numbering this does not read is refused, not
-    /// truncated: a repeat of `u64::MAX`, a repeat that is not a number, a
-    /// timeline of a billion segments, a numbering that does not fit, and a
-    /// token that claims to live forever.
-    #[test]
-    fn a_shape_this_does_not_read_is_refused() {
-        let at = |segments: &str| mpd("https://x/0.mp4", "https://x/$Number$.mp4", segments);
-        assert!(Plan::of(at(r#"<S d="1" r="18446744073709551615"/>"#).as_bytes()).is_err(), "a repeat that overflows");
-        assert!(Plan::of(at(r#"<S d="1" r="-1"/>"#).as_bytes()).is_err(), "a repeat that is not a number");
-        assert!(Plan::of(at(r#"<S d="1" r="1000000000"/>"#).as_bytes()).is_err(), "a timeline of too many segments");
-        let far = at(r#"<S d="1"/><S d="1"/>"#).replace("startNumber=\"1\"", "startNumber=\"18446744073709551615\"");
-        assert!(Plan::of(far.as_bytes()).is_err(), "a numbering that does not fit");
-        assert_eq!(attr(r#"<S fooBar="7" r="3"/>"#, "r"), Some("3"), "an attribute that ends in r is not r");
-        assert!(Token::of(r#"{"access_token":"x","expires_in":18446744073709551615}"#).is_ok(), "a token that claims forever is capped");
-    }
-
-    /// A box whose size the file cannot hold is not a box: a largesize of
-    /// `u64::MAX` after a valid `ftyp` is refused, not walked into.
-    #[test]
-    fn a_box_that_does_not_fit_is_refused() {
-        let mut data = boxed(b"ftyp", b"isom");
-        data.extend_from_slice(&1u32.to_be_bytes());
-        data.extend_from_slice(b"moov");
-        data.extend_from_slice(&u64::MAX.to_be_bytes());
-        assert_eq!(box_of(&data, b"ftyp"), Some(b"isom".as_slice()), "the box before it is still read");
-        assert_eq!(box_of(&data, b"moov"), None, "a size of u64::MAX is not a box");
-        // A size of 0 runs to the end of the file, as the format says.
-        let mut open = boxed(b"ftyp", b"isom");
-        open.extend_from_slice(&0u32.to_be_bytes());
-        open.extend_from_slice(b"mdat");
-        open.extend_from_slice(b"tail");
-        assert_eq!(box_of(&open, b"mdat"), Some(b"tail".as_slice()));
-    }
-
-    /// The remux: `fLaC`, the STREAMINFO block, then the two segments'
-    /// frames in order.
-    #[tokio::test]
-    async fn the_remux_writes_a_flac() {
-        let server = MockServer::start().await;
-        let init = init_segment();
-        let (first, second) = (media_segment(b"frame-one"), media_segment(b"frame-two"));
-        for (at, body) in [("/0.mp4", init.clone()), ("/1.mp4", first.clone()), ("/2.mp4", second.clone())] {
-            Mock::given(path(at))
-                .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
-                .mount(&server)
-                .await;
-        }
-        let plan = Plan {
-            init: format!("{}/0.mp4", server.uri()),
-            media: format!("{}/$Number$.mp4", server.uri()),
-            start: 1,
-            count: 2,
-            total: None,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("01 - Warum warum.flac");
-        let path = write_flac(&client(), &plan, &dest, &progress()).await.unwrap();
-        let got = std::fs::read(&path).unwrap();
-        let mut expected = b"fLaC".to_vec();
-        expected.extend_from_slice(&[0x80, 0x00, 0x00, 0x22]);
-        expected.extend_from_slice(&[0x11; 34]);
-        expected.extend_from_slice(b"frame-one");
-        expected.extend_from_slice(b"frame-two");
-        assert_eq!(got, expected);
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing left of the .part file");
-    }
-
-    /// A catalogue item becomes an offer of this source: FLAC, the length
-    /// in ms, the artist, the title with its version.
+    /// A catalogue item becomes an offer of this source: CD or 24-bit Hi-Res
+    /// FLAC (from `audioQuality` or `mediaMetadata.tags`), the length in ms,
+    /// the artist, the title with its version.
     #[test]
     fn a_catalogue_item_becomes_an_offer() {
         let offer = offer_of(&item(ITEM)).unwrap();
@@ -839,11 +528,31 @@ mod tests {
         assert_eq!(offer.duration_ms, Some(161_000));
         assert_eq!(offer.isrc.as_deref(), Some("DEHY11900690"));
         assert!(offer.lossless());
+        assert_eq!(offer.quality(), score::CD_LOSSLESS);
         assert_eq!(offer.format.unwrap().label(), "FLAC");
+
+        // Real Tidal hi-res catalogue shape: audioQuality is still LOSSLESS,
+        // while mediaMetadata.tags carries HIRES_LOSSLESS.
+        let tagged_hires = item(
+            r#"{"id":68714461,"title":"Dreams","audioQuality":"LOSSLESS","mediaMetadata":{"tags":["LOSSLESS","HIRES_LOSSLESS"]}}"#,
+        );
+        let hires_offer = offer_of(&tagged_hires).unwrap();
+        assert_eq!(hires_offer.quality(), score::HI_RES_LOSSLESS);
+        assert_eq!(hires_offer.format.as_ref().and_then(|f| f.bit_depth), Some(24));
+        assert_eq!(hires_offer.format.as_ref().and_then(|f| f.sample_rate), None);
+
         let versioned = item(r#"{"id":7,"title":"Avant","version":"Remastered","audioQuality":"HI_RES_LOSSLESS"}"#);
-        assert_eq!(offer_of(&versioned).unwrap().track_title.as_deref(), Some("Avant (Remastered)"));
+        let versioned_offer = offer_of(&versioned).unwrap();
+        assert_eq!(versioned_offer.track_title.as_deref(), Some("Avant (Remastered)"));
+        assert_eq!(versioned_offer.quality(), score::HI_RES_LOSSLESS);
+
+        let legacy_mqa = item(r#"{"id":9,"title":"Legacy","audioQuality":"HI_RES","mediaMetadata":{"tags":["LOSSLESS","HIRES_LOSSLESS"]}}"#);
+        assert_eq!(offer_of(&legacy_mqa).unwrap().quality(), score::HI_RES_LOSSLESS);
+
         let lossy = item(r#"{"id":8,"title":"Avant","audioQuality":"HIGH"}"#);
         assert!(offer_of(&lossy).is_none(), "no lossless version: no offer");
+        let atmos_only = item(r#"{"id":10,"title":"Dreams","audioQuality":"LOW","mediaMetadata":{"tags":["DOLBY_ATMOS"]}}"#);
+        assert!(offer_of(&atmos_only).is_none(), "Dolby Atmos without FLAC: no offer");
     }
 
     /// A preview is no file; the two shapes of the answer both give the
@@ -860,18 +569,24 @@ mod tests {
         assert_eq!(manifest_uri(no_uri).unwrap_err(), SourceError::NothingToFetch);
     }
 
-    /// The whole chain against a mock: token, search, manifest, MPD, init
-    /// and two segments, and the `.flac` on disk.
+    /// The whole chain against a mock: token, search, HI_RES_LOSSLESS
+    /// manifest, adaptive MPD (AAC + CD FLAC + 24-bit FLAC), init and two
+    /// hi-res segments, and the `.flac` on disk.
     #[tokio::test]
     async fn the_whole_chain_gives_a_flac() {
         let server = MockServer::start().await;
         let json = |body: String| ResponseTemplate::new(200).set_body_raw(body, "application/json");
         let init = init_segment();
         let (first, second) = (media_segment(b"frame-one"), media_segment(b"frame-two"));
-        let mpd = mpd(
-            &format!("{}/0.mp4", server.uri()),
-            &format!("{}/$Number$.mp4", server.uri()),
-            r#"<S d="1"/><S d="1"/>"#,
+        let adaptive_mpd = format!(
+            concat!(
+                r#"<MPD type="static" mediaPresentationDuration="PT0M2S"><Period><AdaptationSet>"#,
+                r#"<Representation id="HEAACV1" codecs="mp4a.40.5" bandwidth="96000" audioSamplingRate="44100"><SegmentTemplate timescale="44100" initialization="{u}/aac/0.mp4" media="{u}/aac/$Number$.mp4" startNumber="1"><SegmentTimeline><S d="1"/></SegmentTimeline></SegmentTemplate></Representation>"#,
+                r#"<Representation id="FLAC,44100,16" codecs="flac" bandwidth="860000" audioSamplingRate="44100"><SegmentTemplate timescale="44100" initialization="{u}/cd/0.mp4" media="{u}/cd/$Number$.mp4" startNumber="1"><SegmentTimeline><S d="1"/></SegmentTimeline></SegmentTemplate></Representation>"#,
+                r#"<Representation id="FLAC_HIRES,96000,24" codecs="flac" bandwidth="2726352" audioSamplingRate="96000"><SegmentTemplate timescale="96000" initialization="{u}/hires/0.mp4" media="{u}/hires/$Number$.mp4" startNumber="1"><SegmentTimeline><S d="1"/><S d="1"/></SegmentTimeline></SegmentTemplate></Representation>"#,
+                r#"</AdaptationSet></Period></MPD>"#,
+            ),
+            u = server.uri()
         );
         let mocks: Vec<(&str, ResponseTemplate)> = vec![
             ("/", json(r#"{"accounts":22,"active":17}"#.into())),
@@ -881,21 +596,22 @@ mod tests {
                 json(r#"{"access_token":"cat-token","clientName":"x","expires_in":14400,"scope":"","token_type":"Bearer"}"#.into()),
             ),
             ("/v1/search/tracks", json(format!(r#"{{"items":[{ITEM}],"totalNumberOfItems":1}}"#))),
-            (
-                "/manifests",
-                json(format!(
-                    r#"{{"data":{{"data":{{"attributes":{{"trackPresentation":"FULL","uri":"{}/track.mpd"}}}}}}}}"#,
-                    server.uri()
-                )),
-            ),
-            ("/track.mpd", ResponseTemplate::new(200).set_body_raw(mpd, "application/dash+xml")),
-            ("/0.mp4", ResponseTemplate::new(200).set_body_bytes(init)),
-            ("/1.mp4", ResponseTemplate::new(200).set_body_bytes(first)),
-            ("/2.mp4", ResponseTemplate::new(200).set_body_bytes(second)),
+            ("/track.mpd", ResponseTemplate::new(200).set_body_raw(adaptive_mpd, "application/dash+xml")),
+            ("/hires/0.mp4", ResponseTemplate::new(200).set_body_bytes(init)),
+            ("/hires/1.mp4", ResponseTemplate::new(200).set_body_bytes(first)),
+            ("/hires/2.mp4", ResponseTemplate::new(200).set_body_bytes(second)),
         ];
         for (at, body) in mocks {
             Mock::given(path(at)).respond_with(body).mount(&server).await;
         }
+        Mock::given(path("/manifests"))
+            .and(query_param("quality", "HI_RES_LOSSLESS"))
+            .respond_with(json(format!(
+                r#"{{"data":{{"data":{{"attributes":{{"trackPresentation":"FULL","uri":"{}/track.mpd"}}}}}}}}"#,
+                server.uri()
+            )))
+            .mount(&server)
+            .await;
         let backend = Rhythmax::with(
             &[server.uri()],
             &format!("{}/v1", server.uri()),

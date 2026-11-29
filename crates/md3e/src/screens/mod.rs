@@ -13,6 +13,8 @@ mod common;
 mod find_song;
 mod fullscreen;
 mod info_window;
+mod liquid;
+mod liquid_player;
 mod lyrics;
 mod lyrics_front;
 pub mod lyrics_ui;
@@ -22,8 +24,11 @@ mod pane;
 pub mod phone;
 mod player_bar;
 mod sleep_ui;
+mod sidebar;
+mod sonic_route;
 mod sound_quality;
 pub(crate) mod stage;
+#[cfg(any(feature = "dev", test))]
 pub mod sweep;
 mod tag_editor;
 mod theme;
@@ -49,7 +54,7 @@ use theme::{SchemeAnim, compact_page};
 pub(crate) use theme::{np_spring, scheme_seed_id, theme_key, wave_plays};
 
 /// How long the search text must rest before it is searched for.
-const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(180);
+const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(90);
 /// The next queue entries whose covers are kept and loaded ahead.
 const NEXT_COVERS: usize = 2;
 
@@ -121,6 +126,13 @@ pub struct Md3eUi {
     content_rect: Rect,
     search: String,
     search_focus: bool,
+    /// `true` when the dedicated full Search Page is open (Enter / «Все результаты»);
+    /// `false` keeps the underlying page visible while showing a compact Preview Dropdown.
+    search_page: bool,
+    /// `true` while the floating Search Preview dropdown is shown below the search bar.
+    search_preview_open: bool,
+    /// Last frame's bounding rect of the floating Preview Dropdown (for outside-click close).
+    search_preview_rect: Rect,
     /// The search text (and how far its results were scrolled) of pages
     /// left from the search results, by the stack they were on: going back
     /// there shows the results again, where they were.
@@ -152,6 +164,8 @@ pub struct Md3eUi {
     /// The rail's destination asked for by its key goes to the section's
     /// first page (`Prefs::nav_root`).
     section_key: bool,
+    /// Last `ViewState::open_route` sequence number already handled.
+    opened_route: u64,
 }
 
 impl Default for Md3eUi {
@@ -183,6 +197,9 @@ impl Md3eUi {
             content_rect: Rect::NOTHING,
             search: String::new(),
             search_focus: false,
+            search_page: false,
+            search_preview_open: false,
+            search_preview_rect: Rect::NOTHING,
             search_marks: Vec::new(),
             search_sent: String::new(),
             search_edited: None,
@@ -199,6 +216,7 @@ impl Md3eUi {
             fullscreen_allowed: true,
             synthetic_levels: false,
             section_key: false,
+            opened_route: 0,
         }
     }
 
@@ -216,7 +234,7 @@ impl Md3eUi {
         self.remember();
         let top_level = matches!(
             route,
-            Route::Home | Route::Library(_) | Route::Downloads(_) | Route::Settings
+            Route::Home | Route::Library(_) | Route::Downloads(_) | Route::Stats | Route::Settings
         );
         if top_level {
             self.stack.clear();
@@ -238,6 +256,8 @@ impl Md3eUi {
         }
         self.stack.push(route);
         self.search.clear();
+        self.search_page = false;
+        self.search_preview_open = false;
         self.seen = Some(self.place());
         self.restart_nav(ctx);
     }
@@ -245,7 +265,7 @@ impl Md3eUi {
     /// Remembers the search on screen before going to a page from it.
     fn mark_search(&mut self, ctx: &Context, stack: Vec<Route>) {
         const KEEP: usize = 20;
-        if self.search.trim().is_empty() {
+        if !self.search_page || self.search.trim().is_empty() {
             return;
         }
         self.search_marks.retain(|(s, ..)| *s != stack);
@@ -261,11 +281,15 @@ impl Md3eUi {
         if let Some(i) = self.search_marks.iter().rposition(|(s, ..)| *s == self.stack) {
             let (_, text, scroll) = self.search_marks.remove(i);
             self.search = text;
+            self.search_page = true;
+            self.search_preview_open = false;
             self.search_sent.clear();
             self.search_edited = None;
             pages::restore_search_scroll(ctx, scroll);
         } else {
             self.search.clear();
+            self.search_page = false;
+            self.search_preview_open = false;
         }
     }
 
@@ -427,7 +451,12 @@ impl Md3eUi {
         let scheme = self
             .scheme
             .frame(ctx, (seed, dark, variant, contrast), spring);
-        let theme = Theme::new(scheme, dark).with_reduced_motion(prefs.reduced_motion || self.system_reduced_motion);
+        // The cover's own colours stay at hand for what Liquid Glass still
+        // paints with them (Now Playing's ambient).
+        ctx.data_mut(|d| d.insert_temp(ambient::cover_scheme_id(), scheme));
+        let theme = Theme::new(scheme, dark)
+            .with_reduced_motion(prefs.reduced_motion || self.system_reduced_motion)
+            .with_glass(Theme::glass_of(prefs));
         let changed = Theme::get(ctx) != theme;
         if changed {
             theme.install(ctx);
@@ -441,6 +470,13 @@ impl Md3eUi {
         let theme_scope = crate::prof::scope("theme");
         self.update_theme(ctx, state);
         drop(theme_scope);
+        // Keep the live playback progress wave synchronized across mini bar,
+        // transition overlay, Now Playing, and hidden-slider states.
+        crate::components::Slider::sync_wave(
+            ctx,
+            "live-player-progress",
+            state.player.status == nikgob_view::Status::Playing && state.prefs.progress_wave,
+        );
         // «Масштаб интерфейса» and its keys (Ctrl+=, Ctrl+-, Ctrl+0).
         zoom::apply(ctx, &state.prefs, out);
         pages::set_marks(ctx, &state.dislikes);
@@ -577,6 +613,7 @@ impl Md3eUi {
                     self.flush_search(ctx, out);
                     return;
                 }
+                crate::glass::surface::paint_canvas_mist(ui.painter(), full, &theme);
                 let _p = crate::prof::scope("layout");
                 self.layout(ui, full, class, state, out);
             });
@@ -602,7 +639,17 @@ impl Md3eUi {
         let np_spot = (self.now_playing || self.chrome.np_covering)
             .then(|| ctx.data(|d| d.get_temp::<(Rect, f32)>(egui::Id::new(now_playing::SNACK_SPOT))))
             .flatten();
-        let snack = np_spot.unwrap_or((overlay_area, 64.0 + 16.0 + 16.0));
+        let bar_shown = state.player.current.is_some() || !state.queue.next.is_empty();
+        let snack_bottom = if theme.glass.is_some() {
+            if bar_shown {
+                if crate::glass::liquid(ctx) { liquid_player::HEIGHT + 14.0 + 16.0 } else { 64.0 + 16.0 + 16.0 }
+            } else {
+                24.0
+            }
+        } else {
+            64.0 + 16.0 + 16.0
+        };
+        let snack = np_spot.unwrap_or((overlay_area, snack_bottom));
         self.pages.overlays(ctx, state, overlay_area, snack, out);
         // The devices' window and dialogs over any page (the output
         // popover's «Добавить»), unless a page of the devices drew them.
@@ -701,7 +748,12 @@ impl Md3eUi {
                         // Revealed inside the growing container only.
                         // (inset so the corners stay inside the container's
                         // rounding)
-                        let inset = 0.3 * crate::components::toolbar::HEIGHT * 0.5 * (1.0 - kc);
+                        let bar_h = if crate::glass::liquid(ctx) {
+                            liquid_player::HEIGHT
+                        } else {
+                            crate::components::toolbar::HEIGHT
+                        };
+                        let inset = 0.3 * bar_h * 0.5 * (1.0 - kc);
                         ui.set_clip_rect((transform.inverse() * rect.shrink(inset)).intersect(full));
                         let a = ((k - 0.12) / 0.5).clamp(0.0, 1.0);
                         ui.multiply_opacity(a * a * (3.0 - 2.0 * a));
@@ -731,6 +783,12 @@ impl Md3eUi {
             Some(lyrics_ui::Request::Page) => self.pages.pending_nav = Some(Route::Lyrics),
             None => {}
         }
+        if let Some((seq, route)) = &state.open_route
+            && *seq != self.opened_route
+        {
+            self.opened_route = *seq;
+            self.pages.pending_nav = Some(route.clone());
+        }
         if let Some(route) = self.pages.pending_nav.take() {
             if self.pages.focus_setting.is_some() && route == Route::Settings {
                 self.pane = None;
@@ -741,7 +799,10 @@ impl Md3eUi {
                 self.set_now_playing(ctx, false);
             }
             self.search.clear();
+            self.search_page = false;
+            self.search_preview_open = false;
             self.navigate(ctx, route, out);
+            ctx.request_repaint();
         }
 
         self.visualizer_and_fullscreen(ctx, state, out);
@@ -752,10 +813,18 @@ impl Md3eUi {
                 self.set_now_playing(ctx, false);
             }
             self.search.clear();
-            let arrived = self.route() != &route;
-            self.navigate(ctx, route.clone(), out);
-            if std::mem::take(&mut self.section_key) {
-                self.to_section_root(&route, state, arrived);
+            self.search_page = false;
+            self.search_preview_open = false;
+            let section_key = std::mem::take(&mut self.section_key);
+            // Ctrl+1…5 and a section's own link: it starts at its top.
+            if Self::destinations().contains(&route) {
+                self.pick_section(ctx, route, state, out);
+            } else {
+                let arrived = self.route() != &route;
+                self.navigate(ctx, route.clone(), out);
+                if section_key {
+                    self.to_section_root(&route, state, arrived);
+                }
             }
         }
         if let Some(tab) = self.chrome.open_pane.take() {
@@ -777,6 +846,8 @@ impl Md3eUi {
                 self.set_now_playing(ctx, false);
             }
             self.search = q.clone();
+            self.search_page = true;
+            self.search_preview_open = false;
             // Enter in the bar sent it already.
             if self.search_sent != q {
                 self.search_sent = q.clone();
@@ -786,7 +857,7 @@ impl Md3eUi {
 
         // Esc last: open dialogs, menus and sheets take it first. Order:
         // visualizer (in `shortcuts`), dialogs, sheet, Now Playing, track info,
-        // search, back.
+        // search preview, search page, search text, back.
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             let compact = size_class(ctx.content_rect().width()) == SizeClass::Compact;
             if (self.now_playing || (compact && !compact_page(self.route()))) && self.chrome.np_slot != NpSlot::None {
@@ -796,6 +867,18 @@ impl Md3eUi {
             } else if self.pane == Some(PaneTab::Info) {
                 // Track info is a look-up opened from a menu: Esc puts it away.
                 self.pane = None;
+            } else if self.search_preview_open {
+                self.search_preview_open = false;
+                self.search.clear();
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
+            } else if self.search_page {
+                self.search_page = false;
+                self.search.clear();
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
             } else if !self.search.is_empty() {
                 self.search.clear();
             } else if self.pages.bar_filters_library(self.route()) && self.pages.clear_library_filter() {
@@ -828,8 +911,8 @@ impl Md3eUi {
         let mut queue = false;
         let mut sound = None;
         ctx.input_mut(|i| {
-            // Ctrl+1…4: the rail's destinations.
-            for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4].into_iter().enumerate() {
+            // Ctrl+1…5: the rail's destinations.
+            for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].into_iter().enumerate() {
                 if i.consume_key(Modifiers::COMMAND, key) {
                     go = Some(n);
                 }
@@ -901,8 +984,9 @@ impl Md3eUi {
                 out.push(Command::SeekBy(-5_000));
             }
             if self.now_playing {
+                let max_vol = state.prefs.volume_boost.max_volume();
                 if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
-                    out.push(Command::SetVolume((state.player.volume + 0.05).min(1.0)));
+                    out.push(Command::SetVolume((state.player.volume + 0.05).min(max_vol)));
                 }
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                     out.push(Command::SetVolume((state.player.volume - 0.05).max(0.0)));
@@ -955,11 +1039,15 @@ impl Md3eUi {
         let ctx = ui.ctx().clone();
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
+        let liquid = crate::glass::liquid(&ctx);
+        let sea = crate::glass::sea(&ctx);
+        let glass = theme.glass.is_some();
 
         // Rail.
         // "Always compact": icons only, whatever the window size.
         let compact_rail = state.prefs.rail_compact;
-        let wants_expanded = self.rail_expanded && class >= SizeClass::Large && !compact_rail;
+        let can_toggle = class >= SizeClass::Large && !compact_rail;
+        let wants_expanded = self.rail_expanded && can_toggle;
         let expansion = anim::fraction(
             &ctx,
             egui::Id::new("rail-expansion"),
@@ -967,7 +1055,7 @@ impl Md3eUi {
             // Widths move the whole layout: no bounce, or everything wobbles.
             theme.motion.default_spatial.without_bounce(),
         );
-        let rail_w = rail::width(expansion);
+        let rail_w = if liquid { sidebar::width(expansion) } else { rail::width(expansion) };
         let rail_slot = rail_w;
         let rail_rect = Rect::from_min_size(full.min, vec2(rail_w, full.height()));
 
@@ -1007,22 +1095,32 @@ impl Md3eUi {
         );
         self.content_rect = content;
 
-        self.rail(ui, rail_rect, expansion, state, out);
+        self.rail(ui, rail_rect, expansion, can_toggle, state, out);
         // Rail collapse toggle on Large+, in the rail's top space (gone
         // when the rail is always compact).
-        if class >= SizeClass::Large && !compact_rail {
+        // Liquid Glass's sidebar renders its own collapse/expand button in
+        // both expanded and compact modes.
+        if can_toggle && !liquid {
             // Centred over the FAB icon (x 48 collapsed, 40 expanded).
-            let r = Rect::from_min_size(rail_rect.min + vec2(28.0 - 8.0 * expansion, 2.0), vec2(40.0, 40.0));
+            // In Sea Glass, sit inside the glass island head aligned with the top bar.
+            let toggle_y = if sea { 14.0 } else { 2.0 };
+            let r = Rect::from_min_size(rail_rect.min + vec2(28.0 - 8.0 * expansion, toggle_y), vec2(40.0, 40.0));
             let mut tui = ui.new_child(UiBuilder::new().max_rect(r).id_salt("rail-toggle"));
             let expanded = self.rail_expanded;
-            if tui
-                .add(
+            let draw_toggle = |tui: &mut Ui| {
+                tui.add(
                     crate::components::IconButton::new(if expanded { Icon::ChevronLeft } else { Icon::ChevronRight })
                         .size(crate::components::Size::S)
                         .tooltip(if expanded { nikgob_core::i18n::pages().collapse_menu } else { nikgob_core::i18n::pages().expand_menu }),
                 )
                 .clicked()
-            {
+            };
+            let clicked = if sea {
+                crate::glass::with_glass_scope(&ctx, || draw_toggle(&mut tui))
+            } else {
+                draw_toggle(&mut tui)
+            };
+            if clicked {
                 self.rail_expanded = !expanded;
             }
         }
@@ -1031,32 +1129,190 @@ impl Md3eUi {
         // Content panel: search bar on top, page under it, player floating.
         let margin = class.margin();
         let inner = content.shrink2(vec2(margin, 0.0));
-        let search_rect = Rect::from_min_size(inner.min + vec2(0.0, 16.0), vec2(inner.width(), 56.0));
-        let page_rect = Rect::from_min_max(pos2(inner.left(), search_rect.bottom() + 16.0), inner.max);
+        let search_focused = ctx.memory(|m| m.has_focus(egui::Id::new("main-search").with("edit")));
+        let search_wide = search_focused || !self.search.is_empty() || !self.pages.library_filter().is_empty();
+        // Liquid Glass: a light top bar with a compact capsule on the right
+        // aligned at y_center = 35 with the sidebar head.
+        // Sea Glass: a balanced 46 dp capsule beside history buttons at y_center = 37.
+        // Material 3 Expressive: full-width 56 dp search bar untouched.
+        let search_rect = if liquid {
+            let w = anim::f32(
+                &ctx,
+                egui::Id::new("liquid-search-w"),
+                if search_wide { 420.0 } else { 300.0 },
+                theme.motion.default_spatial.without_bounce(),
+            );
+            let w = w.min(inner.width() - 104.0).max(160.0);
+            Rect::from_min_size(pos2(inner.right() - w, content.top() + 15.0), vec2(w, 40.0))
+        } else if sea {
+            let hist_span = 38.0 + 8.0 + 38.0 + 16.0;
+            let avail_after_hist = (inner.width() - hist_span).max(160.0);
+            let target_w = if search_wide { 640.0 } else { 520.0 };
+            let w = anim::f32(
+                &ctx,
+                egui::Id::new("sea-search-w"),
+                target_w,
+                theme.motion.default_spatial.without_bounce(),
+            )
+            .min(avail_after_hist)
+            .max(160.0_f32.min(avail_after_hist));
+            let span_left = inner.left() + hist_span;
+            let ideal_x = inner.center().x - w * 0.5;
+            let x = ideal_x.clamp(span_left, (inner.right() - w).max(span_left));
+            Rect::from_min_size(pos2(x, content.top() + 14.0), vec2(w, 46.0))
+        } else {
+            Rect::from_min_size(inner.min + vec2(0.0, 16.0), vec2(inner.width(), 56.0))
+        };
+        // Liquid Glass only: the page runs edge to edge under the floating
+        // top bar (its first rows start below it and scroll up under it);
+        // Settings, «Карта сети» and the search page keep their own heads.
+        // Sea Glass clips cleanly below the search capsule so content never
+        // parks behind or above the search bar.
+        let edge_to_edge = liquid
+            && !matches!(route, Route::Settings | Route::Devices)
+            && !(self.search_page && !self.search.trim().is_empty());
+        let page_rect = if edge_to_edge {
+            Rect::from_min_max(pos2(inner.left(), content.top()), inner.max)
+        } else if sea {
+            Rect::from_min_max(pos2(inner.left(), search_rect.bottom() + 12.0), inner.max)
+        } else {
+            Rect::from_min_max(pos2(inner.left(), search_rect.bottom() + 16.0), inner.max)
+        };
+        self.pages.top_inset = if edge_to_edge { search_rect.bottom() + 15.0 - content.top() } else { 0.0 };
+        // History ← and → in their own tight Order::Middle Area (both Liquid
+        // Glass and Sea Glass), leaving the gap between them and Search open
+        // for page interaction.
+        if liquid || sea {
+            let (btn_sz, y_off, back_id, fwd_id) = if liquid {
+                (36.0, 2.0, "liquid-back", "liquid-forward")
+            } else {
+                (38.0, 4.0, "sea-back", "sea-forward")
+            };
+            let back = Rect::from_min_size(pos2(inner.left(), search_rect.top() + y_off), vec2(btn_sz, btn_sz));
+            let forward = back.translate(vec2(btn_sz + 8.0, 0.0));
+            let mut go_back = false;
+            let mut go_forward = false;
+            let can_back = !self.past.is_empty() || self.stack.len() > 1;
+            let can_forward = !self.future.is_empty();
+            chrome_area(&ctx, "md3e-chrome-history", back.union(forward), |hist_ui| {
+                let common = nikgob_core::i18n::common();
+                if liquid::glass_button(hist_ui, back, egui::Id::new(back_id), Icon::ChevronLeft, can_back, common.back).clicked() {
+                    go_back = true;
+                }
+                if liquid::glass_button(hist_ui, forward, egui::Id::new(fwd_id), Icon::ChevronRight, can_forward, common.forward).clicked() {
+                    go_forward = true;
+                }
+            });
+            if go_back && !self.history_back(&ctx, out) {
+                self.back(&ctx, out);
+            }
+            if go_forward {
+                self.history_forward(&ctx, out);
+            }
+        }
 
         if std::mem::take(&mut self.pages.focus_search) {
             self.search_focus = true;
         }
-        // One field: on Библиотека the bar filters the library (Enter or
-        // «Искать везде» takes the text to the search); elsewhere it searches.
-        if self.search.is_empty() && self.pages.bar_filters_library(&route) {
-            pages::library_bar(ui, search_rect, &mut self.pages, &mut self.search_focus);
+        // One field: on Библиотека (when not on the Search Page) the bar filters
+        // the library (Enter or «Искать везде» opens the full Search Page);
+        // elsewhere typing opens a compact Preview Dropdown over the current page,
+        // and Enter / «Все результаты» opens the dedicated Search Page.
+        let on_settings = route == Route::Settings;
+        let mut draw_search = |bar_ui: &mut Ui| {
+            if self.search.is_empty() && !self.search_page && self.pages.bar_filters_library(&route) {
+                self.search_preview_open = false;
+                self.search_preview_rect = Rect::NOTHING;
+                pages::library_bar(bar_ui, search_rect, &mut self.pages, &mut self.search_focus, out);
+            } else {
+                let bar = pages::search_bar(bar_ui, search_rect, &mut self.search, &mut self.search_focus, self.search_page);
+                let pasted = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+                if bar.escaped {
+                    ctx.input_mut(|i| {
+                        i.consume_key(Modifiers::NONE, Key::Escape);
+                    });
+                    if self.search_preview_open || self.search_page || !self.search.is_empty() {
+                        self.search_preview_open = false;
+                        self.search_page = false;
+                        self.search.clear();
+                        if let Some(f) = ctx.memory(|m| m.focused()) {
+                            ctx.memory_mut(|m| m.surrender_focus(f));
+                        }
+                    }
+                } else {
+                    if bar.back_clicked {
+                        self.search.clear();
+                        self.search_page = false;
+                        self.search_preview_open = false;
+                    } else if bar.cleared {
+                        self.search_page = false;
+                        self.search_preview_open = true;
+                    }
+                    if bar.edited {
+                        self.search_edited = Some(std::time::Instant::now());
+                        if !self.search_page {
+                            self.search_preview_open = true;
+                        }
+                        if self.search.trim().is_empty() && self.search_page {
+                            self.search_page = false;
+                            self.search_preview_open = true;
+                        }
+                    } else if bar.focused && !self.search_page {
+                        self.search_preview_open = true;
+                    }
+
+                    if (bar.submitted || (bar.edited && pasted)) && looks_like_music_url(&self.search) {
+                        let url = self.search.trim().to_owned();
+                        self.search.clear();
+                        self.search_page = false;
+                        self.search_preview_open = false;
+                        self.search_sent.clear();
+                        self.search_edited = None;
+                        out.push(Command::OpenUrl(url));
+                    } else if bar.submitted && !self.search.trim().is_empty() {
+                        // Enter: open the dedicated Search Page immediately & save to history.
+                        self.search_page = true;
+                        self.search_preview_open = false;
+                        self.search_edited = None;
+                        Self::remember_search(state, &self.search, out);
+                        if state.prefs.prowlarr_configured {
+                            out.push(Command::SearchTorrents(self.search.trim().to_owned()));
+                        }
+                    }
+
+                    // Dismiss preview dropdown on a pointer press outside both the bar and dropdown,
+                    // or when the window loses focus.
+                    if self.search_preview_open && !self.search_page {
+                        let clicked_outside = ctx.input(|i| {
+                            !i.focused
+                                || (i.pointer.any_pressed()
+                                    && i.pointer.interact_pos().is_some_and(|p| {
+                                        !search_rect.contains(p) && !self.search_preview_rect.contains(p)
+                                    }))
+                        });
+                        if clicked_outside {
+                            self.search_preview_open = false;
+                        }
+                    }
+                }
+            }
+        };
+        if glass {
+            chrome_area(&ctx, "md3e-chrome-search", search_rect, draw_search);
         } else {
-            let bar =
-                pages::search_bar(ui, search_rect, &mut self.search, &mut self.search_focus, state.prefs.prowlarr_configured, out);
-            if bar.edited {
-                self.search_edited = Some(std::time::Instant::now());
-            }
-            // Enter: sent at once, without waiting for the pause.
-            if bar.submitted {
-                self.search_edited = None;
-            }
+            draw_search(ui);
         }
         if let Some(q) = self.pages.search_everywhere.take() {
             self.pages.set_library_filter("");
             self.search = q;
+            self.search_page = true;
+            self.search_preview_open = false;
             self.search_edited = None;
+            Self::remember_search(state, &self.search, out);
             self.search_focus = true;
+        }
+        if self.search_preview_open && !self.search_page {
+            pages::ensure_mixed_sources(&ctx, state, out);
         }
         self.flush_search(&ctx, out);
 
@@ -1075,13 +1331,121 @@ impl Md3eUi {
         );
         page_ui.set_clip_rect(page_rect);
         page_ui.multiply_opacity((1.0 - k.abs()).clamp(0.0, 1.0));
-        let bottom_inset = 64.0 + 16.0 + 16.0;
+        let bar_shown = state.player.current.is_some() || !state.queue.next.is_empty();
+        let bottom_inset = if glass {
+            if bar_shown {
+                if liquid { liquid_player::HEIGHT + 14.0 + 16.0 } else { 64.0 + 16.0 + 16.0 }
+            } else {
+                24.0
+            }
+        } else {
+            64.0 + 16.0 + 16.0
+        };
         let mut nav = None;
         let _page_scope = crate::prof::scope("layout.page");
-        if self.search.trim().is_empty() {
-            nav = pages::page(&mut page_ui, &route, state, bottom_inset, &mut self.pages, out);
+        self.pages.liquid_bar_title = None;
+        if self.search_page && !self.search.trim().is_empty() {
+            nav = pages::search_results(&mut page_ui, &self.search, on_settings, state, bottom_inset, &mut self.pages, out).or(nav);
         } else {
-            nav = pages::search_results(&mut page_ui, &self.search, state, bottom_inset, &mut self.pages, out).or(nav);
+            nav = pages::page(&mut page_ui, &route, state, bottom_inset, &mut self.pages, out);
+        }
+        // Liquid Glass: a detail page whose editorial title scrolled out of
+        // sight hands its title to the top bar, centred between ←/→ and Search.
+        if liquid
+            && let Some(title) = self.pages.liquid_bar_title.as_deref()
+            && !title.is_empty()
+        {
+            let span_left = inner.left() + 80.0 + 16.0;
+            let span_right = search_rect.left() - 16.0;
+            let max_pill_w = span_right - span_left;
+            if max_pill_w >= 96.0 {
+                let color = crate::glass::label(&theme);
+                let galley = crate::components::text_line(
+                    ui.painter(),
+                    title,
+                    crate::TypeRole::TitleSmall.emphasized(),
+                    color,
+                    (max_pill_w - 28.0).max(40.0),
+                );
+                let pill_w = (galley.size().x + 28.0).min(max_pill_w);
+                let pill_h = 36.0;
+                let ideal_x = inner.center().x - pill_w * 0.5;
+                let x = ideal_x.clamp(span_left, (span_right - pill_w).max(span_left));
+                let title_rect = Rect::from_min_size(
+                    pos2(x, search_rect.center().y - pill_h * 0.5),
+                    vec2(pill_w, pill_h),
+                );
+                chrome_area(&ctx, "md3e-chrome-title", title_rect, |tui| {
+                    crate::glass::Glass::new(title_rect).paint(tui.painter());
+                    let pos = title_rect.center() - galley.size() * 0.5;
+                    tui.painter().with_clip_rect(title_rect.shrink2(vec2(10.0, 0.0))).galley(pos, galley, color);
+                });
+            }
+        }
+
+        // Floating Search Preview dropdown over the current page (distinct from the Search Page).
+        if self.search_preview_open && !self.search_page {
+            let is_url = looks_like_music_url(&self.search);
+            // Liquid Glass: wider than its pill, along its right edge.
+            let anchor = if liquid {
+                Rect::from_min_max(pos2((search_rect.right() - 480.0).max(inner.left()), search_rect.top()), search_rect.max)
+            } else {
+                search_rect
+            };
+            let prev = pages::search_preview(&ctx, anchor, &self.search, on_settings, is_url, state, out);
+            self.search_preview_rect = prev.rect;
+            if let Some(id) = prev.open_setting {
+                self.search.clear();
+                self.search_preview_open = false;
+                self.search_page = false;
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
+                self.pages.open_setting(id);
+            } else if let Some(url) = prev.open_url {
+                self.search.clear();
+                self.search_preview_open = false;
+                self.search_page = false;
+                self.search_sent.clear();
+                self.search_edited = None;
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
+                out.push(Command::OpenUrl(url));
+            } else if let Some(q) = prev.pick_query {
+                self.search = q;
+                self.search_page = true;
+                self.search_preview_open = false;
+                self.search_edited = None;
+                Self::remember_search(state, &self.search, out);
+                self.flush_search(&ctx, out);
+                ctx.request_repaint();
+            } else if prev.open_full_page {
+                self.search_page = true;
+                self.search_preview_open = false;
+                self.search_edited = None;
+                Self::remember_search(state, &self.search, out);
+                if state.prefs.prowlarr_configured {
+                    out.push(Command::SearchTorrents(self.search.trim().to_owned()));
+                }
+                self.flush_search(&ctx, out);
+                ctx.request_repaint();
+            } else if let Some(r) = prev.nav {
+                Self::remember_search(state, &self.search, out);
+                self.search_preview_open = false;
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
+                nav = Some(r);
+            } else if prev.played {
+                Self::remember_search(state, &self.search, out);
+                self.search_preview_open = false;
+                if let Some(f) = ctx.memory(|m| m.focused()) {
+                    ctx.memory_mut(|m| m.surrender_focus(f));
+                }
+            }
+        } else {
+            self.search_preview_rect = Rect::NOTHING;
         }
         // The settings' live stage, when the page asked for it: in a layer
         // just over the page's, under the pane, menus, dialogs and snackbars.
@@ -1094,7 +1458,35 @@ impl Md3eUi {
             (self.pages.levels_bass, &self.chrome.bands),
         );
         if let Some(r) = nav {
+            if !self.search.trim().is_empty() {
+                Self::remember_search(state, &self.search, out);
+            }
             self.navigate(&ctx, r, out);
+        }
+        // Liquid Glass: scroll-gated top edge dissolve with an opaque cap over
+        // the gap above the floating bar. Sea Glass: subtle 18 dp linear alpha
+        // feather at page_rect.top() once scrolled (zero GPU blur pass).
+        if edge_to_edge {
+            let scroll_k = (self.pages.scroll_now / 28.0).clamp(0.0, 1.0);
+            if scroll_k > 0.001 {
+                let band = Rect::from_min_max(pos2(page_rect.left(), content.top()), pos2(page_rect.right(), search_rect.bottom() + 30.0));
+                let top_cap_px = (search_rect.top() - content.top()).max(0.0);
+                crate::glass::scroll_edge_strength(
+                    &ui.painter().with_clip_rect(page_rect),
+                    band,
+                    crate::glass::EdgeSide::Top,
+                    s.surface,
+                    scroll_k,
+                    top_cap_px,
+                );
+            }
+        } else if sea && self.pages.scroll_now > 1.0 {
+            let strength = (self.pages.scroll_now / 24.0).clamp(0.0, 1.0);
+            let band = Rect::from_min_max(
+                pos2(page_rect.left(), page_rect.top()),
+                pos2(page_rect.right(), (page_rect.top() + 18.0).min(page_rect.bottom())),
+            );
+            paint_top_feather(&ui.painter().with_clip_rect(page_rect), band, s.surface, strength);
         }
 
         drop(_page_scope);
@@ -1102,23 +1494,30 @@ impl Md3eUi {
         // A running sleep timer's chip widens the pill by its own room
         // (where the window has it), so it takes nothing from the rest.
         let bar_w = (content.width() - 32.0).min(960.0 + sleep_ui::chip_width(ui, state, "bar-sleep", false));
-        let bar = Rect::from_center_size(
-            pos2(content.center().x, content.bottom() - 16.0 - 32.0),
-            vec2(bar_w, 64.0),
-        );
+        let bar = if liquid {
+            // Liquid Glass: a slimmer capsule.
+            let h = liquid_player::HEIGHT;
+            Rect::from_center_size(pos2(content.center().x, content.bottom() - 14.0 - h * 0.5), vec2(bar_w.min(900.0), h))
+        } else {
+            Rect::from_center_size(
+                pos2(content.center().x, content.bottom() - 16.0 - 32.0),
+                vec2(bar_w, 64.0),
+            )
+        };
         self.bar_rect = bar;
         // While Now Playing grows out of it, the overlay draws the bar.
-        if (state.player.current.is_some() || !state.queue.next.is_empty()) && !self.chrome.np_covering {
-            let mut bar_ui = ui.new_child(UiBuilder::new().max_rect(bar).id_salt("bar"));
-            let bo = player_bar::show(
-                &mut bar_ui,
-                bar,
-                state,
-                self.pane,
-                class == SizeClass::Medium,
-                &mut self.chrome,
-                out,
-            );
+        if bar_shown && !self.chrome.np_covering {
+            let bo = chrome_area(&ctx, "md3e-chrome-player", bar, |bar_ui| {
+                player_bar::show(
+                    bar_ui,
+                    bar,
+                    state,
+                    self.pane,
+                    class == SizeClass::Medium,
+                    &mut self.chrome,
+                    out,
+                )
+            });
             if bo.open_now_playing || std::mem::take(&mut self.pages.open_now_playing) {
                 self.set_now_playing(&ctx, true);
             }
@@ -1139,22 +1538,44 @@ impl Md3eUi {
         let mut configure_lyrics = false;
         if let Some(mut tab) = self.pane.or(Some(self.last_pane)) {
             if inline_pane && pane_w > 1.0 {
-                let rect = Rect::from_min_max(
-                    pos2(full.right() - pane_w, full.top() + 16.0),
-                    pos2(full.right() - 16.0 * (pane_w / pane_target.max(1.0)), full.bottom() - 16.0),
-                );
-                ui.painter().rect_filled(
-                    rect,
-                    crate::tokens::shape::EXTRA_LARGE as u8,
-                    s.surface_container_low,
-                );
-                let mut pui = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(rect.shrink(16.0))
-                        .id_salt("pane"),
-                );
-                pui.set_clip_rect(rect);
-                let po = pane::show(&mut pui, state, &mut tab, self.pages.levels_bass, out);
+                let po = if glass {
+                    let inset = if liquid { 10.0 } else { 12.0 };
+                    let k_pane = (pane_w / pane_target.max(1.0)).clamp(0.0, 1.0);
+                    let rect = Rect::from_min_max(
+                        pos2(full.right() - pane_w, full.top() + inset),
+                        pos2(full.right() - inset * k_pane, full.bottom() - inset),
+                    );
+                    let radius = if liquid { sidebar::RADIUS } else { 24.0 };
+                    let mut gp = ui.painter().clone();
+                    gp.set_clip_rect(crate::glass::shadow_extent(rect).intersect(full));
+                    crate::glass::Glass::new(rect).squircle(radius).large(true).paint(&gp);
+                    let mut pui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(rect.shrink(16.0))
+                            .id_salt("pane"),
+                    );
+                    pui.set_clip_rect(rect);
+                    crate::glass::with_glass_scope(&ctx, || {
+                        pane::show(&mut pui, state, &mut tab, self.pages.levels_bass, out)
+                    })
+                } else {
+                    let rect = Rect::from_min_max(
+                        pos2(full.right() - pane_w, full.top() + 16.0),
+                        pos2(full.right() - 16.0 * (pane_w / pane_target.max(1.0)), full.bottom() - 16.0),
+                    );
+                    ui.painter().rect_filled(
+                        rect,
+                        crate::tokens::shape::EXTRA_LARGE as u8,
+                        s.surface_container_low,
+                    );
+                    let mut pui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(rect.shrink(16.0))
+                            .id_salt("pane"),
+                    );
+                    pui.set_clip_rect(rect);
+                    pane::show(&mut pui, state, &mut tab, self.pages.levels_bass, out)
+                };
                 configure_lyrics = po.configure_lyrics;
                 let closed = po.closed;
                 if self.pane.is_some() {
@@ -1185,6 +1606,59 @@ impl Md3eUi {
     }
 }
 
+/// Hosts a floating chrome island in a tightly-scoped `Order::Middle`
+/// `egui::Area` so `AreaState` registers in `memory.areas` and occludes
+/// `Order::Background` hit-tests without clipping outer drop shadows.
+fn chrome_area<R>(
+    ctx: &Context,
+    id: impl egui::AsId,
+    rect: Rect,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Middle)
+        .fixed_pos(rect.min)
+        .default_size(rect.size())
+        .fade_in(false)
+        .constrain(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            ui.set_min_size(rect.size());
+            ui.set_max_size(rect.size());
+            let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+            child.set_clip_rect(rect.expand(36.0).intersect(ctx.content_rect()));
+            add(&mut child)
+        })
+        .inner
+}
+
+/// Non-blurring linear alpha feather into `surface` at the top of a scrolled
+/// Sea Glass page (zero GPU blur pass).
+fn paint_top_feather(painter: &egui::Painter, band: Rect, surface: egui::Color32, strength: f32) {
+    let strength = strength.clamp(0.0, 1.0);
+    if !band.is_positive() || strength <= 0.001 {
+        return;
+    }
+    let (y0, h) = (band.top(), band.height().max(1.0));
+    let mut mesh = egui::Mesh::default();
+    let rows = 8u32;
+    for i in 0..=rows {
+        let f = i as f32 / rows as f32;
+        let y = y0 + h * f;
+        let t = 1.0 - f;
+        let m = t * t * (3.0 - 2.0 * t);
+        let color = surface.gamma_multiply(m * strength);
+        mesh.vertices.push(egui::epaint::Vertex { pos: pos2(band.left(), y), uv: egui::epaint::WHITE_UV, color });
+        mesh.vertices.push(egui::epaint::Vertex { pos: pos2(band.right(), y), uv: egui::epaint::WHITE_UV, color });
+        if i > 0 {
+            let b = i * 2;
+            mesh.add_triangle(b - 2, b - 1, b + 1);
+            mesh.add_triangle(b - 2, b + 1, b);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 impl Md3eUi {
     /// The load request a route needs, and whether «Загрузки» is shown
     /// (when that changes).
@@ -1213,7 +1687,83 @@ fn load_for(route: &Route, out: &mut Vec<Command>) {
         // left meanwhile is loaded by the page itself.
         Route::Mix { .. } | Route::NewReleases => {}
         Route::Downloads(_) => out.push(Command::LoadWishlist),
+        Route::Stats => out.push(Command::LoadStats(Default::default())),
+        Route::History => out.push(Command::LoadHistory),
         Route::Settings | Route::Lyrics | Route::Marks | Route::Devices => {}
+    }
+}
+
+/// Whether `raw` looks like a music URL / URI that should open directly via `Command::OpenUrl`.
+pub(crate) fn looks_like_music_url(raw: &str) -> bool {
+    let clean = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+    if clean.is_empty() || clean.contains(char::is_whitespace) {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("nikgob://") || lower.starts_with("spotify:") {
+        return true;
+    }
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let (host_port, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => (rest, ""),
+    };
+    let host = host_port.split(':').next().unwrap_or(host_port);
+    let path = path_and_query.split(['?', '#']).next().unwrap_or("").trim_matches('/');
+    let first_seg = path.split('/').next().unwrap_or("");
+    match host {
+        "open.spotify.com" | "play.spotify.com" => !path.is_empty(),
+        "music.youtube.com" => !path.is_empty(),
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" => {
+            matches!(first_seg, "watch" | "playlist" | "channel" | "browse" | "shorts")
+        }
+        "youtu.be" => !first_seg.is_empty(),
+        "deezer.com" | "www.deezer.com" => !path.is_empty(),
+        "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" => !path.is_empty(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::looks_like_music_url;
+
+    #[test]
+    fn recognizes_supported_music_urls_and_rejects_plain_queries() {
+        for url in [
+            "nikgob://track/123",
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+            "http://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://play.spotify.com/album/abc",
+            "http://music.youtube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://youtube.com/channel/UC123",
+            "https://youtube.com/browse/MPREb_123",
+            "https://www.youtube.com/shorts/abc123",
+            "http://youtu.be/dQw4w9WgXcQ",
+            "http://deezer.com/track/123",
+            "https://m.soundcloud.com/daft-punk/get-lucky",
+            "\"https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\"",
+        ] {
+            assert!(looks_like_music_url(url), "expected URL to match: {url}");
+        }
+        for plain in [
+            "",
+            "кино группа крови",
+            "https://example.com/music",
+            "https://youtube.com/",
+            "https://youtube.com/results?search_query=kino",
+            "spotify",
+        ] {
+            assert!(!looks_like_music_url(plain), "expected non-URL to be rejected: {plain}");
+        }
     }
 }
 
@@ -1226,12 +1776,36 @@ impl Md3eUi {
         if self.search == self.search_sent {
             return;
         }
+        if looks_like_music_url(&self.search) {
+            return;
+        }
         let waited = self.search_edited.map_or(SEARCH_DEBOUNCE, |t| t.elapsed());
         if self.search.trim().is_empty() || waited >= SEARCH_DEBOUNCE {
             self.search_sent = self.search.clone();
             out.push(Command::Search(self.search.clone()));
         } else {
             ctx.request_repaint_after(SEARCH_DEBOUNCE - waited);
+        }
+    }
+
+    /// Prepends a submitted search query to `Prefs::search_history` (deduplicated, capped at 12).
+    fn remember_search(state: &ViewState, raw: &str, out: &mut Vec<Command>) {
+        let q = raw.trim();
+        if q.chars().count() < 2 || q.starts_with("http://") || q.starts_with("https://") || q.starts_with("spotify:") || q.starts_with("nikgob:") {
+            return;
+        }
+        let mut next: Vec<String> = Vec::with_capacity(state.prefs.search_history.len() + 1);
+        next.push(q.to_owned());
+        for existing in &state.prefs.search_history {
+            if !existing.eq_ignore_ascii_case(q) && existing.to_lowercase() != q.to_lowercase() {
+                next.push(existing.clone());
+            }
+            if next.len() >= 12 {
+                break;
+            }
+        }
+        if next != state.prefs.search_history {
+            out.push(Command::SetPref(nikgob_view::PrefPatch::SearchHistory(next)));
         }
     }
 }
@@ -1320,12 +1894,13 @@ impl Md3eUi {
 
 impl Md3eUi {
     /// The rail's destinations, in order: Главная, Библиотека, Загрузки,
-    /// then Настройки at the bottom (also Ctrl+1…4).
-    fn destinations() -> [Route; 4] {
+    /// Статистика, then Настройки at the bottom (also Ctrl+1…5).
+    fn destinations() -> [Route; 5] {
         [
             Route::Home,
             Route::Library(Default::default()),
             Route::Downloads(Default::default()),
+            Route::Stats,
             Route::Settings,
         ]
     }
@@ -1351,7 +1926,16 @@ impl Md3eUi {
 
     /// Draws the rail in `rail_rect` and handles its clicks. True when a
     /// destination was picked.
-    fn rail(&mut self, ui: &mut Ui, rail_rect: Rect, expansion: f32, state: &ViewState, out: &mut Vec<Command>) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn rail(
+        &mut self,
+        ui: &mut Ui,
+        rail_rect: Rect,
+        expansion: f32,
+        can_toggle: bool,
+        state: &ViewState,
+        out: &mut Vec<Command>,
+    ) -> bool {
         let ctx = ui.ctx().clone();
         let of = |r: &Route| match r {
             Route::Home | Route::World(_) | Route::Mix { .. } | Route::NewReleases => Some(0),
@@ -1359,6 +1943,7 @@ impl Md3eUi {
                 Some(1)
             }
             Route::Downloads(_) => Some(2),
+            Route::Stats | Route::History => Some(3),
             Route::Settings | Route::Marks | Route::Devices | Route::Stream(_) | Route::Lyrics => None,
         };
         // A service's page belongs where it was opened from (the search
@@ -1371,10 +1956,58 @@ impl Md3eUi {
             .filter(|_| matches!(self.route(), Route::Stream(_)))
             .map_or_else(|| of(self.route()), of);
         let pending = state.downloads.confirm.iter().filter(|c| c.answerable()).count() as u32;
+        // Liquid Glass: always uses the unified sidebar / compact icon rail
+        // (never falling back to Material NavRail or FabMenu).
+        if crate::glass::liquid(&ctx) {
+            let nav = nikgob_core::i18n::nav();
+            let items = [
+                sidebar::Item { icon: Icon::Home, label: nav.home, badge: 0 },
+                sidebar::Item { icon: Icon::LibraryMusic, label: nav.library, badge: 0 },
+                sidebar::Item { icon: Icon::Download, label: nav.downloads, badge: pending },
+                sidebar::Item { icon: Icon::Equalizer, label: nav.stats, badge: 0 },
+                sidebar::Item { icon: Icon::Settings, label: nav.settings, badge: 0 },
+            ];
+            // A playlist of the list is lit there rather than Библиотека.
+            let playlist = match self.route() {
+                Route::Playlist(id) if state.library.playlists.iter().any(|p| p.id == *id) => Some(*id),
+                _ => None,
+            };
+            let chosen = if playlist.is_some() {
+                None
+            } else if matches!(self.route(), Route::Settings | Route::Marks | Route::Devices) {
+                Some(4)
+            } else {
+                selected
+            };
+            let mut slot_ui = ui.new_child(UiBuilder::new().max_rect(rail_rect).id_salt("liquid-sidebar-slot"));
+            let so = sidebar::show(
+                &mut slot_ui,
+                rail_rect,
+                expansion,
+                can_toggle,
+                self.rail_expanded,
+                &items,
+                chosen,
+                playlist,
+                state,
+            );
+            if so.toggle_expand {
+                self.rail_expanded = !self.rail_expanded;
+            }
+            if let Some(add) = &so.add {
+                self.pages.add_dropdown(add, out);
+            }
+            if let Some(id) = so.playlist {
+                self.navigate(&ctx, Route::Playlist(id), out);
+                return true;
+            }
+            return self.pick_destination(&ctx, so.picked, state, out);
+        }
         let items = [
             RailItem { icon: Icon::Home, label: nikgob_core::i18n::nav().home, badge: None },
             RailItem { icon: Icon::LibraryMusic, label: nikgob_core::i18n::nav().library, badge: None },
             RailItem { icon: Icon::Download, label: nikgob_core::i18n::nav().downloads, badge: Some(pending) },
+            RailItem { icon: Icon::Equalizer, label: nikgob_core::i18n::nav().stats, badge: None },
         ];
         let bottom = [RailItem { icon: Icon::Settings, label: nikgob_core::i18n::nav().settings, badge: None }];
         let rail_out = ui
@@ -1384,6 +2017,10 @@ impl Md3eUi {
                     id: egui::Id::new("md3e-rail"),
                     expansion,
                     fab: Some((Icon::Add, nikgob_core::i18n::common().add)),
+                    // Glass: the add menu's own button is the FAB (a second
+                    // one under the glass island would show as it morphs);
+                    // Material covers the rail's with the surface.
+                    fab_drawn: crate::glass::on(&ctx),
                     items: &items,
                     bottom: &bottom,
                     selected,
@@ -1392,23 +2029,45 @@ impl Md3eUi {
                 .show(ui)
             })
             .inner;
-        let picked = rail_out
-            .clicked
-            .or(rail_out.bottom_clicked.map(|_| 3))
-            .map(|i| Self::destinations()[i].clone());
+        let picked = rail_out.clicked.or(rail_out.bottom_clicked.map(|_| 4));
+        let went = self.pick_destination(&ctx, picked, state, out);
+        if let Some(fab) = &rail_out.fab {
+            if crate::glass::on(&ctx) {
+                crate::glass::with_glass_scope(&ctx, || self.pages.add_menu(ui, fab, out));
+            } else {
+                self.pages.add_menu(ui, fab, out);
+            }
+        }
+        went
+    }
+
+    /// Goes to the destination picked in the rail or the sidebar (its
+    /// index in [`Self::destinations`]). True when one was.
+    fn pick_destination(&mut self, ctx: &Context, picked: Option<usize>, state: &ViewState, out: &mut Vec<Command>) -> bool {
+        let picked = picked.map(|i| Self::destinations()[i].clone());
         if let Some(r) = picked.clone() {
             // The page the search was typed over: its destination leaves the
             // results for it too.
             if self.route() == &r {
                 self.search.clear();
+                self.search_page = false;
+                self.search_preview_open = false;
             }
-            let arrived = self.route() != &r;
-            self.navigate(&ctx, r.clone(), out);
-            self.to_section_root(&r, state, arrived);
-        }
-        if let Some(fab) = &rail_out.fab {
-            self.pages.add_menu(ui, fab, out);
+            self.pick_section(ctx, r, state, out);
         }
         picked.is_some()
+    }
+
+    /// A section opened by its own button (the rail, the sidebar, Ctrl+1…5):
+    /// Главная and the rest start at their top. Already on it, its button
+    /// goes back to the beginning of the feed instead of doing nothing;
+    /// arrived at anew, the section opens from its first row. The history's
+    /// back and forward are no such buttons: they bring a page back exactly
+    /// where it was scrolled ([`Self::arrive`]).
+    fn pick_section(&mut self, ctx: &Context, route: Route, state: &ViewState, out: &mut Vec<Command>) {
+        let arrived = self.route() != &route;
+        self.navigate(ctx, route.clone(), out);
+        self.to_section_root(&route, state, arrived);
+        self.pages.scroll_to(route, 0.0);
     }
 }

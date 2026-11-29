@@ -166,6 +166,28 @@ impl AudioAnalysis {
     }
 }
 
+/// Computes integrated album loudness in LUFS from `(duration_secs, lufs)` pairs
+/// using energy-weighted power averaging across tracks. Returns `None` if fewer
+/// than 2 finite track measurements are provided.
+pub fn album_loudness_lufs(tracks: &[(f64, f64)]) -> Option<f64> {
+    let mut energy = 0.0_f64;
+    let mut weight = 0.0_f64;
+    let mut count = 0usize;
+    for &(dur, lufs) in tracks {
+        if !dur.is_finite() || dur <= 0.0 || !lufs.is_finite() || lufs < -70.0 || lufs > 10.0 {
+            continue;
+        }
+        energy += dur * 10.0_f64.powf(lufs / 10.0);
+        weight += dur;
+        count += 1;
+    }
+    if count < 2 || weight <= 0.0 || energy <= 0.0 {
+        return None;
+    }
+    let avg = 10.0 * (energy / weight).log10();
+    avg.is_finite().then_some(avg)
+}
+
 /// Decodes `path` once and runs the requested analyses. `duration_hint` (from
 /// the container) spreads the spectrum windows over the whole file.
 pub fn analyze_file(

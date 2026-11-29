@@ -18,7 +18,7 @@ use nikgob_view::{self as v, Command, CoverShape, NpSlot, Prefs, Route, ViewStat
 
 use super::pages::settings_help;
 pub use super::pages::SettingId;
-pub use super::pages::settings_help::{DrawnRow, Level, TABS};
+pub use super::pages::settings_help::{ALL, DrawnRow, Level, TABS};
 use super::{Md3eUi, PaneTab};
 use nikgob_view::presets::Area;
 
@@ -189,57 +189,9 @@ impl Value {
     }
 }
 
-use v::ListKind as L;
 use v::PlayerButton as B;
 use v::RadioKind as K;
-use v::SourceKey as Src;
 const KINDS: [K; 4] = [K::Track, K::Artist, K::Mix, K::Autoplay];
-
-/// Every row, in the order of the tabs and pages.
-pub const ALL: &[SettingId] = {
-    use SettingId::*;
-    &[
-        // Музыка.
-        OutputDevice, Gapless, Crossfade, Normalization, Equalizer, TrackSpeed, KeepTimbre, Autoplay, AutoplayWorld, SearchPlay, RadioNoRepeat,
-        ListShuffle(L::Mix), ListShuffle(L::OwnPlaylist), ListShuffle(L::Album), ListShuffle(L::ReadyPlaylist), ShuffleRadio,
-        Preset(Area::Recs), MixesDownloadedOnly, RadioNewShare, NewShareBy(K::Track), NewShareBy(K::Artist), NewShareBy(K::Mix), NewShareBy(K::Autoplay),
-        MixesWithNew, RadioExplore, RadioUnheard, GraphUse, SoundNeural, SoundDevice, MixCardsWave, DislikeButton, DislikeSkips, DislikeSkipEverywhere, Marks, AlbumOpens,
-        AlbumVersions, RadioSource,
-        // Тексты.
-        Preset(Area::Lyrics), LyricsStyle, LyricsUnit, LyricsSmooth, LightSpeed, WaveJump, JumpSpeed, LyricsLift, LyricsScale, LyricsLead,
-        LyricsDim, LyricsCascade,
-        LyricsGlow, LyricsSoftEdges, LyricsSoftDepth, LyricsSoftStrength, LyricsSoftFade, LyricsGap, LyricsGapWaves, LyricsGapHeight,
-        LyricsGapSize, LyricsCountdown, WaveFallback, LyricsReturn, LyricsGenius, SaveLyrics, LyricsCheck, LyricsKeepMisfits, LyricsWordsPlaying,
-        LyricsLinesAuto, LyricsStreams, LyricsStreamKeep, LyricsRecognize, LyricsModels,
-        // Вид.
-        Language, Theme, Scheme, Contrast, Preset(Area::Track), SettingId::CoverShape, ShapeRange, ShapePick, CoverSpin, CoverDir,
-        CoverSpinSpeed, CoverPulse, CoverPulseStrength, CoverPauseMorph, Ring, RingStyle,
-        Ambient, AmbientStrength, BgShapes, BgCount, BgSize, BgOpacity, BgSpeed, BgReact, BgColors, BgHue, ProgressWave, NpVolume,
-        NpVolumeHold, CoverClickPause, DblClickShape, TapWait, NpMotion, PlayerButton(B::Shuffle), PlayerButton(B::Repeat),
-        PlayerButton(B::Like), PlayerButton(B::AddToPlaylist), PlayerButton(B::Queue), PlayerButton(B::Lyrics), PlayerButton(B::Sound),
-        HomeSections, MixesProfiles, MixesEverything, MixesMoods, MixesOnRepeat, BackgroundCards, ProfileNames, HiddenMixes, AlbumDate,
-        LikedAlbumsPlace, UiScale, RailCompact, NavRoot, ReducedMotion, Tooltips, TrackMenu, PaneLyrics, PaneInfo,
-        // Сервисы.
-        SpotifyEnabled, Spotify, SpotifyPersonal, SpotifyPlayback, SpotifySoloist, ImportSpotify, YouTubeEnabled, YouTube,
-        YouTubeCookies, ImportYouTube, SoundCloudEnabled, SoundCloud, SoundCloudToken, ImportSoundCloud, DeezerEnabled, PushLikes,
-        AlbumLike, SingleLike, PlaylistSync, ImportFiles, ImportSavedSongs, StreamCache,
-        // Загрузки.
-        Preset(Area::Sources), DownloadSource(Src::Torrents), DownloadSource(Src::Khinsider), DownloadSource(Src::Soulseek),
-        DownloadSource(Src::Qobuz),
-        DownloadSource(Src::Tidal), DownloadSource(Src::Squidify), DownloadSource(Src::Archive), DownloadSource(Src::Bandcamp),
-        DownloadSource(Src::Soundcloud), DownloadSource(Src::Dogmazic), DownloadSource(Src::Junkyard),
-        LikeDownload, UpgradeBar, UpgradeEvery, OpusBitrate, UpgradeAuto, YoutubeFallback, FakeFlac, FakeRestore, Soulseek, SoulseekShare, Prowlarr,
-        Preset(Area::Seeding), NoSeed, SeedLimit, SeedDays, SeedRatio, DownloadLimit, UploadLimit, SoulseekUpload,
-        // Межсеть.
-        MeshDevices, MeshNearby, MeshKeepMasters, MeshEnabled, ApiEnabled, ApiAccess, ApiPort, ApiTokens,
-        // Система.
-        UserName, Autostart, AutostartHidden, Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
-        LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData,
-        // Для разработчика.
-        LyricsUi, LyricsGpu, LyricsModelsAuto, MusicBrainz, AcoustId, LastfmKey, ListenbrainzToken, BackgroundCountsLess,
-        ProfilesSplit, GraphServices, GraphOpenData, GraphPersonal, LibraryAsTaste, DislikeInRecs, DemoProfile, FirstRun,
-    ]
-};
 
 /// The row's name for files and plans: `CoverShape`, `NewShareBy-Track`,
 /// `DownloadSource-Qobuz`.
@@ -284,12 +236,13 @@ fn spec(id: SettingId) -> Spec {
         S::Theme | S::Contrast | S::NpVolume | S::CoverShape | S::CoverDir | S::RingStyle | S::Ambient | S::BgColors
         | S::LyricsStyle | S::LyricsUnit | S::NpMotion | S::ToastTime | S::LyricsUi | S::LyricsGpu | S::LyricsStreamKeep
         | S::OpusBitrate | S::RadioNewShare | S::ProfileNames | S::LikeDownload | S::AlbumLike | S::SingleLike
-        | S::LikedAlbumsPlace | S::UpgradeBar | S::UpgradeAuto | S::YoutubeFallback | S::PlaylistSync | S::AlbumDate => Spec::Choice(Segments),
+        | S::LikedAlbumsPlace | S::UpgradeBar | S::UpgradeAuto | S::YoutubeFallback | S::PlaylistSync | S::AlbumDate
+        | S::DesignStyle | S::GlassVariant => Spec::Choice(Segments),
         // Swatches, picked like segments.
         S::BgHue => Spec::Choice(Segments),
         S::Language | S::Scheme | S::WaveFallback | S::LyricsGap | S::DblClickShape | S::NewShareBy(_) | S::RadioNoRepeat | S::RadioExplore
         | S::RadioUnheard | S::BackgroundCards | S::BgShapes | S::UpgradeEvery | S::FakeFlac | S::ListShuffle(_) | S::AlbumOpens
-        | S::SearchPlay => Spec::Choice(Menu),
+        | S::SearchPlay | S::NormalizationMode | S::VolumeBoost => Spec::Choice(Menu),
         S::SoundNeural => Spec::Fixed(Menu, "a mode downloads the neural sound model; the sweep leaves it as it is"),
         S::SoundDevice => Spec::Fixed(Menu, "open only with the neural sound analysis on, which downloads its model"),
         S::MixCardsWave => Spec::Choice(Menu),
@@ -301,6 +254,7 @@ fn spec(id: SettingId) -> Spec {
         S::CoverPulseStrength => Spec::Slider(|p| &mut p.cover_pulse_strength, 0.02, 0.15, 0.01),
         S::HomeSections => Spec::HomeSections,
         S::ProgressWave => Spec::Switch(|p| &mut p.progress_wave),
+        S::ShowBitrate => Spec::Switch(|p| &mut p.show_bitrate),
         S::NpVolumeHold => Spec::Slider(|p| &mut p.np_volume_pop_hold, 0.3, 3.0, 0.1),
         S::ShapeRange => Spec::ShapeRange,
         S::ShapePick => Spec::ShapePick,
@@ -324,7 +278,6 @@ fn spec(id: SettingId) -> Spec {
         S::LyricsLead => Spec::Slider(|p| &mut p.lyrics_lead, -0.5, 0.5, 0.05),
         S::LyricsCascade => Spec::Switch(|p| &mut p.lyrics_cascade),
         S::LyricsGlow => Spec::Switch(|p| &mut p.lyrics_glow),
-        S::LyricsGapWaves => Spec::Slider(|p| &mut p.lyrics_gap_waves, 3.0, 16.0, 1.0),
         S::LyricsGapHeight => Spec::Slider(|p| &mut p.lyrics_gap_height, 0.5, 2.0, 0.05),
         S::LyricsGapSize => Spec::Slider(|p| &mut p.lyrics_gap_size, 0.8, 1.5, 0.05),
         S::LyricsCountdown => Spec::Switch(|p| &mut p.lyrics_countdown),
@@ -336,6 +289,7 @@ fn spec(id: SettingId) -> Spec {
         S::PaneLyrics => Spec::Switch(|p| &mut p.pane_lyrics),
         S::PaneInfo => Spec::Switch(|p| &mut p.pane_info),
         S::ReducedMotion => Spec::Switch(|p| &mut p.reduced_motion),
+        S::ReduceTransparency => Spec::Switch(|p| &mut p.reduce_transparency),
         S::Tooltips => Spec::Switch(|p| &mut p.tooltips),
         S::FpsLimit => Spec::Count(|p| &mut p.fps_limit, 30.0, 144.0, 1.0),
         // Основные.
@@ -370,8 +324,14 @@ fn spec(id: SettingId) -> Spec {
         S::KeepTimbre => Spec::Switch(|p| &mut p.keep_timbre),
         S::LibraryDir | S::MastersDir | S::Inbox | S::ExportData | S::FakeRestore | S::DemoProfile | S::FirstRun => Spec::Fixed(Action, BUTTONS),
         S::Trash => Spec::Switch(|p| &mut p.use_trash),
-        S::MusicBrainz | S::AcoustId | S::LastfmKey | S::ListenbrainzToken | S::Prowlarr | S::Soulseek | S::SpotifyPersonal
+        S::MusicBrainz | S::AcoustId | S::LastfmKey | S::LastfmSecret | S::ListenbrainzToken | S::Prowlarr | S::Soulseek | S::SpotifyPersonal
         | S::YouTubeCookies | S::SoundCloudToken => Spec::Fixed(Field, SECRET),
+        S::LastfmAuth => Spec::Fixed(Action, ACCOUNT),
+        S::DiscordRpc => Spec::Switch(|p| &mut p.discord_rpc),
+        S::ScrobbleListenbrainz => Spec::Switch(|p| &mut p.scrobble_listenbrainz),
+        S::ScrobbleLastfm => Spec::Switch(|p| &mut p.scrobble_lastfm),
+        S::ProtocolNikgob => Spec::Switch(|p| &mut p.protocol_nikgob),
+        S::ProtocolSpotify => Spec::Switch(|p| &mut p.protocol_spotify),
         // Рекомендации.
         S::MixesDownloadedOnly => Spec::Switch(|p| &mut p.mixes_downloaded_only),
         S::MixesWithNew => Spec::Switch(|p| &mut p.mixes_with_new),
@@ -462,6 +422,7 @@ pub fn needs(id: SettingId) -> Option<&'static str> {
     match (spec(id), id) {
         (Spec::Fixed(_, why), _) => Some(why),
         (_, S::LyricsGpu) if !cfg!(windows) => Some("Windows only (DirectML)"),
+        (_, S::ProtocolNikgob | S::ProtocolSpotify) if !cfg!(windows) => Some("Windows only (URL protocol handler)"),
         (_, id) if id.level() == Level::Dev => Some("«Для разработчика»: drawn in «Подробно» of the owner's own builds only"),
         (_, S::DownloadSource(_)) => Some("drawn only for the sources the runtime lists as available"),
         (_, S::Gapless | S::Crossfade) => Some("faded while Spotify Soloist plays"),
@@ -663,7 +624,7 @@ pub fn enable(id: SettingId, p: &mut Prefs) {
         S::WaveJump | S::JumpSpeed => p.lyrics_style = 2,
         S::LyricsLift => p.lyrics_style = 0,
         S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade => p.lyrics_soft_edges = true,
-        S::LyricsGapWaves | S::LyricsGapHeight => {
+        S::LyricsGapHeight => {
             if !matches!(p.lyrics_gap_style, 1 | 3) {
                 p.lyrics_gap_style = 1;
             }
@@ -702,8 +663,9 @@ pub fn screens(id: SettingId) -> Vec<Screen> {
     match id {
         S::Language => vec![Home, Library, Album, Np, NpQueue],
         S::Theme | S::Contrast | S::Scheme => vec![Home, Album, Np, NpLyrics],
+        S::DesignStyle | S::GlassVariant | S::ReduceTransparency => vec![Home, Library, Np],
         S::ProgressWave => vec![Np, NpPaused, Home],
-        S::NpVolume | S::NpVolumeHold | S::FpsLimit | S::DislikeButton | S::PlayerButton(_) => vec![Np],
+        S::NpVolume | S::NpVolumeHold | S::ShowBitrate | S::FpsLimit | S::DislikeButton | S::PlayerButton(_) => vec![Np],
         S::CoverShape | S::Ring | S::RingStyle | S::CoverPauseMorph => vec![Np, NpPaused, NpLyrics],
         S::AlbumDate => vec![Album],
         S::ShapeRange | S::ShapePick | S::Ambient | S::AmbientStrength => vec![Np, NpPaused],
@@ -715,7 +677,7 @@ pub fn screens(id: SettingId) -> Vec<Screen> {
         S::Preset(Area::Lyrics) | S::LyricsStyle | S::LyricsUnit | S::WaveFallback | S::WaveJump | S::JumpSpeed | S::LyricsLift
         | S::LightSpeed | S::LyricsSmooth | S::LyricsDim | S::LyricsScale | S::LyricsLead | S::LyricsGlow | S::LyricsCascade | S::LyricsSoftEdges
         | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade => vec![NpLyrics],
-        S::LyricsGap | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize => vec![NpLyricsGap],
+        S::LyricsGap | S::LyricsGapHeight | S::LyricsGapSize => vec![NpLyricsGap],
         S::LyricsCountdown => vec![NpLyricsCountdown],
         S::RailCompact => vec![Home, Library],
         S::UiScale => vec![Home, Np],
@@ -763,7 +725,6 @@ pub fn animated(id: SettingId) -> bool {
             | S::LyricsSmooth
             | S::LyricsCascade
             | S::LyricsGap
-            | S::LyricsGapWaves
             | S::LyricsGapHeight
             | S::LyricsCountdown
             | S::ReducedMotion
@@ -909,7 +870,7 @@ mod tests {
         use SettingId as S;
         let pos = |id: SettingId| ALL.iter().position(|x| *x == id).unwrap_or(usize::MAX);
         match id {
-            S::OutputDevice | S::Gapless | S::Crossfade | S::Normalization | S::Equalizer | S::TrackSpeed | S::KeepTimbre
+            S::OutputDevice | S::Gapless | S::Crossfade | S::Normalization | S::NormalizationMode | S::VolumeBoost | S::Equalizer | S::TrackSpeed | S::KeepTimbre
             | S::Autoplay | S::AutoplayWorld | S::SearchPlay | S::ListShuffle(_) | S::Marks | S::PlayerButton(_) | S::NavRoot | S::UiScale
             | S::AlbumOpens | S::AlbumVersions
 
@@ -918,12 +879,13 @@ mod tests {
             | S::RadioSource | S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth
             | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade
             | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftDepth | S::LyricsSoftStrength | S::LyricsSoftFade | S::LyricsGap
-            | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn
+            | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn
             | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsWordsPlaying | S::LyricsLinesAuto | S::LyricsStreams
-            | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsModels | S::Language | S::Theme | S::Scheme | S::Contrast | S::CoverShape
+            | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsModels | S::Language | S::Theme | S::Scheme | S::Contrast
+            | S::DesignStyle | S::GlassVariant | S::ReduceTransparency | S::CoverShape
             | S::ShapeRange | S::ShapePick | S::CoverSpin | S::CoverDir | S::CoverPulse | S::CoverPauseMorph | S::Ring
             | S::RingStyle | S::Ambient | S::AmbientStrength | S::BgShapes | S::BgCount
-            | S::BgSize | S::BgOpacity | S::BgSpeed | S::BgReact | S::BgColors | S::BgHue | S::ProgressWave | S::NpVolume
+            | S::BgSize | S::BgOpacity | S::BgSpeed | S::BgReact | S::BgColors | S::BgHue | S::ProgressWave | S::ShowBitrate | S::NpVolume
             | S::NpVolumeHold | S::CoverClickPause | S::DblClickShape | S::TapWait | S::NpMotion | S::MixesProfiles
             | S::MixesEverything | S::MixesMoods | S::MixesOnRepeat | S::BackgroundCards | S::ProfileNames
             | S::HiddenMixes | S::AlbumDate | S::LikedAlbumsPlace | S::RailCompact | S::ReducedMotion | S::Tooltips
@@ -937,7 +899,8 @@ mod tests {
             | S::AutostartHidden | S::FpsLimit | S::TrayKeepWindow | S::AutoDownloads | S::StreamAnalysis | S::LyricsSeparate
             | S::LyricsDeep | S::LyricsWordsAll | S::ToastTime | S::DownloadToasts | S::LibraryDir | S::MastersDir | S::Inbox
             | S::Trash | S::ExportData | S::LyricsUi | S::LyricsGpu | S::LyricsModelsAuto | S::MusicBrainz | S::AcoustId
-            | S::LastfmKey | S::ListenbrainzToken | S::BackgroundCountsLess | S::ProfilesSplit | S::GraphServices
+            | S::LastfmKey | S::LastfmSecret | S::LastfmAuth | S::ListenbrainzToken | S::DiscordRpc | S::ScrobbleListenbrainz | S::ScrobbleLastfm
+            | S::ProtocolNikgob | S::ProtocolSpotify | S::BackgroundCountsLess | S::ProfilesSplit | S::GraphServices
             | S::GraphOpenData | S::GraphPersonal | S::LibraryAsTaste | S::DislikeInRecs | S::DemoProfile | S::FirstRun | S::CoverSpinSpeed
             | S::CoverPulseStrength | S::HomeSections | S::Preset(_) | S::ApiEnabled | S::ApiAccess | S::ApiPort
             | S::ApiTokens | S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters | S::LyricsKeepMisfits => pos(id),

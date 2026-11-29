@@ -96,7 +96,7 @@ impl SideSheet {
         let screen = ctx.content_rect();
         let mut out = SheetOutput::default();
 
-        let scrim = common::scrim(ctx, self.id.with("scrim"), pres.alpha());
+        let scrim = super::dialog::scrim(ctx, self.id.with("scrim"), pres.alpha());
         if was_open
             && (scrim.clicked() || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
         {
@@ -128,47 +128,62 @@ impl SideSheet {
             .interactable(true)
             .show(ctx, |ui| {
                 let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
-                paint::shadow(ui.painter(), r, radii, Elevation::Level1);
-                paint::container(
-                    ui.painter(),
-                    r,
-                    radii,
-                    s.surface_container_low,
-                    Stroke::NONE,
-                );
-                ui.interact(r, id.with("sheet-bg"), Sense::click());
-                let mut inner = r.shrink2(vec2(24.0, 24.0));
-                if let Some(title) = &title {
-                    let g = common::line(
+                if theme.glass.is_some() {
+                    // Liquid Glass: an inset glass panel, its corners concentric
+                    // with the window's.
+                    crate::glass::Glass::new(r.shrink(8.0)).squircle(crate::glass::SHEET_RADIUS - 8.0).large(true).paint(ui.painter());
+                } else {
+                    paint::shadow(ui.painter(), r, radii, Elevation::Level1);
+                    paint::container(
                         ui.painter(),
-                        title,
-                        TypeRole::HeadlineSmall.style(),
-                        s.on_surface,
-                        inner.width() - 56.0,
+                        r,
+                        radii,
+                        s.surface_container_low,
+                        Stroke::NONE,
                     );
-                    ui.painter()
-                        .galley(pos2(inner.left(), inner.top() + 4.0), g, s.on_surface);
-                    let btn = Rect::from_min_size(
-                        pos2(inner.right() - 40.0, inner.top()),
-                        vec2(40.0, 40.0),
-                    );
-                    let resp = ui
-                        .scope_builder(UiBuilder::new().max_rect(btn), |ui| {
-                            ui.add(
-                                IconButton::new(Icon::Close)
-                                    .size(Size::S)
-                                    .style(Style::Standard)
-                                    .tooltip("Close")
-                                    .id_salt("sheet-close"),
-                            )
-                        })
-                        .inner;
-                    close_clicked = resp.clicked();
-                    inner.min.y += 56.0;
                 }
-                let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
-                child.set_clip_rect(r.intersect(ui.clip_rect()));
-                content(&mut child);
+                ui.interact(r, id.with("sheet-bg"), Sense::click());
+                let run_inner = |ui: &mut Ui| {
+                    let mut inner = r.shrink2(vec2(24.0, 24.0));
+                    if let Some(title) = &title {
+                        // On glass the title is the glass's own monochrome label.
+                        let ink = if theme.glass.is_some() { crate::glass::label(&theme) } else { s.on_surface };
+                        let g = common::line(
+                            ui.painter(),
+                            title,
+                            TypeRole::HeadlineSmall.style(),
+                            ink,
+                            inner.width() - 56.0,
+                        );
+                        ui.painter()
+                            .galley(pos2(inner.left(), inner.top() + 4.0), g, ink);
+                        let btn = Rect::from_min_size(
+                            pos2(inner.right() - 40.0, inner.top()),
+                            vec2(40.0, 40.0),
+                        );
+                        let resp = ui
+                            .scope_builder(UiBuilder::new().max_rect(btn), |ui| {
+                                ui.add(
+                                    IconButton::new(Icon::Close)
+                                        .size(Size::S)
+                                        .style(Style::Standard)
+                                        .tooltip("Close")
+                                        .id_salt("sheet-close"),
+                                )
+                            })
+                            .inner;
+                        close_clicked = resp.clicked();
+                        inner.min.y += 56.0;
+                    }
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+                    child.set_clip_rect(r.intersect(ui.clip_rect()));
+                    content(&mut child);
+                };
+                if theme.glass.is_some() {
+                    crate::glass::with_glass_scope(ctx, || run_inner(ui));
+                } else {
+                    run_inner(ui);
+                }
             });
         if was_open && close_clicked {
             out.dismissed = true;
@@ -232,7 +247,7 @@ impl BottomSheet {
         let screen = ctx.content_rect();
         let mut out = SheetOutput::default();
 
-        let scrim = common::scrim(ctx, self.id.with("scrim"), pres.alpha());
+        let scrim = super::dialog::scrim(ctx, self.id.with("scrim"), pres.alpha());
         if was_open
             && (scrim.clicked() || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
         {
@@ -269,30 +284,38 @@ impl BottomSheet {
             .interactable(true)
             .show(ctx, |ui| {
                 let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
-                paint::shadow(ui.painter(), r, radii, Elevation::Level1);
-                paint::container(
-                    ui.painter(),
-                    r,
-                    radii,
-                    s.surface_container_low,
-                    Stroke::NONE,
-                );
+                if theme.glass.is_some() {
+                    // Liquid Glass: a glass sheet inset from the window's edges,
+                    // its bottom running off the screen.
+                    let panel = Rect::from_min_max(r.min + vec2(8.0, 0.0), r.max + vec2(-8.0, crate::glass::SHEET_RADIUS));
+                    crate::glass::Glass::new(panel).squircle(crate::glass::SHEET_RADIUS).large(true).paint(ui.painter());
+                } else {
+                    paint::shadow(ui.painter(), r, radii, Elevation::Level1);
+                    paint::container(
+                        ui.painter(),
+                        r,
+                        radii,
+                        s.surface_container_low,
+                        Stroke::NONE,
+                    );
+                }
                 ui.interact(r, id.with("sheet-bg"), Sense::click());
 
                 // Drag handle + the strip around it.
                 let strip = Rect::from_min_size(r.min, vec2(w, 40.0));
                 let grab = ui.interact(strip, id.with("grab"), Sense::drag());
                 let handle_c = pos2(r.center().x, r.top() + 16.0);
-                let handle_alpha = if grab.hovered() || grab.dragged() {
+                let handle_alpha = if (!crate::suppress_hover(ui.ctx()) && grab.hovered()) || grab.dragged() {
                     1.0
                 } else {
                     0.4
                 };
+                let handle_ink = if theme.glass.is_some() { crate::glass::label_variant(&theme) } else { s.on_surface_variant };
                 paint::container(
                     ui.painter(),
                     Rect::from_center_size(handle_c, vec2(32.0, 4.0)),
                     Radii::all(shape::FULL),
-                    common::fade(s.on_surface_variant, handle_alpha),
+                    common::fade(handle_ink, handle_alpha),
                     Stroke::NONE,
                 );
                 grab.widget_info(|| {
@@ -312,7 +335,11 @@ impl BottomSheet {
                 );
                 let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
                 child.set_clip_rect(r.intersect(ui.clip_rect()));
-                content(&mut child);
+                if theme.glass.is_some() {
+                    crate::glass::with_glass_scope(ctx, || content(&mut child));
+                } else {
+                    content(&mut child);
+                }
             });
         if was_open {
             if let Some(v) = drag_value {
@@ -365,15 +392,25 @@ impl SupportingPane {
     }
 
     pub fn show<R>(self, ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
-        let s = Theme::get(ui.ctx()).scheme;
+        let theme = Theme::get(ui.ctx());
         let rect = ui.available_rect_before_wrap();
-        paint::container(
-            ui.painter(),
-            rect,
-            Radii::all(self.radius),
-            s.surface_container_low,
-            Stroke::NONE,
-        );
+        if let Some(ct) = crate::glass::surface::card(&theme, 0, false) {
+            paint::container(
+                ui.painter(),
+                rect,
+                Radii::all(self.radius.min(ct.radius)),
+                ct.fill,
+                ct.stroke,
+            );
+        } else {
+            paint::container(
+                ui.painter(),
+                rect,
+                Radii::all(self.radius),
+                theme.scheme.surface_container_low,
+                Stroke::NONE,
+            );
+        }
         let inner = rect.shrink(self.padding);
         let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
         child.set_clip_rect(rect.intersect(ui.clip_rect()));

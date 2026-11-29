@@ -77,15 +77,36 @@ fn paint_checkbox(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, mixed: bo
     let theme = Theme::get(ctx);
     let (s, motion) = (&theme.scheme, theme.motion);
     let filled = on || mixed;
-    let (fill, outline, mark) = match (enabled, filled) {
-        (true, true) => (s.primary, common::clear(s.primary), s.on_primary),
-        (true, false) => (common::clear(s.primary), s.on_surface_variant, common::clear(s.on_primary)),
-        (false, true) => (common::fade(s.on_surface, state::DISABLED_CONTENT), common::clear(s.on_surface), s.surface),
-        (false, false) => (
-            common::clear(s.on_surface),
-            common::fade(s.on_surface, state::DISABLED_CONTENT),
-            common::clear(s.surface),
-        ),
+    let glass_cb = crate::glass::surface::checkbox(&theme);
+    let (fill, outline, outline_w, mark, radius) = if let Some(cb) = glass_cb {
+        let ow = cb.stroke_off.width.max(1.0);
+        let (f, o, m) = match (enabled, filled) {
+            (true, true) => (cb.fill_on, common::clear(cb.fill_on), cb.check_fg),
+            (true, false) => (common::clear(cb.fill_on), cb.stroke_off.color, common::clear(cb.check_fg)),
+            (false, true) => (
+                common::fade(s.on_surface, state::DISABLED_CONTENT),
+                common::clear(s.on_surface),
+                s.surface,
+            ),
+            (false, false) => (
+                common::clear(s.on_surface),
+                common::fade(cb.stroke_off.color, state::DISABLED_CONTENT),
+                common::clear(s.surface),
+            ),
+        };
+        (f, o, ow, m, cb.radius)
+    } else {
+        let (f, o, m) = match (enabled, filled) {
+            (true, true) => (s.primary, common::clear(s.primary), s.on_primary),
+            (true, false) => (common::clear(s.primary), s.on_surface_variant, common::clear(s.on_primary)),
+            (false, true) => (common::fade(s.on_surface, state::DISABLED_CONTENT), common::clear(s.on_surface), s.surface),
+            (false, false) => (
+                common::clear(s.on_surface),
+                common::fade(s.on_surface, state::DISABLED_CONTENT),
+                common::clear(s.surface),
+            ),
+        };
+        (f, o, 2.0, m, 2.0)
     };
     let fill = anim::color(ctx, id.with("fill"), fill, motion.fast_effects);
     let outline = anim::color(ctx, id.with("outline"), outline, motion.fast_effects);
@@ -98,18 +119,29 @@ fn paint_checkbox(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, mixed: bo
     let center = rect.center();
     let layer_target = common::state_target(r, enabled, false);
     let layer = anim::fraction(ctx, id.with("layer"), layer_target, motion.fast_effects);
+    let layer_tint = if filled {
+        glass_cb.map_or(s.primary, |cb| cb.fill_on)
+    } else {
+        s.on_surface
+    };
     paint::state_layer(
         painter,
         Rect::from_center_size(center, Vec2::splat(SIZE)),
         Radii::all(SIZE / 2.0),
-        if filled { s.primary } else { s.on_surface },
+        layer_tint,
         layer,
     );
     let boxr = Rect::from_center_size(center, Vec2::splat(BOX));
-    let radii = Radii::all(2.0);
+    let radii = Radii::all(radius);
     paint::container(painter, boxr, radii, fill, Stroke::NONE);
     if outline.a() > 0 {
-        paint::container(painter, boxr.shrink(1.0), radii, Color32::TRANSPARENT, Stroke::new(2.0, outline));
+        paint::container(
+            painter,
+            boxr.shrink(outline_w * 0.5),
+            radii.shrink(outline_w * 0.5),
+            Color32::TRANSPARENT,
+            Stroke::new(outline_w, outline),
+        );
     }
     if drawn > 0.01 && mark.a() > 0 {
         // The check's three points (24 dp icon grid, scaled to the box),
@@ -131,6 +163,6 @@ fn paint_checkbox(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, mixed: bo
         }
     }
     if common::focused(r) {
-        paint::focus_ring(painter, boxr.expand(4.0), Radii::all(4.0), s.secondary);
+        paint::focus_ring(painter, boxr.expand(4.0), Radii::all(radius + 2.0), s.secondary);
     }
 }

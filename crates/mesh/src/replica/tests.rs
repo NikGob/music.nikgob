@@ -29,6 +29,28 @@
     }
 
     #[test]
+    fn peer_to_peer_lww_allows_owner_nodes_to_set_own_profile() {
+        let legacy_holder = Presence {
+            holder: true,
+            assign: vec![Assigned { node: "phone".into(), profile: MeshProfile::SoundOnly, updated_ms: 0, ..Assigned::default() }],
+            ..Presence::default()
+        };
+        let local_choice = Assigned { node: "phone".into(), profile: MeshProfile::Full, updated_ms: 1_700_000_000_000, ..Assigned::default() };
+        // A legacy holder broadcast (updated_ms = 0) does not overwrite a newer local choice.
+        let from_holder = assigned_by(&[legacy_holder], "phone").unwrap();
+        assert!(!should_adopt(Some(&local_choice), &from_holder));
+        // A newer remote owner edit wins over an older local choice.
+        let newer_peer = Presence {
+            holder: false,
+            assign: vec![Assigned { node: "phone".into(), profile: MeshProfile::Library, updated_ms: 1_700_000_050_000, ..Assigned::default() }],
+            ..Presence::default()
+        };
+        let picked = assigned_by(&[newer_peer], "phone").unwrap();
+        assert_eq!(picked.profile, MeshProfile::Library);
+        assert!(should_adopt(Some(&local_choice), &picked));
+    }
+
+    #[test]
     fn masters_are_taken_from_any_device_listing_them_once() {
         let item = |h: &str| MasterItem { hash: h.into(), codec: "flac".into(), size: 10, tracks: Vec::new() };
         let now = Instant::now();
@@ -288,7 +310,7 @@
         let s = lib.active_source(t.id).unwrap().unwrap();
         assert_eq!(s.locator, placed.to_string_lossy());
         assert_eq!((s.file_hash.as_deref(), s.quality_score, s.codec), (Some(hash.as_str()), 70, Codec::Opus));
-        let dirs = Dirs { library: library.clone(), masters: library.join(".musiclib").join("masters") };
+        let dirs = Dirs { library: library.clone(), masters: library.join(".musiclib").join("masters"), opus_only: false, opus_bitrate: 160 };
         // Its hash noted when it was put there: held without reading it.
         let (held, pending) = held_on_disk(&lib, &dirs, &mut Rehash { files: 0, bytes: 0 }).unwrap();
         assert_eq!(held[&t.id].iter().map(|f| f.file_hash.as_deref()).collect::<Vec<_>>(), [Some(hash.as_str())]);
@@ -348,7 +370,7 @@
     fn only_the_very_files_on_the_disk_are_held() {
         let lib = Library::open_in_memory().unwrap();
         let root = tempfile::tempdir().unwrap();
-        let dirs = Dirs { library: root.path().join("Music"), masters: root.path().join("Music").join(".musiclib").join("masters") };
+        let dirs = Dirs { library: root.path().join("Music"), masters: root.path().join("Music").join(".musiclib").join("masters"), opus_only: false, opus_bitrate: 160 };
         std::fs::create_dir_all(&dirs.masters).unwrap();
         let t = song(&lib);
         fn sum(b: &[u8]) -> String {
@@ -518,4 +540,57 @@
         let verified: HashSet<String> = ["m1".to_owned()].into();
         assert_eq!(masters_progress(&lists, &verified), (4_000, 9_000), "each master once; only the one held");
         assert_eq!(masters_progress(&lists, &HashSet::new()), (0, 9_000));
+    }
+
+    #[test]
+    fn multi_peer_limit_scales_with_online_peers() {
+        assert_eq!(effective_limit(0), AT_ONCE);
+        assert_eq!(effective_limit(1), AT_ONCE);
+        assert_eq!(effective_limit(2), AT_ONCE * 2);
+        assert_eq!(effective_limit(10), MAX_AT_ONCE);
+    }
+
+    #[test]
+    fn order_peers_balances_across_peers_and_avoids_cooling_ones() {
+        let now = Instant::now();
+        let holders = vec!["1267_pi".to_owned(), "45f3_pc".to_owned()];
+        let mut in_flight = HashMap::new();
+        let mut fails = HashMap::new();
+
+        // Equal load rotates cleanly between Pi and PC instead of pinning to the lowest node ID.
+        assert_eq!(order_peers(&holders, &in_flight, &fails, now, 0), ["1267_pi", "45f3_pc"]);
+        assert_eq!(order_peers(&holders, &in_flight, &fails, now, 1), ["45f3_pc", "1267_pi"]);
+        assert_eq!(order_peers(&holders, &in_flight, &fails, now, 2), ["1267_pi", "45f3_pc"]);
+
+        // Once Pi has an active pull, PC is picked first regardless of round-robin cursor.
+        in_flight.insert("1267_pi".to_owned(), 1);
+        assert_eq!(order_peers(&holders, &in_flight, &fails, now, 0), ["45f3_pc", "1267_pi"]);
+
+        // A peer in transport-failure cooldown is deprioritized behind healthy peers.
+        in_flight.clear();
+        fails.insert("1267_pi".to_owned(), (1, now + PEER_COOL));
+        assert_eq!(order_peers(&holders, &in_flight, &fails, now, 0), ["45f3_pc", "1267_pi"]);
+        // After cooldown expires, Pi participates normally again.
+        assert_eq!(order_peers(&holders, &in_flight, &fails, now + PEER_COOL + Duration::from_secs(1), 0), ["1267_pi", "45f3_pc"]);
+    }
+
+    #[test]
+    fn pick_next_job_uses_idle_peer_when_first_peer_is_busy() {
+        let now = Instant::now();
+        let peers = vec!["pi".to_owned(), "pc".to_owned()];
+        let mut st = Puller::default();
+        // Job 1 is only on Pi; Job 2 is on both Pi and PC.
+        let m1 = MasterItem { hash: "a".repeat(64), codec: "flac".into(), size: 100, tracks: Vec::new() };
+        let m2 = MasterItem { hash: "b".repeat(64), codec: "flac".into(), size: 100, tracks: Vec::new() };
+        st.queue.push_back(Job::Master { item: m1, from: vec!["pi".into()] });
+        st.queue.push_back(Job::Master { item: m2, from: vec!["pi".into(), "pc".into()] });
+        // Pi is already saturated at AT_ONCE pulls while PC is idle.
+        st.in_flight.insert("pi".into(), AT_ONCE);
+
+        let (job, order) = st.pick_next_job(&peers, now).expect("PC should pick job 2 right away");
+        assert_eq!(job.hash(), "b".repeat(64));
+        assert_eq!(order[0], "pc");
+        // Job 1 stays queued for Pi once a slot frees up.
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].hash(), "a".repeat(64));
     }

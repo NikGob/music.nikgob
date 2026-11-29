@@ -1120,7 +1120,7 @@ impl StageUi {
                 s
             }
         };
-        Theme::new(scheme, dark).with_reduced_motion(prefs.reduced_motion || app.reduced_motion)
+        Theme::new(scheme, dark).with_reduced_motion(prefs.reduced_motion || app.reduced_motion).with_glass(Theme::glass_of(prefs))
     }
 
     /// Draws the stage the settings page asked for this frame, if it did:
@@ -1423,8 +1423,10 @@ fn paint_scene(
     out: &mut Vec<Command>,
 ) {
     let ctx = ui.ctx().clone();
-    let s = Theme::get(&ctx).scheme;
+    let theme = Theme::get(&ctx);
+    let s = theme.scheme;
     ui.painter().rect_filled(virt, 0.0, s.surface);
+    crate::glass::surface::paint_canvas_mist(ui.painter(), virt, &theme);
     match scene {
         Scene::Track | Scene::Lyrics => {
             let mut nui = ui.new_child(UiBuilder::new().max_rect(virt).id_salt("stage-np"));
@@ -1436,7 +1438,15 @@ fn paint_scene(
             // the container grows from the pill, the content laid out for
             // the whole window scales up from it and fades in.
             let kc = k.clamp(0.0, 1.0);
-            let pill = Rect::from_center_size(pos2(virt.center().x, virt.bottom() - 48.0), vec2((virt.width() - 32.0).min(960.0), 64.0));
+            let pill = if crate::glass::liquid(&ctx) {
+                let h = super::liquid_player::HEIGHT;
+                Rect::from_center_size(
+                    pos2(virt.center().x, virt.bottom() - 14.0 - h * 0.5),
+                    vec2((virt.width() - 32.0).min(900.0), h),
+                )
+            } else {
+                Rect::from_center_size(pos2(virt.center().x, virt.bottom() - 48.0), vec2((virt.width() - 32.0).min(960.0), 64.0))
+            };
             let rect = Rect::from_min_max(pill.min + (virt.min - pill.min) * kc, pill.max + (virt.max - pill.max) * kc);
             now_playing::container(ui, rect, kc);
             let pivot = pill.center().lerp(virt.center(), kc).to_vec2();
