@@ -26,16 +26,20 @@ impl Worker {
     }
 
     fn command_now(&mut self, c: Command) {
-        for i in 0..self.services.len() {
+        if !self.services.is_empty() {
             let mut handled = false;
-            let mut st = self.state.write();
-            if self.services[i].handle(&c, &mut st) {
-                handled = true;
+            {
+                let mut st = self.state.write();
+                for svc in &mut self.services {
+                    if svc.handle(&c, &mut st) {
+                        self.revision += 1;
+                        st.revision = self.revision;
+                        handled = true;
+                        break;
+                    }
+                }
             }
-            drop(st);
             if handled {
-                self.revision += 1;
-                self.state.write().revision = self.revision;
                 (self.wake)();
                 return;
             }
@@ -138,6 +142,7 @@ impl Worker {
             }
             Command::CycleRepeat => {
                 self.queue.repeat = self.queue.repeat.next();
+                self.autoplay_on_repeat_changed();
                 self.preload_next();
                 self.publish_player();
             }
@@ -318,6 +323,7 @@ impl Worker {
                 let after: Vec<TrackId> = self.queue.upcoming().iter().map(|e| e.track).collect();
                 let playing = self.queue.current().map(|e| e.id);
                 self.plus_cleared();
+                self.autoplay_clear_suspended();
                 self.queue.clear_upcoming();
                 self.preload_next();
                 self.publish_player();
@@ -736,6 +742,9 @@ impl Worker {
             Command::ConfirmChoice { .. } => {
                 log::warn!("confirm choice for an unknown item");
             }
+            Command::SaveTrackFromYoutube(track) => self.save_track_from_youtube(track),
+            Command::SaveReleaseFromYoutube(release) => self.save_release_from_youtube(release),
+            Command::SaveStreamFromYoutube(tracks) => self.save_stream_from_youtube(&tracks),
             c @ (Command::StreamLogin { .. }
             | Command::StreamLogout(_)
             | Command::RetryStreamAudio(_)
@@ -852,6 +861,7 @@ impl Worker {
             | Command::MeshSyncReport { .. }) => self.mesh_command(c),
             c @ (Command::OutputTransfer { .. }
             | Command::OutputAttach { .. }
+            | Command::OutputPull { .. }
             | Command::OutputDetach
             | Command::OutputContinueHere
             | Command::OutputUndoTransfer
@@ -984,6 +994,9 @@ pub(crate) fn guest_blocked(c: &Command) -> bool {
             | Command::WishlistRestore(_)
             | Command::WishlistUndoDismiss { .. }
             | Command::WishlistSaveFromYoutube(_)
+            | Command::SaveTrackFromYoutube(_)
+            | Command::SaveReleaseFromYoutube(_)
+            | Command::SaveStreamFromYoutube(_)
             | Command::WishlistAttach { .. }
             | Command::ImportFiles(_)
             | Command::ImportFolder(_)
@@ -1012,6 +1025,8 @@ mod guest_tests {
         assert!(guest_blocked(&Command::EmptyTrash));
         assert!(guest_blocked(&Command::Dislike { track: t, dislike: true, sure: true, relike: false }));
         assert!(guest_blocked(&Command::DownloadTracks(vec![t])));
+        assert!(guest_blocked(&Command::SaveTrackFromYoutube(t)));
+        assert!(guest_blocked(&Command::SaveReleaseFromYoutube(r)));
         assert!(guest_blocked(&Command::SaveOwnLyrics { track: t, lines: Vec::new(), timed: false }));
 
         assert!(!guest_blocked(&Command::TogglePlay));

@@ -414,8 +414,10 @@ fn item(ui: &mut Ui, r: &WishlistRow, under: Under, torrents: bool, pages: &mut 
         Some(status) => format!("{what} · {status}"),
         None => what,
     };
+    let phone = crate::is_phone(ui.ctx());
+    let compact = phone || ui.available_width() < 520.0;
     let mut more = None;
-    let mut split = None;
+    let mut split: Option<SplitPick> = None;
     let mut li = ListItem::new(&r.title);
     if !line.is_empty() {
         li = li.supporting(line);
@@ -432,14 +434,33 @@ fn item(ui: &mut Ui, r: &WishlistRow, under: Under, torrents: bool, pages: &mut 
                 if r.status != St::Dismissed {
                     more = Some(ui.add(IconButton::new(Icon::MoreVert).size(Size::Xs).tooltip(more_word).id_salt(("wish-more", id))));
                 }
+                let can_save = r.can_save_from_youtube && !r.has_copy;
                 match r.status {
                     St::Waiting if torrents => {
-                        if ui.add(Button::new(d.download).style(Style::Tonal).size(Size::S).id_salt(("wish-dl", id))).clicked() {
-                            out.push(Command::WishlistDownload(WishlistSelect::Items(vec![id])));
+                        if can_save && compact {
+                            let o = SplitButton::new(("wish-wait-split", id), d.download)
+                                .size(Size::S)
+                                .style(Style::Tonal)
+                                .item(MenuItem::new(d.save_from_youtube).icon(Icon::Download))
+                                .trigger_tooltip(d.other_ways)
+                                .show(ui);
+                            if o.main.clicked() {
+                                out.push(Command::WishlistDownload(WishlistSelect::Items(vec![id])));
+                            }
+                            if o.picked == Some(0) {
+                                out.push(Command::WishlistSaveFromYoutube(id));
+                            }
+                        } else {
+                            if ui.add(Button::new(d.download).style(Style::Tonal).size(Size::S).id_salt(("wish-dl", id))).clicked() {
+                                out.push(Command::WishlistDownload(WishlistSelect::Items(vec![id])));
+                            }
+                            if can_save {
+                                save_button(ui, id, false, Style::Outlined, out);
+                            }
                         }
                     }
-                    St::Waiting | St::New | St::Searching if !torrents && r.can_save_from_youtube => {
-                        save_button(ui, id, out);
+                    St::Waiting | St::New | St::Searching if can_save => {
+                        save_button(ui, id, compact, Style::Tonal, out);
                     }
                     St::Confirm => {
                         if ui.add(Button::new(d.check).style(Style::Tonal).size(Size::S).id_salt(("wish-confirm", id))).clicked() {
@@ -448,40 +469,47 @@ fn item(ui: &mut Ui, r: &WishlistRow, under: Under, torrents: bool, pages: &mut 
                     }
                     St::Downloading => progress(ui, r.transfer.unwrap_or_default()),
                     St::NoTorrent | St::Failed => {
-                        // With a source on: search again (a new one may have
-                        // it). Without one, YouTube's audio is the way out.
-                        // The rest — the user's own .torrent / magnet / file —
-                        // in the menu.
-                        let can_save = r.can_save_from_youtube && !r.has_copy;
-                        let save = !torrents && can_save;
-                        let (main, other) = if save {
-                            (d.save_from_youtube, MenuItem::new(d.search_again).icon(Icon::Refresh))
+                        // When YouTube can save the audio, offer it directly as
+                        // the primary action with «Искать снова» in the menu.
+                        let save = can_save;
+                        let main = if save {
+                            if compact { "YouTube" } else { d.save_from_youtube }
                         } else {
-                            (d.search_again, MenuItem::new(d.save_from_youtube).icon(Icon::Download).enabled(can_save))
+                            d.search_again
                         };
-                        let o = SplitButton::new(("wish-split", id), main)
-                            .size(Size::S)
-                            .style(Style::Tonal)
-                            .item(MenuItem::new(d.own_torrent).icon(Icon::AttachFile))
-                            .item(MenuItem::new(d.magnet_link).icon(Icon::Link))
-                            .item(MenuItem::new(d.own_file).icon(Icon::UploadFile))
-                            .item(MenuItem::new(d.album_folder).icon(Icon::Folder))
-                            .item(other)
+                        let mut btn = SplitButton::new(("wish-split", id), main).size(Size::S).style(Style::Tonal);
+                        if save {
+                            btn = btn.icon(Icon::Download);
+                        }
+                        let mut split_acts = Vec::new();
+                        if !phone {
+                            btn = btn.item(MenuItem::new(d.own_torrent).icon(Icon::AttachFile));
+                            split_acts.push(SplitPick::Torrent);
+                        }
+                        btn = btn.item(MenuItem::new(d.magnet_link).icon(Icon::Link));
+                        split_acts.push(SplitPick::Magnet);
+                        if !phone {
+                            btn = btn.item(MenuItem::new(d.own_file).icon(Icon::UploadFile));
+                            split_acts.push(SplitPick::File);
+                            btn = btn.item(MenuItem::new(d.album_folder).icon(Icon::Folder));
+                            split_acts.push(SplitPick::Folder);
+                        }
+                        if save {
+                            btn = btn.item(MenuItem::new(d.search_again).icon(Icon::Refresh));
+                            split_acts.push(SplitPick::Retry);
+                        } else {
+                            btn = btn.item(MenuItem::new(d.save_from_youtube).icon(Icon::Download).enabled(can_save));
+                            split_acts.push(SplitPick::Youtube);
+                        }
+                        btn = btn
                             .item(MenuItem::new(d.dont_download).icon(Icon::Block))
-                            .trigger_tooltip(d.other_ways)
-                            .show(ui);
-                        let (on_main, on_other) = if save {
-                            (Command::WishlistSaveFromYoutube(id), Command::WishlistRetry(id))
-                        } else {
-                            (Command::WishlistRetry(id), Command::WishlistSaveFromYoutube(id))
-                        };
+                            .trigger_tooltip(d.other_ways);
+                        split_acts.push(SplitPick::Dismiss);
+                        let o = btn.show(ui);
                         if o.main.clicked() {
-                            out.push(on_main);
+                            out.push(if save { Command::WishlistSaveFromYoutube(id) } else { Command::WishlistRetry(id) });
                         }
-                        match o.picked {
-                            Some(4) => out.push(on_other),
-                            p => split = p,
-                        }
+                        split = o.picked.and_then(|k| split_acts.get(k).copied());
                     }
                     St::Dismissed => {
                         let back = ui.add(Button::new(d.restore).style(Style::Text).size(Size::S).id_salt(("wish-restore", id)));
@@ -507,12 +535,18 @@ fn item(ui: &mut Ui, r: &WishlistRow, under: Under, torrents: bool, pages: &mut 
             _ => {}
         }
     }
-    if let Some(i) = split {
-        // The split button's menu: .torrent, magnet, file, folder, no.
-        attach_pick(i + 3, r, pages, out);
+    match split {
+        Some(SplitPick::Torrent) => attach_pick(3, r, pages, out),
+        Some(SplitPick::Magnet) => attach_pick(4, r, pages, out),
+        Some(SplitPick::File) => attach_pick(5, r, pages, out),
+        Some(SplitPick::Folder) => attach_pick(6, r, pages, out),
+        Some(SplitPick::Retry) => out.push(Command::WishlistRetry(id)),
+        Some(SplitPick::Youtube) => out.push(Command::WishlistSaveFromYoutube(id)),
+        Some(SplitPick::Dismiss) => out.push(Command::WishlistDismiss(vec![id])),
+        None => {}
     }
     let menu = |key: &str| {
-        let (menu, acts) = widgets::menu_of((key, id), wish_rows(r));
+        let (menu, acts) = widgets::menu_of((key, id), wish_rows(r, phone));
         (menu.align_right(true), acts)
     };
     let mut picked = more.as_ref().and_then(|m| {
@@ -541,6 +575,18 @@ fn item(ui: &mut Ui, r: &WishlistRow, under: Under, torrents: bool, pages: &mut 
     }
 }
 
+/// What a split button's dropdown pick does on `St::NoTorrent | St::Failed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitPick {
+    Torrent,
+    Magnet,
+    File,
+    Folder,
+    Retry,
+    Youtube,
+    Dismiss,
+}
+
 /// What a wishlist row's ⋮ does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WishAct {
@@ -557,7 +603,8 @@ enum WishAct {
 
 /// A wishlist row's ⋮: what its status allows (nothing greyed: what
 /// cannot work now is not there) │ the hand-made ways in │ «Не качать».
-fn wish_rows(r: &WishlistRow) -> Vec<widgets::Row<WishAct>> {
+/// Desktop-only `rfd` file/folder pickers are omitted on phone.
+fn wish_rows(r: &WishlistRow, phone: bool) -> Vec<widgets::Row<WishAct>> {
     use WishAct as A;
     use widgets::Row;
     let d = nikgob_core::i18n::downloads();
@@ -572,13 +619,17 @@ fn wish_rows(r: &WishlistRow) -> Vec<widgets::Row<WishAct>> {
         rows.push(Row::Item(A::Album, MenuItem::new(d.download_album).icon(Icon::Album)));
     }
     rows.push(Row::Divider);
-    if r.can_save_from_youtube {
+    if r.can_save_from_youtube && !r.has_copy {
         rows.push(Row::Item(A::Youtube, MenuItem::new(d.save_from_youtube).icon(Icon::Download)));
     }
-    rows.push(Row::Item(A::Torrent, MenuItem::new(d.own_torrent).icon(Icon::AttachFile)));
+    if !phone {
+        rows.push(Row::Item(A::Torrent, MenuItem::new(d.own_torrent).icon(Icon::AttachFile)));
+    }
     rows.push(Row::Item(A::Magnet, MenuItem::new(d.magnet_link).icon(Icon::Link)));
-    rows.push(Row::Item(A::File, MenuItem::new(d.own_file).icon(Icon::UploadFile)));
-    rows.push(Row::Item(A::Folder, MenuItem::new(d.album_folder).icon(Icon::Folder)));
+    if !phone {
+        rows.push(Row::Item(A::File, MenuItem::new(d.own_file).icon(Icon::UploadFile)));
+        rows.push(Row::Item(A::Folder, MenuItem::new(d.album_folder).icon(Icon::Folder)));
+    }
     rows.push(Row::Divider);
     rows.push(Row::Item(A::Dismiss, MenuItem::new(d.dont_download).icon(Icon::Block)));
     rows
@@ -615,11 +666,12 @@ fn attach_pick(i: usize, r: &WishlistRow, pages: &mut PageState, out: &mut Vec<C
     }
 }
 
-/// «Сохранить с YouTube» while nothing else can download it.
-fn save_button(ui: &mut Ui, id: WishlistId, out: &mut Vec<Command>) {
+/// «Сохранить с YouTube» right on the row.
+fn save_button(ui: &mut Ui, id: WishlistId, compact: bool, style: Style, out: &mut Vec<Command>) {
     let d = nikgob_core::i18n::downloads();
+    let label = if compact { "YouTube" } else { d.save_from_youtube };
     if ui
-        .add(Button::new(d.save_from_youtube).style(Style::Tonal).size(Size::S).id_salt(("wish-yt", id)))
+        .add(Button::new(label).icon(Icon::Download).style(style).size(Size::S).id_salt(("wish-yt", id)))
         .on_hover_text(d.save_from_youtube_hint)
         .clicked()
     {
@@ -739,5 +791,27 @@ mod tests {
         let mut short = row(5, St::Done, WishlistScope::Album);
         short.missing = 2;
         assert_eq!(status_text(&short).as_deref(), Some("без файла 2 тр."));
+    }
+
+    #[test]
+    fn phone_menu_hides_desktop_file_pickers_and_keeps_youtube_save() {
+        let mut r = row(1, St::NoTorrent, WishlistScope::Album);
+        r.can_save_from_youtube = true;
+
+        let phone_acts = widgets::row_acts(&wish_rows(&r, true));
+        assert!(phone_acts.contains(&WishAct::Youtube));
+        assert!(phone_acts.contains(&WishAct::Magnet));
+        assert!(!phone_acts.contains(&WishAct::Torrent));
+        assert!(!phone_acts.contains(&WishAct::File));
+        assert!(!phone_acts.contains(&WishAct::Folder));
+
+        let desktop_acts = widgets::row_acts(&wish_rows(&r, false));
+        assert!(desktop_acts.contains(&WishAct::Youtube));
+        assert!(desktop_acts.contains(&WishAct::Torrent));
+        assert!(desktop_acts.contains(&WishAct::File));
+        assert!(desktop_acts.contains(&WishAct::Folder));
+
+        r.has_copy = true;
+        assert!(!widgets::row_acts(&wish_rows(&r, true)).contains(&WishAct::Youtube));
     }
 }

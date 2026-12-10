@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nikgob_core::model::WishlistId;
 use nikgob_view::{self as v, Transfer, TransferPhase};
@@ -23,6 +23,16 @@ use crate::streams::STREAM_JOB;
 /// Bit of the ids of the downloads of sources other than torrents (inside
 /// the import id space, so the torrent list leaves them alone).
 pub(crate) const DIRECT_JOB: u64 = 1 << 44;
+
+/// How long a direct / Soulseek download may go without byte progress
+/// (connecting, starting, or hung mid-transfer) before it is cancelled and the
+/// wishlist advances to the next candidate.
+pub(crate) const DIRECT_STALL_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
+/// How long a download may sit stuck in a Soulseek peer's queue (without queue
+/// position improving or phase changing) — or a YouTube save without byte
+/// progress reporting — before it is cancelled.
+pub(crate) const QUEUED_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Whose a job of «Активные» is, in the list's order: the downloads first,
 /// then what takes them in.
@@ -76,6 +86,68 @@ pub(crate) struct Run {
     /// The bytes at the last poll and when, for the speed.
     sample: Option<(Instant, u64)>,
     bps: u64,
+    /// Highest byte count observed so far, for stall detection.
+    progress_bytes: u64,
+    /// Last transfer phase observed (forward transitions reset the stall timer).
+    last_phase: Option<TransferPhase>,
+    /// When byte progress or a meaningful forward phase change was last seen.
+    last_progress_at: Instant,
+}
+
+impl Run {
+    fn is_youtube(&self) -> bool {
+        self.dest.is_none() && self.from == "YouTube"
+    }
+
+    fn stall_timeout(&self, phase: TransferPhase) -> Duration {
+        if matches!(phase, TransferPhase::Queued(_)) || self.is_youtube() {
+            QUEUED_STALL_TIMEOUT
+        } else {
+            DIRECT_STALL_TIMEOUT
+        }
+    }
+
+    fn reset_stall(&mut self, now: Instant) {
+        self.last_progress_at = now;
+    }
+
+    /// Updates stall tracking from `t` at `now`. Returns `true` once the run
+    /// has gone without progress for at least its phase-appropriate timeout.
+    fn observe(&mut self, t: Transfer, now: Instant) -> bool {
+        self.observe_with(t, now, self.stall_timeout(t.phase))
+    }
+
+    fn observe_with(&mut self, t: Transfer, now: Instant, timeout: Duration) -> bool {
+        if t.done > self.progress_bytes {
+            self.progress_bytes = t.done;
+            self.last_phase = Some(t.phase);
+            self.last_progress_at = now;
+            return false;
+        }
+        if let Some(prev) = self.last_phase
+            && phase_progressed(prev, t.phase, self.progress_bytes)
+        {
+            self.last_progress_at = now;
+        }
+        self.last_phase = Some(t.phase);
+        now.saturating_duration_since(self.last_progress_at) >= timeout
+    }
+}
+
+/// Whether transitioning from `prev` to `next` represents genuine forward
+/// progress (as opposed to bouncing backward or oscillating without bytes).
+fn phase_progressed(prev: TransferPhase, next: TransferPhase, bytes: u64) -> bool {
+    if prev == next {
+        return false;
+    }
+    match (prev, next) {
+        (TransferPhase::Queued(Some(a)), TransferPhase::Queued(Some(b))) => b < a,
+        (TransferPhase::Queued(_), TransferPhase::Queued(_)) => false,
+        (TransferPhase::Starting, TransferPhase::Queued(_) | TransferPhase::Connecting | TransferPhase::Going) => true,
+        (TransferPhase::Queued(_), TransferPhase::Connecting | TransferPhase::Going) => true,
+        (TransferPhase::Connecting, TransferPhase::Going) => bytes == 0,
+        _ => false,
+    }
 }
 
 /// The [`Run`]s and what «Активные» last showed of them.
@@ -137,7 +209,23 @@ impl Runs {
             Some(s) if from.is_empty() || s == from => (s, None),
             s => (from, s),
         };
-        self.runs.insert(item, Run { job, token, title, from, source, dest, task, sample: None, bps: 0 });
+        self.runs.insert(
+            item,
+            Run {
+                job,
+                token,
+                title,
+                from,
+                source,
+                dest,
+                task,
+                sample: None,
+                bps: 0,
+                progress_bytes: 0,
+                last_phase: None,
+                last_progress_at: Instant::now(),
+            },
+        );
     }
 
     /// `item`'s download ended (its files came, it failed).
@@ -158,6 +246,11 @@ impl Runs {
     #[cfg(test)]
     fn get(&self, item: WishlistId) -> Option<&Run> {
         self.runs.get(&item)
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self, item: WishlistId) -> Option<&mut Run> {
+        self.runs.get_mut(&item)
     }
 
     /// The item of the row `id` of «Активные».
@@ -214,16 +307,42 @@ impl Worker {
     /// numbers.
     pub(crate) fn publish_running(&mut self) {
         let now = Instant::now();
+        let offline = self.effective_offline();
         let bytes = self.streaming.wish.direct_bytes();
-        let importing: HashSet<WishlistId> = self.importing_wishes();
-        let mut rows: Vec<(u64, String, Option<String>, String, Transfer)> = Vec::new();
-        let mut transfers: HashMap<WishlistId, Transfer> = self.streaming.wish.torrent_transfers.clone();
         let phases = self.soulseek.phases();
+        let mut stalled: Vec<(WishlistId, bool, TransferPhase, u64)> = Vec::new();
         for (item, run) in &mut self.streaming.wish.runs.runs {
             let got = bytes.get(item).copied();
             let done = got.map_or(0, |(d, _)| d);
             run.bps = speed(run.sample, now, done, run.bps);
             run.sample = Some((now, done));
+            let slsk = run.dest.as_ref().and_then(|d| phases.get(d).copied());
+            let t = direct_transfer(got, slsk, run.bps);
+            if offline {
+                run.reset_stall(now);
+            } else if run.observe(t, now) {
+                stalled.push((*item, run.is_youtube(), t.phase, t.done));
+            }
+        }
+        let bytes = if stalled.is_empty() {
+            bytes
+        } else {
+            // Stop every stalled run up front so re-entrant publish_running
+            // calls from wish_next_candidate -> wish_fetch never double-handle.
+            for &(item, ..) in &stalled {
+                self.stop_run(item);
+            }
+            for (item, is_youtube, phase, done) in stalled {
+                self.wish_run_stalled(item, is_youtube, phase, done);
+            }
+            self.streaming.wish.direct_bytes()
+        };
+
+        let importing: HashSet<WishlistId> = self.importing_wishes();
+        let mut rows: Vec<(u64, String, Option<String>, String, Transfer)> = Vec::new();
+        let mut transfers: HashMap<WishlistId, Transfer> = self.streaming.wish.torrent_transfers.clone();
+        for (item, run) in &self.streaming.wish.runs.runs {
+            let got = bytes.get(item).copied();
             let slsk = run.dest.as_ref().and_then(|d| phases.get(d).copied());
             let t = direct_transfer(got, slsk, run.bps);
             rows.push((run.job, run.title.clone(), run.source.clone(), run.from.clone(), t));
@@ -399,5 +518,77 @@ mod tests {
         runs.start(a, second, "A".into(), "YouTube".into(), None, None, None);
         assert!(runs.is_current(a, second) && !runs.is_current(a, first));
         assert!(runs.runs(a), "its folder stays for the new run");
+    }
+
+    #[test]
+    fn direct_download_stalls_without_byte_progress_and_resets_on_progress() {
+        let mut runs = Runs::default();
+        let id = WishlistId::new();
+        let tok = runs.reserve();
+        runs.start(id, tok, "Artist — Track".into(), "Qobuz".into(), None, Some(PathBuf::from("/dl")), None);
+        let t0 = Instant::now();
+        let run = runs.get_mut(id).unwrap();
+        run.reset_stall(t0);
+
+        let starting = Transfer { phase: TransferPhase::Starting, done: 0, total: Some(1000), bps: 0 };
+        assert!(!run.observe(starting, t0));
+        assert!(!run.observe(starting, t0 + DIRECT_STALL_TIMEOUT - Duration::from_secs(1)));
+        assert!(run.observe(starting, t0 + DIRECT_STALL_TIMEOUT), "hung at 0 bytes past threshold");
+
+        // Advancing bytes resets the stall timer.
+        let t1 = t0 + DIRECT_STALL_TIMEOUT;
+        let going = Transfer { phase: TransferPhase::Going, done: 256, total: Some(1000), bps: 256 };
+        assert!(!run.observe(going, t1));
+        assert!(!run.observe(going, t1 + DIRECT_STALL_TIMEOUT - Duration::from_secs(1)));
+        assert!(run.observe(going, t1 + DIRECT_STALL_TIMEOUT), "hung mid-transfer past threshold");
+    }
+
+    #[test]
+    fn queued_soulseek_run_uses_queue_timeout_and_tracks_position_improvement() {
+        let mut runs = Runs::default();
+        let id = WishlistId::new();
+        let tok = runs.reserve();
+        runs.start(
+            id,
+            tok,
+            "Artist — Track".into(),
+            "peer".into(),
+            Some("Soulseek".into()),
+            Some(PathBuf::from("/dl")),
+            None,
+        );
+        let t0 = Instant::now();
+        let run = runs.get_mut(id).unwrap();
+        run.reset_stall(t0);
+
+        let q10 = Transfer { phase: TransferPhase::Queued(Some(10)), done: 0, total: Some(1000), bps: 0 };
+        assert!(!run.observe(q10, t0));
+        // Still within the 5-minute queue window at 3 minutes.
+        assert!(!run.observe(q10, t0 + DIRECT_STALL_TIMEOUT));
+        // Queue moving forward resets the 5-minute timer.
+        let t1 = t0 + Duration::from_secs(4 * 60);
+        let q4 = Transfer { phase: TransferPhase::Queued(Some(4)), done: 0, total: Some(1000), bps: 0 };
+        assert!(!run.observe(q4, t1));
+        // Getting pushed backward in queue does NOT reset the timer.
+        let q9 = Transfer { phase: TransferPhase::Queued(Some(9)), done: 0, total: Some(1000), bps: 0 };
+        assert!(!run.observe(q9, t1 + Duration::from_secs(4 * 60)));
+        assert!(run.observe(q9, t1 + QUEUED_STALL_TIMEOUT), "stuck in queue past threshold");
+    }
+
+    #[test]
+    fn youtube_save_uses_queued_timeout_and_offline_resets_stall() {
+        let mut runs = Runs::default();
+        let id = WishlistId::new();
+        let tok = runs.reserve();
+        runs.start(id, tok, "Artist — Track".into(), "YouTube".into(), None, None, None);
+        let t0 = Instant::now();
+        let run = runs.get_mut(id).unwrap();
+        run.reset_stall(t0);
+
+        let starting = Transfer { phase: TransferPhase::Starting, done: 0, total: None, bps: 0 };
+        assert!(!run.observe(starting, t0 + DIRECT_STALL_TIMEOUT));
+        run.reset_stall(t0 + Duration::from_secs(4 * 60));
+        assert!(!run.observe(starting, t0 + QUEUED_STALL_TIMEOUT), "offline reset postponed timeout");
+        assert!(run.observe(starting, t0 + Duration::from_secs(4 * 60) + QUEUED_STALL_TIMEOUT));
     }
 }

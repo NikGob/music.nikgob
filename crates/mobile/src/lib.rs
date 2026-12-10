@@ -142,6 +142,7 @@ pub struct MobileUi {
     shell: PhonePages,
     nav: Nav,
     prev_tab: Tab,
+    opened_route: u64,
     started: bool,
     /// The destination tapped again: its first page scrolls to the top.
     reset_scroll: bool,
@@ -174,6 +175,7 @@ impl MobileUi {
             shell: PhonePages::new(),
             nav: Nav::default(),
             prev_tab: Tab::Home,
+            opened_route: 0,
             started: false,
             reset_scroll: false,
             splash_active: false,
@@ -217,12 +219,19 @@ impl MobileUi {
     /// into Recents / background mid-swipe) so no sheet stays stuck mid-air.
     pub fn cancel_gestures(&mut self, ctx: &Context, state: &ViewState) {
         self.player.cancel_drag(anim::now(ctx), state);
+        self.queue_external_drag = false;
+        self.queue.cancel_drag(ctx);
+        self.menu.cancel_drag(ctx);
+        self.lyrics_sheet.cancel_drag(ctx);
+        self.sleep.cancel_drag();
+        nikgob_md3e::components::sheet::cancel_sheet_drags(ctx);
     }
 
     /// True while a back gesture can close a sheet, collapse the player, pop a
     /// page or return from another tab to Главная.
     pub fn can_go_back(&self) -> bool {
         self.settings.has_dialog()
+            || self.library.has_overlay()
             || self.lyrics_sheet.is_open()
             || self.sleep.is_open()
             || self.menu.is_open()
@@ -257,9 +266,15 @@ impl MobileUi {
     /// hierarchy. Returns true when handled inside the app, false when already
     /// at root Главная (the OS should background the activity).
     fn handle_back(&mut self, ctx: Option<&Context>, now: f64, state: &ViewState, out: &mut Vec<Command>) -> bool {
-        // The shell's modal overlays (the sound panel, a picker, a dialog,
-        // the name question, the artist chooser) sit over everything: Back
-        // closes them before any sheet, the player or a page.
+        // Any open phone action-sheet menu (settings pickers, detail ⋮ menus,
+        // playlist picker, artist chooser, passport menus) closes first.
+        if let Some(ctx) = ctx
+            && nikgob_md3e::components::sheet::request_close_top_menu(ctx)
+        {
+            return true;
+        }
+        // The shell's modal overlays (the sound panel, track info, pickers,
+        // dialogs, confirmations, mesh sheets, name question) sit over pages.
         if let Some(ctx) = ctx
             && self.shell.close_overlay(ctx, out)
         {
@@ -267,6 +282,9 @@ impl MobileUi {
         }
         if self.settings.has_dialog() {
             self.settings.close_dialog();
+            true
+        } else if self.library.has_overlay() {
+            self.library.close_overlay();
             true
         } else if self.lyrics_sheet.is_open() {
             self.lyrics_sheet.close();
@@ -284,6 +302,10 @@ impl MobileUi {
             if let Some(c) = ctx {
                 self.queue.close(c);
             }
+            true
+        } else if let Some(ctx) = ctx
+            && nikgob_md3e::components::sheet::request_close_top_overlay(ctx)
+        {
             true
         } else if self.player.is_open() {
             if self.player.lyrics_fullscreen {
@@ -509,12 +531,21 @@ impl MobileUi {
         nikgob_md3e::set_touch_mode(&ctx, !env.desktop_mouse);
         nikgob_md3e::update_drag_axis(&ctx, 6.0);
         nikgob_md3e::set_ime_bottom(&ctx, env.insets.ime_bottom);
+        nikgob_md3e::components::sheet::set_bottom_inset(&ctx, env.insets.bottom);
         self.shell.set_system_reduced_motion(env.reduced_motion);
         self.shell.set_levels(env.bass);
         self.shell.begin(&ctx, state, out);
         if !std::mem::replace(&mut self.started, true) {
             out.push(Command::LoadHome);
             out.push(Command::LoadLibrary);
+        }
+        if let Some((seq, route)) = &state.open_route
+            && *seq != self.opened_route
+        {
+            self.opened_route = *seq;
+            self.player.close(now, state);
+            self.go(route.clone(), now, out);
+            ctx.request_repaint();
         }
         // Handle OS back immediately before layout so closing the player or a
         // sheet begins on this very frame (no 1-frame mini-player lag).
@@ -594,6 +625,27 @@ impl MobileUi {
         let search_in_bar = state.prefs.mobile_search_in_bar;
         let hides_bar = is_detail(self.nav.top()) || (!search_in_bar && self.nav.tab() == Tab::Search);
         let (bar_h, mut bar_top, mut content_bottom, mut mini_space, mut content, mut mini, mut mini_rest) = layout(hides_bar);
+        // Another device plays while nothing plays here: the capsule over the
+        // mini player (or the navigation bar) that picks its music up, while
+        // nothing covers that place.
+        let handoff_wanted = !keyboard
+            && k < 0.01
+            && !self.player.is_open()
+            && !self.player.mini_drag_active()
+            && !self.queue.is_open()
+            && !self.menu.is_open()
+            && !self.output.is_open()
+            && !self.sleep.is_open()
+            && !self.lyrics_sheet.is_open()
+            && !self.settings.has_dialog()
+            && !self.library.has_overlay()
+            && !self.shell.has_overlay(&ctx)
+            && !nikgob_md3e::components::sheet::any_overlay_visible(&ctx)
+            && !splash_blocking;
+        let handoff = output::Handoff::frame(&ctx, nikgob_md3e::screens::handoff_visible(&ctx, state), handoff_wanted);
+        let handoff_room = handoff.room();
+        let (handoff_left, handoff_right) = (full.left() + player::MINI_MARGIN, full.right() - player::MINI_MARGIN);
+        let handoff_floor = |bar_top: f32, mini: Rect| if has_track { mini.top() } else { bar_top.min(full.bottom() - ins.bottom) };
 
         // Under a player open all the way nothing else is laid out.
         // While a full-player swipe-down is active, keep the underlying page
@@ -614,11 +666,21 @@ impl MobileUi {
                 && k < 0.25
                 && ctx.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()).is_some_and(|p| mini.contains(p)));
             let mini_blocking_pre = self.player.mini_drag_active() || pointer_in_mini_pre;
+            let overlay_open_pre = (self.queue.is_open() && !self.queue_external_drag)
+                || self.menu.is_open()
+                || self.output.is_open()
+                || self.sleep.is_open()
+                || self.lyrics_sheet.is_open()
+                || self.settings.has_dialog()
+                || self.library.has_overlay()
+                || self.shell.has_overlay(&ctx)
+                || nikgob_md3e::components::sheet::any_overlay_visible(&ctx)
+                || splash_blocking;
             let edge = gesture::edge_back(
                 &ctx,
                 content,
                 egui::Id::new("phone-edge"),
-                can_back && !self.player.is_open() && !player_blocking && !mini_blocking_pre && !splash_blocking,
+                can_back && !self.player.is_open() && !player_blocking && !mini_blocking_pre && !overlay_open_pre,
             );
             if edge.back {
                 if !self.page_back(now) && self.nav.tab() == Tab::Search {
@@ -634,6 +696,9 @@ impl MobileUi {
                     nikgob_md3e::add_occluded_rect(&ctx, mini);
                 }
                 nikgob_md3e::add_occluded_rect(&ctx, bar_rect);
+                if let Some(r) = handoff.rect(handoff_left, handoff_right, handoff_floor(bar_top, mini)) {
+                    nikgob_md3e::add_occluded_rect(&ctx, r);
+                }
             }
             let pointer_in_mini = has_track
                 && !keyboard
@@ -647,7 +712,7 @@ impl MobileUi {
             let reset = std::mem::take(&mut self.reset_scroll);
             let (dx, alpha) = self.transition(&ctx, now, content.width());
             let page_rect = content.translate(vec2(dx + edge.offset, 0.0));
-            let frame = PageFrame { rect: page_rect, top: ins.top, bottom_pad: mini_space, reset };
+            let frame = PageFrame { rect: page_rect, top: ins.top, bottom_pad: mini_space + handoff_room, reset };
             let salt = ("phone-page", self.nav.tab().index(), self.nav.depth());
             let mut pui = ui.new_child(UiBuilder::new().max_rect(page_rect).id_salt(salt));
             pui.set_clip_rect(content);
@@ -681,7 +746,9 @@ impl MobileUi {
             || self.sleep.is_open()
             || self.lyrics_sheet.is_open()
             || self.settings.has_dialog()
+            || self.library.has_overlay()
             || self.shell.has_overlay(&ctx)
+            || nikgob_md3e::components::sheet::any_overlay_open(&ctx)
             || splash_blocking;
         let po = self.player.full(ui, full, mini_rest, env, overlay_open, state, out);
         // Paint the sliding bottom navigation bar and fading mini-player over
@@ -703,6 +770,9 @@ impl MobileUi {
             if has_track && !splash_blocking {
                 let gesture_floor = full.bottom() - ins.bottom.max(16.0);
                 self.player.mini(ui, mini, mini.top() - full.top(), gesture_floor, state, out);
+            }
+            if !splash_blocking {
+                handoff.show(ui, handoff_left, handoff_right, handoff_floor(bar_top, mini), out);
             }
         }
         self.player.settle_if_idle(&ctx, now, state);
@@ -760,7 +830,7 @@ impl MobileUi {
             self.select(Tab::Settings, now, out);
             self.settings.open_sub(settings::SubPage::Lyrics);
         }
-        let snack_page = full.bottom() - content_bottom + mini_space + 12.0;
+        let snack_page = full.bottom() - content_bottom + mini_space + handoff_room + 12.0;
         // Over the open player the toast sits just under its top header (which
         // ends at ins.top + 50): clear of the seek bar, the transport and the
         // bottom 5-button row in both player and fullscreen lyrics mode.
@@ -799,7 +869,9 @@ impl MobileUi {
         }
         FrameOut {
             back_unhandled,
-            can_go_back: self.can_go_back() || self.shell.has_overlay(&ctx),
+            can_go_back: self.can_go_back()
+                || self.shell.has_overlay(&ctx)
+                || nikgob_md3e::components::sheet::any_overlay_open(&ctx),
             wants_keyboard: ctx.egui_wants_keyboard_input(),
             light_status_bar: !Theme::get(&ctx).dark,
             keep_screen_on: self.player.is_open() && self.player.lyrics && state.player.status == Status::Playing,
@@ -861,6 +933,9 @@ impl MobileUi {
 
     /// Opens `route` where it belongs and asks for what it shows.
     fn go(&mut self, route: Route, now: f64, out: &mut Vec<Command>) {
+        if let Route::Downloads(tab) = route {
+            self.shell.set_downloads_tab(tab);
+        }
         if let Some(c) = nav::load_for(&route) {
             out.push(c);
         }
@@ -913,7 +988,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: false,
+            has_local: false, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -974,5 +1049,285 @@ mod tests {
 
         // 6. Back at Home root returns false -> OS moves task to back.
         assert!(!ui.handle_back(None, 1.1, &state, &mut out));
+    }
+
+    #[test]
+    fn downloads_route_loads_wishlist_and_pushes_requested_tab() {
+        let mut ui = MobileUi::new();
+        let mut out = Vec::new();
+        ui.go(Route::Downloads(nikgob_view::DownloadsTab::Wishlist), 0.1, &mut out);
+        assert_eq!(ui.nav.top(), Some(&Route::Downloads(nikgob_view::DownloadsTab::Wishlist)));
+        assert!(out.contains(&Command::LoadWishlist));
+    }
+
+    #[test]
+    fn sleep_sheet_and_library_overlays_close_on_back() {
+        let mut ui = MobileUi::new();
+        let state = ViewState::default();
+        let mut out = Vec::new();
+
+        // SleepSheet closes before collapsing player.
+        ui.player.open(0.1, &state);
+        ui.sleep.open();
+        assert!(ui.can_go_back());
+        assert!(ui.handle_back(None, 0.2, &state, &mut out));
+        assert!(!ui.sleep.is_open());
+        assert!(ui.player.is_open());
+        assert!(ui.handle_back(None, 0.3, &state, &mut out));
+        assert!(!ui.player.is_open());
+
+        // Library overlays (new-playlist dialog & sort sheet) close before leaving Library tab.
+        ui.select(Tab::Library, 0.4, &mut out);
+        ui.library.open_sort();
+        ui.library.open_new_playlist();
+        assert!(ui.library.has_overlay());
+        assert!(ui.can_go_back());
+
+        // First Back closes the new-playlist dialog while keeping sort sheet open.
+        assert!(ui.handle_back(None, 0.5, &state, &mut out));
+        assert!(ui.library.has_overlay());
+        assert_eq!(ui.tab(), Tab::Library);
+
+        // Second Back closes the sort sheet while staying on Library.
+        assert!(ui.handle_back(None, 0.6, &state, &mut out));
+        assert!(!ui.library.has_overlay());
+        assert_eq!(ui.tab(), Tab::Library);
+
+        // Third Back returns from Library to Home.
+        assert!(ui.handle_back(None, 0.7, &state, &mut out));
+        assert_eq!(ui.tab(), Tab::Home);
+    }
+
+    #[test]
+    fn phone_menu_closes_on_back_without_leaving_settings_page() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut ui = MobileUi::new();
+        let mut state = ViewState::default();
+        state.home.loading = false;
+        state.prefs.name_prompt = false;
+        let mut out = Vec::new();
+        ui.select(Tab::Settings, 0.0, &mut out);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>, back_pressed: bool| -> (FrameOut, Option<Vec<Rect>>, Tab) {
+            t += 0.05;
+            let env = MobileEnv {
+                back_pressed,
+                ..MobileEnv::default()
+            };
+            let mut fo = FrameOut::default();
+            let mut rects = None;
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(root, |u| {
+                            fo = ui.frame_out(u, &env, &state, &mut out);
+                        });
+                    rects = nikgob_md3e::components::Menu::item_rects(root, "set-lang-menu");
+                },
+            );
+            done.textures_delta.clear();
+            (fo, rects, ui.tab())
+        };
+
+        // Settle the initial Settings tab transition, then tap the language picker row.
+        for _ in 0..25 {
+            step(Vec::new(), false);
+        }
+        let row_rect = ctx
+            .read_response(egui::Id::new("set-lang-row"))
+            .expect("language row on settings page")
+            .rect;
+        let tap = row_rect.center();
+        let click = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![egui::Event::PointerMoved(tap)], false);
+        step(Vec::new(), false);
+        step(vec![click(tap, true)], false);
+        step(vec![click(tap, false)], false);
+        let (fo, rects, _) = step(Vec::new(), false);
+
+        assert!(fo.can_go_back);
+        assert!(
+            nikgob_md3e::components::sheet::any_overlay_open(&ctx),
+            "language picker menu must open as a tracked bottom sheet on phone"
+        );
+        let rects = rects.expect("phone menu item rects");
+        assert_eq!(rects.len(), nikgob_view::LangPref::ALL.len());
+        assert!(rects[0].height() >= 48.0);
+
+        // Press Back: closes only the menu sheet, keeping Settings open.
+        let (fo_back, _, tab_after_back) = step(Vec::new(), true);
+        assert!(!fo_back.back_unhandled);
+        assert_eq!(tab_after_back, Tab::Settings, "Back must dismiss menu without leaving Settings");
+        assert!(
+            !nikgob_md3e::components::sheet::any_overlay_open(&ctx),
+            "menu overlay must be closed after Back"
+        );
+
+        // Next Back leaves Settings back to Home.
+        let (fo_home, _, tab_after_home) = step(Vec::new(), true);
+        assert!(!fo_home.back_unhandled);
+        assert_eq!(tab_after_home, Tab::Home);
+    }
+
+    #[test]
+    fn phone_handoff_capsule_and_snackbar_do_not_overlap() {
+        use nikgob_view::{MeshKind, MeshNodeView, MeshPlaying, MeshScope, Status, Toast, ToastKind};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let insets = SafeInsets { top: 44.0, bottom: 24.0, ime_bottom: 0.0 };
+
+        for (with_track, on_detail) in [(true, false), (false, false), (true, true), (false, true)] {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            nikgob_md3e::typography::install_fonts(&mut fonts);
+            ctx.set_fonts(fonts);
+            nikgob_md3e::icons::install(&ctx);
+            Theme::default().install(&ctx);
+
+            let mut ui = MobileUi::new();
+            let mut state = ViewState::default();
+            state.home.loading = false;
+            state.prefs.name_prompt = false;
+            state.mesh.nodes = vec![MeshNodeView {
+                id: "pc-1".into(),
+                name: "Desktop".into(),
+                kind: MeshKind::Pc,
+                scope: MeshScope::Owner,
+                online: true,
+                playing: Some(MeshPlaying {
+                    title: "Звезда по имени Солнце".into(),
+                    artists: vec!["Кино".into()],
+                    paused: false,
+                    at_ms: 100,
+                    ..MeshPlaying::default()
+                }),
+                ..MeshNodeView::default()
+            }];
+            state.toasts.push(Toast {
+                id: 1,
+                text: "Добавлено в Любимые".into(),
+                action: None,
+                open: None,
+                at: std::time::Instant::now(),
+                kind: ToastKind::Success,
+                long: false,
+                again: 0,
+            });
+            if with_track {
+                state.player.current = Some(dummy_track());
+                state.player.status = Status::Paused;
+            }
+            let mut out = Vec::new();
+            if on_detail {
+                ui.go(Route::Release(ReleaseId::new()), 0.0, &mut out);
+            }
+
+            let env = MobileEnv { insets, ..MobileEnv::default() };
+            let mut t = 0.0;
+            let mut last = egui::FullOutput::default();
+            for _ in 0..30 {
+                t += 0.05;
+                last = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(root, |u| {
+                                ui.frame_out(u, &env, &state, &mut out);
+                            });
+                    },
+                );
+                last.textures_delta.clear();
+            }
+
+            let handoff_rect = ctx
+                .read_response(egui::Id::new("phone-handoff").with("tap"))
+                .expect("handoff capsule rect")
+                .rect;
+            assert!(
+                handoff_rect.left() >= screen.left() && handoff_rect.right() <= screen.right(),
+                "with_track={with_track} detail={on_detail}: handoff outside horizontal bounds: {handoff_rect:?}"
+            );
+            assert!(
+                handoff_rect.bottom() <= screen.bottom() - insets.bottom,
+                "with_track={with_track} detail={on_detail}: handoff intrudes into gesture inset: {handoff_rect:?}"
+            );
+
+            // Find the rendered toast text and verify it sits cleanly above the handoff capsule.
+            let toast_y = last
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.text().contains("Добавлено в Любимые") => {
+                        Some(txt.pos.y + txt.galley.size().y)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("with_track={with_track} detail={on_detail}: toast not drawn"));
+            assert!(
+                toast_y <= handoff_rect.top(),
+                "with_track={with_track} detail={on_detail}: toast bottom {toast_y:.1} overlaps handoff top {:.1}",
+                handoff_rect.top()
+            );
+
+            // Tapping the capsule emits OutputPull and dismisses it.
+            let tap = pos2(handoff_rect.left() + 48.0, handoff_rect.center().y);
+            out.clear();
+            for ev in [
+                vec![egui::Event::PointerMoved(tap)],
+                vec![egui::Event::PointerButton {
+                    pos: tap,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                vec![egui::Event::PointerButton {
+                    pos: tap,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ] {
+                t += 0.05;
+                let mut done = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(t), events: ev, ..Default::default() },
+                    |root| {
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE)
+                            .show(root, |u| {
+                                ui.frame_out(u, &env, &state, &mut out);
+                            });
+                    },
+                );
+                done.textures_delta.clear();
+            }
+            assert!(
+                out.contains(&Command::OutputPull { node_id: "pc-1".into() }),
+                "with_track={with_track} detail={on_detail}: tap should emit OutputPull, got {out:?}"
+            );
+        }
     }
 }

@@ -264,6 +264,8 @@ struct Worker {
     /// of them failed: written again at the next tick and at the end, until
     /// one succeeds.
     prefs_unsaved: bool,
+    /// True while a background `prefs.json` write is in flight.
+    prefs_writing: bool,
     /// The last write of the prefs failed (its error was said once).
     prefs_failing: bool,
     prefs_path: Option<PathBuf>,
@@ -303,13 +305,24 @@ struct Worker {
     sources: Vec<Arc<dyn nikgob_core::source::Source>>,
     /// khinsider, so a webview can be given to it after start.
     khinsider: Option<Arc<nikgob_sources::khinsider::Khinsider>>,
-    /// Qobuz and Tidal, so `sources.toml` can change their lists.
+    /// Qobuz, Tidal and Monochrome, so `sources.toml` can change their lists.
     qobuz: Option<Arc<nikgob_sources::qobuz::Qobuz>>,
     tidal: Option<Arc<nikgob_sources::tidal::Tidal>>,
+    monochrome: Option<Arc<nikgob_sources::monochrome::Monochrome>>,
     /// «Барахолка», so `sources.toml` can change its sites.
     junkyard: Option<Arc<nikgob_sources::junkyard::Junkyard>>,
     /// `sources.toml`'s mtime when it was last read.
     sources_mtime: Option<SystemTime>,
+    /// Last time `sources.toml` was checked for changes (15 s cadence).
+    sources_checked: Instant,
+    /// True while a `sources.toml` metadata/read task is in flight.
+    sources_reloading: bool,
+    /// Shared metadata HTTP client pool when `ImportService` is unavailable or
+    /// queried with a different contact string.
+    metadata_http: Option<(String, nikgob_metadata::Http)>,
+    /// True when a remote next track's gapless handover is deferred until the
+    /// playing track is active and past the start window (or near its end).
+    deferred_next: bool,
     candidates: Vec<nikgob_core::indexer::Candidate>,
     torrents: torrents::Torrents,
     /// Accounts, stream search and pages, likes sync, wishlist, sharing.
@@ -601,6 +614,7 @@ impl Worker {
             autoplay_entries: Default::default(),
             autoplay_gen: None,
             prefs_unsaved: false,
+            prefs_writing: false,
             prefs_failing: false,
             prefs_path: config.prefs_path,
             settings_path: config.settings_path.clone(),
@@ -619,8 +633,13 @@ impl Worker {
             khinsider: web.khinsider,
             qobuz: web.qobuz,
             tidal: web.tidal,
+            monochrome: web.monochrome,
             junkyard: web.junkyard,
             sources_mtime,
+            sources_checked: Instant::now(),
+            sources_reloading: false,
+            metadata_http: None,
+            deferred_next: false,
             candidates: Vec::new(),
             torrents: torrents::Torrents::new(torrent_state, torrent_offline),
             import,
@@ -715,6 +734,7 @@ impl Worker {
         self.offer_editions();
         self.wish_restart();
         self.publish_sources();
+        self.wake_for_new_builtin_sources();
         self.api_load();
         self.mesh_load();
         self.start_streams();
@@ -818,8 +838,7 @@ impl Worker {
                     self.turn.lap("sharing");
                     self.wish_poll_direct();
                     self.turn.lap("wishes");
-                    self.reload_sources_file();
-                    self.turn.lap("sources file");
+                    self.maybe_prepare_deferred_next();
                     self.sleep_poll();
                     self.scrobble_poll();
                     self.storage_poll();
@@ -845,6 +864,7 @@ impl Worker {
                     self.turn.lap("mesh");
                     self.replica_tick();
                     self.turn.lap("replica");
+                    self.reload_sources_file();
                     self.scrobble_retry_due();
                 }
             }
@@ -856,7 +876,7 @@ impl Worker {
         }
         self.event_writer.flush();
         self.save_session();
-        self.save_prefs_due();
+        self.flush_prefs_now();
         self.api_flush();
         self.mesh_flush();
         self.session_saved.flush();

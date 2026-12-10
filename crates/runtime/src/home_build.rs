@@ -252,10 +252,21 @@ impl HomeBuild {
     pub(crate) fn busy(&self) -> bool {
         self.came < self.asked
     }
+
+    #[cfg(test)]
+    pub(crate) fn asked_seq(&self) -> u64 {
+        self.asked
+    }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
 }
 
 /// The builder's loop: the jobs that wait are one build (newest wins).
 fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
+    crate::quiet::lower_priority();
     while let Ok(first) = inbox.recv() {
         let mut job = None;
         let mut feed = None;
@@ -497,6 +508,7 @@ impl Worker {
                 };
                 let keep_feed = self.home_build.feed_key == Some(cur_key);
                 self.home_build.feed_key = Some(cur_key);
+                let mut old_home = None;
                 self.publish(|s| {
                     if !mixes {
                         carry_mixes(&mut s.home, &mut view);
@@ -509,8 +521,9 @@ impl Worker {
                         view.feed_has_more = !view.library_empty;
                         view.feed_loading = false;
                     }
-                    s.home = view;
+                    old_home = Some(std::mem::replace(&mut s.home, view));
                 });
+                drop(old_home);
                 self.turn.lap("swap");
                 self.kick_hd_covers(stages);
                 self.turn.lap("hd covers");

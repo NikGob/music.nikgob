@@ -44,7 +44,7 @@ nikgob-deezer = { path = "../deezer" }
 nikgob-soundcloud = { path = "../soundcloud" }
 nikgob-sources = { path = "../sources" }
 nikgob-sc-widget = { path = "../sc-widget" }
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 serde_json = "1"
 egui.workspace = true

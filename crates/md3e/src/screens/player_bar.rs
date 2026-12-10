@@ -8,6 +8,10 @@ use egui::{Rect, Sense, Ui, vec2};
 /// The seek bar's room (its times beside it) below which the output pill
 /// shows its button alone.
 const SLIDER_ROOMY: f32 = 360.0;
+/// Slider room needed to keep the full «Продолжить с <устройство>» pill.
+const HANDOFF_FULL_ROOM: f32 = 200.0;
+/// Slider room needed to keep the short «Продолжить» pill (preserves times).
+const HANDOFF_SHORT_ROOM: f32 = 165.0;
 use nikgob_view::{Command, LikeTarget, Repeat, Status, ViewState};
 
 use super::{
@@ -28,9 +32,13 @@ pub struct BarOutput {
 }
 
 /// Draws the player in `rect` (64 tall). `medium` = Medium size class.
+/// `bar_headroom` is how much wider the floating bar can still grow inside
+/// the window for the handoff pill once its entrance spring settles.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     rect: Rect,
+    bar_headroom: f32,
     state: &ViewState,
     pane: Option<PaneTab>,
     medium: bool,
@@ -39,7 +47,7 @@ pub fn show(
 ) -> BarOutput {
     // Liquid Glass has a player of its own.
     if crate::glass::liquid(ui.ctx()) {
-        return super::liquid_player::show(ui, rect, state, pane, medium, chrome, out);
+        return super::liquid_player::show(ui, rect, bar_headroom, state, pane, medium, chrome, out);
     }
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
@@ -83,7 +91,7 @@ pub fn show(
             let (info_rect, info) = ui.allocate_exact_size(vec2(info_w, 48.0), Sense::click());
             let cover = Rect::from_min_size(info_rect.min, vec2(48.0, 48.0));
             let current = p.current.as_ref();
-            common::cover(ui, current.and_then(|t| t.cover.as_ref()), cover, 24.0);
+            common::cover_swap(ui, egui::Id::new("bar-cover"), current.and_then(|t| t.cover.as_ref()), cover, 24.0);
             if sea {
                 let rim = crate::glass::surface::card(&theme, 0, true).map_or_else(
                     || {
@@ -105,11 +113,14 @@ pub fn show(
                 info_rect.max - vec2(0.0, 4.0),
             );
             title_rect = text_rect;
+            // A new track's title and artists rise into place.
+            let enter = common::enter_k(ui.ctx(), egui::Id::new("bar-text"), current.map(|t| t.id));
             let mut tui = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(text_rect)
+                    .max_rect(text_rect.translate(vec2(0.0, 6.0 * (1.0 - enter))))
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
+            tui.multiply_opacity(enter.clamp(0.0, 1.0));
             tui.spacing_mut().item_spacing.y = 0.0;
             match current {
                 Some(t) => {
@@ -179,8 +190,12 @@ pub fn show(
             }
             // Another device's music while its link is lost is not shown as
             // playing; while its state comes late, the loading indicator.
-            let playing = p.status == Status::Playing && !super::output::lost(state);
-            let buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+            let mut playing = p.status == Status::Playing && !super::output::lost(state);
+            let mut buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+            // A press the player has not shown yet shows at once.
+            if let Some(target) = chrome.pending_play() {
+                (playing, buffering) = (target, false);
+            }
             // Play/pause: filled toggle M; playing = square, paused = round.
             // A stream that is still opening shows a loading indicator instead.
             let mut play_btn = IconButton::new(Icon::PlayArrow)
@@ -201,7 +216,7 @@ pub fn show(
                 common::buffering_overlay(ui, play.rect, bg, play_btn_colors.content);
             }
             if play.clicked() {
-                out.push(Command::TogglePlay);
+                chrome.toggle_play(ui.ctx(), state, out);
             }
             if ui
                 .add(IconButton::new(Icon::SkipNext).colors(item).tooltip(nikgob_core::i18n::player().next_tooltip))
@@ -245,9 +260,50 @@ pub fn show(
             let mut output_on = super::output::available(state) && state.target.is_some();
             let slider_min = if compact { 112.0 } else { 160.0 };
             let sleep_full = super::sleep_ui::chip_width(ui, state, "bar-sleep", false);
+            // Another device plays while nothing plays here: the pill that
+            // brings its music here, smaller as room runs short (the seek
+            // bar first), gone short of room for the bar.
+            let handoff = super::output::handoff_visible(ui.ctx(), state);
+            let (handoff_bg, handoff_fg) = if sea {
+                crate::glass::surface::chip(&theme, true, true, true).map_or((on.gamma_multiply(0.24), on), |c| (c.fill, c.fg))
+            } else {
+                (on.gamma_multiply(0.24), on)
+            };
+            let mut handoff_look = super::output::HandoffLook {
+                height: 32.0,
+                colors: (handoff_bg, handoff_fg),
+                size: if wide { super::output::HandoffSize::Full } else { super::output::HandoffSize::Short },
+            };
+            let handoff_extra_now = super::output::handoff_bar_extra(ui, "bar-handoff", handoff.as_ref(), handoff_look.height);
+            let handoff_room = |ui: &Ui, look| {
+                let w = super::output::handoff_measure(ui, handoff.as_ref(), look);
+                let growth = (w + 4.0 - handoff_extra_now).max(0.0).min(bar_headroom);
+                ui.available_width() + growth - trailing as f32 * 44.0 - w - 4.0 - sleep_full - 8.0
+            };
+            let mut handoff_on = handoff.is_some();
+            if handoff_on {
+                let min_room = if current.is_some() { 112.0 } else { 0.0 };
+                loop {
+                    let need = match handoff_look.size {
+                        super::output::HandoffSize::Full => HANDOFF_FULL_ROOM,
+                        super::output::HandoffSize::Short => HANDOFF_SHORT_ROOM,
+                        super::output::HandoffSize::Icon => min_room,
+                    };
+                    if handoff_room(ui, handoff_look) >= need {
+                        break;
+                    }
+                    let Some(smaller) = handoff_look.size.smaller() else {
+                        handoff_on = false;
+                        break;
+                    };
+                    handoff_look.size = smaller;
+                }
+            }
+            let handoff_w = super::output::handoff_width(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on);
+            let handoff_room_w = if handoff_w > 0.0 { handoff_w + 4.0 } else { 0.0 };
             let room_for = |ui: &Ui, look, on| {
                 let w = super::output::slot_width(ui, state, "bar-output", look, on);
-                ui.available_width() - trailing as f32 * 44.0 - if w > 0.0 { w + 4.0 } else { 0.0 } - sleep_full - 8.0
+                ui.available_width() - trailing as f32 * 44.0 - if w > 0.0 { w + 4.0 } else { 0.0 } - handoff_room_w - sleep_full - 8.0
             };
             if output_on && !output_look.collapsed && room_for(ui, output_look, true) < SLIDER_ROOMY {
                 output_look.collapsed = true;
@@ -256,7 +312,7 @@ pub fn show(
                 output_on = false;
             }
             let output_w = super::output::slot_width(ui, state, "bar-output", output_look, output_on);
-            let output_room = if output_w > 0.0 { output_w + 4.0 } else { 0.0 };
+            let output_room = if output_w > 0.0 { output_w + 4.0 } else { 0.0 } + handoff_room_w;
 
             // Progress: label, slider, label; a bare slider when narrower; a
             // line under the title when there is no room at all.
@@ -282,6 +338,7 @@ pub fn show(
                     sl = sl.colors(on, on.gamma_multiply(0.24));
                 }
                 let out_s = sl.show(ui);
+                common::progress_frames(ui.ctx(), p, out_s.response.rect.width());
                 if let Some(v) = out_s.committed {
                     out.push(Command::Seek(dur.mul_f32(v)));
                 }
@@ -304,6 +361,7 @@ pub fn show(
                     sl = sl.colors(on, on.gamma_multiply(0.24));
                 }
                 let out_s = sl.show(ui);
+                common::progress_frames(ui.ctx(), p, out_s.response.rect.width());
                 if let Some(v) = out_s.committed {
                     out.push(Command::Seek(dur.mul_f32(v)));
                 }
@@ -351,6 +409,7 @@ pub fn show(
             {
                 result.toggle_pane = Some(PaneTab::Lyrics);
             }
+            super::output::handoff_pill(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on, out);
             super::output::button(ui, state, "bar-output", output_look, output_on, chrome);
             if show_volume {
                 let level = chrome.volume_now(ui.ctx(), state);
@@ -397,14 +456,13 @@ pub fn show(
                 top.push(Act::SonicRoute);
                 // «Источник и качество»: the side pane when it is on, else its
                 // own window.
-                let rows = Chrome::player_rows(ui.ctx(), t, state, &top, true, false);
-                chrome.track_menu(&more, "bar-more", rows, t, state, Where::Bar, out);
+                chrome.track_menu(&more, "bar-more", || Chrome::player_rows(ui.ctx(), t, state, &top, true, false), t, state, Where::Bar, out);
                 // A right click on the track (its cover and title): the same.
                 chrome.track_context_menu(&info, "bar-track", || Chrome::player_rows(ui.ctx(), t, state, &top, true, false), t, state, Where::Bar, out);
             } else {
                 // Nothing plays: the player's own rows that need no track
                 // (the volume, «Где играть», the sleep timer).
-                chrome.own_menu(&more, "bar-more", Chrome::own_rows(state, &top), state, out);
+                chrome.own_menu(&more, "bar-more", || Chrome::own_rows(state, &top), state, out);
             }
         };
         if sea {
@@ -434,6 +492,7 @@ pub fn show(
         if f > 0.0 {
             ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x0 + (x1 - x0) * f, y)], stroke(line_active));
         }
+        common::progress_frames(ui.ctx(), p, x1 - x0);
     }
     if matches!(p.status, Status::Playing | Status::Buffering) {
         // Labels tick once a second; the wave asks for frames itself.

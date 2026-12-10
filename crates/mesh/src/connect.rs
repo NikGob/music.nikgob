@@ -15,9 +15,9 @@
 //!   make up for a failure: the source stays paused.
 //! - Following a zone: its event stream (`GET /v1/events?zone=1`) through
 //!   the tunnel, each state reported with when it was (its arrival less
-//!   half the round trip, measured by a light request every half second
+//!   half the round trip, measured by a light request every two seconds
 //!   that also tells whether the device still answers: «буферизация»
-//!   after 1.5 s of silence, «нет связи» after 3 s, live again as soon as
+//!   after 5 s of silence, «нет связи» after 10 s, live again as soon as
 //!   it answers), and its whole snapshot fetched when its queue changes.
 //! - Files: a track this device has no file of, from the device that sent
 //!   the queue, into `<data dir>/cache/remote/<blake3>.<ext>` (resumed
@@ -54,17 +54,17 @@ const REMOTE_MAX: usize = 64;
 /// A zone's event stream is open within this (its body then streams).
 const OPEN_WAIT: Duration = Duration::from_secs(6);
 /// The light request that tells the device still answers, this often…
-const PING_EVERY: Duration = Duration::from_millis(500);
+const PING_EVERY: Duration = Duration::from_secs(2);
 /// How often the link's state is looked at.
-const CHECK_EVERY: Duration = Duration::from_millis(250);
+const CHECK_EVERY: Duration = Duration::from_millis(500);
 /// A broken event stream is opened again after this, doubling up to
 /// [`RECONNECT_MAX`].
 const RECONNECT_MIN: Duration = Duration::from_millis(250);
 const RECONNECT_MAX: Duration = Duration::from_secs(2);
 /// Silence from the device this long: buffering…
-const RECONNECTING_AFTER: Duration = Duration::from_millis(1500);
+const RECONNECTING_AFTER: Duration = Duration::from_secs(5);
 /// …and this long: no link.
-const LOST_AFTER: Duration = Duration::from_secs(3);
+const LOST_AFTER: Duration = Duration::from_secs(10);
 /// A small request (a forward, a pause, a snapshot, the ping) is answered,
 /// all of it, within this…
 const SMALL_WAIT: Duration = Duration::from_secs(5);
@@ -543,17 +543,55 @@ impl Sse {
     }
 }
 
-/// The link's state from when the device last answered.
+/// The link's state from when the device last answered on a live event stream.
 pub(crate) struct Link {
     last_ok: Instant,
     told: RemoteLink,
+    stream_open: bool,
+    awaiting_state: bool,
 }
 
 impl Link {
     pub(crate) fn new(now: Instant) -> Self {
-        Self { last_ok: now, told: RemoteLink::Live }
+        Self { last_ok: now, told: RemoteLink::Live, stream_open: false, awaiting_state: true }
     }
 
+    /// Marks the SSE stream open and waiting for its first fresh `ZoneState`.
+    pub(crate) fn stream_opened(&mut self) {
+        self.stream_open = true;
+        self.awaiting_state = true;
+    }
+
+    /// Marks the SSE stream closed; pings can no longer keep or restore `Live`.
+    pub(crate) fn stream_closed(&mut self) {
+        self.stream_open = false;
+        self.awaiting_state = true;
+    }
+
+    /// Records a fresh `ZoneState` received over the SSE stream.
+    pub(crate) fn state_received(&mut self, now: Instant) {
+        self.stream_open = true;
+        self.awaiting_state = false;
+        self.last_ok = now;
+    }
+
+    /// Records non-state activity (e.g. a keepalive) on the SSE stream.
+    /// Ignored while awaiting the initial fresh state after (re)connect.
+    pub(crate) fn stream_activity(&mut self, now: Instant) {
+        if self.stream_open && !self.awaiting_state {
+            self.last_ok = now;
+        }
+    }
+
+    /// Records a successful `/v1/token` RTT probe. Only refreshes liveness while
+    /// the SSE stream is open and has already delivered its initial fresh state.
+    pub(crate) fn ping_ok(&mut self, now: Instant) {
+        if self.stream_open && !self.awaiting_state {
+            self.last_ok = now;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn ok(&mut self, now: Instant) {
         self.last_ok = now;
     }
@@ -698,6 +736,7 @@ async fn follow_zone(ctx: Ctx, node: String, sess: u64) {
                     Ok(resp) if resp.status().is_success() => {
                         stream = Some(resp.into_body().into_data_stream());
                         sse = Sse::default();
+                        link.stream_opened();
                     }
                     other => {
                         let e = other.map(|r| r.status().to_string()).unwrap_or_else(|e| e);
@@ -723,15 +762,16 @@ async fn follow_zone(ctx: Ctx, node: String, sess: u64) {
             c = chunk(&mut stream) => match c {
                 Some(Ok(bytes)) => match sse.push(&bytes) {
                     Some(events) => {
-                        // Anything at all (a keep-alive too) says it answers.
-                        link.ok(Instant::now());
-                        backoff = RECONNECT_MIN;
+                        let mut got_state = false;
                         for (name, data) in events {
                             if name != "zone" {
                                 continue;
                             }
                             match serde_json::from_str::<ZoneState>(&data) {
                                 Ok(state) => {
+                                    got_state = true;
+                                    link.state_received(Instant::now());
+                                    backoff = RECONNECT_MIN;
                                     want.seen(state.queue_key());
                                     let half = rtt.unwrap_or_default() / 2;
                                     let at = Instant::now().checked_sub(half).unwrap_or_else(Instant::now);
@@ -740,24 +780,34 @@ async fn follow_zone(ctx: Ctx, node: String, sess: u64) {
                                 Err(e) => log::debug!("connect: a zone event not understood: {e}"),
                             }
                         }
+                        if !got_state {
+                            link.stream_activity(Instant::now());
+                        }
                     }
                     None => {
                         log::debug!("connect: the zone's events broke (too long)");
                         stream = None;
+                        link.stream_closed();
+                        retry_at = tokio::time::Instant::now() + backoff;
+                        backoff = (backoff * 2).min(RECONNECT_MAX);
                     }
                 },
                 Some(Err(e)) => {
                     log::debug!("connect: the zone's events ended: {e}");
                     stream = None;
+                    link.stream_closed();
                     retry_at = tokio::time::Instant::now() + backoff;
+                    backoff = (backoff * 2).min(RECONNECT_MAX);
                 }
                 None => {
                     stream = None;
+                    link.stream_closed();
                     retry_at = tokio::time::Instant::now() + backoff;
+                    backoff = (backoff * 2).min(RECONNECT_MAX);
                 }
             },
             Some(took) = rtt_rx.recv() => {
-                link.ok(Instant::now());
+                link.ping_ok(Instant::now());
                 let took = took.min(Duration::from_secs(2));
                 rtt = Some(match rtt {
                     Some(r) => (r * 7 + took * 3) / 10,
@@ -1040,12 +1090,66 @@ mod tests {
     fn the_link_goes_by_the_silence() {
         let t = Instant::now();
         let mut l = Link::new(t);
-        assert_eq!(l.check(t + Duration::from_millis(1000)), None);
-        assert_eq!(l.check(t + Duration::from_millis(1600)), Some(RemoteLink::Reconnecting));
-        assert_eq!(l.check(t + Duration::from_millis(2000)), None, "told once");
-        assert_eq!(l.check(t + Duration::from_millis(3100)), Some(RemoteLink::Lost));
-        l.ok(t + Duration::from_millis(5000));
-        assert_eq!(l.check(t + Duration::from_millis(5100)), Some(RemoteLink::Live));
+        assert!(RECONNECTING_AFTER > PING_EVERY * 2, "healthy 2 s pings must not trip Reconnecting");
+        assert!(LOST_AFTER > RECONNECTING_AFTER);
+        assert_eq!(l.check(t + RECONNECTING_AFTER - Duration::from_millis(100)), None);
+        assert_eq!(l.check(t + RECONNECTING_AFTER + Duration::from_millis(100)), Some(RemoteLink::Reconnecting));
+        assert_eq!(l.check(t + RECONNECTING_AFTER + Duration::from_secs(1)), None, "told once");
+        assert_eq!(l.check(t + LOST_AFTER + Duration::from_millis(100)), Some(RemoteLink::Lost));
+        let back = t + LOST_AFTER + Duration::from_secs(2);
+        l.ok(back);
+        assert_eq!(l.check(back + Duration::from_millis(100)), Some(RemoteLink::Live));
+    }
+
+    #[test]
+    fn ping_cannot_keep_or_restore_live_while_sse_is_closed_or_awaiting_state() {
+        let t = Instant::now();
+        let mut l = Link::new(t);
+        // Before SSE opens (e.g. 429 on /v1/events), pings alone must not keep Live.
+        l.ping_ok(t + PING_EVERY);
+        l.ping_ok(t + PING_EVERY * 2);
+        assert_eq!(l.check(t + RECONNECTING_AFTER + Duration::from_millis(100)), Some(RemoteLink::Reconnecting));
+        l.ping_ok(t + RECONNECTING_AFTER + PING_EVERY);
+        assert_eq!(l.check(t + LOST_AFTER + Duration::from_millis(100)), Some(RemoteLink::Lost));
+        let t1 = t + LOST_AFTER + Duration::from_secs(2);
+        l.ping_ok(t1);
+        assert_eq!(l.check(t1 + Duration::from_millis(100)), None);
+
+        // SSE opens, but before the first fresh ZoneState arrives, neither pings
+        // nor keepalives may mark Live.
+        l.stream_opened();
+        l.ping_ok(t1 + Duration::from_millis(500));
+        l.stream_activity(t1 + Duration::from_millis(600));
+        assert_eq!(l.check(t1 + Duration::from_millis(700)), None);
+
+        // First fresh ZoneState clears awaiting_state and restores Live.
+        let t2 = t1 + Duration::from_secs(1);
+        l.state_received(t2);
+        assert_eq!(l.check(t2), Some(RemoteLink::Live));
+
+        // On a live SSE stream with initial state received, 2 s pings keep Live.
+        l.ping_ok(t2 + PING_EVERY);
+        assert_eq!(l.check(t2 + PING_EVERY + Duration::from_millis(500)), None);
+        l.ping_ok(t2 + PING_EVERY * 2);
+        assert_eq!(l.check(t2 + PING_EVERY * 2 + Duration::from_millis(500)), None);
+        let t3 = t2 + PING_EVERY * 3;
+        l.ping_ok(t3);
+        assert_eq!(l.check(t3 + Duration::from_millis(500)), None);
+
+        // Once SSE drops, pings stop keeping Live and the link degrades again.
+        l.stream_closed();
+        l.ping_ok(t3 + PING_EVERY);
+        assert_eq!(l.check(t3 + RECONNECTING_AFTER + Duration::from_millis(100)), Some(RemoteLink::Reconnecting));
+        l.ping_ok(t3 + RECONNECTING_AFTER + PING_EVERY);
+        assert_eq!(l.check(t3 + LOST_AFTER + Duration::from_millis(100)), Some(RemoteLink::Lost));
+
+        // Reconnect requires a fresh ZoneState, not just stream_opened + ping.
+        let t4 = t3 + LOST_AFTER + Duration::from_secs(1);
+        l.stream_opened();
+        l.ping_ok(t4);
+        assert_eq!(l.check(t4 + Duration::from_millis(100)), None);
+        l.state_received(t4 + Duration::from_millis(200));
+        assert_eq!(l.check(t4 + Duration::from_millis(200)), Some(RemoteLink::Live));
     }
 
     #[test]

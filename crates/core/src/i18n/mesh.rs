@@ -27,6 +27,7 @@ pub struct MeshStrings {
     pub remote: &'static str,
     pub stores: &'static str,
     pub playing: &'static str,
+    pub paused: &'static str,
     pub version: &'static str,
     pub address: &'static str,
     pub last_seen: &'static str,
@@ -113,6 +114,7 @@ pub static RU: MeshStrings = MeshStrings {
     remote: "Пульт",
     stores: "Хранит",
     playing: "Играет",
+    paused: "На паузе",
     version: "Версия",
     address: "Адрес",
     last_seen: "Был в сети",
@@ -194,6 +196,7 @@ pub static EN: MeshStrings = MeshStrings {
     remote: "Remote",
     stores: "Stores",
     playing: "Playing",
+    paused: "Paused",
     version: "Version",
     address: "Address",
     last_seen: "Last seen",
@@ -379,5 +382,9 @@ mod tests {
         );
         assert!(fmt_forget_text_in(Locale::Ru, None).starts_with("Не удалось проверить"));
         assert!(fmt_forget_text_in(Locale::En, None).starts_with("Could not check"));
+        assert_eq!(mesh_in(Locale::Ru).playing, "Играет");
+        assert_eq!(mesh_in(Locale::Ru).paused, "На паузе");
+        assert_eq!(mesh_in(Locale::En).playing, "Playing");
+        assert_eq!(mesh_in(Locale::En).paused, "Paused");
     }
 }

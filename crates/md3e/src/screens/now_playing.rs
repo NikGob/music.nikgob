@@ -36,8 +36,8 @@ pub use shapes::{Outline, cover_shape};
 pub(crate) use ring::{preview, turn as cover_turn};
 pub(crate) use shapes::{change_shape, cover_angle, material, pair_morph, random_pool, reroll_shape, shape_cubics, shape_swap};
 
-use self::ring::{RING_PAD, RingInput, cava, pulse, ring, ring_on, ring_shown, turn};
-use self::shapes::cover_shape_in;
+use self::ring::{RING_PAD, RingInput, bars_rest, bars_room, cava, dots_reach, pulse, ring, ring_on, ring_scale, ring_shown, turn};
+use self::shapes::{OPTICAL_MAX, cover_shape_in, optical_boost};
 
 #[cfg(test)]
 use self::ring::{BAR_COUNT, Cava, cava_targets, circle_path, dot_phase};
@@ -52,6 +52,67 @@ use std::f32::consts::TAU;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tap {
     Pause,
+}
+
+/// One frame of the cover's tap gesture (see [`cover_tap`]).
+#[derive(Debug, Default, PartialEq)]
+struct TapStep {
+    /// The first tap still waiting out the window: what it will do, when
+    /// it landed.
+    keep: Option<(Option<Tap>, f64)>,
+    /// What the player is told now.
+    fire: Option<Tap>,
+    /// `fire` was shown when the tap landed, not now.
+    delayed: bool,
+    /// The play button turns now; the player hears it later.
+    show: bool,
+    /// What was shown is taken back: the player never heard it.
+    unshow: bool,
+    /// A double tap: the cover changes shape.
+    shape: bool,
+}
+
+/// The cover's tap or double tap at `now`. `waiting` is the first tap kept
+/// from before; with `instant`, a tap acts at once and a second one undoes
+/// it, otherwise it acts once the `window` has passed and only shows at
+/// once.
+fn cover_tap(waiting: Option<(Option<Tap>, f64)>, tapped: bool, single: Option<Tap>, instant: bool, now: f64, window: f64) -> TapStep {
+    let mut step = TapStep { keep: waiting, ..TapStep::default() };
+    if tapped {
+        match waiting {
+            Some((done, at)) if now - at <= window => {
+                step.keep = None;
+                step.shape = true;
+                if instant {
+                    // The first tap already paused: take it back.
+                    step.fire = done;
+                } else {
+                    step.unshow = done.is_some();
+                }
+            }
+            _ => {
+                step.keep = Some((single, now));
+                if instant {
+                    step.fire = single;
+                } else {
+                    step.show = single.is_some();
+                }
+            }
+        }
+    }
+    if let Some((tap, at)) = step.keep
+        && now - at > window
+    {
+        step.keep = None;
+        if !instant {
+            // Left from before the player was closed: dropped, with what
+            // it showed.
+            step.fire = tap.filter(|_| now - at < window + 0.25);
+            step.delayed = step.fire.is_some();
+            step.unshow = tap.is_some() && step.fire.is_none();
+        }
+    }
+    step
 }
 
 /// The container under Now Playing: the floating pill's colour and radius
@@ -135,7 +196,9 @@ pub fn show_on(
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
     let p = &state.player;
-    let playing = p.status == Status::Playing;
+    // A play or pause pressed here shows at once, before the player says so.
+    let pending = if stage.live { chrome.pending_play() } else { None };
+    let playing = pending.unwrap_or(p.status == Status::Playing);
     let mut closed = false;
     let levels_bass = stage.bass(pages.levels_bass);
     let bands = stage.bands(&chrome.bands);
@@ -214,8 +277,11 @@ pub fn show_on(
             // row for the button) and this computer plays: another
             // device's pill stands under the progress bar then.
             let output = (chrome.np_slot != NpSlot::None && state.target.is_none() && super::output::available(state)).then_some(Act::Output);
-            let top: Vec<Act> = lyrics.into_iter().chain(output).chain([Act::Visualizer, Act::SleepMenu, Act::SonicRoute]).collect();
-            let rows = Chrome::player_rows(&ctx, t, state, &top, true, true);
+            // Built only while the menu shows.
+            let rows = || {
+                let top: Vec<Act> = lyrics.into_iter().chain(output).chain([Act::Visualizer, Act::SleepMenu, Act::SonicRoute]).collect();
+                Chrome::player_rows(&ctx, t, state, &top, true, true)
+            };
             chrome.track_menu(&more, "np-more", rows, t, state, Where::Np, out);
         }
         let (sleep_bg, sleep_fg) = if crate::glass::liquid(&ctx) {
@@ -317,36 +383,11 @@ pub fn show_on(
     let content_alpha = slot_opacities(&ctx, chrome.np_slot, stage);
     let main = body;
 
-    // Layout: cover beside the text when there is room, above it otherwise.
-    let info_h = INFO_H;
-    let wide = main.width() >= 720.0 && main.height() >= 320.0;
-    let (cover_box, info_rect) = if wide {
-        let info_w = (main.width() * 0.42).clamp(360.0, 520.0);
-        let gap = 40.0;
-        let cover = (main.width() - info_w - gap)
-            .min(main.height() - 16.0)
-            .clamp(160.0, 600.0);
-        let total = cover + gap + info_w;
-        let left = main.center().x - total * 0.5;
-        let cy = main.center().y;
-        (
-            Rect::from_center_size(pos2(left + cover * 0.5, cy), vec2(cover, cover)),
-            // A touch below centre: the big title makes the block top-heavy.
-            Rect::from_min_size(pos2(left + cover + gap, cy - info_h * 0.5 + 20.0), vec2(info_w, info_h)),
-        )
-    } else {
-        let col_w = main.width().min(560.0);
-        let cover = (main.height() - info_h - 24.0)
-            .min(col_w)
-            .clamp(120.0, 560.0);
-        let block = cover + 24.0 + info_h;
-        let top = main.top() + ((main.height() - block) * 0.5).max(0.0);
-        let cx = main.center().x;
-        (
-            Rect::from_center_size(pos2(cx, top + cover * 0.5), vec2(cover, cover)),
-            Rect::from_min_size(pos2(cx - col_w * 0.5, top + cover + 24.0), vec2(col_w, info_h)),
-        )
-    };
+    // Layout: cover beside the text when there is room, above it otherwise,
+    // with room for all the cover may grow to on a beat.
+    let prefs = &state.prefs;
+    let normal = normal_layout(main, Reach::of(prefs));
+    let (wide, cover_box, info_rect) = (normal.wide, normal.cover_box, normal.info_rect);
 
     if stage.live {
         snack_spot(&ctx, rect, wide, slot_open, cover_box, info_rect);
@@ -355,22 +396,52 @@ pub fn show_on(
     // Cover: playing → its shape, paused → rounded square (with «Менять
     // форму на паузе» off it keeps the shape, only still); the ring follows
     // the outline through the morph.
-    let prefs = &state.prefs;
-    let toward = playing || p.status == Status::Buffering || !prefs.cover_pause_morph;
+    // Taps: a click on empty space closes at once, one on the cover shape
+    // pauses; a second tap on the shape soon after changes the outline
+    // instead. While that gesture is on, a tap on the shape waits only our
+    // own double-tap window (`Prefs::np_tap_wait`, not egui's 0.3 s);
+    // closing never waits. With no wait at all the tap pauses at once and
+    // a second one undoes the pause as it changes the shape.
+    let wait = f64::from(prefs.np_tap_wait.clamp(0.0, 0.4));
+    let instant = wait < 0.05;
+    let double_tap = if instant { 0.3 } else { wait };
+    let gesture = match prefs.dbl_click_shape {
+        0 => false,
+        1 => prefs.cover_shape == CoverShape::Random,
+        _ => prefs.cover_shape != CoverShape::Original,
+    };
+    let tap_id = stage.id("np-tap");
+    let toward_now = playing || (pending.is_none() && p.status == Status::Buffering) || !prefs.cover_pause_morph;
+    // A tap that may still turn into a double tap leaves the cover's shape
+    // alone (the play button shows the pause at once): it squares only once
+    // the pause is sure, instead of squaring and then changing shape.
+    let now_t = ctx.input(|i| i.time);
+    let tap_waiting = stage.live
+        && gesture
+        && ctx
+            .data(|d| d.get_temp::<(Option<Tap>, f64)>(tap_id))
+            .is_some_and(|(tap, at)| tap.is_some() && now_t - at <= double_tap);
+    let held_id = stage.id("np-cover-toward");
+    let toward = if tap_waiting {
+        ctx.data(|d| d.get_temp::<bool>(held_id)).unwrap_or(toward_now)
+    } else {
+        ctx.data_mut(|d| d.insert_temp(held_id, toward_now));
+        toward_now
+    };
     let morph = anim::fraction(
         &ctx,
         stage.id("np-cover-morph"),
         if toward { 1.0 } else { 0.0 },
         theme.motion.default_spatial,
     );
-    let mega = mega_layout(body);
+    let mega = mega_layout(body, Some(&normal));
     // Whether it plays or not: a pause never resizes the cover.
     let bars = ring_on(prefs.ring, prefs.cover_shape) && prefs.ring_style == RingStyle::Bars;
     let current = p.current.as_ref();
     let shape = cover_shape_in(&ctx, stage.id("np-random-shape"), prefs.cover_shape, &prefs.random_shapes, current);
-    // The bars want room to grow: the cover gives way to them.
-    let pad = if bars { (cover_box.width() * 0.13).clamp(RING_PAD, 80.0) } else { RING_PAD };
-    let normal_cover = cover_box.shrink(pad);
+    // The ring and bars breathe proportionally with the cover on large displays.
+    let pad = normal.ring_room;
+    let normal_cover = normal.cover;
     let cover_rect = if theme.reduced_motion { normal_cover } else { lerp_rect(normal_cover, mega.cover, mega_k) };
     let swap = shape_swap(&ctx, stage, shape, toward && morph >= 0.85, theme.reduced_motion);
     let uri = current.and_then(|t| t.cover.as_ref()).map(|c| c.uri());
@@ -393,7 +464,11 @@ pub fn show_on(
         stage.pressed
     };
     let press = anim::fraction(&ctx, stage.id("np-cover-press"), if pressing { 1.0 } else { 0.0 }, theme.motion.fast_spatial);
-    let swell = swell * (1.0 - 0.04 * press);
+    // Scalloped/polygonal shapes dip inward from the square's corners; a slight
+    // optical boost while morphed (by the shape's area) keeps their visual
+    // mass level with the paused square.
+    let optical = shape.map_or(1.0, |s| 1.0 + (optical_boost(s) - 1.0) * morph.clamp(0.0, 1.0));
+    let swell = swell * optical * (1.0 - 0.04 * press);
     let shaped = Rect::from_center_size(cover_rect.center(), cover_rect.size() * swell);
     // No spin through the morph; the shape turns once it is reached.
     let angle = cover_angle(ui, stage.id("np-cover-lobes"), shape, spin, morph, toward);
@@ -401,7 +476,9 @@ pub fn show_on(
         Some((from, to, t)) => Outline::swap(from, to, t, shaped, angle),
         _ => Outline::new(shape, morph, shaped, angle),
     };
-    let mega_outline = Outline::new(shape, morph, mega.cover, 0.0);
+    let mega_outline = theme
+        .reduced_motion
+        .then(|| Outline::new(shape, morph, mega.cover, 0.0));
     let ring_scope = crate::prof::scope("np.ring");
     // Gone and settled: nothing of the ring runs (no frames asked for).
     if ring_k > 0.01 {
@@ -409,43 +486,52 @@ pub fn show_on(
         let period = if motion { nikgob_view::RING_SPIN_S } else { 0.0 };
         let angle = turn(ui, stage.id("np-ring-angle"), playing, bass, period, !prefs.cover_ccw);
         let heights = if bars { cava(ui, stage, &bands, playing && motion) } else { Vec::new() };
+        let mega_pad = if bars { (mega.cover.width() * 0.15).clamp(mega.ring_pad, 96.0) } else { mega.ring_pad };
+        let ring_room = pad + (mega_pad - pad) * mega_k;
+        let mega_scale = ring_scale(mega.cover.width());
+        let scale = if theme.reduced_motion { normal.ring_scale } else { normal.ring_scale + (mega_scale - normal.ring_scale) * mega_k };
         let mut input = RingInput {
                 style: prefs.ring_style,
                 angle,
                 transients: &transients,
                 bars: &heights,
-                room: pad,
+                room: ring_room,
                 kick,
                 // Every style follows the outline as it morphs.
                 alpha: ring_k,
                 shown: ring_k,
-                base: normal_cover.width(),
-                scale: 1.0,
+                base: cover_rect.width(),
+                scale,
                 key: egui::Id::new("np-ring-dots"),
         };
         let alpha = input.alpha;
         input.alpha *= if theme.reduced_motion || !mega.wide { 1.0 - mega_k } else { 1.0 };
         ring(ui, &outline, &input);
-        if theme.reduced_motion && mega.wide {
+        if let Some(mega_outline) = &mega_outline
+            && mega.wide
+        {
             input.alpha = alpha * mega_k;
-            ring(ui, &mega_outline, &input);
+            input.room = mega_pad;
+            input.base = mega.cover.width();
+            input.scale = mega_scale;
+            ring(ui, mega_outline, &input);
         }
     }
     drop(ring_scope);
     let cover_scope = crate::prof::scope("np.cover");
-    if theme.reduced_motion {
+    if let Some(mega_outline) = &mega_outline {
         let mut normal_ui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("np-cover-fade"));
         normal_ui.multiply_opacity(1.0 - mega_k);
-        outline.paint(&normal_ui, uri.as_deref());
+        outline.paint_swap(&normal_ui, stage.id("np-cover"), uri.as_deref());
         let mut mega_ui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("mega-cover-fade"));
         mega_ui.multiply_opacity(mega_k);
-        mega_outline.paint(&mega_ui, uri.as_deref());
+        mega_outline.paint_swap(&mega_ui, stage.id("np-mega-cover"), uri.as_deref());
     } else {
-        outline.paint(ui, uri.as_deref());
+        outline.paint_swap(ui, stage.id("np-cover"), uri.as_deref());
     }
     drop(cover_scope);
     stage.part(&ctx, Part::Cover, cover_rect);
-    stage.part(&ctx, Part::Ring, lerp_rect(cover_box, mega.cover.expand(RING_PAD), mega_k));
+    stage.part(&ctx, Part::Ring, lerp_rect(cover_box, mega.cover.expand(mega.ring_pad), mega_k));
     let mut cover_resp = ui.interact(cover_rect, ui.id().with("np-cover"), Sense::click());
     // Only the shape itself is the cover: its square's corners count as
     // the background.
@@ -464,21 +550,7 @@ pub fn show_on(
     // Swallows clicks on the info column so they don't close the player.
     ui.interact(info_rect, ui.id().with("np-info-bg"), Sense::click());
 
-    // Taps: a click on empty space closes at once, one on the cover shape
-    // pauses; a second tap on the shape soon after changes the outline
-    // instead. While that gesture is on, a tap on the shape waits only our
-    // own double-tap window (`Prefs::np_tap_wait`, not egui's 0.3 s);
-    // closing never waits. With no wait at all the tap pauses at once and
-    // a second one undoes the pause as it changes the shape.
-    let wait = f64::from(prefs.np_tap_wait.clamp(0.0, 0.4));
-    let instant = wait < 0.05;
-    let double_tap = if instant { 0.3 } else { wait };
-    let gesture = match prefs.dbl_click_shape {
-        0 => false,
-        1 => prefs.cover_shape == CoverShape::Random,
-        _ => prefs.cover_shape != CoverShape::Original,
-    };
-    let tap_id = stage.id("np-tap");
+    // Taps (see `tap_id` above).
     if stage.live && (bg.clicked() || corner_clicked) {
         match outside_click(chrome.np_slot, embedded) {
             Outside::CloseInfo => chrome.np_slot = NpSlot::None,
@@ -490,48 +562,52 @@ pub fn show_on(
         }
     }
     let single = (prefs.cover_click_pause && shape_clicked).then_some(Tap::Pause);
+    // The first tap of the gesture waits out the double-tap window before
+    // the player hears it, but the cover and the play button turn at once;
+    // a second tap in the window takes that back and changes the shape.
+    let mut delayed = false;
     let fire = if !stage.live {
         None
     } else if gesture {
         let now = ctx.input(|i| i.time);
-        // (what the first tap will do, when it landed).
-        let pending = ctx.data(|d| d.get_temp::<(Option<Tap>, f64)>(tap_id));
-        let mut now_fire = None;
-        if shape_clicked {
-            match pending {
-                Some((done, at)) if now - at <= double_tap => {
-                    ctx.data_mut(|d| d.remove::<(Option<Tap>, f64)>(tap_id));
-                    change_shape(&ctx, prefs, out);
-                    if instant {
-                        // The first tap already paused: take it back.
-                        now_fire = done;
-                    }
+        let waiting = ctx.data(|d| d.get_temp::<(Option<Tap>, f64)>(tap_id));
+        let step = cover_tap(waiting, shape_clicked, single, instant, now, double_tap);
+        if step.keep != waiting {
+            ctx.data_mut(|d| match step.keep {
+                Some(keep) => {
+                    d.insert_temp(tap_id, keep);
                 }
-                _ => {
-                    ctx.data_mut(|d| d.insert_temp(tap_id, (single, now)));
-                    if instant {
-                        now_fire = single;
-                    }
-                }
-            }
+                None => d.remove::<(Option<Tap>, f64)>(tap_id),
+            });
         }
-        match ctx.data(|d| d.get_temp::<(Option<Tap>, f64)>(tap_id)) {
-            Some((tap, at)) if now - at > double_tap => {
-                ctx.data_mut(|d| d.remove::<(Option<Tap>, f64)>(tap_id));
-                // Left from before the player was closed: drop it.
-                if instant { None } else { tap.filter(|_| now - at < double_tap + 0.25) }
-            }
-            Some((_, at)) => {
-                stage.repaint_after(&ctx, std::time::Duration::from_secs_f64((at + double_tap - now).max(0.0) + 0.01));
-                now_fire
-            }
-            None => now_fire,
+        if let Some((_, at)) = step.keep {
+            stage.repaint_after(&ctx, std::time::Duration::from_secs_f64((at + double_tap - now).max(0.0) + 0.01));
         }
+        if step.shape {
+            change_shape(&ctx, prefs, out);
+        }
+        if step.show {
+            chrome.show_toggled(&ctx, state);
+        }
+        if step.unshow {
+            chrome.pending_play = None;
+        }
+        delayed = step.delayed;
+        step.fire
     } else {
         single
     };
     match fire {
-        Some(Tap::Pause) => out.push(Command::TogglePlay),
+        // Shown since the tap: the player hears it now, and the press
+        // counts from here.
+        Some(Tap::Pause) if delayed => {
+            out.push(Command::TogglePlay);
+            let now = ctx.input(|i| i.time);
+            if let Some((_, at)) = chrome.pending_play.as_mut() {
+                *at = now;
+            }
+        }
+        Some(Tap::Pause) => chrome.toggle_play(&ctx, state, out),
         None => {}
     }
     let info_scope = crate::prof::scope("np.info");
@@ -539,7 +615,7 @@ pub fn show_on(
         let mut normal_ui = ui.new_child(UiBuilder::new().max_rect(info_rect).id_salt("np-normal-info"));
         normal_ui.multiply_opacity(1.0 - mega_k);
         if slot_open { normal_ui.disable(); }
-        info(&mut normal_ui, info_rect, wide, InfoMode::Normal, state, pages, chrome, stage, out);
+        info(&mut normal_ui, info_rect, wide, normal.mode, state, pages, chrome, stage, out);
     }
     if mega_k > 0.001 {
         let mut mega_ui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("np-mega-body"));
@@ -783,19 +859,232 @@ fn slot_opacities(ctx: &egui::Context, slot: NpSlot, stage: &Stage) -> [f32; 4] 
             }
         }
         *last = slot;
-        (a.value(now), a.is_settled(now))
+        a.value_and_settled(now)
     });
     // A crossfade finishes even on a still stage.
     if !settled { ctx.request_repaint(); }
     alpha.map(|a| a.clamp(0.0, 1.0))
 }
 
-/// Height of the text and controls block.
-const INFO_H: f32 = TITLE_H + 4.0 + 24.0 + 24.0 + 64.0 + PROGRESS_GAP + CONTROLS_H + 16.0 + 48.0;
+/// Height of the text and controls block (the [`InfoMode::Normal`] title
+/// and subtitle; see [`info_height`]).
+const INFO_H: f32 = TITLE_H + 4.0 + SUB_H + 24.0 + 64.0 + PROGRESS_GAP + CONTROLS_H + 16.0 + 48.0;
 /// Air between the progress bar and the transport row.
 const PROGRESS_GAP: f32 = 28.0;
+/// The title's line: Display Small, Medium ([`InfoMode::Grand`]) and Large
+/// ([`InfoMode::Hero`]).
 const TITLE_H: f32 = 44.0;
+const TITLE_H_GRAND: f32 = 52.0;
+const TITLE_H_HERO: f32 = 64.0;
+/// The «Artist · Album» line: Title Medium, Title Large beside a grand title.
+const SUB_H: f32 = 24.0;
+const SUB_H_GRAND: f32 = 28.0;
 const CONTROLS_H: f32 = 96.0;
+/// The cover side (at rest) from which the title grows to Display Medium
+/// and to Display Large.
+const GRAND_COVER: f32 = 620.0;
+const HERO_COVER: f32 = 800.0;
+/// The cover beside the text: its least and most side (at rest).
+const COVER_MIN: f32 = 140.0;
+const COVER_MAX: f32 = 860.0;
+/// The text column beside the cover: its width when it mirrors a small
+/// cover, and the least it ever gets.
+const INFO_MIN_W: f32 = 360.0;
+const INFO_FLOOR_W: f32 = 300.0;
+
+/// The title's line height in `mode`.
+fn title_height(mode: InfoMode) -> f32 {
+    match mode {
+        InfoMode::Compact | InfoMode::Transport => 32.0,
+        InfoMode::Normal => TITLE_H,
+        InfoMode::Grand => TITLE_H_GRAND,
+        InfoMode::Hero => TITLE_H_HERO,
+    }
+}
+
+/// The «Artist · Album» line's height in `mode`.
+fn sub_height(mode: InfoMode) -> f32 {
+    if matches!(mode, InfoMode::Grand | InfoMode::Hero) { SUB_H_GRAND } else { SUB_H }
+}
+
+/// Height of the text and controls block beside the cover in `mode`.
+fn info_height(mode: InfoMode) -> f32 {
+    INFO_H + (title_height(mode) - TITLE_H) + (sub_height(mode) - SUB_H)
+}
+
+/// What the ring around the cover takes room for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingReach {
+    None,
+    /// «Круг» or «Контур».
+    Dots,
+    Bars,
+}
+
+/// All the cover may grow to on a beat: the pulse's swell times a shape's
+/// optical boost, and the ring around it. The layout keeps room for all of
+/// it, so even at the peak nothing crosses the window's centre line. It
+/// follows the settings only (never whether it plays): a pause never
+/// resizes the cover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Reach {
+    swell: f32,
+    ring: RingReach,
+}
+
+impl Reach {
+    fn of(prefs: &nikgob_view::Prefs) -> Self {
+        let pulse = if prefs.cover_pulse { prefs.cover_pulse_strength.max(0.0) } else { 0.0 };
+        let optical = if prefs.cover_shape == CoverShape::Original { 1.0 } else { OPTICAL_MAX };
+        let ring = match (ring_on(prefs.ring, prefs.cover_shape), prefs.ring_style) {
+            (false, _) => RingReach::None,
+            (true, RingStyle::Bars) => RingReach::Bars,
+            (true, _) => RingReach::Dots,
+        };
+        Self { swell: (1.0 + pulse) * optical, ring }
+    }
+
+    /// The room kept around a cover of side `c` (ring scale `sc`) for its
+    /// ring: the bars' length, the dots' pad.
+    fn room(self, c: f32, sc: f32) -> f32 {
+        match self.ring {
+            RingReach::None => 0.0,
+            RingReach::Dots => RING_PAD * sc,
+            RingReach::Bars => bars_room(c, sc),
+        }
+    }
+
+    /// How far the ring reaches past the circle the outline fits in, for a
+    /// cover of side `c` (ring scale `sc`): (at rest, at a beat's peak).
+    fn ring_reach(self, c: f32, sc: f32) -> (f32, f32) {
+        match self.ring {
+            RingReach::None => (0.0, 0.0),
+            RingReach::Dots => dots_reach(sc),
+            RingReach::Bars => {
+                let room = bars_room(c, sc);
+                (bars_rest(sc).min(room), room)
+            }
+        }
+    }
+
+    /// Half the width the cover of side `c` and its ring take: (at rest,
+    /// at a beat's peak).
+    fn half_extent(self, c: f32) -> (f32, f32) {
+        let (rest, peak) = self.ring_reach(c, ring_scale(c));
+        (c * 0.5 + rest, c * self.swell * 0.5 + peak)
+    }
+}
+
+/// Air between all the cover reaches at a beat's peak and the window's
+/// centre line.
+fn axis_air(width: f32) -> f32 {
+    (width * 0.008).clamp(12.0, 20.0)
+}
+
+struct NormalLayout {
+    wide: bool,
+    /// How the text beside (or under) the cover is set.
+    mode: InfoMode,
+    /// The cover at rest (no swell).
+    cover: Rect,
+    /// Room kept around `cover` for the ring.
+    ring_room: f32,
+    /// The ring's scale around `cover` ([`ring_scale`]).
+    ring_scale: f32,
+    /// `cover` with its ring room (the snackbars' and the stage's box).
+    cover_box: Rect,
+    info_rect: Rect,
+}
+
+/// Wide: the window's centre line is the gutter. The cover, its swell and
+/// its ring at a beat's peak stay [`axis_air`] left of it; the text column
+/// mirrors the cover and its resting ring on the right (as far from the
+/// line, as wide), so the two halves balance and the outer margins match.
+/// Narrow: the cover above the text.
+fn normal_layout(main: Rect, reach: Reach) -> NormalLayout {
+    let wide = main.width() >= 720.0 && main.height() >= 320.0;
+    if wide {
+        let mid = main.center().x;
+        let half = main.width() * 0.5;
+        let half_gap = (main.width() * 0.044).clamp(44.0, 96.0) * 0.5;
+        let hpad = (main.width() * 0.04).clamp(24.0, 96.0);
+        let air = axis_air(main.width());
+        let k = reach.swell;
+        // Across: the cover's whole reach at the peak between the edge's
+        // margin and the air off the centre line. Up and down: the box of
+        // the cover and its ring room as before, and the peak's reach clear
+        // of the header. The bars' room goes with the cover, so a few rounds
+        // settle it (each step moves it by under a third of the last one).
+        let across = half - hpad - air;
+        let v_box = (main.height() - 32.0).min(main.height() * 0.75);
+        let cap = (main.height() * 0.36 + 380.0).min(COVER_MAX);
+        let mut c = ((across - 2.0 * dots_reach(1.0).1) / k).clamp(COVER_MIN, cap);
+        for _ in 0..12 {
+            let sc = ring_scale(c);
+            let (_, peak) = reach.ring_reach(c, sc);
+            let room = reach.room(c, sc);
+            c = ((across - 2.0 * peak) / k)
+                .min(v_box - 2.0 * room)
+                .min((main.height() - 16.0 - 2.0 * peak) / k)
+                .min(cap)
+                .max(COVER_MIN);
+        }
+        let sc = ring_scale(c);
+        let ring_room = reach.room(c, sc);
+        let (rest, peak) = reach.half_extent(c);
+        let cx = mid - air - peak;
+
+        let mode = if c >= HERO_COVER {
+            InfoMode::Hero
+        } else if c >= GRAND_COVER {
+            InfoMode::Grand
+        } else {
+            InfoMode::Normal
+        };
+        let info_h = info_height(mode);
+        // The text as far right of the line as the resting ring is left of
+        // it, and as wide as the cover with that ring.
+        let info_left = (mid + air + peak - rest)
+            .min(main.right() - hpad - INFO_FLOOR_W)
+            .max(mid + half_gap);
+        let info_w = (2.0 * rest)
+            .clamp(INFO_MIN_W, (main.width() * 0.40).max(INFO_MIN_W))
+            .min(main.right() - hpad - info_left);
+        let cy = main.center().y;
+        let cover = Rect::from_center_size(pos2(cx, cy), vec2(c, c));
+        NormalLayout {
+            wide: true,
+            mode,
+            cover,
+            ring_room,
+            ring_scale: sc,
+            cover_box: cover.expand(ring_room),
+            // A touch below centre: the big title makes the block top-heavy.
+            info_rect: Rect::from_min_size(pos2(info_left, cy - info_h * 0.5 + info_h * 0.06), vec2(info_w, info_h)),
+        }
+    } else {
+        let col_w = main.width().min(560.0);
+        let side = (main.height() - INFO_H - 24.0)
+            .min(col_w)
+            .clamp(120.0, 560.0);
+        let block = side + 24.0 + INFO_H;
+        let top = main.top() + ((main.height() - block) * 0.5).max(0.0);
+        let cx = main.center().x;
+        let cover_box = Rect::from_center_size(pos2(cx, top + side * 0.5), vec2(side, side));
+        let dots = RING_PAD * (side / 600.0).clamp(1.0, 1.45);
+        let ring_room = if reach.ring == RingReach::Bars { (side * 0.13).clamp(dots, 116.0) } else { dots };
+        let cover = cover_box.shrink(ring_room);
+        NormalLayout {
+            wide: false,
+            mode: InfoMode::Normal,
+            cover,
+            ring_room,
+            ring_scale: ring_scale(cover.width()),
+            cover_box,
+            info_rect: Rect::from_min_size(pos2(cx - col_w * 0.5, top + side + 24.0), vec2(col_w, INFO_H)),
+        }
+    }
+}
 
 const COMPACT_INFO_H: f32 = 32.0 + 4.0 + 24.0 + 16.0 + 64.0 + 16.0 + 56.0;
 const TRANSPORT_H: f32 = 64.0 + 16.0 + 56.0;
@@ -811,6 +1100,7 @@ struct MegaLayout {
     cover: Rect,
     info: Rect,
     content: Rect,
+    ring_pad: f32,
     /// How far above `content` the lyrics start: they span from just under
     /// the header (beside the cover) or the small cover's row (narrow) down
     /// to the control's row, their soft bands inside that span.
@@ -818,8 +1108,11 @@ struct MegaLayout {
 }
 
 /// Wide: the cover column and the content form one group centred in the
-/// window, so a big screen has no empty half on the right.
-fn mega_layout(body: Rect) -> MegaLayout {
+/// window, so a big screen has no empty half on the right. With `normal`
+/// (the layout without the content) the column stands under its cover and
+/// the content starts where its text did, so opening the lyrics only
+/// shrinks and lifts the cover, and the text column keeps its edge.
+fn mega_layout(body: Rect, normal: Option<&NormalLayout>) -> MegaLayout {
     if body.width() >= 900.0 {
         // Apple Music style: the window splits in halves. The cover column
         // sits in the middle of the left half; the lyrics / queue start just
@@ -827,23 +1120,38 @@ fn mega_layout(body: Rect) -> MegaLayout {
         let pad = (body.width() * 0.05).clamp(24.0, 96.0);
         let mid = body.center().x;
         let half = mid - body.left() - pad;
-        let col = (half - 24.0).clamp(300.0, 500.0).min(half);
-        let left = body.left() + pad + (half - col) * 0.5;
+        let col_max = 500.0 + ((body.width() - 1400.0).max(0.0) * 0.22).min(200.0);
+        let col = (half - 24.0).clamp(300.0, col_max).min(half);
+        let mut left = body.left() + pad + (half - col) * 0.5;
         let gap = (body.width() * 0.03).clamp(24.0, 64.0);
-        let content_left = mid + gap * 0.5;
+        let mut content_left = mid + gap * 0.5;
+        if let Some(n) = normal.filter(|n| n.wide) {
+            // Near the middle of the left half still (no more than the
+            // edge's margin out), clear of the centre line.
+            let under = (n.cover.center().x - col * 0.5).clamp(left - pad, left + pad * 0.25);
+            if under + col < mid - gap * 0.5 {
+                left = under.max(body.left() + pad * 0.5);
+            }
+            let aligned = n.info_rect.left().max(content_left);
+            if body.right() - pad - aligned >= 480.0 {
+                content_left = aligned;
+            }
+        }
         let lyrics_w = (body.right() - pad - content_left).min(860.0);
         // Air above and below, so the transport row never hugs the
         // window's bottom edge.
         let vpad = (body.height() * 0.06).clamp(24.0, 56.0);
-        let cover = (col - 2.0 * RING_PAD)
-            .min(body.height() - 2.0 * vpad - 2.0 * RING_PAD - 16.0 - COMPACT_INFO_H)
-            .clamp(120.0, 440.0);
-        let height = cover + 2.0 * RING_PAD + 16.0 + COMPACT_INFO_H;
+        let ring_pad = RING_PAD * (col / 500.0).clamp(1.0, 1.35);
+        let cover_max = 440.0 + ((body.height() - 800.0).max(0.0) * 0.50).min(200.0);
+        let cover = (col - 2.0 * ring_pad)
+            .min(body.height() - 2.0 * vpad - 2.0 * ring_pad - 16.0 - COMPACT_INFO_H)
+            .clamp(120.0, cover_max);
+        let height = cover + 2.0 * ring_pad + 16.0 + COMPACT_INFO_H;
         let top = body.center().y - height * 0.5;
-        let info = Rect::from_min_size(pos2(left, top + cover + 2.0 * RING_PAD + 16.0), vec2(col, COMPACT_INFO_H));
+        let info = Rect::from_min_size(pos2(left, top + cover + 2.0 * ring_pad + 16.0), vec2(col, COMPACT_INFO_H));
         MegaLayout {
             wide: true,
-            cover: Rect::from_center_size(pos2(left + col * 0.5, top + RING_PAD + cover * 0.5), vec2(cover, cover)),
+            cover: Rect::from_center_size(pos2(left + col * 0.5, top + ring_pad + cover * 0.5), vec2(cover, cover)),
             info,
             // The lyrics reach down to the cover column's bottom air, the
             // control on their bottom edge (they scroll on behind it):
@@ -854,6 +1162,7 @@ fn mega_layout(body: Rect) -> MegaLayout {
                 pos2(content_left, body.top()),
                 pos2(content_left + lyrics_w, body.bottom() - vpad - LYRICS_CONTROL_LIFT),
             ),
+            ring_pad,
             // `content` starts 16 px under the header.
             lyrics_lift: 16.0 - LYRICS_TOP_GAP,
         }
@@ -863,6 +1172,7 @@ fn mega_layout(body: Rect) -> MegaLayout {
             cover: Rect::from_min_size(body.min, vec2(56.0, 56.0)),
             info: Rect::from_min_size(pos2(body.left(), body.bottom() - TRANSPORT_H), vec2(body.width(), TRANSPORT_H)),
             content: Rect::from_min_max(pos2(body.left(), body.top() + 72.0), pos2(body.right(), body.bottom() - TRANSPORT_H - 16.0)),
+            ring_pad: RING_PAD,
             // `content` starts 16 px under the small cover's row.
             lyrics_lift: 16.0 - LYRICS_TOP_GAP,
         }
@@ -877,7 +1187,9 @@ fn thumbnail_info(ui: &mut Ui, cover: Rect, state: &ViewState, chrome: &mut Chro
     let Some(t) = &state.player.current else { return };
     let s = Theme::get(ui.ctx()).scheme;
     let rect = Rect::from_min_max(pos2(cover.right() + 16.0, cover.top()), pos2(ui.max_rect().right(), cover.bottom()));
-    let mut tui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("mega-title"));
+    let enter = common::enter_k(ui.ctx(), stage.id("np-mega-text"), t.id);
+    let mut tui = ui.new_child(UiBuilder::new().max_rect(rect.translate(vec2(0.0, 8.0 * (1.0 - enter)))).id_salt("mega-title"));
+    tui.multiply_opacity(enter.clamp(0.0, 1.0));
     let style = TypeRole::TitleLarge.emphasized();
     let avail_w = tui.available_width().max(1.0);
     let (_, r) = tui.allocate_space(vec2(avail_w, style.line_height));
@@ -924,6 +1236,10 @@ fn split_line(width: f32, w: LineWidths) -> (f32, Option<f32>) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InfoMode {
     Normal,
+    /// Beside a big cover: a Display Medium title.
+    Grand,
+    /// Beside a very big cover: a Display Large title.
+    Hero,
     Compact,
     Transport,
 }
@@ -952,8 +1268,11 @@ fn info(
     let p = &state.player;
     // Another device's music while its link is lost is not shown as
     // playing; while its state comes late, the loading indicator.
-    let playing = p.status == Status::Playing && !super::output::lost(state);
-    let buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+    let mut playing = p.status == Status::Playing && !super::output::lost(state);
+    let mut buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+    if let Some(target) = chrome.pending_play().filter(|_| stage.live) {
+        (playing, buffering) = (target, false);
+    }
     let current = p.current.as_ref();
     let col = rect;
     let mut y = col.top();
@@ -965,15 +1284,29 @@ fn info(
         }
     };
 
-    let compact = mode != InfoMode::Normal;
-    let title_h = if compact { 32.0 } else { TITLE_H };
+    let compact = matches!(mode, InfoMode::Compact | InfoMode::Transport);
+    let title_h = title_height(mode);
+    let sub_h = sub_height(mode);
     // Title and links.
     if mode != InfoMode::Transport {
-        let text_rect = Rect::from_min_size(pos2(col.left(), y), vec2(col.width(), title_h + 4.0 + 24.0));
+        let text_rect = Rect::from_min_size(pos2(col.left(), y), vec2(col.width(), title_h + 4.0 + sub_h));
         part(Part::Title, text_rect);
-        let mut tui = ui.new_child(UiBuilder::new().max_rect(text_rect).id_salt("np-text"));
+        // A new track's title and links rise into place.
+        let enter = common::enter_k(&ctx, stage.id("np-text"), current.map(|t| t.id));
+        let mut tui = ui.new_child(UiBuilder::new().max_rect(text_rect.translate(vec2(0.0, 12.0 * (1.0 - enter)))).id_salt("np-text"));
+        tui.multiply_opacity(enter.clamp(0.0, 1.0));
         tui.spacing_mut().item_spacing.y = 4.0;
-        let title_role = if compact { TypeRole::HeadlineSmall } else if wide { TypeRole::DisplaySmall } else { TypeRole::HeadlineLarge };
+        let title_role = if compact {
+            TypeRole::HeadlineSmall
+        } else if mode == InfoMode::Hero {
+            TypeRole::DisplayLarge
+        } else if mode == InfoMode::Grand {
+            TypeRole::DisplayMedium
+        } else if wide {
+            TypeRole::DisplaySmall
+        } else {
+            TypeRole::HeadlineLarge
+        };
         match current {
             Some(t) => {
                 let style = title_role.emphasized();
@@ -986,7 +1319,8 @@ fn info(
                     ui.spacing_mut().item_spacing.x = 0.0;
                     // «Artist · Album» in one line: the album gives way
                     // first, the artists keep at least the first one's name.
-                    let format = TypeRole::TitleMedium.style().text_format(s.on_surface_variant);
+                    let sub_role = if sub_h > SUB_H { TypeRole::TitleLarge } else { TypeRole::TitleMedium };
+                    let format = sub_role.style().text_format(s.on_surface_variant);
                     let width_of = |text: &str| {
                         ui.painter()
                             .layout_job(egui::text::LayoutJob::single_section(text.to_owned(), format.clone()))
@@ -1037,7 +1371,7 @@ fn info(
                 tui.label(title_role.style().rich(nikgob_core::i18n::player().nothing_playing, s.on_surface));
             }
         }
-        y += title_h + 4.0 + 24.0 + if compact { 16.0 } else { 24.0 };
+        y += title_h + 4.0 + sub_h + if compact { 16.0 } else { 24.0 };
     }
 
     // Progress.
@@ -1066,6 +1400,9 @@ fn info(
     };
     if let Some(v) = committed {
         out.push(Command::Seek(dur.mul_f32(v)));
+    }
+    if let Some(after) = common::progress_frame_in(&ctx, p, col.width()) {
+        stage.repaint_after(&ctx, after);
     }
     let shown = dragging.map_or_else(|| p.position_now(), |v| dur.mul_f32(v));
     pui.horizontal(|ui| {
@@ -1255,7 +1592,11 @@ fn info(
         }
     }
     if r[prev + 1].clicked() {
-        out.push(Command::TogglePlay);
+        if stage.live {
+            chrome.toggle_play(&ctx, state, out);
+        } else {
+            out.push(Command::TogglePlay);
+        }
     }
     if r[prev + 2].clicked() {
         out.push(Command::Next);

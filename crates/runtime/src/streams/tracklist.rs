@@ -76,11 +76,11 @@ pub(crate) enum TracklistMsg {
     /// The albums the background pass asks next, found off the loop.
     Candidates(Vec<ReleaseId>),
     /// The tracklist `album` of a library album was taken in off the loop
-    /// (how many tracks it added, or why not).
+    /// (what changed, or why not).
     Adopted {
         release: ReleaseId,
         album: StreamAlbum,
-        added: Result<usize, String>,
+        outcome: Result<nikgob_library::AdoptOutcome, String>,
     },
 }
 
@@ -262,37 +262,41 @@ fn same_count_and_year(a: &StreamAlbum, w: &Wanted) -> bool {
 }
 
 /// What a found tracklist leaves in the cache: found once every place the
-/// album counts has a line and the album has its year, else a miss, asked
-/// again later.
+/// album counts has a numbered line and the album has its year, else a miss,
+/// asked again later.
 fn found_mark(lib: &nikgob_library::Library, release: ReleaseId) -> &'static str {
     let yearless = lib.get_release(release).ok().flatten().is_some_and(|r| r.year.is_none());
+    let unnumbered = lib.tracks_of_release_all(release).is_ok_and(|rows| rows.iter().any(|t| t.track_no == 0));
     match lib.release_listing(release) {
         Ok(Some(l)) if l.holes() > 0 => "miss",
-        _ if yearless => "miss",
+        _ if yearless || unnumbered => "miss",
         _ => "found",
     }
 }
 
 impl Worker {
-    /// Every place the library album counts has a track.
+    /// Every place the library album counts has a numbered track.
     fn release_whole(&self, release: ReleaseId) -> bool {
         let Some(r) = self.lib.get_release(release).ok().flatten() else { return false };
-        let known = self.lib.tracks_of_release_all(release).map(|t| t.len()).unwrap_or(0) as u32;
-        r.total_tracks.is_some_and(|t| known >= t)
+        let rows = self.lib.tracks_of_release_all(release).unwrap_or_default();
+        let known = rows.len() as u32;
+        r.total_tracks.is_some_and(|t| known >= t) && rows.iter().all(|t| t.track_no > 0)
     }
 
     /// Keeps the day the service's `album` came out for the library album
     /// `release` (its page shows it when no file of it tells the day).
-    pub(crate) fn keep_released(&self, release: ReleaseId, album: &StreamAlbum) {
-        let Some(day) = album.release_date.as_deref().map(str::trim) else { return };
+    /// Returns true if a new release day was stored.
+    pub(crate) fn keep_released(&self, release: ReleaseId, album: &StreamAlbum) -> bool {
+        let Some(day) = album.release_date.as_deref().map(str::trim) else { return false };
         if nikgob_view::ReleaseDay::parse(day, None).is_none() {
-            return;
+            return false;
         }
         let key = released_key(release);
         if self.lib.cache_get(&key).ok().flatten().is_some_and(|(_, kept)| kept == day) {
-            return;
+            return false;
         }
         let _ = self.lib.cache_put(&key, nikgob_library::now_ms(), day);
+        true
     }
 
     /// The day a service said the library album `release` came out, as kept
@@ -304,18 +308,20 @@ impl Worker {
     /// Asks the services for the whole tracklist of a library album that
     /// lacks it (see the module docs).
     pub(crate) fn complete_tracklist(&mut self, release: ReleaseId) {
-        let now = nikgob_library::now_ms();
-        if let Some((at, what)) = self.lib.cache_get(&cache_key(release)).ok().flatten()
-            && answer_fresh(at, &what, now)
-        {
-            return;
-        }
         let Some(r) = self.lib.get_release(release).ok().flatten() else { return };
         let rows = self.lib.tracks_of_release_all(release).unwrap_or_default();
         let known = rows.len() as u32;
-        // A whole album is asked only for the year it lacks.
-        let whole = r.total_tracks.is_some_and(|t| known >= t);
+        let unnumbered = rows.iter().any(|t| t.track_no == 0);
+        // A whole album with every track numbered is asked only for the year it lacks.
+        let whole = r.total_tracks.is_some_and(|t| known >= t) && !unnumbered;
         if known == 0 || (whole && r.year.is_some()) {
+            return;
+        }
+        let now = nikgob_library::now_ms();
+        if let Some((at, what)) = self.lib.cache_get(&cache_key(release)).ok().flatten()
+            && answer_fresh(at, &what, now)
+            && !(unnumbered && what == "found")
+        {
             return;
         }
         let linked = self.lib.external_ids(EntityKind::Album, *release.as_uuid()).unwrap_or_default();
@@ -393,15 +399,29 @@ impl Worker {
                 t.queue = found;
                 return;
             }
-            TracklistMsg::Adopted { release, album, added } => {
-                match added {
-                    Ok(n) => log::info!("album {release}: {n} more tracks from {}", album.id),
-                    Err(e) => log::warn!("album {release}: tracklist not stored: {e}"),
+            TracklistMsg::Adopted { release, album, outcome } => {
+                let outcome = match outcome {
+                    Ok(o) => {
+                        if o.added > 0 || o.release_changed {
+                            log::info!("album {release}: {} more tracks from {}", o.added, album.id);
+                        } else {
+                            log::debug!("album {release}: unchanged from {}", album.id);
+                        }
+                        o
+                    }
+                    Err(e) => {
+                        log::warn!("album {release}: tracklist not stored: {e}");
+                        return;
+                    }
+                };
+                let day_changed = self.keep_released(release, &album);
+                if outcome.added > 0 || outcome.catalog_changed {
+                    self.extend_album_queue(release);
+                    self.load_library();
                 }
-                self.keep_released(release, &album);
-                self.extend_album_queue(release);
-                self.load_library();
-                if self.state.read().release.as_ref().is_some_and(|r| r.card.id == release) {
+                if (outcome.release_changed || day_changed)
+                    && self.state.read().release.as_ref().is_some_and(|r| r.card.id == release)
+                {
                     self.load_release(release);
                 }
                 return;
@@ -419,16 +439,26 @@ impl Worker {
         match m.result {
             // A whole album asked for its year: only the year is taken.
             Ok(Some(album)) if self.release_whole(m.release) => {
-                match self.lib.fill_release_year(m.release, album.year) {
-                    Ok(true) => log::info!("album {}: its year from {}", m.release, album.id),
-                    Ok(false) => {}
-                    Err(e) => log::warn!("album {}: year not stored: {e}", m.release),
-                }
+                let year_changed = match self.lib.fill_release_year(m.release, album.year) {
+                    Ok(true) => {
+                        log::info!("album {}: its year from {}", m.release, album.id);
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(e) => {
+                        log::warn!("album {}: year not stored: {e}", m.release);
+                        false
+                    }
+                };
                 // Still without a year: asked again later.
                 let _ = self.lib.cache_put(&key, now, found_mark(&self.lib, m.release));
-                self.keep_released(m.release, &album);
-                self.load_library();
-                if self.state.read().release.as_ref().is_some_and(|r| r.card.id == m.release) {
+                let day_changed = self.keep_released(m.release, &album);
+                if year_changed {
+                    self.load_library();
+                }
+                if (year_changed || day_changed)
+                    && self.state.read().release.as_ref().is_some_and(|r| r.card.id == m.release)
+                {
                     self.load_release(m.release);
                 }
             }
@@ -440,14 +470,14 @@ impl Worker {
                 let release = m.release;
                 self.streaming.spawn(async move {
                     let kept = album.clone();
-                    let added = tokio::task::spawn_blocking(move || {
-                        let added = lib.adopt_stream_album(release, &album).map_err(|e| e.to_string());
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        let outcome = lib.adopt_stream_album_detailed(release, &album).map_err(|e| e.to_string());
                         let _ = lib.cache_put(&key, now, found_mark(&lib, release));
-                        added
+                        outcome
                     })
                     .await
                     .unwrap_or_else(|e| Err(e.to_string()));
-                    Msg::Tracklist(TracklistMsg::Adopted { release, album: kept, added })
+                    Msg::Tracklist(TracklistMsg::Adopted { release, album: kept, outcome })
                 });
             }
             Ok(None) => {
@@ -561,15 +591,16 @@ fn answer_fresh(at: UnixMs, what: &str, now: UnixMs) -> bool {
 /// off the player's loop: it reads every album of the library.
 fn pass_candidates(lib: &nikgob_library::Library) -> Vec<ReleaseId> {
     let now = nikgob_library::now_ms();
+    let unnumbered: HashSet<ReleaseId> = lib.releases_with_unnumbered_tracks().unwrap_or_default().into_iter().collect();
     let releases = lib.releases(0, 100_000, nikgob_library::ReleaseSort::asc(Default::default())).unwrap_or_default();
     let mut out: Vec<ReleaseId> = releases
         .into_iter()
         .filter(|r| {
             let short = r.local_tracks > 0 && !r.release.total_tracks.is_some_and(|t| r.known_tracks >= t);
-            short || r.release.year.is_none()
+            short || r.release.year.is_none() || unnumbered.contains(&r.release.id)
         })
         .filter(|r| match lib.cache_get(&cache_key(r.release.id)).ok().flatten() {
-            Some((at, what)) => !answer_fresh(at, &what, now),
+            Some((at, what)) => !answer_fresh(at, &what, now) || (unnumbered.contains(&r.release.id) && what == "found"),
             None => true,
         })
         .map(|r| r.release.id)

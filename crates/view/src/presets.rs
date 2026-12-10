@@ -159,17 +159,20 @@ const RECS_FIELDS: [Field; 6] = [
     Field::RadioUnheard,
 ];
 
-const SOURCE_FIELDS: [Field; 11] = [
+const SOURCE_FIELDS: [Field; 14] = [
     Field::Source(SourceKey::Torrents),
     Field::Source(SourceKey::Khinsider),
+    Field::Source(SourceKey::Zophar),
     Field::Source(SourceKey::Bandcamp),
     Field::Source(SourceKey::Soulseek),
     Field::Source(SourceKey::Qobuz),
     Field::Source(SourceKey::Tidal),
+    Field::Source(SourceKey::Monochrome),
     Field::Source(SourceKey::Squidify),
     Field::Source(SourceKey::Archive),
     Field::Source(SourceKey::Soundcloud),
     Field::Source(SourceKey::Dogmazic),
+    Field::Source(SourceKey::JioSaavn),
     Field::Source(SourceKey::Junkyard),
 ];
 
@@ -299,9 +302,12 @@ const fn source_row(k: SourceKey) -> [bool; 2] {
         | SourceKey::Archive
         | SourceKey::Torrents
         | SourceKey::Khinsider
+        | SourceKey::Zophar
         | SourceKey::Qobuz
         | SourceKey::Tidal
+        | SourceKey::Monochrome
         | SourceKey::Dogmazic
+        | SourceKey::JioSaavn
         | SourceKey::Junkyard => [true, true],
         SourceKey::Soulseek | SourceKey::Squidify | SourceKey::Soundcloud => [false, true],
     }

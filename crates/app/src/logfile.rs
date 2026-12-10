@@ -45,7 +45,7 @@ const MAX_BYTES: u64 = 5 * 1024 * 1024;
 // (a directive is a target prefix). RustyPipe's own records are its tracing
 // spans at level ERROR (noise that reads like failures); the youtube crate
 // logs every request and failure.
-const FILTER: &str = "warn,nikgob=info,nikgob_spotify=debug,nikgob_youtube=debug,nikgob_runtime::streams=debug,nikgob::streams=debug,nikgob::audio=debug,rustypipe=off,lofty=error";
+const FILTER: &str = "warn,nikgob=info,nikgob_spotify=debug,nikgob_youtube=debug,nikgob_runtime::streams=debug,nikgob::streams=debug,nikgob::audio=debug,rustypipe=off,lofty=error,netwatch::netmon::windows=error";
 /// Targets whose records repeat without telling more: each message once.
 const ONCE: &[&str] = &["rustls_platform_verifier"];
 /// Records that say whose account it is: target, how the text starts, and
@@ -721,6 +721,7 @@ mod tests {
         say(log::Level::Info, "symphonia_bundle_mp3::demuxer", "using xing header");
         say(log::Level::Info, "librqbit::session", "added torrent");
         say(log::Level::Warn, "lofty::id3::v2::read", "unknown frame");
+        say(log::Level::Warn, "netwatch::netmon::windows", "Full(..)");
         say(log::Level::Warn, "librqbit::session", "a torrent warning");
         say(log::Level::Info, "nikgob_runtime::lyrics", "our info");
         say(log::Level::Info, "nikgob::player", "the app's info");

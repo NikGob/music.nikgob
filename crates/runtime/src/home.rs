@@ -40,24 +40,39 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// The home of a visit: what plays now and the prefs it is under.
 pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
     let hour = local_hour();
-    let v2 = crate::home_v2::build(lib, visit);
     let releases = lib
         .releases(0, 20_000, Sort::desc(ReleaseSortKey::Added))
         .unwrap_or_default();
+    let artists_all = lib
+        .artists(0, 20_000, Sort::asc(ArtistSortKey::Name))
+        .unwrap_or_default();
+    let v2 = crate::home_v2::build_with_catalog(lib, visit, &releases, &artists_all);
     let by_id: HashMap<ReleaseId, &ReleaseRow> =
         releases.iter().map(|r| (r.release.id, r)).collect();
     let stats = lib.all_track_stats().unwrap_or_default();
     let stat: HashMap<TrackId, _> = stats.iter().copied().collect();
+    let recent = lib.recent_events(400).unwrap_or_default();
+
+    // Load every track referenced by recent events or play stats in a single query.
+    let mut needed_ids: HashSet<TrackId> = HashSet::with_capacity(stats.len() + recent.len());
+    for e in &recent {
+        needed_ids.insert(e.track_id);
+    }
+    for (id, _) in &stats {
+        needed_ids.insert(*id);
+    }
+    let needed_vec: Vec<TrackId> = needed_ids.into_iter().collect();
+    let tracks_by_id = lib.tracks_by_ids(&needed_vec).unwrap_or_default();
 
     // Continue: releases of the most recently started tracks; an album
     // streamed from a service (not in the library) opens its page.
     let mut continue_listening = Vec::new();
     let mut seen = HashSet::new();
-    for e in lib.recent_events(400).unwrap_or_default() {
+    for e in recent {
         if continue_listening.len() >= 12 {
             break;
         }
-        let Ok(Some(t)) = lib.get_track(e.track_id) else { continue };
+        let Some(t) = tracks_by_id.get(&e.track_id) else { continue };
         let Some(rid) = t.release_id else { continue };
         if !seen.insert(rid) {
             continue;
@@ -103,9 +118,10 @@ pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
     pool.retain(|p| in_pool.insert(p.1));
     let mut picked: Vec<TrackId> = pool.iter().take(40).map(|p| p.1).collect();
     fastrand::shuffle(&mut picked);
+    let mut picked_rows = lib.get_track_rows(&picked).unwrap_or_default();
     let mut mix: Vec<TrackRow> = picked
         .into_iter()
-        .filter_map(|id| lib.get_track_row(id).ok().flatten())
+        .filter_map(|id| picked_rows.remove(&id))
         .filter(|r| r.has_local)
         .take(12)
         .collect();
@@ -135,7 +151,7 @@ pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
     let now = now_ms();
     let mut last_by_release: HashMap<ReleaseId, i64> = HashMap::new();
     for (id, s) in &stats {
-        if let (Some(lp), Ok(Some(t))) = (s.last_played, lib.get_track(*id))
+        if let (Some(lp), Some(t)) = (s.last_played, tracks_by_id.get(id))
             && let Some(rid) = t.release_id
         {
             let e = last_by_release.entry(rid).or_insert(lp);
@@ -150,12 +166,9 @@ pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
     long_unplayed.sort_by_key(|(lp, _)| *lp);
 
     // Artist mixes: most played artists.
-    let artists_all = lib
-        .artists(0, 20_000, Sort::asc(ArtistSortKey::Name))
-        .unwrap_or_default();
     let mut plays_by_artist: HashMap<ArtistId, u32> = HashMap::new();
     for (id, s) in &stats {
-        if let Ok(Some(t)) = lib.get_track(*id) {
+        if let Some(t) = tracks_by_id.get(id) {
             for a in t.artist_credit.artist_ids() {
                 *plays_by_artist.entry(a).or_default() += s.plays;
             }

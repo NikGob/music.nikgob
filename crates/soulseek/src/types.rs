@@ -236,7 +236,7 @@ pub struct ShareSettings {
 
 impl Default for ShareSettings {
     fn default() -> Self {
-        Self { enabled: true, upload_limit_kbps: 0, upload_slots: 2 }
+        Self { enabled: true, upload_limit_kbps: 512, upload_slots: 2 }
     }
 }
 
@@ -371,5 +371,12 @@ mod tests {
         assert_eq!(back, u);
         let s = serde_json::to_string(&UploadState::Sending).unwrap();
         assert_eq!(s, r#"{"state":"sending"}"#);
+    }
+
+    #[test]
+    fn share_settings_default_upload_limit_and_zero_unlimited() {
+        assert_eq!(ShareSettings::default().upload_limit_kbps, 512);
+        let unlimited: ShareSettings = serde_json::from_str(r#"{"upload_limit_kbps":0}"#).unwrap();
+        assert_eq!(unlimited.upload_limit_kbps, 0);
     }
 }

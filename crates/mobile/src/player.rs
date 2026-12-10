@@ -131,6 +131,9 @@ pub struct Player {
     last_cover_tap: Option<(f64, Pos2)>,
     /// Active visual feedback overlay from a cover double-tap.
     cover_fx: Option<(CoverFx, f64)>,
+    /// A play or pause pressed here (what it asked, when), shown until the
+    /// player catches up.
+    pending_play: Option<(bool, f64)>,
 }
 
 impl Default for Player {
@@ -145,6 +148,7 @@ impl Default for Player {
             track: None,
             last_cover_tap: None,
             cover_fx: None,
+            pending_play: None,
         }
     }
 }
@@ -349,6 +353,26 @@ impl Player {
     /// The capsule over the navigation bar, at `rect`; `span`: how far it
     /// travels to the top of the screen; `gesture_floor`: y-coordinate below
     /// which drags belong to the OS home/recents gesture and are ignored.
+    /// The status to draw at `now`: a play or pause pressed here shows as
+    /// done until the player says so or the press goes stale.
+    fn shown_status(&mut self, now: f64, status: Status) -> Status {
+        let truth = matches!(status, Status::Playing | Status::Buffering);
+        let shown = nikgob_md3e::screens::settle_pending_play(&mut self.pending_play, truth, now);
+        match self.pending_play {
+            Some(_) if shown => Status::Playing,
+            Some(_) => Status::Paused,
+            None => status,
+        }
+    }
+
+    /// Plays or pauses: the button turns at once and the player is told.
+    fn press_play(&mut self, now: f64, status: Status, out: &mut Vec<Command>) {
+        let shown = self.shown_status(now, status);
+        let playing = matches!(shown, Status::Playing | Status::Buffering);
+        self.pending_play = Some((!playing, now));
+        out.push(Command::TogglePlay);
+    }
+
     pub fn mini(&mut self, ui: &mut Ui, rect: Rect, span: f32, gesture_floor: f32, state: &ViewState, out: &mut Vec<Command>) {
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
@@ -437,6 +461,7 @@ impl Player {
         let content = rect.shrink2(vec2(8.0, 8.0));
         let [like, next] = mini_buttons(content);
         let p = &state.player;
+        let status = self.shown_status(now, p.status);
         let rest_ring = Rect::from_min_size(pos2(content.left(), content.center().y - 24.0), vec2(48.0, 48.0));
         // Smoothly fade and gently scale the circular cover as it nears the
         // rounded pill edges so it never suffers harsh vertical slicing.
@@ -448,7 +473,7 @@ impl Player {
             let mut cui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("phone-mini-cover-ui"));
             cui.set_clip_rect(rect.shrink2(vec2(2.0, 2.0)).intersect(ui.clip_rect()));
             cui.multiply_opacity(cover_alpha);
-            mini_cover(&mut cui, ring, t.cover.as_ref().map(|c| c.uri()).as_deref(), p.fraction_now(), p.status)
+            mini_cover(&mut cui, ring, t.cover.as_ref().map(|c| c.uri()).as_deref(), p.fraction_now(), status)
         } else {
             false
         };
@@ -476,7 +501,7 @@ impl Player {
             s.on_surface,
             tw,
             Some(text_clip_x),
-            p.status == Status::Playing && !swiping,
+            status == Status::Playing && !swiping,
         );
         let muted = s.on_surface_variant;
         let mut sx = tx;
@@ -536,11 +561,11 @@ impl Player {
         }
         // The ring plays or pauses; a tap anywhere else opens the player.
         if cover_tapped && !mini_drag_ended && dx.abs() < 2.0 {
-            out.push(Command::TogglePlay);
+            self.press_play(now, p.status, out);
         } else if tapped {
             self.open(now, state);
         }
-        if p.status == Status::Playing {
+        if status == Status::Playing {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
     }
@@ -783,6 +808,7 @@ impl Player {
         // Top header (⌄, context line, output picker): visible in cover mode,
         // fades completely away in lyrics mode so the lyrics canvas stays clean.
         let p = &state.player;
+        let status = self.shown_status(now, p.status);
         let hdr_alpha = (1.0 - lyr * 1.8).clamp(0.0, 1.0);
         if hdr_alpha > 0.01 {
             let mut hui = ui.new_child(UiBuilder::new().max_rect(header).id_salt("phone-np-hdr-fade"));
@@ -873,7 +899,7 @@ impl Player {
                 }
             }
         }
-        self.paint_cover(&ui, cover, lyr, state, env.bass);
+        self.paint_cover(&ui, cover, lyr, state, status, env.bass);
         if lyr > 0.5 {
             let cover_tap = ui.interact(cover.expand(4.0), id.with("lyr-cover-tap"), Sense::click());
             if !dragging_axis && cover_tap.clicked() {
@@ -889,7 +915,7 @@ impl Player {
         // - Cover mode: large title + artist with ♥ | Share pair on right.
         // - Lyrics mode (normal & fullscreen): compact track row below lyrics
         //   with paired [ ] (fullscreen) + ••• (lyrics menu) capsule on right.
-        let playing = p.status == Status::Playing;
+        let playing = status == Status::Playing;
         let meta_rect = lerp(meta, lyr_text_area, lyr);
         let in_lyrics = lyr > 0.5;
         let right_w = if in_lyrics { LYR_PAIR_W } else { PAIR_W };
@@ -1000,12 +1026,12 @@ impl Player {
             cui.set_clip_rect(controls_clip);
             cui.multiply_opacity(controls_vis.powf(1.5));
             let allow_clicks = !dragging_axis && controls_vis >= 0.7;
-            if let Some(act) = transport_row(&mut cui, transport, id.with("transport"), p.status)
+            if let Some(act) = transport_row(&mut cui, transport, id.with("transport"), status)
                 && allow_clicks
             {
                 match act {
                     Transport::Previous => out.push(Command::Previous),
-                    Transport::Play => out.push(Command::TogglePlay),
+                    Transport::Play => self.press_play(now, p.status, out),
                     Transport::Next => out.push(Command::Next),
                 }
             }
@@ -1047,7 +1073,7 @@ impl Player {
                 o.menu = true;
             }
         }
-        if p.status == Status::Playing {
+        if status == Status::Playing {
             if state.prefs.cover_spin && !theme.reduced_motion && lyr < 0.5 {
                 ctx.request_repaint();
             } else {
@@ -1103,12 +1129,12 @@ impl Player {
     /// The playing cover in its outline; turning and swelling with the bass
     /// as the settings ask. Only the outline turns while the artwork stays
     /// upright, and a pause smoothly aligns the rounded square upright.
-    fn paint_cover(&self, ui: &Ui, rect: Rect, lyr: f32, state: &ViewState, bass: f32) {
+    fn paint_cover(&self, ui: &Ui, rect: Rect, lyr: f32, state: &ViewState, status: Status, bass: f32) {
         let ctx = ui.ctx();
         let theme = Theme::get(ctx);
         let prefs = &state.prefs;
         let p = &state.player;
-        let playing = p.status == Status::Playing;
+        let playing = status == Status::Playing;
         let current = p.current.as_ref();
         let uri = current.and_then(|t| t.cover.as_ref()).map(|c| c.uri());
         if lyr > 0.5 {
@@ -1118,7 +1144,7 @@ impl Player {
         let shape = phone::cover_shape(ctx, prefs.cover_shape, &prefs.random_shapes, current);
         // Keep Buffering on the active shape so track switches never dip morph
         // toward square and abort an in-flight shape swap while spinning.
-        let toward = playing || p.status == Status::Buffering || !prefs.cover_pause_morph;
+        let toward = playing || status == Status::Buffering || !prefs.cover_pause_morph;
         let morph = anim::fraction(ctx, Id::new("phone-np-morph"), if toward { 1.0 } else { 0.0 }, theme.motion.default_spatial);
         let swap = phone::cover_shape_swap(ctx, shape, toward && morph >= 0.85, theme.reduced_motion);
         // Livelier spin on phone (~1.8x faster than the slow desktop default).
@@ -1774,7 +1800,7 @@ mod tests {
             duration: Some(std::time::Duration::from_secs(180)),
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -1873,7 +1899,7 @@ mod tests {
             duration: Some(std::time::Duration::from_secs(180)),
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,

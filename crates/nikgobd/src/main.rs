@@ -101,7 +101,7 @@ fn main() {
         }
         return;
     }
-    init_log(&cfg.log);
+    init_log(&cfg.log_filters());
     let paths = config::Paths::of(&cfg);
     log_panics(paths.crash_log.clone());
     log::info!("nikgobd {} starting", env!("CARGO_PKG_VERSION"));

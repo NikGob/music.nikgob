@@ -377,7 +377,7 @@
         let track = nikgob_view::TrackRow {
             id: nikgob_view::TrackId::new(), title: "Track".into(), artist: "Artist".into(),
             album: None, release_id: None, artists: Default::default(), disc_no: 1, track_no: 1,
-            duration: None, quality: None, source: None, has_local: true, liked: false, cover: None, clip: false, in_library: true, temporary: false,
+            duration: None, quality: None, source: None, has_local: true, recording_local: false, liked: false, cover: None, clip: false, in_library: true, temporary: false,
         };
         let mut out = Vec::new();
         let ctx = egui::Context::default();
@@ -581,7 +581,7 @@
         state.player.current = Some(nikgob_view::TrackRow {
             id: nikgob_view::TrackId::new(), title: "Track".into(), artist: "Artist".into(),
             album: None, release_id: None, artists: Default::default(), disc_no: 1, track_no: 1,
-            duration: None, quality: None, source: None, has_local: true, liked: false, cover: None, clip: false, in_library: true, temporary: false,
+            duration: None, quality: None, source: None, has_local: true, recording_local: false, liked: false, cover: None, clip: false, in_library: true, temporary: false,
         });
         for i in 0..3 {
             frame(&ctx, &mut ui, &mut state, i as f64 * 0.016, 1263.0, None);
@@ -629,7 +629,7 @@
             duration: Some(std::time::Duration::from_secs(200)),
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -846,4 +846,103 @@
                 "Liquid top bar must align at y_center=35 with sidebar head: {search_area:?}"
             );
         }
+    }
+
+    #[test]
+    fn handoff_pill_scales_cleanly_across_desktop_widths_and_empty_queue() {
+        use std::time::Duration;
+        use nikgob_view::{Design, MeshKind, MeshNodeView, MeshPlaying, MeshScope, Status, TrackId, TrackRow};
+        let mut peer = MeshNodeView {
+            id: "phone-1".into(),
+            name: "Pixel".into(),
+            kind: MeshKind::Phone,
+            scope: MeshScope::Owner,
+            online: true,
+            playing: Some(MeshPlaying {
+                title: "Кукушка".into(),
+                artists: vec!["Кино".into()],
+                paused: false,
+                at_ms: 42,
+                ..MeshPlaying::default()
+            }),
+            ..MeshNodeView::default()
+        };
+        let track = TrackRow {
+            id: TrackId::new(),
+            title: "Группа крови".into(),
+            artist: "Кино".into(),
+            album: None,
+            release_id: None,
+            artists: nikgob_view::ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(Duration::from_secs(240)),
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let has_text = |out: &egui::FullOutput, needle: &str| {
+            out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains(needle)))
+        };
+        let bar_texts_within = |out: &egui::FullOutput, bar: Rect| -> Vec<String> {
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if bar.contains(pos2(bar.center().x, t.pos.y + 4.0)) => {
+                        let right = t.pos.x + t.galley.size().x;
+                        (right > bar.right() + 1.0).then(|| format!("'{}' right={right:.1} > bar.right={:.1}", t.galley.text(), bar.right()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+        for design in [Design::Md3e, Design::SeaGlass, Design::Glass] {
+            for with_track in [true, false] {
+                for width in [600.0, 680.0, 760.0, 860.0, 960.0, 1120.0, 1280.0, 1440.0] {
+                    let ctx = context();
+                    let mut ui = Md3eUi::new();
+                    let mut state = ViewState::default();
+                    state.prefs.design = design;
+                    state.prefs.first_run = false;
+                    state.prefs.name_prompt = false;
+                    state.mesh.nodes = vec![peer.clone()];
+                    if with_track {
+                        state.player.current = Some(track.clone());
+                        state.player.status = Status::Paused;
+                        state.player.duration = Some(Duration::from_secs(240));
+                    }
+                    let mut out = frame(&ctx, &mut ui, &mut state, 0.0, width, None);
+                    for step in 1..=6 {
+                        out = frame(&ctx, &mut ui, &mut state, f64::from(step) * 0.2, width, None);
+                    }
+                    let bar = ui.bar_rect;
+                    assert!(bar.is_positive(), "{design:?} with_track={with_track} width={width}: bar must exist");
+                    let overflows = bar_texts_within(&out, bar);
+                    assert!(overflows.is_empty(), "{design:?} with_track={with_track} width={width}: text overflowed bar: {overflows:?}");
+                    if width >= 1440.0 {
+                        assert!(
+                            has_text(&out, "Продолжить с Pixel"),
+                            "{design:?} with_track={with_track} width={width}: wide desktop should show full handoff label (bar={bar:?})"
+                        );
+                    }
+                }
+            }
+        }
+        // Sanity: when peer pauses, handoff label disappears.
+        peer.playing.as_mut().unwrap().paused = true;
+        let ctx = context();
+        let mut ui = Md3eUi::new();
+        let mut state = ViewState::default();
+        state.prefs.first_run = false;
+        state.prefs.name_prompt = false;
+        state.mesh.nodes = vec![peer];
+        let out = frame(&ctx, &mut ui, &mut state, 0.0, 1440.0, None);
+        assert!(!has_text(&out, "Продолжить"));
     }

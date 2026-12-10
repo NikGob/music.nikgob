@@ -1,7 +1,7 @@
 //! The control under the lyrics and what opens behind it. The control
 //! always opens its small menu ([`menu`]): the sources are picked there in
-//! every look. Where the text is managed (seen by words or lines, timed,
-//! saved) comes in three looks to choose from
+//! every look. Where the text is managed (seen by words or lines, timed)
+//! comes in three looks to choose from
 //! (`NIKGOB_LYRICS_UI=menu|dialog|page`, the window by default): `menu` does
 //! it all from the menu itself, [`dialog`] grows a modal window out of the
 //! control, [`page`] opens the «Текст песни» page; their menu only picks
@@ -24,7 +24,7 @@ use std::sync::OnceLock;
 
 use egui::{Align, Context, Id, Layout, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_motion::Spring;
-use nikgob_view::{AlignStage, Command, LyricsAvail, LyricsCraft, LyricsHome, LyricsSource, LyricsSync, LyricsView, ViewState};
+use nikgob_view::{AlignStage, Command, LyricsAvail, LyricsCraft, LyricsSource, LyricsSync, LyricsView, ViewState};
 
 use crate::components::{LoadingIndicator, anim, paint, paint::Radii};
 use crate::tokens::{shape, state};
@@ -235,10 +235,13 @@ fn kind(l: &LyricsView, source: LyricsSource) -> Option<LyricsSync> {
 /// itself.
 pub(crate) fn source_state(l: &LyricsView, source: LyricsSource) -> String {
     let Some(o) = l.sources.iter().find(|o| o.source == source) else { return String::new() };
+    let t = nikgob_core::i18n::lyrics();
     match o.state {
-        LyricsAvail::Loading => return nikgob_core::i18n::lyrics().state_loading.to_owned(),
-        LyricsAvail::Missing => return nikgob_core::i18n::lyrics().state_missing.to_owned(),
-        LyricsAvail::Ready(_) if o.fits == Some(false) => return nikgob_core::i18n::lyrics().state_mismatch.to_owned(),
+        LyricsAvail::Loading => return t.state_loading.to_owned(),
+        LyricsAvail::Missing => return t.state_missing.to_owned(),
+        LyricsAvail::Failed => return t.state_failed.to_owned(),
+        LyricsAvail::Paused => return t.state_paused.to_owned(),
+        LyricsAvail::Ready(_) if o.fits == Some(false) => return t.state_mismatch.to_owned(),
         LyricsAvail::Ready(_) => {}
     }
     let kinds: Vec<LyricsSync> = l.sources.iter().filter_map(|o| kind(l, o.source)).collect();
@@ -305,14 +308,14 @@ pub(crate) fn make_width(ui: &Ui, actions: &[Action]) -> f32 {
 /// the left, the finest first: word timing as a split button whose menu
 /// holds its deep variant, lines as a plain button beside it, or under it
 /// (`stacked`, 12 apart) where [`make_width`] is more than the row has.
-/// The first is filled when it `leads`.
-pub(crate) fn make_row(ui: &mut Ui, state: &ViewState, salt: &str, leads: bool, stacked: bool, out: &mut Vec<Command>) {
+/// The first is filled as the primary action.
+pub(crate) fn make_row(ui: &mut Ui, state: &ViewState, salt: &str, stacked: bool, out: &mut Vec<Command>) {
     use crate::components::{Button, MenuItem, Size, SplitButton, Style};
     let all = actions(state);
     let row = |ui: &mut Ui| {
         ui.spacing_mut().item_spacing = vec2(MAKE_GAP, 12.0);
         for (i, a) in all.iter().rev().enumerate() {
-            let style = if i == 0 && leads { Style::Filled } else { Style::Tonal };
+            let style = if i == 0 { Style::Filled } else { Style::Tonal };
             let (normal, deep) = match a.deep {
                 Some(_) => {
                     let o = SplitButton::new((salt, "make", a.button), a.button).size(Size::S).style(style).item(MenuItem::new(nikgob_core::i18n::lyrics().deep)).show(ui);
@@ -396,12 +399,6 @@ pub(crate) fn save_label(state: &ViewState) -> &'static str {
     let l = &state.lyrics;
     let t = nikgob_core::i18n::lyrics();
     if l.stream && l.craft == LyricsCraft::Ready && state.prefs.lyrics_stream_keep == 1 { t.save_song_text } else { t.save_text }
-}
-
-/// «Сохранить текст» is the primary action: for timing the player made
-/// (a text from a source is kept as it is, so making timing stays first).
-pub(crate) fn save_first(l: &LyricsView) -> bool {
-    l.savable && l.home == LyricsHome::Library
 }
 
 /// Keeps the shown text on the computer.
@@ -756,6 +753,11 @@ mod tests {
         l.source = None;
         l.lines.clear();
         assert_eq!(chip_label(&l), "Текста нет");
+        // Failed and paused sources render their localized state labels.
+        l.sources.push(LyricsOption { source: LyricsSource::BetterLyrics, state: LyricsAvail::Paused, fits: None, made: false });
+        l.sources.push(LyricsOption { source: LyricsSource::File, state: LyricsAvail::Failed, fits: None, made: false });
+        assert_eq!(source_state(&l, LyricsSource::BetterLyrics), "на паузе");
+        assert_eq!(source_state(&l, LyricsSource::File), "не отвечает");
         // No internal words anywhere, and nothing that reads like how the
         // lyrics light up.
         for w in [timed(LyricsSync::Line, false), timed(LyricsSync::Word, true), name(LyricsSource::Recognized).to_owned()] {
@@ -856,19 +858,6 @@ mod tests {
         save(&state, &mut out);
         assert!(matches!(out[..], [Command::SaveLyrics { source: LyricsSource::Lrclib, .. }]));
     }
-
-    /// Any text not on the computer can be saved; only timing the player
-    /// made puts «Сохранить текст» first.
-    #[test]
-    fn saving_comes_first_only_for_timing_the_player_made() {
-        let mut l = LyricsView { source: Some(LyricsSource::Lrclib), savable: true, ..Default::default() };
-        assert!(!save_first(&l), "a source's text: making timing stays first");
-        l.home = LyricsHome::Library;
-        assert!(save_first(&l));
-        l.savable = false;
-        assert!(!save_first(&l));
-    }
-
 
     /// A song without a file says when keeping its text saves the song too.
     #[test]

@@ -298,7 +298,7 @@ fn plan_editions(conn: &Connection) -> Result<Vec<(String, String, Vec<(String, 
     };
     let mut stmt = conn.prepare_cached(
         "SELECT id, title, duration_ms, isrc, recording_mbid FROM track
-          WHERE release_id = ?1 AND deleted_at IS NULL ORDER BY disc_no, track_no, seq",
+          WHERE release_id = ?1 AND deleted_at IS NULL ORDER BY max(disc_no, 1), track_no = 0, track_no, seq",
     )?;
     for a in &mut albums {
         let rows = stmt.query_map([&a.id], |r| {

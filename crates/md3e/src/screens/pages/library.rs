@@ -1280,7 +1280,7 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
         }
         // Качество; a track without a file plays from a service: "стрим".
         if let Some((x0, x1)) = cols.quality {
-            let stream = match (t.has_local, t.source) {
+            let stream = match (t.is_downloaded(), t.source) {
                 (false, Some(nikgob_view::SourceKind::Spotify)) => Some(format!("{} · Spotify", i18n::pages().stream)),
                 (false, Some(nikgob_view::SourceKind::Youtube)) => Some(format!("{} · YouTube", i18n::pages().stream)),
                 _ => None,

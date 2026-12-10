@@ -88,9 +88,18 @@ impl Worker {
 
     /// A track ended: a build after enough of them.
     pub(crate) fn recs_played(&mut self) {
-        self.recs.plays += 1;
+        self.recs_played_many(1);
+    }
+
+    /// Advances the play counter by `count` completed plays, scheduling a
+    /// debounced recs rebuild once `PLAYS_PER_BUILD` is reached.
+    pub(crate) fn recs_played_many(&mut self, count: u32) {
+        if count == 0 {
+            return;
+        }
+        self.recs.plays = self.recs.plays.saturating_add(count);
         if self.recs.plays >= PLAYS_PER_BUILD {
-            self.recs.plays = 0;
+            self.recs.plays %= PLAYS_PER_BUILD;
             let d = self.streaming.schedule.recs_debounce;
             self.recs_dirty(d);
         }

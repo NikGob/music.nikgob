@@ -6,7 +6,7 @@
 use std::{f32::consts::TAU, sync::OnceLock};
 
 use egui::{Rect, Response, Sense, Stroke, Ui, Vec2, Widget, WidgetInfo, WidgetType, vec2};
-use nikgob_shapes::{MaterialShape, Morph, paint::fill_shape};
+use nikgob_shapes::{MaterialShape, Morph, paint::{fill_material_shape, fill_shape}};
 
 use super::{anim, paint, paint::Radii};
 use crate::{Theme, tokens::shape};
@@ -122,10 +122,9 @@ impl Widget for LoadingIndicator {
 
         if theme.reduced_motion {
             let pulse = 0.65 + 0.35 * (t * TAU * 0.5).sin();
-            let cubics = SEQUENCE[0].polygon().cubics().to_vec();
-            fill_shape(
+            fill_material_shape(
                 ui.painter(),
-                &cubics,
+                SEQUENCE[0],
                 Rect::from_center_size(rect.center(), vec2(active, active)),
                 0.0,
                 fg.gamma_multiply(pulse),

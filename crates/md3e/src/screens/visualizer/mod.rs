@@ -210,7 +210,7 @@ impl Viz {
                 if thumb > 0.0 {
                     let mut cui = ui.new_child(UiBuilder::new().max_rect(cover).id_salt("viz-thumb"));
                     cui.multiply_opacity(thumb);
-                    common::cover(&cui, current.and_then(|t| t.cover.as_ref()), cover, 20.0);
+                    common::cover_swap(&cui, egui::Id::new("vis-cover"), current.and_then(|t| t.cover.as_ref()), cover, 20.0);
                 }
                 if let Some(t) = current {
                     let left = 24.0 + 88.0 * thumb;

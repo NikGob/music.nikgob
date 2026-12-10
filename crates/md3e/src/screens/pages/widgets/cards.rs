@@ -295,6 +295,7 @@ pub enum PlaylistAct {
     Radio,
     Next,
     Queue,
+    Share,
     Edit,
     Sync(nikgob_view::PlaylistSyncMode),
     Link,
@@ -351,6 +352,7 @@ pub fn playlist_rows(o: PlaylistMenuOf<'_>) -> Vec<Row<PlaylistAct>> {
     rows.push(Row::Item(A::Radio, MenuItem::new(i18n::menus().radio_by_playlist).icon(Icon::Radio)));
     rows.push(Row::Item(A::Next, MenuItem::new(i18n::menus().play_next).icon(Icon::QueueMusic)));
     rows.push(Row::Item(A::Queue, MenuItem::new(i18n::menus().to_queue).icon(Icon::QueueMusic)));
+    rows.push(Row::Item(A::Share, MenuItem::new(i18n::menus().share).icon(Icon::Share)));
     if o.editable {
         rows.push(Row::Divider);
         // The page edits the name and the cover; a card renames.
@@ -393,6 +395,7 @@ pub fn playlist_command(act: PlaylistAct, id: PlaylistId) -> Option<Command> {
         PlaylistAct::Radio => Command::StartRadio { seed: nikgob_view::RadioSeed::Playlist(id) },
         PlaylistAct::Next => Command::PlayPlaylistNext(id),
         PlaylistAct::Queue => Command::EnqueuePlaylist(id),
+        PlaylistAct::Share => Command::Share(nikgob_view::ShareTarget::Playlist(id)),
         PlaylistAct::Sync(mode) => Command::SetPlaylistSync { playlist: id, mode },
         PlaylistAct::Edit | PlaylistAct::Link | PlaylistAct::Delete => return None,
     })

@@ -36,13 +36,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use nikgob_library::{Library, SYNC_TABLES, SyncHeads, SyncPage};
-use nikgob_view::{Command, MeshScope, MeshSyncError, MeshSyncView};
+use nikgob_library::{Library, SYNC_TABLES, SyncCategory, SyncHeads, SyncPage, SyncTable};
+use nikgob_view::{Command, MeshScope, MeshSyncChanges, MeshSyncError, MeshSyncView};
 use tokio::time::Instant;
 use super::Shared;
 
-/// How often the devices are asked when nothing is left to take.
+/// How often legacy peers (without `sync_rev`) are polled when idle, and
+/// minimum interval between upkeep passes during a long multi-page pull.
 const EVERY: Duration = Duration::from_secs(5);
+/// Safety fallback poll interval for peers advertising an unchanged `sync_rev`.
+const IDLE_POLL: Duration = Duration::from_secs(90);
+/// Idle sweep cadence for picture indexing/fetching, conflict retries, and conflict counts.
+const IDLE_SWEEP: Duration = Duration::from_secs(5 * 60);
 /// How long the loop sleeps when no owner peers are online.
 const OFFLINE_WAIT: Duration = Duration::from_secs(60);
 /// The next turn while a device has more to take.
@@ -81,14 +86,95 @@ fn blocked() -> MeshSyncError {
 struct Peer {
     next: Instant,
     fails: u32,
+    /// Last advertised `sync_rev` fully synced from this peer.
+    synced_rev: Option<u64>,
+    /// When `/v1/sync/heads` last completed against this peer.
+    last_checked: Option<Instant>,
     view: MeshSyncView,
     sent: Option<MeshSyncView>,
+    pending_changes: MeshSyncChanges,
     last_report: Instant,
 }
 
 impl Peer {
     fn new() -> Self {
-        Self { next: Instant::now(), fails: 0, view: MeshSyncView::default(), sent: None, last_report: Instant::now() }
+        Self {
+            next: Instant::now(),
+            fails: 0,
+            synced_rev: None,
+            last_checked: None,
+            view: MeshSyncView::default(),
+            sent: None,
+            pending_changes: MeshSyncChanges::default(),
+            last_report: Instant::now(),
+        }
+    }
+}
+
+/// Result of one [`pull`] turn against a peer.
+struct PullDone {
+    /// More pages remain to be fetched in subsequent turns.
+    more: bool,
+    /// Rows were applied, conflicts resolved, or new conflicts recorded.
+    applied: bool,
+}
+
+/// Computes a deterministic revision token from local [`SyncHeads`] (epoch +
+/// every synced table's `change_log` head).
+pub(crate) fn heads_rev(heads: &SyncHeads) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(heads.epoch.as_bytes());
+    h.update(&[0]);
+    for (tbl, seq) in &heads.tables {
+        h.update(tbl.as_bytes());
+        h.update(&[0]);
+        h.update(&seq.to_le_bytes());
+    }
+    let out = h.finalize();
+    let bytes: [u8; 8] = out.as_bytes()[..8].try_into().expect("32-byte blake3 digest");
+    u64::from_le_bytes(bytes)
+}
+
+/// Whether a peer is due for a `/v1/sync/heads` check at `now`.
+///
+/// Peers advertising `Some(rev)` skip `/v1/sync/heads` for up to [`IDLE_POLL`]
+/// while `rev` matches `synced_rev`; legacy peers (`None`) keep [`EVERY`].
+pub(crate) fn peer_due(
+    advertised_rev: Option<u64>,
+    synced_rev: Option<u64>,
+    last_checked: Option<Instant>,
+    next_retry: Instant,
+    now: Instant,
+) -> bool {
+    if now < next_retry {
+        return false;
+    }
+    match advertised_rev {
+        Some(rev) if synced_rev == Some(rev) => {
+            last_checked.is_none_or(|t| now.saturating_duration_since(t) >= IDLE_POLL)
+        }
+        Some(_) => true,
+        None => last_checked.is_none_or(|t| now.saturating_duration_since(t) >= EVERY),
+    }
+}
+
+/// Time until a peer becomes due for its next `/v1/sync/heads` poll.
+pub(crate) fn next_peer_wait(
+    advertised_rev: Option<u64>,
+    synced_rev: Option<u64>,
+    last_checked: Option<Instant>,
+    next_retry: Instant,
+    now: Instant,
+) -> Duration {
+    if now < next_retry {
+        return next_retry.saturating_duration_since(now);
+    }
+    match advertised_rev {
+        Some(rev) if synced_rev == Some(rev) => {
+            last_checked.map_or(Duration::ZERO, |t| (t + IDLE_POLL).saturating_duration_since(now))
+        }
+        Some(_) => Duration::ZERO,
+        None => last_checked.map_or(Duration::ZERO, |t| (t + EVERY).saturating_duration_since(now)),
     }
 }
 
@@ -144,9 +230,64 @@ pub(crate) fn backoff(fails: u32) -> Duration {
     EVERY.saturating_mul(1u32 << fails.min(6)).min(BACKOFF_MAX)
 }
 
-fn report(sh: &Shared, id: &str, p: &mut Peer) {
+/// Classifies applied rows of `table` into `changes`.
+pub(crate) fn record_table_changes(changes: &mut MeshSyncChanges, table: &SyncTable, applied_rows: u32) {
+    if applied_rows == 0 {
+        return;
+    }
+    match table.category {
+        SyncCategory::Catalog => changes.catalog = true,
+        SyncCategory::UserData => changes.user_data = true,
+        SyncCategory::History => changes.history_events = changes.history_events.saturating_add(applied_rows),
+        SyncCategory::Lyrics => changes.lyrics = true,
+        SyncCategory::Sound => changes.sound = true,
+        SyncCategory::Visuals => changes.visuals = true,
+    }
+}
+
+/// Accumulates applied and conflict-resolved rows from a sync page of `table`.
+pub(crate) fn record_page_applied(changes: &mut MeshSyncChanges, table: &str, taken: u32, resolved: u32) {
+    if taken > 0
+        && let Some(meta) = nikgob_library::sync_table(table)
+    {
+        record_table_changes(changes, meta, taken);
+    }
+    if resolved > 0 {
+        let mut any_waiter = false;
+        for waiter in SYNC_TABLES.iter().filter(|w| w.waits_on.contains(&table)) {
+            record_table_changes(changes, waiter, resolved);
+            any_waiter = true;
+        }
+        if let Some(meta) = nikgob_library::sync_table(table)
+            && (!any_waiter || meta.identity != nikgob_library::sync::Identity::None)
+        {
+            record_table_changes(changes, meta, resolved);
+        }
+    }
+}
+
+/// Reports pull progress mid-turn without flushing accumulated `pending_changes`
+/// (the end-of-turn [`report`] delivers them together).
+fn report_progress(sh: &Shared, id: &str, p: &mut Peer) {
     if p.sent.as_ref() != Some(&p.view) {
-        sh.rt.send(Command::MeshSyncReport { node_id: id.to_owned(), sync: p.view.clone() });
+        sh.rt.send(Command::MeshSyncReport {
+            node_id: id.to_owned(),
+            sync: p.view.clone(),
+            changes: MeshSyncChanges::default(),
+        });
+        p.sent = Some(p.view.clone());
+    }
+    p.last_report = Instant::now();
+}
+
+fn report(sh: &Shared, id: &str, p: &mut Peer) {
+    let changes = std::mem::take(&mut p.pending_changes);
+    if p.sent.as_ref() != Some(&p.view) || !changes.is_empty() {
+        sh.rt.send(Command::MeshSyncReport {
+            node_id: id.to_owned(),
+            sync: p.view.clone(),
+            changes,
+        });
         p.sent = Some(p.view.clone());
     }
     p.last_report = Instant::now();
@@ -188,9 +329,8 @@ pub(crate) fn pending(heads: &SyncHeads, cursors: &std::collections::BTreeMap<St
         .collect()
 }
 
-/// Takes what device `id` has new, at most `budget` pages. Whether it has
-/// more (the next turn goes on from the cursors).
-async fn pull(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, id: &str, p: &mut Peer, budget: u32) -> Result<bool, Failure> {
+/// Takes what device `id` has new, at most `budget` pages.
+async fn pull(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, id: &str, p: &mut Peer, budget: u32) -> Result<PullDone, Failure> {
     let heads: SyncHeads = get_json(sh, pace, id, "/v1/sync/heads").await?;
     let cursors = {
         let (l, peer) = (lib.clone(), id.to_owned());
@@ -215,7 +355,7 @@ async fn pull(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, id: &str, p: &m
     }
     let todo = pending(&heads, &at);
     if todo.is_empty() {
-        return Ok(false);
+        return Ok(PullDone { more: false, applied: false });
     }
     let left: u64 = todo.iter().map(|(_, from, to)| (to - from) as u64).sum();
     if p.view.running {
@@ -226,8 +366,8 @@ async fn pull(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, id: &str, p: &m
         p.view.done = 0;
         p.view.total = left;
     }
-    report(sh, id, p);
-    let (mut taken, mut kept, mut pages) = (0u64, 0u64, 0u32);
+    report_progress(sh, id, p);
+    let (mut taken, mut resolved, mut conflicts, mut pages) = (0u64, 0u64, 0u64, 0u32);
     let mut more = false;
     'tables: for (table, from, head) in todo {
         let mut since = from;
@@ -251,15 +391,19 @@ async fn pull(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, id: &str, p: &m
                 let (l, peer) = (lib.clone(), id.to_owned());
                 blocking(move || l.sync_apply(&page, &peer, true)).await?
             };
+            if done.taken > 0 || done.resolved > 0 {
+                record_page_applied(&mut p.pending_changes, table, done.taken, done.resolved);
+            }
             taken += u64::from(done.taken);
-            kept += u64::from(done.held + done.waiting + done.identity);
+            resolved += u64::from(done.resolved);
+            conflicts += u64::from(done.held + done.waiting + done.identity);
             p.view.done += (next.min(head) - since).max(0) as u64;
             if next <= since {
                 break;
             }
             since = next;
             if p.last_report.elapsed() >= REPORT_EVERY {
-                report(sh, id, p);
+                report_progress(sh, id, p);
             }
             if !page_more {
                 break;
@@ -271,13 +415,20 @@ async fn pull(sh: &Arc<Shared>, pace: &mut Pacer, lib: &Library, id: &str, p: &m
         let (l, peer) = (lib.clone(), id.to_owned());
         blocking(move || l.sync_mark_ok(&peer, now)).await?;
     }
-    if taken > 0 {
+    if taken > 0 || resolved > 0 {
         p.view.last_ms = Some(now);
     }
-    if taken > 0 || kept > 0 {
-        log::info!("sync: from {id}: {taken} rows taken, {kept} kept");
+    if taken > 0 || resolved > 0 || conflicts > 0 {
+        if resolved > 0 {
+            log::info!("sync: from {id}: {taken} rows applied, {resolved} conflicts resolved, {conflicts} conflicts");
+        } else {
+            log::info!("sync: from {id}: {taken} rows applied, {conflicts} conflicts");
+        }
     }
-    Ok(more)
+    Ok(PullDone {
+        more,
+        applied: taken > 0 || resolved > 0 || conflicts > 0,
+    })
 }
 
 /// The kept rows of `id` on its row; artists, albums and streams under
@@ -338,22 +489,46 @@ fn read_picture(path: &Path) -> Option<Vec<u8>> {
 }
 
 /// Hashes a few covers and photos of this device (a reference is done only
-/// once its file was read).
-async fn index_pictures(lib: &Library, library: PathBuf) {
+/// once its file was read). Returns whether any picture rows were written.
+async fn index_pictures(lib: &Library, library: PathBuf) -> bool {
     let l = lib.clone();
     let again = nikgob_library::now_ms() - INDEX_AGAIN.as_millis() as i64;
     let done = blocking(move || {
-        for (kind, id, reference) in l.pictures_to_index(INDEX_BATCH, again)? {
+        let batch = l.pictures_to_index(INDEX_BATCH, again)?;
+        let mut wrote = false;
+        for (kind, id, reference) in batch {
             let path = picture_at(&reference, &library);
             let hash = read_picture(&path).and_then(|b| picture_hash(&b));
+            if hash.is_some() {
+                wrote = true;
+            }
             l.put_picture(&kind, &id, &reference, hash.as_deref().map(|h| (h, path.as_path())))?;
         }
-        Ok(())
+        Ok(wrote)
     })
     .await;
-    if let Err(e) = done {
-        log::warn!("sync: pictures not hashed: {e}");
+    match done {
+        Ok(wrote) => wrote,
+        Err(e) => {
+            log::warn!("sync: pictures not hashed: {e}");
+            false
+        }
     }
+}
+
+/// Runs local picture indexing and conflict retries. Returns whether synced
+/// local tables changed.
+async fn run_upkeep(lib: &Library, library: PathBuf) -> bool {
+    let indexed = index_pictures(lib, library).await;
+    let l = lib.clone();
+    let resolved = match blocking(move || l.sync_retry()).await {
+        Ok(n) => n > 0,
+        Err(e) => {
+            log::warn!("sync: the kept rows not tried again: {e}");
+            false
+        }
+    };
+    indexed || resolved
 }
 
 /// The cache folder for pictures taken from devices, made if need be: its
@@ -517,18 +692,22 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             log::warn!("sync: this device's id not changed to its node id: {e}");
         }
     }
+    sh.refresh_sync_rev().await;
     let mut peers: HashMap<String, Peer> = HashMap::new();
     let mut pace = Pacer { last: None };
     let mut fetching = Fetching::default();
-    let mut upkeep: Option<Instant> = None;
-    let mut started_upkeep = false;
+    let mut last_sweep: Option<Instant> = None;
+    let mut last_active_upkeep: Option<Instant> = None;
+    let mut fetch_more = false;
     let mut wait = EVERY;
     for turn in 0usize.. {
+        let mut poked = false;
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
-            _ = sh.sync_poke.notified() => {}
+            _ = sh.sync_poke.notified() => {
+                poked = true;
+            }
         }
-        wait = EVERY;
         if sh.node.lock().is_none() {
             wait = OFFLINE_WAIT;
             continue;
@@ -570,36 +749,26 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             }
             // Run picture indexing and conflict retry once on startup even when offline,
             // then stay quiet until a peer connects or the long offline fallback fires.
-            if !started_upkeep {
-                started_upkeep = true;
+            if last_sweep.is_none() {
                 let library = sh.rt.state().prefs.library_dir.clone();
-                upkeep = Some(Instant::now());
-                index_pictures(&lib, library).await;
-                let l = lib.clone();
-                if let Err(e) = blocking(move || l.sync_retry()).await {
-                    log::warn!("sync: the kept rows not tried again: {e}");
+                last_sweep = Some(Instant::now());
+                if run_upkeep(&lib, library).await {
+                    sh.refresh_sync_rev().await;
                 }
             }
             wait = OFFLINE_WAIT;
             continue;
         }
-        started_upkeep = true;
-        let library = sh.rt.state().prefs.library_dir.clone();
-        // Hashing and the kept rows' retries at their own pace, not at every
-        // quick turn of a long pull.
-        if upkeep.is_none_or(|at| at.elapsed() >= EVERY) {
-            upkeep = Some(Instant::now());
-            index_pictures(&lib, library.clone()).await;
-            let l = lib.clone();
-            if let Err(e) = blocking(move || l.sync_retry()).await {
-                log::warn!("sync: the kept rows not tried again: {e}");
-            }
-        }
         let off = {
             let l = lib.clone();
             blocking(move || l.sync_off_nodes()).await.unwrap_or_default()
         };
-        let mut answered = Vec::new();
+        let mut any_more = false;
+        let mut any_applied = false;
+        let mut picture_peers = Vec::new();
+        let mut online_active = Vec::new();
+        let mut pulled_ids: HashSet<String> = HashSet::new();
+        let sweep_due = last_sweep.is_none_or(|at| at.elapsed() >= IDLE_SWEEP);
         for id in in_turn(members, turn) {
             let p = peers.entry(id.clone()).or_insert_with(Peer::new);
             if off.contains(&id) || !sh.online(&id) {
@@ -609,19 +778,34 @@ pub(crate) async fn run(sh: Arc<Shared>) {
                 }
                 continue;
             }
-            if Instant::now() < p.next {
+            online_active.push(id.clone());
+            let adv_rev = sh.peer_sync_rev(&id);
+            let now = Instant::now();
+            if !peer_due(adv_rev, p.synced_rev, p.last_checked, p.next, now) {
+                if p.fails == 0 {
+                    picture_peers.push(id.clone());
+                }
                 continue;
             }
+            pulled_ids.insert(id.clone());
             match pull(&sh, &mut pace, &lib, &id, p, PAGES_PER_TURN).await {
-                Ok(more) => {
+                Ok(done) => {
                     p.fails = 0;
                     p.next = Instant::now();
                     p.view.error = None;
-                    p.view.running = more;
-                    if more {
-                        wait = SOON;
+                    p.view.running = done.more;
+                    if done.more {
+                        any_more = true;
+                        p.synced_rev = None;
+                        p.last_checked = None;
+                    } else {
+                        p.synced_rev = adv_rev;
+                        p.last_checked = Some(Instant::now());
                     }
-                    answered.push(id.clone());
+                    if done.applied {
+                        any_applied = true;
+                    }
+                    picture_peers.push(id.clone());
                 }
                 Err(e) => {
                     p.fails += 1;
@@ -631,17 +815,63 @@ pub(crate) async fn run(sh: Arc<Shared>) {
                     p.view.running = false;
                 }
             }
-            note_conflicts(&lib, &id, p).await;
-            report(&sh, &id, p);
         }
-        // The pictures' share of every turn.
-        let fetched = fetch_pictures(&sh, &mut pace, &lib, &library, &answered, &mut fetching).await;
-        if fetched > 0 {
-            sh.rt.send(Command::MeshPicturesSynced);
+        // Upkeep (picture hashing + conflict retries), conflict counts, and cover
+        // scans run only on startup, after rows are applied / sync_poke (throttled
+        // during multi-page pulls), or on the periodic idle sweep.
+        let run_maintenance = sweep_due
+            || ((!any_more || last_active_upkeep.is_none_or(|at| at.elapsed() >= EVERY))
+                && (any_applied || poked));
+        let library = if run_maintenance || fetch_more {
+            Some(sh.rt.state().prefs.library_dir.clone())
+        } else {
+            None
+        };
+        let mut upkeep_changed = false;
+        if run_maintenance
+            && let Some(dir) = library.clone()
+        {
+            upkeep_changed = run_upkeep(&lib, dir).await;
+            let now = Instant::now();
+            last_active_upkeep = Some(now);
+            last_sweep = Some(now);
         }
-        if fetched >= FETCH_BATCH {
-            wait = SOON;
+        for id in &online_active {
+            let Some(p) = peers.get_mut(id) else { continue };
+            let check_conflicts = run_maintenance || p.sent.is_none() || (pulled_ids.contains(id) && p.fails > 0);
+            if check_conflicts {
+                note_conflicts(&lib, id, p).await;
+            }
+            report(&sh, id, p);
         }
+        if (run_maintenance || fetch_more)
+            && !picture_peers.is_empty()
+            && let Some(dir) = library
+        {
+            let fetched = fetch_pictures(&sh, &mut pace, &lib, &dir, &picture_peers, &mut fetching).await;
+            if fetched > 0 {
+                sh.rt.send(Command::MeshPicturesSynced);
+            }
+            fetch_more = fetched >= FETCH_BATCH;
+        } else {
+            fetch_more = false;
+        }
+        if any_applied || upkeep_changed {
+            sh.refresh_sync_rev().await;
+        }
+        let now = Instant::now();
+        wait = if any_more || fetch_more {
+            SOON
+        } else {
+            let mut next_wake = last_sweep.map_or(Duration::ZERO, |t| (t + IDLE_SWEEP).saturating_duration_since(now));
+            for id in &online_active {
+                let Some(p) = peers.get(id) else { continue };
+                let adv = sh.peer_sync_rev(id);
+                let due_in = next_peer_wait(adv, p.synced_rev, p.last_checked, p.next, now);
+                next_wake = next_wake.min(due_in);
+            }
+            next_wake.clamp(SOON, IDLE_SWEEP)
+        };
     }
 }
 
@@ -755,5 +985,98 @@ mod tests {
         let (out, next) = pictures_to_fetch(&lib, "", &skip).unwrap();
         assert_eq!(out, ["h2", "h4"]);
         assert_eq!(next, "", "the end: round again");
+    }
+
+    #[test]
+    fn every_synced_table_classifies_into_sync_changes() {
+        for table in SYNC_TABLES {
+            let mut zero = MeshSyncChanges::default();
+            record_table_changes(&mut zero, table, 0);
+            assert!(zero.is_empty(), "{} with 0 rows must stay empty", table.name);
+
+            let mut one = MeshSyncChanges::default();
+            record_table_changes(&mut one, table, 3);
+            assert!(!one.is_empty(), "{} must map to a change flag", table.name);
+            let expected = match table.name {
+                "artist"
+                | "release"
+                | "track"
+                | "release_artist"
+                | "track_artist"
+                | "artist_alias"
+                | "track_alias"
+                | "source"
+                | "node_file"
+                | "external_id" => MeshSyncChanges { catalog: true, ..MeshSyncChanges::default() },
+                "playlist"
+                | "playlist_entry"
+                | "likes"
+                | "release_selection"
+                | "release_track_selection"
+                | "track_put"
+                | "rec_feedback"
+                | "recording_link"
+                | "recording_apart"
+                | "track_fx"
+                | "unwanted" => MeshSyncChanges { user_data: true, ..MeshSyncChanges::default() },
+                "event" => MeshSyncChanges { history_events: 3, ..MeshSyncChanges::default() },
+                "lyrics_pick"
+                | "lyrics_show"
+                | "lyrics"
+                | "lyrics_text"
+                | "lyrics_align"
+                | "lyrics_align_done" => MeshSyncChanges { lyrics: true, ..MeshSyncChanges::default() },
+                "analysis" | "sound_embedding" | "sound_sketch" => {
+                    MeshSyncChanges { sound: true, ..MeshSyncChanges::default() }
+                }
+                "artist_photo" | "palette" | "picture" => {
+                    MeshSyncChanges { visuals: true, ..MeshSyncChanges::default() }
+                }
+                other => panic!("untested synced table {other}"),
+            };
+            assert_eq!(one, expected, "table {}", table.name);
+        }
+
+        // Page-level helper accumulates event counts and ignores zero rows.
+        let mut acc = MeshSyncChanges::default();
+        record_page_applied(&mut acc, "event", 2, 0);
+        record_page_applied(&mut acc, "event", 4, 0);
+        assert!(acc.is_history_only());
+        assert_eq!(acc.history_events, 6);
+    }
+
+    #[test]
+    fn heads_rev_tracks_epoch_and_table_heads() {
+        let mut a = SyncHeads { epoch: "e1".into(), tables: BTreeMap::new() };
+        a.tables.insert("track".into(), 10);
+        a.tables.insert("likes".into(), 3);
+        assert_eq!(heads_rev(&a), heads_rev(&a));
+        let mut b = a.clone();
+        b.tables.insert("likes".into(), 4);
+        assert_ne!(heads_rev(&a), heads_rev(&b));
+        let mut c = a.clone();
+        c.epoch = "e2".into();
+        assert_ne!(heads_rev(&a), heads_rev(&c));
+    }
+
+    #[test]
+    fn peer_due_skips_unchanged_sync_rev_until_idle_poll() {
+        let t0 = Instant::now();
+        // Matching sync_rev skips for 90 s, then runs safety fallback poll.
+        assert!(!peer_due(Some(7), Some(7), Some(t0), t0, t0 + Duration::from_secs(5)));
+        assert!(!peer_due(Some(7), Some(7), Some(t0), t0, t0 + IDLE_POLL - Duration::from_secs(1)));
+        assert!(peer_due(Some(7), Some(7), Some(t0), t0, t0 + IDLE_POLL));
+        assert_eq!(
+            next_peer_wait(Some(7), Some(7), Some(t0), t0, t0 + Duration::from_secs(10)),
+            IDLE_POLL - Duration::from_secs(10),
+        );
+        // Changed sync_rev polls immediately unless in error backoff.
+        assert!(peer_due(Some(8), Some(7), Some(t0), t0, t0 + Duration::from_secs(1)));
+        assert_eq!(next_peer_wait(Some(8), Some(7), Some(t0), t0, t0 + Duration::from_secs(1)), Duration::ZERO);
+        assert!(!peer_due(Some(8), Some(7), Some(t0), t0 + Duration::from_secs(20), t0 + Duration::from_secs(5)));
+        // Legacy peer (None) keeps the 5 s fallback cadence.
+        assert!(!peer_due(None, None, Some(t0), t0, t0 + Duration::from_secs(4)));
+        assert!(peer_due(None, None, Some(t0), t0, t0 + EVERY));
+        assert_eq!(next_peer_wait(None, None, Some(t0), t0, t0 + Duration::from_secs(2)), Duration::from_secs(3));
     }
 }

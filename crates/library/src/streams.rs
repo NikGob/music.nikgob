@@ -19,8 +19,8 @@
 //!   in `external_id` (service `seen`) keeps it out of the library too.
 
 use nikgob_core::model::{
-    Artist, ArtistCredit, ArtistId, PlaylistId, Release, ReleaseId, Source, SourceKind, Track,
-    TrackId, UnixMs, Uuid,
+    Artist, ArtistCredit, ArtistId, EntryId, PlaylistId, Release, ReleaseId, Source, SourceKind,
+    Track, TrackId, UnixMs, Uuid,
 };
 use nikgob_core::streaming::{
     AlbumRef, ArtistRef, EntityKind, PlaylistSyncMode, RemoteId, Service, StreamAlbum, StreamTrack, TrackKind,
@@ -33,12 +33,18 @@ use crate::catalog::{
 };
 use crate::db::Library;
 use crate::error::{LibraryError, Result};
-use crate::types::{PlaylistRemote, RemoteLike};
+use crate::types::{PlaylistRemote, RemoteLike, RemoteUnlike};
 use crate::util::{get_id, meta_get, meta_set, sort_key};
 
 /// `meta` key of the time a service's likes were first pulled.
 fn likes_key(service: Service) -> String {
     format!("likes_pulled.{}", service.as_str())
+}
+
+/// Meta key prefix of the ids of `service` unliked here (see
+/// [`Library::remote_unlikes`]).
+fn unlike_prefix(service: Service) -> String {
+    format!("unliked_here.{}.", service.as_str())
 }
 
 /// The reasons of a track (aliased `track`) of its own to be a library
@@ -117,15 +123,26 @@ pub(crate) fn refresh_in_library(conn: &Connection, track: &str) -> Result<()> {
 }
 
 /// Recomputes `in_library` of every track of a release (a saved album
-/// keeps its tracks in the library).
+/// keeps its tracks in the library). When tracks enter the library, links any
+/// cross-release metadata twins with local files.
 pub(crate) fn refresh_in_library_of_release(conn: &Connection, release: &str) -> Result<()> {
-    conn.execute(
+    let added = conn.execute(
         &format!(
-            "UPDATE track SET in_library = {IN_LIBRARY_EXPR}
-              WHERE release_id = ?1 AND in_library IS NOT {IN_LIBRARY_EXPR}"
+            "UPDATE track SET in_library = 1
+              WHERE release_id = ?1 AND in_library = 0 AND ({IN_LIBRARY_EXPR}) = 1"
         ),
         [release],
     )?;
+    conn.execute(
+        &format!(
+            "UPDATE track SET in_library = 0
+              WHERE release_id = ?1 AND in_library = 1 AND ({IN_LIBRARY_EXPR}) = 0"
+        ),
+        [release],
+    )?;
+    if added > 0 {
+        crate::recordings::link_recordings_for_release_in(conn, release)?;
+    }
     Ok(())
 }
 
@@ -627,7 +644,9 @@ pub(crate) fn upsert_stream_track_in(
     source.available = t.playable;
     add_source_in(conn, &source)?;
     set_external(conn, service, EntityKind::Track, &t.id.id, &id.to_string())?;
-    refresh_in_library(conn, &id.to_string())?;
+    let tid = id.to_string();
+    refresh_in_library(conn, &tid)?;
+    crate::recordings::link_recording_for_track_in(conn, &tid)?;
     Ok(id)
 }
 
@@ -635,7 +654,9 @@ pub(crate) fn upsert_stream_track_in(
 /// length, ISRC, cover) onto the track `id` (a new track when `None`);
 /// a `fresh` track starts outside the library. A stream that names no album
 /// (YouTube Music's top search result) leaves the track's album and numbers
-/// as they are.
+/// as they are; a stream on the same album without disc/track numbers (e.g.
+/// from likes, playlists, or search) preserves its existing disc and track
+/// numbers instead of resetting them to zero.
 fn write_stream_meta(conn: &Connection, t: &StreamTrack, id: Option<TrackId>, fresh: bool) -> Result<TrackId> {
     let credit = credit_for(conn, &t.artists)?;
     let release_id = t
@@ -643,26 +664,39 @@ fn write_stream_meta(conn: &Connection, t: &StreamTrack, id: Option<TrackId>, fr
         .as_ref()
         .map(|a| release_for(conn, a, &t.artists))
         .transpose()?;
-    let kept: Option<(String, u32, u32)> = match (&release_id, id) {
-        (None, Some(id)) => conn
+    let prev: Option<(String, u32, u32)> = match id {
+        Some(id) => conn
             .query_row(
                 "SELECT release_id, disc_no, track_no FROM track WHERE id = ?1 AND release_id IS NOT NULL",
                 [id.to_string()],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?,
-        _ => None,
+        None => None,
     };
     let mut track = Track::new(t.title.clone(), credit);
     track.id = id.unwrap_or_default();
     track.isrc = normal_isrc(t.isrc.as_deref());
     track.release_id = release_id;
-    track.disc_no = t.disc_no.unwrap_or(1).max(1);
+    track.disc_no = t.disc_no.filter(|&d| d > 0).unwrap_or(1);
     track.track_no = t.track_no.unwrap_or(0);
-    if let Some((release, disc, no)) = kept {
-        track.release_id = Some(parse(&release)?);
-        track.disc_no = disc.max(1);
-        track.track_no = no;
+    if let Some((prev_release, prev_disc, prev_no)) = prev {
+        match track.release_id {
+            None => {
+                track.release_id = Some(parse(&prev_release)?);
+                track.disc_no = prev_disc.max(1);
+                track.track_no = prev_no;
+            }
+            Some(rid) if rid.to_string() == prev_release => {
+                if t.disc_no.is_none_or(|d| d == 0) {
+                    track.disc_no = prev_disc.max(1);
+                }
+                if t.track_no.is_none_or(|n| n == 0) {
+                    track.track_no = prev_no;
+                }
+            }
+            Some(_) => {}
+        }
     }
     track.duration_ms = t.duration_ms.and_then(|ms| u32::try_from(ms).ok());
     let id = upsert_track_in(conn, &track)?.id;
@@ -808,6 +842,22 @@ fn remote_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<PlaylistR
     }))
 }
 
+/// Semantic outcome of adopting a streaming service's album tracklist into a
+/// local release, distinguishing true no-ops from real catalog/release changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AdoptOutcome {
+    /// Newly inserted tracks on this release.
+    pub added: usize,
+    /// Catalog-level change (tracks added, library membership changed, or a
+    /// duplicate stream-only release merged/dropped) that requires reloading
+    /// library listings and recommendations.
+    pub catalog_changed: bool,
+    /// Release-page change (track/disc numbers, total count, year, or title)
+    /// that only needs the open release page refreshed when `catalog_changed`
+    /// is false.
+    pub release_changed: bool,
+}
+
 impl Library {
     // ---- stream tracks
 
@@ -882,18 +932,29 @@ impl Library {
     /// user deleted from the album (`unwanted`) gets no line again.
     /// Returns how many tracks were added.
     pub fn adopt_stream_album(&self, release: ReleaseId, album: &StreamAlbum) -> Result<usize> {
+        Ok(self.adopt_stream_album_detailed(release, album)?.added)
+    }
+
+    /// Adopts a service's `album` tracklist into `release`, returning whether
+    /// catalog membership or release metadata actually changed.
+    pub fn adopt_stream_album_detailed(&self, release: ReleaseId, album: &StreamAlbum) -> Result<AdoptOutcome> {
         self.write(|tx| {
             let rid = release.to_string();
-            let Some(title) = tx
-                .query_row("SELECT title FROM release WHERE id = ?1", [&rid], |r| r.get::<_, String>(0))
+            let Some((title, before_total, before_year)) = tx
+                .query_row(
+                    "SELECT title, total_tracks, year FROM release WHERE id = ?1",
+                    [&rid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?)),
+                )
                 .optional()?
             else {
-                return Ok(0);
+                return Ok(AdoptOutcome::default());
             };
             let service = album.id.service;
             // A release of streams nobody kept that held the album id: its
             // tracks move here with the tracklist, then it goes.
             let mut taken_from = None;
+            let mut dropped_empty = false;
             match linked(tx, "release", service, EntityKind::Album, &album.id.id)? {
                 Some(other) if other != rid => {
                     let empty: bool = tx.query_row(
@@ -905,25 +966,30 @@ impl Library {
                         log::info!("library: album {} {} was the empty release {other}, now {rid}", service.as_str(), album.id.id);
                         set_external(tx, service, EntityKind::Album, &album.id.id, &rid)?;
                         crate::repairs::drop_empty_release_in(tx, &other, Some(&rid), self.device_id().as_str(), self.tick())?;
+                        dropped_empty = true;
                     } else if nobodys_release(tx, &other)? {
                         log::info!("library: album {} {} was the release {other} of streams only, now {rid}", service.as_str(), album.id.id);
                         set_external(tx, service, EntityKind::Album, &album.id.id, &rid)?;
                         taken_from = Some(other);
                     } else {
-                        return Ok(0);
+                        return Ok(AdoptOutcome::default());
                     }
                 }
                 Some(_) => {}
                 None => set_external(tx, service, EntityKind::Album, &album.id.id, &rid)?,
             }
-            let known = |tx: &Connection| -> Result<i64> {
+            let counts = |tx: &Connection| -> Result<(i64, i64, i64)> {
                 Ok(tx.query_row(
-                    "SELECT count(*) FROM track WHERE release_id = ?1 AND deleted_at IS NULL",
+                    "SELECT count(*),
+                            coalesce(sum(CASE WHEN in_library = 1 THEN 1 ELSE 0 END), 0),
+                            coalesce(sum(CASE WHEN track_no = 0 THEN 1 ELSE 0 END), 0)
+                       FROM track WHERE release_id = ?1 AND deleted_at IS NULL",
                     [&rid],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?)
             };
-            let before = known(tx)?;
+            let (before_known, before_in_lib, before_unnumbered) = counts(tx)?;
+            let mut numbers_fixed = false;
             let reference = AlbumRef {
                 id: Some(album.id.clone()),
                 title: album.title.clone(),
@@ -964,11 +1030,14 @@ impl Library {
                     None => Some(here(tx)?.unwrap_or_default()),
                 };
                 let id = upsert_stream_track_in(tx, &t, target)?;
-                tx.execute(
+                let updated = tx.execute(
                     "UPDATE track SET track_no = ?2, disc_no = ?3
                       WHERE id = ?1 AND release_id = ?4 AND track_no = 0",
                     params![id.to_string(), no, t.disc_no.unwrap_or(1).max(1), rid],
                 )?;
+                if updated > 0 {
+                    numbers_fixed = true;
+                }
             }
             let total = album.total_tracks.unwrap_or(0).max(album.tracks.len() as u32);
             if total > 0 {
@@ -984,7 +1053,8 @@ impl Library {
                 params![rid, album.year.filter(|y| *y > 0)],
             )?;
             let better = nikgob_core::translit::prefer_cyrillic(&title, &album.title);
-            if better != title {
+            let title_changed = better != title;
+            if title_changed {
                 let key = sort_key(better);
                 tx.execute("UPDATE release SET title = ?2, title_key = ?3 WHERE id = ?1", params![rid, better, key])?;
                 tx.execute("UPDATE track SET album_key = ?2 WHERE release_id = ?1", params![rid, key])?;
@@ -992,12 +1062,24 @@ impl Library {
             // An album added whole takes its new songs into the library
             // (placed now: a stream twin of a file stays out).
             refresh_in_library_of_release(tx, &rid)?;
+            crate::recordings::link_recordings_for_release_in(tx, &rid)?;
             // The release the album id was taken from: gone once its
             // tracks all moved here.
+            let took = taken_from.is_some();
             if let Some(other) = taken_from {
                 crate::repairs::drop_empty_release_in(tx, &other, Some(&rid), self.device_id().as_str(), self.tick())?;
             }
-            Ok((known(tx)? - before).max(0) as usize)
+            let (after_known, after_in_lib, after_unnumbered) = counts(tx)?;
+            let (after_total, after_year): (Option<i64>, Option<i64>) = tx.query_row(
+                "SELECT total_tracks, year FROM release WHERE id = ?1",
+                [&rid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let added = (after_known - before_known).max(0) as usize;
+            let meta_changed = before_total != after_total || before_year != after_year || title_changed;
+            let catalog_changed = added > 0 || after_in_lib != before_in_lib || took || dropped_empty || meta_changed;
+            let release_changed = catalog_changed || numbers_fixed || after_unnumbered != before_unnumbered;
+            Ok(AdoptOutcome { added, catalog_changed, release_changed })
         })
     }
 
@@ -1216,6 +1298,54 @@ impl Library {
                 "DELETE FROM remote_like WHERE service = ?1 AND remote_id = ?2",
                 params![remote.service.as_str(), remote.id],
             )? > 0)
+        })
+    }
+
+    /// The ids of `service` unliked here while its list may still show them,
+    /// each with when the unlike was sent and how many times.
+    pub fn remote_unlikes(&self, service: Service) -> Result<std::collections::HashMap<String, RemoteUnlike>> {
+        let prefix = unlike_prefix(service);
+        self.read(|c| {
+            let mut stmt = c.prepare_cached("SELECT key, value FROM meta WHERE substr(key, 1, length(?1)) = ?1")?;
+            let rows = stmt.query_map([&prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (key, value) = row?;
+                let id = key[prefix.len()..].to_owned();
+                let (at, tries) = value.split_once('|').unwrap_or((value.as_str(), "1"));
+                out.insert(
+                    id,
+                    RemoteUnlike {
+                        sent_at: at.parse().unwrap_or(0),
+                        tries: tries.parse().unwrap_or(1),
+                    },
+                );
+            }
+            Ok(out)
+        })
+    }
+
+    /// Records that `remote` was unliked here at `at` (the `tries`-th time
+    /// it is sent): the like checks do not bring it back while the service
+    /// still lists it.
+    pub fn put_remote_unlike(&self, remote: &RemoteId, at: UnixMs, tries: u32) -> Result<()> {
+        let key = format!("{}{}", unlike_prefix(remote.service), remote.id);
+        self.write(|tx| meta_set(tx, &key, &format!("{at}|{tries}")))
+    }
+
+    /// Forgets the unlikes of `ids` in `service` (gone from its list, or
+    /// liked again).
+    pub fn drop_remote_unlikes<'a>(&self, service: Service, ids: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let prefix = unlike_prefix(service);
+        let keys: Vec<String> = ids.into_iter().map(|id| format!("{prefix}{id}")).collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.write(|tx| {
+            for k in &keys {
+                tx.execute("DELETE FROM meta WHERE key = ?1", [k])?;
+            }
+            Ok(())
         })
     }
 
@@ -1520,6 +1650,87 @@ impl Library {
         })
     }
 
+    /// Every live entry of `playlist` in playlist order together with its
+    /// `added_at` timestamp and any remote track ids linked to it in `service`.
+    /// Single batched JOIN replacing per-entry `external_ids` lookups.
+    pub fn playlist_external_ids(
+        &self,
+        playlist: PlaylistId,
+        service: Service,
+    ) -> Result<Vec<(EntryId, UnixMs, Vec<String>)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT e.id, e.added_at, x.remote_id
+                   FROM playlist_entry e
+                   JOIN track t ON t.id = e.track_id
+                   LEFT JOIN external_id x
+                     ON x.kind = 'track' AND x.local_id = e.track_id AND x.service = ?2
+                  WHERE e.playlist_id = ?1 AND e.deleted = 0 AND t.deleted_at IS NULL
+                  ORDER BY e.position, e.id, x.remote_id",
+            )?;
+            let rows = stmt.query_map(params![playlist.to_string(), service.as_str()], |r| {
+                Ok((
+                    get_id::<EntryId>(r, 0)?,
+                    r.get::<_, UnixMs>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            let mut out: Vec<(EntryId, UnixMs, Vec<String>)> = Vec::new();
+            for row in rows {
+                let (entry_id, added_at, remote_id) = row?;
+                if let Some(last) = out.last_mut().filter(|(id, _, _)| *id == entry_id) {
+                    if let Some(rid) = remote_id {
+                        last.2.push(rid);
+                    }
+                } else {
+                    let remotes = remote_id.into_iter().collect();
+                    out.push((entry_id, added_at, remotes));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Counts how many live entries of `playlist` have at least one external
+    /// track id in each service.
+    pub fn playlist_service_counts(&self, playlist: PlaylistId) -> Result<Vec<(Service, usize)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT x.service, COUNT(DISTINCT e.id)
+                   FROM playlist_entry e
+                   JOIN track t ON t.id = e.track_id
+                   JOIN external_id x ON x.kind = 'track' AND x.local_id = e.track_id
+                  WHERE e.playlist_id = ?1 AND e.deleted = 0 AND t.deleted_at IS NULL
+                  GROUP BY x.service",
+            )?;
+            let rows = stmt.query_map([playlist.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (svc, count) = row?;
+                if let Some(service) = Service::parse(&svc) {
+                    out.push((service, count.max(0) as usize));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Largest `added_at` among live entries of `playlist`, if any.
+    pub fn playlist_max_added_at(&self, playlist: PlaylistId) -> Result<Option<UnixMs>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT MAX(e.added_at)
+                   FROM playlist_entry e
+                   JOIN track t ON t.id = e.track_id
+                  WHERE e.playlist_id = ?1 AND e.deleted = 0 AND t.deleted_at IS NULL",
+                [playlist.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Unlinks a playlist; returns whether it was linked.
     pub fn delete_playlist_remote(&self, playlist: PlaylistId) -> Result<bool> {
         self.write(|tx| {
@@ -1545,3 +1756,103 @@ pub use same::other_scripts;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn playlist_external_ids_and_service_counts_match_per_entry_lookups() {
+        let lib = Library::open_in_memory().unwrap();
+        let credit = ArtistCredit::single("Band", None);
+        let t1 = lib.upsert_track(&Track::new("One", credit.clone())).unwrap();
+        let t2 = lib.upsert_track(&Track::new("Two", credit.clone())).unwrap();
+        let t3 = lib.upsert_track(&Track::new("Three", credit)).unwrap();
+        lib.set_external_id(EntityKind::Track, &RemoteId::new(Service::Spotify, "sp-1a"), *t1.id.as_uuid())
+            .unwrap();
+        lib.set_external_id(EntityKind::Track, &RemoteId::new(Service::Spotify, "sp-1b"), *t1.id.as_uuid())
+            .unwrap();
+        lib.set_external_id(EntityKind::Track, &RemoteId::new(Service::Youtube, "yt-1"), *t1.id.as_uuid())
+            .unwrap();
+        lib.set_external_id(EntityKind::Track, &RemoteId::new(Service::Youtube, "yt-3"), *t3.id.as_uuid())
+            .unwrap();
+
+        let pl = lib.create_playlist("Mix").unwrap();
+        let e1 = lib.playlist_add(pl.id, t1.id).unwrap();
+        let e2 = lib.playlist_add(pl.id, t2.id).unwrap();
+        let e3 = lib.playlist_add(pl.id, t3.id).unwrap();
+
+        let sp = lib.playlist_external_ids(pl.id, Service::Spotify).unwrap();
+        assert_eq!(sp.len(), 3);
+        assert_eq!(sp[0].0, e1.id);
+        assert_eq!(sp[0].2, vec!["sp-1a".to_owned(), "sp-1b".to_owned()]);
+        assert_eq!(sp[1].0, e2.id);
+        assert!(sp[1].2.is_empty());
+        assert_eq!(sp[2].0, e3.id);
+        assert!(sp[2].2.is_empty());
+
+        let yt = lib.playlist_external_ids(pl.id, Service::Youtube).unwrap();
+        assert_eq!(yt[0].2, vec!["yt-1".to_owned()]);
+        assert!(yt[1].2.is_empty());
+        assert_eq!(yt[2].2, vec!["yt-3".to_owned()]);
+
+        let mut counts = lib.playlist_service_counts(pl.id).unwrap();
+        counts.sort_by_key(|(s, _)| s.as_str());
+        assert_eq!(counts, vec![(Service::Spotify, 1), (Service::Youtube, 2)]);
+
+        let max_at = lib.playlist_max_added_at(pl.id).unwrap();
+        assert_eq!(max_at, Some(e1.added_at.max(e2.added_at).max(e3.added_at)));
+    }
+
+    #[test]
+    fn resyncing_stream_track_without_number_preserves_album_track_and_disc_no() {
+        let lib = Library::open_in_memory().unwrap();
+        let album = AlbumRef::new(Some(RemoteId::new(Service::Youtube, "alb-1")), "digital.castle");
+        let mut t = StreamTrack::new(RemoteId::new(Service::Youtube, "yt-6"), "дом");
+        t.artists = vec![ArtistRef::new(Some(RemoteId::new(Service::Youtube, "art-1")), "nyan.mp3")];
+        t.album = Some(album.clone());
+        t.disc_no = Some(2);
+        t.track_no = Some(6);
+        let id = lib.upsert_stream_track(&t).unwrap();
+        let saved = lib.get_track(id).unwrap().unwrap();
+        assert_eq!((saved.disc_no, saved.track_no), (2, 6));
+
+        // Later sync from likes/search names the same album without disc/track numbers.
+        let mut liked = StreamTrack::new(RemoteId::new(Service::Youtube, "yt-6"), "дом");
+        liked.artists = t.artists.clone();
+        liked.album = Some(album);
+        liked.disc_no = None;
+        liked.track_no = None;
+        let id2 = lib.upsert_stream_track(&liked).unwrap();
+        assert_eq!(id2, id);
+        let after = lib.get_track(id).unwrap().unwrap();
+        assert_eq!((after.disc_no, after.track_no), (2, 6));
+    }
+
+    #[test]
+    fn unnumbered_tracks_sort_after_numbered_tracks_on_release() {
+        let lib = Library::open_in_memory().unwrap();
+        let credit = ArtistCredit::single("nyan.mp3", None);
+        let rel = lib.upsert_release(&Release::new("digital.castle", credit.clone())).unwrap();
+        let mut t1 = Track::new("бездомный король", credit.clone());
+        t1.release_id = Some(rel.id);
+        t1.disc_no = 1;
+        t1.track_no = 1;
+        let mut t2 = Track::new("друзья и подруги", credit.clone());
+        t2.release_id = Some(rel.id);
+        t2.disc_no = 1;
+        t2.track_no = 2;
+        let mut t0 = Track::new("дом", credit);
+        t0.release_id = Some(rel.id);
+        t0.disc_no = 1;
+        t0.track_no = 0;
+        lib.upsert_track(&t1).unwrap();
+        lib.upsert_track(&t2).unwrap();
+        lib.upsert_track(&t0).unwrap();
+
+        let rows = lib.tracks_of_release(rel.id).unwrap();
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, vec!["бездомный король", "друзья и подруги", "дом"]);
+        assert_eq!(lib.releases_with_unnumbered_tracks().unwrap(), vec![rel.id]);
+    }
+}

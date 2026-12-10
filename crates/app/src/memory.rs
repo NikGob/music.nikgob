@@ -24,10 +24,12 @@
 //! it; a large `outside Rust` is native code's. On Linux the process's
 //! numbers are the anonymous resident memory and the resident set.
 //!
-//! [`tune`] sets mimalloc to commit pages as they are written and to give
-//! freed memory back at once (its defaults commit whole pages up front and
-//! keep freed memory a second or more); the workers that do bursts collect
-//! their own heap after them (`nikgob_runtime::release_thread_memory`).
+//! [`tune`] sets mimalloc to commit pages as they are written and to balance
+//! RSS return against frame-time smoothness (500 ms purge delay, 4 retained
+//! full pages, default 10 000-allocation collect cadence); explicit idle
+//! transitions (hiding to the tray, [`collect`]) and burst workers
+//! (`nikgob_runtime::release_thread_memory`) return arenas without stalling
+//! active painting.
 
 // The allocator and the system's process counters are unsafe calls.
 #![allow(unsafe_code)]
@@ -45,21 +47,39 @@ static INNER: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
+/// Isolates each hot atomic counter on its own 64-byte cache line so writes to
+/// `LIVE` and `ALLOCATIONS` do not invalidate `PEAK` or `MOST` across cores.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Bytes held now.
-static LIVE: AtomicUsize = AtomicUsize::new(0);
+static LIVE: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
 /// The most bytes held since the last line.
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+static PEAK: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
 /// The most bytes held since the start, as the lines saw it.
-static MOST: AtomicUsize = AtomicUsize::new(0);
+static MOST: CachePadded<AtomicUsize> = CachePadded(AtomicUsize::new(0));
 /// Allocations made (reallocations count too).
-static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static ALLOCATIONS: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
 /// [`ALLOCATIONS`] at the last line.
-static LOGGED_ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+static LOGGED_ALLOCATIONS: CachePadded<AtomicU64> = CachePadded(AtomicU64::new(0));
 
 #[inline]
 fn grew(by: usize) {
+    if by == 0 {
+        return;
+    }
     let live = LIVE.fetch_add(by, Relaxed).wrapping_add(by);
-    // A plain read first: a new peak is rare, a write to the shared line is not.
+    // Plain load first on its own cache line: a new peak is rare, so cores
+    // keep `PEAK` shared in L1 instead of issuing CAS traffic on every alloc.
     if live > PEAK.load(Relaxed) {
         PEAK.fetch_max(live, Relaxed);
     }
@@ -67,6 +87,9 @@ fn grew(by: usize) {
 
 #[inline]
 fn shrank(by: usize) {
+    if by == 0 {
+        return;
+    }
     LIVE.fetch_sub(by, Relaxed);
 }
 
@@ -145,9 +168,9 @@ static TUNED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// The options [`tune`] sets, with their values.
 const TUNING: [((i32, std::ffi::c_long), std::ffi::c_long); 4] = [
     (option::PAGE_COMMIT_ON_DEMAND, 2),
-    (option::PURGE_DELAY, 0),
-    (option::PAGE_FULL_RETAIN, 0),
-    (option::GENERIC_COLLECT, 1_000),
+    (option::PURGE_DELAY, 500),
+    (option::PAGE_FULL_RETAIN, 4),
+    (option::GENERIC_COLLECT, 10_000),
 ];
 
 /// mimalloc's options, set first thing in `main` (before the threads):
@@ -155,10 +178,10 @@ const TUNING: [((i32, std::ffi::c_long), std::ffi::c_long); 4] = [
 /// * a page is committed as it is written (on Windows; Linux commits
 ///   lazily anyway): a burst over many sizes and threads no longer commits
 ///   gigabytes it never touches;
-/// * freed arena memory is decommitted at once, not a second later and
-///   only when the arena is used again;
-/// * no full pages kept per size class, and each thread collects its heap
-///   every 1 000 generic allocations instead of 10 000.
+/// * freed arena memory is decommitted after 500 ms instead of immediately
+///   thrashing `VirtualFree` / `VirtualAlloc` on every frame;
+/// * up to 4 full small pages are retained per size class and each thread
+///   collects its heap every 10 000 generic allocations.
 ///
 /// [`start`] logs what was done. Returns whether the options were set.
 pub fn tune() -> bool {
@@ -176,7 +199,7 @@ pub fn tune() -> bool {
             for ((at, _), value) in TUNING {
                 mi::mi_option_set(at, value);
             }
-            (true, format!("mimalloc {version}: pages committed on demand, purged at once, no full pages kept, collected every 1000"))
+            (true, format!("mimalloc {version}: pages committed on demand, purge delay 500 ms, 4 full pages retained, collected every 10000"))
         }
     };
     let _ = TUNED.set(said);
@@ -247,15 +270,19 @@ pub fn start() {
         loop {
             std::thread::sleep(Duration::from_secs(60));
             log_now("minute");
-            // Freed arena memory not given back yet goes now (the collect
-            // of this thread's own heap visits every arena).
-            // SAFETY: a plain call; mimalloc's collect is thread safe.
-            unsafe { libmimalloc_sys::mi_collect(true) };
         }
     });
     if let Err(e) = started {
         log::warn!("memory: no thread for the memory line: {e}");
     }
+}
+
+/// Explicitly collects and purges freed mimalloc arenas back to the OS.
+/// Intended for idle transitions (tray hide, low-memory cleanup), not a
+/// periodic timer during active rendering.
+pub fn collect() {
+    // SAFETY: a plain call; mimalloc's collect is thread safe.
+    unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
 /// Logs the line now; `at` says why ("minute", "tray", "exit").
@@ -296,7 +323,12 @@ impl Sample {
     fn take() -> Self {
         let live = LIVE.load(Relaxed);
         let peak = PEAK.swap(live, Relaxed).max(live);
-        let most = MOST.fetch_max(peak, Relaxed).max(peak);
+        let prev_most = MOST.load(Relaxed);
+        let most = if peak > prev_most {
+            MOST.fetch_max(peak, Relaxed).max(peak)
+        } else {
+            prev_most
+        };
         let allocations = ALLOCATIONS.load(Relaxed);
         let before = LOGGED_ALLOCATIONS.swap(allocations, Relaxed);
         Self {
@@ -535,9 +567,27 @@ mod tests {
         let v: Vec<Vec<u8>> = (0..1000).map(|i| vec![1u8; 64 + i * 37]).collect();
         assert_eq!(v.iter().map(Vec::len).sum::<usize>(), 64 * 1000 + 37 * 999 * 1000 / 2);
         drop(v);
-        // SAFETY: a plain call.
-        unsafe { libmimalloc_sys::mi_collect(true) };
+        collect();
         assert!(!tune(), "a second time finds them set and leaves them");
+    }
+
+    #[test]
+    fn counters_do_not_share_a_cache_line() {
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicUsize>>(), 64);
+        assert_eq!(std::mem::align_of::<CachePadded<AtomicU64>>(), 64);
+        let addrs = [
+            std::ptr::from_ref(&*LIVE) as usize,
+            std::ptr::from_ref(&*PEAK) as usize,
+            std::ptr::from_ref(&*MOST) as usize,
+            std::ptr::from_ref(&*ALLOCATIONS) as usize,
+            std::ptr::from_ref(&*LOGGED_ALLOCATIONS) as usize,
+        ];
+        for (i, &a) in addrs.iter().enumerate() {
+            assert_eq!(a % 64, 0, "counter {i} must be 64-byte aligned");
+            for &b in &addrs[i + 1..] {
+                assert!(a.abs_diff(b) >= 64, "counters share a cache line: {a:#x} vs {b:#x}");
+            }
+        }
     }
 
     #[test]

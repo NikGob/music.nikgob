@@ -15,6 +15,7 @@
 //! [`WishState::yt_queue`] for the running one to end.
 
 use super::*;
+use super::super::resolve::{Found, IsrcSource, ResolveQuery, look_up, miss_key};
 use nikgob_core::streaming::{RemoteId, StreamService, StreamTrack, TrackKind};
 
 /// Under this length a video is a short, unless the wished track is about
@@ -78,6 +79,20 @@ fn ok_to_save(t: &StreamTrack, track_ms: Option<u64>, refused: &[String]) -> boo
     !refused.iter().any(|r| *r == t.id.id) && !marks_short(&t.title) && duration_fits(t.duration_ms, track_ms)
 }
 
+/// How the fallback obtains the YouTube audio for a wished track: either from
+/// an already-attached YouTube source or by resolving it on YouTube Music.
+enum YtTarget {
+    Locator {
+        locator: String,
+        clip: bool,
+        known: Option<StreamTrack>,
+    },
+    Resolve {
+        query: ResolveQuery,
+        deezer: Option<IsrcSource>,
+    },
+}
+
 /// What trying the fallback for an item did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fallback {
@@ -98,6 +113,16 @@ impl Worker {
     /// then without the «ничего не нашлось» toast; else «не нашёл», told as
     /// usual. Only the two conclusions of a search call this.
     pub(super) fn wish_nothing_found(&mut self, id: WishlistId, clean: bool) {
+        if clean
+            && let Some(item) = self.lib.get_wishlist_item(id).ok().flatten()
+            && item.scope == WishlistScope::Album
+            && let Some(release) = item.release_id
+            && self.album_fallback_to_tracks(id, release, item.origin)
+        {
+            self.no_torrent(id, false);
+            self.wish_tick();
+            return;
+        }
         if clean {
             match self.yt_fallback_try(id) {
                 // The copy is on its way: no «ничего не нашлось» toast.
@@ -126,8 +151,6 @@ impl Worker {
         }
         let Some(yt) = yt else { return Fallback::No };
         let Some(track) = item.track_id else { return Fallback::No };
-        let sources = self.lib.sources_of_track(track).unwrap_or_default();
-        let Some((locator, clip)) = best_youtube_source(&sources) else { return Fallback::No };
         let Some(t) = self.lib.get_track(track).ok().flatten() else { return Fallback::No };
         // The raw title of the track: the title the searching uses has the
         // clip words stripped, the raw one does not.
@@ -136,9 +159,23 @@ impl Worker {
         }
         let track_ms = t.duration_ms.map(u64::from);
         let refused = self.refused_videos();
-        if refused.iter().any(|r| *r == locator) {
-            return Fallback::No;
-        }
+        let sources = self.lib.sources_of_track(track).unwrap_or_default();
+        let target = match best_youtube_source(&sources) {
+            Some((locator, clip)) => {
+                if refused.iter().any(|r| *r == locator) {
+                    return Fallback::No;
+                }
+                let known = self.streaming.known.get(&RemoteId::new(Service::Youtube, locator.as_str())).cloned();
+                YtTarget::Locator { locator, clip, known }
+            }
+            None => {
+                if !self.can_resolve(track) {
+                    return Fallback::No;
+                }
+                let Some((query, deezer)) = self.lookup_of(track) else { return Fallback::No };
+                YtTarget::Resolve { query, deezer }
+            }
+        };
         // At most one such save at a time: the rest wait for it to end.
         if self.yt_save_running() {
             let q = &mut self.streaming.wish.yt_queue;
@@ -147,11 +184,18 @@ impl Worker {
             }
             return Fallback::Queued;
         }
-        let known = self.streaming.known.get(&RemoteId::new(Service::Youtube, locator.as_str())).cloned();
         let dir = self.save_dir();
+        let lib = self.lib.clone();
         let run = self.streaming.wish.runs.reserve();
         let task = self.streaming.spawn(async move {
-            let result = save_yt_copy(&yt, &locator, clip, known, track_ms, &refused, &dir).await;
+            let result = match target {
+                YtTarget::Locator { locator, clip, known } => {
+                    save_yt_copy(&yt, &locator, clip, known, track_ms, &refused, &dir).await
+                }
+                YtTarget::Resolve { query, deezer } => {
+                    resolve_and_save_yt_copy(&yt, query, deezer, &dir, &lib, track).await
+                }
+            };
             Msg::Wish(WishMsg::Saved { item: id, track, run, quiet: true, result })
         });
         self.set_item(id, |i| {
@@ -202,6 +246,31 @@ impl Worker {
     }
 }
 
+async fn save_yt_video(
+    yt: &Arc<dyn StreamService>,
+    video: StreamTrack,
+    clip: bool,
+    track_ms: Option<u64>,
+    refused: &[String],
+    dir: &Path,
+) -> Result<PathBuf, StreamError> {
+    if !ok_to_save(&video, track_ms, refused) {
+        return Err(StreamError::Unavailable);
+    }
+    // A music video or an upload is never saved directly, whatever its
+    // stored score says: only a song is.
+    let clip = clip || video.kind != TrackKind::Song;
+    let save_id = if clip {
+        match yt.song_for_video(&video).await? {
+            Some(song) if song.kind == TrackKind::Song && ok_to_save(&song, track_ms, refused) => song.id.id,
+            _ => return Err(StreamError::Unavailable),
+        }
+    } else {
+        video.id.id.clone()
+    };
+    yt.save_audio(&save_id, dir).await
+}
+
 /// Saves the audio of the track's best YouTube source into `dir`: the
 /// video's own data is asked of the service when the app has not seen it
 /// yet; when the best source is only a clip — or the video turns out not to
@@ -221,21 +290,43 @@ async fn save_yt_copy(
         Some(v) => v,
         None => yt.track(locator).await?,
     };
-    if !ok_to_save(&video, track_ms, refused) {
-        return Err(StreamError::Unavailable);
+    save_yt_video(yt, video, clip, track_ms, refused, dir).await
+}
+
+/// Resolves a track with no attached YouTube source on YouTube Music, attaches
+/// the found YouTube source (and any Deezer ISRC retrieved along the way) to
+/// `lib`, and saves its audio if it satisfies the fallback checks.
+async fn resolve_and_save_yt_copy(
+    yt: &Arc<dyn StreamService>,
+    query: ResolveQuery,
+    deezer: Option<IsrcSource>,
+    dir: &Path,
+    lib: &nikgob_library::Library,
+    track: TrackId,
+) -> Result<PathBuf, StreamError> {
+    let track_ms = query.duration_ms;
+    let refused = query.exclude.clone();
+    let (found, filled) = look_up(Arc::clone(yt), query, deezer).await;
+    if let Some(full) = &filled
+        && full.isrc.is_some()
+        && let Err(e) = lib.attach_stream_source(track, full)
+    {
+        log::warn!("keeping the ISRC of {track}: {e}");
     }
-    // A music video or an upload is never saved directly, whatever its
-    // stored score says: only a song is.
-    let clip = clip || video.kind != TrackKind::Song;
-    let save_id = if clip {
-        match yt.song_for_video(&video).await? {
-            Some(song) if song.kind == TrackKind::Song && ok_to_save(&song, track_ms, refused) => song.id.id,
-            _ => return Err(StreamError::Unavailable),
+    match found {
+        Found::Hit(hit) => {
+            if let Err(e) = lib.attach_stream_source(track, &hit) {
+                log::warn!("attaching the YouTube copy of {track}: {e}");
+            }
+            save_yt_video(yt, hit, false, track_ms, &refused, dir).await
         }
-    } else {
-        video.id.id.clone()
-    };
-    yt.save_audio(&save_id, dir).await
+        Found::Miss => {
+            let _ = lib.cache_put(&miss_key(track, Service::Youtube), nikgob_library::now_ms(), "");
+            Err(StreamError::Unavailable)
+        }
+        Found::Limited(retry_after) => Err(StreamError::RateLimited { retry_after }),
+        Found::Failed => Err(StreamError::Unavailable),
+    }
 }
 
 #[cfg(test)]
@@ -387,5 +478,54 @@ mod tests {
         assert!(path.ends_with("yt-x-t.wav"), "the track is as short: {path:?}");
         assert!(save_yt_copy(&yt2, "yt-x-t", false, None, Some(240_000), &["yt-x-t".to_owned()], &dir).await.is_err(), "marked wrong before");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A track with no YouTube source attached yet is resolved on YouTube
+    /// Music, attached to the library, and saved; a miss records the lookup
+    /// miss cache cleanly.
+    #[tokio::test]
+    async fn track_without_youtube_source_resolves_and_saves() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let mut sp = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-only-1"), "Feel Good Inc.");
+        sp.artists = vec![nikgob_core::streaming::ArtistRef::new(None, "Gorillaz")];
+        sp.duration_ms = Some(222_000);
+        let track = lib.upsert_stream_track(&sp).unwrap();
+        assert!(best_youtube_source(&lib.sources_of_track(track).unwrap()).is_none());
+
+        let yt: Arc<dyn StreamService> =
+            Arc::new(FakeService::youtube().with_song("fg", "Feel Good Inc.", "Gorillaz", "Demon Days", 222));
+        let query = ResolveQuery {
+            title: "Feel Good Inc.".into(),
+            artist: "Gorillaz".into(),
+            duration_ms: Some(222_000),
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: vec!["Gorillaz".into()],
+            album: Some("Demon Days".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = resolve_and_save_yt_copy(&yt, query, None, dir.path(), &lib, track).await.unwrap();
+        assert!(path.ends_with("yt-x-fg.wav"), "{path:?}");
+        assert!(path.is_file());
+        let attached = lib.sources_of_track(track).unwrap();
+        assert_eq!(best_youtube_source(&attached), Some(("yt-x-fg".to_owned(), false)));
+
+        // A track YouTube does not have records the miss cache cleanly.
+        let mut missing_sp = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-only-2"), "Unlisted Track");
+        missing_sp.artists = vec![nikgob_core::streaming::ArtistRef::new(None, "Unknown Artist")];
+        missing_sp.duration_ms = Some(180_000);
+        let missing_track = lib.upsert_stream_track(&missing_sp).unwrap();
+        let miss_query = ResolveQuery {
+            title: "Unlisted Track".into(),
+            artist: "Unknown Artist".into(),
+            duration_ms: Some(180_000),
+            isrc: None,
+            exclude: Vec::new(),
+            aliases: vec!["Unknown Artist".into()],
+            album: None,
+        };
+        let err = resolve_and_save_yt_copy(&yt, miss_query, None, dir.path(), &lib, missing_track).await.unwrap_err();
+        assert!(matches!(err, StreamError::Unavailable), "{err:?}");
+        assert!(lib.cache_get(&miss_key(missing_track, Service::Youtube)).unwrap().is_some());
     }
 }

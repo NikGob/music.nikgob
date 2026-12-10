@@ -31,13 +31,83 @@ pub(crate) struct Added {
     consume: Option<std::path::PathBuf>,
 }
 
-/// A torrent the client did not take, and the staged Inbox file it came
-/// from.
-pub(crate) type NotAdded = (String, Option<std::path::PathBuf>);
+/// A torrent the client did not take, the staged Inbox file it came from, and
+/// the wishlist item it was added for (if any).
+pub(crate) type NotAdded = (String, Option<std::path::PathBuf>, Option<WishlistId>);
+
+/// How long an active (unpaused) wishlist torrent may make zero byte progress
+/// before it is dropped and the wishlist advances to the next candidate.
+pub(crate) const TORRENT_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Poll interval when no torrents are actively downloading and Downloads UI is hidden.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Shut down the embedded torrent session after this long with zero torrents or pending work.
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(5 * 60);
+
+/// Tracks per-torrent byte progress to detect stalled wishlist torrents
+/// (e.g. stuck in `Initializing` or 0 peers with zero byte progress).
+#[derive(Default)]
+pub(crate) struct TorrentStallTracker {
+    seen: HashMap<String, (u64, Instant)>,
+}
+
+impl TorrentStallTracker {
+    /// Updates progress for active incomplete wishlist torrents and returns
+    /// `(info_hash, wish_id)` pairs that made zero byte progress for at least
+    /// `timeout`. Paused torrents reset their timer; torrents not in `active`
+    /// are pruned.
+    pub(crate) fn check(
+        &mut self,
+        active: &[(&TorrentStatus, WishlistId)],
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<(String, WishlistId)> {
+        let mut live: HashSet<&str> = HashSet::with_capacity(active.len());
+        let mut stalled = Vec::new();
+        for &(t, wish_id) in active {
+            live.insert(t.info_hash.as_str());
+            if t.state == TorrentState::Paused {
+                // User-paused time never counts toward stall timeout.
+                self.seen.insert(t.info_hash.clone(), (t.downloaded, now));
+                continue;
+            }
+            match self.seen.get_mut(&t.info_hash) {
+                Some((last_bytes, last_at)) => {
+                    if t.downloaded > *last_bytes || t.down_bps > 0 {
+                        *last_bytes = t.downloaded;
+                        *last_at = now;
+                    } else if now.saturating_duration_since(*last_at) >= timeout {
+                        stalled.push((t.info_hash.clone(), wish_id));
+                    }
+                }
+                None => {
+                    self.seen.insert(t.info_hash.clone(), (t.downloaded, now));
+                }
+            }
+        }
+        self.seen.retain(|h, _| live.contains(h.as_str()));
+        for (h, _) in &stalled {
+            self.seen.remove(h);
+        }
+        stalled
+    }
+
+    /// Resets all stall timers (e.g. while offline so network outages do not
+    /// stall-kill torrents).
+    pub(crate) fn pause_all(&mut self, now: Instant) {
+        for (_, last_at) in self.seen.values_mut() {
+            *last_at = now;
+        }
+    }
+
+    pub(crate) fn forget(&mut self, info_hash: &str) {
+        self.seen.remove(info_hash);
+    }
+}
 
 pub(crate) struct Torrents {
     client: Option<TorrentClient>,
     starting: bool,
+    shutting_down: bool,
     state_dir: PathBuf,
     offline: bool,
     pending: Vec<Op>,
@@ -63,6 +133,9 @@ pub(crate) struct Torrents {
     pub(crate) move_after: Option<PathBuf>,
     history: VecDeque<v::Job>,
     last_policy: Instant,
+    last_poll: Option<Instant>,
+    last_had_active: bool,
+    idle_since: Option<Instant>,
     last_view: Option<(Vec<v::Job>, Vec<v::SeedRow>)>,
     /// `last_view` without what changes every second (bytes, rates,
     /// progress, ETAs).
@@ -71,6 +144,10 @@ pub(crate) struct Torrents {
     pub(crate) shown: bool,
     /// The Inbox .torrent files on their way to the client.
     pub(crate) inbox: crate::inbox_torrents::InboxTorrents,
+    /// Progress watchdog for active wishlist torrents.
+    stalls: TorrentStallTracker,
+    /// In-flight `add_payload_inner` calls for wishlist items (refcounted).
+    pending_adds: HashMap<WishlistId, u32>,
 }
 
 impl Torrents {
@@ -78,6 +155,7 @@ impl Torrents {
         Self {
             client: None,
             starting: false,
+            shutting_down: false,
             state_dir,
             offline,
             pending: Vec::new(),
@@ -92,11 +170,58 @@ impl Torrents {
             cleanup_after: None,
             history: VecDeque::new(),
             last_policy: Instant::now(),
+            last_poll: None,
+            last_had_active: false,
+            idle_since: None,
             last_view: None,
             last_shape: None,
             shown: false,
             inbox: Default::default(),
+            stalls: TorrentStallTracker::default(),
+            pending_adds: HashMap::new(),
         }
+    }
+
+    pub(crate) fn is_starting(&self) -> bool {
+        self.starting
+    }
+
+    pub(crate) fn has_pending_add(&self, id: WishlistId) -> bool {
+        self.pending_adds.get(&id).is_some_and(|n| *n > 0)
+    }
+
+    fn dec_pending_add(&mut self, id: WishlistId) {
+        if let Some(n) = self.pending_adds.get_mut(&id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.pending_adds.remove(&id);
+            }
+        }
+    }
+
+    /// Returns `Some((live_hashes, all_hashes))` when the torrent client is
+    /// running, or `None` when it is stopped. `live_hashes` contains torrents
+    /// that can still deliver a file (incomplete, or completed and not yet
+    /// handed to the importer).
+    pub(crate) fn live_torrent_hashes(
+        &self,
+        downloads: &HashMap<String, Download>,
+    ) -> Option<(HashSet<String>, HashSet<String>)> {
+        let c = self.client.as_ref()?;
+        let mut live = HashSet::new();
+        let mut all = HashSet::new();
+        for t in c.list() {
+            let still_delivering = !complete(&t)
+                || (!self.imported.contains(&t.info_hash)
+                    && downloads
+                        .get(&t.info_hash)
+                        .is_some_and(|d| d.status == DownloadStatus::Downloading));
+            if still_delivering {
+                live.insert(t.info_hash.clone());
+            }
+            all.insert(t.info_hash);
+        }
+        Some((live, all))
     }
 }
 
@@ -127,6 +252,7 @@ fn config(p: &v::Prefs, downloads: &Path, state: &Path) -> TorrentConfig {
         seed_ratio: p.seed_ratio,
         seed_days: p.seed_days,
         seed_limit_gb: p.seed_limit_gb,
+        max_active_seeds: nikgob_torrent::DEFAULT_MAX_ACTIVE_SEEDS,
         download_limit_kbps: p.download_limit_kbps,
         upload_limit_kbps: p.upload_limit_kbps,
     }
@@ -165,6 +291,8 @@ impl Worker {
 
     /// Runs `op` with the client, starting it first if needed.
     pub(crate) fn with_client(&mut self, op: Op) {
+        self.torrents.last_poll = None;
+        self.torrents.idle_since = None;
         if let Some(c) = self.torrents.client.clone() {
             op(self, c);
             return;
@@ -188,15 +316,22 @@ impl Worker {
         if unfinished {
             self.start_torrents();
         }
+        // Reconcile any wishlist items left in `Downloading` whose download
+        // rows are already terminal (`Done`/`Failed`) from a previous run.
+        let _ = self.reconcile_orphaned_downloading();
     }
 
     fn start_torrents(&mut self) {
-        if self.torrents.starting || self.torrents.client.is_some() {
+        if self.torrents.starting || self.torrents.shutting_down || self.torrents.client.is_some() {
             return;
         }
         let (Some(cfg), Some(svc)) = (self.torrent_config(), self.import.as_ref()) else {
             self.toast_err(nikgob_core::i18n::errors_in(self.locale()).torrents_unavailable, None);
             self.torrents.pending.clear();
+            let failed_wishes: Vec<WishlistId> = self.torrents.pending_adds.drain().map(|(id, _)| id).collect();
+            for id in failed_wishes {
+                self.wish_torrent_failed(id, None);
+            }
             self.inbox_torrents_not_started(false);
             return;
         };
@@ -225,14 +360,24 @@ impl Worker {
             Ok(c) => {
                 log::info!("torrent client started");
                 self.torrents.client = Some(c.clone());
+                self.torrents.last_poll = None;
+                self.torrents.idle_since = None;
                 for op in std::mem::take(&mut self.torrents.pending) {
                     op(self, c.clone());
                 }
                 self.poll_torrents();
+                if self.reconcile_orphaned_downloading() {
+                    self.publish_wishlist();
+                    self.wish_tick();
+                }
             }
             Err(e) => {
                 log::error!("torrent client: {e}");
                 self.torrents.pending.clear();
+                let failed_wishes: Vec<WishlistId> = self.torrents.pending_adds.drain().map(|(id, _)| id).collect();
+                for id in failed_wishes {
+                    self.wish_torrent_failed(id, None);
+                }
                 self.toast_err(nikgob_core::i18n::errors_in(self.locale()).torrent_client_failed, None);
                 self.inbox_torrents_not_started(true);
             }
@@ -476,8 +621,16 @@ impl Worker {
         wish: Option<WishlistId>,
         consume: Option<std::path::PathBuf>,
     ) {
+        if let Some(id) = wish {
+            *self.torrents.pending_adds.entry(id).or_default() += 1;
+        }
         self.with_client(Box::new(move |w, c| {
-            let Some(svc) = &w.import else { return };
+            let Some(svc) = &w.import else {
+                if let Some(id) = wish {
+                    w.torrents.dec_pending_add(id);
+                }
+                return;
+            };
             let tx = svc.internal();
             let gone = nikgob_core::i18n::errors_in(w.locale()).torrent_gone.to_owned();
             svc.spawn(async move {
@@ -493,9 +646,9 @@ impl Worker {
                             wish,
                             consume,
                         })
-                        .ok_or_else(|| (gone, back))
+                        .ok_or_else(|| (gone, back, wish))
                     }
-                    Err(e) => Err((e.to_string(), consume)),
+                    Err(e) => Err((e.to_string(), consume, wish)),
                 };
                 let _ = tx.send(Internal::TorrentAdded(r));
             });
@@ -512,6 +665,9 @@ impl Worker {
                 wish,
                 consume,
             }) => {
+                if let Some(id) = wish {
+                    self.torrents.dec_pending_add(id);
+                }
                 if let Some(staging) = consume {
                     self.inbox_torrent_answered(&staging, true);
                 }
@@ -555,10 +711,14 @@ impl Worker {
                 }
                 self.poll_torrents();
             }
-            Err((e, consume)) => {
+            Err((e, consume, wish)) => {
                 log::warn!("adding torrent: {e}");
                 if let Some(staging) = consume {
                     self.inbox_torrent_answered(&staging, false);
+                }
+                if let Some(id) = wish {
+                    self.torrents.dec_pending_add(id);
+                    self.wish_torrent_failed(id, None);
                 }
                 let msg = nikgob_core::i18n::ErrorStrings::fmt_could_not_add_torrent_in(self.locale(), &e);
                 self.toast_err(msg, None);
@@ -568,22 +728,45 @@ impl Worker {
 
     // ------------------------------------------------------------- polling
 
-    /// Once a second while the client runs: progress, finished payloads,
-    /// seed policy, cleanup.
+    /// Periodically while the client runs: progress, finished payloads,
+    /// seed policy, cleanup. Polls every 5 s when idle and shuts the client
+    /// down after 5 min with zero torrents or pending work.
     pub(crate) fn poll_torrents(&mut self) {
         let Some(c) = self.torrents.client.clone() else {
             self.share_no_torrents();
             return;
         };
+        let now = Instant::now();
+        let active_watch = self.torrents.last_had_active
+            || !self.torrents.pending.is_empty()
+            || !self.torrents.pending_adds.is_empty()
+            || (self.torrents.shown && self.window_visible());
+        if !active_watch
+            && self
+                .torrents
+                .last_poll
+                .is_some_and(|t| now.saturating_duration_since(t) < IDLE_POLL_INTERVAL)
+        {
+            return;
+        }
+        self.torrents.last_poll = Some(now);
+
         let list = c.list();
+        self.torrents.last_had_active = list.iter().any(|t| !complete(t));
         self.share_torrents(&list);
-        let downloads: HashMap<String, Download> = self
-            .lib
-            .list_downloads()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|d| (d.info_hash.clone(), d))
-            .collect();
+        let downloads: HashMap<String, Download> = if list.is_empty() {
+            HashMap::new()
+        } else {
+            list.iter()
+                .filter_map(|t| {
+                    self.lib
+                        .get_download(&t.info_hash)
+                        .ok()
+                        .flatten()
+                        .map(|d| (t.info_hash.clone(), d))
+                })
+                .collect()
+        };
 
         for t in list.iter().filter(|t| complete(t)) {
             let row = downloads.get(&t.info_hash);
@@ -632,17 +815,56 @@ impl Worker {
             }
         }
 
+        // Drop wishlist torrents that make zero byte progress past
+        // TORRENT_STALL_TIMEOUT (paused torrents and offline periods do not
+        // count; manual user torrents are left alone).
+        let now = Instant::now();
+        let stalled: Vec<(String, WishlistId)> = if self.effective_offline() {
+            self.torrents.stalls.pause_all(now);
+            Vec::new()
+        } else {
+            let active_wishes: Vec<(&TorrentStatus, WishlistId)> = list
+                .iter()
+                .filter(|t| !complete(t))
+                .filter_map(|t| Some((t, downloads.get(&t.info_hash)?.wishlist_id?)))
+                .collect();
+            self.torrents.stalls.check(&active_wishes, now, TORRENT_STALL_TIMEOUT)
+        };
+        let mut dropped_hashes: HashSet<String> = HashSet::new();
+        for (hash, wish_id) in stalled {
+            if let Some(t) = list.iter().find(|t| t.info_hash == hash) {
+                log::warn!(
+                    "wishlist: torrent {} ({hash}) for {wish_id} stalled for {}s ({:?}, {}/{} bytes), dropping",
+                    t.name,
+                    TORRENT_STALL_TIMEOUT.as_secs(),
+                    t.state,
+                    t.downloaded,
+                    t.total,
+                );
+            }
+            dropped_hashes.insert(hash.clone());
+            self.drop_torrent(&c, &hash);
+            self.wish_torrent_failed(wish_id, Some(&hash));
+        }
+        if !dropped_hashes.is_empty() {
+            self.torrents.last_view = None;
+        }
+
         // Where the torrents of wishlist items are, for their lines (put
         // out with the other sources' at the second's poll).
         self.streaming.wish.torrent_transfers = list
             .iter()
-            .filter(|t| !complete(t))
+            .filter(|t| !complete(t) && !dropped_hashes.contains(&t.info_hash))
             .filter_map(|t| Some((downloads.get(&t.info_hash)?.wishlist_id?, transfer(t))))
             .collect();
 
         let seed_days = self.state.read().prefs.seed_days;
         let seed_loc = self.locale();
-        let active: Vec<v::Job> = list.iter().filter(|t| !complete(t)).map(|t| job(t, seed_loc)).collect();
+        let active: Vec<v::Job> = list
+            .iter()
+            .filter(|t| !complete(t) && !dropped_hashes.contains(&t.info_hash))
+            .map(|t| job(t, seed_loc))
+            .collect();
         let seeding: Vec<v::SeedRow> = list
             .iter()
             .filter(|t| complete(t))
@@ -694,7 +916,7 @@ impl Worker {
             });
         }
 
-        if self.torrents.last_policy.elapsed() > Duration::from_secs(60) {
+        if !list.is_empty() && self.torrents.last_policy.elapsed() > Duration::from_secs(60) {
             self.torrents.last_policy = Instant::now();
             if let Some(svc) = &self.import {
                 let tx = svc.internal();
@@ -707,6 +929,42 @@ impl Worker {
             }
         }
         self.run_cleanup();
+
+        let idle = list.is_empty()
+            && self.torrents.pending.is_empty()
+            && self.torrents.pending_adds.is_empty()
+            && self.torrents.cleanup.is_empty()
+            && !self.torrents.cleaning
+            && self.torrents.cleanup_retry.is_empty()
+            && self.state.read().downloads.files.is_none();
+        if idle {
+            let since = *self.torrents.idle_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= IDLE_SHUTDOWN
+                && let (Some(client), Some(svc)) = (self.torrents.client.take(), self.import.as_ref())
+            {
+                log::info!("torrents: idle for {}s, shutting down client", IDLE_SHUTDOWN.as_secs());
+                self.torrents.shutting_down = true;
+                self.torrents.idle_since = None;
+                self.torrents.last_poll = None;
+                self.torrents.last_had_active = false;
+                let later = self.later_tx.clone();
+                svc.spawn(async move {
+                    client.shutdown().await;
+                    let _ = later.send(crate::Later::new("torrent idle shutdown", |w| {
+                        w.torrent_idle_shutdown_done();
+                    }));
+                });
+            }
+        } else {
+            self.torrents.idle_since = None;
+        }
+    }
+
+    fn torrent_idle_shutdown_done(&mut self) {
+        self.torrents.shutting_down = false;
+        if !self.torrents.pending.is_empty() {
+            self.start_torrents();
+        }
     }
 
     /// The rows in the UI's new language: what was published is forgotten,
@@ -714,6 +972,7 @@ impl Worker {
     pub(crate) fn relocalize_torrents(&mut self) {
         self.torrents.last_view = None;
         self.torrents.last_shape = None;
+        self.torrents.last_poll = None;
         self.poll_torrents();
     }
 
@@ -778,7 +1037,7 @@ impl Worker {
             return;
         }
         let targets = item.map(|item| self.wish_targets(item)).unwrap_or_default();
-        self.import_for(
+        let started = self.import_for(
             files,
             nikgob_core::i18n::status::StoredLine::ImportOf { name: t.name.clone(), count: 1 }.encode(),
             SourceOrigin::Torrent {
@@ -787,11 +1046,24 @@ impl Worker {
             },
             targets,
         );
+        if !started
+            && let Some(id) = item
+        {
+            log::warn!("wishlist: torrent {} finished with no importable files for {id}", t.name);
+            let _ = self.lib.update_download_progress(
+                &t.info_hash,
+                DownloadStatus::Done,
+                t.uploaded,
+                t.downloaded,
+            );
+            self.wish_torrent_failed(id, Some(&t.info_hash));
+        }
     }
 
     pub(crate) fn seed_stopped(&mut self, stopped: Vec<TorrentStatus>) {
         for t in stopped {
             log::info!("seeding of {} stopped", t.name);
+            self.torrents.stalls.forget(&t.info_hash);
             if !self.torrents.imported.contains(&t.info_hash)
                 && self
                     .lib
@@ -813,6 +1085,10 @@ impl Worker {
         }
         self.torrents.last_view = None;
         self.poll_torrents();
+        if self.reconcile_orphaned_downloading() {
+            self.publish_wishlist();
+            self.wish_tick();
+        }
     }
 
     /// A torrent whose files nobody wants (its item turned down, a copy not
@@ -822,6 +1098,7 @@ impl Worker {
     /// taken back what it added by then, and a master of the library among
     /// them is moved out, never deleted.
     pub(crate) fn drop_torrent(&mut self, c: &TorrentClient, hash: &str) {
+        self.torrents.stalls.forget(hash);
         let _ = self.lib.delete_download(hash);
         let Some(t) = c.list().into_iter().find(|t| t.info_hash == hash) else { return };
         log::info!("{}: leaves the client, its files go once nothing needs them", t.name);
@@ -1454,5 +1731,86 @@ mod tests {
         assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().is_empty());
         job.join().unwrap();
         assert!(!file.exists());
+    }
+
+    fn status(hash: &str, state: TorrentState, downloaded: u64, down_bps: u64) -> TorrentStatus {
+        TorrentStatus {
+            id: 1,
+            info_hash: hash.to_owned(),
+            name: "Album".to_owned(),
+            state,
+            progress: 0.0,
+            down_bps,
+            up_bps: 0,
+            downloaded,
+            uploaded: 0,
+            total: 1_000_000,
+            eta: None,
+            completed_at: None,
+            selected_files: Vec::new(),
+            peers: 0,
+        }
+    }
+
+    #[test]
+    fn torrent_stall_triggers_after_zero_progress_past_threshold() {
+        let mut tracker = TorrentStallTracker::default();
+        let wish = WishlistId::new();
+        let t0 = Instant::now();
+        let init = status("aa", TorrentState::Initializing, 0, 0);
+
+        assert!(tracker.check(&[(&init, wish)], t0, TORRENT_STALL_TIMEOUT).is_empty());
+        assert!(
+            tracker
+                .check(&[(&init, wish)], t0 + TORRENT_STALL_TIMEOUT - Duration::from_secs(1), TORRENT_STALL_TIMEOUT)
+                .is_empty(),
+            "not yet past threshold"
+        );
+        assert_eq!(
+            tracker.check(&[(&init, wish)], t0 + TORRENT_STALL_TIMEOUT, TORRENT_STALL_TIMEOUT),
+            vec![("aa".to_owned(), wish)],
+            "zero progress past threshold triggers stall"
+        );
+    }
+
+    #[test]
+    fn torrent_stall_resets_on_bytes_rate_pause_and_offline() {
+        let mut tracker = TorrentStallTracker::default();
+        let wish = WishlistId::new();
+        let t0 = Instant::now();
+        let dl0 = status("bb", TorrentState::Downloading, 100, 0);
+        assert!(tracker.check(&[(&dl0, wish)], t0, TORRENT_STALL_TIMEOUT).is_empty());
+
+        // Byte progress resets the timer.
+        let t1 = t0 + Duration::from_secs(4 * 60);
+        let dl1 = status("bb", TorrentState::Downloading, 200, 0);
+        assert!(tracker.check(&[(&dl1, wish)], t1, TORRENT_STALL_TIMEOUT).is_empty());
+        assert!(tracker.check(&[(&dl1, wish)], t0 + TORRENT_STALL_TIMEOUT, TORRENT_STALL_TIMEOUT).is_empty());
+
+        // Active download rate resets the timer even before total bytes update.
+        let t2 = t1 + Duration::from_secs(4 * 60);
+        let dl_rate = status("bb", TorrentState::Downloading, 200, 512);
+        assert!(tracker.check(&[(&dl_rate, wish)], t2, TORRENT_STALL_TIMEOUT).is_empty());
+
+        // User-paused torrent never accumulates stall time.
+        let paused = status("bb", TorrentState::Paused, 200, 0);
+        let t3 = t2 + Duration::from_secs(10 * 60);
+        assert!(tracker.check(&[(&paused, wish)], t3, TORRENT_STALL_TIMEOUT).is_empty());
+        let resumed = status("bb", TorrentState::Downloading, 200, 0);
+        assert!(
+            tracker.check(&[(&resumed, wish)], t3 + Duration::from_secs(60), TORRENT_STALL_TIMEOUT).is_empty(),
+            "fresh budget after resume"
+        );
+
+        // Offline pause resets all tracked timers.
+        let t4 = t3 + Duration::from_secs(4 * 60);
+        tracker.pause_all(t4);
+        assert!(tracker.check(&[(&resumed, wish)], t3 + TORRENT_STALL_TIMEOUT, TORRENT_STALL_TIMEOUT).is_empty());
+
+        // Past threshold from t4: stalls now.
+        assert_eq!(
+            tracker.check(&[(&resumed, wish)], t4 + TORRENT_STALL_TIMEOUT, TORRENT_STALL_TIMEOUT),
+            vec![("bb".to_owned(), wish)]
+        );
     }
 }

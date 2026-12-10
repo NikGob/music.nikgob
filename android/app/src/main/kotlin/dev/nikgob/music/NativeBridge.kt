@@ -5,7 +5,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
  * Thin JNI boundary between Android OS components and libnikgob_android.so.
@@ -31,6 +34,8 @@ object NativeBridge {
     const val LOGIN_REFUSED = 2
     const val LOGIN_ERROR = 3
 
+    private const val HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024
+
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var activityRef: WeakReference<MainActivity> = WeakReference(null)
@@ -49,6 +54,14 @@ object NativeBridge {
         activityRef = WeakReference(activity)
     }
 
+    fun detachActivity(activity: MainActivity) {
+        if (activityRef.get() === activity) {
+            activityRef = WeakReference(null)
+        }
+    }
+
+    fun hasActivity(): Boolean = activityRef.get() != null
+
     fun attachLoginActivity(activity: YoutubeLoginActivity?) {
         loginRef = WeakReference(activity)
     }
@@ -64,7 +77,6 @@ object NativeBridge {
     }
 
     // --- Kotlin -> Rust ---
-    @JvmStatic external fun hasNativeExited(): Boolean
     @JvmStatic external fun shutdownHost()
     @JvmStatic external fun onWifiNetwork(networkHandle: Long, tailscaleActive: Boolean)
     @JvmStatic external fun onYoutubeLoginResult(status: Int, cookies: String)
@@ -79,10 +91,64 @@ object NativeBridge {
     @JvmStatic external fun onLowMemory()
     @JvmStatic external fun requestMediaNotice()
     @JvmStatic external fun onConnectivityChanged(online: Boolean)
+    @JvmStatic external fun onImePreedit(text: String)
+    @JvmStatic external fun onImeCommit(text: String)
+    @JvmStatic external fun onImeDeleteSurrounding(before: Int, after: Int)
+    @JvmStatic external fun onImeKey(keyCode: Int, pressed: Boolean)
+    @JvmStatic external fun onOpenUrl(url: String)
 
     // --- Rust -> Kotlin ---
     @JvmStatic
     fun deviceModel(): String = Build.MODEL ?: "Android"
+
+    /**
+     * Performs a synchronous HTTP GET via Android's platform stack (used as a
+     * fallback when Genius blocks the Rust TLS fingerprint). Returns a byte
+     * array prefixed with a 2-byte big-endian HTTP status code followed by the
+     * response body (capped at 4 MiB), or `null` on transport error.
+     */
+    @JvmStatic
+    fun httpGet(url: String, userAgent: String): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 15_000
+                readTimeout = 20_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", userAgent)
+                setRequestProperty(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                setRequestProperty("Referer", "https://genius.com/")
+            }
+            val status = conn.responseCode
+            val stream = if (status < 400) conn.inputStream else conn.errorStream
+            val out = ByteArrayOutputStream()
+            out.write((status shr 8) and 0xFF)
+            out.write(status and 0xFF)
+            if (stream != null) {
+                stream.use { input ->
+                    val buf = ByteArray(16_384)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > HTTP_MAX_BODY_BYTES) return null
+                        out.write(buf, 0, n)
+                    }
+                }
+            }
+            out.toByteArray()
+        } catch (_: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
 
     @JvmStatic
     fun onFirstFrameDrawn() {

@@ -546,7 +546,11 @@ impl Library {
     ) -> Result<()> {
         self.write(|tx| {
             if let Some(r) = cover_ref {
-                tx.execute("UPDATE release SET cover_ref = ?2 WHERE id = ?1", params![release.to_string(), r])?;
+                let id = release.to_string();
+                tx.execute("UPDATE release SET cover_ref = ?2 WHERE id = ?1", params![id, r])?;
+                // An in-place cover overwrite keeps the same path string, so clear
+                // `picture_src` to ensure mesh indexing re-hashes the new file.
+                crate::sync::invalidate_picture_src_in(tx, "release", &id)?;
             }
             if let Some(p) = palette {
                 tx.execute(
@@ -823,5 +827,52 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].id, rows[0].title.as_str()), (t, "Song"));
         assert_eq!(rows[0].artists, ["Artist"]);
+    }
+
+    #[test]
+    fn settle_cover_in_place_invalidates_picture_src_for_reindexing() {
+        use std::path::Path;
+        use nikgob_core::model::{ArtistCredit, Release};
+
+        let lib = lib();
+        let mut r = Release::new("LP", ArtistCredit::single("Band", None));
+        r.cover_ref = Some("Band/LP/cover.jpg".into());
+        let r = lib.upsert_release(&r).unwrap();
+        let rid = r.id.to_string();
+
+        // First indexing pass picks up the cover and records its initial hash.
+        assert_eq!(
+            lib.pictures_to_index(10, 0).unwrap(),
+            vec![("release".into(), rid.clone(), "Band/LP/cover.jpg".into())]
+        );
+        lib.put_picture("release", &rid, "Band/LP/cover.jpg", Some(("h1", Path::new("/lib/Band/LP/cover.jpg"))))
+            .unwrap();
+        assert!(lib.pictures_to_index(10, 0).unwrap().is_empty());
+        let first_page = lib.sync_changes("picture", 0, 10, None).unwrap();
+        assert_eq!(first_page.rows.len(), 1);
+        assert_eq!(first_page.rows[0].d.as_ref().and_then(|d| d.first()).and_then(serde_json::Value::as_str), Some("h1"));
+
+        // Overwriting cover.jpg in place keeps the same `cover_ref`, yet `settle_cover`
+        // invalidates `picture_src` so `pictures_to_index` immediately picks it up again.
+        lib.settle_cover(r.id, Some("Band/LP/cover.jpg"), None, 100, &[], &[]).unwrap();
+        assert_eq!(
+            lib.pictures_to_index(10, 0).unwrap(),
+            vec![("release".into(), rid.clone(), "Band/LP/cover.jpg".into())]
+        );
+
+        // Re-indexing records the new hash and emits a new change-log entry for sync.
+        lib.put_picture("release", &rid, "Band/LP/cover.jpg", Some(("h2", Path::new("/lib/Band/LP/cover.jpg"))))
+            .unwrap();
+        assert!(lib.pictures_to_index(10, 0).unwrap().is_empty());
+        let second_page = lib.sync_changes("picture", first_page.next, 10, None).unwrap();
+        assert_eq!(second_page.rows.len(), 1);
+        assert_eq!(second_page.rows[0].d.as_ref().and_then(|d| d.first()).and_then(serde_json::Value::as_str), Some("h2"));
+
+        // Direct invalidation helper triggers re-indexing as well.
+        lib.invalidate_picture_src("release", &rid).unwrap();
+        assert_eq!(
+            lib.pictures_to_index(10, 0).unwrap(),
+            vec![("release".into(), rid, "Band/LP/cover.jpg".into())]
+        );
     }
 }

@@ -51,7 +51,8 @@ fn is_music_launch_url(s: &str) -> bool {
     let path = path_and_query.split(['?', '#']).next().unwrap_or(path_and_query);
     match host {
         "open.spotify.com" | "play.spotify.com" | "music.youtube.com" | "youtu.be" | "www.deezer.com" | "deezer.com"
-        | "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" => !path.is_empty(),
+        | "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com"
+        | "music.nikgob.com" | "music-api.nikgob.com" => !path.is_empty(),
         "www.youtube.com" | "youtube.com" | "m.youtube.com" => {
             path == "watch"
                 || path.starts_with("watch/")
@@ -185,6 +186,22 @@ impl Keeper {
         Some(sys::is_registered(scheme, &exe))
     }
 
+    /// Reconciles an app-owned protocol (`nikgob://`) with the user's pref at startup:
+    /// when `wanted` is `true`, ensures the registry points to the current executable
+    /// (covering fresh installs and moved binaries) without overriding an explicit opt-out.
+    pub fn reconcile(scheme: &'static str, wanted: bool, active: bool) -> Option<bool> {
+        if !active || !cfg!(windows) {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        if wanted && !sys::is_registered(scheme, &exe) {
+            if let Err(e) = sys::set_registered(scheme, &exe, true) {
+                log::warn!("protocol {scheme} reconcile register: {e}");
+            }
+        }
+        Some(sys::is_registered(scheme, &exe))
+    }
+
     /// Syncs `wanted` with the OS. Returns `Some(actual)` only if the OS refused the change.
     pub fn sync(&mut self, wanted: bool) -> Option<bool> {
         let applied = self.applied.as_mut()?;
@@ -248,6 +265,8 @@ mod tests {
             "https://youtube.com/channel/UC12345",
             "https://youtube.com/shorts/dQw4w9WgXcQ",
             "http://m.soundcloud.com/daft-punk/get-lucky",
+            "https://music.nikgob.com/nyan-mp3/digital-castle",
+            "https://music.nikgob.com/s/sAfDzH0d",
         ] {
             assert!(is_music_launch_url(url), "expected launch URL to match: {url}");
         }

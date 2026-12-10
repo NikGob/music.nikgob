@@ -165,6 +165,23 @@ pub(crate) fn link_by_ids(lib: &Library, track: Option<TrackId>) -> usize {
     linked
 }
 
+/// Links cross-release tracks matching strict metadata rules against a real
+/// local file (`how = "meta"`). Returns how many links were made.
+pub(crate) fn link_by_meta(lib: &Library) -> usize {
+    match lib.link_recordings_by_meta() {
+        Ok(n) => {
+            if n > 0 {
+                log::info!("one recording: {n} metadata link(s)");
+            }
+            n
+        }
+        Err(e) => {
+            log::warn!("one recording: linking by metadata: {e}");
+            0
+        }
+    }
+}
+
 /// The tracks on other albums whose file is the same audio as `p`'s under
 /// one title (or a version of it) and as long: one recording. The same
 /// audio under two titles is the check's pair for «Подтверди», not this.
@@ -327,6 +344,7 @@ impl Shared {
         let mut linked = 0;
         if self.ids_due.swap(false, Ordering::Relaxed) {
             linked += link_by_ids(&self.lib, None);
+            linked += link_by_meta(&self.lib);
         }
         let todo = match self.lib.prints_to_link(BATCH) {
             Ok(t) => t,
@@ -720,6 +738,8 @@ impl Worker {
             self.load_playlist(id);
         }
         self.publish_same_audio();
+        self.publish_wishlist();
+        self.refresh_stream_page();
     }
 
     /// The other album of each track of one song on two albums, for its

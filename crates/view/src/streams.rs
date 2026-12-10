@@ -777,8 +777,10 @@ pub enum WishlistAttach {
 pub enum ShareTarget {
     Track(TrackId),
     Release(ReleaseId),
+    Playlist(PlaylistId),
     StreamTrack(RemoteId),
     StreamAlbum(RemoteId),
+    StreamPlaylist(RemoteId),
 }
 
 /// The last share: a song.link / album.link page, or "Исполнитель —

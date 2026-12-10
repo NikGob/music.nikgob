@@ -27,7 +27,7 @@ pub(crate) fn track_row(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
     track_row_at(row, 0)
 }
 
-/// Maps the 18 columns of `track_row_cols!()` starting at column `base`.
+/// Maps the 19 columns of `track_row_cols!()` starting at column `base`.
 pub(crate) fn track_row_at(row: &Row<'_>, base: usize) -> rusqlite::Result<TrackRow> {
     Ok(TrackRow {
         id: get_id(row, base)?,
@@ -52,6 +52,7 @@ pub(crate) fn track_row_at(row: &Row<'_>, base: usize) -> rusqlite::Result<Track
             .get::<_, Option<String>>(base + 16)?
             .and_then(|c| nikgob_core::quality::CheckSummary::decode(&c)),
         in_library: row.get(base + 17)?,
+        recording_local: row.get(base + 18)?,
     })
 }
 
@@ -709,6 +710,65 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
     Ok(true)
 }
 
+/// Carries a live release like (`deleted = 0`) from `from` onto `to` and
+/// tombstones `from`.
+///
+/// If `to` has no row or only a tombstoned row (`deleted = 1`), it becomes
+/// liked with a timestamp newer than both rows (so both mesh sync HLC triggers
+/// and LWW userdata merges preserve the revival). If `to` is already live, it
+/// stays as-is and `from` is tombstoned so no live like remains on a deleted
+/// release.
+pub(crate) fn carry_release_like_in(
+    tx: &Connection,
+    from: &str,
+    to: &str,
+    device: &str,
+    now: UnixMs,
+) -> Result<()> {
+    let from_at: Option<i64> = tx
+        .query_row(
+            "SELECT updated_at FROM likes WHERE target_kind = 'release' AND target_id = ?1 AND deleted = 0",
+            [from],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(from_at) = from_at else {
+        return Ok(());
+    };
+    let to_row: Option<(i64, bool)> = tx
+        .query_row(
+            "SELECT updated_at, deleted != 0 FROM likes WHERE target_kind = 'release' AND target_id = ?1",
+            [to],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match to_row {
+        Some((_, false)) => {}
+        Some((to_at, true)) => {
+            let keep_at = now.max(from_at).max(to_at.saturating_add(1));
+            tx.execute(
+                "UPDATE likes SET deleted = 0, updated_at = ?2, updated_by = ?3
+                  WHERE target_kind = 'release' AND target_id = ?1",
+                params![to, keep_at, device],
+            )?;
+        }
+        None => {
+            let keep_at = now.max(from_at);
+            tx.execute(
+                "INSERT INTO likes(target_kind, target_id, updated_at, updated_by, deleted)
+                 VALUES ('release', ?1, ?2, ?3, 0)",
+                params![to, keep_at, device],
+            )?;
+        }
+    }
+    tx.execute(
+        "UPDATE likes SET deleted = 1, updated_at = ?2, updated_by = ?3
+          WHERE target_kind = 'release' AND target_id = ?1 AND deleted = 0",
+        params![from, now.max(from_at), device],
+    )?;
+    Ok(())
+}
+
 /// What points at the release `from` that goes into `to`: its ids in the
 /// services and its «Хочу скачать» items follow, its tracklist mark goes.
 fn carry_release_links(tx: &Connection, from: &str, to: &str) -> Result<()> {
@@ -775,6 +835,7 @@ impl Library {
             return Ok(0);
         }
         let device = self.device_id();
+        let now = self.tick();
         self.write(|tx| {
             let (f, t) = (from.to_string(), to.to_string());
             for (id, rid) in [(&f, from), (&t, to)] {
@@ -795,7 +856,7 @@ impl Library {
             }
             let mbid: Option<String> =
                 tx.query_row("SELECT mbid FROM release WHERE id = ?1", [&f], |r| r.get(0))?;
-            crate::selection::carry_release_choices_in(tx, &f, &t, false, now_ms(), device.as_str())?;
+            crate::selection::carry_release_choices_in(tx, &f, &t, false, now, device.as_str())?;
             tx.execute(
                 "UPDATE release SET
                         cover_ref = coalesce(cover_ref, (SELECT cover_ref FROM release WHERE id = ?1)),
@@ -812,13 +873,7 @@ impl Library {
                   WHERE release_id = ?1",
                 params![f, t],
             )?;
-            tx.execute(
-                "UPDATE likes SET target_id = ?2, updated_at = ?3
-                  WHERE target_kind = 'release' AND target_id = ?1
-                    AND NOT EXISTS (SELECT 1 FROM likes
-                                     WHERE target_kind = 'release' AND target_id = ?2)",
-                params![f, t, now_ms()],
-            )?;
+            carry_release_like_in(tx, &f, &t, device.as_str(), now)?;
             carry_release_links(tx, &f, &t)?;
             crate::streams::refresh_in_library_of_release(tx, &t)?;
             tx.execute("DELETE FROM release_artist WHERE release_id = ?1", [&f])?;
@@ -857,6 +912,7 @@ impl Library {
             return Ok(0);
         }
         let device = self.device_id();
+        let now = self.tick();
         self.write(|tx| {
             let (f, t) = (from.to_string(), to.to_string());
             if first_string(tx, "SELECT id FROM release WHERE id = ?1", [&f])?.is_none() {
@@ -873,20 +929,14 @@ impl Library {
                   WHERE id = ?2",
                 params![f, t],
             )?;
-            crate::selection::carry_release_choices_in(tx, &f, &t, true, now_ms(), device.as_str())?;
+            crate::selection::carry_release_choices_in(tx, &f, &t, true, now, device.as_str())?;
             let moved = tx.execute(
                 "UPDATE track SET release_id = ?2,
                         album_key = (SELECT title_key FROM release WHERE id = ?2)
                   WHERE release_id = ?1",
                 params![f, t],
             )?;
-            tx.execute(
-                "UPDATE likes SET target_id = ?2, updated_at = ?3
-                  WHERE target_kind = 'release' AND target_id = ?1
-                    AND NOT EXISTS (SELECT 1 FROM likes
-                                     WHERE target_kind = 'release' AND target_id = ?2)",
-                params![f, t, now_ms()],
-            )?;
+            carry_release_like_in(tx, &f, &t, device.as_str(), now)?;
             carry_release_links(tx, &f, &t)?;
             crate::streams::refresh_in_library_of_release(tx, &t)?;
             let artists: Vec<String> = {
@@ -1136,12 +1186,44 @@ impl Library {
         })
     }
 
+    /// Tracks of `ids` in one query, by id (a missing id has none).
+    pub fn tracks_by_ids(&self, ids: &[TrackId]) -> Result<std::collections::HashMap<TrackId, Track>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let list = serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".into());
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {TRACK_COLS} FROM track WHERE id IN (SELECT value FROM json_each(?1))"
+            ))?;
+            let rows = stmt.query_map([list], track_from_row)?;
+            Ok(rows.map(|r| r.map(|t| (t.id, t))).collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn get_release(&self, id: ReleaseId) -> Result<Option<Release>> {
         self.read(|c| release_by_id(c, id))
     }
 
     pub fn get_artist(&self, id: ArtistId) -> Result<Option<Artist>> {
         self.read(|c| artist_by_id(c, id))
+    }
+
+    /// Artists of `ids` in one query, by id (a missing id has none).
+    pub fn artists_by_ids(&self, ids: &[ArtistId]) -> Result<std::collections::HashMap<ArtistId, Artist>> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let list = serde_json::to_string(&ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .unwrap_or_else(|_| "[]".into());
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {ARTIST_COLS} FROM artist WHERE id IN (SELECT value FROM json_each(?1))"
+            ))?;
+            let rows = stmt.query_map([list], artist_from_row)?;
+            Ok(rows.map(|r| r.map(|a| (a.id, a))).collect::<rusqlite::Result<_>>()?)
+        })
     }
 
     /// Tracks sharing a MusicBrainz recording id (one per release it appears on).
@@ -1295,10 +1377,25 @@ impl Library {
         self.read(|c| {
             let mut stmt = c.prepare_cached(&format!(
                 "{TRACK_ROW_SELECT} WHERE t.release_id = ?1 {live}
-                  ORDER BY t.disc_no, t.track_no, t.seq"
+                  ORDER BY max(t.disc_no, 1), t.track_no = 0, t.track_no, t.seq"
             ))?;
             let rows = stmt.query_map([release.to_string()], track_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// Live releases that still have at least one live track with `track_no = 0`.
+    pub fn releases_with_unnumbered_tracks(&self) -> Result<Vec<ReleaseId>> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT DISTINCT r.id FROM release r
+                   JOIN track t ON t.release_id = r.id
+                  WHERE t.deleted_at IS NULL AND t.track_no = 0
+                  ORDER BY r.seq",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let ids: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+            ids.iter().map(|id| parse_id(id)).collect()
         })
     }
 
@@ -1314,7 +1411,7 @@ impl Library {
                 "{TRACK_ROW_SELECT}
                   WHERE t.id IN (SELECT track_id FROM track_artist WHERE artist_id = ?1)
                     AND t.deleted_at IS NULL AND t.in_library = 1
-                  ORDER BY t.album_key, t.disc_no, t.track_no, t.seq LIMIT ?2 OFFSET ?3"
+                  ORDER BY t.album_key, max(t.disc_no, 1), t.track_no = 0, t.track_no, t.seq LIMIT ?2 OFFSET ?3"
             ))?;
             let rows = stmt.query_map(params![artist.to_string(), limit, offset], track_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1361,8 +1458,15 @@ impl Library {
         };
         let where_ = match filter {
             TrackFilter::All => "WHERE t.deleted_at IS NULL AND t.in_library = 1",
-            TrackFilter::LocalOnly => "WHERE t.deleted_at IS NULL AND t.in_library = 1 AND t.has_local = 1",
-            TrackFilter::NoLocalFile => "WHERE t.deleted_at IS NULL AND t.in_library = 1 AND t.has_local = 0",
+            TrackFilter::LocalOnly => concat!(
+                "WHERE t.deleted_at IS NULL AND t.in_library = 1 AND (t.has_local = 1 OR ",
+                recording_local_expr!(),
+                ")"
+            ),
+            TrackFilter::NoLocalFile => concat!(
+                "WHERE t.deleted_at IS NULL AND t.in_library = 1 AND t.has_local = 0 AND NOT ",
+                recording_local_expr!()
+            ),
         };
         self.read(|c| {
             let mut stmt = c.prepare_cached(&format!(
@@ -1375,15 +1479,20 @@ impl Library {
 
     pub fn count_tracks(&self, filter: TrackFilter) -> Result<u32> {
         let where_ = match filter {
-            TrackFilter::All => "WHERE deleted_at IS NULL AND in_library = 1",
-            TrackFilter::LocalOnly => "WHERE deleted_at IS NULL AND in_library = 1 AND has_local = 1",
-            TrackFilter::NoLocalFile => {
-                "WHERE deleted_at IS NULL AND in_library = 1 AND has_local = 0"
-            }
+            TrackFilter::All => "WHERE t.deleted_at IS NULL AND t.in_library = 1",
+            TrackFilter::LocalOnly => concat!(
+                "WHERE t.deleted_at IS NULL AND t.in_library = 1 AND (t.has_local = 1 OR ",
+                recording_local_expr!(),
+                ")"
+            ),
+            TrackFilter::NoLocalFile => concat!(
+                "WHERE t.deleted_at IS NULL AND t.in_library = 1 AND t.has_local = 0 AND NOT ",
+                recording_local_expr!()
+            ),
         };
         self.read(|c| {
             Ok(
-                c.query_row(&format!("SELECT COUNT(*) FROM track {where_}"), [], |r| {
+                c.query_row(&format!("SELECT COUNT(*) FROM track t {where_}"), [], |r| {
                     r.get(0)
                 })?,
             )
@@ -1564,8 +1673,11 @@ macro_rules! release_row_cols {
                                               AND (o.title_key = u.title_key
                                                    OR (o.disc_no = u.disc_no AND o.track_no = u.track_no)))), 0) END,
                     r.added_at,
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.has_local = 1
-                                                    AND coalesce(t.active_quality, 0) > 295
+                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id
+                                                    AND ((t.has_local = 1 AND coalesce(t.active_quality, 0) > 295)
+                                                         OR ",
+            recording_local_expr!(),
+            ")
                                                     AND t.deleted_at IS NULL AND t.in_library = 1),
                     (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.deleted_at IS NULL AND t.in_library = 1),
                     ",
@@ -1579,8 +1691,11 @@ macro_rules! release_row_cols {
             " AND ",
             page_row!(),
             "),
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.in_library = 1 AND t.has_local = 1
-                        AND coalesce(t.active_quality, 0) > 295
+                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.in_library = 1
+                        AND ((t.has_local = 1 AND coalesce(t.active_quality, 0) > 295)
+                             OR ",
+            recording_local_expr!(),
+            ")
                         AND NOT ",
             excluded_expr!(),
             " AND ",

@@ -45,7 +45,7 @@ pub(crate) use fetch::{cached_lyrics, embed_text, fetch_track_lyrics, read_ttml,
 use fetch::{lookup_row, stored_lines};
 use fetch::{ask_source, next_asked, shown_as, show_key};
 #[cfg(test)]
-use fetch::{cached_lyrics_at, fetch_online, genius_artists, miss_holds};
+use fetch::{GENIUS_LOOKUP_TIMEOUT, cached_lyrics_at, fetch_online, genius_artists, lookup_timeout, miss_holds};
 
 pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Tracks whose lyrics stay in memory besides the ones in use. Every source's
@@ -300,7 +300,10 @@ pub(crate) struct TrackLyrics {
     texts: BTreeMap<LyricsSource, Text>,
     pending: HashSet<LyricsSource>,
     missing: HashSet<LyricsSource>,
-    /// A lookup failed for lack of network: rebuilt (and retried) next time.
+    failed_sources: HashSet<LyricsSource>,
+    paused_sources: HashSet<LyricsSource>,
+    /// A lookup failed (network, server error or pause): retried next time
+    /// when no usable text was found.
     pub(crate) failed: bool,
     pick: Option<LyricsSource>,
     embedding: bool,
@@ -505,9 +508,27 @@ impl TrackLyrics {
         self.texts.remove(&source);
         self.missing.remove(&source);
         self.pending.remove(&source);
+        self.failed_sources.remove(&source);
+        self.paused_sources.remove(&source);
         if self.pick == Some(source) {
             self.pick = None;
         }
+    }
+
+    /// Records a transport/server failure for `source` without persisting a miss.
+    pub(crate) fn mark_failed(&mut self, source: LyricsSource) {
+        self.pending.remove(&source);
+        self.paused_sources.remove(&source);
+        self.failed_sources.insert(source);
+        self.failed = true;
+    }
+
+    /// Records that `source` is sitting out on a rate-limit/refusal pause.
+    pub(crate) fn mark_paused(&mut self, source: LyricsSource) {
+        self.pending.remove(&source);
+        self.failed_sources.remove(&source);
+        self.paused_sources.insert(source);
+        self.failed = true;
     }
 
     /// Takes the aligner's verdict on a text.
@@ -579,12 +600,13 @@ impl TrackLyrics {
         })
     }
 
-    /// Only confirmed misses enable Better Lyrics; failures never count as
-    /// misses. Genius (plain texts) comes last, and only when no text with
-    /// timing that fits the recording is there or the shown one was moved
-    /// to fit ([`Self::genius_worth`]). When nothing is left to
-    /// ask, nothing stays pending (a source is never shown as searching
-    /// without a lookup on its way).
+    /// Better Lyrics runs whenever neither primary source found a text (a
+    /// primary failure or pause must not drop the fallback). Genius (plain
+    /// texts) comes last, and only when no text with timing that fits the
+    /// recording is there or the shown one was moved to fit
+    /// ([`Self::genius_worth`]). When nothing is left to ask, nothing stays
+    /// pending (a source is never shown as searching without a lookup on its
+    /// way).
     fn next_lookups(&mut self) -> Vec<LyricsSource> {
         let online = self.next_online();
         if !online.is_empty() {
@@ -602,7 +624,7 @@ impl TrackLyrics {
         if primary.iter().any(|s| self.pending.contains(s)) {
             return primary.into_iter().filter(|s| self.pending.contains(s)).collect();
         }
-        if !primary.iter().all(|s| self.missing.contains(s)) {
+        if primary.iter().any(|s| self.texts.contains_key(s)) {
             self.pending.remove(&LyricsSource::BetterLyrics);
         }
         if self.pending.contains(&LyricsSource::BetterLyrics) {
@@ -638,6 +660,10 @@ impl TrackLyrics {
                     v::LyricsAvail::Loading
                 } else if self.missing.contains(&s) {
                     v::LyricsAvail::Missing
+                } else if self.failed_sources.contains(&s) {
+                    v::LyricsAvail::Failed
+                } else if self.paused_sources.contains(&s) {
+                    v::LyricsAvail::Paused
                 } else {
                     return None;
                 };
@@ -780,11 +806,20 @@ impl TrackLyrics {
         !self.pending.is_empty() || self.embedding
     }
 
+    /// The cached entry can be reused without re-running lookups: no source
+    /// failed, lookups are still in flight, or a usable text is already
+    /// cached (explicit `SearchLyricsAgain` still retries all sources).
+    pub(crate) fn cache_usable(&self) -> bool {
+        !self.failed || !self.pending.is_empty() || self.chosen().is_some()
+    }
+
     /// Takes a lookup's answer. A miss leaves a text found earlier in
     /// place: a search asked again keeps what it had.
     fn found(&mut self, source: LyricsSource, text: Option<Text>) {
         if text.is_none() && self.texts.contains_key(&source) {
             self.pending.remove(&source);
+            self.failed_sources.remove(&source);
+            self.paused_sources.remove(&source);
         } else {
             self.insert(source, text);
         }
@@ -798,13 +833,19 @@ impl TrackLyrics {
         let online = [LyricsSource::LyricsPlus, LyricsSource::LrcRed, LyricsSource::BetterLyrics, LyricsSource::Lrclib];
         for source in online.into_iter().chain(self.genius.then_some(LyricsSource::Genius)) {
             self.missing.remove(&source);
+            self.failed_sources.remove(&source);
+            self.paused_sources.remove(&source);
             self.pending.insert(source);
         }
+        self.failed_sources.clear();
+        self.paused_sources.clear();
         self.failed = false;
     }
 
     fn insert(&mut self, source: LyricsSource, text: Option<Text>) {
         self.pending.remove(&source);
+        self.failed_sources.remove(&source);
+        self.paused_sources.remove(&source);
         // A songwriters line before the first sung one is not lyrics (the
         // user's own text stays as they wrote it).
         let text = match text {
@@ -912,7 +953,7 @@ impl Worker {
     /// loading placeholder only when no saved lyrics exist yet.
     pub(crate) fn publish_cached_lyrics_preview(&mut self, track: TrackId, path: Option<&Path>) {
         if let Some(tl) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track))
-            && (!tl.failed || !tl.pending.is_empty())
+            && tl.cache_usable()
         {
             let view = tl.view(track);
             self.publish(|s| s.lyrics = view);
@@ -943,7 +984,7 @@ impl Worker {
     ) {
         let offline = self.effective_offline();
         if let Some(tl) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track))
-            && (!tl.failed || !tl.pending.is_empty())
+            && tl.cache_usable()
         {
             // If file tags just arrived after a cached entry without file lyrics,
             // merge them into the cached entry.
@@ -1004,7 +1045,16 @@ impl Worker {
         }
         let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else { return };
         if tl.genius_wanted() && tl.pending.insert(LyricsSource::Genius) {
+            tl.failed_sources.remove(&LyricsSource::Genius);
+            tl.paused_sources.remove(&LyricsSource::Genius);
             self.start_lyrics_lookups(track);
+            if let Some(view) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).map(|tl| tl.view(track)) {
+                self.publish(|s| {
+                    if s.lyrics.track == Some(track) {
+                        s.lyrics = view;
+                    }
+                });
+            }
         }
     }
 
@@ -1122,8 +1172,7 @@ impl Worker {
             Err(e) => {
                 // Not a miss: asked again the next time the song is shown.
                 log::info!("lyrics lookup ({}): {e}", source.key());
-                tl.pending.remove(&source);
-                tl.failed = true;
+                tl.mark_failed(source);
             }
         }
         self.start_lyrics_lookups(track);
@@ -1150,6 +1199,10 @@ impl Worker {
         for tl in svc.lyrics_cache.values_mut() {
             tl.show = show;
             tl.genius = genius;
+            if !genius {
+                tl.failed_sources.remove(&LyricsSource::Genius);
+                tl.paused_sources.remove(&LyricsSource::Genius);
+            }
         }
         for (t, place) in places {
             if let Some(tl) = svc.lyrics_cache.get_mut(&t) {
@@ -1213,5 +1266,114 @@ impl Worker {
                 s.lyrics = view;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod fallback_cache_tests {
+    use super::*;
+
+    #[test]
+    fn lyricsplus_failure_still_allows_better_lyrics_fallback() {
+        let mut tl = TrackLyrics::default();
+        tl.pending.extend([
+            LyricsSource::LyricsPlus,
+            LyricsSource::LrcRed,
+            LyricsSource::BetterLyrics,
+            LyricsSource::Lrclib,
+        ]);
+        assert_eq!(tl.next_lookups(), [LyricsSource::LyricsPlus, LyricsSource::LrcRed]);
+
+        // LyricsPlus failed with 502 (removed from pending, not added to missing);
+        // lrc.red missed. BetterLyrics must still run as fallback.
+        tl.pending.remove(&LyricsSource::LyricsPlus);
+        tl.failed = true;
+        tl.found(LyricsSource::LrcRed, None);
+        assert_eq!(tl.next_lookups(), [LyricsSource::BetterLyrics]);
+
+        // Both primary sources failed (neither in missing nor in texts):
+        // BetterLyrics must still run.
+        let mut both_failed = TrackLyrics::default();
+        both_failed.pending.extend([LyricsSource::BetterLyrics, LyricsSource::Lrclib]);
+        both_failed.failed = true;
+        assert_eq!(both_failed.next_lookups(), [LyricsSource::BetterLyrics]);
+
+        // Primary source paused via Pauses: BetterLyrics still runs once
+        // the other primary settles without text.
+        let meta = Metadata::new(&nikgob_metadata::MetadataConfig::new("tests@example.invalid")).unwrap();
+        let now = std::time::Instant::now();
+        meta.lyrics_pauses.note(LyricsSource::LyricsPlus.key(), nikgob_metadata::Verdict::NeedsKey, now);
+        let mut paused = TrackLyrics::default();
+        paused.pending.extend([
+            LyricsSource::LyricsPlus,
+            LyricsSource::LrcRed,
+            LyricsSource::BetterLyrics,
+            LyricsSource::Lrclib,
+        ]);
+        assert_eq!(next_asked(&mut paused, &meta), [LyricsSource::LrcRed]);
+        paused.found(LyricsSource::LrcRed, None);
+        assert_eq!(next_asked(&mut paused, &meta), [LyricsSource::BetterLyrics]);
+
+        // When a primary source actually found lyrics, BetterLyrics is skipped.
+        let mut found_primary = TrackLyrics::default();
+        found_primary.pending.extend([LyricsSource::BetterLyrics, LyricsSource::Lrclib]);
+        found_primary.insert(
+            LyricsSource::LyricsPlus,
+            Text::from_lrc(Some("[00:01.00]found"), None),
+        );
+        found_primary.failed = true;
+        assert_eq!(found_primary.next_lookups(), [LyricsSource::Lrclib]);
+        assert!(!found_primary.pending.contains(&LyricsSource::BetterLyrics));
+    }
+
+    #[test]
+    fn partial_failure_with_usable_lyrics_stays_cached_until_search_again() {
+        // LyricsPlus failed (tl.failed = true), pending is empty, LRCLIB found text:
+        // cache entry stays usable instead of discarding and re-querying on every revisit.
+        let mut tl = TrackLyrics::default();
+        tl.failed = true;
+        tl.insert(LyricsSource::Lrclib, Text::from_lrc(Some("[00:01.00]hello"), None));
+        assert!(tl.pending.is_empty());
+        assert_eq!(tl.chosen(), Some(LyricsSource::Lrclib));
+        assert!(tl.cache_usable());
+
+        // Plain lyrics from Genius also keep the entry usable.
+        let mut plain = TrackLyrics::default();
+        plain.failed = true;
+        plain.insert(LyricsSource::Genius, Text::from_plain("plain lyrics"));
+        assert_eq!(plain.chosen(), Some(LyricsSource::Genius));
+        assert!(plain.cache_usable());
+
+        // Explicit search_again clears failed and re-queues online lookups.
+        tl.search_again();
+        assert!(!tl.failed);
+        assert!(tl.pending.contains(&LyricsSource::LyricsPlus));
+        assert!(tl.cache_usable());
+
+        // When a lookup failed and no usable lyrics were found, the cache entry
+        // is not reusable so the next visit retries.
+        let mut empty_failed = TrackLyrics::default();
+        empty_failed.failed = true;
+        assert!(empty_failed.chosen().is_none());
+        assert!(!empty_failed.cache_usable());
+
+        // Hidden recognized text (recognition disabled) is not usable either.
+        let mut hidden = TrackLyrics {
+            show: Shown { heard: false, ..Shown::default() },
+            failed: true,
+            ..Default::default()
+        };
+        hidden.insert(
+            LyricsSource::Recognized,
+            Text::from_lrc(Some("[00:01.00]heard"), None),
+        );
+        assert!(hidden.chosen().is_none());
+        assert!(!hidden.cache_usable());
+
+        // In-flight lookups are never discarded even when an earlier source failed.
+        let mut inflight = TrackLyrics::default();
+        inflight.failed = true;
+        inflight.pending.insert(LyricsSource::BetterLyrics);
+        assert!(inflight.cache_usable());
     }
 }

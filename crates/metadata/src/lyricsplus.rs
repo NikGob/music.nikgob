@@ -9,32 +9,83 @@
 //! know («Static», «None», …) is read by what the entries carry: syllable
 //! times as word timing, line times as line timing, else a plain text.
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use nikgob_core::lyrics::{LyricLine, LyricWord};
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
-use crate::http::{Service, base_url, build_url};
+use crate::http::{Service, base_url, build_url, ok_body, parse_json};
 use crate::{Http, MetadataError, Result};
+
+const DEFAULT_BASES: &[&str] = &[
+    "https://lyricsplus.prjktla.my.id/",
+    "https://lyricsplus.atomix.one/",
+    "https://lyricsplus-seven.vercel.app/",
+];
+/// Leave room for mirror failover inside the runtime's 20-second deadline.
+const HOST_TIMEOUT: Duration = Duration::from_secs(6);
+/// A failing host sits out while healthy mirrors answer instead.
+const HOST_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Clone, Debug)]
 pub struct LyricsPlus {
     http: Http,
-    base: Url,
+    bases: Vec<Url>,
+    cooldowns: Arc<Mutex<HashMap<usize, Instant>>>,
 }
 
 impl LyricsPlus {
     pub fn new(http: Http) -> Self {
-        Self::with_base_url(http, "https://lyricsplus.prjktla.my.id/").expect("valid base URL")
+        Self::with_base_urls(http, DEFAULT_BASES).expect("valid base URLs")
     }
 
     pub fn with_base_url(http: Http, base: &str) -> Result<Self> {
+        Self::with_base_urls(http, &[base])
+    }
+
+    pub fn with_base_urls(http: Http, bases: &[&str]) -> Result<Self> {
+        if bases.is_empty() {
+            return Err(MetadataError::InvalidArgument(
+                "at least one base URL is required".into(),
+            ));
+        }
+        let bases = bases
+            .iter()
+            .copied()
+            .map(base_url)
+            .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             http,
-            base: base_url(base)?,
+            bases,
+            cooldowns: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    fn candidate_indices(&self, now: Instant) -> Vec<usize> {
+        let mut map = self.cooldowns.lock().unwrap_or_else(PoisonError::into_inner);
+        map.retain(|_, until| *until > now);
+        let ready: Vec<usize> = (0..self.bases.len())
+            .filter(|i| !map.contains_key(i))
+            .collect();
+        if ready.is_empty() {
+            (0..self.bases.len()).collect()
+        } else {
+            ready
+        }
+    }
+
+    fn mark_host_down(&self, idx: usize, now: Instant) {
+        let mut map = self.cooldowns.lock().unwrap_or_else(PoisonError::into_inner);
+        map.insert(idx, now + HOST_COOLDOWN);
+    }
+
+    fn clear_host_down(&self, idx: usize) {
+        let mut map = self.cooldowns.lock().unwrap_or_else(PoisonError::into_inner);
+        map.remove(&idx);
     }
 
     /// The lines alone (see [`Self::find_text`]).
@@ -48,8 +99,28 @@ impl LyricsPlus {
         Ok(self.find_text(artist, title, album, duration).await?.map(|t| t.lines))
     }
 
+    async fn get(&self, base: &Url, params: &[(&str, &str)]) -> Result<Option<LyricsPlusText>> {
+        let url = build_url(base, "v2/lyrics/get", params)?;
+        let request = self.http.client().get(url).timeout(HOST_TIMEOUT);
+        let payload = async {
+            let response = self.http.send(Service::LyricsPlus, request).await?;
+            parse_json::<Payload>(&ok_body(response).await?)
+        }
+        .await;
+        match payload {
+            Ok(payload) => Ok(Some(payload.text()?).filter(|t| !t.lines.is_empty() || t.plain.is_some())),
+            Err(MetadataError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// The text for `artist` (sent as given: «A, B» finds what «A» may
     /// not) and `title`; `None` when LyricsPlus has none.
+    ///
+    /// When the main address cannot answer (network error or 5xx status),
+    /// remaining mirrors are tried in order. That primary failure is logged
+    /// and stays the answer when no mirror has a text, so it is not cached
+    /// as a miss.
     pub async fn find_text(
         &self,
         artist: &str,
@@ -70,17 +141,83 @@ impl LyricsPlus {
         if let Some(seconds) = seconds.as_deref() {
             params.push(("duration", seconds));
         }
-        let url = build_url(&self.base, "v2/lyrics/get", &params)?;
-        match self
-            .http
-            .get_json::<Payload>(Service::LyricsPlus, url)
-            .await
-        {
-            Ok(payload) => Ok(Some(payload.text()?).filter(|t| !t.lines.is_empty() || t.plain.is_some())),
-            Err(MetadataError::NotFound) => Ok(None),
-            Err(e) => Err(e),
+        let now = Instant::now();
+        let order = self.candidate_indices(now);
+        let mut primary_err: Option<MetadataError> = None;
+        for (pos, &idx) in order.iter().enumerate() {
+            let base = &self.bases[idx];
+            match self.get(base, &params).await {
+                Ok(Some(text)) => {
+                    self.clear_host_down(idx);
+                    return Ok(Some(text));
+                }
+                Ok(None) => {
+                    self.clear_host_down(idx);
+                    if primary_err.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Err(e) if is_failover_error(&e) => {
+                    self.mark_host_down(idx, Instant::now());
+                    if let Some(&next_idx) = order.get(pos + 1) {
+                        let next = &self.bases[next_idx];
+                        log::info!(
+                            "lyricsplus: «{artist} — {title}»: {e}; asking mirror {}",
+                            next.host_str().unwrap_or(next.as_str())
+                        );
+                    }
+                    record_failover_err(&mut primary_err, e);
+                }
+                Err(e) => {
+                    if primary_err.is_none() {
+                        return Err(e);
+                    }
+                    if let Some(&next_idx) = order.get(pos + 1) {
+                        let next = &self.bases[next_idx];
+                        log::info!(
+                            "lyricsplus: «{artist} — {title}»: mirror error {e}; asking mirror {}",
+                            next.host_str().unwrap_or(next.as_str())
+                        );
+                    }
+                }
+            }
         }
+        Err(primary_err.unwrap_or_else(|| {
+            MetadataError::InvalidArgument("at least one base URL is required".into())
+        }))
     }
+}
+
+/// Prefer a server refusal (`5xx` status or TLS cert error) over a generic
+/// transport failure so `Pauses` can back off when mirrors are all returning
+/// 502/503 while the primary fails to connect.
+fn record_failover_err(slot: &mut Option<MetadataError>, err: MetadataError) {
+    let upgrade = match (&*slot, &err) {
+        (None, _) => true,
+        (
+            Some(MetadataError::Network(prev)),
+            MetadataError::Status { status: 500..=599, .. },
+        ) if !crate::http::is_tls_cert_message(prev) => true,
+        (
+            Some(MetadataError::Network(prev)),
+            MetadataError::Network(next),
+        ) if !crate::http::is_tls_cert_message(prev) && crate::http::is_tls_cert_message(next) => true,
+        _ => false,
+    };
+    if upgrade {
+        *slot = Some(err);
+    }
+}
+
+fn is_failover_error(err: &MetadataError) -> bool {
+    matches!(
+        err,
+        MetadataError::Network(_)
+            | MetadataError::Status {
+                status: 500..=599,
+                ..
+            }
+    )
 }
 
 /// One LyricsPlus answer.
@@ -452,5 +589,192 @@ mod tests {
         assert!(line.words.is_empty() && line.background && !line.duet);
         assert_eq!(line.end, Some(Duration::from_millis(2200)));
         assert_eq!(line.translation.as_deref(), Some("О"));
+    }
+
+    fn test_http() -> Http {
+        Http::new(&crate::MetadataConfig::new("tests@example.invalid"))
+            .unwrap()
+            .with_rate_limits(crate::RateLimits::unlimited())
+            .with_retry_policy(crate::RetryPolicy {
+                max_attempts: 1,
+                base_delay: Duration::from_millis(1),
+                max_delay: Duration::from_millis(1),
+            })
+    }
+
+    #[test]
+    fn with_base_urls_rejects_empty_list() {
+        assert!(matches!(
+            LyricsPlus::with_base_urls(test_http(), &[]),
+            Err(MetadataError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mirrors_fail_over_on_502_and_network_errors_but_not_404_or_429() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let ok_body = serde_json::json!({
+            "type": "Line",
+            "lyrics": [{"time": 1000, "duration": 500, "text": "Hi"}]
+        });
+
+        for status in [502u16, 503, 404, 429] {
+            let primary = MockServer::start().await;
+            let mirror = MockServer::start().await;
+            Mock::given(path("/v2/lyrics/get"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&primary)
+                .await;
+            Mock::given(path("/v2/lyrics/get"))
+                .and(query_param("artist", "Artist"))
+                .and(query_param("title", "Song"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(ok_body.clone()))
+                .expect(if status >= 500 { 1 } else { 0 })
+                .mount(&mirror)
+                .await;
+            let client =
+                LyricsPlus::with_base_urls(test_http(), &[&primary.uri(), &mirror.uri()]).unwrap();
+            let res = client.find("Artist", "Song", None, None).await;
+            match status {
+                404 => assert!(res.unwrap().is_none()),
+                429 => assert!(matches!(res, Err(MetadataError::RateLimited(_)))),
+                _ => assert_eq!(res.unwrap().unwrap()[0].text, "Hi"),
+            }
+        }
+
+        // Failover through multiple mirrors when first mirror also returns 502.
+        let primary = MockServer::start().await;
+        let mirror1 = MockServer::start().await;
+        let mirror2 = MockServer::start().await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&primary)
+            .await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&mirror1)
+            .await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body.clone()))
+            .expect(1)
+            .mount(&mirror2)
+            .await;
+        let client = LyricsPlus::with_base_urls(
+            test_http(),
+            &[&primary.uri(), &mirror1.uri(), &mirror2.uri()],
+        )
+        .unwrap();
+        assert_eq!(
+            client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text,
+            "Hi"
+        );
+
+        // Transport failure on primary fails over to mirror.
+        let mirror = MockServer::start().await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body))
+            .expect(1)
+            .mount(&mirror)
+            .await;
+        let client =
+            LyricsPlus::with_base_urls(test_http(), &["http://127.0.0.1:9/", &mirror.uri()])
+                .unwrap();
+        assert_eq!(
+            client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text,
+            "Hi"
+        );
+    }
+
+    #[tokio::test]
+    async fn keeps_primary_failure_when_mirrors_fail_or_have_nothing() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for mirror_status in [404u16, 502] {
+            let primary = MockServer::start().await;
+            let mirror = MockServer::start().await;
+            Mock::given(path("/v2/lyrics/get"))
+                .respond_with(ResponseTemplate::new(502))
+                .expect(1)
+                .mount(&primary)
+                .await;
+            Mock::given(path("/v2/lyrics/get"))
+                .respond_with(ResponseTemplate::new(mirror_status))
+                .expect(1)
+                .mount(&mirror)
+                .await;
+            let client =
+                LyricsPlus::with_base_urls(test_http(), &[&primary.uri(), &mirror.uri()]).unwrap();
+            let res = client.find("Artist", "Song", None, None).await;
+            assert!(
+                matches!(res, Err(MetadataError::Status { status: 502, .. })),
+                "mirror {mirror_status}: {res:?}"
+            );
+        }
+
+        let mirror = MockServer::start().await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&mirror)
+            .await;
+        let client =
+            LyricsPlus::with_base_urls(test_http(), &["http://127.0.0.1:9/", &mirror.uri()])
+                .unwrap();
+        assert!(matches!(
+            client.find("Artist", "Song", None, None).await,
+            Err(MetadataError::Network(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn mirror_502_beats_primary_network_error_and_broken_host_cools_down() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Primary network error + mirror 502 must surface HTTP 502 so Pauses
+        // records a refusal instead of Verdict::Unknown.
+        let bad_mirror = MockServer::start().await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&bad_mirror)
+            .await;
+        let client =
+            LyricsPlus::with_base_urls(test_http(), &["http://127.0.0.1:9/", &bad_mirror.uri()])
+                .unwrap();
+        let err = client.find("Artist", "Song", None, None).await;
+        assert!(
+            matches!(err, Err(MetadataError::Status { status: 502, .. })),
+            "expected mirror 502 to surface, got {err:?}"
+        );
+        assert_eq!(crate::pause::Verdict::of(&err), crate::pause::Verdict::Refused);
+
+        // Once primary fails with 502 and mirror succeeds, the next call skips
+        // the cooled-down primary and hits the healthy mirror directly.
+        let primary = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        let ok_body = serde_json::json!({
+            "type": "Line",
+            "lyrics": [{"time": 1000, "duration": 500, "text": "Hi"}]
+        });
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(502))
+            .expect(1)
+            .mount(&primary)
+            .await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body))
+            .expect(2)
+            .mount(&mirror)
+            .await;
+        let client =
+            LyricsPlus::with_base_urls(test_http(), &[&primary.uri(), &mirror.uri()]).unwrap();
+        assert_eq!(client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text, "Hi");
+        assert_eq!(client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text, "Hi");
     }
 }

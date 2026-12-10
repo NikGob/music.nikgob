@@ -19,7 +19,7 @@ use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 
@@ -123,8 +123,47 @@ pub fn decode_file_windows(
     opened.windows(plan, sink)
 }
 
-/// [`decode_file_windows`] for encoded bytes in memory (a stream's audio,
-/// a preview's head).
+/// A truncated leading prefix of an encoded stream in memory.
+///
+/// Reporting `is_seekable() == false` and `byte_len() == None` prevents
+/// demuxers from discarding containers whose declared size exceeds the
+/// buffered prefix (such as WebM/Matroska's root `Segment`) or seeking to
+/// trailing tables (`Cues`, `moov` at EOF) past the cut.
+struct PrefixSource(std::io::Cursor<Vec<u8>>);
+
+impl PrefixSource {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self(std::io::Cursor::new(bytes))
+    }
+}
+
+impl std::io::Read for PrefixSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Seek for PrefixSource {
+    fn seek(&mut self, _pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "prefix source is not seekable",
+        ))
+    }
+}
+
+impl MediaSource for PrefixSource {
+    fn is_seekable(&self) -> bool {
+        false
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        None
+    }
+}
+
+/// [`decode_file_windows`] for complete encoded bytes in memory (a stream's
+/// full audio).
 pub fn decode_bytes_windows(
     bytes: Vec<u8>,
     ext: &str,
@@ -132,8 +171,34 @@ pub fn decode_bytes_windows(
     plan: &mut dyn FnMut(Option<f64>) -> Vec<Span>,
     sink: &mut dyn FnMut(Feed<'_>) -> Take,
 ) -> Result<PcmSpec> {
+    decode_media_windows(Box::new(std::io::Cursor::new(bytes)), ext, name, plan, sink)
+}
+
+/// [`decode_file_windows`] for a truncated leading prefix of an encoded stream
+/// in memory (such as a preview capped at a byte limit).
+///
+/// Opens the buffer as an unseekable, unknown-length source so containers
+/// whose declared size exceeds the prefix (such as WebM/Matroska) demux
+/// sequentially until the buffered frames end.
+pub fn decode_prefix_windows(
+    bytes: Vec<u8>,
+    ext: &str,
+    name: &str,
+    plan: &mut dyn FnMut(Option<f64>) -> Vec<Span>,
+    sink: &mut dyn FnMut(Feed<'_>) -> Take,
+) -> Result<PcmSpec> {
+    decode_media_windows(Box::new(PrefixSource::new(bytes)), ext, name, plan, sink)
+}
+
+fn decode_media_windows(
+    media: Box<dyn MediaSource>,
+    ext: &str,
+    name: &str,
+    plan: &mut dyn FnMut(Option<f64>) -> Vec<Span>,
+    sink: &mut dyn FnMut(Feed<'_>) -> Take,
+) -> Result<PcmSpec> {
     let ext = ext.trim_start_matches('.');
-    let mut opened = Opened::new(Box::new(std::io::Cursor::new(bytes)), (!ext.is_empty()).then_some(ext), Path::new(name))?;
+    let mut opened = Opened::new(media, (!ext.is_empty()).then_some(ext), Path::new(name))?;
     opened.windows(plan, sink)
 }
 
@@ -156,7 +221,7 @@ pub fn decode_bytes(
 }
 
 fn decode_source(
-    media: Box<dyn symphonia::core::io::MediaSource>,
+    media: Box<dyn MediaSource>,
     ext: Option<&str>,
     path: &Path,
     sink: &mut dyn FnMut(&[f32], PcmSpec) -> ControlFlow<()>,
@@ -183,6 +248,7 @@ struct Opened<'p> {
     dec: Dec,
     rate: u32,
     channels: usize,
+    seekable: bool,
     /// The track's length in seconds, when the container says.
     duration: Option<f64>,
     time_base: Option<symphonia::core::units::TimeBase>,
@@ -196,8 +262,9 @@ struct Opened<'p> {
 const SEEK_LEAD: f64 = 0.2;
 
 impl<'p> Opened<'p> {
-    fn new(media: Box<dyn symphonia::core::io::MediaSource>, ext: Option<&str>, path: &'p Path) -> Result<Self> {
+    fn new(media: Box<dyn MediaSource>, ext: Option<&str>, path: &'p Path) -> Result<Self> {
         let bad = |m: String| ImportError::decode(path, m);
+        let seekable = media.is_seekable();
         let mss = MediaSourceStream::new(media, Default::default());
         let mut hint = Hint::new();
         if let Some(ext) = ext {
@@ -235,7 +302,7 @@ impl<'p> Opened<'p> {
         }
         .or_else(|| num_frames.filter(|_| rate > 0).map(|n| n as f64 / f64::from(rate)))
         .filter(|d| d.is_finite() && *d > 0.0);
-        Ok(Self { path, format, track_id, dec, rate, channels, duration, time_base, pos: 0, bad_packets: 0 })
+        Ok(Self { path, format, track_id, dec, rate, channels, seekable, duration, time_base, pos: 0, bad_packets: 0 })
     }
 
     fn spec(&self) -> PcmSpec {
@@ -367,7 +434,7 @@ impl<'p> Opened<'p> {
             if self.duration.is_some_and(|d| span.start >= d) {
                 break;
             }
-            if self.rate > 0 {
+            if self.seekable && self.rate > 0 {
                 let here = self.pos as f64 / f64::from(self.rate);
                 if span.start - SEEK_LEAD > here + 1.0 && self.seek(span.start - SEEK_LEAD) {
                     carry = None;
@@ -574,5 +641,150 @@ mod tests {
         decode_file_windows(&wav, &mut plan, &mut sink).unwrap();
         assert!(counts[0] > 0 && counts[0] < 80_000);
         assert_eq!(counts[1], 8_000);
+    }
+
+    #[test]
+    fn prefix_source_is_unseekable_with_unknown_length() {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let mut src = PrefixSource::new(vec![10, 20, 30, 40]);
+        assert!(!src.is_seekable());
+        assert_eq!(src.byte_len(), None);
+        assert!(src.seek(SeekFrom::Start(0)).is_err());
+        let mut out = Vec::new();
+        src.read_to_end(&mut out).unwrap();
+        assert_eq!(out, [10, 20, 30, 40]);
+    }
+
+    /// A truncated WebM/Opus stream whose root `Segment` size exceeds the
+    /// buffered prefix fails when opened through a seekable `Cursor`
+    /// (`mkv: missing segment element`), and decodes cleanly through
+    /// [`decode_prefix_windows`], stopping on `UnexpectedEof` mid-window.
+    #[test]
+    fn truncated_webm_decodes_via_prefix_source() {
+        let webm_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../audio/tests/fixtures/tone.webm");
+        let full = std::fs::read(&webm_path).unwrap();
+        // Cut mid-cluster (~0.68 s of the 1.0 s fixture) while the EBML
+        // Segment header still declares the full 12 541-byte payload.
+        let prefix = full[..8_192].to_vec();
+
+        let err = decode_bytes_windows(
+            prefix.clone(),
+            "webm",
+            "tone-prefix",
+            &mut |_| vec![Span { start: 0.0, len: 5.0 }],
+            &mut |_| Take::More,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("missing segment element"),
+            "expected missing segment element from seekable Cursor, got: {err}"
+        );
+
+        // Decode from the start with a window extending well past EOF.
+        let mut from_start = Vec::new();
+        let spec = decode_prefix_windows(
+            prefix.clone(),
+            "webm",
+            "tone-prefix",
+            &mut |_| vec![Span { start: 0.0, len: 5.0 }],
+            &mut |feed| {
+                if let Feed::Audio { pcm, .. } = feed {
+                    from_start.extend_from_slice(pcm);
+                }
+                Take::More
+            },
+        )
+        .unwrap();
+        assert_eq!(spec, PcmSpec { sample_rate: 48_000, channels: 2 });
+        let frames_from_start = from_start.len() / spec.channels;
+        assert!(
+            frames_from_start > 24_000 && frames_from_start < 48_000,
+            "expected partial audio frames (0.5..1.0 s), got {frames_from_start}"
+        );
+        assert!(from_start.iter().all(|s| s.is_finite()));
+        assert!(from_start.iter().any(|s| s.abs() > 0.05));
+
+        // Decode starting past the first cluster so packets must be skipped
+        // sequentially, then compare the overlapping slice against the full file.
+        let mut skipped = 0usize;
+        let mut from_offset = Vec::new();
+        let spec = decode_prefix_windows(
+            prefix,
+            "webm",
+            "tone-prefix",
+            &mut |_| vec![Span { start: 0.2, len: 5.0 }],
+            &mut |feed| {
+                match feed {
+                    Feed::Skipped => skipped += 1,
+                    Feed::Audio { pcm, .. } => from_offset.extend_from_slice(pcm),
+                }
+                Take::More
+            },
+        )
+        .unwrap();
+        assert_eq!(spec, PcmSpec { sample_rate: 48_000, channels: 2 });
+        assert!(skipped > 0, "expected leading packets to be skipped sequentially");
+        let frames_from_offset = from_offset.len() / spec.channels;
+        assert!(
+            frames_from_offset > 14_000 && frames_from_offset < 38_400,
+            "expected partial audio after 0.2 s, got {frames_from_offset}"
+        );
+
+        let mut reference = Vec::new();
+        decode_bytes_windows(
+            full,
+            "webm",
+            "tone-full",
+            &mut |_| vec![Span { start: 0.2, len: 0.3 }],
+            &mut |feed| {
+                if let Feed::Audio { pcm, .. } = feed {
+                    reference.extend_from_slice(pcm);
+                }
+                Take::More
+            },
+        )
+        .unwrap();
+        assert_eq!(reference.len(), (0.3 * 48_000.0) as usize * 2);
+        assert_eq!(&from_offset[..reference.len()], reference.as_slice());
+    }
+
+    /// A truncated prefix whose requested window starts well past 1 s skips
+    /// packets sequentially without seeking and returns the decoded frames
+    /// cleanly when `UnexpectedEof` arrives mid-window.
+    #[test]
+    fn truncated_wav_skips_without_seeking_and_stops_cleanly_at_eof() {
+        let dir = tempfile::tempdir().unwrap();
+        let (rate, full_secs, keep_secs) = (8_000u32, 60.0f64, 25.0f64);
+        let wav = dir.path().join("ramp.wav");
+        write_wav(&wav, &ramp(rate, full_secs, 1), rate, 1);
+        let full = std::fs::read(&wav).unwrap();
+        let header = full.len() - (full_secs as usize * rate as usize * 2);
+        let prefix = full[..header + (keep_secs as usize * rate as usize * 2)].to_vec();
+
+        let mut skipped = 0usize;
+        let mut got = Vec::new();
+        let spec = decode_prefix_windows(
+            prefix,
+            "wav",
+            "ramp-prefix",
+            &mut |_| vec![Span { start: 15.0, len: 30.0 }],
+            &mut |feed| {
+                match feed {
+                    Feed::Skipped => skipped += 1,
+                    Feed::Audio { pcm, .. } => got.extend_from_slice(pcm),
+                }
+                Take::More
+            },
+        )
+        .unwrap();
+        assert_eq!(spec, PcmSpec { sample_rate: rate, channels: 1 });
+        assert!(skipped > 0, "expected leading 15 s to be skipped without seeking");
+        let got_secs = got.len() as f64 / f64::from(rate);
+        assert!((got_secs - 10.0).abs() < 0.1, "expected ~10 s before EOF, got {got_secs}");
+        let start_at = time_of(got[0], full_secs);
+        let end_at = time_of(*got.last().unwrap(), full_secs);
+        assert!((start_at - 15.0).abs() < 0.05, "started at {start_at}");
+        assert!((end_at - 25.0).abs() < 0.05, "ended at {end_at}");
     }
 }

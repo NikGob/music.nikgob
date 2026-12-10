@@ -791,13 +791,14 @@ fn queue_list(
     // The radio is looking for the next tracks (said where they will
     // appear), or the queue ends and autoplay follows: one part, moved
     // with the rows.
-    if extending || q.radio.is_none() {
+    let show_autoplay = q.radio.is_none() && state.player.repeat == nikgob_view::Repeat::Off;
+    if extending || show_autoplay {
         let rel = ui.cursor().top() - after;
         lm.place(ui, 48.0, TAIL, rel, q.next.len() + 1, true, false, |ui| {
             if extending {
                 extending_row(ui);
             }
-            if q.radio.is_none() {
+            if show_autoplay {
                 autoplay_block(ui, state, chrome, out);
             }
         });
@@ -1455,7 +1456,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -1501,7 +1502,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,

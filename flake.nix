@@ -75,7 +75,6 @@
           # One per git repository: the egui and winit forks, fastframe.
           outputHashes = {
             "ecolor-0.36.1" = "sha256-jF+5LjNkGAvdlwstYPVMIj0KKnnxHqpbcjC2ZgsUmoo=";
-            "dpi-0.1.1" = "sha256-5ioLeQqbyXFgbsE3Iik/FgtHYSIFv+35hGjP8UMQl9k=";
             "fastframe-audio-0.4.1" = "sha256-2X9gzgirQc3AwsszGQqkUbggGKEE41uW9EEChegM8VM=";
           };
         };

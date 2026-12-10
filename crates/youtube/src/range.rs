@@ -26,10 +26,12 @@
 //! stores alive are counted ([`buffers`]) for the app's memory line.
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::Duration;
 
 use nikgob_core::streaming::{
@@ -40,6 +42,10 @@ use tokio::sync::Notify;
 
 /// Size of the first request (fast start).
 pub(crate) const FIRST_REQUEST: u64 = 256 * 1024;
+/// Size of the second request: together with [`FIRST_REQUEST`] this covers
+/// exactly 1 MiB (`PREVIEW_BYTES`), preventing preview reads from triggering
+/// an 8 MiB range request before the stream is dropped.
+const SECOND_REQUEST: u64 = 768 * 1024;
 /// Upper bound of every later request.
 pub(crate) const MAX_REQUEST: u64 = 8 * 1024 * 1024;
 /// A read this far beyond the running request's download point restarts
@@ -430,6 +436,7 @@ impl Shared {
 pub(crate) struct HttpStream {
     shared: Arc<Shared>,
     pos: u64,
+    max_bytes: Option<u64>,
     start: Mutex<Option<StartFn>>,
 }
 
@@ -446,6 +453,17 @@ impl HttpStream {
         Self::with_memory_max(runtime, http, resolve, on_complete, MEMORY_MAX)
     }
 
+    /// [Self::new] capping range fetches and reads to at most `max_bytes`.
+    pub(crate) fn with_max_bytes(
+        runtime: Handle,
+        http: reqwest::Client,
+        resolve: ResolveFn,
+        on_complete: Option<CompleteFn>,
+        max_bytes: Option<u64>,
+    ) -> Self {
+        Self::with_limits(runtime, http, resolve, on_complete, MEMORY_MAX, max_bytes)
+    }
+
     /// [Self::new] keeping a resource longer than memory_max in a
     /// temporary file.
     pub(crate) fn with_memory_max(
@@ -454,6 +472,17 @@ impl HttpStream {
         resolve: ResolveFn,
         on_complete: Option<CompleteFn>,
         memory_max: u64,
+    ) -> Self {
+        Self::with_limits(runtime, http, resolve, on_complete, memory_max, None)
+    }
+
+    fn with_limits(
+        runtime: Handle,
+        http: reqwest::Client,
+        resolve: ResolveFn,
+        on_complete: Option<CompleteFn>,
+        memory_max: u64,
+        max_bytes: Option<u64>,
     ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -471,8 +500,9 @@ impl HttpStream {
         Self {
             shared,
             pos: 0,
+            max_bytes,
             start: Mutex::new(Some(Box::new(move |shared: Arc<Shared>| {
-                runtime.spawn(download(shared, http, resolve, on_complete, memory_max));
+                runtime.spawn(download(shared, http, resolve, on_complete, memory_max, max_bytes));
             }))),
         }
     }
@@ -507,6 +537,9 @@ impl HttpStream {
     fn info_now(&self) -> Option<Resolved> {
         self.shared.lock().resolved.clone()
     }
+    fn effective_len(&self, resolved_len: u64) -> u64 {
+        self.max_bytes.map_or(resolved_len, |cap| resolved_len.min(cap))
+    }
 }
 
 fn wait<'a>(shared: &'a Shared, st: MutexGuard<'a, State>) -> io::Result<MutexGuard<'a, State>> {
@@ -528,7 +561,7 @@ fn wait<'a>(shared: &'a Shared, st: MutexGuard<'a, State>) -> io::Result<MutexGu
 
 impl Read for HttpStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let len = self.info()?.len;
+        let len = self.effective_len(self.info()?.len);
         if buf.is_empty() || self.pos >= len {
             return Ok(0);
         }
@@ -539,6 +572,7 @@ impl Read for HttpStream {
         }
         loop {
             if let Some(end) = st.have.run_end(self.pos) {
+                let end = end.min(len);
                 let n = buf
                     .len()
                     .min(usize::try_from(end - self.pos).unwrap_or(usize::MAX));
@@ -560,17 +594,29 @@ impl Seek for HttpStream {
         let target = match pos {
             SeekFrom::Start(p) => Some(p),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-            SeekFrom::End(d) => self.info()?.len.checked_add_signed(d),
+            SeekFrom::End(d) => self.effective_len(self.info()?.len).checked_add_signed(d),
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before byte 0"))?;
         self.pos = target;
+        let notify = {
+            let mut st = self.shared.lock();
+            if st.want != target {
+                st.want = target;
+                st.have.run_end(target).is_none()
+            } else {
+                false
+            }
+        };
+        if notify {
+            self.shared.moved.notify_one();
+        }
         Ok(target)
     }
 }
 
 impl AudioStream for HttpStream {
     fn byte_len(&self) -> Option<u64> {
-        self.info_now().map(|r| r.len)
+        self.info_now().map(|r| self.effective_len(r.len))
     }
 
     /// The engine asks this before the first read, so this is what starts
@@ -630,17 +676,70 @@ enum Fail {
     Fatal(StreamError),
 }
 
+/// Awaits `fut`, returning `Err(stop)` immediately if `shared.moved` signals
+/// a state matching `cancel`. Preserves `fut` across spurious notifications
+/// and drops it immediately upon cancellation.
+async fn until_stop<F, T, C>(shared: &Shared, fut: F, mut cancel: C) -> Result<T, Stop>
+where
+    F: Future<Output = T>,
+    C: FnMut(&State) -> Option<Stop>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let mut moved = std::pin::pin!(shared.moved.notified());
+    std::future::poll_fn(|cx| {
+        moved.as_mut().enable();
+        if let Some(stop) = cancel(&shared.lock()) {
+            return Poll::Ready(Err(stop));
+        }
+        if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+            return Poll::Ready(Ok(out));
+        }
+        loop {
+            match moved.as_mut().poll(cx) {
+                Poll::Ready(()) => {
+                    moved.set(shared.moved.notified());
+                    moved.as_mut().enable();
+                    if let Some(stop) = cancel(&shared.lock()) {
+                        return Poll::Ready(Err(stop));
+                    }
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    })
+    .await
+}
+
+fn closed_only(st: &State) -> Option<Stop> {
+    st.closed.then_some(Stop::Closed)
+}
+
+fn stop_for(st: &State, at: u64, limit: u64) -> Option<Stop> {
+    if st.closed {
+        Some(Stop::Closed)
+    } else if st.want < limit
+        && st.have.run_end(st.want).is_none()
+        && !(at..at + SEEK_RESTART).contains(&st.want)
+    {
+        Some(Stop::Moved)
+    } else {
+        None
+    }
+}
+
 async fn download(
     shared: Arc<Shared>,
     http: reqwest::Client,
     resolve: ResolveFn,
     mut on_complete: Option<CompleteFn>,
     memory_max: u64,
+    max_bytes: Option<u64>,
 ) {
     let started = std::time::Instant::now();
-    let mut resolved = match resolve(None).await {
-        Ok(r) => r,
-        Err(e) => return fail(&shared, "cannot resolve the stream", e),
+    let mut resolved = match until_stop(&shared, resolve(None), closed_only).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return fail(&shared, "cannot resolve the stream", e),
+        Err(Stop::Closed | Stop::Moved | Stop::Done) => return,
     };
     log::debug!(
         "youtube: stream resolved in {} ms (itag {}, {} bytes)",
@@ -655,7 +754,8 @@ async fn download(
             StreamError::Parse(format!("stream length {} out of range", resolved.len)),
         );
     }
-    let store = match Store::new(resolved.len, memory_max) {
+    let limit = max_bytes.map_or(resolved.len, |cap| resolved.len.min(cap));
+    let store = match Store::new(limit, memory_max) {
         Ok(s) => s,
         Err(e) => {
             return fail(
@@ -667,12 +767,15 @@ async fn download(
     };
     {
         let mut st = shared.lock();
+        if st.closed {
+            return;
+        }
         st.store = store;
         st.resolved = Some(resolved.clone());
     }
     shared.arrived.notify_all();
 
-    let (mut attempts, mut resolves, mut first) = (0u32, 0u32, true);
+    let (mut attempts, mut resolves, mut stage) = (0u32, 0u32, 0u8);
     loop {
         // Arm the notification before looking, so a move in between is seen.
         let moved = shared.moved.notified();
@@ -682,13 +785,14 @@ async fn download(
                 return;
             }
             st.have
-                .gap_from(st.want, resolved.len)
-                .or_else(|| st.have.gap_from(0, resolved.len))
+                .gap_from(st.want.min(limit), limit)
+                .or_else(|| st.have.gap_from(0, limit))
         };
         let Some(gap) = next else {
-            // Everything is here: kept for next time, then nothing to do
-            // but wait for the drop.
-            if let Some(done) = on_complete.take() {
+            // Everything up to `limit` is here: cache only full streams, then wait for drop.
+            if limit == resolved.len
+                && let Some(done) = on_complete.take()
+            {
                 log::debug!(
                     "youtube: stream downloaded in {} ms",
                     started.elapsed().as_millis()
@@ -709,21 +813,25 @@ async fn download(
             }
             continue;
         };
-        let size = if first { FIRST_REQUEST } else { MAX_REQUEST };
+        let size = match stage {
+            0 => FIRST_REQUEST,
+            1 => SECOND_REQUEST,
+            _ => MAX_REQUEST,
+        };
         let range = gap.start..gap.end.min(gap.start + size);
         drop(moved);
         let before = progress(&shared);
-        match fetch(&shared, &http, &resolved.url, range).await {
+        match fetch(&shared, &http, &resolved.url, range, limit).await {
             Ok(Stop::Closed) => return,
             Ok(Stop::Moved | Stop::Done) => {
-                if first {
+                if stage == 0 {
                     log::debug!(
                         "youtube: first {} KB after {} ms",
                         progress(&shared) / 1024,
                         started.elapsed().as_millis()
                     );
                 }
-                first = false;
+                stage = stage.saturating_add(1).min(2);
             }
             Err(Fail::Expired) => {
                 resolves = if progress(&shared) > before {
@@ -739,19 +847,28 @@ async fn download(
                     );
                 }
                 log::info!("youtube: stream URL refused, resolving again");
-                if resolves > 1 {
-                    tokio::time::sleep(RESOLVE_PAUSE * (resolves - 1)).await;
+                if resolves > 1
+                    && until_stop(
+                        &shared,
+                        tokio::time::sleep(RESOLVE_PAUSE * (resolves - 1)),
+                        closed_only,
+                    )
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
-                match resolve(Some(resolved.clone())).await {
-                    Ok(r) if r.len == resolved.len => resolved = r,
-                    Ok(_) => {
+                match until_stop(&shared, resolve(Some(resolved.clone())), closed_only).await {
+                    Ok(Ok(r)) if r.len == resolved.len => resolved = r,
+                    Ok(Ok(_)) => {
                         return fail(
                             &shared,
                             "re-resolved",
                             StreamError::Parse("stream changed size on re-resolve".into()),
                         );
                     }
-                    Err(e) => return fail(&shared, "cannot resolve the stream", e),
+                    Ok(Err(e)) => return fail(&shared, "cannot resolve the stream", e),
+                    Err(Stop::Closed | Stop::Moved | Stop::Done) => return,
                 }
                 continue;
             }
@@ -765,7 +882,16 @@ async fn download(
                     return fail(&shared, "giving up", StreamError::Network(e));
                 }
                 log::debug!("youtube: stream request failed ({e}), retrying");
-                tokio::time::sleep(Duration::from_millis(200 << attempts)).await;
+                if until_stop(
+                    &shared,
+                    tokio::time::sleep(Duration::from_millis(200 << attempts)),
+                    closed_only,
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
                 continue;
             }
             Err(Fail::Fatal(e)) => return fail(&shared, "stream request", e),
@@ -801,16 +927,20 @@ async fn fetch(
     http: &reqwest::Client,
     url: &str,
     range: Range<u64>,
+    limit: u64,
 ) -> Result<Stop, Fail> {
-    let resp = http
+    let send = http
         .get(url)
         .header(
             reqwest::header::RANGE,
             format!("bytes={}-{}", range.start, range.end - 1),
         )
-        .send()
-        .await
-        .map_err(|e| Fail::Transient(e.without_url().to_string()))?;
+        .send();
+    let resp = match until_stop(shared, send, |st| stop_for(st, range.start, limit)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return Err(Fail::Transient(e.without_url().to_string())),
+        Err(stop) => return Ok(stop),
+    };
     let status = resp.status().as_u16();
     // A 200 is the whole resource: skip to the range.
     let mut skip = match status {
@@ -826,10 +956,11 @@ async fn fetch(
     // only reads what is already marked downloaded).
     let file = shared.lock().store.file();
     while at < range.end {
-        let chunk = match resp.chunk().await {
-            Ok(Some(c)) => c,
-            Ok(None) => return Err(Fail::Transient("response ended early".into())),
-            Err(e) => return Err(Fail::Transient(e.without_url().to_string())),
+        let chunk = match until_stop(shared, resp.chunk(), |st| stop_for(st, at, limit)).await {
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => return Err(Fail::Transient("response ended early".into())),
+            Ok(Err(e)) => return Err(Fail::Transient(e.without_url().to_string())),
+            Err(stop) => return Ok(stop),
         };
         let mut bytes = &chunk[..];
         if skip > 0 {
@@ -846,21 +977,20 @@ async fn fetch(
                 Fail::Fatal(StreamError::Network(format!("cannot keep the stream: {e}")))
             })?;
         }
-        let want = {
+        let next_at = at + n as u64;
+        let stop = {
             let mut st = shared.lock();
             if st.closed {
                 return Ok(Stop::Closed);
             }
             st.store.write(at, &bytes[..n]);
-            st.have.insert(at..at + n as u64);
-            st.want
+            st.have.insert(at..next_at);
+            stop_for(&st, next_at, limit)
         };
         shared.arrived.notify_all();
-        at += n as u64;
-        // The reader jumped ahead past this request or behind it into a gap.
-        let st = shared.lock();
-        if st.have.run_end(want).is_none() && !(at..at + SEEK_RESTART).contains(&want) {
-            return Ok(Stop::Moved);
+        at = next_at;
+        if let Some(stop) = stop {
+            return Ok(stop);
         }
     }
     Ok(Stop::Done)
@@ -1297,5 +1427,149 @@ mod tests {
         s.insert(60..100);
         assert_eq!(s.0, vec![0..100]);
         assert_eq!(s.gap_from(0, 100), None);
+    }
+
+    #[test]
+    fn max_bytes_caps_range_requests_and_skips_full_cache() {
+        let data = fixture(3 * 1024 * 1024);
+        let len = data.len() as u64;
+        let cap = 1024 * 1024;
+        let server = serve(Arc::clone(&data), |_| Answer::Ok);
+        let rt = runtime();
+        let resolves = Arc::new(AtomicU32::new(0));
+        let cached = Arc::new(AtomicU32::new(0));
+        let cached2 = Arc::clone(&cached);
+        let done: CompleteFn = Box::new(move |_r, _bytes| {
+            cached2.fetch_add(1, Ordering::SeqCst);
+        });
+        let resolves2 = Arc::clone(&resolves);
+        let resolve: ResolveFn = Arc::new(move |_| {
+            resolves2.fetch_add(1, Ordering::SeqCst);
+            let port = server.port;
+            Box::pin(async move {
+                Ok(Resolved {
+                    url: format!("http://127.0.0.1:{port}/v1"),
+                    len,
+                    format: format::M4A,
+                    duration: Some(Duration::from_secs(30)),
+                    gain_db: None,
+                    itag: 140,
+                    bitrate: 128_000,
+                    route: None,
+                })
+            })
+        });
+        let mut s = HttpStream::with_max_bytes(
+            rt.handle().clone(),
+            reqwest::Client::new(),
+            resolve,
+            Some(done),
+            Some(cap),
+        );
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf.len() as u64, cap);
+        assert_eq!(buf, data[..cap as usize]);
+        assert_eq!(s.byte_len(), Some(cap));
+        let log = server.log.lock().unwrap().clone();
+        assert!(!log.is_empty());
+        assert!(log.iter().all(|(_, _, end)| *end < cap), "fetched past cap: {log:?}");
+        assert_eq!(cached.load(Ordering::SeqCst), 0, "truncated prefix must not be cached");
+    }
+
+    #[test]
+    fn drop_and_far_seek_cancel_stalled_http_promptly() {
+        use std::sync::atomic::AtomicBool;
+
+        // 1) Dropping a stream cancels a stalled resolve immediately.
+        let rt = runtime();
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct FlagOnDrop(Arc<AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped2 = Arc::clone(&dropped);
+        let never: ResolveFn = Arc::new(move |_| {
+            let guard = FlagOnDrop(Arc::clone(&dropped2));
+            Box::pin(async move {
+                let _guard = guard;
+                std::future::pending::<Result<Resolved, StreamError>>().await
+            })
+        });
+        let s = HttpStream::new(rt.handle().clone(), reqwest::Client::new(), never, None);
+        s.ensure_started();
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(s);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(std::time::Instant::now() < deadline, "resolve future was not cancelled on drop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2) Seeking far ahead cancels a stalled in-flight HTTP request and
+        // immediately issues a request for the new offset.
+        let data = fixture(3 * 1024 * 1024);
+        let len = data.len() as u64;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Log::default();
+        let log2 = Arc::clone(&log);
+        let data2 = Arc::clone(&data);
+        let stall_release = Arc::new(AtomicBool::new(false));
+        let stall_release2 = Arc::clone(&stall_release);
+        std::thread::spawn(move || {
+            for (n, conn) in listener.incoming().enumerate() {
+                let Ok(conn) = conn else { return };
+                let (data, log, rel) = (Arc::clone(&data2), Arc::clone(&log2), Arc::clone(&stall_release2));
+                std::thread::spawn(move || {
+                    if n == 0 {
+                        // First request: read headers then stall without answering until released.
+                        let mut reader = BufReader::new(conn.try_clone().unwrap());
+                        let mut line = String::new();
+                        let _ = reader.read_line(&mut line);
+                        let (mut start, mut end) = (0u64, len - 1);
+                        loop {
+                            let mut h = String::new();
+                            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                            if let Some(r) = h.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                                let (a, b) = r.trim().split_once('-').unwrap();
+                                start = a.parse().unwrap();
+                                end = b.parse::<u64>().unwrap_or(len - 1).min(len - 1);
+                            }
+                        }
+                        log.lock().unwrap().push(("/v1".into(), start, end));
+                        let end_wait = std::time::Instant::now() + Duration::from_secs(5);
+                        while !rel.load(Ordering::SeqCst) && std::time::Instant::now() < end_wait {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        drop(conn);
+                    } else {
+                        answer(conn, &data, &log, Answer::Ok);
+                    }
+                });
+            }
+        });
+        let resolves = Arc::new(AtomicU32::new(0));
+        let mut s = open(&rt, port, len, &resolves);
+        assert_eq!(s.format_hint(), format::M4A);
+        let wait_first = std::time::Instant::now() + Duration::from_secs(2);
+        while log.lock().unwrap().is_empty() {
+            assert!(std::time::Instant::now() < wait_first, "first request never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        let far = 2_000_000u64;
+        assert_eq!(read_at(&mut s, far, 256), data[far as usize..far as usize + 256]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "far seek waited for stalled first request: {:?}",
+            started.elapsed()
+        );
+        stall_release.store(true, Ordering::SeqCst);
     }
 }

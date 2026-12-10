@@ -10,6 +10,26 @@ use crate::{
     components::{Radii, paint},
 };
 
+/// How soon a progress line `width` points long moves by one screen pixel
+/// while `p` plays (never sooner than 8 ms); `None` when that is slower than
+/// the 250 ms the time labels tick by anyway, or nothing plays.
+pub fn progress_frame_in(ctx: &egui::Context, p: &nikgob_view::PlayerView, width: f32) -> Option<Duration> {
+    if p.status != nikgob_view::Status::Playing {
+        return None;
+    }
+    let d = p.duration.filter(|d| !d.is_zero())?;
+    let px_per_s = width.max(0.0) * ctx.pixels_per_point() * p.rate.max(0.0) / d.as_secs_f32();
+    (px_per_s > 4.0).then(|| Duration::from_secs_f32((1.0 / px_per_s).max(0.008)))
+}
+
+/// Asks for the next frame when the progress line moves by a pixel
+/// ([`progress_frame_in`]), so it glides instead of stepping 4 times a second.
+pub fn progress_frames(ctx: &egui::Context, p: &nikgob_view::PlayerView, width: f32) {
+    if let Some(after) = progress_frame_in(ctx, p, width) {
+        ctx.request_repaint_after(after);
+    }
+}
+
 /// `m:ss` or `h:mm:ss`.
 pub fn fmt_time(d: Duration) -> String {
     let s = d.as_secs();
@@ -58,6 +78,77 @@ pub fn cover(ui: &Ui, cover: Option<&Cover>, rect: Rect, radius: f32) {
             Icon::MusicNote
                 .widget(false, s.on_secondary_container, icon)
                 .paint_at(ui, Rect::from_center_size(rect.center(), vec2(icon, icon)));
+        }
+    }
+}
+
+/// How far what came with a new `key` (the track) has come in, 0..1 on a
+/// spatial spring (it may pass 1 a little): text that changes with the
+/// track rises into place instead of being swapped in one frame. The first
+/// key seen is in place at once.
+pub fn enter_k(ctx: &egui::Context, id: egui::Id, key: impl std::hash::Hash) -> f32 {
+    let key = {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        egui::Id::new(BuildHasherDefault::<DefaultHasher>::default().hash_one(key))
+    };
+    let (key_id, anim_id) = (id.with("enter-key"), id.with("enter"));
+    let last = ctx.data(|d| d.get_temp::<egui::Id>(key_id));
+    if last != Some(key) {
+        ctx.data_mut(|d| d.insert_temp(key_id, key));
+        if last.is_some() && !Theme::get(ctx).reduced_motion {
+            crate::components::anim::fraction_starts_at(ctx, anim_id, 0.0);
+            crate::components::anim::snap_f32(ctx, anim_id, 0.0);
+        } else {
+            crate::components::anim::fraction_starts_at(ctx, anim_id, 1.0);
+            crate::components::anim::snap_f32(ctx, anim_id, 1.0);
+        }
+    }
+    crate::components::anim::fraction(ctx, anim_id, 1.0, Theme::get(ctx).motion.default_spatial)
+}
+
+/// [`cover`] for a slot whose cover changes with the track (the player's):
+/// the old cover flows into the new one ([`crate::covers::swap`]).
+pub fn cover_swap(ui: &Ui, id: egui::Id, cover: Option<&Cover>, rect: Rect, radius: f32) {
+    let uri = cover.map(Cover::uri);
+    let swap = crate::covers::swap(ui.ctx(), id, uri.as_deref(), rect.size());
+    let Some(under) = swap.under else {
+        self::cover(ui, cover, rect, radius);
+        return;
+    };
+    let s = Theme::get(ui.ctx()).scheme;
+    let radii = Radii::all(radius);
+    let image = |uri: &str, alpha: f32| {
+        if let Some(texture) = crate::covers::texture(ui.ctx(), uri, rect.size(), 1.0) {
+            egui::Image::from_texture(texture)
+                .texture_options(crate::components::PHOTO_TEXTURE)
+                .tint(Color32::WHITE.gamma_multiply(alpha))
+                .corner_radius(radius.min(255.0) as u8)
+                .paint_at(ui, rect);
+            true
+        } else {
+            false
+        }
+    };
+    let icon = (rect.width() * 0.4).clamp(16.0, 96.0);
+    let note = |alpha: f32| {
+        Icon::MusicNote
+            .widget(false, s.on_secondary_container.gamma_multiply(alpha), icon)
+            .paint_at(ui, Rect::from_center_size(rect.center(), vec2(icon, icon)));
+    };
+    // The old one whole, the new one over it.
+    paint::container(ui.painter(), rect, radii, s.surface_container_highest, Stroke::NONE);
+    if !image(&under, 1.0) {
+        note(1.0 - swap.k);
+    }
+    match uri.as_deref() {
+        Some(u) => {
+            if !image(u, swap.k) {
+                note(swap.k);
+            }
+        }
+        None => {
+            paint::container(ui.painter(), rect, radii, s.secondary_container.gamma_multiply(swap.k), Stroke::NONE);
+            note(swap.k);
         }
     }
 }
@@ -128,13 +219,72 @@ mod tests {
             duration: None,
             quality: quality.map(str::to_owned),
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
             in_library: true,
             temporary,
         }
+    }
+
+    /// One frame at `time` running `f`.
+    fn at<R>(ctx: &egui::Context, time: f64, f: impl FnOnce(&egui::Context) -> R) -> R {
+        let (mut out, mut f) = (None, Some(f));
+        ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
+            if let Some(f) = f.take() {
+                out = Some(f(ui.ctx()));
+            }
+        })
+        .drop_without_applying_deltas();
+        out.expect("ran")
+    }
+
+    #[test]
+    fn a_new_track_rises_in_and_the_first_is_in_place() {
+        let ctx = egui::Context::default();
+        crate::Theme::new(crate::ColorScheme::baseline(true), true).install(&ctx);
+        let id = egui::Id::new("t");
+        assert_eq!(at(&ctx, 1.0, |c| super::enter_k(c, id, 1_u32)), 1.0);
+        assert_eq!(at(&ctx, 1.1, |c| super::enter_k(c, id, 1_u32)), 1.0);
+        let start = at(&ctx, 1.2, |c| super::enter_k(c, id, 2_u32));
+        assert!(start < 0.05, "a new key starts out of place, got {start}");
+        let mid = at(&ctx, 1.28, |c| super::enter_k(c, id, 2_u32));
+        assert!(mid > start && mid < 1.0, "it rises, got {mid}");
+        let end = at(&ctx, 3.0, |c| super::enter_k(c, id, 2_u32));
+        assert!((end - 1.0).abs() < 0.01, "it settles in place, got {end}");
+    }
+
+    #[test]
+    fn a_cover_slot_flows_from_the_old_cover_to_the_new_one() {
+        let ctx = egui::Context::default();
+        crate::Theme::new(crate::ColorScheme::baseline(true), true).install(&ctx);
+        let id = egui::Id::new("slot");
+        let size = egui::vec2(48.0, 48.0);
+        let swap = |t, uri: Option<&str>| at(&ctx, t, |c| crate::covers::swap(c, id, uri, size));
+        let first = swap(1.0, Some("file:///a.jpg"));
+        assert!(first.under.is_none() && first.k == 1.0, "the first cover is simply there");
+        // No cover next: nothing to wait for, the old one fades out.
+        let start = swap(1.1, None);
+        assert_eq!(start.under.as_deref(), Some("file:///a.jpg"));
+        assert!(start.k < 0.05);
+        let mid = swap(1.27, None);
+        assert!(mid.under.is_some() && mid.k > 0.3 && mid.k < 0.9, "half way, got {}", mid.k);
+        let end = swap(1.6, None);
+        assert!(end.under.is_none() && end.k == 1.0, "done, the old cover let go");
+    }
+
+    #[test]
+    fn a_press_shows_for_a_moment_after_a_quick_click() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::new("b");
+        let shown = |t, down| at(&ctx, t, |c| crate::components::button::press_shown(c, id, down));
+        assert!(!shown(1.0, false));
+        assert!(shown(1.016, true));
+        // Let go a frame later: still shown until the press had its time.
+        assert!(shown(1.032, false));
+        assert!(shown(1.1, false));
+        assert!(!shown(1.2, false));
     }
 
     #[test]

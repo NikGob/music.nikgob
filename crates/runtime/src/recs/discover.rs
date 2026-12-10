@@ -664,8 +664,8 @@ impl Worker {
     /// Every tick (and after each answer): a new pass when it is due, the
     /// next request when it is time.
     pub(crate) fn discover_tick(&mut self) {
-        // Not while a game is in front (the tick goes on when it is over).
-        if crate::quiet::busy() {
+        // Not while offline or while a game is in front (the tick goes on when it is over).
+        if self.effective_offline() || crate::quiet::busy() {
             return;
         }
         self.discover_load();
@@ -871,6 +871,9 @@ impl Worker {
 
     /// Sends the next request of the pass when everything allows it.
     fn discover_step(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let d = &self.recs.discover;
         if d.busy || d.next_at.is_some_and(|t| Instant::now() < t) {
             return;
@@ -935,6 +938,7 @@ impl Worker {
         };
         self.recs.discover.busy = false;
         let gap = StreamSchedule::between(self.streaming.schedule.discover_gap);
+        let offline = self.effective_offline();
         let Some(pass) = self.recs.discover.pass.as_mut() else { return };
         match result {
             Err(StreamError::RateLimited { retry_after }) => {
@@ -950,14 +954,31 @@ impl Worker {
                     .unwrap_or(self.streaming.schedule.rate_limit_unknown);
                 log::info!("discover: rate limited by {}, again in {} s", step.service(), wait.as_secs());
                 self.discover_save_pass();
-                self.discover_wait(wait + crate::streams::wake_jitter());
+                let delay = wait + crate::streams::wake_jitter();
+                if offline {
+                    self.recs.discover.next_at = Some(Instant::now() + delay);
+                } else {
+                    self.discover_wait(delay);
+                }
+                return;
+            }
+            Err(_) if offline => {
+                if step.for_releases() {
+                    pass.release_requests = pass.release_requests.saturating_sub(1);
+                } else {
+                    pass.discover_requests = pass.discover_requests.saturating_sub(1);
+                }
+                pass.steps.push_front(step);
+                self.discover_save_pass();
                 return;
             }
             Err(e) => log::info!("discover: {step:?}: {e}"),
             Ok(answer) => self.discover_answer(step, answer),
         }
         self.discover_save_pass();
-        self.discover_wait(gap);
+        if !offline {
+            self.discover_wait(gap);
+        }
     }
 
     fn discover_answer(&mut self, step: Step, answer: Answer) {
@@ -1197,41 +1218,61 @@ impl DiscoverInput {
     /// The rows, without what is disliked (it reads only the library), and
     /// the keys of the discoveries among them ([`Worker::discover_shown`]).
     pub(crate) fn rows(&self, lib: &Library) -> (Vec<v::StreamTrackRow>, Vec<v::StreamAlbumCard>, Vec<String>) {
-        let disliked = |kind: &str, id: &str| lib.is_rec_disliked(kind, id).unwrap_or(false);
-        let artist_name_banned = |a: &ArtistId| {
-            lib.get_artist(*a)
-                .ok()
-                .flatten()
-                .is_some_and(|x| disliked(ARTIST_NAME, &artist_key(&x.name)))
-        };
-        let tracks: Vec<&StreamTrack> = self
+        let mut dislikes: HashMap<String, HashSet<String>> = HashMap::new();
+        for f in lib.rec_dislikes().unwrap_or_default() {
+            dislikes.entry(f.target_kind).or_default().insert(f.target_id);
+        }
+        let disliked = |kind: &str, id: &str| dislikes.get(kind).is_some_and(|set| set.contains(id));
+        let has_disliked_artist_id = dislikes.contains_key("artist");
+
+        let tracks: Vec<(&StreamTrack, Option<TrackId>)> = self
             .tracks
             .iter()
-            .filter(|t| {
-                let lib_artist_banned = lib.track_for_stream(t).ok().flatten().is_some_and(|tid| {
-                    lib.get_track(tid)
+            .filter_map(|t| {
+                if disliked(SONG, &stream_song_key(t))
+                    || t.artists.iter().any(|a| disliked(ARTIST_NAME, &artist_key(&a.name)))
+                {
+                    return None;
+                }
+                let tid = lib.track_for_stream(t).ok().flatten();
+                if has_disliked_artist_id
+                    && let Some(id) = tid
+                    && lib
+                        .get_track(id)
                         .ok()
                         .flatten()
                         .is_some_and(|tr| tr.artist_credit.artist_ids().any(|aid| disliked("artist", &aid.to_string())))
-                });
-                !disliked(SONG, &stream_song_key(t))
-                    && !lib_artist_banned
-                    && !t.artists.iter().any(|a| disliked(ARTIST_NAME, &artist_key(&a.name)))
+                {
+                    return None;
+                }
+                Some((t, tid))
             })
             .take(self.limit)
             .collect();
-        let shown = tracks.iter().map(|t| stream_song_key(t)).collect();
+        let shown = tracks.iter().map(|(t, _)| stream_song_key(t)).collect();
         let rows = tracks
             .into_iter()
-            .map(|t| crate::streams::stream_row_of(lib, t, lib.track_for_stream(t).ok().flatten()))
+            .map(|(t, tid)| crate::streams::stream_row_of(lib, t, tid))
             .collect();
         // Nor what was found for «и ещё 1 исполнитель», a cut list's tail an
         // older import took for an artist (somebody else's single).
-        let note = |a: &ArtistId| lib.get_artist(*a).ok().flatten().is_some_and(|x| nikgob_core::streaming::more_artists_note(&x.name));
+        let release_artist_ids: Vec<ArtistId> = self.releases.iter().map(|(a, _, _)| *a).collect();
+        let release_artists = lib.artists_by_ids(&release_artist_ids).unwrap_or_default();
         let albums = self
             .releases
             .iter()
-            .filter(|(a, _, _)| !disliked("artist", &a.to_string()) && !artist_name_banned(a) && !note(a))
+            .filter(|(a, _, _)| {
+                if disliked("artist", &a.to_string()) {
+                    return false;
+                }
+                if let Some(artist) = release_artists.get(a)
+                    && (disliked(ARTIST_NAME, &artist_key(&artist.name))
+                        || nikgob_core::streaming::more_artists_note(&artist.name))
+                {
+                    return false;
+                }
+                true
+            })
             .map(|(_, album, theirs)| crate::streams::album_card_of(lib, album, *theirs))
             .collect();
         (rows, albums, shown)

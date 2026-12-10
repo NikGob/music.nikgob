@@ -156,7 +156,7 @@ fn a_remote_sends_its_commands_and_mirrors_the_target() {
     h.send(Command::ConnectReport(Box::new(ConnectReport::State { sess: sess - 1, node: "pi-node".into(), state: Box::new(zone.clone()), at: Instant::now() })));
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(rt.state().player.status, Status::Buffering, "still waiting for the target's first state");
-    h.send(Command::ConnectReport(Box::new(ConnectReport::State { sess, node: "pi-node".into(), state: Box::new(zone), at: Instant::now() })));
+    h.send(Command::ConnectReport(Box::new(ConnectReport::State { sess, node: "pi-node".into(), state: Box::new(zone.clone()), at: Instant::now() })));
     wait("the mirror", || rt.state().player.status == Status::Playing);
     {
         let st = rt.state();
@@ -187,8 +187,11 @@ fn a_remote_sends_its_commands_and_mirrors_the_target() {
     let toast = |st: &nikgob_view::ViewState| st.toasts.iter().any(|t| matches!(&t.action, Some((_, Command::OutputContinueHere))));
     assert!(toast(&rt.state()));
     h.send(Command::ConnectReport(Box::new(ConnectReport::Link { sess, node: "pi-node".into(), link: RemoteLink::Live })));
-    wait("live again", || rt.state().player.status == Status::Playing);
+    wait("link live again", || rt.state().target.as_ref().is_some_and(|t| t.link == RemoteLink::Live));
     assert!(!toast(&rt.state()), "the toast goes by itself");
+    assert_eq!(rt.state().player.status, Status::Buffering, "waits for fresh state instead of resurrecting stale Playing");
+    h.send(Command::ConnectReport(Box::new(ConnectReport::State { sess, node: "pi-node".into(), state: Box::new(zone), at: Instant::now() })));
+    wait("live again", || rt.state().player.status == Status::Playing);
 
     // Back to this device: nothing moved, the parked zone shows again.
     rt.send(Command::OutputDetach);
@@ -267,6 +270,74 @@ fn a_transfer_says_how_the_target_was_reached() {
     h.send(Command::ConnectReport(Box::new(ConnectReport::Moved { seq, to: Some("pi-node".into()), result: Ok(loaded) })));
     wait("the target", || rt.state().target.is_some());
     assert_eq!(rt.state().target.as_ref().map(|t| t.how), Some(nikgob_view::RemoteHow::Transferred));
+}
+
+fn pulls_from(jobs: &Jobs, from: &str) -> Vec<u64> {
+    jobs.lock()
+        .unwrap()
+        .iter()
+        .filter_map(|j| match j {
+            ConnectJob::Move { seq, from: Some(n), to: None, .. } if n == from => Some(*seq),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A pull asks the service to move that device's music here; one asked
+/// again while the first runs waits, and finds this zone playing what came
+/// from that device: nothing more is sent.
+#[test]
+fn a_pull_brings_that_device_music_here_once() {
+    let (lib, t) = library(2);
+    let rt = crate::common::TestRuntime::start(config(lib), Box::new(NullPlayback), Arc::new(|| {}));
+    let h = rt.handle();
+    let jobs = service(&h);
+    device(&h, &rt, "pi-node", "Pi");
+
+    rt.send(Command::OutputPull { node_id: "pi-node".into() });
+    wait("the pull asked", || !pulls_from(&jobs, "pi-node").is_empty());
+    let seq = pulls_from(&jobs, "pi-node")[0];
+    assert!(rt.state().target.is_none(), "nothing driven elsewhere");
+    // A second press while the first runs waits.
+    rt.send(Command::OutputPull { node_id: "pi-node".into() });
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(pulls_from(&jobs, "pi-node").len(), 1, "one at a time");
+
+    // The service loads the device's snapshot here (playing there).
+    let snap = ZoneSnapshot { tracks: t.clone(), index: Some(1), position_ms: 42_000, ..ZoneSnapshot::default() };
+    let (r, slot) = reply();
+    rt.send(Command::ApiLoad { snapshot: Box::new(snap), from: Some("pi-node".into()), reply: r });
+    assert!(answer(&slot)["previous"].is_null());
+    wait("playing here", || rt.state().player.status == Status::Playing);
+    let loaded = ZoneLoaded { previous: None, skipped: Vec::new(), loaded: 2 };
+    h.send(Command::ConnectReport(Box::new(ConnectReport::Moved { seq, to: None, result: Ok(loaded) })));
+
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(pulls_from(&jobs, "pi-node").len(), 1, "the waiting pull found it here already");
+    let st = rt.state();
+    assert_eq!(st.player.status, Status::Playing, "the report leaves the music playing");
+    assert_eq!(st.queue.current.as_ref().map(|c| c.id), Some(t[1]));
+    assert!(st.player.position_now() >= Duration::from_secs(42));
+    assert!(st.target.is_none());
+}
+
+/// A pull of a device out of reach, or unknown, sends nothing and says so.
+#[test]
+fn a_pull_of_a_device_out_of_reach_sends_nothing() {
+    let (lib, _) = library(1);
+    let rt = crate::common::TestRuntime::start(config(lib), Box::new(NullPlayback), Arc::new(|| {}));
+    let h = rt.handle();
+    let jobs = service(&h);
+    let off = MeshNodeView { id: "pi-node".into(), name: "Pi".into(), kind: MeshKind::Pi, online: false, ..MeshNodeView::default() };
+    h.send(Command::MeshUpdate(Box::new(MeshSnapshot { running: true, paired: true, nodes: vec![MeshSnapshotNode { view: off, cert: String::new() }], ..MeshSnapshot::default() })));
+    wait("the device", || rt.state().mesh.node("pi-node").is_some());
+
+    rt.send(Command::OutputPull { node_id: "pi-node".into() });
+    wait("the offline toast", || rt.state().toasts.iter().any(|t| t.text.starts_with("Pi ")));
+    rt.send(Command::OutputPull { node_id: "nobody".into() });
+    wait("the unknown toast", || rt.state().toasts.iter().any(|t| t.text == "Такого устройства нет"));
+    assert!(!jobs.lock().unwrap().iter().any(|j| matches!(j, ConnectJob::Move { .. })));
+    assert_eq!(rt.state().player.status, Status::Stopped);
 }
 
 /// A load that did not take: the source stays paused, the toast offers

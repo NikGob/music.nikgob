@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nikgob_core::i18n::activity::{activity_in, fmt_lastfm_connected_in};
 use nikgob_core::model::TrackId;
 use nikgob_core::settings::{ApiActor, MetadataSettings, Settings};
-use nikgob_metadata::{Http, LastFm, ListenBrainz, MetadataConfig, MetadataError, ScrobbleTrack};
+use nikgob_metadata::{Http, LastFm, ListenBrainz, MetadataError, ScrobbleTrack};
 use serde::{Deserialize, Serialize};
 
 use crate::{Later, Worker};
@@ -66,8 +66,6 @@ pub(crate) struct Scrobbler {
     /// Cached knowledge that the persisted pending queue is empty, avoiding
     /// synchronous settings/SQLite polls every 5 seconds.
     pending_known_empty: bool,
-    /// Reused metadata HTTP client keyed by contact string.
-    http: Option<(String, Http)>,
     /// Prevents repeating permanent-auth-failure toasts until auth succeeds or changes.
     auth_warned_lb: bool,
     auth_warned_lfm: bool,
@@ -162,14 +160,7 @@ impl ScrobbleCreds {
 
 impl Worker {
     fn scrobble_http(&mut self, contact: &str) -> Option<Http> {
-        if let Some((cached, http)) = &self.scrobble.http
-            && cached == contact
-        {
-            return Some(http.clone());
-        }
-        let http = Http::new(&MetadataConfig::new(contact.to_owned())).ok()?;
-        self.scrobble.http = Some((contact.to_owned(), http.clone()));
-        Some(http)
+        self.metadata_http(contact)
     }
 
     fn scrobble_creds(&self) -> ScrobbleCreds {

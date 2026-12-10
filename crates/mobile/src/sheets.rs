@@ -1,7 +1,7 @@
 //! Overlays launched from the full-screen player:
-//! - [`SleepSheet`] — Metrolist-style centered MD3 Expressive sleep timer modal
-//!   dialog with stepped dot slider (5..=120 min), save-as-default button,
-//!   end-of-track / end-of-queue shortcuts, and reset/cancel/OK actions.
+//! - [`SleepSheet`] — MD3 Expressive sleep timer bottom sheet with stepped dot
+//!   slider (5..=120 min), save-as-default button, end-of-track / end-of-queue
+//!   shortcuts, reset/cancel/OK actions, and spring swipe-down dismissal.
 //! - [`LyricsSheet`] — lyrics source selector, inline highlight style / unit /
 //!   alignment / timing offset controls, save/restore, and full-body swipe-down
 //!   to dismiss (opened from `•••`).
@@ -9,16 +9,15 @@
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Area, Color32, Context, Frame, Id, Key, LayerId, Margin, Modifiers, Order, Pos2, Rect, Sense, Stroke, Ui,
-    UiBuilder, emath::TSTransform, pos2, vec2,
+    Area, Color32, Context, Id, Key, LayerId, Modifiers, Order, Pos2, Rect, Sense, Stroke, Ui,
+    UiBuilder, pos2, vec2,
 };
 use nikgob_core::i18n::{Locale, lyrics_in, mobile_in, plural_forms, screens as i18n_screens, screens_in};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{Size, Switch, anim};
+use nikgob_md3e::components::{BottomSheet, Size, Switch, anim};
 use nikgob_md3e::screens::phone;
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole};
-use nikgob_motion::Animated;
 use nikgob_view::{Command, LyricsAvail, PrefPatch, SleepChoice, SleepContext, ViewState};
 
 use crate::gesture::{self, Sprung};
@@ -59,7 +58,7 @@ fn fmt_sleep_minutes(loc: Locale, m: u16) -> String {
     }
 }
 
-/// Centered MD3 Expressive sleep timer modal dialog.
+/// MD3 Expressive sleep timer bottom sheet.
 pub struct SleepSheet {
     open: bool,
     minutes: u16,
@@ -89,38 +88,19 @@ impl SleepSheet {
         self.dragging = false;
     }
 
+    pub fn cancel_drag(&mut self) {
+        self.dragging = false;
+    }
+
     pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
         if self.open && self.needs_init {
             self.needs_init = false;
             self.minutes = snap_sleep_minutes(state.prefs.sleep_default_mins);
         }
 
-        let id = Id::new("phone-sleep-dialog");
+        let id = Id::new("phone-sleep-sheet");
         let theme = Theme::get(ctx);
         let (s, motion) = (theme.scheme, theme.motion);
-        let was_open = self.open;
-        let spatial_key = id.with("spatial");
-        let effects_key = id.with("effects");
-        let card_layer = LayerId::new(Order::Tooltip, id.with("card"));
-        let exists = ctx.data(|d| d.get_temp::<Animated<f32>>(spatial_key).is_some());
-        if !exists && !was_open {
-            return;
-        }
-        if !exists {
-            anim::fraction(ctx, spatial_key, 0.0, motion.fast_spatial);
-            anim::fraction(ctx, effects_key, 0.0, motion.fast_effects);
-        }
-        let spatial = anim::fraction(ctx, spatial_key, if was_open { 1.0 } else { 0.0 }, motion.fast_spatial);
-        let alpha = anim::fraction(ctx, effects_key, if was_open { 1.0 } else { 0.0 }, motion.fast_effects).clamp(0.0, 1.0);
-        if !was_open && alpha <= 0.004 && spatial.abs() <= 0.004 {
-            ctx.data_mut(|d| {
-                d.remove::<Animated<f32>>(spatial_key);
-                d.remove::<Animated<f32>>(effects_key);
-            });
-            ctx.set_transform_layer(card_layer, TSTransform::IDENTITY);
-            return;
-        }
-
         let screen = ctx.content_rect();
         let loc = state.prefs.resolved_locale();
         let m = mobile_in(loc);
@@ -136,182 +116,162 @@ impl SleepSheet {
 
         let mut close_now = false;
         let mut picked: Option<SleepChoice> = None;
+        let countdown_h = if countdown_text.is_some() { 36.0 } else { 0.0 };
+        let sheet_h = 36.0 + 32.0 + countdown_h + 48.0 + 54.0 + 52.0 + 50.0 + 60.0 + 20.0;
 
-        // Scrim behind the modal dialog.
-        let scrim = Area::new(id.with("scrim"))
-            .order(Order::Foreground)
-            .fixed_pos(screen.min)
-            .fade_in(false)
-            .constrain(false)
-            .interactable(true)
-            .show(ctx, |ui| {
-                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((0.46 * 255.0 * alpha) as u8));
-                resp
-            })
-            .inner;
-        if was_open && (scrim.clicked() || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))) {
-            close_now = true;
-        }
+        let mut open = self.open;
+        let _ = BottomSheet::with_id(id)
+            .height(sheet_h)
+            .max_width(screen.width().min(520.0))
+            .header_height(36.0)
+            .padding(20.0, 16.0)
+            .show(ctx, &mut open, |ui| {
+                let inner_w = ui.available_width().max(200.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
 
-        let width = (screen.width() - 48.0).clamp(280.0, 380.0);
-        let inner_w = width - 48.0;
-        let ime = nikgob_md3e::ime_bottom(ctx);
-        let center = pos2(screen.center().x, screen.top() + (screen.height() - ime).max(200.0) * 0.5);
-        let frame = Frame {
-            inner_margin: Margin::same(24),
-            outer_margin: Margin::ZERO,
-            corner_radius: egui::CornerRadius::same(28),
-            shadow: Elevation::Level3.shadow(),
-            fill: s.surface_container_high,
-            stroke: Stroke::NONE,
-        };
-        let area = Area::new(id.with("card"))
-            .fade_in(false)
-            .order(Order::Tooltip)
-            .fixed_pos(center)
-            .pivot(Align2::CENTER_CENTER)
-            .constrain(false)
-            .interactable(true)
-            .show(ctx, |ui| {
-                ui.set_opacity(alpha);
-                frame.show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    ui.spacing_mut().item_spacing.y = 0.0;
+                // 1) Centered title + optional active countdown pill.
+                let title_style = TypeRole::HeadlineSmall.style();
+                let (tr, _) = ui.allocate_exact_size(vec2(inner_w, title_style.line_height), Sense::hover());
+                let tg = text::line(ui, scr.sleep_timer, title_style, s.on_surface, inner_w);
+                ui.painter().galley(
+                    pos2(tr.center().x - tg.size().x * 0.5, tr.center().y - tg.size().y * 0.5),
+                    tg,
+                    s.on_surface,
+                );
 
-                    // 1) Centered title + optional active countdown pill.
-                    let title_style = TypeRole::HeadlineSmall.style();
-                    let (tr, _) = ui.allocate_exact_size(vec2(inner_w, title_style.line_height), Sense::hover());
-                    let tg = text::line(ui, scr.sleep_timer, title_style, s.on_surface, inner_w);
-                    ui.painter().galley(pos2(tr.center().x - tg.size().x * 0.5, tr.center().y - tg.size().y * 0.5), tg, s.on_surface);
-
-                    if let Some(left) = &countdown_text {
-                        ui.add_space(8.0);
-                        let (pr, _) = ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::hover());
-                        let ps = TypeRole::LabelLarge.emphasized();
-                        let g = text::line(ui, left.clone(), ps, s.on_primary_container, inner_w - 48.0);
-                        let icon_sz = 16.0;
-                        let pw = (12.0 + icon_sz + 6.0 + g.size().x + 12.0).min(inner_w);
-                        let pill = Rect::from_center_size(pr.center(), vec2(pw, 28.0));
-                        paint::container(ui.painter(), pill, Radii::all(14.0), s.primary_container, Stroke::NONE);
-                        let ic_x = pill.left() + 12.0 + icon_sz * 0.5;
-                        Icon::Bedtime
-                            .widget(true, s.on_primary_container, icon_sz)
-                            .paint_at(ui, Rect::from_center_size(pos2(ic_x, pill.center().y), vec2(icon_sz, icon_sz)));
-                        ui.painter().galley(
-                            pos2(pill.left() + 12.0 + icon_sz + 6.0, pill.center().y - g.size().y * 0.5),
-                            g,
-                            s.on_primary_container,
-                        );
-                    }
-
-                    // 2) Centered live value readout.
-                    ui.add_space(16.0);
-                    let readout = fmt_sleep_minutes(loc, self.minutes);
-                    let rs = TypeRole::HeadlineSmall.emphasized();
-                    let (vr, _) = ui.allocate_exact_size(vec2(inner_w, rs.line_height), Sense::hover());
-                    let vg = text::line(ui, readout, rs, s.primary, inner_w);
-                    ui.painter().galley(pos2(vr.center().x - vg.size().x * 0.5, vr.center().y - vg.size().y * 0.5), vg, s.primary);
-
-                    // 3) Stepped dot slider (5..=120 min, step 5, 24 discrete ticks).
-                    ui.add_space(10.0);
-                    self.paint_stepped_slider(ui, id.with("slider"), inner_w);
-
-                    // 4) Centered "Set as default" + End-of-track / End-of-queue pills.
-                    ui.add_space(14.0);
-                    let is_default = state.prefs.sleep_default_mins == self.minutes;
-                    let def_label = if is_default { m.sleep_default_saved } else { m.sleep_set_default };
-                    let (def_row, _) = ui.allocate_exact_size(vec2(inner_w, 38.0), Sense::hover());
-                    let ls = TypeRole::LabelLarge.emphasized();
-                    let def_g = text::line(ui, def_label, ls, if is_default { s.on_secondary_container } else { s.primary }, inner_w - 48.0);
-                    let def_icon_w = if is_default { 22.0 } else { 0.0 };
-                    let def_w = (def_g.size().x + def_icon_w + 32.0).min(inner_w);
-                    let def_rect = Rect::from_center_size(def_row.center(), vec2(def_w, 36.0));
-                    let def_id = id.with("set-default");
-                    let def_resp = ui.interact(def_rect.expand2(vec2(4.0, 4.0)), def_id, Sense::click());
-                    let def_radii = Radii::all(18.0);
-                    let (def_fill, def_stroke, def_ink) = if is_default {
-                        (s.secondary_container, Stroke::NONE, s.on_secondary_container)
-                    } else {
-                        (Color32::TRANSPARENT, Stroke::new(1.0, s.outline_variant), s.primary)
-                    };
-                    paint::container(ui.painter(), def_rect, def_radii, def_fill, def_stroke);
-                    let def_layer = anim::fraction(
-                        ui.ctx(),
-                        def_id.with("l"),
-                        if def_resp.is_pointer_button_down_on() { 0.10 } else { 0.0 },
-                        motion.fast_effects,
+                if let Some(left) = &countdown_text {
+                    ui.add_space(8.0);
+                    let (pr, _) = ui.allocate_exact_size(vec2(inner_w, 28.0), Sense::hover());
+                    let ps = TypeRole::LabelLarge.emphasized();
+                    let g = text::line(ui, left.clone(), ps, s.on_primary_container, inner_w - 48.0);
+                    let icon_sz = 16.0;
+                    let pw = (12.0 + icon_sz + 6.0 + g.size().x + 12.0).min(inner_w);
+                    let pill = Rect::from_center_size(pr.center(), vec2(pw, 28.0));
+                    paint::container(ui.painter(), pill, Radii::all(14.0), s.primary_container, Stroke::NONE);
+                    let ic_x = pill.left() + 12.0 + icon_sz * 0.5;
+                    Icon::Bedtime
+                        .widget(true, s.on_primary_container, icon_sz)
+                        .paint_at(ui, Rect::from_center_size(pos2(ic_x, pill.center().y), vec2(icon_sz, icon_sz)));
+                    ui.painter().galley(
+                        pos2(pill.left() + 12.0 + icon_sz + 6.0, pill.center().y - g.size().y * 0.5),
+                        g,
+                        s.on_primary_container,
                     );
-                    paint::state_layer(ui.painter(), def_rect, def_radii, def_ink, def_layer);
-                    let content_w = def_icon_w + def_g.size().x;
-                    let mut cx = def_rect.center().x - content_w * 0.5;
-                    if is_default {
-                        Icon::Check
-                            .widget(true, def_ink, 16.0)
-                            .paint_at(ui, Rect::from_center_size(pos2(cx + 8.0, def_rect.center().y), vec2(16.0, 16.0)));
-                        cx += def_icon_w;
-                    }
-                    ui.painter().galley(pos2(cx, def_rect.center().y - def_g.size().y * 0.5), def_g, def_ink);
-                    if def_resp.clicked() && !is_default {
-                        out.push(Command::SetPref(PrefPatch::SleepDefaultMins(self.minutes)));
-                    }
+                }
 
-                    // End of track / End of queue side-by-side tonal pills.
-                    ui.add_space(10.0);
-                    let has_track = p.current.is_some();
-                    let (end_row, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
-                    let gap = 8.0;
-                    let half_w = ((inner_w - gap) * 0.5).max(48.0);
-                    let track_r = Rect::from_min_size(end_row.min, vec2(half_w, 40.0));
-                    let queue_r = Rect::from_min_size(pos2(track_r.right() + gap, end_row.top()), vec2(half_w, 40.0));
-                    if dialog_pill(ui, track_r, id.with("track-end"), m.sleep_track_end, running == Some(SleepChoice::TrackEnd), has_track) {
-                        picked = Some(SleepChoice::TrackEnd);
-                    }
-                    if dialog_pill(ui, queue_r, id.with("queue-end"), m.sleep_queue_end, running == Some(SleepChoice::ContextEnd), has_track) {
-                        picked = Some(SleepChoice::ContextEnd);
-                    }
+                // 2) Centered live value readout.
+                ui.add_space(16.0);
+                let readout = fmt_sleep_minutes(loc, self.minutes);
+                let rs = TypeRole::HeadlineSmall.emphasized();
+                let (vr, _) = ui.allocate_exact_size(vec2(inner_w, rs.line_height), Sense::hover());
+                let vg = text::line(ui, readout, rs, s.primary, inner_w);
+                ui.painter().galley(
+                    pos2(vr.center().x - vg.size().x * 0.5, vr.center().y - vg.size().y * 0.5),
+                    vg,
+                    s.primary,
+                );
 
-                    // 5) Bottom action row: Reset (left) | Cancel, OK (right).
-                    ui.add_space(20.0);
-                    let (act_row, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
-                    let act_style = TypeRole::LabelLarge.emphasized();
-                    let reset_on = running.is_some();
-                    let reset_ink = if reset_on { s.error } else { s.on_surface_variant.gamma_multiply(0.45) };
-                    let rg = text::line(ui, m.sleep_reset, act_style, reset_ink, 110.0);
-                    let reset_rect = Rect::from_min_size(pos2(act_row.left(), act_row.center().y - 18.0), vec2((rg.size().x + 20.0).max(64.0), 36.0));
-                    if action_button(ui, reset_rect, id.with("reset"), m.sleep_reset, Color32::TRANSPARENT, reset_ink, reset_on) {
-                        picked = Some(SleepChoice::Off);
-                    }
+                // 3) Stepped dot slider (5..=120 min, step 5, 24 discrete ticks).
+                ui.add_space(10.0);
+                self.paint_stepped_slider(ui, id.with("slider"), inner_w);
 
-                    let ok_g = text::line(ui, m.sleep_ok, act_style, s.on_primary, 88.0);
-                    let ok_w = (ok_g.size().x + 28.0).max(64.0);
-                    let ok_rect = Rect::from_min_size(pos2(act_row.right() - ok_w, act_row.center().y - 18.0), vec2(ok_w, 36.0));
-                    if action_button(ui, ok_rect, id.with("ok"), m.sleep_ok, s.primary, s.on_primary, true) {
-                        picked = Some(SleepChoice::Minutes(self.minutes));
-                    }
+                // 4) Centered "Set as default" + End-of-track / End-of-queue pills.
+                ui.add_space(14.0);
+                let is_default = state.prefs.sleep_default_mins == self.minutes;
+                let def_label = if is_default { m.sleep_default_saved } else { m.sleep_set_default };
+                let (def_row, _) = ui.allocate_exact_size(vec2(inner_w, 38.0), Sense::hover());
+                let ls = TypeRole::LabelLarge.emphasized();
+                let def_g = text::line(
+                    ui,
+                    def_label,
+                    ls,
+                    if is_default { s.on_secondary_container } else { s.primary },
+                    inner_w - 48.0,
+                );
+                let def_icon_w = if is_default { 22.0 } else { 0.0 };
+                let def_w = (def_g.size().x + def_icon_w + 32.0).min(inner_w);
+                let def_rect = Rect::from_center_size(def_row.center(), vec2(def_w, 36.0));
+                let def_id = id.with("set-default");
+                let def_resp = ui.interact(def_rect.expand2(vec2(4.0, 4.0)), def_id, Sense::click());
+                let def_radii = Radii::all(18.0);
+                let (def_fill, def_stroke, def_ink) = if is_default {
+                    (s.secondary_container, Stroke::NONE, s.on_secondary_container)
+                } else {
+                    (Color32::TRANSPARENT, Stroke::new(1.0, s.outline_variant), s.primary)
+                };
+                paint::container(ui.painter(), def_rect, def_radii, def_fill, def_stroke);
+                let def_layer = anim::fraction(
+                    ui.ctx(),
+                    def_id.with("l"),
+                    if def_resp.is_pointer_button_down_on() { 0.10 } else { 0.0 },
+                    motion.fast_effects,
+                );
+                paint::state_layer(ui.painter(), def_rect, def_radii, def_ink, def_layer);
+                let content_w = def_icon_w + def_g.size().x;
+                let mut cx = def_rect.center().x - content_w * 0.5;
+                if is_default {
+                    Icon::Check
+                        .widget(true, def_ink, 16.0)
+                        .paint_at(ui, Rect::from_center_size(pos2(cx + 8.0, def_rect.center().y), vec2(16.0, 16.0)));
+                    cx += def_icon_w;
+                }
+                ui.painter().galley(pos2(cx, def_rect.center().y - def_g.size().y * 0.5), def_g, def_ink);
+                if def_resp.clicked() && !is_default {
+                    out.push(Command::SetPref(PrefPatch::SleepDefaultMins(self.minutes)));
+                }
 
-                    let cancel_g = text::line(ui, m.sleep_cancel, act_style, s.primary, 100.0);
-                    let cancel_w = (cancel_g.size().x + 20.0).max(64.0);
-                    let cancel_rect = Rect::from_min_size(pos2(ok_rect.left() - 6.0 - cancel_w, act_row.center().y - 18.0), vec2(cancel_w, 36.0));
-                    if action_button(ui, cancel_rect, id.with("cancel"), m.sleep_cancel, Color32::TRANSPARENT, s.primary, true) {
-                        close_now = true;
-                    }
-                });
+                // End of track / End of queue side-by-side tonal pills.
+                ui.add_space(10.0);
+                let has_track = p.current.is_some();
+                let (end_row, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
+                let gap = 8.0;
+                let half_w = ((inner_w - gap) * 0.5).max(48.0);
+                let track_r = Rect::from_min_size(end_row.min, vec2(half_w, 40.0));
+                let queue_r = Rect::from_min_size(pos2(track_r.right() + gap, end_row.top()), vec2(half_w, 40.0));
+                if dialog_pill(ui, track_r, id.with("track-end"), m.sleep_track_end, running == Some(SleepChoice::TrackEnd), has_track) {
+                    picked = Some(SleepChoice::TrackEnd);
+                }
+                if dialog_pill(ui, queue_r, id.with("queue-end"), m.sleep_queue_end, running == Some(SleepChoice::ContextEnd), has_track) {
+                    picked = Some(SleepChoice::ContextEnd);
+                }
+
+                // 5) Bottom action row: Reset (left) | Cancel, OK (right).
+                ui.add_space(20.0);
+                let (act_row, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
+                let act_style = TypeRole::LabelLarge.emphasized();
+                let reset_on = running.is_some();
+                let reset_ink = if reset_on { s.error } else { s.on_surface_variant.gamma_multiply(0.45) };
+                let rg = text::line(ui, m.sleep_reset, act_style, reset_ink, 110.0);
+                let reset_rect = Rect::from_min_size(pos2(act_row.left(), act_row.center().y - 18.0), vec2((rg.size().x + 20.0).max(64.0), 36.0));
+                if action_button(ui, reset_rect, id.with("reset"), m.sleep_reset, Color32::TRANSPARENT, reset_ink, reset_on) {
+                    picked = Some(SleepChoice::Off);
+                }
+
+                let ok_g = text::line(ui, m.sleep_ok, act_style, s.on_primary, 88.0);
+                let ok_w = (ok_g.size().x + 28.0).max(64.0);
+                let ok_rect = Rect::from_min_size(pos2(act_row.right() - ok_w, act_row.center().y - 18.0), vec2(ok_w, 36.0));
+                if action_button(ui, ok_rect, id.with("ok"), m.sleep_ok, s.primary, s.on_primary, true) {
+                    picked = Some(SleepChoice::Minutes(self.minutes));
+                }
+
+                let cancel_g = text::line(ui, m.sleep_cancel, act_style, s.primary, 100.0);
+                let cancel_w = (cancel_g.size().x + 20.0).max(64.0);
+                let cancel_rect = Rect::from_min_size(pos2(ok_rect.left() - 6.0 - cancel_w, act_row.center().y - 18.0), vec2(cancel_w, 36.0));
+                if action_button(ui, cancel_rect, id.with("cancel"), m.sleep_cancel, Color32::TRANSPARENT, s.primary, true) {
+                    close_now = true;
+                }
             });
 
-        let scale = 0.88 + 0.12 * spatial;
-        let t = if (scale - 1.0).abs() < 1e-3 {
-            TSTransform::IDENTITY
-        } else {
-            TSTransform::new(center.to_vec2() * (1.0 - scale), scale)
-        };
-        ctx.set_transform_layer(area.response.layer_id, t);
-
+        self.open = open;
         if let Some(c) = picked {
             out.push(Command::SleepTimer(c));
             self.close();
-        } else if close_now {
+            ctx.request_repaint();
+        } else if close_now || !self.open {
             self.close();
+            if close_now {
+                ctx.request_repaint();
+            }
         }
         if running.is_some() && self.open {
             ctx.request_repaint_after(Duration::from_secs(1));
@@ -473,6 +433,14 @@ impl LyricsSheet {
         self.drag = None;
     }
 
+    pub fn cancel_drag(&mut self, ctx: &Context) {
+        if self.drag.take().is_some_and(|d| d.active) {
+            let now = anim::now(ctx);
+            let spring = Theme::get(ctx).motion.default_spatial;
+            self.reveal.go(if self.open { 1.0 } else { 0.0 }, spring, now);
+        }
+    }
+
     /// Draws the sheet. Returns `true` when the user tapped «Настройки текста».
     pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) -> bool {
         let now = anim::now(ctx);
@@ -510,15 +478,22 @@ impl LyricsSheet {
 
         let mut close_now = false;
         let mut open_settings = false;
+        let scrim_id = Id::new("phone-lyrics-sheet-scrim");
+        let sheet_id = Id::new("phone-lyrics-sheet");
+        if self.open {
+            ctx.move_to_top(LayerId::new(Order::Foreground, scrim_id));
+            ctx.move_to_top(LayerId::new(Order::Foreground, sheet_id));
+        }
 
-        Area::new(Id::new("phone-lyrics-sheet-scrim"))
+        Area::new(scrim_id)
             .order(Order::Foreground)
             .fixed_pos(screen.min)
             .fade_in(false)
             .constrain(false)
+            .interactable(self.open)
             .show(ctx, |ui| {
                 ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((0.36 * 255.0 * shown) as u8));
-                if ui.interact(screen, Id::new("phone-lyrics-sheet-scrim-tap"), Sense::click()).clicked() {
+                if ui.interact(screen, Id::new("phone-lyrics-sheet-scrim-tap"), Sense::click_and_drag()).clicked() {
                     close_now = true;
                 }
             });
@@ -526,11 +501,12 @@ impl LyricsSheet {
             close_now = true;
         }
 
-        Area::new(Id::new("phone-lyrics-sheet"))
+        Area::new(sheet_id)
             .order(Order::Foreground)
             .fixed_pos(rect.min)
             .fade_in(false)
             .constrain(false)
+            .interactable(self.open)
             .show(ctx, |ui| {
                 let radii = Radii::top(28.0);
                 paint::shadow(ui.painter(), rect, radii, Elevation::Level1);
@@ -771,7 +747,7 @@ impl LyricsSheet {
 
                     // Sync mode & actions section.
                     ui.add_space(10.0);
-                    let total = shows.len() + usize::from(l.savable) + usize::from(has_own) + 1;
+                    let total = shows.len() + usize::from(has_own) + 1;
                     let mut row_i = 0;
                     for (sync, label) in &shows {
                         let selected = *sync == seen;
@@ -789,25 +765,6 @@ impl LyricsSheet {
                         ) && !suppress_clicks
                         {
                             phone::lyrics_show_as(state, *sync, out);
-                            close_now = true;
-                        }
-                        row_i += 1;
-                    }
-                    if l.savable {
-                        if sheet_row(
-                            ui,
-                            Id::new("phone-lyr-save"),
-                            row_i,
-                            total,
-                            phone::lyrics_save_label(state),
-                            None,
-                            Some(Icon::Download),
-                            false,
-                            true,
-                            false,
-                        ) && !suppress_clicks
-                        {
-                            phone::lyrics_save(state, out);
                             close_now = true;
                         }
                         row_i += 1;
@@ -849,7 +806,7 @@ impl LyricsSheet {
                         open_settings = true;
                         close_now = true;
                     }
-                    ui.add_space(24.0);
+                    ui.add_space(24.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
                 });
 
                 let pin_watching = self.drag.is_some_and(|d| !d.active)

@@ -6,8 +6,8 @@
 //! fallback).
 
 use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::settings::settings_choices_in;
-use nikgob_core::i18n::{common, errors, mesh as i18n_mesh, mobile, mobile_in, nav, settings_in};
+use nikgob_core::i18n::settings::{settings_choices_in, settings_row_labels_in};
+use nikgob_core::i18n::{common, downloads_in, errors, mesh as i18n_mesh, mobile, mobile_in, nav, settings_in, settings_tabs_in};
 use nikgob_core::streaming::{Account, LoginInput, Service};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{
@@ -17,7 +17,7 @@ use nikgob_md3e::screens::phone;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{
     Ambient, Command, CoverShape, DownloadsTab, LIKED_PLAYLIST, LangPref, Locale, MeshPairing, MeshProfile, MeshTransfer, PrefPatch, Prefs,
-    Route, StorageView, ThemeMode, ViewState, kind_label,
+    Route, SourceKey, StorageView, ThemeMode, ViewState, kind_label,
 };
 
 use crate::parts::{self, PageOut};
@@ -489,7 +489,7 @@ impl Settings {
         let st = &state.downloads.storage;
         let has_flac_action = st.cleaning_lossless
             || (p.phone_opus_only && (st.masters > 0 || st.lossless_bytes > 0));
-        let group_n = 4 + usize::from(has_flac_action);
+        let group_n = 5 + usize::from(has_flac_action);
 
         group_title(ui, m.group_storage);
         let active_profile = (state.mesh.enabled && state.mesh.paired && !state.mesh.this.id.is_empty())
@@ -515,9 +515,48 @@ impl Settings {
             out.push(Command::SetPref(PrefPatch::DownloadToasts(on)));
         }
 
+        let yt_title = settings_row_labels_in(loc).youtube_fallback;
+        let yt_sub = settings_choices_in(loc).youtube_fallback[usize::from(p.youtube_fallback)].label;
+        if let Some(on) = switch_sub(ui, "set-yt-fallback", (used + 3, group_n), Icon::Download, yt_title, yt_sub, p.youtube_fallback) {
+            push_prefs(p, out, |n| n.youtube_fallback = on);
+        }
+
+        let order = p.source_order();
+        let shown: Vec<(SourceKey, bool, Option<&str>)> = order
+            .iter()
+            .filter_map(|sw| {
+                let view = state.downloads.sources.iter().find(|v| v.key == sw.key)?;
+                view.available.then_some((sw.key, sw.on, view.status.as_deref()))
+            })
+            .collect();
+        if !shown.is_empty() {
+            group_title(ui, settings_tabs_in(loc).g_sources);
+            let n = shown.len();
+            for (i, (key, on, status)) in shown.into_iter().enumerate() {
+                let label = key.display_name_in(loc);
+                let salt = ("set-dl-src", key.as_str());
+                let flipped = match status {
+                    Some(sub) => switch_sub(ui, salt, (i, n), Icon::CloudDownload, label, sub, on),
+                    None => switch(ui, salt, (i, n), Icon::CloudDownload, label, on),
+                };
+                if let Some(next_on) = flipped {
+                    push_prefs(p, out, |prefs| {
+                        let mut next = prefs.source_order();
+                        if let Some(entry) = next.iter_mut().find(|s| s.key == key) {
+                            entry.on = next_on;
+                        }
+                        prefs.download_sources = next;
+                    });
+                }
+            }
+        }
+
         group_title(ui, common().more);
-        if link(ui, "set-open-downloads", (0, 1), Icon::Download, m.open_downloads, None) {
+        if link(ui, "set-open-downloads", (0, 2), Icon::Download, m.open_downloads, None) {
             page.nav = Some(Route::Downloads(DownloadsTab::Active));
+        }
+        if link(ui, "set-open-wishlist", (1, 2), Icon::CloudDownload, downloads_in(loc).tab_wishlist, None) {
+            page.nav = Some(Route::Downloads(DownloadsTab::Wishlist));
         }
     }
 

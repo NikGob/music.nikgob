@@ -14,7 +14,7 @@ use nikgob_core::settings::{MeshPinsRecord, MeshSettings, Settings};
 use nikgob_library::{NodeRow, OnlyCopy};
 use nikgob_view::{
     Command, MeshForgetAsk, MeshKind, MeshNodeView, MeshPairing, MeshPairingError, MeshPins, MeshProfile, MeshScope,
-    MeshSnapshot, MeshSyncView, MeshView,
+    MeshSnapshot, MeshSyncChanges, MeshSyncView, MeshView,
 };
 
 use crate::{Later, Worker};
@@ -55,6 +55,12 @@ pub(crate) struct MeshKeep {
     sync: HashMap<String, MeshSyncView>,
     /// Unix ms of the latest local profile/pins edit per remote node id.
     profile_updated: HashMap<String, i64>,
+    /// Generation counter shared with explicit detail loads so stale background refreshes drop cleanly.
+    pub(crate) detail_seq: u64,
+    /// A background detail refresh is currently running.
+    detail_in_flight: bool,
+    /// Pending coalesced detail refresh requested while one was in flight (`bool` = full world rebuild).
+    detail_again: Option<bool>,
 }
 
 /// The pins as the view shows them.
@@ -666,68 +672,9 @@ impl Worker {
                 }
                 self.mesh_publish();
             }
-            Command::MeshSyncReport { node_id, sync } => {
-                // A pull that brought rows: on a device that does not analyse,
-                // the sound vectors among them are read in.
-                let brought = sync.last_ms.is_some() && self.mesh.sync.get(&node_id).and_then(|s| s.last_ms) < sync.last_ms;
-                if brought && !self.compute {
-                    let prefs = self.state.read().prefs.clone();
-                    self.analysis.load_synced(self.lib.clone(), prefs);
-                }
-                if brought
-                    && let Some(active) = self.playing.or_else(|| self.queue.current()).map(|e| e.track)
-                {
-                    let empty = {
-                        let st = self.state.read();
-                        st.lyrics.track == Some(active)
-                            && st.lyrics.lines.is_empty()
-                            && st.lyrics.plain.is_none()
-                    };
-                    if empty {
-                        let in_flight = self
-                            .import
-                            .as_ref()
-                            .is_some_and(|s| s.lyrics_asking.iter().any(|(t, _)| *t == active));
-                        if !in_flight {
-                            if let Some(svc) = self.import.as_mut() {
-                                svc.lyrics_cache.remove(&active);
-                            }
-                            self.track_details(active);
-                        }
-                    }
-                }
-                if brought {
-                    self.res.invalidate();
-                    self.res.invalidate_photos();
-                    // `publish_now_playing` publishes the player too.
-                    self.publish_now_playing();
-                    self.load_library();
-                    // The page is built again, not only marked: a sync that
-                    // brought likes and plays changes what it shows.
-                    self.home_input_changed();
-                    self.load_home();
-                    self.refresh_stream_page();
-                    let (release, artist, playlist, world) = {
-                        let st = self.state.read();
-                        (
-                            st.release.as_ref().map(|r| r.card.id),
-                            st.artist.as_ref().map(|a| a.card.id),
-                            st.playlist.as_ref().map(|p| p.card.id),
-                            st.world.as_ref().map(|w| w.world.key.clone()),
-                        )
-                    };
-                    if let Some(id) = release {
-                        self.load_release(id);
-                    }
-                    if let Some(id) = artist {
-                        self.load_artist(id);
-                    }
-                    if let Some(id) = playlist {
-                        self.load_playlist(id);
-                    }
-                    if let Some(key) = world {
-                        self.load_world(&key);
-                    }
+            Command::MeshSyncReport { node_id, sync, changes } => {
+                if !changes.is_empty() {
+                    self.apply_mesh_sync_changes(changes);
                 }
                 if self.mesh.sync.get(&node_id) != Some(&sync) {
                     self.mesh.sync.insert(node_id, sync);
@@ -744,9 +691,65 @@ impl Worker {
         }
     }
 
+    /// Applies scoped runtime refreshes for the categories actually modified by
+    /// a mesh sync turn.
+    fn apply_mesh_sync_changes(&mut self, changes: MeshSyncChanges) {
+        if changes.is_history_only() {
+            // Remote playback events mirror local playback: mark Home dirty lazily
+            // and advance the recs play counter without invalidating covers or
+            // triggering synchronous/full rebuilds.
+            self.home_input_changed();
+            let plays = changes.history_events.div_ceil(2).max(1);
+            self.recs_played_many(plays);
+            return;
+        }
+
+        if changes.sound && !self.compute {
+            let prefs = self.state.read().prefs.clone();
+            self.analysis.load_synced(self.lib.clone(), prefs);
+        }
+
+        if changes.lyrics
+            && let Some(active) = self.playing.or_else(|| self.queue.current()).map(|e| e.track)
+        {
+            let in_flight = self
+                .import
+                .as_ref()
+                .is_some_and(|s| s.lyrics_asking.iter().any(|(t, _)| *t == active));
+            if !in_flight && self.state.read().lyrics.track == Some(active) {
+                if let Some(svc) = self.import.as_mut() {
+                    svc.lyrics_cache.remove(&active);
+                }
+                self.track_details(active);
+            }
+        }
+
+        if changes.affects_library() {
+            self.res.invalidate();
+            self.res.invalidate_photos();
+            // `publish_now_playing` publishes the player too.
+            self.publish_now_playing();
+            self.load_library();
+            self.load_home();
+            self.refresh_stream_page();
+            self.refresh_open_details_async(true);
+        } else {
+            if changes.visuals {
+                self.res.invalidate();
+                self.res.invalidate_photos();
+                self.publish_now_playing();
+            }
+            if changes.history_events > 0 {
+                self.home_input_changed();
+                let plays = changes.history_events.div_ceil(2).max(1);
+                self.recs_played_many(plays);
+            }
+        }
+    }
+
     /// Called when mesh picture sync writes new cover/photo files to disk:
     /// invalidates cached cover/photo lookups, bumps `cover_files`, and
-    /// refreshes visible library, home, detail views, and now-playing metadata.
+    /// refreshes library, home, now-playing, and open detail views off-loop.
     pub(crate) fn on_mesh_pictures_synced(&mut self) {
         self.res.invalidate();
         self.res.invalidate_photos();
@@ -755,26 +758,215 @@ impl Worker {
         self.load_library();
         self.home_input_changed();
         self.load_home();
-        let (release, artist, playlist, world) = {
+        self.refresh_open_details_async(false);
+    }
+
+    /// Rebuilds any currently populated detail views on a background thread so
+    /// mesh sync bursts never stall the worker loop. Coalesces overlapping
+    /// requests into at most one running job plus one pending follow-up.
+    fn refresh_open_details_async(&mut self, rebuild_world: bool) {
+        let (release_id, artist_id, playlist_id, world_view) = {
             let st = self.state.read();
             (
                 st.release.as_ref().map(|r| r.card.id),
                 st.artist.as_ref().map(|a| a.card.id),
                 st.playlist.as_ref().map(|p| p.card.id),
-                st.world.as_ref().map(|w| w.world.key.clone()),
+                st.world.clone(),
             )
         };
-        if let Some(id) = release {
-            self.load_release(id);
+        if release_id.is_none() && artist_id.is_none() && playlist_id.is_none() && world_view.is_none() {
+            return;
         }
-        if let Some(id) = artist {
-            self.load_artist(id);
+        if self.mesh.detail_in_flight {
+            self.mesh.detail_again = Some(self.mesh.detail_again.unwrap_or(false) || rebuild_world);
+            return;
         }
-        if let Some(id) = playlist {
-            self.load_playlist(id);
-        }
-        if let Some(key) = world {
-            self.load_world(&key);
+        self.mesh.detail_in_flight = true;
+        self.mesh.detail_seq = self.mesh.detail_seq.wrapping_add(1);
+        let seq = self.mesh.detail_seq;
+
+        let loc = self.locale();
+        let rules = self.album_rules();
+        let kept_released = release_id.and_then(|id| self.kept_released(id));
+        let playlist_sync = playlist_id.and_then(|id| self.playlist_sync_view(id));
+        let world_job = if rebuild_world {
+            world_view.as_ref().map(|w| {
+                let visit = self.visit();
+                let discover = (!visit.local_only).then(|| self.discover_input());
+                (w.world.key.clone(), visit, discover)
+            })
+        } else {
+            None
+        };
+        let world_covers_only = if rebuild_world { None } else { world_view };
+
+        let lib = self.lib.clone();
+        let mut res = self.res.fork();
+        let later = self.later_tx.clone();
+
+        let work = move || {
+            let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let release = release_id.and_then(|id| {
+                    let rel = lib.get_release(id).ok().flatten()?;
+                    let listing = lib.release_listing(id).ok().flatten()?;
+                    let liked = lib.release_liked(id).unwrap_or(false);
+                    let mut detail = res.release_detail_in(&rel, &listing, liked, rules, loc);
+                    detail.added_whole = lib.release_choice(id).is_ok_and(|(whole, _)| whole);
+                    detail.released = kept_released
+                        .as_deref()
+                        .and_then(|d| nikgob_view::ReleaseDay::parse(d, rel.year));
+                    detail.label = None;
+                    Some((id, detail))
+                });
+
+                let artist = artist_id.and_then(|id| {
+                    let art = lib.get_artist(id).ok().flatten()?;
+                    let releases = lib.releases_of_artist(id).unwrap_or_default();
+                    let tracks = lib.tracks_of_artist(id, 0, 500).unwrap_or_default();
+                    let track_ids: Vec<nikgob_core::model::TrackId> = tracks.iter().map(|t| t.id).collect();
+                    let stats = lib.track_stats_many(&track_ids).unwrap_or_default();
+                    let mut plays: Vec<(u32, usize)> = tracks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (stats.get(&t.id).map_or(0, |s| s.plays), i))
+                        .collect();
+                    plays.sort_by_key(|p| std::cmp::Reverse(p.0));
+                    let top: Vec<_> = plays.iter().take(5).map(|&(_, i)| tracks[i].clone()).collect();
+                    let liked = lib.is_liked(id).unwrap_or(false);
+                    let detail = res.artist_detail_in(&art, &top, &releases, liked, loc);
+                    Some((id, detail))
+                });
+
+                let playlist = playlist_id.and_then(|id| {
+                    let rows: Vec<nikgob_library::TrackRow> = if id == nikgob_view::LIKED_PLAYLIST {
+                        lib.liked_tracks(0, u32::MAX).unwrap_or_default()
+                    } else {
+                        lib.playlist_entries(id, 0, u32::MAX)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|e| e.track)
+                            .collect()
+                    };
+                    let summary = lib
+                        .list_playlists()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.id.unwrap_or(nikgob_view::LIKED_PLAYLIST) == id)?;
+                    let mut detail = res.playlist_detail_in(&summary, &rows, loc);
+                    detail.sync = playlist_sync;
+                    Some((id, detail))
+                });
+
+                let world_rebuilt = world_job.map(|(key, visit, discover)| {
+                    let Some(w) = crate::home_v2::world(&lib, &visit, &key) else {
+                        return (key, None, Vec::new());
+                    };
+                    let (releases, shown) = match discover {
+                        Some(input) => {
+                            let (_, rels, shown) = input.rows(&lib);
+                            (rels, shown)
+                        }
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    let new_album = crate::home_v2::world_release(&w.world, &releases).map(|i| releases[i].clone());
+                    let view = res.world_view_in(&w, new_album, loc);
+                    (key, Some(view), shown)
+                });
+
+                let world_covers = world_covers_only.map(|mut view| {
+                    let key = view.world.key.clone();
+                    view.world = res.world(&view.world);
+                    for album in &mut view.albums {
+                        album.card.cover = res.release_cover(album.card.id);
+                    }
+                    for track in &mut view.liked {
+                        if let Some(rid) = track.release_id {
+                            track.cover = res.release_cover(rid);
+                        }
+                    }
+                    (key, view)
+                });
+
+                (release, artist, playlist, world_rebuilt, world_covers)
+            }));
+
+            let _ = later.send(Later::new("mesh detail refresh", move |w| {
+                w.mesh.detail_in_flight = false;
+                match built {
+                    Ok((release, artist, playlist, world_rebuilt, world_covers)) if w.mesh.detail_seq == seq => {
+                        let mut hd_stage = None;
+                        let mut world_to_set: Option<(String, Option<nikgob_view::WorldView>)> = None;
+                        if let Some((key, maybe_view, shown)) = world_rebuilt {
+                            w.discover_shown(&shown);
+                            let still_same = w.state.read().world.as_ref().is_some_and(|cur| cur.world.key == key);
+                            if still_same {
+                                let view = maybe_view.map(|mut view| {
+                                    view.mixes = w.world_mix_cards(&view.world);
+                                    hd_stage = view.world.release;
+                                    view
+                                });
+                                world_to_set = Some((key, view));
+                            }
+                        } else if let Some((key, view)) = world_covers {
+                            world_to_set = Some((key, Some(view)));
+                        }
+
+                        w.publish(|s| {
+                            if let Some((id, mut detail)) = release
+                                && let Some(cur) = s.release.as_mut().filter(|r| r.card.id == id)
+                            {
+                                if detail.released.is_none() {
+                                    detail.released = cur.released;
+                                }
+                                if detail.label.is_none() {
+                                    detail.label = cur.label.take();
+                                }
+                                *cur = detail;
+                            }
+                            if let Some((id, mut detail)) = artist
+                                && let Some(cur) = s.artist.as_mut().filter(|a| a.card.id == id)
+                            {
+                                detail.discography = std::mem::take(&mut cur.discography);
+                                *cur = detail;
+                            }
+                            if let Some((id, detail)) = playlist
+                                && let Some(cur) = s.playlist.as_mut().filter(|p| p.card.id == id)
+                            {
+                                *cur = detail;
+                            }
+                            if let Some((key, maybe_view)) = world_to_set
+                                && s.world.as_ref().is_some_and(|cur| cur.world.key == key)
+                            {
+                                if let Some(mut view) = maybe_view {
+                                    if !rebuild_world
+                                        && let Some(cur) = s.world.as_mut()
+                                    {
+                                        view.mixes = std::mem::take(&mut cur.mixes);
+                                    }
+                                    s.world = Some(view);
+                                } else {
+                                    s.world = None;
+                                }
+                            }
+                        });
+                        if let Some(stage) = hd_stage {
+                            w.kick_hd_covers(Some(stage));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => log::error!("mesh: background detail refresh failed"),
+                }
+                if let Some(again_world) = w.mesh.detail_again.take() {
+                    w.refresh_open_details_async(again_world);
+                }
+            }));
+        };
+
+        if let Some(svc) = &self.import {
+            svc.spawn_blocking(work);
+        } else if let Err(e) = std::thread::Builder::new().name("nikgob-mesh-detail".into()).spawn(work) {
+            log::warn!("mesh: cannot spawn detail refresh thread: {e}");
+            self.mesh.detail_in_flight = false;
         }
     }
 
@@ -1068,5 +1260,78 @@ mod tests {
         assert_eq!(merge(&keep).nodes[0].profile, MeshProfile::Full);
         let fresh = rows_to_write(&live, &[], 1_000);
         assert_eq!(fresh[0].profile, "full");
+    }
+
+    #[test]
+    fn history_only_sync_report_skips_library_home_and_immediate_recs_rebuilds() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let state = Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default()));
+        let (internal_tx, _internal_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new(
+            crate::RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            state,
+            Arc::new(|| {}),
+            internal_tx,
+        );
+
+        w.recs.clear_due();
+        let lib_before = w.library_load.seq();
+        let home_asked_before = w.home_build.asked_seq();
+        let home_gen_before = w.home_build.generation();
+
+        // Empty changes: updates sync status only, touches nothing else.
+        w.mesh_command(Command::MeshSyncReport {
+            node_id: "pi".into(),
+            sync: MeshSyncView { last_ms: Some(1_000), ..MeshSyncView::default() },
+            changes: MeshSyncChanges::default(),
+        });
+        assert_eq!(w.library_load.seq(), lib_before);
+        assert_eq!(w.home_build.asked_seq(), home_asked_before);
+        assert_eq!(w.home_build.generation(), home_gen_before);
+        assert_eq!(w.recs.plays_count(), 0);
+        assert!(!w.recs.has_due());
+
+        // History-only report (2 events = 1 play): marks Home dirty lazily and
+        // increments recs play counter, without rebuilding library, Home, or recs.
+        w.mesh_command(Command::MeshSyncReport {
+            node_id: "pi".into(),
+            sync: MeshSyncView { last_ms: Some(2_000), ..MeshSyncView::default() },
+            changes: MeshSyncChanges { history_events: 2, ..MeshSyncChanges::default() },
+        });
+        assert_eq!(w.library_load.seq(), lib_before, "history-only sync must not reload library");
+        assert_eq!(w.home_build.asked_seq(), home_asked_before, "history-only sync must not rebuild Home");
+        assert_eq!(w.home_build.generation(), home_gen_before + 1, "history-only sync marks Home dirty lazily");
+        assert_eq!(w.recs.plays_count(), 1);
+        assert!(!w.recs.has_due(), "1 play must not trigger immediate recs rebuild");
+
+        // Reaching PLAYS_PER_BUILD (20) via history-only sync schedules a debounced recs build.
+        w.mesh_command(Command::MeshSyncReport {
+            node_id: "pi".into(),
+            sync: MeshSyncView { last_ms: Some(3_000), ..MeshSyncView::default() },
+            changes: MeshSyncChanges { history_events: 38, ..MeshSyncChanges::default() },
+        });
+        assert_eq!(w.library_load.seq(), lib_before);
+        assert_eq!(w.home_build.asked_seq(), home_asked_before);
+        assert_eq!(w.recs.plays_count(), 0);
+        assert!(w.recs.has_due());
+
+        // Catalog or user-data sync DOES reload library and Home.
+        w.mesh_command(Command::MeshSyncReport {
+            node_id: "pi".into(),
+            sync: MeshSyncView { last_ms: Some(4_000), ..MeshSyncView::default() },
+            changes: MeshSyncChanges { user_data: true, ..MeshSyncChanges::default() },
+        });
+        assert_eq!(w.library_load.seq(), lib_before + 1);
+        assert_eq!(w.home_build.asked_seq(), home_asked_before + 1);
     }
 }

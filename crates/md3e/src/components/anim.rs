@@ -38,7 +38,11 @@ where
         } else {
             a.set_target(target, t);
         }
-        (a.value(t), a.is_settled(t))
+        let (value, settled) = a.value_and_settled(t);
+        if settled {
+            a.snap(value);
+        }
+        (value, settled)
     });
     if !settled {
         ctx.request_repaint();

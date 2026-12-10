@@ -14,8 +14,10 @@ use egui::epaint::{Mesh, PathShape, Vertex, WHITE_UV};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, pos2, vec2};
 
 use crate::MaterialShape;
+use crate::corner_rounding::CornerRounding;
 use crate::cubic::Cubic;
 use crate::point::Point;
+use crate::polygon::RoundedPolygon;
 use crate::triangulate::triangulate;
 
 /// Flattening tolerance used by the `fill_*` helpers, in physical pixels.
@@ -318,14 +320,91 @@ fn flatten_unit(cubics: &[Cubic], tolerance: f32) -> Vec<Pos2> {
     out
 }
 
-fn cached_material_shape(shape: MaterialShape, bucket: i32, unit_tol: f32) -> Arc<CachedShape> {
-    static CACHE: OnceLock<Mutex<HashMap<(MaterialShape, i32), Arc<CachedShape>>>> = OnceLock::new();
+/// Moves `polygon` so its centre of area sits at `(0.5, 0.5)` and scales it
+/// uniformly to fit the circle inscribed in `[0, 1]^2`.
+pub fn centre_polygon(polygon: &RoundedPolygon) -> RoundedPolygon {
+    let pts: Vec<Point> = polygon
+        .cubics()
+        .iter()
+        .flat_map(|c| (0..16).map(move |k| c.point_on_curve(k as f32 / 16.0)))
+        .collect();
+    let (mut area, mut cx, mut cy) = (0.0f32, 0.0f32, 0.0f32);
+    for (i, a) in pts.iter().enumerate() {
+        let b = pts[(i + 1) % pts.len()];
+        let cross = a.x * b.y - b.x * a.y;
+        area += cross;
+        cx += (a.x + b.x) * cross;
+        cy += (a.y + b.y) * cross;
+    }
+    if area.abs() < 1e-6 {
+        return polygon.clone();
+    }
+    let (cx, cy) = (cx / (3.0 * area), cy / (3.0 * area));
+    let reach = pts
+        .iter()
+        .map(|p| ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt())
+        .fold(0.0f32, f32::max)
+        .max(1e-3);
+    let k = 0.5 / reach;
+    polygon.transformed(|x, y| (0.5 + (x - cx) * k, 0.5 + (y - cy) * k))
+}
+
+/// Static centred outline for `shape` (see [`centre_polygon`]), built once.
+pub fn centred_polygon(shape: MaterialShape) -> &'static RoundedPolygon {
+    static CACHE: [OnceLock<RoundedPolygon>; MaterialShape::ALL.len()] =
+        [const { OnceLock::new() }; MaterialShape::ALL.len()];
+    CACHE[shape.index()].get_or_init(|| centre_polygon(shape.polygon()))
+}
+
+/// Static centred cubics for `shape`.
+pub fn centred_cubics(shape: MaterialShape) -> &'static [Cubic] {
+    centred_polygon(shape).cubics()
+}
+
+/// Static normalized rounded unit square (corner radius 0.1) used for paused covers.
+pub fn cover_square_polygon() -> &'static RoundedPolygon {
+    static POLY: OnceLock<RoundedPolygon> = OnceLock::new();
+    POLY.get_or_init(|| {
+        RoundedPolygon::rectangle(
+            1.0,
+            1.0,
+            CornerRounding::new(0.1, 0.0),
+            None,
+            Point::new(0.5, 0.5),
+        )
+        .expect("unit square")
+        .normalized()
+    })
+}
+
+/// Static cubics for [`cover_square_polygon`].
+pub fn cover_square_cubics() -> &'static [Cubic] {
+    cover_square_polygon().cubics()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum CacheKind {
+    Material(MaterialShape, bool),
+    CoverSquare,
+}
+
+fn cached_shape(kind: CacheKind, bucket: i32, unit_tol: f32) -> Arc<CachedShape> {
+    static CACHE: OnceLock<Mutex<HashMap<(CacheKind, i32), Arc<CachedShape>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(shape, bucket)) {
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(kind, bucket))
+    {
         return Arc::clone(hit);
     }
 
-    let raw_path = flatten_unit(shape.polygon().cubics(), unit_tol);
+    let cubics = match kind {
+        CacheKind::Material(shape, true) => centred_cubics(shape),
+        CacheKind::Material(shape, false) => shape.polygon().cubics(),
+        CacheKind::CoverSquare => cover_square_cubics(),
+    };
+    let raw_path = flatten_unit(cubics, unit_tol);
     let mut pts: Vec<Pos2> = Vec::with_capacity(raw_path.len());
     for p in raw_path {
         if pts.last().is_none_or(|l| l.distance_sq(p) > 1e-12) {
@@ -355,27 +434,40 @@ fn cached_material_shape(shape: MaterialShape, bucket: i32, unit_tol: f32) -> Ar
     });
 
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    Arc::clone(guard.entry((shape, bucket)).or_insert(entry))
+    Arc::clone(guard.entry((kind, bucket)).or_insert(entry))
+}
+
+fn cached_material_shape(
+    shape: MaterialShape,
+    centred: bool,
+    bucket: i32,
+    unit_tol: f32,
+) -> Arc<CachedShape> {
+    cached_shape(CacheKind::Material(shape, centred), bucket, unit_tol)
 }
 
 /// Recognizes slices that borrow directly from a static [`MaterialShape::polygon`]
-/// so existing callers passing `shape.polygon().cubics()` automatically hit the
-/// triangulated mesh cache without changing call sites.
-fn material_shape_of(cubics: &[Cubic]) -> Option<MaterialShape> {
+/// or [`centred_polygon`] so callers passing static cubics automatically hit the
+/// triangulated mesh cache.
+fn material_shape_of(cubics: &[Cubic]) -> Option<(MaterialShape, bool)> {
     if cubics.is_empty() {
         return None;
     }
-    static TABLE: OnceLock<Vec<(&'static [Cubic], MaterialShape)>> = OnceLock::new();
+    static TABLE: OnceLock<Vec<(&'static [Cubic], MaterialShape, bool)>> = OnceLock::new();
     let table = TABLE.get_or_init(|| {
-        MaterialShape::ALL
-            .iter()
-            .map(|&s| (s.polygon().cubics(), s))
-            .collect()
+        let mut entries = Vec::with_capacity(MaterialShape::ALL.len() * 2);
+        for &s in &MaterialShape::ALL {
+            entries.push((s.polygon().cubics(), s, false));
+            entries.push((centred_cubics(s), s, true));
+        }
+        entries
     });
     table
         .iter()
-        .find(|(slice, _)| slice.len() == cubics.len() && std::ptr::eq(slice.as_ptr(), cubics.as_ptr()))
-        .map(|&(_, s)| s)
+        .find(|(slice, _, _)| {
+            slice.len() == cubics.len() && std::ptr::eq(slice.as_ptr(), cubics.as_ptr())
+        })
+        .map(|&(_, s, centred)| (s, centred))
 }
 
 fn mesh_from_cached(
@@ -432,10 +524,11 @@ fn mesh_from_cached(
         let half = feather * 0.5;
         mesh.reserve_vertices(n * 2);
         let mut outer = Vec::with_capacity(n);
+        let mut prev_n = edge_normal(pts[n - 1], pts[0]);
         for i in 0..n {
-            let n0 = edge_normal(pts[(i + n - 1) % n], pts[i]);
-            let n1 = edge_normal(pts[i], pts[(i + 1) % n]);
-            let m = n0 + n1;
+            let next_n = edge_normal(pts[i], pts[(i + 1) % n]);
+            let m = prev_n + next_n;
+            prev_n = next_n;
             let offset = m * (2.0 / m.length_sq().max(0.25));
             push(&mut mesh, pts[i] - offset * half, color);
             outer.push(pts[i] + offset * half);
@@ -468,7 +561,20 @@ pub fn fill_material_mesh(
     options: &FillOptions,
 ) -> Mesh {
     let (bucket, unit_tol) = unit_tolerance_bucket(rect, options.tolerance);
-    let cached = cached_material_shape(shape, bucket, unit_tol);
+    let cached = cached_material_shape(shape, false, bucket, unit_tol);
+    mesh_from_cached(&cached, rect, rotation, color, None, options.feather)
+}
+
+/// Cached flat-color mesh for a centred static [`MaterialShape`] (see [`centred_polygon`]).
+pub fn fill_material_mesh_centred(
+    shape: MaterialShape,
+    rect: Rect,
+    rotation: f32,
+    color: Color32,
+    options: &FillOptions,
+) -> Mesh {
+    let (bucket, unit_tol) = unit_tolerance_bucket(rect, options.tolerance);
+    let cached = cached_material_shape(shape, true, bucket, unit_tol);
     mesh_from_cached(&cached, rect, rotation, color, None, options.feather)
 }
 
@@ -483,7 +589,48 @@ pub fn texture_material_mesh(
     options: &FillOptions,
 ) -> Mesh {
     let (bucket, unit_tol) = unit_tolerance_bucket(rect, options.tolerance);
-    let cached = cached_material_shape(shape, bucket, unit_tol);
+    let cached = cached_material_shape(shape, false, bucket, unit_tol);
+    mesh_from_cached(&cached, rect, rotation, tint, Some((texture_id, uv)), options.feather)
+}
+
+/// Cached textured mesh for a centred static [`MaterialShape`] (see [`centred_polygon`]).
+pub fn texture_material_mesh_centred(
+    shape: MaterialShape,
+    rect: Rect,
+    rotation: f32,
+    texture_id: TextureId,
+    uv: Rect,
+    tint: Color32,
+    options: &FillOptions,
+) -> Mesh {
+    let (bucket, unit_tol) = unit_tolerance_bucket(rect, options.tolerance);
+    let cached = cached_material_shape(shape, true, bucket, unit_tol);
+    mesh_from_cached(&cached, rect, rotation, tint, Some((texture_id, uv)), options.feather)
+}
+
+/// Cached flat-color mesh for the paused rounded cover square (zero ear-clipping per frame).
+pub fn fill_cover_square_mesh(
+    rect: Rect,
+    rotation: f32,
+    color: Color32,
+    options: &FillOptions,
+) -> Mesh {
+    let (bucket, unit_tol) = unit_tolerance_bucket(rect, options.tolerance);
+    let cached = cached_shape(CacheKind::CoverSquare, bucket, unit_tol);
+    mesh_from_cached(&cached, rect, rotation, color, None, options.feather)
+}
+
+/// Cached textured mesh for the paused rounded cover square (zero ear-clipping per frame).
+pub fn texture_cover_square_mesh(
+    rect: Rect,
+    rotation: f32,
+    texture_id: TextureId,
+    uv: Rect,
+    tint: Color32,
+    options: &FillOptions,
+) -> Mesh {
+    let (bucket, unit_tol) = unit_tolerance_bucket(rect, options.tolerance);
+    let cached = cached_shape(CacheKind::CoverSquare, bucket, unit_tol);
     mesh_from_cached(&cached, rect, rotation, tint, Some((texture_id, uv)), options.feather)
 }
 
@@ -497,6 +644,21 @@ pub fn fill_material_shape(
 ) {
     let opts = FillOptions::for_ppp(painter.ctx().pixels_per_point());
     let mesh = fill_material_mesh(shape, rect, rotation, color, &opts);
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
+/// Fills a centred static [`MaterialShape`] using its cached triangulation.
+pub fn fill_material_shape_centred(
+    painter: &Painter,
+    shape: MaterialShape,
+    rect: Rect,
+    rotation: f32,
+    color: Color32,
+) {
+    let opts = FillOptions::for_ppp(painter.ctx().pixels_per_point());
+    let mesh = fill_material_mesh_centred(shape, rect, rotation, color, &opts);
     if !mesh.is_empty() {
         painter.add(Shape::mesh(mesh));
     }
@@ -519,6 +681,23 @@ pub fn clip_material_texture(
     }
 }
 
+/// Clips a texture to a centred static [`MaterialShape`] using its cached triangulation.
+pub fn clip_material_texture_centred(
+    painter: &Painter,
+    shape: MaterialShape,
+    rect: Rect,
+    rotation: f32,
+    texture_id: TextureId,
+    uv: Rect,
+    tint: Color32,
+) {
+    let opts = FillOptions::for_ppp(painter.ctx().pixels_per_point());
+    let mesh = texture_material_mesh_centred(shape, rect, rotation, texture_id, uv, tint, &opts);
+    if !mesh.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+}
+
 /// Mesh filling the outline with a flat `color`.
 pub fn fill_mesh(
     cubics: &[Cubic],
@@ -527,8 +706,12 @@ pub fn fill_mesh(
     color: Color32,
     options: &FillOptions,
 ) -> Mesh {
-    if let Some(shape) = material_shape_of(cubics) {
-        return fill_material_mesh(shape, rect, rotation, color, options);
+    if let Some((shape, centred)) = material_shape_of(cubics) {
+        return if centred {
+            fill_material_mesh_centred(shape, rect, rotation, color, options)
+        } else {
+            fill_material_mesh(shape, rect, rotation, color, options)
+        };
     }
     let path = shape_path(cubics, rect, rotation, options.tolerance);
     build_mesh(&path, color, None, options.feather)
@@ -548,8 +731,12 @@ pub fn texture_mesh(
     tint: Color32,
     options: &FillOptions,
 ) -> Mesh {
-    if let Some(shape) = material_shape_of(cubics) {
-        return texture_material_mesh(shape, rect, rotation, texture_id, uv, tint, options);
+    if let Some((shape, centred)) = material_shape_of(cubics) {
+        return if centred {
+            texture_material_mesh_centred(shape, rect, rotation, texture_id, uv, tint, options)
+        } else {
+            texture_material_mesh(shape, rect, rotation, texture_id, uv, tint, options)
+        };
     }
     let path = shape_path(cubics, rect, rotation, options.tolerance);
     let tex_rect = cover_bounds(rect, &path);
@@ -687,6 +874,19 @@ mod uv_tests {
             // Static slice automatically routes through the cached path too.
             let auto = fill_mesh(shape.polygon().cubics(), rect, 0.35, Color32::WHITE, &opts);
             assert_eq!(auto.indices, fill.indices);
+            // Centred material shapes route through the centred cache directly and via slice lookup.
+            let fill_c = fill_material_mesh_centred(shape, rect, 0.35, Color32::WHITE, &opts);
+            let auto_c = fill_mesh(centred_cubics(shape), rect, 0.35, Color32::WHITE, &opts);
+            assert_eq!(auto_c.indices, fill_c.indices);
+            let tex_c = texture_material_mesh_centred(shape, rect, 0.35, TextureId::default(), uv, Color32::WHITE, &opts);
+            assert_eq!(fill_c.indices.len(), tex_c.indices.len());
+            for v in &tex_c.vertices {
+                assert!(
+                    v.uv.x >= -1e-3 && v.uv.x <= 1.0 + 1e-3 && v.uv.y >= -1e-3 && v.uv.y <= 1.0 + 1e-3,
+                    "centred {shape:?} vertex UV outside [0,1]: {:?}",
+                    v.uv
+                );
+            }
         }
     }
 }

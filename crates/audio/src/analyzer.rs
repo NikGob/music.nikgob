@@ -92,6 +92,12 @@ impl Analyzer {
         &self.bands
     }
 
+    /// Copies the smoothed band levels into `dst`, reusing its allocation.
+    pub fn copy_bands_into(&self, dst: &mut Vec<f32>) {
+        dst.clear();
+        dst.extend_from_slice(&self.bands);
+    }
+
     /// Bass (20-150 Hz) energy, 0.0..=1.0, attack/release smoothed and never
     /// above 1.0.
     #[must_use]
@@ -118,6 +124,32 @@ impl Analyzer {
         self.update_with_dt(dt);
     }
 
+    /// Analyzes only the 20–150 Hz bass energy, skipping the 64-band spectrum
+    /// pass and per-band smoothing. Leaves [`Self::bands`] untouched.
+    pub fn update_bass_only(&mut self) {
+        let now = Instant::now();
+        let dt = self
+            .last_update
+            .map_or(Duration::from_millis(16), |t| now - t);
+        self.last_update = Some(now);
+        self.update_bass_only_with_dt(dt);
+    }
+
+    /// Like [`update_bass_only`](Self::update_bass_only) with an explicit time step.
+    pub fn update_bass_only_with_dt(&mut self, dt: Duration) {
+        let dt = dt.as_secs_f32().clamp(0.001, 0.25);
+        let rate = self.tap.sample_rate();
+        let written = self.tap.written();
+        let fresh = written != self.last_written && self.tap.snapshot(&mut self.samples);
+        self.last_written = written;
+
+        let mut bass_target = 0.0;
+        if fresh && self.run_fft() {
+            bass_target = bass_from_spectrum(&self.spectrum, rate);
+        }
+        self.bass = smooth(self.bass, bass_target, dt, BASS_ATTACK, BASS_RELEASE);
+    }
+
     /// Like [`update`](Self::update) with an explicit time step (tests,
     /// fixed-rate drivers).
     pub fn update_with_dt(&mut self, dt: Duration) {
@@ -133,40 +165,41 @@ impl Analyzer {
             if self.edges_rate != rate {
                 self.rebuild_edges(rate);
             }
-            for ((x, s), w) in self
-                .input
-                .iter_mut()
-                .zip(self.samples.iter())
-                .zip(&self.window)
-            {
-                *x = s * w;
-            }
-            if self
-                .fft
-                .process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch)
-                .is_ok()
-            {
+            if self.run_fft() {
                 // A full-scale sine under a Hann window peaks at N/4.
                 let k = 4.0 / SNAPSHOT_LEN as f32;
                 for (a, c) in self.amplitude.iter_mut().zip(&self.spectrum) {
-                    *a = c.norm() * k;
+                    *a = c.norm_sqr();
                 }
                 for (target, &(lo, hi)) in self.targets.iter_mut().zip(&self.edges) {
-                    let peak = self.amplitude[lo..=hi].iter().copied().fold(0.0, f32::max);
+                    let peak_sq = self.amplitude[lo..=hi].iter().copied().fold(0.0, f32::max);
+                    let peak = peak_sq.sqrt() * k;
                     *target = ((db(peak) + BAND_RANGE_DB) / BAND_RANGE_DB).clamp(0.0, 1.0);
                 }
-                let bin_hz = rate as f32 / SNAPSHOT_LEN as f32;
-                let lo = ((BASS_LOW_HZ / bin_hz).ceil() as usize).max(1);
-                let hi = ((BASS_HIGH_HZ / bin_hz).floor() as usize).min(self.amplitude.len() - 1);
-                let power: f32 = self.amplitude[lo..=hi].iter().map(|a| a * a * 0.5).sum();
-                bass_target = ((db(power.sqrt()) - BASS_FLOOR_DB) / (BASS_CEIL_DB - BASS_FLOOR_DB))
-                    .clamp(0.0, 1.0);
+                bass_target = bass_from_spectrum(&self.spectrum, rate);
             }
         }
+        let attack_alpha = 1.0 - (-dt / BAND_ATTACK).exp();
+        let release_alpha = 1.0 - (-dt / BAND_RELEASE).exp();
         for (v, &t) in self.bands.iter_mut().zip(&self.targets) {
-            *v = smooth(*v, t, dt, BAND_ATTACK, BAND_RELEASE);
+            let alpha = if t > *v { attack_alpha } else { release_alpha };
+            *v = (*v + (t - *v) * alpha).clamp(0.0, 1.0);
         }
         self.bass = smooth(self.bass, bass_target, dt, BASS_ATTACK, BASS_RELEASE);
+    }
+
+    fn run_fft(&mut self) -> bool {
+        for ((x, s), w) in self
+            .input
+            .iter_mut()
+            .zip(self.samples.iter())
+            .zip(&self.window)
+        {
+            *x = s * w;
+        }
+        self.fft
+            .process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch)
+            .is_ok()
     }
 
     fn rebuild_edges(&mut self, rate: u32) {
@@ -185,6 +218,23 @@ impl Analyzer {
             .collect();
         self.edges_rate = rate;
     }
+}
+
+fn bass_from_spectrum(spectrum: &[Complex<f32>], rate: u32) -> f32 {
+    let bin_hz = rate as f32 / SNAPSHOT_LEN as f32;
+    let lo = ((BASS_LOW_HZ / bin_hz).ceil() as usize).max(1);
+    let hi = ((BASS_HIGH_HZ / bin_hz).floor() as usize).min(spectrum.len() - 1);
+    if lo > hi {
+        return 0.0;
+    }
+    // A full-scale sine under a Hann window peaks at N/4.
+    let k = 4.0 / SNAPSHOT_LEN as f32;
+    let power_scale = 0.5 * k * k;
+    let power: f32 = spectrum[lo..=hi]
+        .iter()
+        .map(|c| c.norm_sqr() * power_scale)
+        .sum();
+    ((db(power.sqrt()) - BASS_FLOOR_DB) / (BASS_CEIL_DB - BASS_FLOOR_DB)).clamp(0.0, 1.0)
 }
 
 fn db(amplitude: f32) -> f32 {
@@ -281,5 +331,54 @@ mod tests {
         let mut a = Analyzer::new(Arc::clone(&tap));
         a.update_with_dt(Duration::from_millis(16));
         assert_eq!(a.bass_energy(), 0.0);
+    }
+
+    #[test]
+    fn copy_bands_into_reuses_destination_capacity() {
+        let tap = Arc::new(VisualizerTap::new());
+        tap.set_sample_rate(48_000);
+        feed_sine(&tap, 60.0, 0.5, 0, 8192);
+        let mut a = Analyzer::new(Arc::clone(&tap));
+        settle(&mut a, &tap, 60.0, 0.5);
+
+        let mut dst = Vec::with_capacity(DEFAULT_BANDS);
+        let ptr = dst.as_ptr();
+        a.copy_bands_into(&mut dst);
+        assert_eq!(dst.as_slice(), a.bands());
+        assert_eq!(dst.as_ptr(), ptr, "reuses existing Vec allocation");
+    }
+
+    #[test]
+    fn update_bass_only_matches_full_update() {
+        let tap_full = Arc::new(VisualizerTap::new());
+        let tap_bass = Arc::new(VisualizerTap::new());
+        tap_full.set_sample_rate(48_000);
+        tap_bass.set_sample_rate(48_000);
+        feed_sine(&tap_full, 60.0, 0.5, 0, 8192);
+        feed_sine(&tap_bass, 60.0, 0.5, 0, 8192);
+
+        let mut full = Analyzer::new(Arc::clone(&tap_full));
+        let mut bass_only = Analyzer::new(Arc::clone(&tap_bass));
+        let mut pos = 8192;
+        for step in 0..80 {
+            let (hz, amp) = if step < 40 { (60.0, 0.5) } else { (5000.0, 0.5) };
+            feed_sine(&tap_full, hz, amp, pos, 768);
+            feed_sine(&tap_bass, hz, amp, pos, 768);
+            pos += 768;
+            full.update_with_dt(Duration::from_millis(16));
+            bass_only.update_bass_only_with_dt(Duration::from_millis(16));
+            assert!(
+                (full.bass_energy() - bass_only.bass_energy()).abs() < 1e-5,
+                "step {step}: full={} bass_only={}",
+                full.bass_energy(),
+                bass_only.bass_energy(),
+            );
+        }
+        // Release to zero without fresh samples matches too.
+        for _ in 0..40 {
+            full.update_with_dt(Duration::from_millis(16));
+            bass_only.update_bass_only_with_dt(Duration::from_millis(16));
+            assert!((full.bass_energy() - bass_only.bass_energy()).abs() < 1e-5);
+        }
     }
 }

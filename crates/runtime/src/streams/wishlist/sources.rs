@@ -83,7 +83,7 @@ impl Worker {
                 }
                 (WishlistScope::Album, Some(r)) => self
                     .lib
-                    .tracks_of_release(r.id)
+                    .tracks_of_release_all(r.id)
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|t| super::items::has_real_file(t))
@@ -136,6 +136,29 @@ impl Worker {
         }
     }
 
+    /// Once after an update adds new built-in download sources (or new
+    /// Junkyard backends), wake waiting `NoTorrent` / backed-off items so they
+    /// try the new sources right away instead of sitting on a weekly timer.
+    pub(crate) fn wake_for_new_builtin_sources(&mut self) {
+        const KEY: &str = "sources_catalog_v2";
+        const SIG: &str = "monochrome+zophar+jiosaavn+junkyard_v2";
+        let has_saved_sources = !self.state.read().prefs.download_sources.is_empty();
+        if !has_saved_sources {
+            return;
+        }
+        let prev = self.lib.cache_get(KEY).ok().flatten().map(|(_, v)| v);
+        if prev.as_deref() == Some(SIG) {
+            return;
+        }
+        let _ = self.lib.cache_put(KEY, Self::now(), SIG);
+        for key in [SourceKey::Monochrome, SourceKey::Zophar, SourceKey::JioSaavn, SourceKey::Junkyard] {
+            if self.state.read().prefs.source_on(key) {
+                self.streaming.wish.enabled.insert(key);
+            }
+        }
+        self.wish_sources_ready();
+    }
+
     /// Something can search for the items by itself.
     pub(crate) fn can_download(&self) -> bool {
         !self.download_sources().is_empty()
@@ -144,7 +167,11 @@ impl Worker {
     /// The quality of the copy `item`'s track has (saved from YouTube),
     /// if that is all it has.
     pub(super) fn copy_quality(&self, item: &WishlistItem) -> Option<i32> {
-        let src = self.lib.active_source(item.track_id?).ok().flatten()?;
+        let track = item.track_id?;
+        if self.lib.recording_has_file(track).unwrap_or(false) {
+            return None;
+        }
+        let src = self.lib.active_source(track).ok().flatten()?;
         (src.kind.is_local() && src.quality_score <= score::SAVED_STREAM).then_some(src.quality_score)
     }
 
@@ -206,8 +233,7 @@ impl Worker {
 
     /// What turned the downloads away, kept for the next run ([`backoff`]).
     pub(super) fn save_backoff(&self) {
-        let w = &self.streaming.wish;
-        let saved = backoff::Saved::of(&w.pauses, &w.refusals, &w.later, &w.retry_only, &w.tries, Instant::now(), Self::now());
+        let saved = backoff::Saved::of(&self.streaming.wish, Instant::now(), Self::now());
         match serde_json::to_string(&saved) {
             Ok(json) => {
                 if let Err(e) = self.lib.cache_put(backoff::KEY, Self::now(), &json) {
@@ -240,6 +266,7 @@ impl Worker {
         };
         let later: HashMap<WishlistId, u32> = r.later.into_iter().filter(|(id, _)| open(id)).collect();
         let retry_only: HashMap<WishlistId, Vec<SourceKey>> = r.retry_only.into_iter().filter(|(id, _)| open(id)).collect();
+        let asked: HashMap<WishlistId, HashMap<SourceKey, i64>> = r.asked.into_iter().filter(|(id, _)| open(id)).collect();
         for key in SourceKey::ALL {
             if let Some(until) = r.pauses.until(key, now) {
                 log::info!("wishlist: {key:?} still sits out for {} min", (until - now).as_secs() / 60);
@@ -251,5 +278,7 @@ impl Worker {
         w.later = later;
         w.retry_only = retry_only;
         w.tries = r.tries;
+        w.asked = asked;
+        w.upgrade_runs = r.upgrade_runs;
     }
 }

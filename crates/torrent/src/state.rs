@@ -24,6 +24,10 @@ pub(crate) struct Record {
     pub completed_at: Option<u64>,
     /// Bytes uploaded over all runs.
     pub uploaded: u64,
+    /// Paused automatically by the active-seed cap so it can rotate back in
+    /// when a slot opens; user-paused torrents keep this `false`.
+    #[serde(default)]
+    pub auto_paused: bool,
     /// Last live counter value seen in this run (not persisted).
     #[serde(skip)]
     pub last_live: u64,
@@ -216,6 +220,7 @@ mod tests {
                 added_at: 1,
                 completed_at: Some(5),
                 uploaded: 42,
+                auto_paused: true,
                 last_live: 9,
             },
         );
@@ -226,7 +231,24 @@ mod tests {
         assert_eq!(back.started_at, 100);
         assert_eq!(back.last_start, 200);
         let r = &back.torrents["ab"];
-        assert_eq!((r.completed_at, r.uploaded, r.last_live), (Some(5), 42, 0));
+        assert_eq!(
+            (r.completed_at, r.uploaded, r.auto_paused, r.last_live),
+            (Some(5), 42, true, 0)
+        );
+    }
+
+    #[test]
+    fn legacy_record_without_auto_paused_defaults_false() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            StateFile::path(dir.path()),
+            br#"{"started_at":10,"last_start":20,"torrents":{"cd":{"added_at":1,"completed_at":5,"uploaded":99}}}"#,
+        )
+        .unwrap();
+        let s = StateFile::load(dir.path(), 30);
+        let r = &s.torrents["cd"];
+        assert!(!r.auto_paused);
+        assert_eq!((r.added_at, r.completed_at, r.uploaded), (1, Some(5), 99));
     }
 
     #[test]

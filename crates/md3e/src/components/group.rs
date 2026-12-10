@@ -99,7 +99,7 @@ impl ButtonGroup {
                     Item::Button(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
                     Item::Icon(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
                 };
-                if r.is_pointer_button_down_on() {
+                if super::button::press_shown(ui.ctx(), r.id, r.is_pointer_button_down_on()) {
                     now_pressed = Some(i);
                 }
                 responses.push(r);

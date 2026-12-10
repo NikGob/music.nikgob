@@ -41,7 +41,7 @@ fn bar_words_in(bar: UpgradeBar, loc: Locale) -> &'static str {
     }
 }
 /// Searches for better copies that start in an hour at most…
-const PER_HOUR: usize = 4;
+const PER_HOUR: usize = 1;
 /// …and how many of them search or download at once.
 const AT_ONCE: usize = 1;
 /// Maximum open unreviewed upgrade proposals waiting in «Подтверди» before
@@ -49,10 +49,12 @@ const AT_ONCE: usize = 1;
 const MAX_PENDING_CONFIRM: usize = 3;
 /// Minimum spacing between automatic background upgrade searches so proposals
 /// trickle in calmly instead of bursting all at once.
-const MIN_GAP: Duration = Duration::from_secs(15 * 60);
+const MIN_GAP: Duration = Duration::from_secs(60 * 60);
 /// The first one starts this long after the app did (it has enough to do then).
 const FIRST_AFTER: Duration = Duration::from_secs(10 * 60);
 const HOUR: Duration = Duration::from_secs(3600);
+const HOUR_MS: i64 = HOUR.as_millis() as i64;
+const MIN_GAP_MS: i64 = MIN_GAP.as_millis() as i64;
 /// An album with this many files below the bar is looked for as a whole.
 const ALBUM_FROM: usize = 2;
 /// Items one tick looks at, at most (one that needs nothing any more is
@@ -61,10 +63,14 @@ const ROUNDS: usize = 8;
 /// Files below the bar a new item is picked from (the worst first).
 const CANDIDATES: u32 = 50;
 
-/// How many searches for better copies may start at `now`: `recent` are
-/// the starts of the ones before, `busy` the ones searching or downloading.
-pub(crate) fn upgrade_slots(recent: &[Instant], busy: usize, now: Instant) -> usize {
-    let last_hour = recent.iter().filter(|t| now.saturating_duration_since(**t) < HOUR).count();
+/// How many searches for better copies may start at `now_ms` (unix ms):
+/// `recent` are the starts of the ones before (unix ms), `busy` the ones
+/// searching or downloading.
+pub(crate) fn upgrade_slots(recent: &[i64], busy: usize, now_ms: i64) -> usize {
+    let last_hour = recent
+        .iter()
+        .filter(|t| now_ms >= **t && now_ms - **t < HOUR_MS)
+        .count();
     PER_HOUR.saturating_sub(last_hour).min(AT_ONCE.saturating_sub(busy))
 }
 
@@ -73,18 +79,18 @@ pub(crate) fn upgrade_slots(recent: &[Instant], busy: usize, now: Instant) -> us
 /// proposals are already waiting in «Подтверди», and spaces consecutive
 /// starts by at least [`MIN_GAP`].
 pub(crate) fn upgrade_slots_capped(
-    recent: &[Instant],
+    recent: &[i64],
     busy: usize,
     pending_confirm: usize,
-    now: Instant,
+    now_ms: i64,
 ) -> usize {
     if pending_confirm >= MAX_PENDING_CONFIRM {
         return 0;
     }
-    if recent.iter().any(|t| now.saturating_duration_since(*t) < MIN_GAP) {
+    if recent.iter().any(|t| now_ms >= *t && now_ms - *t < MIN_GAP_MS) {
         return 0;
     }
-    upgrade_slots(recent, busy, now)
+    upgrade_slots(recent, busy, now_ms)
 }
 
 /// When an item searched at `now_ms` is searched again (unix ms); `None`:
@@ -481,6 +487,20 @@ impl Worker {
         if now.saturating_duration_since(since) < FIRST_AFTER {
             return;
         }
+        let now_ms = Self::now();
+        let before_runs = self.streaming.wish.upgrade_runs.len();
+        self.streaming
+            .wish
+            .upgrade_runs
+            .retain(|t| now_ms >= *t && now_ms - *t < HOUR_MS);
+        if self.streaming.wish.upgrade_runs.len() != before_runs {
+            self.save_backoff();
+        }
+        // Fast path: if the hourly/gap pacing budget is already exhausted in
+        // memory, skip all SQLite wishlist scans until the gap elapses.
+        if upgrade_slots_capped(&self.streaming.wish.upgrade_runs, 0, 0, now_ms) == 0 {
+            return;
+        }
         // The wishlist's own items first: they take the slots they need.
         let limit = self.state.read().prefs.auto_download_limit.max(1) as usize;
         let (mut busy, mut busy_upgrades) = (0, 0);
@@ -497,15 +517,15 @@ impl Worker {
             .into_iter()
             .filter(|i| i.origin == WishlistOrigin::Upgrade)
             .count();
-        self.streaming.wish.upgrade_runs.retain(|t| now.saturating_duration_since(*t) < HOUR);
         let mut free = upgrade_slots_capped(
             &self.streaming.wish.upgrade_runs,
             busy_upgrades,
             pending_confirm,
-            now,
+            now_ms,
         )
         .min(limit.saturating_sub(busy));
-        let now_ms = Self::now();
+        let mut dirty = false;
+        let mut backoff_dirty = false;
         for _ in 0..ROUNDS {
             if free == 0 {
                 break;
@@ -518,12 +538,24 @@ impl Worker {
             let ranks = self.upgrade_ranks(&item).unwrap_or_default();
             if !ranks.iter().any(|f| f.rank < line && f.beaten_by(line)) {
                 log::info!("upgrade: {} needs nothing better now", item.title.as_deref().unwrap_or("?"));
-                self.upgrade_drop(item.id);
+                self.upgrade_drop_batch(item.id, false);
+                dirty = true;
+                backoff_dirty = true;
                 continue;
             }
-            self.streaming.wish.upgrade_runs.push(now);
-            free -= 1;
-            self.wish_search(item);
+            let (started, touched) = self.wish_search_item_batch(item, false);
+            dirty |= touched;
+            if started {
+                self.streaming.wish.upgrade_runs.push(now_ms);
+                backoff_dirty = true;
+                free -= 1;
+            }
+        }
+        if backoff_dirty {
+            self.save_backoff();
+        }
+        if dirty {
+            self.publish_wishlist();
         }
     }
 
@@ -535,8 +567,10 @@ impl Worker {
             .upgrade_candidates(bar.score(), CANDIDATES)
             .ok()?
             .into_iter()
-            .find(|(t, ..)| {
-                self.upgrade_wants(*t) && !self.lib.active_source(*t).ok().flatten().is_some_and(|s| self.nothing_better(&s))
+            .find(|(t, _, q)| {
+                self.upgrade_wants(*t)
+                    && (*q < score::CD_LOSSLESS
+                        || !self.lib.active_source(*t).ok().flatten().is_some_and(|s| self.nothing_better(&s)))
             })?;
         let album: Option<ReleaseId> = release.filter(|r| {
             let below = self
@@ -544,9 +578,12 @@ impl Worker {
                 .tracks_of_release(*r)
                 .unwrap_or_default()
                 .iter()
+                .filter(|t| t.has_local && t.quality.is_some_and(|q| below_bar(q, bar)))
                 .filter(|t| self.upgrade_wants(t.id))
-                .filter_map(|t| self.lib.active_source(t.id).ok().flatten())
-                .filter(|s| s.kind.is_local() && below_bar(s.quality_score, bar) && !self.nothing_better(s))
+                .filter(|t| {
+                    t.quality.is_none_or(|q| q < score::CD_LOSSLESS)
+                        || !self.lib.active_source(t.id).ok().flatten().is_some_and(|s| self.nothing_better(&s))
+                })
                 .count();
             below >= ALBUM_FROM
         });
@@ -576,10 +613,17 @@ impl Worker {
     /// The item goes: it needs nothing any more, or the user turned the
     /// search off.
     pub(super) fn upgrade_drop(&mut self, id: WishlistId) {
+        self.upgrade_drop_batch(id, true);
+    }
+
+    fn upgrade_drop_batch(&mut self, id: WishlistId, publish: bool) {
         let _ = self.lib.delete_wishlist_item(id);
         self.upgrade_forget(id);
         self.wish_line_drop(id);
-        self.publish_wishlist();
+        if publish {
+            self.save_backoff();
+            self.publish_wishlist();
+        }
     }
 
     /// What the pipeline kept of the item.
@@ -593,6 +637,7 @@ impl Worker {
         w.later.remove(&id);
         w.retry_only.remove(&id);
         w.asked.remove(&id);
+        w.tries.forget(id);
         w.upgrade_from.remove(&id);
         w.upgrade_have.remove(&id);
         w.upgrade_dups.remove(&id);
@@ -613,6 +658,7 @@ impl Worker {
             self.upgrade_forget(i.id);
             self.wish_line_drop(i.id);
         }
+        self.save_backoff();
         self.publish_wishlist();
     }
 
@@ -671,6 +717,7 @@ impl Worker {
         }
         log::info!("upgrade: the user keeps the file of {}", item.title.as_deref().unwrap_or("?"));
         self.upgrade_forget(id);
+        self.save_backoff();
         self.streaming.wish.turned.remove(&id);
         self.set_item(id, |i| {
             i.status = WishlistStatus::Dismissed;
@@ -799,8 +846,10 @@ impl Worker {
             nikgob_core::i18n::common_in(loc).open,
             wishlist,
         );
-        self.streaming.wish.upgrade_runs.push(Instant::now());
-        self.wish_search(item);
+        if self.wish_search_item(item) {
+            self.streaming.wish.upgrade_runs.push(Self::now());
+            self.save_backoff();
+        }
         self.publish_wishlist();
     }
 
@@ -846,6 +895,7 @@ impl Worker {
         let note = StoredLine::Replaced { from, to }.encode();
         log::info!("upgrade: {} — {}", item.title.as_deref().unwrap_or("?"), nikgob_core::i18n::status::line_words_in(loc, &note));
         self.upgrade_forget(id);
+        self.save_backoff();
         let words = note.clone();
         self.set_item(id, |i| {
             i.status = WishlistStatus::Done;
@@ -1006,19 +1056,17 @@ mod tests {
     use nikgob_core::model::{Codec, SourceKind};
     use nikgob_core::source::{OfferScope, SourceKey};
 
-    const MIN: Duration = Duration::from_secs(60);
+    const MIN_MS: i64 = 60_000;
 
-    /// A few an hour, one at a time.
+    /// At most `PER_HOUR` searches in an hour, one at a time.
     #[test]
     fn searches_are_spread_over_the_hour() {
-        let now = Instant::now() + 2 * HOUR;
+        let now = 1_000_000_000_000i64;
         assert_eq!(upgrade_slots(&[], 0, now), AT_ONCE);
         assert_eq!(upgrade_slots(&[], 1, now), 0, "one searches already");
-        let three = [now - 50 * MIN, now - 30 * MIN, now - MIN];
-        assert_eq!(upgrade_slots(&three, 0, now), 1);
-        let four = [now - 50 * MIN, now - 30 * MIN, now - 20 * MIN, now - MIN];
-        assert_eq!(upgrade_slots(&four, 0, now), 0, "{PER_HOUR} an hour");
-        let old = [now - 70 * MIN, now - 65 * MIN, now - 61 * MIN, now - 60 * MIN];
+        let recent = [now - 59 * MIN_MS];
+        assert_eq!(upgrade_slots(&recent, 0, now), 0, "{PER_HOUR} an hour");
+        let old = [now - 60 * MIN_MS];
         assert_eq!(upgrade_slots(&old, 0, now), 1, "the hour went by");
     }
 
@@ -1026,7 +1074,7 @@ mod tests {
     /// and space consecutive searches apart by MIN_GAP.
     #[test]
     fn background_upgrades_cap_pending_confirms_and_pace_starts() {
-        let now = Instant::now() + 2 * HOUR;
+        let now = 1_000_000_000_000i64;
         assert_eq!(upgrade_slots_capped(&[], 0, 0, now), AT_ONCE);
         assert_eq!(upgrade_slots_capped(&[], 0, MAX_PENDING_CONFIRM - 1, now), AT_ONCE);
         assert_eq!(
@@ -1040,22 +1088,17 @@ mod tests {
             "above pending confirm cap"
         );
 
-        // A recent search within MIN_GAP holds the next start even if hourly
-        // quota and pending confirm cap still have room.
-        let just_ran = [now - (MIN_GAP - Duration::from_secs(1))];
+        // A recent search within MIN_GAP holds the next start even if pending
+        // confirm cap still has room.
+        let just_ran = [now - (MIN_GAP_MS - 1_000)];
         assert_eq!(upgrade_slots_capped(&just_ran, 0, 0, now), 0, "paced by MIN_GAP");
 
-        let spaced = [now - MIN_GAP];
+        let spaced = [now - MIN_GAP_MS];
         assert_eq!(upgrade_slots_capped(&spaced, 0, 0, now), AT_ONCE, "MIN_GAP elapsed");
 
-        // Hourly cap still holds when spaced out.
-        let four_spaced = [
-            now - 59 * MIN,
-            now - 44 * MIN,
-            now - 29 * MIN,
-            now - 15 * MIN,
-        ];
-        assert_eq!(upgrade_slots_capped(&four_spaced, 0, 0, now), 0, "hourly limit");
+        // Hourly cap still holds within the hour.
+        let within_hour = [now - 30 * MIN_MS];
+        assert_eq!(upgrade_slots_capped(&within_hour, 0, 0, now), 0, "hourly limit");
     }
 
     /// The next search of a file: a day, a week or a month on; never.

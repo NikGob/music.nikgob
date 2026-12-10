@@ -37,6 +37,13 @@ const SUBMENU_GAP: f32 = 4.0;
 /// How long the pointer rests on an item before its submenu opens (or the
 /// open one of another item closes), in seconds.
 const HOVER_DELAY: f64 = 0.25;
+/// Touch-friendly row height for phone bottom-sheet menus (>= 48 dp).
+const PHONE_ITEM_HEIGHT: f32 = 54.0;
+const PHONE_JOIN: f32 = 2.0;
+const PHONE_GROUP_GAP: f32 = 10.0;
+const PHONE_GROUP_END: f32 = 20.0;
+const PHONE_GROUP_INNER: f32 = 4.0;
+const PHONE_LABEL_HEIGHT: f32 = 30.0;
 
 /// One selectable row.
 #[derive(Clone, Debug)]
@@ -227,7 +234,8 @@ impl Menu {
     pub fn attach(self, anchor: &Response) -> Option<usize> {
         let ctx = anchor.ctx.clone();
         let key = anchor.id.with("md3e-menu-open");
-        let mut open = ctx.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+        let stored = ctx.data(|d| d.get_temp::<bool>(key));
+        let mut open = stored.unwrap_or(false);
         if anchor.clicked() {
             open = !open;
         }
@@ -241,8 +249,29 @@ impl Menu {
             },
             &mut open,
         );
-        ctx.data_mut(|d| d.insert_temp(key, open));
+        if stored != Some(open) {
+            ctx.data_mut(|d| d.insert_temp(key, open));
+        }
         picked
+    }
+
+    /// Whether the menu `id_salt` [`Self::attach`]ed to `anchor` has nothing
+    /// to show this frame: shut, not opened by this click, its exit done (as
+    /// [`Self::context_idle`] for a context menu). Its items need not be
+    /// built then: a ⋮ on every row, the player's own, stay free while shut.
+    pub fn attach_idle(anchor: &Response, id_salt: impl egui::AsId) -> bool {
+        if anchor.clicked() {
+            return false;
+        }
+        let id = Id::new(id_salt);
+        if super::sheet::is_sheet_active(&anchor.ctx, id) {
+            return false;
+        }
+        anchor.ctx.data(|d| {
+            !d.get_temp::<bool>(anchor.id.with("md3e-menu-open")).unwrap_or(false)
+                && d.get_temp::<nikgob_motion::Animated<f32>>(id.with("p-spatial")).is_none()
+                && d.get_temp::<nikgob_motion::Animated<f32>>(id.with("p-effects")).is_none()
+        })
     }
 
     /// A popup below `anchor`, open while `*open`. Clicking the anchor does
@@ -276,6 +305,9 @@ impl Menu {
             return false;
         }
         let id = Id::new(id_salt);
+        if super::sheet::is_sheet_active(&response.ctx, id) {
+            return false;
+        }
         response.ctx.data(|d| {
             let open = d
                 .get_temp::<(bool, Pos2)>(response.id.with("md3e-context-menu"))
@@ -305,6 +337,9 @@ impl Menu {
     }
 
     fn show_at(self, ctx: &Context, placement: Placement, open: &mut bool) -> Option<usize> {
+        if crate::is_phone(ctx) {
+            return self.show_phone_sheet(ctx, open);
+        }
         let theme = Theme::get(ctx);
         let (s, motion) = (theme.scheme, theme.motion);
         let was_open = *open;
@@ -615,6 +650,279 @@ impl Menu {
         });
         picked
     }
+
+    /// Phone presentation: renders the menu as a touch-friendly MD3 bottom
+    /// action sheet via [`super::sheet::BottomSheet`].
+    fn show_phone_sheet(self, ctx: &Context, open: &mut bool) -> Option<usize> {
+        struct PhoneGroup<'a> {
+            label: Option<&'a str>,
+            items: Vec<(usize, &'a MenuItem)>,
+        }
+
+        let id = self.id;
+        let was_open = *open;
+        if !was_open && !super::sheet::is_sheet_active(ctx, id) {
+            let _ = super::sheet::take_close_request(ctx, id);
+            return None;
+        }
+
+        let mut groups: Vec<PhoneGroup<'_>> = Vec::new();
+        let mut cur_label: Option<&str> = None;
+        let mut cur_items: Vec<(usize, &MenuItem)> = Vec::new();
+        let mut leaf_idx = 0usize;
+        fn flush<'a>(
+            groups: &mut Vec<PhoneGroup<'a>>,
+            label: &mut Option<&'a str>,
+            items: &mut Vec<(usize, &'a MenuItem)>,
+        ) {
+            if !items.is_empty() {
+                groups.push(PhoneGroup {
+                    label: label.take(),
+                    items: std::mem::take(items),
+                });
+            } else {
+                *label = None;
+            }
+        }
+        for entry in &self.entries {
+            match entry {
+                Entry::Divider => flush(&mut groups, &mut cur_label, &mut cur_items),
+                Entry::Label(text) => {
+                    flush(&mut groups, &mut cur_label, &mut cur_items);
+                    cur_label = Some(text.as_str());
+                }
+                Entry::Item(item) => {
+                    if let Some(sub) = &item.submenu {
+                        flush(&mut groups, &mut cur_label, &mut cur_items);
+                        let mut sub_label = Some(item.label.as_str());
+                        let mut sub_items = Vec::new();
+                        for sub_entry in sub {
+                            match sub_entry {
+                                Entry::Divider => {
+                                    flush(&mut groups, &mut sub_label, &mut sub_items);
+                                }
+                                Entry::Label(text) => {
+                                    flush(&mut groups, &mut sub_label, &mut sub_items);
+                                    sub_label = Some(text.as_str());
+                                }
+                                Entry::Item(sub_item) => {
+                                    sub_items.push((leaf_idx, sub_item));
+                                    leaf_idx += 1;
+                                }
+                            }
+                        }
+                        flush(&mut groups, &mut sub_label, &mut sub_items);
+                    } else {
+                        cur_items.push((leaf_idx, item));
+                        leaf_idx += 1;
+                    }
+                }
+            }
+        }
+        flush(&mut groups, &mut cur_label, &mut cur_items);
+
+        let mut body_h = 0.0_f32;
+        for (gi, g) in groups.iter().enumerate() {
+            if gi > 0 {
+                body_h += PHONE_GROUP_GAP;
+            }
+            if g.label.is_some() {
+                body_h += PHONE_LABEL_HEIGHT;
+            }
+            body_h += g.items.len() as f32 * PHONE_ITEM_HEIGHT
+                + g.items.len().saturating_sub(1) as f32 * PHONE_JOIN;
+        }
+        let screen = ctx.content_rect();
+        let want_h = (28.0 + 8.0 + body_h + 16.0).max(120.0);
+        let sheet_h = want_h.min((screen.height() * 0.72).max(200.0));
+
+        let mut picked: Option<usize> = None;
+        let mut item_rects = vec![Rect::NOTHING; leaf_idx];
+        let mut row_rects = Vec::with_capacity(leaf_idx);
+        let mut drew = false;
+
+        let _ = super::sheet::BottomSheet::with_id(id)
+            .height(sheet_h)
+            .max_width(screen.width().min(560.0))
+            .padding(16.0, 16.0)
+            .scrollable(true)
+            .overlay_kind(super::sheet::OverlayKind::Menu)
+            .show(ctx, open, |ui| {
+                drew = true;
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let theme = Theme::get(ui.ctx());
+                let (s, motion) = (theme.scheme, theme.motion);
+
+                for (gi, g) in groups.iter().enumerate() {
+                    if gi > 0 {
+                        ui.add_space(PHONE_GROUP_GAP);
+                    }
+                    if let Some(label) = g.label {
+                        let (lr, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), PHONE_LABEL_HEIGHT),
+                            Sense::hover(),
+                        );
+                        let gal = common::line(
+                            ui.painter(),
+                            label,
+                            TypeRole::TitleSmall.emphasized(),
+                            s.primary,
+                            (lr.width() - 16.0).max(24.0),
+                        );
+                        ui.painter().galley(
+                            pos2(lr.left() + 8.0, lr.center().y - gal.size().y * 0.5),
+                            gal,
+                            s.primary,
+                        );
+                    }
+                    let gn = g.items.len();
+                    for (pos, &(idx, item)) in g.items.iter().enumerate() {
+                        let slot_h = PHONE_ITEM_HEIGHT
+                            + if pos + 1 < gn { PHONE_JOIN } else { 0.0 };
+                        let (slot, _) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), slot_h),
+                            Sense::hover(),
+                        );
+                        let row = Rect::from_min_size(
+                            slot.min,
+                            vec2(slot.width(), PHONE_ITEM_HEIGHT),
+                        );
+                        let sense = if item.enabled {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        };
+                        let row_id = id.with(("phone-item", idx));
+                        let resp = ui.interact(row, row_id, sense);
+                        if let Some(slot_rect) = item_rects.get_mut(idx) {
+                            *slot_rect = row;
+                        }
+                        row_rects.push(row);
+
+                        let top_r = if pos == 0 {
+                            PHONE_GROUP_END
+                        } else {
+                            PHONE_GROUP_INNER
+                        };
+                        let bot_r = if pos + 1 >= gn {
+                            PHONE_GROUP_END
+                        } else {
+                            PHONE_GROUP_INNER
+                        };
+                        let radii = Radii([top_r, top_r, bot_r, bot_r]);
+                        let alpha = if item.enabled {
+                            1.0
+                        } else {
+                            state::DISABLED_CONTENT
+                        };
+                        let (fill, ink, icon_ink) = if item.selected {
+                            (
+                                s.secondary_container,
+                                s.on_secondary_container,
+                                s.primary,
+                            )
+                        } else {
+                            (
+                                s.surface_container_high,
+                                s.on_surface,
+                                s.on_surface_variant,
+                            )
+                        };
+                        paint::container(
+                            ui.painter(),
+                            row,
+                            radii,
+                            fill.gamma_multiply(alpha),
+                            Stroke::NONE,
+                        );
+                        if item.enabled {
+                            let layer = anim::fraction(
+                                ui.ctx(),
+                                row_id.with("l"),
+                                if resp.is_pointer_button_down_on() {
+                                    state::PRESSED
+                                } else {
+                                    0.0
+                                },
+                                motion.fast_effects,
+                            );
+                            paint::state_layer(ui.painter(), row, radii, ink, layer);
+                        }
+
+                        let mut x = row.left() + 16.0;
+                        if let Some(icon) = item.icon {
+                            icon.widget(item.selected, icon_ink.gamma_multiply(alpha), 24.0)
+                                .paint_at(
+                                    ui,
+                                    Rect::from_center_size(
+                                        pos2(x + 12.0, row.center().y),
+                                        Vec2::splat(24.0),
+                                    ),
+                                );
+                            x += 24.0 + 16.0;
+                        }
+                        let mut right = row.right() - 16.0;
+                        if item.selected {
+                            right -= 22.0;
+                            Icon::Check
+                                .widget(true, s.primary.gamma_multiply(alpha), 22.0)
+                                .paint_at(
+                                    ui,
+                                    Rect::from_center_size(
+                                        pos2(right + 11.0, row.center().y),
+                                        Vec2::splat(22.0),
+                                    ),
+                                );
+                            right -= 12.0;
+                        }
+                        let style = if item.selected {
+                            TypeRole::BodyLarge.emphasized()
+                        } else {
+                            TypeRole::BodyLarge.style()
+                        };
+                        let text_ink = ink.gamma_multiply(alpha);
+                        let gal = common::line(
+                            ui.painter(),
+                            &item.label,
+                            style,
+                            text_ink,
+                            (right - x).max(24.0),
+                        );
+                        ui.painter().galley(
+                            pos2(x, row.center().y - gal.size().y * 0.5),
+                            gal,
+                            text_ink,
+                        );
+                        let (label_str, enabled, sel) =
+                            (item.label.clone(), item.enabled, item.selected);
+                        resp.widget_info(|| {
+                            WidgetInfo::selected(WidgetType::Button, enabled, sel, &label_str)
+                        });
+                        if was_open
+                            && item.enabled
+                            && resp.clicked()
+                            && !super::sheet::sheet_dragging(ui.ctx())
+                        {
+                            picked = Some(idx);
+                        }
+                    }
+                }
+            });
+
+        if drew {
+            let pass = ctx.cumulative_pass_nr();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::new(SHOWN_KEY), pass);
+                d.insert_temp(id.with("item-rects"), (pass, item_rects));
+                d.insert_temp(id.with("row-rects"), (pass, row_rects));
+            });
+        }
+        if was_open && picked.is_some() {
+            *open = false;
+            super::sheet::BottomSheet::begin_close(ctx, id);
+        }
+        picked
+    }
 }
 
 /// The size of a surface that holds `entries`: as wide as its longest row.
@@ -886,6 +1194,58 @@ mod tests {
         assert_eq!(step_index(Some(0), &[true], 1), Some(0));
     }
 
+    /// A ⋮ menu builds its items only while it has something to show: none
+    /// in the frames it is shut, from the click that opens it, until its
+    /// exit is over.
+    #[test]
+    fn a_shut_menu_builds_no_items() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        let anchor = Rect::from_min_size(pos2(100.0, 100.0), vec2(40.0, 40.0));
+        let anchor_id = Id::new("lazy-anchor");
+        let mut time = 0.0;
+        let mut frame = |events: Vec<egui::Event>| -> usize {
+            time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 700.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut built = 0;
+            let mut out = ctx.run_ui(input, |ui| {
+                let r = ui.interact(anchor, anchor_id, egui::Sense::click());
+                if !Menu::attach_idle(&r, "lazy-menu") {
+                    built += 1;
+                    let _ = Menu::new("lazy-menu").label("One").label("Two").attach(&r);
+                }
+            });
+            out.textures_delta.clear();
+            built
+        };
+        let at = anchor.center();
+        let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for _ in 0..10 {
+            assert_eq!(frame(Vec::new()), 0, "shut: nothing built");
+        }
+        assert_eq!(frame(vec![egui::Event::PointerMoved(at), press(true)]), 0, "a press alone opens nothing");
+        assert_eq!(frame(vec![press(false)]), 1, "built on the click that opens it");
+        assert_eq!(frame(Vec::new()), 1, "and while it is open");
+        ctx.data_mut(|d| d.insert_temp(anchor_id.with("md3e-menu-open"), false));
+        let mut exit = 0;
+        for _ in 0..60 {
+            exit += frame(Vec::new());
+        }
+        assert!(exit >= 1, "its exit still draws");
+        for _ in 0..10 {
+            assert_eq!(frame(Vec::new()), 0, "shut again: nothing built");
+        }
+    }
+
     const KEY: &str = "submenu-test";
 
     /// «One», «More ▸» («Two» │ «Three»), «Four»: the indices 0, (1, 2), 3.
@@ -1092,5 +1452,88 @@ mod tests {
         // Near the bottom it stays on screen.
         let (at, _) = submenu_pos(menu, row(menu, 450.0), size, screen);
         assert_eq!(at.y, screen.bottom() - size.y);
+    }
+
+    #[test]
+    fn phone_menu_renders_as_bottom_sheet_picks_item_and_closes_on_back() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        crate::set_phone(&ctx, true);
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 852.0));
+        let anchor = Rect::from_min_size(pos2(300.0, 60.0), vec2(40.0, 40.0));
+        let mut open = true;
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>, open: &mut bool| -> (Option<usize>, Vec<Rect>) {
+            t += 0.05;
+            let mut picked = None;
+            let mut rects = Vec::new();
+            let ctx2 = ctx.clone();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    picked = Menu::new("phone-menu-test")
+                        .item(MenuItem::new("First").icon(Icon::PlayArrow))
+                        .item(MenuItem::new("Second").icon(Icon::Favorite).selected(true))
+                        .divider()
+                        .item(MenuItem::new("Third"))
+                        .popup(&ctx2, anchor, open);
+                    rects = Menu::item_rects(&ctx2, "phone-menu-test").unwrap_or_default();
+                },
+            );
+            out.textures_delta.clear();
+            (picked, rects)
+        };
+
+        // Open and let the bottom sheet spring settle.
+        let mut rects = Vec::new();
+        for _ in 0..30 {
+            let (p, r) = step(Vec::new(), &mut open);
+            assert_eq!(p, None);
+            rects = r;
+        }
+        assert!(open);
+        assert!(super::super::sheet::any_overlay_open(&ctx));
+        assert_eq!(rects.len(), 3);
+        // Bottom sheet sits near the bottom of the screen, not anchored at y = 60.
+        assert!(rects[0].top() > screen.height() * 0.5, "expected bottom sheet, got {:?}", rects[0]);
+        assert!(rects[0].height() >= 48.0, "touch row height must be >= 48 dp");
+
+        // Android Back / overlay close request dismisses the menu cleanly.
+        assert!(super::super::sheet::request_close_top_menu(&ctx));
+        let (p, _) = step(Vec::new(), &mut open);
+        assert_eq!(p, None);
+        assert!(!open, "Back close request must close phone menu");
+
+        // Re-open, settle, and tap item 2.
+        open = true;
+        for _ in 0..30 {
+            let (_, r) = step(Vec::new(), &mut open);
+            rects = r;
+        }
+        assert!(open);
+        let tap = rects[2].center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: tap,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut picked = step(vec![egui::Event::PointerMoved(tap)], &mut open).0;
+        picked = picked.or(step(Vec::new(), &mut open).0);
+        picked = picked.or(step(vec![button(true)], &mut open).0);
+        picked = picked.or(step(vec![button(false)], &mut open).0);
+        picked = picked.or(step(Vec::new(), &mut open).0);
+        assert_eq!(picked, Some(2));
+        assert!(!open);
     }
 }

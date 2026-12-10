@@ -4,6 +4,13 @@ use nikgob_core::model::{EndReason, Event, EventMeta, EventOrigin, EventType, Pl
 use nikgob_core::streaming::Service as StreamKind;
 use nikgob_view::LIKED_PLAYLIST;
 
+/// Remaining playback duration threshold below which a deferred remote next
+/// track becomes eligible for gapless handover.
+const REMOTE_NEXT_REMAINING: Duration = Duration::from_secs(35);
+/// Elapsed playback position after which a deferred remote next track becomes
+/// eligible for gapless handover even on long tracks.
+const REMOTE_NEXT_AFTER: Duration = Duration::from_secs(15);
+
 enum EventJob {
     Write(Event),
     Flush(Sender<()>),
@@ -299,13 +306,15 @@ impl Worker {
             .is_some_and(|s| s.has_cached_audio(locator))
     }
 
-    /// True if `track` can play without internet access: a local file on disk,
-    /// an already-pulled Connect file on disk, or a stream source cached on disk.
+    /// True if `track` can play without internet access: a local file on disk
+    /// (own or from a linked twin recording), an already-pulled Connect file on
+    /// disk, or a stream source cached on disk.
     pub(crate) fn track_playable_offline(&self, track: TrackId) -> bool {
         if self.connect.has_file(track) {
             return true;
         }
-        self.lib
+        if self
+            .lib
             .sources_of_track(track)
             .unwrap_or_default()
             .iter()
@@ -314,6 +323,10 @@ impl Worker {
                 None => s.available,
                 Some(service) => self.stream_cached(service, &s.locator),
             })
+        {
+            return true;
+        }
+        self.lib.recording_local_source(track).ok().flatten().is_some()
     }
 
     /// Filters `tracks` to those playable offline (local files or cached streams).
@@ -364,8 +377,26 @@ impl Worker {
                 ok && w.has_audio(service) && !w.waits_for_pause(service, &s.locator)
             }
         };
-        // Local file on disk first, then cached file pulled from an online
-        // mesh/Connect peer, then streaming services.
+        // Own real local file first, else a linked twin's real local file,
+        // else own temporary local file, else cached file pulled from an
+        // online mesh/Connect peer, else streaming services.
+        let saved = nikgob_core::model::score::SAVED_STREAM;
+        if let Some(local) = sources
+            .iter()
+            .find(|s| s.kind == SourceKind::LocalFile && s.available && s.quality_score > saved)
+            .cloned()
+        {
+            return Some(local);
+        }
+        let twin_local = self
+            .lib
+            .recording_local_source(e.track)
+            .ok()
+            .flatten()
+            .filter(|s| !skip.contains(&s.id));
+        if let Some(twin) = twin_local.as_ref().filter(|s| s.quality_score > saved) {
+            return Some(twin.clone());
+        }
         if let Some(local) = sources.iter().find(|s| s.kind == SourceKind::LocalFile && s.available).cloned() {
             return Some(local);
         }
@@ -373,6 +404,9 @@ impl Worker {
             return Some(src);
         }
         if self.effective_offline() {
+            if let Some(twin) = twin_local {
+                return Some(twin);
+            }
             if let Some(cached) = sources
                 .iter()
                 .find(|s| s.kind.service().is_some_and(|svc| self.stream_cached(svc, &s.locator)))
@@ -383,7 +417,7 @@ impl Worker {
             log::warn!("{}: nothing to play offline (no local or cached source)", e.track);
             return None;
         }
-        let Some(src) = sources.iter().find(|s| usable(self, s)).cloned() else {
+        let Some(src) = sources.iter().find(|s| usable(self, s)).cloned().or(twin_local) else {
             let why = if all == 0 {
                 "it has no source".to_owned()
             } else if sources.is_empty() {
@@ -623,6 +657,13 @@ impl Worker {
     /// goes on is not said again.
     pub(crate) fn save_prefs_due(&mut self) {
         if self.prefs_unsaved {
+            self.save_prefs_async(!self.prefs_failing);
+        }
+    }
+
+    /// Synchronously flushes any pending or in-flight prefs write on shutdown.
+    pub(crate) fn flush_prefs_now(&mut self) {
+        if self.prefs_unsaved || self.prefs_writing {
             self.write_prefs_now(!self.prefs_failing);
         }
     }
@@ -787,7 +828,8 @@ impl Worker {
                     .sources_of_track(e.track)
                     .unwrap_or_default()
                     .iter()
-                    .any(|s| s.kind == SourceKind::LocalFile && s.available && s.trashed_at.is_none());
+                    .any(|s| s.kind == SourceKind::LocalFile && s.available && s.trashed_at.is_none())
+                    || self.lib.recording_local_source(e.track).ok().flatten().is_some();
                 if !has_local && self.has_mesh_peer_file(e.track) && self.wait_for_pull(e) {
                     return;
                 }
@@ -894,9 +936,48 @@ impl Worker {
         }
     }
 
+    /// Whether a remote/streaming next track should wait before being handed
+    /// to the engine for gapless opening: deferred while Track #1 is not yet
+    /// playing (e.g. `Status::Buffering`) and while Track #1 has played less
+    /// than [`REMOTE_NEXT_AFTER`] with more than [`REMOTE_NEXT_REMAINING`]
+    /// left. Tracks with unknown duration are not deferred once playing.
+    fn should_defer_remote_next(&self) -> bool {
+        let Some(playing) = self.playing else { return false };
+        if self.status != Status::Playing {
+            return true;
+        }
+        let Some(total_ms) = self
+            .lib
+            .get_track(playing.track)
+            .ok()
+            .flatten()
+            .and_then(|t| t.duration_ms)
+        else {
+            return false;
+        };
+        let pos = self.position_now();
+        if pos >= REMOTE_NEXT_AFTER {
+            return false;
+        }
+        let remaining = Duration::from_millis(u64::from(total_ms))
+            .saturating_sub(pos)
+            .div_f64(self.speed.max(0.25));
+        remaining > REMOTE_NEXT_REMAINING
+    }
+
+    /// Re-evaluates a previously deferred remote next-track handover once
+    /// Track #1 starts playing, advances, seeks, changes speed, or learns its
+    /// duration. No-op when nothing is deferred.
+    pub(crate) fn maybe_prepare_deferred_next(&mut self) {
+        if self.deferred_next {
+            self.prepare_next(true);
+        }
+    }
+
     /// [`Self::preload_next`]; `ahead`: a file whose tags were not read yet
     /// is read on another thread first.
     pub(crate) fn prepare_next(&mut self, ahead: bool) {
+        self.deferred_next = false;
         // Gapless off: nothing is prepared, the next track starts after `Ended`.
         // Nor when the sleep timer ends with the playing track.
         let next = if self.state.read().prefs.gapless && !self.sleep_ends_with_playing() { self.queue.peek_auto_next() } else { None };
@@ -922,6 +1003,15 @@ impl Worker {
             self.playback.set_next(None);
             return;
         };
+        // Remote streams are deferred while Track #1 is buffering or still early
+        // in playback so Track #2 does not compete for bandwidth or waste a
+        // remote open on quick skips. Local files stay immediate for gapless.
+        if src.kind.service().is_some() && self.should_defer_remote_next() {
+            self.deferred_next = true;
+            self.reading_ahead = None;
+            self.playback.set_next(None);
+            return;
+        }
         // A file whose tags were not read yet is read off the loop; the
         // engine gets the next track when they are.
         if ahead && src.kind.service().is_none() {
@@ -957,12 +1047,12 @@ impl Worker {
         self.cancel_pause_wake();
         if matches!(self.status, Status::Playing | Status::Buffering) {
             self.heard_tick();
-            self.scrobble_poll();
             self.position = self.position_now();
             self.status = Status::Paused;
             self.playback.pause();
+            self.publish_transport();
+            self.scrobble_poll();
             self.discord_update();
-            self.publish_player();
         }
     }
 
@@ -971,14 +1061,15 @@ impl Worker {
             Status::Paused if self.playing.is_none() => self.start_restored(),
             Status::Paused => {
                 self.heard_tick();
-                self.scrobble_poll();
                 self.position_at = Instant::now();
                 self.rate = self.speed;
                 self.status = Status::Playing;
                 self.sleep_before_play();
                 self.playback.resume();
+                self.publish_transport();
+                self.scrobble_poll();
                 self.discord_update();
-                self.publish_player();
+                self.maybe_prepare_deferred_next();
             }
             Status::Stopped => {
                 if let Some(e) = self.queue.current() {
@@ -991,6 +1082,7 @@ impl Worker {
 
     pub(crate) fn stop(&mut self) {
         self.playback.stop();
+        self.deferred_next = false;
         self.playing = None;
         self.playing_source = None;
         self.failover = None;
@@ -1021,7 +1113,7 @@ impl Worker {
                 }
                 self.resume_at = Some(p);
                 self.position = p;
-                self.publish_player();
+                self.publish_transport();
             }
             return;
         }
@@ -1050,11 +1142,12 @@ impl Worker {
                 self.recs_seeked(e.track, from.as_millis() as u32, p.as_millis() as u32);
             }
         }
-        self.publish_player();
+        self.publish_transport();
         self.discord_update();
         // Nearer the end now: the next track's wait for its Spotify copy is
         // counted again.
         self.prefer_ahead_again();
+        self.maybe_prepare_deferred_next();
     }
 
     /// Who chose `e`, starting now: what the command said, else the user
@@ -1334,7 +1427,8 @@ impl Worker {
                     self.rate = self.speed;
                     self.scrobble_poll();
                     self.discord_update();
-                    self.publish_player();
+                    self.publish_transport();
+                    self.maybe_prepare_deferred_next();
                 }
             }
             PlaybackEvent::TrackChanged { from, to } => {
@@ -1349,7 +1443,8 @@ impl Worker {
                         self.status = Status::Playing;
                         self.scrobble_poll();
                         self.discord_update();
-                        self.publish_player();
+                        self.publish_transport();
+                        self.maybe_prepare_deferred_next();
                     }
                     return;
                 }
@@ -1411,7 +1506,8 @@ impl Worker {
                     self.rate = self.speed;
                     self.scrobble_poll();
                     self.discord_update();
-                    self.publish_player();
+                    self.publish_transport();
+                    self.maybe_prepare_deferred_next();
                     return;
                 }
                 if self.playing.map(|e| e.id) == Some(id) {
@@ -1441,7 +1537,7 @@ impl Worker {
                             self.position = heard;
                             self.position_at = now;
                             self.rate = if stalled { 0.0 } else { self.speed };
-                            self.publish_player();
+                            self.publish_transport();
                         }
                         Follow::Rate(rate) => {
                             self.position = ours;
@@ -1450,6 +1546,7 @@ impl Worker {
                             self.publish_clock();
                         }
                     }
+                    self.maybe_prepare_deferred_next();
                 }
             }
             // Taken as a position above.
@@ -1468,8 +1565,9 @@ impl Worker {
                     self.position_at = now;
                     self.speed = speed;
                     self.rate = speed;
-                    self.publish_player();
+                    self.publish_transport();
                     self.prefer_ahead_again();
+                    self.maybe_prepare_deferred_next();
                 }
             }
             PlaybackEvent::DeviceError { generation, message } => {
@@ -1490,6 +1588,7 @@ impl Worker {
                     if self.lib.fill_duration(e.track, ms).unwrap_or(false) {
                         log::debug!(target: "nikgob_runtime::streams", "{}: its length {ms} ms is the heard one", e.track);
                         self.publish_now_playing();
+                        self.maybe_prepare_deferred_next();
                     }
                 }
             }
@@ -1759,6 +1858,36 @@ impl Worker {
         self.play_context_id.as_deref().or(restored.map(|(_, id)| id.as_str()))
     }
 
+    /// Fast O(1) transport state publish (pause, resume, seek, buffering→playing,
+    /// speed) without querying SQLite or rebuilding up to 250 queue rows.
+    pub(crate) fn publish_transport(&mut self) {
+        if self.connect.remote() {
+            self.publish_parked();
+            return;
+        }
+        let status = self.status;
+        let now = Instant::now();
+        let (position, rate) = (self.position_at_instant(now), self.rate as f32);
+        let speed = self.speed as f32;
+        let (volume, muted) = (self.volume, self.muted);
+        let audio_service = self.playing_source.and_then(|(_, k)| k.service());
+        let audio_quality = self.audio_quality();
+        let soloist = audio_service == Some(StreamKind::Spotify) && self.soloist_ready();
+        self.publish(|s| {
+            let p = &mut s.player;
+            p.status = status;
+            p.audio_service = audio_service;
+            p.audio_quality = audio_quality;
+            p.soloist = soloist;
+            p.position = position;
+            p.at = now;
+            p.rate = rate;
+            p.speed = speed;
+            p.volume = volume;
+            p.muted = muted;
+        });
+    }
+
     /// Volume and mute only: nothing else of the player or the queue changes.
     pub(crate) fn publish_volume(&mut self) {
         if self.connect.remote() {
@@ -1786,7 +1915,24 @@ impl Worker {
             .playing_source
             .filter(|_| self.playing.is_some() && self.playing == shown)
             .and_then(|(id, _)| self.lib.get_source(id).ok().flatten());
-        let src = playing.or_else(|| shown.and_then(|e| self.lib.active_source(e.track).ok().flatten()));
+        let src = playing.or_else(|| {
+            shown.and_then(|e| {
+                let active = self.lib.active_source(e.track).ok().flatten();
+                let saved = nikgob_core::model::score::SAVED_STREAM;
+                if active
+                    .as_ref()
+                    .is_some_and(|s| s.kind == SourceKind::LocalFile && s.quality_score > saved)
+                {
+                    return active;
+                }
+                self.lib
+                    .recording_local_source(e.track)
+                    .ok()
+                    .flatten()
+                    .filter(|s| s.quality_score > saved)
+                    .or(active)
+            })
+        });
         let audio_quality = self.audio_quality();
         let changed = self.state.read().player.current.as_ref().map(|r| r.id)
             != current.as_ref().map(|r| r.id);
@@ -1875,5 +2021,104 @@ mod event_writer_tests {
         assert_eq!(got, kinds);
         assert!(recorded.windows(2).all(|w| w[0].ts < w[1].ts));
         writer.shutdown();
+    }
+
+    struct CapturePlayback {
+        played: Arc<parking_lot::Mutex<Vec<PlayRequest>>>,
+    }
+
+    impl Playback for CapturePlayback {
+        fn play(&mut self, req: PlayRequest) {
+            self.played.lock().push(req);
+        }
+        fn set_next(&mut self, _: Option<PlayRequest>) {}
+        fn pause(&mut self) {}
+        fn resume(&mut self) {}
+        fn stop(&mut self) {}
+        fn seek(&mut self, _: Duration) {}
+        fn set_volume(&mut self, _: f32) {}
+        fn position(&self) -> Duration {
+            Duration::ZERO
+        }
+    }
+
+    #[test]
+    fn linked_album_track_plays_prerelease_single_local_file_offline_and_downloaded_only() {
+        use nikgob_core::model::{Artist, ArtistCredit, Codec, Release, Source, Track};
+        use nikgob_core::streaming::{AlbumRef, ArtistRef, EntityKind, RemoteId, Service, StreamTrack};
+
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let artist = lib.upsert_artist(&Artist::new("nyan.mp3")).unwrap();
+        let credit = ArtistCredit::single("nyan.mp3", Some(artist.id));
+        let title = "если я буду в средневековье у меня будет огромный меч";
+
+        let single_rel = lib.upsert_release(&Release::new(title, credit.clone())).unwrap().id;
+        let mut single = Track::new(title, credit);
+        single.release_id = Some(single_rel);
+        single.isrc = Some("RU1234567890".into());
+        single.duration_ms = Some(142_000);
+        let single = lib.upsert_track(&single).unwrap();
+        let rel_path = "nyan/sword.flac";
+        let full_path = dir.path().join(rel_path);
+        std::fs::create_dir_all(full_path.parent().unwrap()).unwrap();
+        std::fs::write(&full_path, b"fake-audio").unwrap();
+        lib.add_source(&Source::new(single.id, SourceKind::LocalFile, rel_path, Codec::Flac)).unwrap();
+        lib.add_source(&Source::new(single.id, SourceKind::Youtube, "yt-single-A", Codec::Opus)).unwrap();
+        lib.set_external_id(EntityKind::Track, &RemoteId::new(Service::Youtube, "yt-single-A"), single.id.0).unwrap();
+
+        let mut st = StreamTrack::new(RemoteId::new(Service::Youtube, "yt-album-B"), title);
+        st.artists = vec![ArtistRef::new(None, "nyan.mp3")];
+        st.album = Some(AlbumRef::new(Some(RemoteId::new(Service::Youtube, "MPREb_dc")), "digital.castle"));
+        st.duration_ms = Some(142_476);
+        st.track_no = Some(1);
+        let album_track = lib.upsert_stream_track(&st).unwrap();
+        let album_rel = lib.get_track(album_track).unwrap().unwrap().release_id.unwrap();
+        lib.add_release_whole(album_rel).unwrap();
+        assert!(lib.same_recording(single.id, album_track).unwrap());
+
+        let played = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let rt = Runtime::start(
+            RuntimeConfig {
+                library: lib.clone(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs {
+                    offline_mode: true,
+                    library_only_downloaded: true,
+                    ..nikgob_view::Prefs::default()
+                },
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(CapturePlayback { played: Arc::clone(&played) }),
+            Arc::new(|| {}),
+        );
+
+        rt.send(Command::PlayRelease { id: album_rel, start: Some(album_track), shuffle: false });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let req = loop {
+            if let Some(req) = played.lock().first().cloned() {
+                break req;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for linked album track to play offline");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(req.source, PlaySource::File(full_path));
+
+        let current = loop {
+            let cur = rt.state().player.current.clone();
+            if cur.as_ref().is_some_and(|t| t.id == album_track) {
+                break cur.unwrap();
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for current track view state");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!current.has_local);
+        assert!(current.recording_local);
+        assert!(current.is_downloaded());
+        assert_eq!(current.source, Some(SourceKind::LocalFile));
     }
 }

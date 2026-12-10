@@ -455,7 +455,7 @@ impl MediaCard {
         let squish = anim::f32(
             &ctx,
             id.with("squish"),
-            if response.is_pointer_button_down_on() { 0.95 } else { 1.0 },
+            if super::button::press_shown(&ctx, id, response.is_pointer_button_down_on()) { 0.95 } else { 1.0 },
             motion.fast_spatial,
         );
         let zoom = 1.0 + 0.06 * anim::fraction(&ctx, id.with("zoom"), f32::from(u8::from(hover)), motion.default_effects);

@@ -124,6 +124,9 @@ pub(crate) struct ConnectKeep {
     shown: Option<TrackId>,
     /// Where the display stopped while the link is not live.
     frozen: Option<Duration>,
+    /// True after a link drop (`Reconnecting`/`Lost`) until a fresh `ZoneState`
+    /// arrives; prevents `Link::Live` from unfreezing stale `Playing`.
+    mirror_stale: bool,
     seq: u64,
     busy: Option<Busy>,
     /// Target changes asked while one runs, in order.
@@ -264,6 +267,7 @@ impl Worker {
         match c {
             c @ (Command::OutputTransfer { .. }
             | Command::OutputAttach { .. }
+            | Command::OutputPull { .. }
             | Command::OutputDetach
             | Command::OutputContinueHere
             | Command::OutputUndoTransfer
@@ -308,6 +312,7 @@ impl Worker {
             Command::OutputAttach { node_id } => {
                 let _ = self.connect_attach(node_id);
             }
+            Command::OutputPull { node_id } => self.connect_pull_node(node_id),
             Command::OutputDetach => self.connect_detach(),
             Command::OutputContinueHere => self.connect_continue_here(),
             Command::OutputUndoTransfer => self.connect_undo(),
@@ -375,6 +380,30 @@ impl Worker {
         }
     }
 
+    /// `node`'s music here ([`Command::OutputPull`]): what it plays moves
+    /// into this zone and goes on playing here. A pull asked twice (one
+    /// waited while the first ran) finds this zone playing what came from
+    /// that device already and leaves it so.
+    fn connect_pull_node(&mut self, node: String) {
+        let Some((name, _, online)) = self.node_view(&node) else {
+            self.toast_err(activity_in(self.locale()).no_such_device, None);
+            return;
+        };
+        if !online {
+            let m = format!("{name} {}", activity_in(self.locale()).offline);
+            self.toast_err(m, None);
+            return;
+        }
+        if self.connect.target.is_none()
+            && matches!(self.status, Status::Playing | Status::Buffering)
+            && self.connect.pull_from.as_deref() == Some(node.as_str())
+        {
+            log::info!("connect: a pull of what plays here already, left as it is");
+            return;
+        }
+        self.connect_move(Some(node), None, None);
+    }
+
     fn connect_move(&mut self, from: Option<String>, to: Option<String>, reply: Option<ApiReply>) {
         self.connect.seq += 1;
         let (seq, sess) = (self.connect.seq, self.connect.sess);
@@ -436,6 +465,7 @@ impl Worker {
         self.connect.row_ids.clear();
         self.connect.shown = None;
         self.connect.frozen = None;
+        self.connect.mirror_stale = false;
         self.connect.undo = None;
         self.connect_drop_lost_toast();
         let follow = node.clone();
@@ -473,6 +503,7 @@ impl Worker {
         self.connect.row_ids.clear();
         self.connect.shown = None;
         self.connect.frozen = None;
+        self.connect.mirror_stale = false;
         self.connect.volume_hold = None;
         self.connect.undo = None;
         self.connect_session(None);
@@ -727,6 +758,7 @@ impl Worker {
         let was = t.link;
         t.link = RemoteLink::Live;
         self.connect.frozen = None;
+        self.connect.mirror_stale = false;
         if was != RemoteLink::Live {
             self.connect_drop_lost_toast();
         }
@@ -758,11 +790,19 @@ impl Worker {
         let name = t.name.clone();
         match link {
             RemoteLink::Live => {
-                self.connect.frozen = None;
+                // Keep `frozen` and `mirror_stale` intact until a fresh
+                // `ConnectReport::State` arrives so stale `Playing` is never resurrected.
                 self.connect_drop_lost_toast();
             }
-            RemoteLink::Reconnecting => {}
+            RemoteLink::Reconnecting => {
+                if self.connect.mirror.is_some() {
+                    self.connect.mirror_stale = true;
+                }
+            }
             RemoteLink::Lost => {
+                if self.connect.mirror.is_some() {
+                    self.connect.mirror_stale = true;
+                }
                 if self.connect.lost_toast.is_none() {
                     let s = activity_in(self.locale());
                     let text = format!("{} {name}", s.no_link);
@@ -777,6 +817,18 @@ impl Worker {
             self.publish(move |s| {
                 if let Some(tv) = s.target.as_mut() {
                     tv.link = link;
+                }
+                match link {
+                    RemoteLink::Lost => {
+                        s.player.position = s.player.position_now();
+                        s.player.at = Instant::now();
+                        s.player.status = Status::Paused;
+                        s.player.rate = 0.0;
+                    }
+                    RemoteLink::Reconnecting | RemoteLink::Live => {
+                        s.player.status = Status::Buffering;
+                        s.player.rate = 0.0;
+                    }
                 }
             });
         }
@@ -801,12 +853,20 @@ impl Worker {
             .or_else(|| current.as_ref().and_then(|c| c.duration));
         let link = t.link;
         let anchor = Duration::from_millis(st.position_ms);
-        let (status, position, at, rate) = if link == RemoteLink::Live {
+        let (status, position, at, rate) = if link == RemoteLink::Live && !self.connect.mirror_stale {
             (st.status.status(), anchor, m.at, st.rate.max(0.0))
         } else {
             let ran = if st.status == ZoneStatus::Playing { now.saturating_duration_since(m.at).mul_f32(st.rate.max(0.0)) } else { Duration::ZERO };
             let stood = self.connect.frozen.unwrap_or_else(|| duration.map_or(anchor + ran, |d| (anchor + ran).min(d)));
-            let status = if link == RemoteLink::Lost { Status::Paused } else { Status::Buffering };
+            let status = match link {
+                RemoteLink::Lost => Status::Paused,
+                RemoteLink::Reconnecting => Status::Buffering,
+                RemoteLink::Live => match st.status {
+                    ZoneStatus::Playing | ZoneStatus::Buffering => Status::Buffering,
+                    ZoneStatus::Paused => Status::Paused,
+                    ZoneStatus::Stopped => Status::Stopped,
+                },
+            };
             (status, stood, now, 0.0)
         };
         let speed = if st.speed > 0.0 { st.speed } else { 1.0 };
@@ -828,7 +888,7 @@ impl Worker {
         let current_entry = st.current_entry;
         let current_id = current.as_ref().map(|c| c.id);
         let target = RemoteTarget { node_id: t.node.clone(), name: t.name.clone(), kind: t.kind, link, volume, muted, how: t.how };
-        if link != RemoteLink::Live {
+        if link != RemoteLink::Live || self.connect.mirror_stale {
             self.connect.frozen = Some(position);
         }
         let hold = self.connect.volume_hold.is_some_and(|h| now < h);
@@ -962,6 +1022,9 @@ impl Worker {
         self.autoplay_restore(&snap.autoplay_at);
         if let Some(radio) = snap.radio.clone().and_then(|v| serde_json::from_value::<crate::recs::RadioSave>(v).ok()) {
             self.radio_restore(radio);
+        }
+        if self.queue.repeat != Repeat::Off {
+            self.autoplay_on_repeat_changed();
         }
         if self.queue.current().is_some() {
             let at = Duration::from_millis(snap.position_ms);
@@ -1224,5 +1287,136 @@ mod tests {
         back.restore(&queue_snapshot(&ZoneSnapshot { index: Some(1), ..s }));
         assert_eq!(back.current().map(|e| e.track), Some(t[1]));
         assert_eq!(back.repeat, Repeat::One);
+    }
+
+    type Jobs = Arc<std::sync::Mutex<Vec<ConnectJob>>>;
+
+    fn test_runtime() -> (crate::Runtime, tempfile::TempDir, Jobs) {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let rt = crate::Runtime::start(
+            crate::RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(|| {}),
+        );
+        let jobs: Jobs = Arc::default();
+        let j = jobs.clone();
+        rt.handle().link_connect(move |job| {
+            j.lock().unwrap().push(job);
+            true
+        });
+        let pi = nikgob_view::MeshNodeView { id: "pi".into(), name: "Pi".into(), kind: MeshKind::Pi, online: true, ..Default::default() };
+        rt.send(Command::MeshUpdate(Box::new(nikgob_view::MeshSnapshot {
+            running: true,
+            paired: true,
+            nodes: vec![nikgob_view::MeshSnapshotNode { view: pi, cert: String::new() }],
+            ..Default::default()
+        })));
+        wait_state(&rt, "online node", |s| s.mesh.node("pi").is_some_and(|n| n.online));
+        (rt, dir, jobs)
+    }
+
+    fn wait_state(rt: &crate::Runtime, what: &str, pred: impl Fn(&nikgob_view::ViewState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ok = {
+                let st = rt.state();
+                pred(&st)
+            };
+            if ok {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn last_session(jobs: &Jobs, node: &str) -> Option<u64> {
+        jobs.lock().unwrap().iter().rev().find_map(|j| match j {
+            ConnectJob::Session { sess, follow: Some(n) } if n == node => Some(*sess),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn lost_to_live_does_not_unfreeze_stale_playing_before_fresh_state() {
+        let (rt, _dir, jobs) = test_runtime();
+        rt.send(Command::OutputAttach { node_id: "pi".into() });
+        wait_state(&rt, "target", |s| s.target.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sess = loop {
+            if let Some(s) = last_session(&jobs, "pi") {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for session");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let playing = ZoneState {
+            status: ZoneStatus::Playing,
+            position_ms: 10_000,
+            rate: 1.0,
+            speed: 1.0,
+            current: Some(ZoneTrack { id: TrackId::new(), title: "Song".into(), artist: "A".into(), album: None, duration_ms: Some(180_000), liked: false }),
+            ..ZoneState::default()
+        };
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::State { sess, node: "pi".into(), state: Box::new(playing.clone()), at: Instant::now() })));
+        wait_state(&rt, "playing", |s| s.player.status == Status::Playing);
+
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::Link { sess, node: "pi".into(), link: RemoteLink::Lost })));
+        wait_state(&rt, "lost", |s| s.target.as_ref().is_some_and(|t| t.link == RemoteLink::Lost));
+        {
+            let st = rt.state();
+            assert_eq!(st.player.status, Status::Paused);
+            assert_eq!(st.player.rate, 0.0);
+        }
+
+        // Link::Live alone must drop the toast and update link, but must NOT
+        // unfreeze the stale Playing mirror before a fresh ZoneState arrives.
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::Link { sess, node: "pi".into(), link: RemoteLink::Live })));
+        wait_state(&rt, "live link", |s| s.target.as_ref().is_some_and(|t| t.link == RemoteLink::Live));
+        {
+            let st = rt.state();
+            assert_eq!(st.player.status, Status::Buffering);
+            assert_eq!(st.player.rate, 0.0);
+            assert!(!st.toasts.iter().any(|t| matches!(&t.action, Some((_, Command::OutputContinueHere)))));
+        }
+
+        // A fresh Paused state shows Paused; a fresh Playing state resumes Playing.
+        let paused = ZoneState { status: ZoneStatus::Paused, rate: 0.0, ..playing.clone() };
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::State { sess, node: "pi".into(), state: Box::new(paused), at: Instant::now() })));
+        wait_state(&rt, "fresh paused", |s| s.player.status == Status::Paused);
+
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::State { sess, node: "pi".into(), state: Box::new(playing), at: Instant::now() })));
+        wait_state(&rt, "fresh playing", |s| s.player.status == Status::Playing && s.player.rate > 0.0);
+    }
+
+    #[test]
+    fn lost_without_mirror_clears_buffering_to_paused() {
+        let (rt, _dir, jobs) = test_runtime();
+        rt.send(Command::OutputAttach { node_id: "pi".into() });
+        wait_state(&rt, "buffering attach", |s| s.target.is_some() && s.player.status == Status::Buffering);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let sess = loop {
+            if let Some(s) = last_session(&jobs, "pi") {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for session");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        rt.send(Command::ConnectReport(Box::new(ConnectReport::Link { sess, node: "pi".into(), link: RemoteLink::Lost })));
+        wait_state(&rt, "lost clears buffering", |s| {
+            s.target.as_ref().is_some_and(|t| t.link == RemoteLink::Lost) && s.player.status == Status::Paused
+        });
+        assert_eq!(rt.state().player.rate, 0.0);
     }
 }

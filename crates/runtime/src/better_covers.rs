@@ -24,7 +24,7 @@
 //! network, a refusal) stops it, and the next start takes it up again.
 //!
 //! What is found is kept as a url in the library's cache
-//! (`cover_better.v2.<release>` / `cover_better.track.<track>`, a miss too,
+//! (`cover_better.v4.<release>` / `cover_better.track.<track>`, a miss too,
 //! asked again after [`RETRY_MS`], so art that appears later is picked up)
 //! together with the cover it replaces: a file cover imported later wins
 //! again. The picture goes through the web cover cache, never into the
@@ -32,12 +32,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use nikgob_core::model::{ArtistId, ReleaseId, TrackId};
-use nikgob_core::streaming::{Service, StreamError, StreamService, TrackKind};
+use nikgob_core::streaming::{SearchKind, Service, StreamError, StreamService, TrackKind};
 use nikgob_core::{cover_frame, names};
 use nikgob_library::{Library, TrackRow, is_web_ref, now_ms};
 use nikgob_metadata::text::{artist_key, similarity, title_key};
@@ -79,8 +79,10 @@ impl Target {
             // `v2`: an album found by its title alone took the art of
             // another artist's («There is a reason (RUS COVER)» got «The
             // Rush – Is the Reason»): asked again with the artist. `v3`:
-            // never a single's art for an album of more songs.
-            Self::Release(id) => format!("cover_better.v3.{id}"),
+            // never a single's art for an album of more songs. `v4`: check
+            // synced local_picture copies, skip unsynced local covers, and
+            // tighten partial non-Single matching.
+            Self::Release(id) => format!("cover_better.v4.{id}"),
             Self::Track(id) => format!("cover_better.track.{id}"),
         }
     }
@@ -114,15 +116,16 @@ fn due(lib: &Library, target: Target, current: Option<&str>, now: i64) -> bool {
     }
 }
 
-/// Whether an album cover is poor: none, a video's thumbnail, a file that
-/// is missing, a frame of a video or smaller than [`MIN_SIDE`]. `size` is
-/// the file's, when it is one and could be read.
+/// Whether an album cover is poor: none, a video's thumbnail, a frame of a
+/// video or smaller than [`MIN_SIDE`]. `size` is the file's, when it is a
+/// local cover and could be read from disk; an absent or unsynced local file
+/// (`size == None`) is not treated as poor.
 pub(crate) fn poor(cover_ref: Option<&str>, size: Option<(u32, u32)>) -> bool {
     match cover_ref {
         None => true,
         Some(r) if is_web_ref(r) => r.contains("i.ytimg.com/"),
         Some(_) => match size {
-            None => true,
+            None => false,
             Some((w, h)) => cover_frame::is_frame(w, h) || w.max(h) < MIN_SIDE,
         },
     }
@@ -170,10 +173,14 @@ pub(crate) fn accepts(w: &Want, artist: &str, title: &str, album: Option<&str>) 
         });
     let same_album = match (&w.album, album) {
         (Some(want), Some(theirs)) => {
-            // An album of several songs: never a hit whose album says it is
-            // a single or an EP («… - Single» on iTunes).
-            let small = !w.song_ok && titled_kind(theirs).is_some();
-            !small && album_titles(&want.title).iter().any(|t| hd_covers::same_album(t, theirs))
+            // A non-single release: never a hit whose album says it is a
+            // smaller kind («… - Single» on iTunes for an album or EP).
+            let small = !w.song_ok && titled_kind(theirs).is_some_and(|k| k != want.release_type);
+            let clean = strip_titled_kind(theirs);
+            !small
+                && album_titles(&want.title)
+                    .iter()
+                    .any(|t| hd_covers::same_album(t, theirs) || hd_covers::same_album(t, clean))
         }
         _ => false,
     };
@@ -193,10 +200,33 @@ fn titled_kind(title: &str) -> Option<nikgob_core::model::ReleaseType> {
     }
 }
 
+fn strip_titled_kind(title: &str) -> &str {
+    let trimmed = title.trim_end();
+    let lower = trimmed.to_lowercase();
+    for suffix in [" - single", "(single)", " - ep", "(ep)"] {
+        if lower.ends_with(suffix) {
+            return trimmed[..trimmed.len() - suffix.len()].trim_end();
+        }
+    }
+    trimmed
+}
+
 /// Whether the album of a Deezer song hit may give its art to `w`: what
 /// Deezer tells of its kind and songs fits ([`hd_covers::Want::takes`]).
 fn deezer_album_fits(w: &Want, a: &nikgob_metadata::deezer::DeezerAlbum) -> bool {
-    w.album.as_ref().is_none_or(|want| want.takes(hd_covers::deezer_kind(a.record_type.as_deref()), a.nb_tracks))
+    let Some(want) = w.album.as_ref() else { return true };
+    let kind = hd_covers::deezer_kind(a.record_type.as_deref());
+    if !w.song_ok {
+        let effective = hd_covers::Want { tracks: want.tracks.max(2), ..want.clone() };
+        if effective.release_type == nikgob_core::model::ReleaseType::Ep
+            && kind == nikgob_core::model::ReleaseType::Single
+            && a.nb_tracks.is_none_or(|n| n < effective.tracks)
+        {
+            return false;
+        }
+        return effective.takes(kind, a.nb_tracks);
+    }
+    want.takes(kind, a.nb_tracks)
 }
 
 /// Whether one of `names` is the hit's `artist` (spelled alike, in another
@@ -291,7 +321,11 @@ pub(crate) async fn find(meta: Option<&Metadata>, services: &[Arc<dyn StreamServ
     let mut trouble: Option<String> = None;
     if let Some(album) = &w.album {
         // By every spelling of the artist the lookup knows.
-        let album = hd_covers::Want { artists: w.artists.clone(), ..album.clone() };
+        let album = hd_covers::Want {
+            artists: w.artists.clone(),
+            tracks: if !w.song_ok { album.tracks.max(2) } else { album.tracks },
+            ..album.clone()
+        };
         match hd_covers::find(meta, services, &album).await {
             Ok(Some(url)) => return Ok(Some(url)),
             Ok(None) => {}
@@ -342,7 +376,7 @@ pub(crate) async fn find(meta: Option<&Metadata>, services: &[Arc<dyn StreamServ
     // YouTube Music's songs carry their album's square art.
     for s in services {
         for q in queries.iter().take(2) {
-            let found = match s.search(q).await {
+            let found = match s.search_kind(q, SearchKind::Songs).await {
                 Ok(f) => f,
                 Err(e) if stream_trouble(&e) => {
                     trouble.get_or_insert(format!("{}: {e}", s.service()));
@@ -539,10 +573,25 @@ impl Asked {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn has(&self, t: Target) -> bool {
+        self.lock().0.contains(&t)
+    }
+
     /// Marks `t` looked at; whether it was not yet.
     fn first(&self, t: Target) -> bool {
         self.lock().0.insert(t)
     }
+}
+
+/// Resolves a local (non-web) release `cover_ref` to an existing file on disk:
+/// first `<root>/<cover_ref>`, else the mesh-synced picture copy in `lib`.
+fn local_cover_path(lib: &Library, root: &Path, id: ReleaseId, cover_ref: &str) -> Option<PathBuf> {
+    let p = Path::new(cover_ref);
+    let direct = if p.is_absolute() { p.to_owned() } else { root.join(p) };
+    if direct.exists() {
+        return Some(direct);
+    }
+    lib.local_picture("release", &id.to_string()).ok().flatten().filter(|p| p.exists())
 }
 
 /// The lookup of release `id` (of `row`, one of its tracks; cover files
@@ -555,10 +604,16 @@ fn release_want(lib: &Library, root: &Path, id: ReleaseId, row: &TrackRow, now: 
     if !due(lib, target, current.as_deref(), now) || crate::cover_refresh::decided(lib, id, current.as_deref()) {
         return None;
     }
-    let dims = current.as_deref().filter(|c| !is_web_ref(c)).and_then(|c| {
-        let p = Path::new(c);
-        size(&if p.is_absolute() { p.to_owned() } else { root.join(p) })
-    });
+    let dims = match current.as_deref() {
+        Some(c) if !is_web_ref(c) => {
+            // Skip local covers whose file has neither a direct path nor a
+            // synced picture copy on disk yet (e.g. before mesh picture sync
+            // completes), or whose image header cannot be read.
+            let path = local_cover_path(lib, root, id, c)?;
+            Some(size(&path)?)
+        }
+        _ => None,
+    };
     if !poor(current.as_deref(), dims) {
         return None;
     }
@@ -571,13 +626,21 @@ fn release_want(lib: &Library, root: &Path, id: ReleaseId, row: &TrackRow, now: 
         clip_want(tracks.first().unwrap_or(row))
     } else {
         let album = hd_covers::want_of(lib, &r, Vec::new());
+        // A Single, or a release explicitly known to have 1 track, lets a
+        // matching song stand for it. A non-Single release with unknown
+        // `total_tracks` and 1 track in the library may be a partial album
+        // and takes only its own album's art.
+        let song_ok = r.release_type == nikgob_core::model::ReleaseType::Single
+            || (matches!(
+                r.release_type,
+                nikgob_core::model::ReleaseType::Album | nikgob_core::model::ReleaseType::Ep
+            ) && r.total_tracks == Some(1)
+                && tracks.len() <= 1);
         Want {
             artists: vec![r.artist_credit.display()],
             titles: tracks.iter().take(2).map(|t| t.title.clone()).collect(),
             context: r.title.clone(),
-            // A single's song is the single; an album of more songs than
-            // came in (its count) takes only its own album's art.
-            song_ok: album.song_stands(),
+            song_ok,
             album: Some(album),
             ..Want::default()
         }
@@ -596,11 +659,27 @@ fn release_want(lib: &Library, root: &Path, id: ReleaseId, row: &TrackRow, now: 
 fn wants(lib: &Library, root: &Path, rows: &[TrackRow], asked: &Asked) -> Vec<Want> {
     let now = now_ms();
     let mut spellings = None;
+    let mut seen_releases = HashSet::new();
     let mut out = Vec::new();
     for row in rows {
         match row.release_id {
             Some(id) => {
-                if asked.first(Target::Release(id))
+                let target = Target::Release(id);
+                if !seen_releases.insert(id) || asked.has(target) {
+                    continue;
+                }
+                // Do not permanently mark a release as asked while its local
+                // cover file is still absent on disk (waiting for mesh sync).
+                let pending_local = lib
+                    .get_release(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.cover_ref)
+                    .is_some_and(|c| !is_web_ref(&c) && local_cover_path(lib, root, id, &c).is_none());
+                if pending_local {
+                    continue;
+                }
+                if asked.first(target)
                     && let Some(w) = release_want(lib, root, id, row, now, &mut spellings)
                 {
                     out.push(w);
@@ -801,13 +880,13 @@ mod tests {
     }
 
     #[test]
-    fn poor_covers_are_frames_tiny_missing_or_thumbnails() {
+    fn poor_covers_are_frames_tiny_or_thumbnails_not_missing_local_files() {
         assert!(poor(None, None));
         assert!(poor(Some("https://i.ytimg.com/vi/x/hqdefault.jpg"), None));
         assert!(!poor(Some("https://cdn-images.dzcdn.net/images/cover/x/1000x1000.jpg"), None));
         assert!(poor(Some("A/Singles/X/cover.jpg"), Some((853, 480))), "a clip's frame");
         assert!(poor(Some("A/2021 - X/cover.jpg"), Some((300, 297))), "a tiny cover");
-        assert!(poor(Some("A/2021 - X/cover.jpg"), None), "a missing file");
+        assert!(!poor(Some("A/2021 - X/cover.jpg"), None), "an absent or unsynced local file");
         assert!(!poor(Some("A/2021 - X/cover.jpg"), Some((1200, 1200))));
         assert!(!poor(Some("A/2014 - X/cover.jpg"), Some((604, 800))), "a booklet's scan");
     }
@@ -840,7 +919,7 @@ mod tests {
             quality: None,
             codec: None,
             active_kind: None,
-            has_local: false,
+            has_local: false, recording_local: false,
             liked: false,
             credit: Default::default(),
             youtube_id: None,
@@ -1156,7 +1235,119 @@ mod tests {
         let mut other = want(&["Yorushika"], &["Sunny"], "");
         other.song_ok = true;
         assert_eq!(find(None, &services, &other).await, Ok(None), "a miss");
-        yt.rate_limit_next("search", 5, None);
+        yt.rate_limit_next("search_kind", 5, None);
         assert!(find(None, &services, &w).await.is_err(), "a refusal");
+    }
+
+    #[test]
+    fn mesh_synced_local_picture_is_measured_and_unsynced_local_cover_is_skipped() {
+        use nikgob_core::model::{ArtistCredit, Release, Track};
+
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sync_dir = dir.path().join(".musiclib/covers/sync");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+
+        let make = |title: &str, cover_ref: &str| {
+            let mut r = Release::new(title, ArtistCredit::single("Band", None));
+            r.cover_ref = Some(cover_ref.into());
+            let r = lib.upsert_release(&r).unwrap();
+            let mut t = Track::new(format!("{title} Song"), ArtistCredit::single("Band", None));
+            t.release_id = Some(r.id);
+            let t = lib.upsert_track(&t).unwrap();
+            (r.id, lib.get_track_row(t.id).unwrap().unwrap())
+        };
+
+        // 1) Local cover_ref missing under root AND local_picture has not arrived yet -> skip.
+        let (pending_id, pending_row) = make("Pending", "Band/Pending/cover.jpg");
+        let mut spellings = None;
+        assert!(release_want(&lib, dir.path(), pending_id, &pending_row, now_ms(), &mut spellings).is_none());
+
+        // 2) Local cover_ref missing under root, but mesh-synced local_picture is a good 600x600 image -> skip.
+        let (good_id, good_row) = make("GoodSynced", "Band/GoodSynced/cover.jpg");
+        let good_copy = sync_dir.join("good.png");
+        image::RgbImage::from_pixel(600, 600, image::Rgb([40, 80, 120])).save(&good_copy).unwrap();
+        lib.put_picture("release", &good_id.to_string(), "Band/GoodSynced/cover.jpg", Some(("h-good", good_copy.as_path())))
+            .unwrap();
+        assert!(release_want(&lib, dir.path(), good_id, &good_row, now_ms(), &mut spellings).is_none());
+
+        // 3) `wants()` skips both without poisoning `asked` for the pending release.
+        let asked = Asked::default();
+        assert!(wants(&lib, dir.path(), &[pending_row.clone(), good_row], &asked).is_empty());
+
+        // 4) Once a genuinely tiny synced picture arrives for Pending, `wants()` inspects it.
+        let tiny_copy = sync_dir.join("tiny.png");
+        image::RgbImage::from_pixel(250, 250, image::Rgb([120, 40, 40])).save(&tiny_copy).unwrap();
+        lib.put_picture("release", &pending_id.to_string(), "Band/Pending/cover.jpg", Some(("h-tiny", tiny_copy.as_path())))
+            .unwrap();
+        let got = wants(&lib, dir.path(), &[pending_row], &asked);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].target, Some(Target::Release(pending_id)));
+    }
+
+    #[test]
+    fn release_cache_key_v4_ignores_poisoned_v3_entries() {
+        let lib = Library::open_in_memory().unwrap();
+        let id = ReleaseId::new();
+        let t = Target::Release(id);
+        assert_eq!(t.key(), format!("cover_better.v4.{id}"));
+        lib.cache_put(&format!("cover_better.v3.{id}"), now_ms(), &format!("Band/LP/cover.jpg{SEP}https://wrong/art.jpg"))
+            .unwrap();
+        assert_eq!(cached(&lib, t, Some("Band/LP/cover.jpg")), None);
+    }
+
+    #[test]
+    fn partial_non_single_without_total_tracks_rejects_single_and_compilation_art() {
+        use nikgob_core::model::{ArtistCredit, Release, ReleaseType, Track};
+
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = Vec::new();
+        for (album, kind, total) in [
+            ("UnknownAlbum", ReleaseType::Album, None),
+            ("UnknownEp", ReleaseType::Ep, None),
+            ("RealSingle", ReleaseType::Single, None),
+            ("ExplicitOne", ReleaseType::Album, Some(1)),
+        ] {
+            std::fs::create_dir_all(dir.path().join(album)).unwrap();
+            image::RgbImage::from_pixel(300, 300, image::Rgb([90, 60, 30]))
+                .save(dir.path().join(album).join("cover.png"))
+                .unwrap();
+            let mut r = Release::new(album, ArtistCredit::single("Artist", None));
+            r.cover_ref = Some(format!("{album}/cover.png"));
+            r.release_type = kind;
+            r.total_tracks = total;
+            let r = lib.upsert_release(&r).unwrap();
+            let mut t = Track::new("Lead Track", ArtistCredit::single("Artist", None));
+            t.release_id = Some(r.id);
+            let t = lib.upsert_track(&t).unwrap();
+            rows.push(lib.get_track_row(t.id).unwrap().unwrap());
+        }
+        let got = wants(&lib, dir.path(), &rows, &Asked::default());
+        assert_eq!(got.iter().map(|w| w.song_ok).collect::<Vec<_>>(), [false, false, true, true]);
+
+        let partial = &got[0];
+        assert!(!accepts(partial, "Artist", "Lead Track", Some("Lead Track - Single")));
+        assert!(!accepts(partial, "Artist", "Lead Track", Some("UnknownAlbum - Single")));
+        assert!(!accepts(partial, "Artist", "Lead Track", Some("Greatest Hits")));
+        assert!(!accepts(partial, "Artist", "Lead Track", None));
+        assert!(accepts(partial, "Artist", "Lead Track", Some("UnknownAlbum")));
+
+        let dz = |record: Option<&str>, n: Option<u32>| nikgob_metadata::deezer::DeezerAlbum {
+            title: "UnknownAlbum".into(),
+            record_type: record.map(str::to_owned),
+            nb_tracks: n,
+            ..Default::default()
+        };
+        assert!(!deezer_album_fits(partial, &dz(Some("single"), Some(1))));
+        assert!(!deezer_album_fits(partial, &dz(Some("single"), None)));
+        assert!(!deezer_album_fits(partial, &dz(Some("album"), Some(1))));
+        assert!(deezer_album_fits(partial, &dz(Some("album"), Some(10))));
+
+        // An EP with unknown total_tracks rejects singles but still accepts matching EP titles.
+        let partial_ep = &got[1];
+        assert!(!accepts(partial_ep, "Artist", "Lead Track", Some("UnknownEp - Single")));
+        assert!(accepts(partial_ep, "Artist", "Lead Track", Some("UnknownEp - EP")));
+        assert!(!deezer_album_fits(partial_ep, &dz(Some("single"), Some(1))));
     }
 }

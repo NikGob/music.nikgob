@@ -110,7 +110,12 @@ impl FactsCache {
         });
         let mut kept = self.0.lock();
         if kept.len() >= FACTS_KEPT {
-            kept.clear();
+            // Evict half the cache instead of dropping every entry at once.
+            let drop_n = kept.len() / 2;
+            let victims: Vec<PathBuf> = kept.keys().take(drop_n).cloned().collect();
+            for k in victims {
+                kept.remove(&k);
+            }
         }
         kept.insert(path.to_owned(), (at, facts.clone()));
         facts
@@ -269,50 +274,55 @@ impl Resolver {
                 .flatten()
                 .and_then(|r| r.cover_ref)
         });
-        // Real art found for a poor cover (a clip's frame, a tiny file).
-        if let Some(url) = crate::better_covers::cached(&self.lib, crate::better_covers::Target::Release(id), cover_ref.as_deref()) {
-            let cover = Some(v::Cover::web(url));
-            self.covers.insert(id, cover.clone());
-            return cover;
-        }
-        let cover = cover_ref.and_then(|r| {
-            // A stream album's cover until a file brings one.
-            if nikgob_library::is_web_ref(&r) {
-                return Some(v::Cover::web(r));
+        let better = crate::better_covers::cached(&self.lib, crate::better_covers::Target::Release(id), cover_ref.as_deref());
+        let cover = match cover_ref {
+            None => better.map(v::Cover::web),
+            // A stream album's cover (or real art found for a poor thumbnail) until a file brings one.
+            Some(r) if nikgob_library::is_web_ref(&r) => Some(v::Cover::web(better.unwrap_or(r))),
+            Some(r) => {
+                let mut path = self.path(&r);
+                // A cover whose file is not on this device: the copy taken from
+                // another one by its hash, if there is one.
+                if !path.exists()
+                    && let Ok(Some(copy)) = self.lib.local_picture("release", &id.to_string())
+                {
+                    path = copy;
+                }
+                if !path.exists() {
+                    // Fall back to a cached web cover URL while the local file is absent.
+                    better
+                        .or_else(|| crate::hd_covers::cached(&self.lib, id))
+                        .map(v::Cover::web)
+                } else if let Some(url) = better
+                    && crate::better_covers::poor(Some(&r), image::image_dimensions(&path).ok())
+                {
+                    // Real art found for a genuinely poor local/synced cover (a
+                    // clip's frame or a tiny file); a good file on disk wins.
+                    Some(v::Cover::web(url))
+                } else {
+                    // A cover of the app's covers folder has its texture by its own
+                    // name; an album folder's, `ambient.png`.
+                    let ambient = [path.with_extension("ambient.png"), path.with_file_name("ambient.png")]
+                        .into_iter()
+                        .find(|a| a.exists())
+                        .unwrap_or_else(|| path.with_file_name("ambient.png"));
+                    let seeds = self
+                        .seeds
+                        .get_or_insert_with(|| self.lib.palette_seeds().unwrap_or_default());
+                    // One stored after the seeds were read is looked up on its own.
+                    let seed = seeds.get(&id).copied().or_else(|| {
+                        let seed = self.lib.get_palette(id).ok().flatten().map(|p| p.seed_argb)?;
+                        seeds.insert(id, seed);
+                        Some(seed)
+                    });
+                    Some(v::Cover {
+                        ambient: ambient.exists().then_some(ambient),
+                        path,
+                        seed,
+                    })
+                }
             }
-            let mut path = self.path(&r);
-            // A cover whose file is not on this device: the copy taken from
-            // another one by its hash, if there is one.
-            if !path.exists()
-                && let Ok(Some(copy)) = self.lib.local_picture("release", &id.to_string())
-            {
-                path = copy;
-            }
-            if !path.exists() {
-                // Fall back to a cached HD web cover URL while the local file is absent.
-                return crate::hd_covers::cached(&self.lib, id).map(v::Cover::web);
-            }
-            // A cover of the app's covers folder has its texture by its own
-            // name; an album folder's, `ambient.png`.
-            let ambient = [path.with_extension("ambient.png"), path.with_file_name("ambient.png")]
-                .into_iter()
-                .find(|a| a.exists())
-                .unwrap_or_else(|| path.with_file_name("ambient.png"));
-            let seeds = self
-                .seeds
-                .get_or_insert_with(|| self.lib.palette_seeds().unwrap_or_default());
-            // One stored after the seeds were read is looked up on its own.
-            let seed = seeds.get(&id).copied().or_else(|| {
-                let seed = self.lib.get_palette(id).ok().flatten().map(|p| p.seed_argb)?;
-                seeds.insert(id, seed);
-                Some(seed)
-            });
-            Some(v::Cover {
-                ambient: ambient.exists().then_some(ambient),
-                path,
-                seed,
-            })
-        });
+        };
         self.covers.insert(id, cover.clone());
         cover
     }
@@ -440,6 +450,28 @@ impl Resolver {
     }
 
     pub fn track_in(&mut self, r: &TrackRow, loc: nikgob_core::i18n::Locale) -> v::TrackRow {
+        let uses_twin = r.recording_local
+            && (!r.has_local
+                || r.quality.is_some_and(|q| q <= nikgob_core::model::score::SAVED_STREAM));
+        let (quality, source, clip) = if uses_twin {
+            let twin = self
+                .lib
+                .recording_local_source(r.id)
+                .ok()
+                .flatten()
+                .filter(|s| s.quality_score > nikgob_core::model::score::SAVED_STREAM);
+            let q = twin.as_ref().map(|s| {
+                let check = self.lib.quality_check(s.id).ok().flatten().map(|c| c.summary());
+                nikgob_core::quality::row_label_in(&s.codec, check.as_ref(), loc)
+            });
+            (q, Some(SourceKind::LocalFile), false)
+        } else {
+            (
+                r.codec.as_ref().map(|c| nikgob_core::quality::row_label_in(c, r.check.as_ref(), loc)),
+                r.active_kind,
+                r.is_clip(),
+            )
+        };
         v::TrackRow {
             id: r.id,
             // A clip without its song by the song's title («AIYOU»).
@@ -453,8 +485,8 @@ impl Resolver {
             duration: r.duration_ms.map(|ms| Duration::from_millis(u64::from(ms))),
             // Honest about a "FLAC" plainly made from an MP3 («FLAC из MP3
             // ~192»); a doubt is said only in the quality panel.
-            quality: r.codec.as_ref().map(|c| nikgob_core::quality::row_label_in(c, r.check.as_ref(), loc)),
-            source: r.active_kind,
+            quality,
+            source,
             has_local: r.has_local,
             liked: r.liked,
             // A clip has no album: its song's art when it was found, else
@@ -475,9 +507,10 @@ impl Resolver {
                 let video = r.youtube_id.as_deref()?;
                 Some(v::Cover::web(format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg")))
             }),
-            clip: r.is_clip(),
+            clip,
             in_library: r.in_library,
             temporary: r.is_temporary(),
+            recording_local: r.recording_local,
         }
     }
 
@@ -726,7 +759,10 @@ impl Resolver {
         // setting says ([`ReleaseListing::plan`]), not the album's row.
         let mut card = self.release_card_of(r, &p, liked);
         card.mine = partial.then_some(plan.mine.len() as u32);
-        card.mine_local = listing.tracks().filter(|t| t.has_local && plan.mine.contains(&t.id)).count() as u32;
+        card.mine_local = listing
+            .tracks()
+            .filter(|t| t.is_downloaded() && !t.is_temporary() && plan.mine.contains(&t.id))
+            .count() as u32;
         v::ReleaseDetail {
             card,
             tracks,
@@ -1245,6 +1281,39 @@ mod tests {
         res.invalidate();
         let cover = res.track(&row).cover.expect("synced local cover");
         assert_eq!(cover.file(), Some(synced.as_path()));
+    }
+
+    #[test]
+    fn good_synced_picture_beats_stale_better_cover_while_poor_one_can_upgrade() {
+        use nikgob_core::model::{ArtistCredit, Release};
+
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = Release::new("Synced Album", ArtistCredit::single("Artist", None));
+        r.cover_ref = Some("Artist/Synced Album/cover.jpg".into());
+        let r = lib.upsert_release(&r).unwrap();
+
+        // A genuinely poor synced copy (300x300) may be upgraded by a cached better cover.
+        let poor_copy = dir.path().join("poor.png");
+        image::RgbImage::from_pixel(300, 300, image::Rgb([80, 40, 20])).save(&poor_copy).unwrap();
+        lib.put_picture("release", &r.id.to_string(), "Artist/Synced Album/cover.jpg", Some(("h-poor", poor_copy.as_path())))
+            .unwrap();
+        let (k, v) = crate::better_covers::settled(r.id, Some("Artist/Synced Album/cover.jpg"), "https://cdn.example/upgraded.jpg");
+        lib.cache_put(&k, nikgob_library::now_ms(), &v).unwrap();
+
+        let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
+        let cover = res.release_cover(r.id).expect("upgraded web cover");
+        assert_eq!(cover.web_url(), Some("https://cdn.example/upgraded.jpg"));
+
+        // After Desktop updates cover.jpg in place and mesh syncs a good 600x600 copy,
+        // the good synced picture wins over the stale cached web URL.
+        let good_copy = dir.path().join("good.png");
+        image::RgbImage::from_pixel(600, 600, image::Rgb([20, 40, 80])).save(&good_copy).unwrap();
+        lib.put_picture("release", &r.id.to_string(), "Artist/Synced Album/cover.jpg", Some(("h-good", good_copy.as_path())))
+            .unwrap();
+        res.invalidate();
+        let cover = res.release_cover(r.id).expect("good synced local cover");
+        assert_eq!(cover.file(), Some(good_copy.as_path()));
     }
 
     #[test]

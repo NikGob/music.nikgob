@@ -123,13 +123,13 @@ impl ButtonRow {
                             if let Some(p) = o.picked {
                                 picked = Some((i, p));
                             }
-                            if o.trigger.is_pointer_button_down_on() {
+                            if super::button::press_shown(ui.ctx(), o.trigger.id, o.trigger.is_pointer_button_down_on()) {
                                 now_pressed = Some(i);
                             }
                             o.main
                         }
                     };
-                    if r.is_pointer_button_down_on() {
+                    if super::button::press_shown(ui.ctx(), r.id, r.is_pointer_button_down_on()) {
                         now_pressed = Some(i);
                     }
                     responses[i] = Some(r);

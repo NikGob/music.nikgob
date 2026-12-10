@@ -8,7 +8,7 @@
 use egui::{Area, Context, Id, Order, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{TextInputDialog, TextInputResult, anim};
-use nikgob_md3e::screens::phone::{self, PhonePages, TrackAct, TrackMenuEntry};
+use nikgob_md3e::screens::phone::{self, PhonePages, TrackAct};
 use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole, lerp_color};
 use nikgob_core::i18n::{common, mobile, nav};
@@ -45,6 +45,19 @@ struct SheetDrag {
     vel_y: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuItemAct {
+    Track(TrackAct),
+    SaveYoutube,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MenuEntry {
+    label: String,
+    icon: Option<Icon>,
+    act: MenuItemAct,
+}
+
 pub struct TrackMenu {
     open: bool,
     height: Sprung,
@@ -58,7 +71,7 @@ pub struct TrackMenu {
     naming: bool,
     name: String,
     /// The grouped items, made once each time it opens.
-    entries: Option<Vec<Vec<TrackMenuEntry>>>,
+    entries: Option<Vec<Vec<MenuEntry>>>,
 }
 
 impl Default for TrackMenu {
@@ -133,6 +146,16 @@ impl TrackMenu {
         self.naming = false;
     }
 
+    /// Cancels any active sheet drag so the track menu settles cleanly.
+    pub fn cancel_drag(&mut self, ctx: &Context) {
+        if self.drag.take().is_some_and(|d| d.active) {
+            let now = anim::now(ctx);
+            let spring = Theme::get(ctx).motion.default_spatial;
+            let dst = if self.open { LOW } else { 0.0 };
+            self.height.go(dst, spring, now);
+        }
+    }
+
     /// Draws the sheet; returns a page an item leads to.
     pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
         let mut nav = None;
@@ -165,26 +188,36 @@ impl TrackMenu {
         track.liked = live_liked(state, track.id, track.liked);
         let here = self.here.clone().unwrap_or(Route::Home);
         let from_player = self.from_player;
-        let groups: Vec<Vec<TrackMenuEntry>> = match &self.entries {
+        let groups: Vec<Vec<MenuEntry>> = match &self.entries {
             Some(g) => g.clone(),
             None => {
-                let mut g: Vec<Vec<TrackMenuEntry>> = shell
+                let mut g: Vec<Vec<MenuEntry>> = shell
                     .track_menu_grouped(ctx, &track, &here, state)
                     .into_iter()
                     .map(|group| {
                         group
                             .into_iter()
                             .filter(|e| !matches!(e.act, TrackAct::Next | TrackAct::Queue | TrackAct::Playlist | TrackAct::Share))
+                            .map(|e| MenuEntry {
+                                label: e.label,
+                                icon: e.icon,
+                                act: MenuItemAct::Track(e.act),
+                            })
                             .collect::<Vec<_>>()
                     })
                     .filter(|group| !group.is_empty())
                     .collect();
-                if from_player && !g.iter().flatten().any(|x| x.act == TrackAct::Equalizer) {
+                inject_youtube_save(&mut g, &track, state);
+                if from_player && !g.iter().flatten().any(|x| x.act == MenuItemAct::Track(TrackAct::Equalizer)) {
                     let label = match state.prefs.resolved_locale() {
                         nikgob_view::Locale::Ru => "Эквалайзер и звук",
                         nikgob_view::Locale::En => "Equalizer & sound",
                     };
-                    let eq = TrackMenuEntry { label: label.to_owned(), icon: Some(Icon::Tune), act: TrackAct::Equalizer };
+                    let eq = MenuEntry {
+                        label: label.to_owned(),
+                        icon: Some(Icon::Tune),
+                        act: MenuItemAct::Track(TrackAct::Equalizer),
+                    };
                     if let Some(first) = g.first_mut() {
                         first.insert(0, eq);
                     } else {
@@ -233,7 +266,7 @@ impl TrackMenu {
         }
         Area::new(scrim_id).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
             ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.36 * 255.0 * shown) as u8));
-            if ui.interact(screen, Id::new("phone-track-menu-scrim-tap"), Sense::click()).clicked() {
+            if ui.interact(screen, Id::new("phone-track-menu-scrim-tap"), Sense::click_and_drag()).clicked() {
                 close = true;
             }
         });
@@ -388,6 +421,11 @@ impl TrackMenu {
                 self.open = false;
                 self.height.go(0.0, spring, now);
             }
+            Some(Act::SaveYoutube) => {
+                out.push(Command::SaveTrackFromYoutube(track.id));
+                self.open = false;
+                self.height.go(0.0, spring, now);
+            }
             Some(Act::Into(id)) => {
                 out.push(Command::AddToPlaylist(id, vec![track.id]));
                 self.open = false;
@@ -431,12 +469,43 @@ fn live_liked(state: &ViewState, id: nikgob_view::TrackId, fallback: bool) -> bo
     fallback
 }
 
+fn inject_youtube_save(groups: &mut Vec<Vec<MenuEntry>>, track: &TrackRow, state: &ViewState) {
+    if track.is_downloaded() || !phone::youtube_available(state) {
+        return;
+    }
+    let yt = MenuEntry {
+        label: nikgob_core::i18n::downloads().save_from_youtube.to_owned(),
+        icon: Some(Icon::Download),
+        act: MenuItemAct::SaveYoutube,
+    };
+    if let Some((gi, pos)) = groups.iter().enumerate().find_map(|(gi, group)| {
+        group
+            .iter()
+            .position(|e| e.act == MenuItemAct::Track(TrackAct::Fetch))
+            .map(|pos| (gi, pos + 1))
+    }) {
+        groups[gi].insert(pos, yt);
+    } else if let Some((gi, pos)) = groups.iter().enumerate().find_map(|(gi, group)| {
+        group
+            .iter()
+            .position(|e| e.act == MenuItemAct::Track(TrackAct::AlbumDownload))
+            .map(|pos| (gi, pos))
+    }) {
+        groups[gi].insert(pos, yt);
+    } else if let Some(first) = groups.first_mut() {
+        first.push(yt);
+    } else {
+        groups.push(vec![yt]);
+    }
+}
+
 enum Act {
     Like,
     Next,
     Queue,
     Picker,
     Share,
+    SaveYoutube,
     Into(nikgob_view::PlaylistId),
     NewPlaylist,
     Item(TrackAct),
@@ -445,7 +514,7 @@ enum Act {
 fn body(
     ui: &mut Ui,
     track: &TrackRow,
-    groups: &[Vec<TrackMenuEntry>],
+    groups: &[Vec<MenuEntry>],
     playlists: &[(nikgob_view::PlaylistId, String)],
     picker: bool,
     from_player: bool,
@@ -497,7 +566,7 @@ fn body(
                     act = Some(a);
                 }
             }
-            ui.add_space(16.0);
+            ui.add_space(16.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
         });
         return (act, so.state.offset.y);
     }
@@ -541,11 +610,14 @@ fn body(
             let gn = group.len();
             for (local_i, e) in group.iter().enumerate() {
                 if item(ui, ("item", gi, local_i), local_i, gn, e.icon.unwrap_or(Icon::MoreHoriz), &e.label) {
-                    act = Some(Act::Item(e.act));
+                    act = Some(match e.act {
+                        MenuItemAct::SaveYoutube => Act::SaveYoutube,
+                        MenuItemAct::Track(a) => Act::Item(a),
+                    });
                 }
             }
         }
-        ui.add_space(16.0);
+        ui.add_space(16.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
     });
     (act, so.state.offset.y)
 }
@@ -657,7 +729,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -681,8 +753,8 @@ mod tests {
         let mut menu = TrackMenu::default();
         menu.open(track, Route::Home);
         menu.entries = Some(vec![vec![
-            TrackMenuEntry { label: "Action 0".into(), icon: Some(Icon::Tune), act: TrackAct::Equalizer },
-            TrackMenuEntry { label: "Action 1".into(), icon: Some(Icon::Share), act: TrackAct::Share },
+            MenuEntry { label: "Action 0".into(), icon: Some(Icon::Tune), act: MenuItemAct::Track(TrackAct::Equalizer) },
+            MenuEntry { label: "Action 1".into(), icon: Some(Icon::Share), act: MenuItemAct::Track(TrackAct::Share) },
         ]]);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 852.0));
         let mut t = 0.0;
@@ -749,7 +821,7 @@ mod tests {
             duration: Some(std::time::Duration::from_secs(180)),
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -762,10 +834,10 @@ mod tests {
         menu.open(track, Route::Home);
         menu.entries = Some(vec![
             (0..6)
-                .map(|i| TrackMenuEntry { label: format!("Action {i}"), icon: Some(Icon::Tune), act: TrackAct::Equalizer })
+                .map(|i| MenuEntry { label: format!("Action {i}"), icon: Some(Icon::Tune), act: MenuItemAct::Track(TrackAct::Equalizer) })
                 .collect(),
             (6..12)
-                .map(|i| TrackMenuEntry { label: format!("Action {i}"), icon: Some(Icon::Tune), act: TrackAct::Equalizer })
+                .map(|i| MenuEntry { label: format!("Action {i}"), icon: Some(Icon::Tune), act: MenuItemAct::Track(TrackAct::Equalizer) })
                 .collect(),
         ]);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 852.0));
@@ -808,5 +880,71 @@ mod tests {
             ],
         );
         assert!(menu.height.target() > LOW + 0.1, "releasing upward drag should settle expanded, got {}", menu.height.target());
+    }
+
+    #[test]
+    fn youtube_save_entry_shown_only_for_unlocal_tracks_when_youtube_usable() {
+        let mut track = TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: Some("Album".into()),
+            release_id: Some(nikgob_view::ReleaseId::new()),
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(std::time::Duration::from_secs(180)),
+            quality: None,
+            source: None,
+            has_local: false, recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let mut state = ViewState::default();
+        let base = || {
+            vec![vec![MenuEntry {
+                label: "Download".into(),
+                icon: Some(Icon::Download),
+                act: MenuItemAct::Track(TrackAct::Fetch),
+            }]]
+        };
+
+        // Without usable YouTube account: omitted.
+        let mut g = base();
+        inject_youtube_save(&mut g, &track, &state);
+        assert!(!g.iter().flatten().any(|e| e.act == MenuItemAct::SaveYoutube));
+
+        // With usable YouTube account: placed right after Download.
+        state.accounts.push(nikgob_view::AccountView {
+            service: nikgob_view::Service::Youtube,
+            registered: true,
+            enabled: true,
+            account: nikgob_view::Account::LoggedOut,
+            usable: true,
+            busy: false,
+            error: None,
+            audio: true,
+            audio_refused_until_hm: None,
+            paused_until: None,
+            paused_until_hm: None,
+            suggestions: None,
+            suggestions_note: None,
+            soloist: None,
+        });
+        let mut g = base();
+        inject_youtube_save(&mut g, &track, &state);
+        assert_eq!(
+            g[0].iter().map(|e| e.act).collect::<Vec<_>>(),
+            vec![MenuItemAct::Track(TrackAct::Fetch), MenuItemAct::SaveYoutube]
+        );
+
+        // Local track: omitted even with YouTube available.
+        track.has_local = true;
+        let mut g = base();
+        inject_youtube_save(&mut g, &track, &state);
+        assert!(!g.iter().flatten().any(|e| e.act == MenuItemAct::SaveYoutube));
     }
 }

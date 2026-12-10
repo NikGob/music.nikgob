@@ -213,6 +213,112 @@ pub fn release_on(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut
     drawn
 }
 
+/// Looks up cached card metadata for an album while its full detail loads.
+fn preview_release(id: ReleaseId, state: &ViewState) -> Option<&ReleaseCard> {
+    state
+        .library
+        .releases
+        .iter()
+        .find(|r| r.id == id)
+        .or_else(|| state.home.from_library.iter().find_map(|r| (r.card.id == id).then_some(&r.card)))
+        .or_else(|| {
+            state.home.shortcuts.iter().find_map(|s| match s {
+                nikgob_view::Shortcut::Release(r) if r.id == id => Some(r),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            state.home.feed.iter().find_map(|s| match &s.kind {
+                nikgob_view::HomeShelfKind::Albums(albums) => albums.iter().find(|r| r.id == id),
+                _ => None,
+            })
+        })
+        .or_else(|| state.search.releases.iter().find(|r| r.id == id))
+        .or_else(|| {
+            state.artist.as_ref().and_then(|a| {
+                a.albums
+                    .iter()
+                    .chain(&a.singles_eps)
+                    .find(|r| r.id == id)
+            })
+        })
+}
+
+/// Looks up cached card metadata for an artist while their full detail loads.
+fn preview_artist(id: ArtistId, state: &ViewState) -> Option<&nikgob_view::ArtistCard> {
+    state
+        .library
+        .artists
+        .iter()
+        .find(|a| a.id == id)
+        .or_else(|| {
+            state.home.shortcuts.iter().find_map(|s| match s {
+                nikgob_view::Shortcut::Artist(a) if a.id == id => Some(a),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            state.home.feed.iter().find_map(|s| match &s.kind {
+                nikgob_view::HomeShelfKind::Artists(artists) => artists.iter().find(|a| a.id == id),
+                _ => None,
+            })
+        })
+        .or_else(|| state.search.artists.iter().find(|a| a.id == id))
+}
+
+/// Looks up cached card metadata for a playlist while its full detail loads.
+fn preview_playlist(id: PlaylistId, state: &ViewState) -> Option<&nikgob_view::PlaylistCard> {
+    state
+        .library
+        .playlists
+        .iter()
+        .find(|p| p.id == id)
+        .or_else(|| {
+            state.home.shortcuts.iter().find_map(|s| match s {
+                nikgob_view::Shortcut::Playlist(p, _) if p.id == id => Some(p),
+                _ => None,
+            })
+        })
+        .or_else(|| state.search.playlists.iter().find(|p| p.id == id))
+}
+
+/// Subtle skeleton action pill + track rows shown on frame 0 while a detail
+/// page's SQL query is in flight so navigating never flashes an empty spinner.
+fn detail_skeleton(ui: &mut Ui, rows: usize) {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let alpha = if theme.reduced_motion {
+        0.55
+    } else {
+        let t = crate::components::anim::now(ui.ctx()) as f32;
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+        0.42 + 0.16 * (0.5 + 0.5 * (t * 3.2).sin())
+    };
+    let fill = s.surface_container_high.gamma_multiply(alpha);
+    let soft = s.surface_container_highest.gamma_multiply(alpha * 0.85);
+    ui.add_space(16.0);
+    let (act, _) = ui.allocate_exact_size(vec2(ui.available_width().min(320.0), 40.0), Sense::hover());
+    ui.painter().rect_filled(Rect::from_min_size(act.min, vec2(128.0, 40.0)), 20.0, fill);
+    ui.painter().rect_filled(Rect::from_min_size(pos2(act.left() + 140.0, act.top()), vec2(40.0, 40.0)), 20.0, soft);
+    ui.painter().rect_filled(Rect::from_min_size(pos2(act.left() + 192.0, act.top()), vec2(40.0, 40.0)), 20.0, soft);
+    ui.add_space(widgets::SECTION_GAP);
+    let w = ui.available_width();
+    for i in 0..rows {
+        let (r, _) = ui.allocate_exact_size(vec2(w, 56.0), Sense::hover());
+        let p = ui.painter();
+        let num = Rect::from_center_size(pos2(r.left() + 20.0, r.center().y), vec2(16.0, 12.0));
+        p.rect_filled(num, 6.0, soft);
+        let title_w = (w * (0.34 + 0.08 * ((i * 5) % 4) as f32)).min((w - 132.0).max(80.0));
+        let title = Rect::from_min_size(pos2(r.left() + 48.0, r.center().y - 14.0), vec2(title_w, 13.0));
+        p.rect_filled(title, 6.5, fill);
+        let sub_w = (title_w * 0.58).max(64.0);
+        let sub = Rect::from_min_size(pos2(r.left() + 48.0, r.center().y + 4.0), vec2(sub_w, 10.0));
+        p.rect_filled(sub, 5.0, soft);
+        let dur = Rect::from_min_size(pos2(r.right() - 48.0, r.center().y - 6.0), vec2(32.0, 12.0));
+        p.rect_filled(dur, 6.0, soft);
+    }
+}
+
 pub fn release(
     ui: &mut Ui,
     id: ReleaseId,
@@ -221,6 +327,28 @@ pub fn release(
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let Some(r) = state.release.as_ref().filter(|r| r.card.id == id) else {
+        if let Some(c) = preview_release(id, state) {
+            let s = Theme::get(ui.ctx()).scheme;
+            return with_bar(ui, &c.title, pages, |ui, _| {
+                let size = cover_size(ui);
+                header(ui, size, c.cover.as_ref(), None, |ui| {
+                    let line = match c.year {
+                        Some(y) => format!("{} · {y}", type_label(c.release_type)),
+                        None => type_label(c.release_type).to_owned(),
+                    };
+                    ui.label(TypeRole::LabelLarge.style().rich(line, s.primary));
+                    let count = c.total_tracks.unwrap_or(c.local_tracks);
+                    let sub = if count > 0 {
+                        format!("{} · {}", c.artist, i18n::tracks_count(u64::from(count)))
+                    } else {
+                        c.artist.clone()
+                    };
+                    ui.label(TypeRole::TitleMedium.style().rich(sub, s.on_surface_variant));
+                });
+                detail_skeleton(ui, c.total_tracks.unwrap_or(6).clamp(3, 8) as usize);
+                None
+            });
+        }
         return with_bar(ui, "", pages, |ui, _| {
             ui.add(LoadingIndicator::new());
             None
@@ -262,7 +390,7 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
     // One line per place shown; the counts are theirs. A temporary copy
     // (saved from a stream) is not a download: it counts as lacking.
     let n = lines.len() as u32;
-    let local = shown.iter().filter(|&&i| r.tracks[i].has_local && !r.tracks[i].temporary).count() as u32;
+    let local = shown.iter().filter(|&&i| r.tracks[i].is_downloaded() && !r.tracks[i].temporary).count() as u32;
     let lacking = n.saturating_sub(local);
     let length: Duration = if mine { shown.iter().filter_map(|&i| r.tracks[i].duration).sum() } else { r.total_duration };
     let head = ReleaseHeader {
@@ -290,7 +418,10 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
     // user's songs of an album only some of which are theirs, the item
     // of one of them without a file.
     let wish = if mine {
-        shown.iter().filter(|&&i| !r.tracks[i].has_local || r.tracks[i].temporary).find_map(|&i| index.of_track(Some(r.tracks[i].id), None))
+        shown
+            .iter()
+            .filter(|&&i| !r.tracks[i].is_downloaded() || r.tracks[i].temporary)
+            .find_map(|&i| index.of_track(Some(r.tracks[i].id), None))
     } else {
         index.of_release(id)
     };
@@ -318,20 +449,36 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
     // By hand, through the indexer: only with a torrent source set up
     // (a search for the whole album: not of the user's songs alone).
     let torrents = state.prefs.prowlarr_configured && !mine;
+    let has_unlocal = shown.iter().any(|&i| !r.tracks[i].is_downloaded());
+    let can_save_yt = missing && has_unlocal && super::youtube_available(state);
     if add_whole {
         let label = if ui.available_width() < 640.0 { i18n::common().add } else { i18n::menus().add_album };
         members.push(Button::new(label).icon(Icon::LibraryMusic).size(Size::M).style(Style::Tonal).into());
     }
-    if missing && torrents {
-        members.push(
-            SplitButton::new("rel-download", &dl_label)
-                .icon(Icon::Download)
-                .size(Size::M)
-                .style(Style::Tonal)
+    #[derive(Clone, Copy)]
+    enum RelDlAct {
+        SaveYoutube,
+        PickRelease,
+        ReplaceFlac,
+    }
+    let mut dl_acts = Vec::new();
+    if missing && (torrents || can_save_yt) {
+        let mut split = SplitButton::new("rel-download", &dl_label)
+            .icon(Icon::Download)
+            .size(Size::M)
+            .style(Style::Tonal);
+        if can_save_yt {
+            split = split.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+            dl_acts.push(RelDlAct::SaveYoutube);
+        }
+        if torrents {
+            split = split
                 .item(MenuItem::new(i18n::menus().pick_release).icon(Icon::Search))
-                .item(MenuItem::new(i18n::detail().replace_flac).icon(Icon::Search))
-                .into(),
-        );
+                .item(MenuItem::new(i18n::detail().replace_flac).icon(Icon::Search));
+            dl_acts.push(RelDlAct::PickRelease);
+            dl_acts.push(RelDlAct::ReplaceFlac);
+        }
+        members.push(split.into());
     } else if missing {
         members.push(Button::new(&dl_label).icon(Icon::Download).size(Size::M).style(Style::Tonal).into());
     }
@@ -365,10 +512,15 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
             Some(_) => nav = Some(Route::Downloads(nikgob_view::DownloadsTab::Wishlist)),
         }
     }
-    match row.picked {
-        Some((i, 0)) if i == at => out.push(Command::SearchTorrents(query.clone())),
-        Some((i, 1)) if i == at => out.push(Command::SearchTorrents(format!("{query} FLAC"))),
-        _ => {}
+    if let Some((i, k)) = row.picked
+        && i == at
+        && let Some(act) = dl_acts.get(k).copied()
+    {
+        match act {
+            RelDlAct::SaveYoutube => out.push(Command::SaveReleaseFromYoutube(id)),
+            RelDlAct::PickRelease => out.push(Command::SearchTorrents(query.clone())),
+            RelDlAct::ReplaceFlac => out.push(Command::SearchTorrents(format!("{query} FLAC"))),
+        }
     }
     if resp[2 + off].clicked() {
         out.push(Command::Like(LikeTarget::Release(id), !r.liked));
@@ -389,13 +541,44 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
         let at = rows.iter().position(|x| matches!(x, widgets::Row::Item(widgets::ReleaseAct::Playlist, _))).map_or(rows.len(), |p| p + 1);
         rows.insert(at, widgets::Row::Item(widgets::ReleaseAct::KeepMine, MenuItem::new(i18n::menus().keep_mine).icon(Icon::LibraryMusic)));
     }
-    let (menu, acts) = widgets::menu_of("rel-more", rows);
+    #[derive(Clone, Copy)]
+    enum MoreAct {
+        Release(widgets::ReleaseAct),
+        SaveYoutube,
+    }
+    let mut more_rows: Vec<widgets::Row<MoreAct>> = rows.into_iter().map(|r| r.map(&mut MoreAct::Release)).collect();
+    if can_save_yt {
+        let at = more_rows
+            .iter()
+            .position(|x| matches!(x, widgets::Row::Item(MoreAct::Release(widgets::ReleaseAct::Trash), _)))
+            .map(|p| if p > 0 && matches!(more_rows[p - 1], widgets::Row::Divider) { p - 1 } else { p })
+            .unwrap_or(more_rows.len());
+        let needs_div = at > 0
+            && matches!(
+                more_rows[at - 1],
+                widgets::Row::Item(MoreAct::Release(widgets::ReleaseAct::RefreshCover | widgets::ReleaseAct::Share), _)
+            );
+        if needs_div {
+            more_rows.insert(at, widgets::Row::Divider);
+            more_rows.insert(
+                at + 1,
+                widgets::Row::Item(MoreAct::SaveYoutube, MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download)),
+            );
+        } else {
+            more_rows.insert(
+                at,
+                widgets::Row::Item(MoreAct::SaveYoutube, MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download)),
+            );
+        }
+    }
+    let (menu, acts) = widgets::menu_of("rel-more", more_rows);
     match menu.attach(more).and_then(|i| acts.get(i).copied()) {
-        Some(widgets::ReleaseAct::Playlist) => {
+        Some(MoreAct::SaveYoutube) => out.push(Command::SaveReleaseFromYoutube(id)),
+        Some(MoreAct::Release(widgets::ReleaseAct::Playlist)) => {
             pages.pending_add = Some(ids.clone());
             pages.pending_add_anchor = Some(more.rect);
         }
-        Some(a) => {
+        Some(MoreAct::Release(a)) => {
             if let Some(r) = widgets::release_apply(ui.ctx(), a, c, out) {
                 nav = Some(r);
             }
@@ -432,7 +615,7 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
         lines
             .into_iter()
             .filter(|l| match *l {
-                ReleaseLine::Track(i) => !r.tracks[i].has_local || r.tracks[i].temporary,
+                ReleaseLine::Track(i) => !r.tracks[i].is_downloaded() || r.tracks[i].temporary,
                 ReleaseLine::Hole { .. } => true,
             })
             .collect()
@@ -479,6 +662,26 @@ pub fn artist(
 ) -> Option<Route> {
     let s = Theme::get(ui.ctx()).scheme;
     let Some(a) = state.artist.as_ref().filter(|a| a.card.id == id) else {
+        if let Some(c) = preview_artist(id, state) {
+            return with_bar(ui, &c.name, pages, |ui, _| {
+                let size = cover_size(ui);
+                header(ui, size, c.image.as_ref(), Some(c), |ui| {
+                    ui.label(
+                        TypeRole::LabelLarge
+                            .style()
+                            .rich(if c.character { i18n::detail().character } else { i18n::detail().artist }, s.primary),
+                    );
+                    if let Some(latin) = &c.latin {
+                        ui.label(TypeRole::TitleMedium.style().rich(latin.as_str(), s.on_surface));
+                    }
+                    if c.track_count > 0 {
+                        ui.label(TypeRole::TitleMedium.style().rich(i18n::tracks_count(u64::from(c.track_count)), s.on_surface_variant));
+                    }
+                });
+                detail_skeleton(ui, 5);
+                None
+            });
+        }
         return with_bar(ui, "", pages, |ui, _| {
             ui.add(LoadingIndicator::new());
             None
@@ -838,6 +1041,23 @@ pub fn playlist(
 ) -> Option<Route> {
     let s = Theme::get(ui.ctx()).scheme;
     let Some(p) = state.playlist.as_ref().filter(|p| p.card.id == id) else {
+        if let Some(c) = preview_playlist(id, state) {
+            return with_bar(ui, c.display_name(), pages, |ui, _| {
+                let size = cover_size(ui);
+                header(ui, size, c.cover.as_ref(), None, |ui| {
+                    ui.label(TypeRole::LabelLarge.style().rich(i18n::detail().playlist_kicker, s.primary));
+                    if c.track_count > 0 {
+                        ui.label(
+                            TypeRole::TitleMedium
+                                .style()
+                                .rich(i18n::tracks_count(u64::from(c.track_count)), s.on_surface_variant),
+                        );
+                    }
+                });
+                detail_skeleton(ui, c.track_count.clamp(3, 8) as usize);
+                None
+            });
+        }
         return with_bar(ui, "", pages, |ui, _| {
             ui.add(LoadingIndicator::new());
             None

@@ -4,7 +4,11 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2, epaint::{PathShape, Vertex}, pos2, vec2};
+use egui::{
+    Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureId, Vec2,
+    epaint::{PathShape, RectShape, Vertex},
+    pos2, vec2,
+};
 
 use crate::tokens::{Elevation, focus};
 
@@ -28,7 +32,7 @@ impl Radii {
 
     /// Each radius clamped to half the shorter side.
     pub fn clamped(self, rect: Rect) -> Self {
-        let max = rect.width().min(rect.height()) * 0.5;
+        let max = (rect.width().min(rect.height()) * 0.5).max(0.0);
         Self(self.0.map(|r| r.clamp(0.0, max)))
     }
 
@@ -155,6 +159,17 @@ pub fn container(painter: &Painter, rect: Rect, radii: Radii, fill: Color32, bor
     if fill.a() == 0 && border.is_empty() {
         return;
     }
+    let clamped = radii.clamped(rect).0;
+    if clamped.iter().all(|&r| r <= 255.0 && (r - r.round()).abs() <= 0.25) {
+        painter.add(Shape::Rect(RectShape::new(
+            rect,
+            Radii(clamped).whole_points(),
+            fill,
+            border,
+            StrokeKind::Middle,
+        )));
+        return;
+    }
     painter.add(Shape::Path(PathShape::convex_polygon(
         rounded_rect_points(rect, radii),
         fill,
@@ -196,4 +211,22 @@ pub fn focus_ring(painter: &Painter, rect: Rect, radii: Radii, color: Color32) {
         rounded_rect_points(outer, radii.expand(offset)),
         Stroke::new(focus::RING_WIDTH, color),
     )));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_fast_paths_integer_radii_and_keeps_fractional_paths() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(120.0, 48.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            container(ui.painter(), rect, Radii::all(12.0), Color32::RED, Stroke::NONE);
+            container(ui.painter(), rect, Radii::all(12.4), Color32::BLUE, Stroke::NONE);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == Color32::RED)));
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p) if p.fill == Color32::BLUE)));
+    }
 }

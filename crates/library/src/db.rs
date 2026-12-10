@@ -15,7 +15,7 @@ use crate::migrations;
 use crate::util::{meta_get, meta_set};
 
 /// Read-only connections kept for UI-adjacent reads.
-const READ_POOL_SIZE: usize = 4;
+const READ_POOL_SIZE: usize = 6;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pages one step of [`Library::backup_to`] copies (4 MB of 4 KB pages).
 const BACKUP_STEP_PAGES: i32 = 1024;

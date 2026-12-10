@@ -287,6 +287,60 @@ pub struct MeshForgetAsk {
     pub originals: Option<u64>,
 }
 
+/// What kinds of rows a mesh sync pull actually applied locally.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MeshSyncChanges {
+    /// Catalog structure (artists, releases, tracks, sources, aliases, external ids).
+    pub catalog: bool,
+    /// User state (likes, playlists, selections, feedback, recording links, track fx, unwanted).
+    pub user_data: bool,
+    /// Listening history rows applied to `event`.
+    pub history_events: u32,
+    /// Synced lyrics rows or lyrics display/source preferences.
+    pub lyrics: bool,
+    /// Sound analysis vectors, embeddings, or sketches.
+    pub sound: bool,
+    /// Synced covers, artist photos, or release color palettes.
+    pub visuals: bool,
+}
+
+impl MeshSyncChanges {
+    /// True when no rows were applied locally.
+    pub const fn is_empty(&self) -> bool {
+        !self.catalog
+            && !self.user_data
+            && self.history_events == 0
+            && !self.lyrics
+            && !self.sound
+            && !self.visuals
+    }
+
+    /// True when catalog or user library state changed.
+    pub const fn affects_library(&self) -> bool {
+        self.catalog || self.user_data
+    }
+
+    /// True when only listening history events were applied.
+    pub const fn is_history_only(&self) -> bool {
+        self.history_events > 0
+            && !self.catalog
+            && !self.user_data
+            && !self.lyrics
+            && !self.sound
+            && !self.visuals
+    }
+
+    /// Accumulates another batch of synced changes into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.catalog |= other.catalog;
+        self.user_data |= other.user_data;
+        self.history_events = self.history_events.saturating_add(other.history_events);
+        self.lyrics |= other.lyrics;
+        self.sound |= other.sound;
+        self.visuals |= other.visuals;
+    }
+}
+
 /// The library's sync with a device: its switch (`MeshSetSync`), a pull
 /// running and how far it is (in the device's change numbers: a first sync
 /// of a library is a long one), the last pull that brought something, why
@@ -679,5 +733,32 @@ mod tests {
         let back: MeshPlaying = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(back, p);
         assert_eq!(serde_json::to_string(&MeshKind::Pi).unwrap(), "\"pi\"");
+    }
+
+    #[test]
+    fn sync_changes_helpers_and_merge() {
+        let empty = MeshSyncChanges::default();
+        assert!(empty.is_empty());
+        assert!(!empty.affects_library());
+        assert!(!empty.is_history_only());
+
+        let hist = MeshSyncChanges { history_events: 4, ..MeshSyncChanges::default() };
+        assert!(!hist.is_empty());
+        assert!(!hist.affects_library());
+        assert!(hist.is_history_only());
+
+        let mut merged = hist;
+        merged.merge(MeshSyncChanges {
+            history_events: 3,
+            sound: true,
+            ..MeshSyncChanges::default()
+        });
+        assert_eq!(merged.history_events, 7);
+        assert!(merged.sound);
+        assert!(!merged.is_history_only());
+        assert!(!merged.affects_library());
+
+        merged.merge(MeshSyncChanges { user_data: true, ..MeshSyncChanges::default() });
+        assert!(merged.affects_library());
     }
 }

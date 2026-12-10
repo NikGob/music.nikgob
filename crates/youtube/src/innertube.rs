@@ -64,9 +64,47 @@ pub(crate) async fn set_liked(
     } else {
         "like/removelike"
     };
-    call(rp, endpoint, json!({ "target": { "videoId": video_id } }))
-        .await
-        .map(drop)
+    let v = call(rp, endpoint, json!({ "target": { "videoId": video_id } })).await?;
+    let outcome = like_outcome(&v);
+    log::debug!("youtube: {endpoint} {video_id}: {outcome:?}, answer {}", brief(&v));
+    outcome
+}
+
+/// What the answer of `like/like` / `like/removelike` says: YouTube answers
+/// 200 even when it did nothing (an `error` object, or a session it took as
+/// signed out).
+fn like_outcome(v: &Value) -> Result<(), StreamError> {
+    if let Some(e) = v.get("error") {
+        let status = e.get("code").and_then(Value::as_u64).and_then(|c| u16::try_from(c).ok()).unwrap_or(400);
+        return Err(match status {
+            401 | 403 => StreamError::NotLoggedIn,
+            429 => StreamError::RateLimited { retry_after: None },
+            status => StreamError::Http { status },
+        });
+    }
+    let logged_out = find_key(v, "mainAppWebResponseContext")
+        .and_then(|c| c.get("loggedOut"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if logged_out {
+        return Err(StreamError::NotLoggedIn);
+    }
+    Ok(())
+}
+
+/// An answer for the log: without `responseContext`, cut short.
+fn brief(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(map) = v.as_object_mut() {
+        map.remove("responseContext");
+    }
+    let mut s = v.to_string();
+    if s.len() > 600 {
+        let cut = (0..=600).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+        s.truncate(cut);
+        s.push('…');
+    }
+    s
 }
 
 /// Creates a private playlist; its id.
@@ -188,6 +226,17 @@ pub(crate) fn text(v: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_like_answer_tells_what_youtube_did() {
+        let ok = json!({"responseContext": {"mainAppWebResponseContext": {"loggedOut": false}}, "actions": []});
+        assert!(like_outcome(&ok).is_ok());
+        let out = json!({"responseContext": {"mainAppWebResponseContext": {"loggedOut": true}}});
+        assert!(matches!(like_outcome(&out), Err(StreamError::NotLoggedIn)));
+        let bad = json!({"error": {"code": 400, "message": "Request contains an invalid argument."}});
+        assert!(matches!(like_outcome(&bad), Err(StreamError::Http { status: 400 })));
+        assert_eq!(brief(&ok), r#"{"actions":[]}"#);
+    }
 
     #[test]
     fn account_name_from_menu() {

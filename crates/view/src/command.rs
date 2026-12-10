@@ -473,9 +473,18 @@ pub enum Command {
     /// Search again now for every item nothing was found for (a new source
     /// may have it).
     WishlistRetryAll,
-    /// Save the audio of the item's track from YouTube Music as it is (low
-    /// quality, a torrent upgrades it later).
+    /// Save the audio of the item's track (or album's un-downloaded tracks)
+    /// from YouTube Music as it is (low quality, a torrent upgrades it later).
     WishlistSaveFromYoutube(WishlistId),
+    /// Ensure a wishlist item for this track and immediately save its audio
+    /// from YouTube Music.
+    SaveTrackFromYoutube(TrackId),
+    /// Save the audio of every un-downloaded track of this release from
+    /// YouTube Music.
+    SaveReleaseFromYoutube(ReleaseId),
+    /// Upsert known stream tracks and save their un-downloaded audio from
+    /// YouTube Music.
+    SaveStreamFromYoutube(Vec<RemoteId>),
     /// The user's own .torrent / magnet / file / folder for this item: it is
     /// downloaded / imported as the item's track.
     WishlistAttach { item: WishlistId, what: WishlistAttach },
@@ -693,8 +702,8 @@ pub enum Command {
     /// device's settings row).
     MeshSetSync { node_id: String, on: bool },
     /// From the mesh's sync loop to the worker: how the sync with a device
-    /// goes.
-    MeshSyncReport { node_id: String, sync: MeshSyncView },
+    /// goes, and what categories of rows were applied since the last report.
+    MeshSyncReport { node_id: String, sync: MeshSyncView, changes: MeshSyncChanges },
 
     // Playing on another device (like Spotify Connect, [`RemoteTarget`]).
     /// Some: what plays here goes to that device and it becomes the target
@@ -704,6 +713,12 @@ pub enum Command {
     /// That device becomes the target as it is (nothing moves; this zone
     /// parks).
     OutputAttach { node_id: String },
+    /// That device's music comes here: its queue, track and place loaded
+    /// into this zone (it pauses), playing on here when it played there.
+    /// From another target than that device, the window leaves it as it is.
+    /// A second ask while this zone already plays what came from it does
+    /// nothing.
+    OutputPull { node_id: String },
     /// The target is this device again, nothing moved (the parked queue is
     /// back, still paused).
     OutputDetach,

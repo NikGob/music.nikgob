@@ -143,6 +143,17 @@ pub enum SyncGroup {
     Derived,
 }
 
+/// What runtime subsystem a synced table affects when rows are applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SyncCategory {
+    Catalog,
+    UserData,
+    History,
+    Lyrics,
+    Sound,
+    Visuals,
+}
+
 /// What a column points at: a row pointing at an artist, album or stream
 /// kept as an identity conflict waits for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,17 +205,38 @@ pub struct SyncTable {
     /// column); none: always.
     guard: Option<&'static str>,
     pub group: SyncGroup,
+    pub category: SyncCategory,
 }
 
-const fn table(name: &'static str, keys: &'static [&'static str], cols: &'static [&'static str], group: SyncGroup) -> SyncTable {
-    SyncTable { name, keys, cols, stamp: None, prefer: None, refs: &[], identity: Identity::None, waits_on: &[], filter: None, guard: None, group }
+const fn table(
+    name: &'static str,
+    keys: &'static [&'static str],
+    cols: &'static [&'static str],
+    group: SyncGroup,
+    category: SyncCategory,
+) -> SyncTable {
+    SyncTable {
+        name,
+        keys,
+        cols,
+        stamp: None,
+        prefer: None,
+        refs: &[],
+        identity: Identity::None,
+        waits_on: &[],
+        filter: None,
+        guard: None,
+        group,
+        category,
+    }
 }
 
 /// User data versioned by its own `updated_at`.
 const fn own(name: &'static str, keys: &'static [&'static str], cols: &'static [&'static str]) -> SyncTable {
-    SyncTable { stamp: Some("updated_at"), ..table(name, keys, cols, SyncGroup::UserData) }
+    SyncTable { stamp: Some("updated_at"), ..table(name, keys, cols, SyncGroup::UserData, SyncCategory::UserData) }
 }
 
+use SyncCategory as Cat;
 use SyncGroup::{Catalog, Derived, History, UserData};
 
 /// Every synced table, parents before the rows that point at them (the
@@ -217,7 +249,7 @@ pub const TABLES: &[SyncTable] = &[
         ),
         identity: Identity::Artist,
         waits_on: &["release_artist", "track_artist"],
-        ..table("artist", &["id"], &["mbid", "name", "sort_name", "sort_key", "images", "added_at"], Catalog)
+        ..table("artist", &["id"], &["mbid", "name", "sort_name", "sort_key", "images", "added_at"], Catalog, Cat::Catalog)
     },
     SyncTable {
         guard: Some("NOT EXISTS (SELECT 1 FROM track WHERE release_id = ?1)"),
@@ -231,6 +263,7 @@ pub const TABLES: &[SyncTable] = &[
                 "release_type", "cover_ref", "total_tracks", "added_at",
             ],
             Catalog,
+            Cat::Catalog,
         )
     },
     SyncTable {
@@ -245,15 +278,22 @@ pub const TABLES: &[SyncTable] = &[
                 "release_id", "album_key", "disc_no", "track_no", "duration_ms", "added_at", "deleted_at", "in_library",
             ],
             Catalog,
+            Cat::Catalog,
         )
     },
     SyncTable {
         refs: &[("release_id", Target::Release), ("artist_id", Target::Artist)],
-        ..table("release_artist", &["release_id", "artist_id"], &["position"], Catalog)
+        ..table("release_artist", &["release_id", "artist_id"], &["position"], Catalog, Cat::Catalog)
     },
-    SyncTable { refs: &[("artist_id", Target::Artist)], ..table("track_artist", &["track_id", "artist_id"], &["position"], Catalog) },
-    SyncTable { refs: &[("artist_id", Target::Artist)], ..table("artist_alias", &["key", "artist_id"], &["name", "source"], Catalog) },
-    table("track_alias", &["key", "track_id"], &["title", "source"], Catalog),
+    SyncTable {
+        refs: &[("artist_id", Target::Artist)],
+        ..table("track_artist", &["track_id", "artist_id"], &["position"], Catalog, Cat::Catalog)
+    },
+    SyncTable {
+        refs: &[("artist_id", Target::Artist)],
+        ..table("artist_alias", &["key", "artist_id"], &["name", "source"], Catalog, Cat::Catalog)
+    },
+    table("track_alias", &["key", "track_id"], &["title", "source"], Catalog, Cat::Catalog),
     // The streams' sources (a local file's path is this device's own; which
     // device has which file is `node_file`). Which source plays is each
     // device's own choice (`is_active`, chosen again after a merge).
@@ -269,6 +309,7 @@ pub const TABLES: &[SyncTable] = &[
                 "size_bytes", "origin_kind", "origin_info_hash", "origin_path", "available", "added_at", "trashed_at", "trash_path",
             ],
             Catalog,
+            Cat::Catalog,
         )
     },
     table(
@@ -276,10 +317,11 @@ pub const TABLES: &[SyncTable] = &[
         &["node_id", "source_id"],
         &["track_id", "file_hash", "codec", "size_bytes", "quality_score", "bitrate", "sample_rate", "bit_depth"],
         Catalog,
+        Cat::Catalog,
     ),
     SyncTable {
         refs: &[("local_id", Target::ByKind("kind"))],
-        ..table("external_id", &["service", "kind", "remote_id"], &["local_id"], Catalog)
+        ..table("external_id", &["service", "kind", "remote_id"], &["local_id"], Catalog, Cat::Catalog)
     },
     own("playlist", &["id"], &["name", "cover", "created_at", "updated_at", "updated_by", "deleted"]),
     own("playlist_entry", &["id"], &["playlist_id", "track_id", "position", "added_at", "updated_at", "updated_by", "deleted"]),
@@ -299,13 +341,13 @@ pub const TABLES: &[SyncTable] = &[
     SyncTable {
         stamp: Some("updated_at"),
         refs: &[("target_id", Target::ByKind("target_kind"))],
-        ..table("rec_feedback", &["target_kind", "target_id"], &["dislike", "updated_at"], UserData)
+        ..table("rec_feedback", &["target_kind", "target_id"], &["dislike", "updated_at"], UserData, Cat::UserData)
     },
-    table("recording_link", &["track_id"], &["recording", "how", "at"], UserData),
-    table("recording_apart", &["track_id", "other_track"], &["at"], UserData),
-    SyncTable { stamp: Some("updated_at"), ..table("track_fx", &["track_id"], &["variant", "updated_at"], UserData) },
-    table("lyrics_pick", &["track_id"], &["source"], UserData),
-    table("lyrics_show", &["track_id"], &["sync"], UserData),
+    table("recording_link", &["track_id"], &["recording", "how", "at"], UserData, Cat::UserData),
+    table("recording_apart", &["track_id", "other_track"], &["at"], UserData, Cat::UserData),
+    SyncTable { stamp: Some("updated_at"), ..table("track_fx", &["track_id"], &["variant", "updated_at"], UserData, Cat::UserData) },
+    table("lyrics_pick", &["track_id"], &["source"], UserData, Cat::Lyrics),
+    table("lyrics_show", &["track_id"], &["sync"], UserData, Cat::Lyrics),
     SyncTable {
         refs: &[("release_id", Target::Release)],
         ..table(
@@ -313,11 +355,12 @@ pub const TABLES: &[SyncTable] = &[
             &["release_id", "title_key"],
             &["title", "artist", "disc_no", "track_no", "duration_ms", "isrc", "recording_mbid", "track_id", "at"],
             UserData,
+            Cat::UserData,
         )
     },
     SyncTable {
         refs: &[("artist_id", Target::Artist)],
-        ..table("artist_photo", &["artist_id"], &["path", "source", "fetched_at", "photo_locked"], UserData)
+        ..table("artist_photo", &["artist_id"], &["path", "source", "fetched_at", "photo_locked"], UserData, Cat::Visuals)
     },
     SyncTable {
         filter: Some("coalesce({r}.actor, 'owner') <> 'guest'"),
@@ -329,10 +372,11 @@ pub const TABLES: &[SyncTable] = &[
                 "attention", "volume", "actor",
             ],
             History,
+            Cat::History,
         )
     },
-    table("lyrics", &["track_id"], &["synced", "plain", "instrumental", "source", "fetched_at"], Derived),
-    table("lyrics_text", &["track_id", "source"], &["body", "fetched_at"], Derived),
+    table("lyrics", &["track_id"], &["synced", "plain", "instrumental", "source", "fetched_at"], Derived, Cat::Lyrics),
+    table("lyrics_text", &["track_id", "source"], &["body", "fetched_at"], Derived, Cat::Lyrics),
     SyncTable {
         prefer: Some("saved"),
         ..table(
@@ -340,17 +384,21 @@ pub const TABLES: &[SyncTable] = &[
             &["track_id", "source"],
             &["text_hash", "fit", "timing", "offset_ms", "covered", "body", "made_by", "made_at", "saved", "fits"],
             Derived,
+            Cat::Lyrics,
         )
     },
-    table("lyrics_align_done", &["track_id"], &["state", "detail", "made_by", "at"], Derived),
-    table("analysis", &["track_id"], &["bliss_vector", "analyzed_with", "analyzed_at", "source"], Derived),
-    table("sound_embedding", &["track_id"], &["vector", "embedded_with", "source", "embedded_at"], Derived),
-    table("sound_sketch", &["track_id"], &["sketch", "sketched_with", "styled_with", "source", "sketched_at"], Derived),
+    table("lyrics_align_done", &["track_id"], &["state", "detail", "made_by", "at"], Derived, Cat::Lyrics),
+    table("analysis", &["track_id"], &["bliss_vector", "analyzed_with", "analyzed_at", "source"], Derived, Cat::Sound),
+    table("sound_embedding", &["track_id"], &["vector", "embedded_with", "source", "embedded_at"], Derived, Cat::Sound),
+    table("sound_sketch", &["track_id"], &["sketch", "sketched_with", "styled_with", "source", "sketched_at"], Derived, Cat::Sound),
     SyncTable {
         refs: &[("release_id", Target::Release)],
-        ..table("palette", &["release_id"], &["seed_argb", "scheme_blob", "ambient_blur", "computed_at"], Derived)
+        ..table("palette", &["release_id"], &["seed_argb", "scheme_blob", "ambient_blur", "computed_at"], Derived, Cat::Visuals)
     },
-    SyncTable { refs: &[("id", Target::ByKind("kind"))], ..table("picture", &["kind", "id"], &["hash"], Derived) },
+    SyncTable {
+        refs: &[("id", Target::ByKind("kind"))],
+        ..table("picture", &["kind", "id"], &["hash"], Derived, Cat::Visuals)
+    },
 ];
 
 /// The synced table named `name`.
@@ -860,9 +908,10 @@ enum Outcome {
     Kept,
     /// A delete held back: the row is still used here.
     Held(String),
-    /// It cannot be written yet (a missing parent, an artist, album or
-    /// stream kept as an identity conflict).
+    /// It cannot be written yet (a missing parent or constraint).
     Waiting(String),
+    /// Blocked on an unresolved `identity` conflict (parked until that identity resolves).
+    WaitingIdentity(String),
     /// This device has it under another id: the owner decides.
     Identity(String),
 }
@@ -872,9 +921,13 @@ impl Outcome {
         match self {
             Self::Taken | Self::Kept => None,
             Self::Held(_) => Some("held"),
-            Self::Waiting(_) => Some("dependency"),
+            Self::Waiting(_) | Self::WaitingIdentity(_) => Some("dependency"),
             Self::Identity(_) => Some("identity"),
         }
+    }
+
+    fn parked(&self) -> bool {
+        matches!(self, Self::Identity(_) | Self::WaitingIdentity(_))
     }
 }
 
@@ -886,6 +939,8 @@ struct Ctx {
     seen: i64,
     /// Tracks whose stream sources changed.
     tracks: HashSet<String>,
+    /// Whether any table affecting `track.in_library` took a row.
+    in_library_dirty: bool,
     /// This device's own artists (not taken from `from`) by folded name:
     /// (id, MusicBrainz id).
     artists: Option<HashMap<String, (String, Option<String>)>>,
@@ -896,7 +951,15 @@ struct Ctx {
 impl Ctx {
     fn new(tx: &Connection, from: &str) -> Result<Self> {
         let seq: i64 = tx.query_row("SELECT seq FROM sync_clock WHERE id = 1", [], |r| r.get(0))?;
-        Ok(Self { from: from.to_owned(), seq, seen: 0, tracks: HashSet::new(), artists: None, releases: None })
+        Ok(Self {
+            from: from.to_owned(),
+            seq,
+            seen: 0,
+            tracks: HashSet::new(),
+            in_library_dirty: false,
+            artists: None,
+            releases: None,
+        })
     }
 
     /// The rows from here on come from `peer`.
@@ -1139,7 +1202,7 @@ fn apply_row(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, ctx
     let flag = t.prefer.is_some() && row.f.unwrap_or_else(|| !gone && flag_in(t, &data.iter().map(Option::as_ref).collect::<Vec<_>>()));
     if !gone {
         if let Some(why) = waits_for_identity(tx, t, &keys, &data)? {
-            return Ok(Outcome::Waiting(why));
+            return Ok(Outcome::WaitingIdentity(why));
         }
         if t.identity != Identity::None
             && !row_exists(tx, t, &keys)?
@@ -1204,8 +1267,35 @@ fn apply_row(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, ctx
     };
     match written {
         Ok(()) => {}
-        Err(e) if is_constraint(&e) => return Ok(Outcome::Waiting(e.to_string())),
+        Err(e) if is_constraint(&e) => {
+            if t.name == "source"
+                && !gone
+                && let Some(tid) = text(value(t, &keys, &data, "track_id"))
+            {
+                let parked: bool = tx
+                    .prepare_cached(
+                        "SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE tbl = 'track' AND key = json_array(?1) AND next_try = ?2)",
+                    )?
+                    .query_row(params![tid, NEVER_RETRY], |r| r.get(0))?;
+                if parked {
+                    return Ok(Outcome::WaitingIdentity(format!("waits for track {tid}")));
+                }
+            }
+            return Ok(Outcome::Waiting(e.to_string()));
+        }
         Err(e) => return Err(e.into()),
+    }
+    if matches!(
+        t.name,
+        "likes"
+            | "playlist"
+            | "playlist_entry"
+            | "release_selection"
+            | "release_track_selection"
+            | "track_put"
+            | "source"
+    ) {
+        ctx.in_library_dirty = true;
     }
     ctx.seq += 1;
     tx.execute("DELETE FROM change_log WHERE tbl = ?1 AND key = ?2", params![t.name, key])?;
@@ -1219,28 +1309,74 @@ fn apply_row(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, ctx
 
 /// The largest wait between two tries of a kept row.
 const RETRY_MAX_MS: i64 = 3_600_000;
+/// `next_try` sentinel for conflicts parked until a blocking identity conflict resolves.
+const NEVER_RETRY: i64 = i64::MAX;
+
+/// Wakes parked `dependency` conflicts that were waiting on `(table, key)` once
+/// no blocking conflict for `(table, key)` remains. Returns true if any row woke.
+fn wake_waiting(tx: &Connection, table: &str, key: &str, check_identity: bool) -> Result<bool> {
+    let still_blocked: bool = if check_identity {
+        tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE tbl = ?1 AND key = ?2 AND kind = 'identity')")?
+            .query_row(params![table, key], |r| r.get(0))?
+    } else {
+        tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE tbl = ?1 AND key = ?2 AND next_try = ?3)")?
+            .query_row(params![table, key, NEVER_RETRY], |r| r.get(0))?
+    };
+    if still_blocked {
+        return Ok(false);
+    }
+    let Ok(keys) = key_values(key) else { return Ok(false) };
+    let Some(id) = text(keys.first()) else { return Ok(false) };
+    let reason = format!("waits for {table} {id}");
+    let woken = tx
+        .prepare_cached("UPDATE sync_conflict SET next_try = 0 WHERE kind = 'dependency' AND reason = ?1")?
+        .execute([reason])?;
+    Ok(woken > 0)
+}
 
 /// Keeps a row that did not go through (a newer version of it replaces the
 /// one kept, an older one does not), or forgets the one kept when this
 /// version of it went through or is older than what is here. An identity
-/// conflict is never tried again on its own (`next_try` at the end of
-/// time); the rest waits 5 s, doubling to an hour.
-fn record(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, from: &str, outcome: &Outcome) -> Result<()> {
+/// conflict — and any dependency parked on one — is never polled on its own
+/// (`next_try = NEVER_RETRY`); the rest waits 5 s, doubling to an hour.
+/// Returns true if resolving a blocking conflict woke waiting dependency rows.
+fn record(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, from: &str, outcome: &Outcome) -> Result<bool> {
     let Some(kind) = outcome.kind() else {
+        let wake_mode: Option<bool> = if t.identity != Identity::None {
+            let was: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE tbl = ?1 AND key = ?2 AND peer = ?3 AND ver <= ?4 AND kind = 'identity')",
+                )?
+                .query_row(params![t.name, row.k, from, row.v.0], |r| r.get(0))?;
+            was.then_some(true)
+        } else if t.name == "track" {
+            let was: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE tbl = ?1 AND key = ?2 AND peer = ?3 AND ver <= ?4)",
+                )?
+                .query_row(params![t.name, row.k, from, row.v.0], |r| r.get(0))?;
+            was.then_some(false)
+        } else {
+            None
+        };
         tx.prepare_cached("DELETE FROM sync_conflict WHERE tbl = ?1 AND key = ?2 AND peer = ?3 AND ver <= ?4")?
             .execute(params![t.name, row.k, from, row.v.0])?;
-        return Ok(());
+        return match wake_mode {
+            Some(check_identity) => wake_waiting(tx, t.name, &row.k, check_identity),
+            None => Ok(false),
+        };
     };
     let why = match outcome {
-        Outcome::Held(w) | Outcome::Waiting(w) | Outcome::Identity(w) => w.as_str(),
+        Outcome::Held(w) | Outcome::Waiting(w) | Outcome::WaitingIdentity(w) | Outcome::Identity(w) => w.as_str(),
         _ => "",
     };
+    let parked = outcome.parked();
     tx.prepare_cached(
         "INSERT INTO sync_conflict(tbl, key, peer, cols, row, ver, kind, reason, first_seen, last_try, next_try, tries)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, CASE WHEN ?7 = 'identity' THEN 9223372036854775807 ELSE ?9 + 5000 END, 1)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, CASE WHEN ?11 THEN ?12 ELSE ?9 + 5000 END, 1)
          ON CONFLICT(tbl, key, peer) DO UPDATE SET cols = excluded.cols, row = excluded.row, ver = excluded.ver,
             kind = excluded.kind, reason = excluded.reason, last_try = excluded.last_try, tries = sync_conflict.tries + 1,
-            next_try = CASE WHEN excluded.kind = 'identity' THEN 9223372036854775807
+            next_try = CASE WHEN ?11 THEN ?12
                             ELSE excluded.last_try + min(5000 << min(sync_conflict.tries, 10), ?10) END
          WHERE excluded.ver >= sync_conflict.ver",
     )?
@@ -1254,9 +1390,11 @@ fn record(tx: &Connection, t: &SyncTable, cols: &[String], row: &SyncRow, from: 
         kind,
         why,
         now_ms(),
-        RETRY_MAX_MS
+        RETRY_MAX_MS,
+        parked,
+        NEVER_RETRY,
     ])?;
-    Ok(())
+    Ok(false)
 }
 
 fn count(out: &mut SyncApplied, o: &Outcome) {
@@ -1264,7 +1402,7 @@ fn count(out: &mut SyncApplied, o: &Outcome) {
         Outcome::Taken => out.taken += 1,
         Outcome::Kept => out.kept += 1,
         Outcome::Held(_) => out.held += 1,
-        Outcome::Waiting(_) => out.waiting += 1,
+        Outcome::Waiting(_) | Outcome::WaitingIdentity(_) => out.waiting += 1,
         Outcome::Identity(_) => out.identity += 1,
     }
 }
@@ -1272,26 +1410,28 @@ fn count(out: &mut SyncApplied, o: &Outcome) {
 /// Which kept rows to try again.
 enum Due<'a> {
     /// Those of these tables (a page of what they wait on came), whatever
-    /// their backoff.
+    /// their backoff (excluding parked identity-blocked rows).
     Of(&'a [&'static str]),
     /// Those due by this time (unix ms).
     By(i64),
 }
 
-/// Tries kept rows again (never identity conflicts), at most `limit`. How
-/// many went through (or turned out older than what is here).
-fn retry_in(tx: &Connection, ctx: &mut Ctx, due: Due<'_>, limit: u32) -> Result<u32> {
+/// Tries kept rows again (never identity conflicts or rows parked on them),
+/// at most `limit`. Returns how many went through (or turned out older than
+/// what is here) and whether any parked rows were woken.
+fn retry_in(tx: &Connection, ctx: &mut Ctx, due: Due<'_>, limit: u32) -> Result<(u32, bool)> {
     type Kept = (String, String, String, String, String);
     let (sql, args): (String, Vec<SqlValue>) = match due {
         Due::Of(tables) => {
             if tables.is_empty() {
-                return Ok(0);
+                return Ok((0, false));
             }
             let marks: Vec<String> = (1..=tables.len()).map(|i| format!("?{i}")).collect();
             (
                 format!(
-                    "SELECT tbl, key, peer, cols, row FROM sync_conflict WHERE kind <> 'identity' AND tbl IN ({})
-                     ORDER BY peer, last_try LIMIT {limit}",
+                    "SELECT tbl, key, peer, cols, row FROM sync_conflict
+                      WHERE kind <> 'identity' AND next_try < {NEVER_RETRY} AND tbl IN ({})
+                      ORDER BY peer, last_try LIMIT {limit}",
                     marks.join(", ")
                 ),
                 tables.iter().map(|t| SqlValue::Text((*t).to_owned())).collect(),
@@ -1299,8 +1439,9 @@ fn retry_in(tx: &Connection, ctx: &mut Ctx, due: Due<'_>, limit: u32) -> Result<
         }
         Due::By(at) => (
             format!(
-                "SELECT tbl, key, peer, cols, row FROM sync_conflict WHERE kind <> 'identity' AND next_try <= ?1
-                 ORDER BY peer, next_try LIMIT {limit}"
+                "SELECT tbl, key, peer, cols, row FROM sync_conflict
+                  WHERE kind <> 'identity' AND next_try < {NEVER_RETRY} AND next_try <= ?1
+                  ORDER BY peer, next_try LIMIT {limit}"
             ),
             vec![SqlValue::Integer(at)],
         ),
@@ -1312,13 +1453,14 @@ fn retry_in(tx: &Connection, ctx: &mut Ctx, due: Due<'_>, limit: u32) -> Result<
     };
     let mine = ctx.from.clone();
     let mut resolved = 0;
+    let mut woke = false;
     for (tbl, key, peer, cols, row) in kept {
         let parsed = sync_table(&tbl).and_then(|t| Some((t, serde_json::from_str::<Vec<String>>(&cols).ok()?, serde_json::from_str::<SyncRow>(&row).ok()?)));
         let Some((t, cols, row)) = parsed else {
             log::warn!("sync: a kept row of {tbl} from {peer} that cannot be read is left as it is");
             tx.execute(
-                "UPDATE sync_conflict SET next_try = 9223372036854775807 WHERE tbl = ?1 AND key = ?2 AND peer = ?3",
-                params![tbl, key, peer],
+                "UPDATE sync_conflict SET next_try = ?4 WHERE tbl = ?1 AND key = ?2 AND peer = ?3",
+                params![tbl, key, peer, NEVER_RETRY],
             )?;
             continue;
         };
@@ -1327,19 +1469,22 @@ fn retry_in(tx: &Connection, ctx: &mut Ctx, due: Due<'_>, limit: u32) -> Result<
         if o.kind().is_none() {
             resolved += 1;
         }
-        record(tx, t, &cols, &row, &peer, &o)?;
+        woke |= record(tx, t, &cols, &row, &peer, &o)?;
     }
     ctx.switch(&mine);
-    Ok(resolved)
+    Ok((resolved, woke))
 }
 
-/// Ends a merge: the changed tracks' playing source chosen again, the
-/// clock kept.
+/// Ends a merge: the changed tracks' playing source chosen again,
+/// `track.in_library` refreshed when membership tables changed, the clock kept.
 fn finish(tx: &Connection, ctx: &mut Ctx) -> Result<()> {
     for track in ctx.tracks.drain() {
         if let Ok(id) = track.parse::<TrackId>() {
             crate::catalog::refresh_active(tx, id)?;
         }
+    }
+    if ctx.in_library_dirty {
+        crate::streams::refresh_in_library_all(tx)?;
     }
     tx.execute("UPDATE sync_clock SET seq = ?1, hlc = max(hlc, ?2), applying = 0 WHERE id = 1", params![ctx.seq, ctx.seen])?;
     Ok(())
@@ -1397,12 +1542,22 @@ impl Library {
             tx.execute("UPDATE sync_clock SET applying = 1 WHERE id = 1", [])?;
             let mut ctx = Ctx::new(tx, from)?;
             let mut out = SyncApplied::default();
+            let mut woke = false;
             for row in &page.rows {
                 let o = apply_row(tx, t, &page.cols, row, &mut ctx)?;
-                record(tx, t, &page.cols, row, from, &o)?;
+                woke |= record(tx, t, &page.cols, row, from, &o)?;
                 count(&mut out, &o);
             }
-            out.resolved = retry_in(tx, &mut ctx, Due::Of(&waiting), RETRY_BATCH)?;
+            let (r, w) = retry_in(tx, &mut ctx, Due::Of(&waiting), RETRY_BATCH)?;
+            out.resolved += r;
+            woke |= w;
+            let mut pass = 0;
+            while woke && pass < 2 {
+                pass += 1;
+                let (r, w) = retry_in(tx, &mut ctx, Due::By(0), RETRY_BATCH)?;
+                out.resolved += r;
+                woke = w;
+            }
             if cursor {
                 tx.execute(
                     "INSERT INTO sync_peer(node, tbl, seq) VALUES (?1, ?2, ?3)
@@ -1428,8 +1583,8 @@ impl Library {
         self.sync_allowed()?;
         let any: bool = self.read(|c| {
             Ok(c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE kind <> 'identity' AND next_try <= ?1)",
-                [at],
+                "SELECT EXISTS (SELECT 1 FROM sync_conflict WHERE kind <> 'identity' AND next_try < ?2 AND next_try <= ?1)",
+                params![at, NEVER_RETRY],
                 |r| r.get(0),
             )?)
         })?;
@@ -1439,7 +1594,14 @@ impl Library {
         self.write(|tx| {
             tx.execute("UPDATE sync_clock SET applying = 1 WHERE id = 1", [])?;
             let mut ctx = Ctx::new(tx, "")?;
-            let resolved = retry_in(tx, &mut ctx, Due::By(at), RETRY_BATCH)?;
+            let (mut resolved, mut woke) = retry_in(tx, &mut ctx, Due::By(at), RETRY_BATCH)?;
+            let mut pass = 0;
+            while woke && pass < 2 {
+                pass += 1;
+                let (r, w) = retry_in(tx, &mut ctx, Due::By(0), RETRY_BATCH)?;
+                resolved += r;
+                woke = w;
+            }
             finish(tx, &mut ctx)?;
             self.observe_clock(ctx.seen);
             Ok(resolved)
@@ -1575,6 +1737,13 @@ impl Library {
         })
     }
 
+    /// Forgets the last-indexed state of `kind`/`id` (`release` | `artist`) so
+    /// the next [`Self::pictures_to_index`] pass re-hashes its file on disk,
+    /// even when the file was overwritten in place at the same path.
+    pub fn invalidate_picture_src(&self, kind: &str, id: &str) -> Result<()> {
+        self.write(|tx| invalidate_picture_src_in(tx, kind, id))
+    }
+
     /// What came of reading the picture of `kind`/`id` (reference
     /// `reference`): its hash and the file here (the reference is done), or
     /// `None`: the file could not be read (tried again later; the picture a
@@ -1655,6 +1824,13 @@ impl Library {
             Ok(p.map(PathBuf::from))
         })
     }
+}
+
+/// Clears `picture_src` for `kind`/`id` inside an open transaction so
+/// [`Library::pictures_to_index`] re-hashes the file on disk.
+pub(crate) fn invalidate_picture_src_in(conn: &Connection, kind: &str, id: &str) -> Result<()> {
+    conn.execute("DELETE FROM picture_src WHERE kind = ?1 AND id = ?2", params![kind, id])?;
+    Ok(())
 }
 
 /// Takes a test database back before the mesh's, sync's, replicas' and

@@ -9,12 +9,16 @@
 //!
 //! A click on a free device moves what plays here there (a transfer); on a
 //! device that plays its own music it only makes this window its remote
-//! (an attach), and ⇄ in its row moves this queue over it.
+//! (an attach), and ⇄ in its row moves this queue over it. While this
+//! computer plays nothing, a device that plays has a button that brings its
+//! music here instead, and the player offers the same as a small pill
+//! ([`handoff_candidate`]) until it is dismissed.
 //!
 //! No word says a state: the pill's colour and name say where the music
 //! is, a link that is lost fades the pill, a link that comes back shows
 //! the player's loading indicator.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use egui::{Align, Area, Color32, Context, Id, Key, Layout, Modifiers, Order, Rect, Sense, Stroke, Ui, UiBuilder, emath::TSTransform, pos2, vec2};
@@ -350,6 +354,9 @@ struct Place {
     plays: bool,
     /// ⇄ in its row.
     swap: bool,
+    /// Its music can come here (this computer plays nothing): the row's
+    /// button brings it, in place of ⇄.
+    pull: bool,
 }
 
 /// «Артист — Трек».
@@ -380,12 +387,15 @@ fn places(state: &ViewState) -> Vec<Place> {
         enabled: true,
         plays: false,
         swap: attached,
+        pull: false,
     }];
+    let idle_here = target.is_none() && !plays_here(state);
     let mut nodes: Vec<&MeshNodeView> = state.mesh.nodes.iter().collect();
     nodes.sort_by_key(|n| !n.online);
     for n in nodes {
         let is_target = target.is_some_and(|t| t.node_id == n.id);
-        let plays = n.online && n.playing.as_ref().is_some_and(|p| !p.paused);
+        let plays = peer_plays(n);
+        let pull = plays && idle_here;
         let second = n.playing.as_ref().filter(|_| n.online).map(|p| Second::Playing { line: track_line(&p.artists.join(", "), &p.title), paused: p.paused });
         out.push(Place {
             node: Some(n.id.clone()),
@@ -399,7 +409,8 @@ fn places(state: &ViewState) -> Vec<Place> {
             plays,
             // Over what the window drives already only when it came there
             // by an attach (this queue is not there).
-            swap: plays && (!is_target || attached),
+            swap: plays && (!is_target || attached) && !pull,
+            pull,
         });
     }
     out
@@ -423,11 +434,322 @@ fn swap_choice(p: &Place) -> Command {
     Command::OutputTransfer { node_id: p.node.clone() }
 }
 
+/// The pull button of a place: that device's music here.
+fn pull_choice(p: &Place) -> Option<Command> {
+    match &p.node {
+        Some(id) if p.pull && p.enabled => Some(Command::OutputPull { node_id: id.clone() }),
+        _ => None,
+    }
+}
+
+/// This computer plays (or is about to).
+fn plays_here(state: &ViewState) -> bool {
+    matches!(state.player.status, Status::Playing | Status::Buffering)
+}
+
+/// A paired device in reach that plays its own music now.
+fn peer_plays(n: &MeshNodeView) -> bool {
+    n.online && n.playing.as_ref().is_some_and(|p| !p.paused)
+}
+
+/// A device whose music can be picked up here ([`handoff_candidate`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffPeer {
+    pub node_id: String,
+    pub name: String,
+    pub kind: MeshKind,
+    /// What plays there: «Артист — Трек».
+    pub track_line: String,
+}
+
+/// The device whose music this one can pick up: nothing driven from here,
+/// nothing playing here, and an owner's device in reach that plays (the
+/// one heard from last). Guests' devices are not offered.
+pub fn handoff_candidate(state: &ViewState) -> Option<HandoffPeer> {
+    pick_handoff(state, &HashSet::new())
+}
+
+fn pick_handoff(state: &ViewState, dismissed: &HashSet<String>) -> Option<HandoffPeer> {
+    if state.target.is_some() || plays_here(state) {
+        return None;
+    }
+    state
+        .mesh
+        .nodes
+        .iter()
+        .filter(|n| n.scope != MeshScope::Guest && peer_plays(n) && !dismissed.contains(&n.id))
+        .max_by_key(|n| n.playing.as_ref().map_or(0, |p| p.at_ms))
+        .map(|n| HandoffPeer {
+            node_id: n.id.clone(),
+            name: n.name.clone(),
+            kind: n.kind,
+            track_line: n.playing.as_ref().map(|p| track_line(&p.artists.join(", "), &p.title)).unwrap_or_default(),
+        })
+}
+
+/// The devices dismissed from the offer, kept while each goes on playing.
+fn handoff_dismissed_id() -> Id {
+    Id::new("md3e-handoff-dismissed")
+}
+
+/// A dismissed device that stopped playing, or left, is offered again the
+/// next time it plays.
+fn prune_dismissed(dismissed: &mut HashSet<String>, state: &ViewState) {
+    dismissed.retain(|id| state.mesh.node(id).is_some_and(peer_plays));
+}
+
+/// Forgets the dismissals of devices that stopped playing; every frame,
+/// whether the offer is drawn or not.
+pub(crate) fn handoff_prune(ctx: &Context, state: &ViewState) {
+    ctx.data_mut(|d| {
+        let set = d.get_temp_mut_or_default::<HashSet<String>>(handoff_dismissed_id());
+        if !set.is_empty() {
+            prune_dismissed(set, state);
+        }
+    });
+}
+
+/// [`handoff_candidate`] less the devices dismissed; to be asked every
+/// frame (it forgets a dismissal once that device stops playing).
+pub fn handoff_visible(ctx: &Context, state: &ViewState) -> Option<HandoffPeer> {
+    ctx.data_mut(|d| {
+        let set = d.get_temp_mut_or_default::<HashSet<String>>(handoff_dismissed_id());
+        if !set.is_empty() {
+            prune_dismissed(set, state);
+        }
+        pick_handoff(state, set)
+    })
+}
+
+/// The offer of `node_id`'s music goes until that device stops playing
+/// (dismissed, or taken: a second press cannot send it twice).
+pub fn handoff_dismiss(ctx: &Context, node_id: &str) {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<HashSet<String>>(handoff_dismissed_id()).insert(node_id.to_owned());
+    });
+}
+
+/// How much the pill says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffSize {
+    /// «Продолжить с <устройство>» and ×.
+    Full,
+    /// «Продолжить» and ×.
+    Short,
+    /// The kind's icon alone (a right click dismisses).
+    Icon,
+}
+
+impl HandoffSize {
+    /// The next smaller one.
+    pub(crate) fn smaller(self) -> Option<Self> {
+        match self {
+            Self::Full => Some(Self::Short),
+            Self::Short => Some(Self::Icon),
+            Self::Icon => None,
+        }
+    }
+}
+
+/// How the pill sits where it is drawn.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HandoffLook {
+    pub height: f32,
+    /// Its container and content.
+    pub colors: (Color32, Color32),
+    pub size: HandoffSize,
+}
+
+const HANDOFF_ICON: f32 = 18.0;
+const HANDOFF_GAP: f32 = 6.0;
+const HANDOFF_CLOSE: f32 = 16.0;
+const HANDOFF_LABEL_MAX: f32 = 168.0;
+
+/// The pill this frame: in (1) or gone (0), and the device it names (the
+/// last one while it leaves).
+struct HandoffFrame {
+    show: f32,
+    peer: Option<HandoffPeer>,
+}
+
+fn handoff_frame(ctx: &Context, salt: &str, peer: Option<&HandoffPeer>, wanted: bool) -> HandoffFrame {
+    let id = Id::new(("md3e-handoff", salt));
+    let motion = Theme::get(ctx).motion;
+    let on = wanted && peer.is_some();
+    let last = ctx.data_mut(|d| {
+        let last = d.get_temp_mut_or_default::<Option<HandoffPeer>>(id.with("last"));
+        if let Some(p) = peer.filter(|_| on)
+            && last.as_ref() != Some(p)
+        {
+            *last = Some(p.clone());
+        }
+        last.clone()
+    });
+    let show = anim::f32(ctx, id.with("show"), if on { 1.0 } else { 0.0 }, motion.fast_spatial).max(0.0);
+    HandoffFrame { show, peer: last }
+}
+
+fn handoff_text(peer: &HandoffPeer, size: HandoffSize) -> Option<String> {
+    match size {
+        HandoffSize::Full => Some(nikgob_core::i18n::screens::fmt_continue_from(&peer.name)),
+        HandoffSize::Short => Some(nikgob_core::i18n::screens().continue_short.to_owned()),
+        HandoffSize::Icon => None,
+    }
+}
+
+fn handoff_galley(ui: &Ui, text: &str, color: Color32) -> Arc<egui::Galley> {
+    let mut job = TypeRole::LabelLarge.style().job(text, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(HANDOFF_LABEL_MAX);
+    crate::typography::layout(ui.painter(), job)
+}
+
+/// The side padding: the icon's side, and the ×'s.
+fn handoff_pads(look: HandoffLook) -> (f32, f32) {
+    let icon = (look.height - HANDOFF_ICON) / 2.0 + 2.0;
+    (icon, (look.height - HANDOFF_CLOSE) / 2.0)
+}
+
+fn handoff_full_width(ui: &Ui, f: &HandoffFrame, look: HandoffLook) -> f32 {
+    handoff_measure(ui, f.peer.as_ref(), look)
+}
+
+/// The pill's width once in, springs aside: what a row checks its room
+/// against before it chooses the pill's size.
+pub(crate) fn handoff_measure(ui: &Ui, peer: Option<&HandoffPeer>, look: HandoffLook) -> f32 {
+    let Some(text) = peer.and_then(|p| handoff_text(p, look.size)) else { return look.height };
+    let (pad, close_pad) = handoff_pads(look);
+    pad + HANDOFF_ICON + HANDOFF_GAP + handoff_galley(ui, &text, Color32::WHITE).size().x + HANDOFF_GAP + HANDOFF_CLOSE + close_pad
+}
+
+/// Extra width the floating player bar adds above its base cap while the
+/// handoff pill is shown (never changes the spring's target; widens only
+/// when the window has room beyond the base cap).
+pub(crate) fn handoff_bar_extra(ui: &Ui, salt: &str, peer: Option<&HandoffPeer>, height: f32) -> f32 {
+    let id = Id::new(("md3e-handoff", salt));
+    let ctx = ui.ctx();
+    let show = match anim::peek_f32(ctx, id.with("show")) {
+        Some(v) => v.max(0.0),
+        None if peer.is_some() => 1.0,
+        None => 0.0,
+    };
+    if show <= 0.001 {
+        return 0.0;
+    }
+    let last = ctx.data(|d| d.get_temp::<Option<HandoffPeer>>(id.with("last"))).flatten();
+    let shown = peer.or(last.as_ref());
+    if shown.is_none() {
+        return 0.0;
+    }
+    let size = ctx.data(|d| d.get_temp::<HandoffSize>(id.with("size"))).unwrap_or(HandoffSize::Full);
+    let look = HandoffLook { height, colors: (Color32::WHITE, Color32::WHITE), size };
+    handoff_measure(ui, shown, look) * show + 4.0 * show.min(1.0)
+}
+
+/// The room the pill takes in its row now (it grows in and out on a
+/// spring), 0 once it is gone. `wanted`: it belongs in the row now.
+pub(crate) fn handoff_width(ui: &Ui, salt: &str, peer: Option<&HandoffPeer>, look: HandoffLook, wanted: bool) -> f32 {
+    let ctx = ui.ctx();
+    let id = Id::new(("md3e-handoff", salt));
+    if wanted && peer.is_some() {
+        let prev = ctx.data_mut(|d| {
+            let slot = d.get_temp_mut_or_insert_with(id.with("size"), || HandoffSize::Full);
+            let prev = *slot;
+            *slot = look.size;
+            prev
+        });
+        if prev != look.size {
+            ctx.request_repaint();
+        }
+    }
+    let f = handoff_frame(ctx, salt, peer, wanted);
+    if f.show <= 0.001 { 0.0 } else { handoff_full_width(ui, &f, look) * f.show }
+}
+
+/// Draws the pill where `ui` lays it out: a click brings that device's
+/// music here, × (or a right click) dismisses it until that device stops
+/// playing. Nothing once it has gone ([`handoff_width`]).
+pub(crate) fn handoff_pill(ui: &mut Ui, salt: &str, peer: Option<&HandoffPeer>, look: HandoffLook, wanted: bool, out: &mut Vec<Command>) {
+    let ctx = ui.ctx().clone();
+    let theme = Theme::get(&ctx);
+    let f = handoff_frame(&ctx, salt, peer, wanted);
+    if f.show <= 0.001 {
+        return;
+    }
+    let Some(shown) = f.peer.clone() else { return };
+    let live = wanted && peer.is_some();
+    let id = Id::new(("md3e-handoff", salt));
+    let full = handoff_full_width(ui, &f, look);
+    let (slot, resp) = ui.allocate_exact_size(vec2(full * f.show, look.height), if live { Sense::click() } else { Sense::hover() });
+    let scale = f.show.clamp(0.0, 1.2);
+    let rect = Rect::from_center_size(slot.center(), vec2(full * scale, look.height * scale.min(1.0)));
+    let radii = Radii::all(rect.height() * 0.5);
+    let painter = ui.painter_at(slot.expand(4.0));
+    let alpha = f.show.clamp(0.0, 1.0);
+    let (bg, fg) = look.colors;
+    paint::container(&painter, rect, radii, bg.gamma_multiply(alpha), Stroke::NONE);
+    let text = handoff_text(&shown, look.size);
+    let (pad, close_pad) = handoff_pads(look);
+    let close_at = text.as_ref().map(|_| Rect::from_center_size(pos2(rect.right() - close_pad - HANDOFF_CLOSE / 2.0, rect.center().y), vec2(HANDOFF_CLOSE, HANDOFF_CLOSE)));
+    // × takes its own clicks (registered after the pill, so on top).
+    let close = close_at.filter(|_| live && scale > 0.5).map(|r| ui.interact(r.expand(4.0), id.with("close"), Sense::click()));
+    let close_hovered = close.as_ref().is_some_and(egui::Response::hovered);
+    let layer_to = if !live {
+        0.0
+    } else if resp.is_pointer_button_down_on() && !close_hovered {
+        state::PRESSED
+    } else if !crate::suppress_hover(&ctx) && resp.hovered() && !close_hovered {
+        state::HOVER
+    } else {
+        0.0
+    };
+    let layer = anim::fraction(&ctx, id.with("layer"), layer_to, theme.motion.fast_effects);
+    if layer > 0.001 {
+        paint::state_layer(&painter, rect, radii, fg, layer);
+    }
+    if scale > 0.5 {
+        let c = fg.gamma_multiply(alpha);
+        let icon = mesh_ui::kind_icon(shown.kind).widget(true, c, HANDOFF_ICON);
+        match &text {
+            None => icon.paint_at(ui, Rect::from_center_size(rect.center(), vec2(HANDOFF_ICON, HANDOFF_ICON))),
+            Some(t) => {
+                let at = Rect::from_min_size(pos2(rect.left() + pad, rect.center().y - HANDOFF_ICON / 2.0), vec2(HANDOFF_ICON, HANDOFF_ICON));
+                icon.paint_at(ui, at);
+                let g = handoff_galley(ui, t, c);
+                painter.galley(pos2(at.right() + HANDOFF_GAP, rect.center().y - g.size().y / 2.0), g, c);
+            }
+        }
+        if let Some(r) = close_at {
+            let k = if close_hovered { 1.0 } else { 0.72 };
+            Icon::Close.widget(false, c.gamma_multiply(k), HANDOFF_CLOSE).paint_at(ui, r);
+        }
+    }
+    if !live {
+        return;
+    }
+    let full_tip = nikgob_core::i18n::screens::fmt_continue_from(&shown.name);
+    let tip = if shown.track_line.is_empty() { full_tip } else { format!("{full_tip} · {}", shown.track_line) };
+    let resp = tooltip(resp, &tip, None);
+    if let Some(c) = close {
+        let c = tooltip(c, nikgob_core::i18n::screens().dismiss, None);
+        if c.clicked() {
+            handoff_dismiss(&ctx, &shown.node_id);
+            return;
+        }
+    }
+    if resp.secondary_clicked() || resp.middle_clicked() {
+        handoff_dismiss(&ctx, &shown.node_id);
+    } else if resp.clicked() {
+        handoff_dismiss(&ctx, &shown.node_id);
+        out.push(Command::OutputPull { node_id: shown.node_id });
+    }
+}
+
 /// What the rows of one place asked for this frame.
 #[derive(Default)]
 struct Hit {
     row: bool,
     swap: bool,
+    pull: bool,
     chevron: bool,
     /// A sound device of this computer (0: the system's).
     device: Option<usize>,
@@ -540,6 +862,11 @@ fn place(ui: &mut Ui, id: Id, p: &Place, room: &Room, devices: &[String], chosen
         let tip = if p.node.is_some() { nikgob_core::i18n::screens().move_queue_here } else { nikgob_core::i18n::screens().move_here };
         let b = tui.add(IconButton::new(Icon::SwapHoriz).size(Size::Xs).style(Style::Tonal).tooltip(tip).id_salt(id.with("swap")));
         hit.swap = b.clicked();
+        text_right = text_right.min(b.rect.left() - 8.0);
+    }
+    if p.pull {
+        let b = tui.add(IconButton::new(Icon::Login).size(Size::Xs).style(Style::Tonal).tooltip(nikgob_core::i18n::screens().move_here).id_salt(id.with("pull")));
+        hit.pull = b.clicked();
         text_right = text_right.min(b.rect.left() - 8.0);
     }
 
@@ -824,6 +1151,15 @@ pub(crate) fn popover(chrome: &mut Chrome, ctx: &Context, state: &ViewState, out
         if hit.swap {
             choice = Some(swap_choice(p));
         }
+        if hit.pull
+            && let Some(c) = pull_choice(p)
+        {
+            if let Some(node) = &p.node {
+                handoff_dismiss(ctx, node);
+            }
+            chrome.output.open = false;
+            choice = Some(c);
+        }
         if let Some(i) = hit.device {
             out.push(Command::SetOutputDevice(if i == 0 { None } else { devices.get(i - 1).cloned() }));
             // A sound device of this computer means playing here.
@@ -883,7 +1219,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -935,10 +1271,13 @@ mod tests {
         assert!(p[0].selected && !p[1].selected);
         assert_eq!(p[0].second, Some(Second::Device("Наушники".into())));
         assert_eq!(p[1].second, Some(Second::Playing { line: "Кино — Фонари".into(), paused: false }));
-        assert!(p[1].plays && p[1].swap, "a device playing its own music has ⇄");
-        assert!(!p[2].plays && !p[2].swap);
+        assert!(p[1].plays && p[1].pull && !p[1].swap, "nothing plays here: its music can come here");
+        assert!(!p[2].plays && !p[2].swap && !p[2].pull);
         assert!(!p[3].enabled, "out of reach");
-        assert!(!p[0].swap);
+        assert!(!p[0].swap && !p[0].pull);
+        state.player.status = Status::Playing;
+        let p = places(&state);
+        assert!(p[1].plays && p[1].swap && !p[1].pull, "this computer plays: ⇄ moves its queue there");
     }
 
     /// While the window drives a device: that device is chosen, this
@@ -972,6 +1311,8 @@ mod tests {
         assert_eq!(row_choice(&p[1], &state), Some(Command::OutputAttach { node_id: "pi".into() }));
         assert_eq!(row_choice(&p[2], &state), Some(Command::OutputTransfer { node_id: Some("tv".into()) }), "paused is free");
         assert_eq!(row_choice(&p[3], &state), None, "out of reach");
+        assert_eq!(pull_choice(&p[1]), Some(Command::OutputPull { node_id: "pi".into() }));
+        assert_eq!(pull_choice(&p[2]), None, "a paused device has no pull");
         assert_eq!(swap_choice(&p[1]), Command::OutputTransfer { node_id: Some("pi".into()) });
 
         state.target = Some(target("pi", RemoteHow::Transferred));
@@ -983,5 +1324,92 @@ mod tests {
         assert_eq!(row_choice(&attached[0], &state), Some(Command::OutputDetach));
         assert_eq!(swap_choice(&attached[0]), Command::OutputTransfer { node_id: None });
         assert_eq!(back_here(&ViewState::default()), None);
+        assert!(attached.iter().all(|p| !p.pull), "driving a device: no pull");
+    }
+
+    fn owner_playing(id: &str) -> MeshNodeView {
+        node(id, true, Some(false))
+    }
+
+    /// The offer: nothing driven, nothing playing here, an owner's device in
+    /// reach that plays; the one that started last wins.
+    #[test]
+    fn the_handoff_is_offered_only_when_it_makes_sense() {
+        let mut state = ViewState::default();
+        assert_eq!(handoff_candidate(&state), None);
+        state.mesh.nodes = vec![owner_playing("phone")];
+        let peer = handoff_candidate(&state).expect("idle here, the phone plays");
+        assert_eq!((peer.node_id.as_str(), peer.name.as_str(), peer.track_line.as_str()), ("phone", "PHONE", "Кино — Фонари"));
+
+        state.player.status = Status::Playing;
+        assert_eq!(handoff_candidate(&state), None, "never over what plays here");
+        state.player.status = Status::Buffering;
+        assert_eq!(handoff_candidate(&state), None);
+        state.player.status = Status::Paused;
+        assert!(handoff_candidate(&state).is_some(), "paused here is free");
+
+        state.target = Some(target("phone", RemoteHow::Attached));
+        assert_eq!(handoff_candidate(&state), None, "driving a device already");
+        state.target = None;
+
+        state.mesh.nodes = vec![node("phone", true, Some(true))];
+        assert_eq!(handoff_candidate(&state), None, "a paused device");
+        state.mesh.nodes = vec![node("phone", false, Some(false))];
+        assert_eq!(handoff_candidate(&state), None, "out of reach");
+        let mut guest = owner_playing("guest");
+        guest.scope = MeshScope::Guest;
+        state.mesh.nodes = vec![guest];
+        assert_eq!(handoff_candidate(&state), None, "a guest's device");
+
+        let mut old = owner_playing("pi");
+        old.playing.as_mut().unwrap().at_ms = 10;
+        let mut new = owner_playing("phone");
+        new.playing.as_mut().unwrap().at_ms = 20;
+        state.mesh.nodes = vec![old, new];
+        assert_eq!(handoff_candidate(&state).map(|p| p.node_id), Some("phone".into()));
+    }
+
+    /// A dismissed device stays out while it plays on (its tracks change),
+    /// and is offered again once it has stopped and plays anew.
+    #[test]
+    fn a_dismissal_lasts_while_that_device_plays() {
+        let mut state = ViewState::default();
+        state.mesh.nodes = vec![owner_playing("phone"), owner_playing("pi")];
+        let mut dismissed: HashSet<String> = ["phone".to_owned()].into();
+        prune_dismissed(&mut dismissed, &state);
+        assert!(dismissed.contains("phone"));
+        assert_eq!(pick_handoff(&state, &dismissed).map(|p| p.node_id), Some("pi".into()), "the other one");
+
+        state.mesh.nodes[0].playing.as_mut().unwrap().title = "Кукушка".into();
+        prune_dismissed(&mut dismissed, &state);
+        assert!(dismissed.contains("phone"), "another track: still dismissed");
+
+        state.mesh.nodes[0].playing.as_mut().unwrap().paused = true;
+        prune_dismissed(&mut dismissed, &state);
+        assert!(dismissed.is_empty(), "it stopped: forgotten");
+        state.mesh.nodes[0].playing.as_mut().unwrap().paused = false;
+        state.mesh.nodes.remove(1);
+        assert_eq!(pick_handoff(&state, &dismissed).map(|p| p.node_id), Some("phone".into()), "offered again");
+
+        dismissed.insert("phone".into());
+        state.mesh.nodes.clear();
+        prune_dismissed(&mut dismissed, &state);
+        assert!(dismissed.is_empty(), "a device gone is forgotten");
+    }
+
+    /// The egui side: a dismissal hides the offer at once and is forgotten
+    /// on a frame where that device no longer plays.
+    #[test]
+    fn the_offer_hides_on_dismiss_and_comes_back() {
+        let ctx = Context::default();
+        let mut state = ViewState::default();
+        state.mesh.nodes = vec![owner_playing("phone")];
+        assert!(handoff_visible(&ctx, &state).is_some());
+        handoff_dismiss(&ctx, "phone");
+        assert_eq!(handoff_visible(&ctx, &state), None);
+        state.mesh.nodes[0].playing = None;
+        assert_eq!(handoff_visible(&ctx, &state), None);
+        state.mesh.nodes[0] = owner_playing("phone");
+        assert!(handoff_visible(&ctx, &state).is_some(), "plays anew: offered again");
     }
 }

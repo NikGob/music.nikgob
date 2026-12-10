@@ -140,6 +140,9 @@ fn parse_prefs(bytes: &[u8]) -> serde_json::Result<Prefs> {
     // added opened on the user's songs): that old default becomes «Всегда
     // весь альбом» once; a mode the user chose since stays.
     let album_rev = value.get("album_rev").and_then(|v| v.as_u64()).map_or(0, |r| r.min(u64::from(u8::MAX)) as u8);
+    // `nikgob://` is an app-owned protocol and now registers by default once
+    // on upgrade; turning it off afterwards stays off.
+    let protocol_rev = value.get("protocol_rev").and_then(|v| v.as_u64()).map_or(0, |r| r.min(u64::from(u8::MAX)) as u8);
     // «Только на процессоре» became «Процессор» of «На чём считать анализ
     // звука».
     let cpu_only = value.get("sound_device").is_none() && value.get("sound_cpu_only").and_then(|v| v.as_bool()) == Some(true);
@@ -157,6 +160,10 @@ fn parse_prefs(bytes: &[u8]) -> serde_json::Result<Prefs> {
         prefs.album_mode = nikgob_view::AlbumMode::Whole;
     }
     prefs.album_rev = nikgob_view::ALBUM_REV;
+    if protocol_rev < 1 {
+        prefs.protocol_nikgob = true;
+    }
+    prefs.protocol_rev = nikgob_view::PROTOCOL_REV;
     if cpu_only {
         prefs.sound_device = nikgob_view::SoundDevice::Cpu;
     }
@@ -254,6 +261,8 @@ struct Core {
     runtime: Runtime,
     desktop: desktop::Desktop,
     analyzer: Option<nikgob_playback::AnalyzerSlot>,
+    /// Reusable buffer for spectrum band copies (avoids per-frame allocation).
+    bands_buf: Vec<f32>,
     commands: Vec<Command>,
     #[cfg(feature = "dev")]
     shot: Option<shot::Shot>,
@@ -410,6 +419,7 @@ impl Resident for Core {
         self.geometry.flush();
         self.wants_show = false;
         memory::log_now("tray");
+        memory::collect();
     }
 
     fn headless_frame(&mut self, _ctx: &egui::Context) -> Headless {
@@ -471,9 +481,21 @@ struct Window {
 impl eframe::App for Window {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let wall = self.core.started.elapsed().as_secs_f64();
+        // A screenshot run's own clock stays as it is; the window's frames
+        // take their time on the display's vsync grid, so an animation
+        // moves by whole refresh periods from one shown frame to the next.
         #[cfg(feature = "dev")]
-        let wall = self.core.shot.as_mut().and_then(|s| s.synthetic_time(wall)).unwrap_or(wall);
-        raw_input.time = Some(wall);
+        let synthetic = self.core.shot.as_mut().and_then(|s| s.synthetic_time(wall));
+        #[cfg(not(feature = "dev"))]
+        let synthetic: Option<f64> = None;
+        let time = match synthetic {
+            Some(t) => {
+                self.core.pacer.resync();
+                t
+            }
+            None => self.core.pacer.anim_time(wall),
+        };
+        raw_input.time = Some(time);
         // egui makes the font atlas as wide as the largest texture the GPU
         // takes (16384) and lets it grow as tall before starting over: up to
         // a gigabyte in memory, and on the GPU again. Nothing here needs
@@ -542,6 +564,7 @@ impl eframe::App for Window {
             // Hidden, only the playing cover stays on the card.
             nikgob_md3e::covers::trim_to_current(ctx);
             memory::log_now("tray");
+            memory::collect();
         }
         let shown = !minimized && !core.hidden;
         core.report_window(shown, focused && shown);
@@ -597,19 +620,30 @@ impl eframe::App for Window {
         let compact = !in_shot && !is_fullscreen && ui.max_rect().width() < 540.0;
         let levels = nikgob_md3e::prof::scope("levels");
         let mut mobile_bass = 0.0_f32;
-        let mut mobile_bands: Vec<f32> = Vec::new();
-        if (compact || core.ui.wants_levels())
-            && let Some(slot) = &core.analyzer
-            && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
-        {
-            a.update();
-            mobile_bass = a.bass_energy();
-            mobile_bands = a.bands().to_vec();
-            core.ui.set_levels(mobile_bass);
-            core.ui.set_bands(&mobile_bands);
+        if compact {
+            if let Some(slot) = &core.analyzer
+                && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+            {
+                a.update_bass_only();
+                mobile_bass = a.bass_energy();
+            }
+        } else if core.ui.wants_levels() {
+            let bass = if let Some(slot) = &core.analyzer
+                && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+            {
+                a.update();
+                a.copy_bands_into(&mut core.bands_buf);
+                Some(a.bass_energy())
+            } else {
+                None
+            };
+            if let Some(bass) = bass {
+                core.ui.set_levels(bass);
+                core.ui.set_bands(&core.bands_buf);
+            }
         }
         drop(levels);
-        let fps = {
+        let (fps, theme_mode) = {
             let lock = nikgob_md3e::prof::scope("state-lock");
             let state = core.runtime.state();
             drop(lock);
@@ -630,7 +664,7 @@ impl eframe::App for Window {
                     insets: nikgob_mobile::SafeInsets::default(),
                     back_pressed,
                     bass: mobile_bass,
-                    bands: mobile_bands,
+                    bands: Vec::new(),
                     reduced_motion: state.prefs.reduced_motion,
                     desktop_mouse: true,
                 };
@@ -646,7 +680,6 @@ impl eframe::App for Window {
                 core.copied = c.id;
                 ui.ctx().copy_text(c.text.clone());
             }
-            self.titlebar.sync(ui.ctx(), frame, state.prefs.theme);
             #[cfg(feature = "dev")]
             if let Some(s) = core.shot.as_mut() {
                 if s.frame(ui.ctx(), &mut core.ui, &state, &mut core.commands) {
@@ -667,8 +700,10 @@ impl eframe::App for Window {
                     });
                 }
             }
-            state.prefs.fps_limit.max(15)
+            (state.prefs.fps_limit.max(15), state.prefs.theme)
         };
+        // Into DWM with the view state's lock let go.
+        self.titlebar.sync(ui.ctx(), frame, theme_mode);
         send_commands(&core.runtime, &mut core.commands);
         static FIRST: AtomicBool = AtomicBool::new(true);
         if FIRST.swap(false, Ordering::Relaxed) {
@@ -968,7 +1003,7 @@ fn main() -> eframe::Result {
     if let Some(on) = autostart_system {
         prefs.autostart = on;
     }
-    let proto_nikgob_sys = links::Keeper::detect("nikgob", !beside);
+    let proto_nikgob_sys = links::Keeper::reconcile("nikgob", prefs.protocol_nikgob, !beside);
     if let Some(on) = proto_nikgob_sys {
         prefs.protocol_nikgob = on;
     }
@@ -1208,6 +1243,7 @@ fn main() -> eframe::Result {
         runtime,
         desktop: desktop::Desktop::start(wake, with_tray),
         analyzer: links.map(|l| l.analyzer),
+        bands_buf: Vec::new(),
         commands: Vec::new(),
         #[cfg(feature = "dev")]
         shot,

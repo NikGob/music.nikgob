@@ -54,6 +54,9 @@ use crate::Worker;
 const OPEN_FRESH: Duration = Duration::from_secs(60);
 /// An edit here reaches the service of a TwoWay playlist this much later.
 const PUSH_AFTER: Duration = Duration::from_secs(10);
+/// Minimum cadence for idle periodic playlist sync checks (clamped to
+/// `StreamSchedule::sync_every` for fast test schedules).
+const IDLE_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub(crate) enum SyncMsg {
     /// The service's own playlists (with versions), for the links in `due`.
@@ -115,6 +118,10 @@ pub(crate) struct SyncState {
     /// A retry after a rate limit is set for these (one per service, so
     /// the playlists one check fetches do not each count as a limit).
     retry_set: HashSet<Service>,
+    /// True while a background `Due` planning pass is running on `spawn_blocking`.
+    planning: bool,
+    /// Last periodic check time, used to throttle idle checks to 30 s.
+    last_periodic: Option<Instant>,
 }
 
 /// What a sync changed here and there.
@@ -214,64 +221,53 @@ fn ago(ms: i64, loc: Locale) -> String {
     }
 }
 
+fn local_entries_in(lib: &nikgob_library::Library, playlist: PlaylistId, service: Service) -> Vec<LocalEntry> {
+    lib.playlist_external_ids(playlist, service)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(entry, added_at, remotes)| LocalEntry { entry, added_at, remotes })
+        .collect()
+}
+
+fn dirty_in(lib: &nikgob_library::Library, link: &PlaylistRemote) -> bool {
+    if link.sync_mode != PlaylistSyncMode::TwoWay {
+        return false;
+    }
+    let Some(base) = parse_base(link.base_json.as_deref()) else {
+        return true;
+    };
+    let base: HashSet<String> = base.into_iter().collect();
+    let local = local_entries_in(lib, link.playlist_id, link.remote.service);
+    let here: HashSet<&String> = local.iter().flat_map(|e| &e.remotes).collect();
+    base.iter().any(|b| !here.contains(b))
+        || local.iter().any(|e| !e.remotes.is_empty() && !e.remotes.iter().any(|r| base.contains(r)))
+}
+
+fn live_links_in(lib: &nikgob_library::Library) -> Vec<PlaylistRemote> {
+    lib.playlist_remotes()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.sync_mode != PlaylistSyncMode::Once)
+        .filter(|l| lib.get_playlist(l.playlist_id).ok().flatten().is_some())
+        .collect()
+}
+
 impl Worker {
     /// The entries of a playlist with the ids of their tracks in `service`.
     fn local_entries(&self, playlist: PlaylistId, service: Service) -> Vec<LocalEntry> {
-        self.lib
-            .playlist_entries(playlist, 0, u32::MAX)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| LocalEntry {
-                entry: e.entry.id,
-                added_at: e.entry.added_at,
-                remotes: self
-                    .lib
-                    .external_ids(EntityKind::Track, *e.track.id.as_uuid())
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| r.service == service)
-                    .map(|r| r.id)
-                    .collect(),
-            })
-            .collect()
+        local_entries_in(&self.lib, playlist, service)
     }
 
     /// The time a sync of `playlist` is recorded at: now, but never before
     /// an entry it just added (entry stamps run a little ahead under load),
     /// so nothing the sync itself added counts as added here afterwards.
     pub(crate) fn sync_stamp(&self, playlist: PlaylistId) -> i64 {
+        let now = nikgob_library::now_ms();
         self.lib
-            .playlist_entries(playlist, 0, u32::MAX)
-            .unwrap_or_default()
-            .iter()
-            .map(|e| e.entry.added_at)
-            .fold(nikgob_library::now_ms(), i64::max)
-    }
-
-    /// A TwoWay playlist has edits here the service has not seen.
-    fn dirty(&self, link: &PlaylistRemote) -> bool {
-        if link.sync_mode != PlaylistSyncMode::TwoWay {
-            return false;
-        }
-        let Some(base) = parse_base(link.base_json.as_deref()) else {
-            return true;
-        };
-        let base: HashSet<String> = base.into_iter().collect();
-        let local = self.local_entries(link.playlist_id, link.remote.service);
-        let here: HashSet<&String> = local.iter().flat_map(|e| &e.remotes).collect();
-        base.iter().any(|b| !here.contains(b))
-            || local.iter().any(|e| !e.remotes.is_empty() && !e.remotes.iter().any(|r| base.contains(r)))
-    }
-
-    /// The live links that sync (not Once, playlist not deleted).
-    fn live_links(&self) -> Vec<PlaylistRemote> {
-        self.lib
-            .playlist_remotes()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|l| l.sync_mode != PlaylistSyncMode::Once)
-            .filter(|l| self.lib.get_playlist(l.playlist_id).ok().flatten().is_some())
-            .collect()
+            .playlist_max_added_at(playlist)
+            .ok()
+            .flatten()
+            .map_or(now, |max| max.max(now))
     }
 
     /// From the 5 s tick: due pushes, and (`periodic`) the periodic check.
@@ -289,9 +285,26 @@ impl Worker {
             self.streaming.sync.push_at.remove(&p);
             self.sync_playlist(p);
         }
-        if !periodic {
+        if !periodic || self.streaming.sync.planning {
             return;
         }
+        let retry_due = self
+            .streaming
+            .sync
+            .retry_set
+            .iter()
+            .any(|s| self.streaming.sync.next_check.get(s).is_some_and(|at| *at <= now));
+        let throttle = IDLE_CHECK_INTERVAL.min(self.streaming.schedule.sync_every);
+        if !retry_due
+            && self
+                .streaming
+                .sync
+                .last_periodic
+                .is_some_and(|t| now.saturating_duration_since(t) < throttle)
+        {
+            return;
+        }
+        self.streaming.sync.last_periodic = Some(now);
         let mut services = Vec::new();
         // The listener's YouTube Music first: its check looks again later.
         let youtube_listened = self.youtube_listened();
@@ -310,35 +323,58 @@ impl Worker {
             }
             *next = now + every;
             self.streaming.sync.retry_set.remove(&service);
-            services.push(service);
+            let eligible = self
+                .service(service)
+                .is_some_and(|svc| !svc.catalogue_only() && !self.streaming.sync.checking.contains(&service));
+            if eligible {
+                services.push(service);
+            }
         }
         if services.is_empty() {
             return;
         }
-        let links = self.live_links();
+        self.streaming.sync.planning = true;
+        let lib = self.lib.clone();
+        let later = self.later_tx.clone();
         let now_ms = nikgob_library::now_ms();
         let stale_range = self.streaming.schedule.stale;
-        for service in services {
+        self.streaming.rt.spawn_blocking(move || {
+            let links = live_links_in(&lib);
+            let planned: Vec<(Service, Vec<Due>)> = services
+                .into_iter()
+                .map(|service| {
+                    let due: Vec<Due> = links
+                        .iter()
+                        .filter(|l| l.remote.service == service)
+                        .map(|l| Due {
+                            playlist: l.playlist_id,
+                            remote: l.remote.clone(),
+                            version: l.remote_version.clone(),
+                            stale: l.synced_at.is_none_or(|t| {
+                                let after = StreamSchedule::between_for(&l.remote.to_string(), stale_range);
+                                now_ms - t >= after.as_millis() as i64
+                            }),
+                            dirty: dirty_in(&lib, l),
+                        })
+                        .collect();
+                    (service, due)
+                })
+                .collect();
+            let _ = later.send(crate::Later::new("playlist sync plan", move |w| {
+                w.apply_sync_plan(planned);
+            }));
+        });
+    }
+
+    fn apply_sync_plan(&mut self, planned: Vec<(Service, Vec<Due>)>) {
+        self.streaming.sync.planning = false;
+        for (service, due) in planned {
+            if due.is_empty() {
+                continue;
+            }
             let Some(svc) = self.service(service) else { continue };
             // A catalogue's playlists are snapshots (see `follow_playlist`).
             if svc.catalogue_only() || self.streaming.sync.checking.contains(&service) {
-                continue;
-            }
-            let due: Vec<Due> = links
-                .iter()
-                .filter(|l| l.remote.service == service)
-                .map(|l| Due {
-                    playlist: l.playlist_id,
-                    remote: l.remote.clone(),
-                    version: l.remote_version.clone(),
-                    stale: l.synced_at.is_none_or(|t| {
-                        let after = StreamSchedule::between_for(&l.remote.to_string(), stale_range);
-                        now_ms - t >= after.as_millis() as i64
-                    }),
-                    dirty: self.dirty(l),
-                })
-                .collect();
-            if due.is_empty() {
                 continue;
             }
             if !svc.account().is_logged_in() {
@@ -390,6 +426,7 @@ impl Worker {
 
     /// A playlist was edited here: a TwoWay one is pushed soon.
     pub(crate) fn playlist_edited(&mut self, playlist: PlaylistId) {
+        self.streaming.sync.last_periodic = None;
         if let Some(link) = self.lib.playlist_remote(playlist).ok().flatten()
             && link.sync_mode == PlaylistSyncMode::TwoWay
         {
@@ -689,6 +726,7 @@ impl Worker {
 
     /// `Command::SetPlaylistSync`.
     pub(crate) fn set_playlist_sync(&mut self, playlist: PlaylistId, mode: PlaylistSyncMode) {
+        self.streaming.sync.last_periodic = None;
         let loc = self.locale();
         let s = activity_in(loc);
         if playlist == LIKED_PLAYLIST {
@@ -737,26 +775,19 @@ impl Worker {
     /// service most of its tracks have ids in (Spotify on a tie), never
     /// SoundCloud (read only).
     fn service_for_new_remote(&self, playlist: PlaylistId) -> Option<Service> {
-        let entries = self.lib.playlist_entries(playlist, 0, u32::MAX).unwrap_or_default();
+        let counts: HashMap<Service, usize> = self
+            .lib
+            .playlist_service_counts(playlist)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         Service::ALL
             .iter()
             .copied()
             // SoundCloud is read only: no playlist is made there.
             .filter(|s| *s != Service::Soundcloud)
             .filter(|s| self.service(*s).is_some_and(|svc| svc.account().is_logged_in()))
-            .map(|s| {
-                let n = entries
-                    .iter()
-                    .filter(|e| {
-                        self.lib
-                            .external_ids(EntityKind::Track, *e.track.id.as_uuid())
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|r| r.service == s)
-                    })
-                    .count();
-                (s, n)
-            })
+            .map(|s| (s, counts.get(&s).copied().unwrap_or(0)))
             // max_by_key keeps the last of equals: reverse so Spotify wins.
             .rev()
             .max_by_key(|(_, n)| *n)

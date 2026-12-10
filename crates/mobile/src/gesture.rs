@@ -265,7 +265,11 @@ struct Edge {
 /// The back swipe over `area` (only while there is somewhere to go back).
 pub fn edge_back(ctx: &Context, area: Rect, id: Id, enabled: bool) -> EdgeSwipe {
     let key = id.with("edge");
-    if !enabled || nikgob_md3e::is_control_drag(ctx) || nikgob_md3e::is_scroll_blocked(ctx) {
+    if !enabled
+        || nikgob_md3e::is_control_drag(ctx)
+        || nikgob_md3e::is_scroll_blocked(ctx)
+        || nikgob_md3e::components::sheet::any_overlay_visible(ctx)
+    {
         ctx.data_mut(|d| d.remove::<Edge>(key));
         return EdgeSwipe::default();
     }

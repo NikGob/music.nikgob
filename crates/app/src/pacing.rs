@@ -61,6 +61,28 @@ impl Pace {
 
 /// Frames paced continuously this many times before the swap is judged.
 const JUDGED_AFTER: usize = 24;
+/// How long the monitor refresh rate stays cached before re-querying the OS.
+const REFRESH_CACHE: Duration = Duration::from_secs(10);
+/// How far from the wall clock a frame's animation time may sit on the
+/// vsync grid, in refresh periods.
+const SNAP_REACH: f64 = 0.35;
+/// A longer gap between frames (the window rested) starts the grid anew.
+const SNAP_GAP_S: f64 = 0.25;
+
+/// The animation time of a frame that starts at `wall`, `last` the time
+/// the frame before was given: on the grid of whole refresh periods from
+/// `last` when that is within [`SNAP_REACH`] of a period of `wall`, so
+/// frames shown one vblank apart move one period apart, however late each
+/// one's code started. Otherwise (a pause, a late frame) `wall` itself.
+/// Never earlier than `last`.
+pub fn snap(last: f64, wall: f64, period: f64) -> f64 {
+    let gap = wall - last;
+    if !period.is_finite() || period <= 0.0 || !gap.is_finite() || gap < 0.0 || gap > SNAP_GAP_S {
+        return wall.max(last);
+    }
+    let on_grid = last + (gap / period).round() * period;
+    if (wall - on_grid).abs() <= SNAP_REACH * period { on_grid } else { wall }
+}
 
 /// The pacing of the window's frames.
 pub struct Pacer {
@@ -74,11 +96,13 @@ pub struct Pacer {
     gaps: Vec<Duration>,
     /// The swap was seen not to wait for the vblank on this display.
     unsynced: bool,
+    /// The animation time the last frame was given ([`Self::anim_time`]).
+    anim: Option<f64>,
 }
 
 impl Default for Pacer {
     fn default() -> Self {
-        Self { hz: None, read: None, began: Instant::now(), slept: None, gaps: Vec::new(), unsynced: false }
+        Self { hz: None, read: None, began: Instant::now(), slept: None, gaps: Vec::new(), unsynced: false, anim: None }
     }
 }
 
@@ -94,6 +118,7 @@ impl Pacer {
                 // (bar timer noise); not waiting, they all are.
                 if self.gaps[self.gaps.len() / 2] < period * n - period / 2 {
                     self.unsynced = true;
+                    self.anim = None;
                     log::info!("frame limit: the swap does not wait for the vblank here; a fixed sleep paces it");
                 }
                 self.gaps.clear();
@@ -107,13 +132,14 @@ impl Pacer {
     /// How long to sleep at the end of the frame for a limit of `fps`,
     /// `spent` after the last frame's own code ended.
     pub fn wait(&mut self, frame: &eframe::Frame, fps: u32, spent: Duration) -> Duration {
-        if self.read.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+        if self.read.is_none_or(|t| t.elapsed() >= REFRESH_CACHE) {
             self.read = Some(Instant::now());
             let hz = read(frame);
             if hz != self.hz {
                 self.hz = hz;
                 self.unsynced = false;
                 self.gaps.clear();
+                self.anim = None;
             }
         }
         let pace = Pace::of(fps, if self.unsynced { None } else { self.hz });
@@ -125,6 +151,28 @@ impl Pacer {
     /// The frame did not sleep after all (nothing asked for another).
     pub fn idle(&mut self) {
         self.slept = None;
+    }
+
+    /// The time the animations of a frame starting at `wall` (seconds on
+    /// the app's clock) read: on the display's vsync grid ([`snap`]) while
+    /// its refresh rate is known and the swap waits for the vblank; the
+    /// wall clock otherwise, and again after a rest or a change of display.
+    pub fn anim_time(&mut self, wall: f64) -> f64 {
+        let period = match self.hz {
+            Some(hz) if !self.unsynced && (20.0..=1000.0).contains(&hz) => 1.0 / hz,
+            _ => {
+                self.anim = None;
+                return wall;
+            }
+        };
+        let t = self.anim.map_or(wall, |last| snap(last, wall, period));
+        self.anim = Some(t);
+        t
+    }
+
+    /// The next frame's animation time starts from the wall clock again.
+    pub fn resync(&mut self) {
+        self.anim = None;
     }
 }
 
@@ -163,6 +211,48 @@ mod tests {
         // Unknown: the fixed budget as before.
         assert_eq!(Pace::of(60, None), Pace::Every(Duration::from_secs_f64(1.0 / 60.0)));
         assert_eq!(Pace::of(60, Some(0.0)), Pace::Every(Duration::from_secs_f64(1.0 / 60.0)));
+    }
+
+    #[test]
+    fn frames_a_vblank_apart_move_by_whole_periods() {
+        let t = 1.0 / 75.0;
+        // Late or early starts within the reach land on the grid.
+        let a = snap(10.0, 10.0 + t + 0.003, t);
+        assert!((a - (10.0 + t)).abs() < 1e-9, "{a}");
+        let b = snap(a, a + t - 0.004, t);
+        assert!((b - (a + t)).abs() < 1e-9, "{b}");
+        // A missed vblank: two periods.
+        let c = snap(b, b + 2.0 * t + 0.002, t);
+        assert!((c - (b + 2.0 * t)).abs() < 1e-9, "{c}");
+        // Halfway between two vblanks: the wall clock.
+        let d = snap(c, c + 1.5 * t, t);
+        assert!((d - (c + 1.5 * t)).abs() < 1e-9, "{d}");
+        // A frame in the same vblank does not move time back.
+        assert!((snap(d, d + 0.1 * t, t) - d).abs() < 1e-9);
+        // A rest: the wall clock; time never runs backwards.
+        assert_eq!(snap(d, d + 1.0, t), d + 1.0);
+        assert_eq!(snap(d, d - 0.5, t), d);
+        assert_eq!(snap(d, d + t, 0.0), d + t);
+    }
+
+    #[test]
+    fn the_clock_snaps_only_with_a_known_synced_refresh() {
+        let mut p = Pacer::default();
+        // Unknown refresh: the wall clock.
+        assert_eq!(p.anim_time(1.0), 1.0);
+        assert_eq!(p.anim_time(1.0137), 1.0137);
+        p.hz = Some(75.0);
+        let t = 1.0 / 75.0;
+        assert_eq!(p.anim_time(2.0), 2.0);
+        let a = p.anim_time(2.0 + t + 0.002);
+        assert!((a - (2.0 + t)).abs() < 1e-9);
+        // The swap does not wait for the vblank: the wall clock again.
+        p.unsynced = true;
+        assert_eq!(p.anim_time(2.05), 2.05);
+        p.unsynced = false;
+        assert_eq!(p.anim_time(2.0601), 2.0601, "starts anew after unsynced");
+        p.resync();
+        assert_eq!(p.anim_time(2.0723), 2.0723);
     }
 
     #[test]

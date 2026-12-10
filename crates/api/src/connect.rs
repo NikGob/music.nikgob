@@ -123,14 +123,25 @@ impl Shared {
         st.mesh.nodes.iter().find(|n| n.id.starts_with(short)).map(|n| n.id.clone())
     }
 
-    /// `snap.files` with the tracks this library has a file of.
+    /// `snap.files` with the tracks this library has a file of (own or via a
+    /// linked twin recording).
     async fn with_files(&self, snap: &mut ZoneSnapshot) -> Result<(), ApiError> {
         let lib = self.lib.clone();
         let ids = snap.tracks.clone();
-        let rows = blocking(move || lib.get_track_rows(&ids).map_err(db)).await?;
+        let local_ids: HashSet<TrackId> = blocking(move || {
+            let rows = lib.get_track_rows(&ids).map_err(db)?;
+            let mut out = HashSet::new();
+            for (&t, r) in &rows {
+                if r.is_downloaded() || lib.recording_local_source(t).map_err(db)?.is_some() {
+                    out.insert(t);
+                }
+            }
+            Ok(out)
+        })
+        .await?;
         let mut have: HashSet<TrackId> = snap.files.iter().copied().collect();
         for t in &snap.tracks {
-            if rows.get(t).is_some_and(|r| r.has_local) && have.insert(*t) {
+            if local_ids.contains(t) && have.insert(*t) {
                 snap.files.push(*t);
             }
         }
@@ -195,9 +206,19 @@ pub async fn load(
     let snap = snap.window(LOAD_MAX);
     let lib = sh.lib.clone();
     let ids = snap.tracks.clone();
-    let rows = blocking(move || lib.get_track_rows(&ids).map_err(db)).await?;
+    let (rows, local_ids) = blocking(move || {
+        let rows = lib.get_track_rows(&ids).map_err(db)?;
+        let mut local = HashSet::new();
+        for (&t, r) in &rows {
+            if r.is_downloaded() || lib.recording_local_source(t).map_err(db)?.is_some() {
+                local.insert(t);
+            }
+        }
+        Ok((rows, local))
+    })
+    .await?;
     let files: HashSet<TrackId> = snap.files.iter().copied().collect();
-    let (snap, skipped) = snap.keep(|t| rows.get(&t).is_some_and(|r| r.has_local || files.contains(&t)));
+    let (snap, skipped) = snap.keep(|t| rows.contains_key(&t) && (local_ids.contains(&t) || files.contains(&t)));
     if asked && snap.tracks.is_empty() {
         return Err(ApiError::of(StatusCode::CONFLICT, "nothing_playable", "None of these songs are here"));
     }

@@ -276,6 +276,10 @@ pub struct SourcesSettings {
     pub tidal_instances: Vec<String>,
     /// khinsider's address (empty: downloads.khinsider.com).
     pub khinsider_url: String,
+    /// Zophar's Domain address (empty: https://www.zophar.net).
+    pub zophar_url: String,
+    /// JioSaavn address (empty: https://www.jiosaavn.com).
+    pub jiosaavn_url: String,
     /// A Subsonic server's address (empty: squidify.org), like
     /// `https://music.example` or the user's own Navidrome.
     pub subsonic_url: String,
@@ -298,6 +302,8 @@ impl fmt::Debug for SourcesSettings {
             .field("qobuz_instances", &self.qobuz_instances)
             .field("tidal_instances", &self.tidal_instances)
             .field("khinsider_url", &self.khinsider_url)
+            .field("zophar_url", &self.zophar_url)
+            .field("jiosaavn_url", &self.jiosaavn_url)
             .field("subsonic_url", &self.subsonic_url)
             .field("subsonic_user", &self.subsonic_user)
             .field("subsonic_password", &"<redacted>")
@@ -353,7 +359,7 @@ impl Default for SoulseekSettings {
             server: "server.slsknet.org:2242".into(),
             listen_port: 2234,
             share: true,
-            upload_limit_kbps: 0,
+            upload_limit_kbps: 512,
             upload_slots: 2,
             remote_url: String::new(),
             remote_token: String::new(),
@@ -652,7 +658,11 @@ username = \"me\"
         assert_eq!(s.soulseek.username, "me");
         assert!(!s.soulseek.enabled);
         assert!(s.soulseek.password.is_empty());
+        assert_eq!(s.soulseek.upload_limit_kbps, 512);
         assert_eq!(Settings::default().soulseek.username, "");
+        assert_eq!(Settings::default().soulseek.upload_limit_kbps, 512);
+        let unlimited: Settings = toml::from_str("[soulseek]\nupload_limit_kbps = 0\n").unwrap();
+        assert_eq!(unlimited.soulseek.upload_limit_kbps, 0);
     }
 
     #[test]

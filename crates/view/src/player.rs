@@ -429,6 +429,10 @@ pub enum LyricsAvail {
     Loading,
     /// Looked up, nothing there.
     Missing,
+    /// Lookup failed (network, timeout, server error).
+    Failed,
+    /// Source is temporarily paused after repeated refusals.
+    Paused,
     Ready(LyricsSync),
 }
 

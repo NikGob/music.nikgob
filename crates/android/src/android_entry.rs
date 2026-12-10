@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use android_activity::AndroidApp;
-use jni::objects::{Global, JClass, JObject, JString, JValue};
+use jni::objects::{Global, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
 use nikgob_core::i18n::Locale;
@@ -34,9 +34,8 @@ static JVM: OnceLock<JvmBridge> = OnceLock::new();
 static HOST: OnceLock<Arc<PhoneHost>> = OnceLock::new();
 /// Early system/media events received from JNI before `HOST` finished starting.
 static EARLY_EVENTS: Mutex<VecDeque<SystemEvent>> = Mutex::new(VecDeque::new());
-/// Set to true once `android_main` returns (so `MainActivity` knows `winit`'s
-/// one-shot `EventLoop` has already been consumed in this process).
-static NATIVE_EXITED: AtomicBool = AtomicBool::new(false);
+/// Pending Android soft-keyboard IME and key events drained into `egui::RawInput`.
+static IME_EVENTS: Mutex<Vec<eframe::egui::Event>> = Mutex::new(Vec::new());
 /// Latest connectivity state reported by `MainActivity` before or after `HOST`
 /// boots: `0` = unknown, `1` = offline, `2` = online.
 static NETWORK_ONLINE: AtomicU8 = AtomicU8::new(0);
@@ -164,6 +163,66 @@ fn query_device_model() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+fn android_http_get(url: &str, user_agent: &str) -> Result<(u16, Vec<u8>), String> {
+    let jvm = JVM.get().ok_or_else(|| "JVM not initialized".to_owned())?;
+    let raw = jvm
+        .vm
+        .attach_current_thread(|env| -> jni::errors::Result<Option<Vec<u8>>> {
+            let jurl = env.new_string(url)?;
+            let jua = env.new_string(user_agent)?;
+            let obj = env
+                .call_static_method(
+                    &jvm.bridge_class,
+                    jni_str!("httpGet"),
+                    jni_sig!((url: JString, user_agent: JString) -> [jbyte]),
+                    &[JValue::Object(&jurl), JValue::Object(&jua)],
+                )?
+                .l()?;
+            if obj.as_raw().is_null() {
+                return Ok(None);
+            }
+            let arr = env.cast_local::<JByteArray<'_>>(obj)?;
+            Ok(Some(env.convert_byte_array(&arr)?))
+        })
+        .map_err(|e| format!("android httpGet JNI error: {e}"))?;
+    let bytes = raw.ok_or_else(|| "android httpGet failed".to_owned())?;
+    if bytes.len() < 2 {
+        return Err("android httpGet returned truncated response".to_owned());
+    }
+    let status = u16::from_be_bytes([bytes[0], bytes[1]]);
+    Ok((status, bytes[2..].to_vec()))
+}
+
+fn push_ime_event(ev: eframe::egui::Event) {
+    {
+        let mut q = IME_EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if q.len() >= 256 {
+            q.drain(..128);
+        }
+        q.push(ev);
+    }
+    if let Some(host) = HOST.get()
+        && let Some(ctx) = host.window.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+    {
+        ctx.request_repaint();
+    }
+}
+
+fn android_keycode_to_egui(key_code: i32) -> Option<eframe::egui::Key> {
+    use eframe::egui::Key;
+    match key_code {
+        67 => Some(Key::Backspace),   // KEYCODE_DEL
+        112 => Some(Key::Delete),     // KEYCODE_FORWARD_DEL
+        66 | 160 => Some(Key::Enter), // KEYCODE_ENTER | KEYCODE_NUMPAD_ENTER
+        21 => Some(Key::ArrowLeft),   // KEYCODE_DPAD_LEFT
+        22 => Some(Key::ArrowRight),  // KEYCODE_DPAD_RIGHT
+        19 => Some(Key::ArrowUp),     // KEYCODE_DPAD_UP
+        20 => Some(Key::ArrowDown),   // KEYCODE_DPAD_DOWN
+        111 => Some(Key::Escape),     // KEYCODE_ESCAPE
+        _ => None,
+    }
+}
+
 struct AndroidYoutubeLogin;
 
 impl WebLogin for AndroidYoutubeLogin {
@@ -254,6 +313,12 @@ impl eframe::App for AndroidAppShell {
         ctx: &eframe::egui::Context,
         raw_input: &mut eframe::egui::RawInput,
     ) {
+        {
+            let mut q = IME_EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
+            if !q.is_empty() {
+                raw_input.events.append(&mut *q);
+            }
+        }
         self.inner.raw_input_hook(ctx, raw_input);
     }
 
@@ -281,6 +346,8 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
     // Bind home-network mesh UDP sockets directly to physical Wi-Fi before
     // PhoneHost starts iroh + mDNS, while streaming stays on the default route.
     nikgob_mobile::host::set_socket_binder(Arc::new(wifi_bind::bind_ports));
+    // Fall back to Android's HttpURLConnection when Genius returns HTTP 403.
+    nikgob_metadata::set_genius_http_fallback(android_http_get);
 
     let data_dir = app
         .internal_data_path()
@@ -288,6 +355,7 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
     crate::logcat::set_crash_log_dir(&data_dir);
     let mut cfg = PhoneConfig::new(data_dir);
     cfg.device_name = query_device_model();
+    cfg.network_offline = NETWORK_ONLINE.load(Ordering::Acquire) == 1;
     let host = Arc::new(PhoneHost::start(cfg)?);
     host.set_web_login(Service::Youtube, Arc::new(AndroidYoutubeLogin));
     host.set_notice_sink(Some(Arc::new(|notice| {
@@ -315,17 +383,12 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     crate::logcat::init();
-    if NATIVE_EXITED.load(Ordering::Acquire) {
-        log::warn!("android-lifecycle: ignoring android_main after exit while process restarts");
-        return;
-    }
     init_jvm(&app);
 
     let host = match host_for(&app) {
         Ok(h) => h,
         Err(e) => {
             log::error!("music.nikgob failed to start: {e}");
-            NATIVE_EXITED.store(true, Ordering::Release);
             return;
         }
     };
@@ -346,7 +409,7 @@ pub fn android_main(app: AndroidApp) {
         log::error!("eframe exited with error: {e}");
     }
     host.detach_ui();
-    NATIVE_EXITED.store(true, Ordering::Release);
+    IME_EVENTS.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 fn push_event(event: SystemEvent) {
@@ -359,14 +422,6 @@ fn push_event(event: SystemEvent) {
         }
         q.push_back(event);
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_dev_nikgob_music_NativeBridge_hasNativeExited(
-    _env: EnvUnowned<'_>,
-    _class: JClass<'_>,
-) -> jboolean {
-    NATIVE_EXITED.load(Ordering::Acquire)
 }
 
 #[unsafe(no_mangle)]
@@ -526,5 +581,100 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onConnectivityChanged(
     NETWORK_ONLINE.store(if online { 2 } else { 1 }, Ordering::Release);
     if let Some(host) = HOST.get() {
         host.set_network_online(online);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onImePreedit(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    text: JString<'_>,
+) {
+    let value: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            Ok(Some(text.try_to_string(env)?))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    if let Some(text) = value {
+        push_ime_event(eframe::egui::Event::Ime(
+            eframe::egui::ImeEvent::Preedit {
+                text,
+                active_range_chars: None,
+            },
+        ));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onImeCommit(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    text: JString<'_>,
+) {
+    let value: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            Ok(Some(text.try_to_string(env)?))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    if let Some(text) = value {
+        push_ime_event(eframe::egui::Event::Ime(
+            eframe::egui::ImeEvent::Commit(text),
+        ));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onImeDeleteSurrounding(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    before: jint,
+    after: jint,
+) {
+    let before_chars = usize::try_from(before).unwrap_or(0);
+    let after_chars = usize::try_from(after).unwrap_or(0);
+    if before_chars > 0 || after_chars > 0 {
+        push_ime_event(eframe::egui::Event::Ime(
+            eframe::egui::ImeEvent::DeleteSurrounding {
+                before_chars,
+                after_chars,
+            },
+        ));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onImeKey(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    key_code: jint,
+    pressed: jboolean,
+) {
+    if let Some(key) = android_keycode_to_egui(key_code) {
+        push_ime_event(eframe::egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: eframe::egui::Modifiers::NONE,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onOpenUrl(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    url: JString<'_>,
+) {
+    let value: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            Ok(Some(url.try_to_string(env)?))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    if let Some(url) = value
+        && !url.trim().is_empty()
+    {
+        log::info!("android-deep-link: opening {url}");
+        push_event(SystemEvent::OpenUrl(url));
     }
 }

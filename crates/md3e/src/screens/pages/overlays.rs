@@ -105,9 +105,11 @@ impl PageState {
             out.push(Command::DownloadTorrent { result, files: Some(files) });
             out.push(Command::CloseTorrentFiles);
             self.files_done = true;
+            self.files_open = false;
         } else if r.action.is_some() || r.dismissed || !open {
             out.push(Command::CloseTorrentFiles);
             self.files_done = true;
+            self.files_open = false;
         }
     }
 
@@ -261,9 +263,11 @@ impl PageState {
                 options,
             });
             self.export_done = true;
+            self.export_open = false;
         } else if r.action.is_some() || r.dismissed || !open {
             out.push(Command::CloseExportPreview);
             self.export_done = true;
+            self.export_open = false;
         }
     }
 
@@ -588,17 +592,31 @@ impl PageState {
 
         // Files of a torrent ("Выбрать файлы…").
         match &state.downloads.files {
-            Some(f) if !self.files_done => self.files_dialog(ctx, f, out),
-            Some(_) => {}
-            None => self.files_done = false,
+            Some(f) if !self.files_done => {
+                self.files_open = true;
+                self.files_dialog(ctx, f, out);
+            }
+            Some(_) => {
+                self.files_open = false;
+            }
+            None => {
+                self.files_done = false;
+                self.files_open = false;
+            }
         }
 
         // Interactive export import preview (Spotify / YouTube Music / M3U).
         match &state.export_preview {
-            Some(p) if !self.export_done => self.export_preview_dialog(ctx, p, state.prefs.import_saved_songs, out),
-            Some(_) => {}
+            Some(p) if !self.export_done => {
+                self.export_open = true;
+                self.export_preview_dialog(ctx, p, state.prefs.import_saved_songs, out);
+            }
+            Some(_) => {
+                self.export_open = false;
+            }
             None => {
                 self.export_done = false;
+                self.export_open = false;
                 self.export_key = None;
             }
         }
@@ -652,16 +670,27 @@ impl PageState {
     }
 
     /// True while a modal overlay this frame drew is up: the sound panel
-    /// (Equalizer & Speed), the track-info window, a playlist picker, an ask
-    /// dialog, a delete confirmation, or the artist chooser.
+    /// (Equalizer & Speed), the track-info sheet, a playlist picker, an ask
+    /// dialog, any confirmation/files/export/mesh dialog, the blend or passport
+    /// sheet, or the artist chooser.
     pub(crate) fn has_modal_overlay(&self, ctx: &Context) -> bool {
         sound::is_open(ctx)
             || crate::screens::info_window::is_open(ctx)
             || self.pending_add.is_some()
             || self.pending_add_stream.is_some()
             || self.ask.is_some()
+            || self.confirm_delete.is_some()
+            || self.confirm_link.is_some()
+            || self.confirm_apart.is_some()
             || self.confirm_trash.is_some()
             || self.confirm_purge.is_some()
+            || self.confirm_empty_trash
+            || self.confirm_clean
+            || self.files_open
+            || self.export_open
+            || self.soloist_dialog != super::sources::SoloistDialog::None
+            || super::home::blend_is_open(ctx)
+            || self.mesh.has_overlay()
             || crate::screens::artist_links::chooser_is_open(ctx)
     }
 
@@ -688,10 +717,50 @@ impl PageState {
             self.ask_text.clear();
             return true;
         }
+        if self.confirm_delete.take().is_some() {
+            return true;
+        }
+        if self.confirm_link.take().is_some() {
+            return true;
+        }
+        if self.confirm_apart.take().is_some() {
+            return true;
+        }
         if self.confirm_trash.take().is_some() {
             return true;
         }
         if self.confirm_purge.take().is_some() {
+            return true;
+        }
+        if self.confirm_empty_trash {
+            self.confirm_empty_trash = false;
+            return true;
+        }
+        if self.confirm_clean {
+            self.confirm_clean = false;
+            return true;
+        }
+        if self.files_open {
+            self.files_open = false;
+            self.files_done = true;
+            out.push(Command::CloseTorrentFiles);
+            return true;
+        }
+        if self.export_open {
+            self.export_open = false;
+            self.export_done = true;
+            out.push(Command::CloseExportPreview);
+            return true;
+        }
+        if self.soloist_dialog != super::sources::SoloistDialog::None {
+            self.soloist_dialog = super::sources::SoloistDialog::None;
+            self.soloist_flow = false;
+            return true;
+        }
+        if super::home::close_blend(ctx) {
+            return true;
+        }
+        if self.mesh.close_overlay(out) {
             return true;
         }
         false

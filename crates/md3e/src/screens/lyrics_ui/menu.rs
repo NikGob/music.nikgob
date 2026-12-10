@@ -6,7 +6,7 @@
 //! that opens them: everything else about the text is there. The `menu`
 //! look does it all right here: how the shown text is seen («По словам»,
 //! «По строкам», «Без подсветки», as far as it has that timing),
-//! «Сохранить текст», the timing, and why timing cannot be made (a clip
+//! the timing, and why timing cannot be made (a clip
 //! whose song is unclear). While timing is made the control shows its
 //! progress and the menu offers «Отменить подсветку» (the window and the
 //! page their own «Отменить»); the result replaces the text by itself.
@@ -34,8 +34,6 @@ enum Row {
     Craft,
     /// Stop the timing being made.
     Cancel,
-    /// «Сохранить текст».
-    Save,
     /// «Вернуть найденный»: the user's own text goes.
     Found,
     Settings,
@@ -98,26 +96,28 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
 
     let l = &state.lyrics;
     let mut m = Rows { menu: Some(Menu::new(("lyrics-menu", l.track)).align_center(left.is_none())), rows: Vec::new(), open: false, ended: false };
-    if l.track.is_some() && !l.sources.is_empty() {
-        // Says which text the player chose.
-        let mut auto = MenuItem::new(nikgob_core::i18n::lyrics().auto).selected(!l.picked);
-        if let Some(src) = l.source.filter(|_| !l.picked) {
-            auto = auto.shortcut(super::source_name(l, src));
-        }
-        m.item(auto, Row::Auto);
-        m.split();
-        for o in &l.sources {
-            let mut item = MenuItem::new(super::source_name(l, o.source))
-                .enabled(matches!(o.state, LyricsAvail::Ready(_)))
-                .selected(l.picked && l.source == Some(o.source));
-            let state = super::source_state(l, o.source);
-            if !state.is_empty() {
-                item = item.shortcut(state);
+    if l.track.is_some() {
+        if !l.sources.is_empty() {
+            // Says which text the player chose.
+            let mut auto = MenuItem::new(nikgob_core::i18n::lyrics().auto).selected(!l.picked);
+            if let Some(src) = l.source.filter(|_| !l.picked) {
+                auto = auto.shortcut(super::source_name(l, src));
             }
-            m.item(item, Row::Source(o.source));
+            m.item(auto, Row::Auto);
+            m.split();
+            for o in &l.sources {
+                let mut item = MenuItem::new(super::source_name(l, o.source))
+                    .enabled(matches!(o.state, LyricsAvail::Ready(_)))
+                    .selected(l.picked && l.source == Some(o.source));
+                let state = super::source_state(l, o.source);
+                if !state.is_empty() {
+                    item = item.shortcut(state);
+                }
+                m.item(item, Row::Source(o.source));
+            }
         }
         // Every source asked again (not while one still answers).
-        let searching = l.sources.iter().any(|o| o.state == LyricsAvail::Loading);
+        let searching = l.loading || l.sources.iter().any(|o| o.state == LyricsAvail::Loading);
         m.item(MenuItem::new(nikgob_core::i18n::lyrics().search_again).enabled(!searching), Row::Search);
         m.split();
     }
@@ -131,9 +131,6 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
         m.split();
         // What can be done with the shown text. Making timing shows on the
         // control; the actions come back after.
-        if l.savable && !busy {
-            m.item(MenuItem::new(super::save_label(state)), Row::Save);
-        }
         found_row(&mut m, state);
         let actions = if busy { Vec::new() } else { super::actions(state) };
         // Each with its deep variant right after it (word timing).
@@ -152,10 +149,10 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
     } else if l.track.is_some() && (busy || l.source.is_some()) {
         // Everything else about the text is in the window or on the page,
         // which shows the timing being made too.
-        let label = match (busy, l.savable) {
-            (true, _) => nikgob_core::i18n::lyrics().craft_busy,
-            (false, true) => nikgob_core::i18n::lyrics().craft_save,
-            (false, false) => nikgob_core::i18n::lyrics().craft,
+        let label = if busy {
+            nikgob_core::i18n::lyrics().craft_busy
+        } else {
+            nikgob_core::i18n::lyrics().craft
         };
         m.item(MenuItem::new(label), Row::Craft);
         found_row(&mut m, state);
@@ -209,10 +206,6 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
         }
         Some(Row::Cancel) => {
             out.push(Command::CancelCraft);
-            false
-        }
-        Some(Row::Save) => {
-            super::save(state, out);
             false
         }
         Some(Row::Found) => {

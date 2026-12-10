@@ -173,7 +173,7 @@ pub fn release_files(lib: &Library, release: ReleaseId) -> Result<(usize, usize)
     Ok(lib
         .release_listing(release)?
         .map_or((0, 0), |l| {
-            let local = l.tracks().filter(|t| t.has_local && !t.is_temporary()).count();
+            let local = l.tracks().filter(|t| t.is_downloaded() && !t.is_temporary()).count();
             (local, l.progress.total as usize)
         }))
 }

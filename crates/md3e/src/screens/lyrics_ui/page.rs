@@ -1,8 +1,8 @@
 //! `page`: «Текст песни», a page of its own like Настройки (it opens with
 //! the forward page transition and goes back the same way). The sources
 //! on the left with how each is timed, under them «Подсветка» (how the
-//! text is seen and the timing to make) and where the text is kept with
-//! «Сохранить текст»; the shown text on the right, following the song.
+//! text is seen and the timing to make); the shown text on the right,
+//! following the song.
 //!
 //! «Изменить текст…» puts the lyrics editor on the right side in place of
 //! the text ([`super::editor::page`]) until it is saved or given up.
@@ -64,8 +64,7 @@ pub(crate) fn show(ui: &mut Ui, state: &ViewState, bottom: f32, out: &mut Vec<Co
 }
 
 /// Every source with how its text is timed (a click shows that one), then
-/// how the shown text is seen and what can be made for it, or its
-/// progress, then where it is kept and keeping it.
+/// how the shown text is seen and what can be made for it, or its progress.
 fn sources_side(ui: &mut Ui, w: f32, state: &ViewState, out: &mut Vec<Command>) {
     let s = Theme::get(ui.ctx()).scheme;
     let l = &state.lyrics;
@@ -114,10 +113,6 @@ fn sources_side(ui: &mut Ui, w: f32, state: &ViewState, out: &mut Vec<Command>) 
     let busy = super::busy(state);
     let choice = !super::shows(state).is_empty();
     let actions = if busy.is_some() { Vec::new() } else { super::actions(state) };
-    let save = l.savable && busy.is_none();
-    // Keeping the text leads for timing the player made, or when there is
-    // nothing else to do; else making timing does.
-    let save_lead = save && (super::save_first(l) || actions.is_empty());
     let why = super::failed(state)
         .filter(|_| busy.is_none())
         .map(|e| (e, s.error))
@@ -145,18 +140,10 @@ fn sources_side(ui: &mut Ui, w: f32, state: &ViewState, out: &mut Vec<Command>) 
         ui.add_space(12.0);
     }
     if !actions.is_empty() {
-        // The finest timing is the primary action unless there is timing
-        // to keep; its deep variant is in the split button's menu.
+        // The finest timing is the primary action; its deep variant is in
+        // the split button's menu.
         let stacked = super::make_width(ui, &actions) > w;
-        super::make_row(ui, state, "lyrics-page", !save_lead, stacked, out);
-    }
-    // Keeping the text (any text not on the computer yet).
-    if save {
-        ui.add_space(GAP);
-    }
-    let style = if save_lead { Style::Filled } else { Style::Tonal };
-    if save && ui.add(Button::new(super::save_label(state)).style(style).size(Size::S).id_salt("lyrics-page-save")).clicked() {
-        super::save(state, out);
+        super::make_row(ui, state, "lyrics-page", stacked, out);
     }
 }
 

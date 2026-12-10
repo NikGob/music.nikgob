@@ -16,7 +16,7 @@ use nikgob_core::model::TrackId;
 use nikgob_core::source::SourceError;
 use nikgob_core::streaming::{EntityKind, RemoteId, Service};
 use nikgob_metadata::{
-    CoverArtArchive, CoverTarget, Deezer, DeezerTrack, Http, MetadataConfig, MetadataError,
+    CoverArtArchive, CoverTarget, Deezer, DeezerTrack, Http, MetadataError,
     text::{album_key, artist_key, title_key},
 };
 use serde::{Deserialize, Serialize};
@@ -96,7 +96,6 @@ pub(crate) struct DiscordRpc {
     enabled: bool,
     client_id: String,
     share_page_url: Option<String>,
-    art_http: Option<(String, Http)>,
     art_in_flight: HashSet<TrackId>,
     last: Option<DiscordPresence>,
 }
@@ -112,7 +111,6 @@ impl Default for DiscordRpc {
             enabled: false,
             client_id: DEFAULT_APP_ID.to_owned(),
             share_page_url: None,
-            art_http: None,
             art_in_flight: HashSet::new(),
             last: None,
         }
@@ -1271,14 +1269,7 @@ impl crate::Worker {
     }
 
     fn discord_http(&mut self, contact: &str) -> Option<Http> {
-        if let Some((cached, http)) = &self.discord.art_http
-            && cached == contact
-        {
-            return Some(http.clone());
-        }
-        let http = Http::new(&MetadataConfig::new(contact.to_owned())).ok()?;
-        self.discord.art_http = Some((contact.to_owned(), http.clone()));
-        Some(http)
+        self.metadata_http(contact)
     }
 
     /// Publishes the current playback state (or clears it when paused/stopped/guest) to Discord.

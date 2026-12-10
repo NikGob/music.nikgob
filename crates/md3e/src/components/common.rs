@@ -24,7 +24,7 @@ pub(crate) fn state_target(r: &Response, enabled: bool, dragged: bool) -> f32 {
         0.0
     } else if dragged {
         state::DRAGGED
-    } else if r.is_pointer_button_down_on() {
+    } else if super::button::press_shown(&r.ctx, r.id, r.is_pointer_button_down_on()) {
         state::PRESSED
     } else if focused(r) {
         state::FOCUS

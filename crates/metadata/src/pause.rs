@@ -42,6 +42,7 @@ impl Verdict {
             Err(MetadataError::Status { status: 401, .. }) => Self::NeedsKey,
             Err(MetadataError::Status { status, .. }) if *status == 403 || *status >= 500 => Self::Refused,
             Err(MetadataError::RateLimited(_)) => Self::Refused,
+            Err(MetadataError::Network(msg)) if crate::http::is_tls_cert_message(msg) => Self::Refused,
             Err(_) => Self::Unknown,
         }
     }
@@ -131,6 +132,12 @@ mod tests {
         assert_eq!(Verdict::of(&status(400)), Verdict::Unknown);
         assert_eq!(Verdict::of::<()>(&Err(MetadataError::RateLimited(None))), Verdict::Refused);
         assert_eq!(Verdict::of::<()>(&Err(MetadataError::Network("timeout".into()))), Verdict::Unknown);
+        assert_eq!(
+            Verdict::of::<()>(&Err(MetadataError::Network(
+                "error sending request: invalid peer certificate: NotValidForName".into()
+            ))),
+            Verdict::Refused
+        );
     }
 
     #[test]

@@ -144,6 +144,15 @@ pub(crate) fn is_open(a: &AddState) -> bool {
     a.open
 }
 
+/// Closes «Добавить устройство» if open. True when it was open.
+pub(crate) fn close(a: &mut AddState, out: &mut Vec<Command>) -> bool {
+    if !a.open {
+        return false;
+    }
+    close_window(a, out);
+    true
+}
+
 /// What a device joining now should become.
 fn wanted_scope(a: &AddState) -> MeshScope {
     if a.guest { MeshScope::Guest } else { MeshScope::Owner }
@@ -719,6 +728,15 @@ fn close_pair(p: &mut PairState, out: &mut Vec<Command>) {
     p.sent = false;
     p.code.clear();
     out.push(Command::MeshClearPairing);
+}
+
+/// Closes the nearby device pairing code window if open. True when it was open.
+pub(crate) fn close_pair_window(p: &mut PairState, out: &mut Vec<Command>) -> bool {
+    if !p.open {
+        return false;
+    }
+    close_pair(p, out);
+    true
 }
 
 /// What the pairing does to the code window: paired — it closes; a wrong

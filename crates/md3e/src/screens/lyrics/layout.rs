@@ -308,18 +308,20 @@ pub(super) struct Slots {
 /// new one gets a slot of its own; otherwise (another song) the slots go
 /// by place, as the items do. With whether the items changed since the
 /// frame before (`None`: the view's first frame).
-pub(super) fn slots(ctx: &egui::Context, id: egui::Id, keys: &[u64]) -> (Vec<u64>, Option<bool>) {
-    let was = ctx.data(|d| d.get_temp::<Slots>(id));
+pub(super) fn slots(ctx: &egui::Context, id: egui::Id, keys: &[u64]) -> (Arc<Slots>, Option<bool>) {
+    let was = ctx.data(|d| d.get_temp::<Arc<Slots>>(id));
     if let Some(was) = &was
-        && was.keys == keys
+        && was.keys.as_slice() == keys
     {
-        return (was.slots.clone(), Some(false));
+        return (Arc::clone(was), Some(false));
     }
     let changed = was.is_some().then_some(true);
-    let now = carry_slots(&was.unwrap_or_default(), keys);
-    let out = now.slots.clone();
-    ctx.data_mut(|d| d.insert_temp(id, now));
-    (out, changed)
+    let now = match was {
+        Some(was) => Arc::new(carry_slots(&was, keys)),
+        None => Arc::new(carry_slots(&Slots::default(), keys)),
+    };
+    ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&now)));
+    (now, changed)
 }
 
 pub(super) fn carry_slots(was: &Slots, keys: &[u64]) -> Slots {
@@ -347,6 +349,56 @@ pub(super) enum DisplayLine {
 pub(super) fn current_item(lines: &[LyricLine], items: &[DisplayLine], pos: Duration) -> Option<usize> {
     items.iter().position(|item| matches!(item, DisplayLine::Interlude { start, end, .. } if *start <= pos && pos < *end))
         .or_else(|| items.iter().rposition(|item| matches!(item, DisplayLine::Line(i) if !lines[*i].background && lines[*i].start <= pos)))
+}
+
+/// Cached [`display_lines`] + [`item_keys`] keyed by track id and line content
+/// fingerprint, avoiding per-frame O(L^2) interlude scans, sorting, and key hashing.
+#[derive(Clone)]
+pub(super) struct CachedDisplay {
+    fingerprint: u64,
+    len: usize,
+    pub(super) items: Vec<DisplayLine>,
+    pub(super) keys: Vec<u64>,
+}
+
+fn lines_fingerprint(track: Option<nikgob_view::TrackId>, lines: &[LyricLine]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    track.hash(&mut h);
+    lines.len().hash(&mut h);
+    for l in lines {
+        l.start.hash(&mut h);
+        l.end.hash(&mut h);
+        l.background.hash(&mut h);
+        l.duet.hash(&mut h);
+        l.text.hash(&mut h);
+    }
+    h.finish()
+}
+
+pub(super) fn cached_display(
+    ctx: &egui::Context,
+    id: egui::Id,
+    track: Option<nikgob_view::TrackId>,
+    lines: &[LyricLine],
+) -> Arc<CachedDisplay> {
+    let fp = lines_fingerprint(track, lines);
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<CachedDisplay>>(id))
+        && cached.len == lines.len()
+        && cached.fingerprint == fp
+    {
+        return cached;
+    }
+    let items = display_lines(lines);
+    let keys = item_keys(lines, &items);
+    let entry = Arc::new(CachedDisplay {
+        fingerprint: fp,
+        len: lines.len(),
+        items,
+        keys,
+    });
+    ctx.data_mut(|d| d.insert_temp(id, Arc::clone(&entry)));
+    entry
 }
 
 /// Empty stamps own their gap, so computed waiting slots cannot double them.

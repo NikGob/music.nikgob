@@ -1412,6 +1412,23 @@ pub(super) fn open_blend(ctx: &egui::Context, base: u32) {
     ctx.data_mut(|d| d.insert_temp(Id::new("home-blend"), Blend { base, with: Vec::new(), open: true }));
 }
 
+/// True while «Смешать с…» bottom sheet is open.
+pub(super) fn blend_is_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<Blend>(Id::new("home-blend"))).is_some_and(|b| b.open)
+}
+
+/// Closes «Смешать с…» bottom sheet if open. True when it was open.
+pub(super) fn close_blend(ctx: &egui::Context) -> bool {
+    let key = Id::new("home-blend");
+    let Some(mut b) = ctx.data(|d| d.get_temp::<Blend>(key)) else { return false };
+    if !b.open {
+        return false;
+    }
+    b.open = false;
+    ctx.data_mut(|d| d.insert_temp(key, b));
+    true
+}
+
 // ---- «Слушать снова».
 
 fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
@@ -1422,6 +1439,9 @@ fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState
     let tall = rows.len().min(per_col);
     let body = tall as f32 * ROW_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
+    if live && !ui.clip_rect().expand2(vec2(0.0, 240.0)).intersects(rect) {
+        return None;
+    }
     let mut nav = None;
     entering(ui, rect, n, "again", |ui| {
         if section_header(ui, grid, rect, i18n::home_recs().listen_again, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
@@ -1650,6 +1670,9 @@ fn new_music(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, p
     let tall = rows.len().min(per_col);
     let body = tall as f32 * ROW_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
+    if live && !ui.clip_rect().expand2(vec2(0.0, 240.0)).intersects(rect) {
+        return None;
+    }
     let mut nav = None;
     entering(ui, rect, n, "new", |ui| {
         if section_header(ui, grid, rect, i18n::home_recs().discover, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
@@ -1852,6 +1875,9 @@ fn feed_tracks_shelf(
     let tall = rows.len().min(per_col);
     let body = tall as f32 * ROW_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
+    if live && !ui.clip_rect().expand2(vec2(0.0, 240.0)).intersects(rect) {
+        return None;
+    }
     let mut nav = None;
     entering(ui, rect, n, shelf_id, |ui| {
         if section_header(ui, grid, rect, title, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
@@ -1935,6 +1961,9 @@ fn feed_albums_shelf(
     let w = if compact { compact_mix_w(phone_page_w(ui, grid)) } else { grid.tile(per) };
     let card_h = w + cards::ALBUM_TEXT_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + card_h), Sense::hover());
+    if live && !ui.clip_rect().expand2(vec2(0.0, 240.0)).intersects(rect) {
+        return None;
+    }
     let mut nav = None;
     entering(ui, rect, n, shelf_id, |ui| {
         section_header(ui, grid, rect, title, None);
@@ -2000,6 +2029,9 @@ fn feed_artists_shelf(
     let w = if compact { compact_mix_w(phone_page_w(ui, grid)) } else { grid.tile(per) };
     let card_h = w + cards::ALBUM_TEXT_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + card_h), Sense::hover());
+    if live && !ui.clip_rect().expand2(vec2(0.0, 240.0)).intersects(rect) {
+        return None;
+    }
     let mut nav = None;
     entering(ui, rect, n, shelf_id, |ui| {
         section_header(ui, grid, rect, title, None);

@@ -4,7 +4,7 @@
 //! file renamed when whole.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use nikgob_core::source::{Progress, SourceError};
@@ -22,25 +22,39 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Bigger downloads are refused (a track, or a hi-res album's track).
 const MAX_FILE: u64 = 2 << 30;
 
-pub fn client() -> Client {
+static CLIENT: OnceLock<Client> = OnceLock::new();
+static NO_REDIRECT: OnceLock<Client> = OnceLock::new();
+
+fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(false)
         .user_agent(BROWSER_UA)
-        .build()
-        .unwrap_or_default()
+}
+
+pub fn client() -> Client {
+    CLIENT
+        .get_or_init(|| client_builder().build().unwrap_or_default())
+        .clone()
 }
 
 /// [`client`] that hands a redirect back instead of following it: a
 /// source that keeps a pace between its requests follows it itself.
 pub fn client_without_redirects() -> Client {
-    Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .user_agent(BROWSER_UA)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap_or_default()
+    NO_REDIRECT
+        .get_or_init(|| {
+            client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap_or_default()
+        })
+        .clone()
 }
 
 /// At most one request per `every` to one site.
@@ -372,6 +386,32 @@ fn classify_page(reply: Reply) -> Result<String, SourceError> {
 /// A JSON answer.
 pub async fn get_json<T: serde::de::DeserializeOwned>(http: &Client, url: &str) -> Result<T, SourceError> {
     let text = get_text(http, url).await?;
+    serde_json::from_str(&text).map_err(|e| SourceError::Parse(e.to_string()))
+}
+
+/// Sends a JSON `POST` request with `timeout` and parses the JSON response.
+pub async fn post_json<B: serde::Serialize, T: serde::de::DeserializeOwned>(
+    http: &Client,
+    url: &str,
+    body: &B,
+    timeout: Duration,
+) -> Result<T, SourceError> {
+    let resp = http
+        .post(url)
+        .timeout(timeout)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .json(body)
+        .send()
+        .await
+        .map_err(unreachable)?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(match status {
+            StatusCode::TOO_MANY_REQUESTS => SourceError::RateLimited { retry_after: retry_after(&resp) },
+            s => SourceError::Http { status: s.as_u16() },
+        });
+    }
+    let text = resp.text().await.map_err(unreachable)?;
     serde_json::from_str(&text).map_err(|e| SourceError::Parse(e.to_string()))
 }
 

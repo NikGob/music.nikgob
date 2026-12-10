@@ -560,18 +560,42 @@ impl Library {
         })
     }
 
-    /// The albums liked as a whole ([`Self::like_release`]), each with when,
-    /// the latest first; while album likes like the tracks too, those whose
-    /// tracks were unliked since say so in [`ReleaseRow::liked`].
+    /// Visible albums that count as liked (matching [`Self::release_liked`]),
+    /// each with when it was liked, newest first.
     pub fn liked_releases(&self, offset: u32, limit: u32) -> Result<Vec<(ReleaseRow, UnixMs)>> {
+        let by_tracks = self.album_likes_tracks();
         self.read(|c| {
             // The like's time after the row's own columns.
-            let select = RELEASE_ROW_SELECT.replacen(" FROM (SELECT * FROM release rv", ", l.updated_at FROM (SELECT * FROM release rv", 1);
-            let mut stmt = c.prepare_cached(&format!(
-                "{select}
-                  JOIN likes l ON l.target_kind = 'release' AND l.target_id = r.id
-                 WHERE l.deleted = 0 ORDER BY l.updated_at DESC, r.seq DESC LIMIT ?1 OFFSET ?2"
-            ))?;
+            let mut stmt = if !by_tracks {
+                let select = RELEASE_ROW_SELECT.replacen(
+                    " FROM (SELECT * FROM release rv",
+                    ", l.updated_at FROM (SELECT * FROM release rv",
+                    1,
+                );
+                c.prepare_cached(&format!(
+                    "{select}
+                      JOIN likes l ON l.target_kind = 'release' AND l.target_id = r.id
+                     WHERE l.deleted = 0 ORDER BY l.updated_at DESC, r.seq DESC LIMIT ?1 OFFSET ?2"
+                ))?
+            } else {
+                const LIKED_AT: &str = "COALESCE(l.updated_at, \
+                    (SELECT MAX(tl.updated_at) FROM track t \
+                       JOIN likes tl ON tl.target_kind = 'track' AND tl.target_id = t.id AND tl.deleted = 0 \
+                      WHERE t.release_id = r.id AND t.deleted_at IS NULL AND t.in_library = 1), \
+                    r.added_at)";
+                let select = RELEASE_ROW_SELECT.replacen(
+                    " FROM (SELECT * FROM release rv",
+                    &format!(", {LIKED_AT} AS liked_at FROM (SELECT * FROM release rv"),
+                    1,
+                );
+                c.prepare_cached(&format!(
+                    "{select}
+                      LEFT JOIN likes l ON l.target_kind = 'release' AND l.target_id = r.id AND l.deleted = 0
+                     WHERE {liked}
+                     ORDER BY liked_at DESC, r.seq DESC LIMIT ?1 OFFSET ?2",
+                    liked = release_liked_expr!(),
+                ))?
+            };
             let rows = stmt.query_map(params![limit, offset], |r| Ok((release_row(r)?, r.get(crate::catalog::RELEASE_ROW_COLS)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -603,8 +627,13 @@ impl Library {
         if !self.album_likes_tracks() {
             self.write(|tx| {
                 // Saved by hand: the like stands for the whole album.
-                crate::selection::liked_by_hand_in(tx, &release.to_string(), now, device.as_str())?;
-                set_like_in(tx, LikeTarget::Release(release), !on, now, &device)
+                let rid = release.to_string();
+                crate::selection::liked_by_hand_in(tx, &rid, now, device.as_str())?;
+                set_like_in(tx, LikeTarget::Release(release), !on, now, &device)?;
+                if on {
+                    crate::recordings::link_recordings_for_release_in(tx, &rid)?;
+                }
+                Ok(())
             })?;
             return Ok(Vec::new());
         }
@@ -618,7 +647,7 @@ impl Library {
                         AND (t.has_local = 1 OR NOT EXISTS (
                               SELECT 1 FROM track t2 WHERE t2.release_id = ?1
                                  AND t2.deleted_at IS NULL AND t2.has_local = 1))
-                      ORDER BY t.disc_no, t.track_no, t.seq",
+                      ORDER BY max(t.disc_no, 1), t.track_no = 0, t.track_no, t.seq",
                 )?;
                 let rows = stmt.query_map([&rid], |r| r.get(0))?;
                 rows.collect::<rusqlite::Result<_>>()?
@@ -644,6 +673,9 @@ impl Library {
                 refresh_in_library(tx, id)?;
             }
             refresh_in_library_of_release(tx, &rid)?;
+            if on {
+                crate::recordings::link_recordings_for_release_in(tx, &rid)?;
+            }
             ids.iter().map(|s| s.parse().map_err(|_| LibraryError::Invalid(s.clone()))).collect()
         })
     }
@@ -689,5 +721,250 @@ impl Library {
             let ids = stmt.query_map([], |r| get_id(r, 0))?;
             Ok(ids.collect::<rusqlite::Result<Vec<_>>>()?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nikgob_core::model::{
+        Artist, ArtistCredit, Codec, LikeTarget, Release, Source, SourceKind, Track,
+    };
+
+    use crate::db::Library;
+
+    fn add_local(lib: &Library, track_id: nikgob_core::model::TrackId, path: &str) {
+        lib.add_source(
+            &Source::new(track_id, SourceKind::LocalFile, path, Codec::Opus).with_quality(false),
+        )
+        .unwrap();
+    }
+
+    fn pull_table(to: &Library, from: &Library, table: &str) -> u32 {
+        let to_id = to.device_id().as_str().to_owned();
+        let from_id = from.device_id().as_str().to_owned();
+        let mut since = to
+            .sync_cursors(&from_id)
+            .unwrap()
+            .tables
+            .get(table)
+            .copied()
+            .unwrap_or(0);
+        let mut taken = 0;
+        let mut more = true;
+        for _ in 0..100 {
+            let page = from.sync_changes(table, since, 50, Some(&to_id)).unwrap();
+            taken += to.sync_apply(&page, &from_id, true).unwrap().taken;
+            since = page.next;
+            more = page.more;
+            if !more {
+                break;
+            }
+        }
+        assert!(!more, "sync pull for {table} did not finish within 100 pages");
+        taken
+    }
+
+    #[test]
+    fn liked_releases_includes_all_tracks_liked_without_release_like() {
+        let lib = Library::open_in_memory().unwrap();
+        let artist = lib.upsert_artist(&Artist::new("Artist")).unwrap();
+        let credit = ArtistCredit::single(artist.name.clone(), Some(artist.id));
+
+        let r1 = lib.upsert_release(&Release::new("First", credit.clone())).unwrap();
+        let r2 = lib.upsert_release(&Release::new("Second", credit.clone())).unwrap();
+
+        let make_track = |release_id, title, no, path| {
+            let mut t = Track::new(title, credit.clone());
+            t.release_id = Some(release_id);
+            t.track_no = no;
+            let saved = lib.upsert_track(&t).unwrap();
+            add_local(&lib, saved.id, path);
+            saved
+        };
+        let t1 = make_track(r1.id, "A1", 1, "a1.opus");
+        let t2 = make_track(r1.id, "A2", 2, "a2.opus");
+        let s1 = make_track(r2.id, "B1", 1, "b1.opus");
+        let s2 = make_track(r2.id, "B2", 2, "b2.opus");
+
+        lib.set_album_likes_tracks(true);
+        lib.like(t1.id).unwrap();
+        assert!(lib.liked_releases(0, 10).unwrap().is_empty());
+
+        // All tracks of r1 liked without any target_kind = 'release' row.
+        lib.like(t2.id).unwrap();
+        assert!(lib.release_liked(r1.id).unwrap());
+        let albums = lib.liked_releases(0, 10).unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].0.release.id, r1.id);
+        assert!(albums[0].0.liked);
+        let r1_at = albums[0].1;
+        assert!(r1_at > 0);
+
+        // Liking all tracks of r2 later puts r2 ahead of r1.
+        lib.like(s1.id).unwrap();
+        assert_eq!(lib.liked_releases(0, 10).unwrap().len(), 1);
+        lib.like(s2.id).unwrap();
+        let albums = lib.liked_releases(0, 10).unwrap();
+        assert_eq!(
+            albums.iter().map(|(r, _)| r.release.id).collect::<Vec<_>>(),
+            vec![r2.id, r1.id]
+        );
+        assert!(albums[0].1 > r1_at);
+
+        // Unliking one track drops r1 from liked_releases even if a release like exists.
+        lib.like(LikeTarget::Release(r1.id)).unwrap();
+        lib.unlike(t1.id).unwrap();
+        assert!(!lib.release_liked(r1.id).unwrap());
+        assert_eq!(
+            lib.liked_releases(0, 10)
+                .unwrap()
+                .iter()
+                .map(|(r, _)| r.release.id)
+                .collect::<Vec<_>>(),
+            vec![r2.id]
+        );
+
+        // With album_likes_tracks = false, only explicit release likes are returned.
+        lib.set_album_likes_tracks(false);
+        assert_eq!(
+            lib.liked_releases(0, 10)
+                .unwrap()
+                .iter()
+                .map(|(r, _)| r.release.id)
+                .collect::<Vec<_>>(),
+            vec![r1.id]
+        );
+    }
+
+    #[test]
+    fn mesh_sync_like_updates_in_library_for_stream_release() {
+        let pc = Library::open_in_memory().unwrap();
+        let pi = Library::open_in_memory().unwrap();
+
+        let artist = pc.upsert_artist(&Artist::new("Band")).unwrap();
+        let credit = ArtistCredit::single(artist.name.clone(), Some(artist.id));
+        let release = pc.upsert_release(&Release::new("Stream LP", credit.clone())).unwrap();
+
+        let mut t1 = Track::new("S1", credit.clone());
+        t1.release_id = Some(release.id);
+        t1.track_no = 1;
+        let t1 = pc.upsert_track(&t1).unwrap();
+        pc.add_source(&Source::new(t1.id, SourceKind::Youtube, "yt-s1", Codec::Opus).with_quality(false))
+            .unwrap();
+
+        let mut t2 = Track::new("S2", credit);
+        t2.release_id = Some(release.id);
+        t2.track_no = 2;
+        let t2 = pc.upsert_track(&t2).unwrap();
+        pc.add_source(&Source::new(t2.id, SourceKind::Youtube, "yt-s2", Codec::Opus).with_quality(false))
+            .unwrap();
+
+        for tbl in ["artist", "release", "track", "source"] {
+            pull_table(&pi, &pc, tbl);
+        }
+        assert_eq!(pi.track_in_library(t1.id).unwrap(), Some(false));
+        assert_eq!(pi.track_in_library(t2.id).unwrap(), Some(false));
+        assert!(pi.liked_releases(0, 10).unwrap().is_empty());
+
+        // Like the release on PC, then sync ONLY the `likes` table to Pi.
+        pc.like_release(release.id, true).unwrap();
+        assert!(pull_table(&pi, &pc, "likes") >= 1);
+
+        assert_eq!(pi.track_in_library(t1.id).unwrap(), Some(true));
+        assert_eq!(pi.track_in_library(t2.id).unwrap(), Some(true));
+        let albums = pi.liked_releases(0, 10).unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].0.release.id, release.id);
+        assert!(albums[0].0.liked);
+
+        // Recomputing in_library during sync_apply must stay quiet (no echo back to PC).
+        let pc_id = pc.device_id().as_str().to_owned();
+        assert!(pi.sync_changes("track", 0, 100, Some(&pc_id)).unwrap().rows.is_empty());
+
+        // Unliking on PC and pulling ONLY `likes` clears in_library and liked_releases.
+        pc.like_release(release.id, false).unwrap();
+        assert!(pull_table(&pi, &pc, "likes") >= 1);
+        assert_eq!(pi.track_in_library(t1.id).unwrap(), Some(false));
+        assert_eq!(pi.track_in_library(t2.id).unwrap(), Some(false));
+        assert!(pi.liked_releases(0, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn merging_liked_release_over_tombstoned_target_preserves_like() {
+        let lib = Library::open_in_memory().unwrap();
+        let artist = lib.upsert_artist(&Artist::new("Composer")).unwrap();
+        let credit = ArtistCredit::single(artist.name.clone(), Some(artist.id));
+
+        // 1. merge_releases: liked `from` merged onto tombstoned `to`.
+        let from = lib.upsert_release(&Release::new("Suite", credit.clone())).unwrap();
+        let to = lib.upsert_release(&Release::new("Suite", credit.clone())).unwrap();
+        let mut tf = Track::new("Part 1", credit.clone());
+        tf.release_id = Some(from.id);
+        tf.track_no = 1;
+        let tf = lib.upsert_track(&tf).unwrap();
+        add_local(&lib, tf.id, "p1.opus");
+        let mut tt = Track::new("Part 2", credit.clone());
+        tt.release_id = Some(to.id);
+        tt.track_no = 2;
+        let tt = lib.upsert_track(&tt).unwrap();
+        add_local(&lib, tt.id, "p2.opus");
+
+        lib.like(LikeTarget::Release(to.id)).unwrap();
+        lib.unlike(LikeTarget::Release(to.id)).unwrap();
+        lib.like(LikeTarget::Release(from.id)).unwrap();
+        assert!(!lib.is_liked(LikeTarget::Release(to.id)).unwrap());
+
+        lib.merge_releases(from.id, to.id).unwrap();
+        assert!(lib.is_liked(LikeTarget::Release(to.id)).unwrap());
+        assert!(lib.release_liked(to.id).unwrap());
+        assert!(!lib.is_liked(LikeTarget::Release(from.id)).unwrap());
+        assert_eq!(
+            lib.liked_releases(0, 10)
+                .unwrap()
+                .iter()
+                .map(|(r, _)| r.release.id)
+                .collect::<Vec<_>>(),
+            vec![to.id]
+        );
+
+        // 2. absorb_edition: liked `from2` absorbed into tombstoned `to2`.
+        let mut from2 = Release::new("Edition A", credit.clone());
+        from2.mbid = Some("mbid-a".into());
+        let from2 = lib.upsert_release(&from2).unwrap();
+        let mut to2 = Release::new("Edition B", credit.clone());
+        to2.mbid = Some("mbid-b".into());
+        let to2 = lib.upsert_release(&to2).unwrap();
+        let mut t2f = Track::new("Track A", credit.clone());
+        t2f.release_id = Some(from2.id);
+        let t2f = lib.upsert_track(&t2f).unwrap();
+        add_local(&lib, t2f.id, "ta.opus");
+        let mut t2t = Track::new("Track B", credit.clone());
+        t2t.release_id = Some(to2.id);
+        let t2t = lib.upsert_track(&t2t).unwrap();
+        add_local(&lib, t2t.id, "tb.opus");
+
+        lib.like(LikeTarget::Release(to2.id)).unwrap();
+        lib.unlike(LikeTarget::Release(to2.id)).unwrap();
+        lib.like(LikeTarget::Release(from2.id)).unwrap();
+
+        lib.absorb_edition(from2.id, to2.id).unwrap();
+        assert!(lib.is_liked(LikeTarget::Release(to2.id)).unwrap());
+        assert!(!lib.is_liked(LikeTarget::Release(from2.id)).unwrap());
+
+        // 3. drop_empty_release: liked empty release dropped onto tombstoned sibling.
+        let target = lib.upsert_release(&Release::new("Echoes", credit.clone())).unwrap();
+        let empty = lib.upsert_release(&Release::new("Echoes", credit.clone())).unwrap();
+        let mut te = Track::new("Opening", credit);
+        te.release_id = Some(target.id);
+        let te = lib.upsert_track(&te).unwrap();
+        add_local(&lib, te.id, "open.opus");
+
+        lib.like(LikeTarget::Release(target.id)).unwrap();
+        lib.unlike(LikeTarget::Release(target.id)).unwrap();
+        lib.like(LikeTarget::Release(empty.id)).unwrap();
+
+        assert!(lib.drop_empty_release(empty.id).unwrap());
+        assert!(lib.is_liked(LikeTarget::Release(target.id)).unwrap());
+        assert!(!lib.is_liked(LikeTarget::Release(empty.id)).unwrap());
     }
 }

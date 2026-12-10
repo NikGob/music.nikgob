@@ -29,7 +29,7 @@ fn song(title: &str) -> TrackRow {
         duration: None,
         quality: None,
         source: None,
-        has_local: true,
+        has_local: true, recording_local: false,
         liked: false,
         cover: None,
         clip: false,

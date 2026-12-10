@@ -429,6 +429,9 @@ impl Worker {
     /// Every tick: the next niche to top up when none is under way, its
     /// next request when it is time.
     pub(crate) fn niche_tick(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         // Only while the mixes play new music at all, or a wave asks.
         let mixes = {
             let p = &self.state.read().prefs;
@@ -463,7 +466,7 @@ impl Worker {
     /// what a top-up of it kept lately, or that none can come (no service,
     /// a budget spent). The token; `None` without songs to look around.
     pub(crate) fn niche_want_wave(&mut self, run_id: u64, token: String, mut seeds: Vec<TrackId>) -> Option<String> {
-        if seeds.is_empty() {
+        if self.effective_offline() || seeds.is_empty() {
             return None;
         }
         seeds.sort_unstable();
@@ -619,6 +622,9 @@ impl Worker {
     /// Sends the next request of the niche under way when everything
     /// allows it.
     fn niche_step(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let n = &self.recs.niche;
         if n.busy || n.next_at.is_some_and(|t| Instant::now() < t) {
             return;
@@ -689,6 +695,7 @@ impl Worker {
         };
         self.recs.niche.busy = false;
         let gap = StreamSchedule::between(self.streaming.schedule.discover_gap);
+        let offline = self.effective_offline();
         match result {
             Err(StreamError::RateLimited { retry_after }) => {
                 let wait = retry_after.or_else(|| self.pause_left(step.service())).unwrap_or(self.streaming.schedule.rate_limit_unknown);
@@ -697,13 +704,26 @@ impl Worker {
                 if let Some(open) = self.recs.niche.open.as_mut() {
                     open.steps.push_front(step);
                 }
-                self.niche_wait(wait + crate::streams::wake_jitter());
+                let delay = wait + crate::streams::wake_jitter();
+                if offline {
+                    self.recs.niche.next_at = Some(Instant::now() + delay);
+                } else {
+                    self.niche_wait(delay);
+                }
+                return;
+            }
+            Err(_) if offline => {
+                if let Some(open) = self.recs.niche.open.as_mut() {
+                    open.steps.push_front(step);
+                }
                 return;
             }
             Err(e) => log::info!("niche: {step:?}: {e}"),
             Ok(answer) => self.niche_answer(step, answer),
         }
-        self.niche_wait(gap);
+        if !offline {
+            self.niche_wait(gap);
+        }
     }
 
     fn niche_answer(&mut self, step: Step, answer: Answer) {

@@ -60,6 +60,8 @@ impl Playback for Silent {
 struct FakeSource {
     key: SourceKey,
     offer: Mutex<Option<Offer>>,
+    /// Per-track offers returned only for track-scope searches.
+    track_offers: Mutex<Vec<Offer>>,
     searched: Mutex<u32>,
     fetched: Mutex<u32>,
     /// What its downloads answer instead of a file.
@@ -79,6 +81,7 @@ impl FakeSource {
         Arc::new(Self {
             key,
             offer: Mutex::new(None),
+            track_offers: Mutex::new(Vec::new()),
             searched: Mutex::new(0),
             fetched: Mutex::new(0),
             refuse: Mutex::new(None),
@@ -130,6 +133,28 @@ impl FakeSource {
             handle: "h".into(),
         });
     }
+
+    fn offers_track(&self, artist: &str, title: &str, ms: u32, format: Format) {
+        let mut list = self.track_offers.lock().unwrap();
+        let idx = list.len() + 1;
+        list.push(Offer {
+            source: self.key,
+            provider: self.key.display_name().into(),
+            id: format!("{}-t{idx}", self.key.as_str()),
+            title: format!("{artist} — {title}"),
+            artist: Some(artist.into()),
+            track_title: Some(title.into()),
+            album: None,
+            duration_ms: Some(ms),
+            isrc: None,
+            scope: OfferScope::Track,
+            format: Some(format),
+            size_bytes: Some(600_000),
+            seeders: None,
+            info_url: None,
+            handle: format!("t:{idx}"),
+        });
+    }
 }
 
 impl Source for FakeSource {
@@ -139,13 +164,21 @@ impl Source for FakeSource {
     fn name(&self) -> &str {
         self.key.display_name()
     }
-    fn search<'a>(&'a self, _: &'a Want) -> BoxFuture<'a, Result<Vec<Offer>, SourceError>> {
+    fn search<'a>(&'a self, want: &'a Want) -> BoxFuture<'a, Result<Vec<Offer>, SourceError>> {
         *self.searched.lock().unwrap() += 1;
         let o = self.offer.lock().unwrap().clone();
+        let extra = self.track_offers.lock().unwrap().clone();
         let err = self.search_err.lock().unwrap().take();
         Box::pin(async move {
             match err {
                 Some(e) => Err(e),
+                None if !extra.is_empty() => {
+                    if want.scope == nikgob_core::source::WantScope::Track {
+                        Ok(extra)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
                 None => Ok(o.into_iter().collect()),
             }
         })
@@ -441,12 +474,15 @@ fn the_users_order_and_switches_pick_among_equals() {
             SourceKey::Tidal,
             SourceKey::Qobuz,
             SourceKey::Khinsider,
+            SourceKey::Zophar,
             SourceKey::Bandcamp,
             SourceKey::Soulseek,
+            SourceKey::Monochrome,
             SourceKey::Squidify,
             SourceKey::Archive,
             SourceKey::Soundcloud,
             SourceKey::Dogmazic,
+            SourceKey::JioSaavn,
             SourceKey::Junkyard
         ]
     );
@@ -1116,5 +1152,57 @@ fn a_mixed_dismissal_is_taken_back_at_once() {
     wait_until("the click asked again", || wish_status(&lib, track).is_some());
     wait_until("the like back", || {
         lib.get_wishlist_item(liked.id).unwrap().is_some_and(|i| i.status != WishlistStatus::Dismissed)
+    });
+}
+
+/// When an album wish finds no full-album offer, it automatically falls back
+/// to individual track wishes so track-only sources can complete the release
+/// and settle the parent album wish to Done.
+#[test]
+fn an_album_without_album_offers_falls_back_to_individual_tracks() {
+    let lib = Library::open_in_memory().unwrap();
+    let titles = ["Первая песня", "Вторая песня"];
+    let (release, tracks) = album_of(&lib, "Сольный альбом", &titles);
+    let r = rig(&lib, vec![Arc::new(FakeService::spotify().logged_out())], tidal_first());
+    let tidal = FakeSource::new(SourceKey::Tidal);
+    // Offer individual tracks only — no album offer!
+    for t in &titles {
+        tidal.offers_track("Тестер", t, 3_000, flac());
+    }
+    r.rt.add_source(tidal.clone());
+    wait_for(&r.rt, "the source", |s| s.downloads.sources.iter().any(|v| v.key == SourceKey::Tidal && v.available));
+
+    r.rt.send(Command::DownloadRelease(release));
+    let local = |t: TrackId| lib.active_source(t).unwrap().is_some_and(|s| s.kind.is_local());
+    wait_until("every track downloaded via fallback", || tracks.iter().all(|t| local(*t)));
+    wait_until("parent album wish settled to done", || album_item(&lib, release).status == WishlistStatus::Done);
+}
+
+/// While an album wish is sitting on a retry timer, clicking Download on one
+/// of its tracks creates a dedicated track wish instead of returning Already
+/// or restarting the stalled album wish.
+#[test]
+fn manual_track_download_is_not_blocked_by_backed_off_album_wish() {
+    let lib = Library::open_in_memory().unwrap();
+    let titles = ["Трек раз", "Трек два"];
+    let (release, tracks) = album_of(&lib, "Зависший альбом", &titles);
+    let r = rig(&lib, vec![Arc::new(FakeService::spotify().logged_out())], tidal_first());
+    let tidal = FakeSource::new(SourceKey::Tidal);
+    tidal.offers("Тестер", titles[0], 3_000, flac());
+    r.rt.add_source(tidal.clone());
+    wait_for(&r.rt, "the source", |s| s.downloads.sources.iter().any(|v| v.key == SourceKey::Tidal && v.available));
+
+    let mut backed = nikgob_core::model::WishlistItem::new(WishlistStatus::New, nikgob_library::now_ms());
+    backed.scope = nikgob_core::model::WishlistScope::Album;
+    backed.origin = nikgob_core::model::WishlistOrigin::Manual;
+    backed.release_id = Some(release);
+    backed.title = Some("Зависший альбом".into());
+    backed.artist = Some("Тестер".into());
+    backed.next_try_at = Some(nikgob_library::now_ms() + 3_600_000);
+    lib.put_wishlist_item(&backed).unwrap();
+
+    r.rt.send(Command::DownloadTracks(vec![tracks[0]]));
+    wait_until("track wish created and downloaded", || {
+        lib.active_source(tracks[0]).unwrap().is_some_and(|s| s.kind.is_local())
     });
 }

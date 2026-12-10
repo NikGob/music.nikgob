@@ -338,9 +338,12 @@
 
     #[test]
     fn mega_columns_and_thumbnail_leave_lyrics_and_controls_room() {
+        let reach = Reach { swell: 1.08 * OPTICAL_MAX, ring: RingReach::Dots };
         for width in [360.0, 800.0, 899.0, 900.0, 1280.0, 1800.0] {
-            let body = Rect::from_min_size(pos2(24.0, 80.0), vec2(width, 780.0));
-            let layout = mega_layout(body);
+          let body = Rect::from_min_size(pos2(24.0, 80.0), vec2(width, 780.0));
+          let normal = normal_layout(body, reach);
+          // On its own and lined up with the layout without the content.
+          for layout in [mega_layout(body, None), mega_layout(body, Some(&normal))] {
             assert!(body.contains_rect(layout.cover));
             assert!(body.contains_rect(layout.info));
             assert!(body.contains_rect(layout.content));
@@ -365,5 +368,171 @@
             let lyrics_top = layout.content.top() - layout.lyrics_lift;
             let above = if layout.wide { body.top() - 16.0 } else { layout.cover.bottom() };
             assert_eq!(lyrics_top, above + LYRICS_TOP_GAP, "{width}");
+          }
         }
+    }
+
+    /// Lined up with the layout without the content, the lyrics' cover
+    /// stands nearly under the big one (it only shrinks and rises) and the
+    /// content starts where the text did.
+    #[test]
+    fn mega_layout_lines_up_with_the_normal_one() {
+        let reach = Reach { swell: 1.08 * OPTICAL_MAX, ring: RingReach::Dots };
+        for size in [vec2(1359.0, 838.0), vec2(1856.0, 984.0), vec2(2496.0, 1344.0)] {
+            let body = Rect::from_min_size(pos2(32.0, 80.0), size);
+            let normal = normal_layout(body, reach);
+            let (free, lined) = (mega_layout(body, None), mega_layout(body, Some(&normal)));
+            let drift = |m: &MegaLayout| (m.cover.center().x - normal.cover.center().x).abs();
+            assert!(drift(&lined) <= drift(&free) + 0.01, "{size:?}: {} vs {}", drift(&lined), drift(&free));
+            assert!(drift(&lined) < 4.0, "{size:?} drift {}", drift(&lined));
+            assert_eq!(lined.content.left(), normal.info_rect.left(), "{size:?}");
+            assert!(lined.content.width() >= 480.0, "{size:?}");
+        }
+    }
+
+    #[test]
+    fn large_screens_scale_cover_and_columns_without_overflow() {
+        let reach = Reach { swell: 1.08 * OPTICAL_MAX, ring: RingReach::Dots };
+        let laptop_main = Rect::from_min_size(pos2(24.0, 80.0), vec2(1216.0, 624.0));
+        let win_main = Rect::from_min_size(pos2(32.0, 80.0), vec2(1359.0, 838.0));
+        let fhd_main = Rect::from_min_size(pos2(32.0, 80.0), vec2(1856.0, 984.0));
+        let qhd_main = Rect::from_min_size(pos2(32.0, 80.0), vec2(2496.0, 1344.0));
+
+        let laptop = normal_layout(laptop_main, reach);
+        let win = normal_layout(win_main, reach);
+        let fhd = normal_layout(fhd_main, reach);
+        let qhd = normal_layout(qhd_main, reach);
+
+        // Smooth growth from laptop -> windowed -> 1080p -> 1440p, the title
+        // a step bigger with each big cover.
+        let side = |l: &NormalLayout| l.cover.width();
+        assert!(laptop.mode == InfoMode::Normal && side(&laptop) < side(&win));
+        assert!(win.mode == InfoMode::Normal && (440.0..500.0).contains(&side(&win)), "windowed cover {}", side(&win));
+        assert!(fhd.mode == InfoMode::Grand && (630.0..690.0).contains(&side(&fhd)), "1080p cover {}", side(&fhd));
+        assert!(qhd.mode == InfoMode::Hero && side(&qhd) > side(&fhd) && side(&qhd) <= COVER_MAX, "1440p cover {}", side(&qhd));
+
+        for (name, main, lay) in [
+            ("laptop", laptop_main, laptop),
+            ("windowed", win_main, win),
+            ("1080p", fhd_main, fhd),
+            ("1440p", qhd_main, qhd),
+        ] {
+            let mid = main.center().x;
+            assert!(main.contains_rect(lay.cover_box), "{name} cover fits");
+            assert!(main.contains_rect(lay.info_rect), "{name} info fits");
+            assert!(!lay.cover_box.intersects(lay.info_rect), "{name} no overlap");
+            assert!(lay.cover_box.right() < mid && lay.info_rect.left() >= mid + 22.0, "{name} sides of the centre line");
+            assert!((lay.info_rect.height() - info_height(lay.mode)).abs() < 0.01, "{name}");
+        }
+
+        for (name, main) in [("1080p", fhd_main), ("1440p", qhd_main)] {
+            for normal in [None, Some(&normal_layout(main, reach))] {
+                let mega = mega_layout(main, normal);
+                assert!(mega.wide && main.contains_rect(mega.cover) && main.contains_rect(mega.info) && main.contains_rect(mega.content), "{name} mega fits");
+                assert!(mega.cover.width() > 500.0, "{name} mega cover grew: {}", mega.cover.width());
+            }
+        }
+    }
+
+    /// Whatever the pulse's strength and the ring: at a beat's peak the
+    /// cover (swell, optical boost) and its ring stay clear of the centre
+    /// line and of the header and bottom edge, and at rest the text column
+    /// mirrors them, so both outer margins match.
+    #[test]
+    fn the_cover_at_its_peak_never_crosses_the_centre_line() {
+        let sizes = [
+            vec2(960.0, 544.0),
+            vec2(1216.0, 624.0),
+            vec2(1359.0, 838.0),
+            vec2(1856.0, 984.0),
+            vec2(2496.0, 1344.0),
+            vec2(3776.0, 2024.0),
+        ];
+        for size in sizes {
+            let main = Rect::from_min_size(pos2(32.0, 80.0), size);
+            let mid = main.center().x;
+            for strength in [0.08, 0.15] {
+                for ring in [RingReach::Dots, RingReach::Bars, RingReach::None] {
+                    let reach = Reach { swell: (1.0 + strength) * OPTICAL_MAX, ring };
+                    let lay = normal_layout(main, reach);
+                    let what = format!("{size:?} {strength} {ring:?}");
+                    assert!(lay.wide, "{what}");
+                    let c = lay.cover.width();
+                    let sc = ring_scale(c);
+                    assert!((lay.ring_scale - sc).abs() < 1e-4, "{what}");
+                    // The peak from the ring's own numbers.
+                    let (rest_ring, peak_ring) = match ring {
+                        RingReach::None => (0.0, 0.0),
+                        RingReach::Dots => (
+                            ring::RING_REACH_GAP * sc + ring::RING_REACH_DOT * sc.sqrt(),
+                            (ring::RING_REACH_GAP + ring::RING_REACH_LEVEL + ring::RING_REACH_KICK) * sc
+                                + (ring::RING_REACH_DOT + ring::RING_REACH_DOT_LEVEL + ring::RING_REACH_DOT_KICK) * sc.sqrt(),
+                        ),
+                        RingReach::Bars => (bars_rest(sc).min(lay.ring_room), lay.ring_room),
+                    };
+                    let peak = c * reach.swell * 0.5 + peak_ring;
+                    let rest = c * 0.5 + rest_ring;
+                    let cx = lay.cover.center().x;
+                    assert!(cx + peak <= mid - 12.0 + 0.01, "{what}: peak at {} vs mid {mid}", cx + peak);
+                    assert!(cx - peak >= main.left() - 0.01, "{what}: peak past the left edge");
+                    let cy = lay.cover.center().y;
+                    assert!(cy - peak >= main.top() + 7.99 && cy + peak <= main.bottom() - 7.99, "{what}: peak past the top or bottom");
+                    assert!(main.contains_rect(lay.cover_box) && main.contains_rect(lay.info_rect), "{what} fits");
+                    assert!(!lay.cover_box.intersects(lay.info_rect), "{what} no overlap");
+                    assert!(lay.info_rect.left() > mid, "{what} text right of the line");
+                    // Mirrored when the column is not held by its bounds.
+                    if (lay.info_rect.width() - 2.0 * rest).abs() < 0.01 {
+                        let left = cx - rest - main.left();
+                        let right = main.right() - lay.info_rect.right();
+                        assert!((left - right).abs() <= 4.0, "{what}: margins {left} / {right}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The optical boost grows a shape over the paused square by its area,
+    /// never shrinks it and never past [`OPTICAL_MAX`]; every shape fits
+    /// the circle its outline is scaled to, which the layout's reach counts on.
+    #[test]
+    fn shapes_get_a_bounded_optical_boost_and_fit_their_circle() {
+        let rect = Rect::from_center_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+        for choice in CoverShape::shapes() {
+            let shape = material(*choice).expect("a shape");
+            let boost = optical_boost(shape);
+            assert!((1.0..=OPTICAL_MAX).contains(&boost), "{shape:?}: {boost}");
+            let widest = Outline::new(Some(shape), 1.0, rect, 0.3).radii().into_iter().fold(0.0, f32::max);
+            assert!(widest <= 100.5, "{shape:?}: reaches {widest}");
+        }
+    }
+
+    /// A tap on the cover with the double-tap delay shows the pause at
+    /// once and tells the player once the window has passed; a second tap
+    /// in the window takes the shown pause back and changes the shape.
+    #[test]
+    fn a_cover_tap_shows_at_once_and_a_double_tap_takes_it_back() {
+        let w = 0.3;
+        let pause = Some(Tap::Pause);
+        let first = cover_tap(None, true, pause, false, 10.0, w);
+        assert_eq!(first, TapStep { keep: Some((pause, 10.0)), show: true, ..TapStep::default() });
+        let waiting = cover_tap(first.keep, false, pause, false, 10.2, w);
+        assert_eq!(waiting, TapStep { keep: first.keep, ..TapStep::default() }, "nothing while the window is open");
+        let fired = cover_tap(first.keep, false, pause, false, 10.31, w);
+        assert_eq!(fired, TapStep { fire: pause, delayed: true, ..TapStep::default() }, "the player hears the shown pause");
+
+        let double = cover_tap(first.keep, true, pause, false, 10.2, w);
+        assert_eq!(double, TapStep { unshow: true, shape: true, ..TapStep::default() }, "never sent, only taken back");
+
+        let stale = cover_tap(first.keep, false, pause, false, 12.0, w);
+        assert_eq!(stale, TapStep { unshow: true, ..TapStep::default() }, "left from a closed player: dropped");
+
+        let instant = cover_tap(None, true, pause, true, 10.0, w);
+        assert_eq!(instant, TapStep { keep: Some((pause, 10.0)), fire: pause, ..TapStep::default() });
+        let undo = cover_tap(instant.keep, true, pause, true, 10.1, w);
+        assert_eq!(undo, TapStep { fire: pause, shape: true, ..TapStep::default() }, "the second tap resumes");
+        assert_eq!(cover_tap(instant.keep, false, pause, true, 10.5, w), TapStep::default());
+
+        let shape_only = cover_tap(None, true, None, false, 10.0, w);
+        assert_eq!(shape_only, TapStep { keep: Some((None, 10.0)), ..TapStep::default() }, "tap-to-pause off: nothing shown");
+        assert_eq!(cover_tap(shape_only.keep, false, None, false, 10.4, w), TapStep::default());
     }

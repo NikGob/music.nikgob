@@ -3,7 +3,6 @@ package dev.nikgob.music
 import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,10 +18,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
+import android.text.InputType
 import android.view.Gravity
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -33,7 +39,8 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.google.androidgamesdk.GameActivity
-import kotlin.system.exitProcess
+import com.google.androidgamesdk.gametextinput.InputConnection as GameTextInputConnection
+import com.google.androidgamesdk.gametextinput.Settings as GameTextInputSettings
 
 /**
  * Minimal Activity host for the native Rust UI (eframe / egui / OpenGL ES).
@@ -59,6 +66,7 @@ class MainActivity : GameActivity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var imeSurfaceView: ImeSurfaceView? = null
     private var launchOverlay: View? = null
     private var overlayDismissed = false
     private val overlayTimeoutRunnable = Runnable { hideLaunchOverlay() }
@@ -73,32 +81,211 @@ class MainActivity : GameActivity() {
     @Volatile
     private var lastOnlineState: Boolean? = null
 
-    override fun onCreate(savedInstanceState: Bundle?) {
-        // winit's EventLoop can only be created once per Linux process. If
-        // Android destroyed a previous MainActivity while the process stayed
-        // alive, cleanly restart into a fresh process before GameActivity starts.
-        if (NativeBridge.hasNativeExited()) {
-            super.onCreate(null)
-            NativeBridge.shutdownHost()
-            val restart = Intent.makeRestartActivityTask(ComponentName(this, MainActivity::class.java))
-            startActivity(restart)
-            exitProcess(0)
+    protected override fun createSurfaceView(): InputEnabledSurfaceView {
+        return ImeSurfaceView().also { view ->
+            imeSurfaceView = view
+            view.holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                    applyHighRefreshRateHint(holder.surface)
+                }
+
+                override fun surfaceChanged(
+                    holder: SurfaceHolder,
+                    format: Int,
+                    width: Int,
+                    height: Int,
+                ) {
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                }
+            })
+        }
+    }
+
+    /**
+     * Subclass of GameActivity's SurfaceView that preserves `super`'s internal
+     * `mInputConnection` for GameActivity JNI calls while exposing a dedicated
+     * IME bridge to Android's InputMethodManager that forwards preedit, commit,
+     * surrounding-text deletion, editor actions, and soft key events to Rust.
+     */
+    private inner class ImeSurfaceView : InputEnabledSurfaceView(this@MainActivity) {
+        private val bridgeConnection = BridgeInputConnection(this)
+
+        fun resetComposing() {
+            bridgeConnection.resetComposing()
         }
 
+        override fun onCheckIsTextEditor(): Boolean = true
+
+        override fun onCreateInputConnection(outAttrs: EditorInfo?): GameTextInputConnection {
+            outAttrs?.apply {
+                inputType = InputType.TYPE_CLASS_TEXT
+                imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            }
+            bridgeConnection.resetComposing()
+            return bridgeConnection
+        }
+    }
+
+    private inner class BridgeInputConnection(
+        targetView: View,
+    ) : GameTextInputConnection(
+        this@MainActivity,
+        targetView,
+        GameTextInputSettings(
+            EditorInfo().apply { inputType = InputType.TYPE_NULL },
+            false,
+        ),
+    ) {
+        private var composingText: String = ""
+
+        fun resetComposing() {
+            composingText = ""
+        }
+
+        override fun onKey(v: View?, keyCode: Int, event: KeyEvent?): Boolean = false
+
+        override fun getEditable(): Editable? = null
+
+        override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence? = null
+
+        override fun getTextAfterCursor(n: Int, flags: Int): CharSequence? = null
+
+        override fun getSelectedText(flags: Int): CharSequence? = null
+
+        override fun setSelection(start: Int, end: Int): Boolean = false
+
+        override fun setComposingRegion(start: Int, end: Int): Boolean = false
+
+        override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            val next = text?.toString() ?: ""
+            composingText = next
+            NativeBridge.onImePreedit(next)
+            return true
+        }
+
+        override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+            composingText = ""
+            NativeBridge.onImeCommit(text?.toString() ?: "")
+            return true
+        }
+
+        override fun finishComposingText(): Boolean {
+            if (composingText.isNotEmpty()) {
+                val committed = composingText
+                composingText = ""
+                NativeBridge.onImeCommit(committed)
+            }
+            return true
+        }
+
+        override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+            if (beforeLength > 0 || afterLength > 0) {
+                NativeBridge.onImeDeleteSurrounding(
+                    beforeLength.coerceAtLeast(0),
+                    afterLength.coerceAtLeast(0),
+                )
+            }
+            return true
+        }
+
+        override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+            if (beforeLength > 0 || afterLength > 0) {
+                NativeBridge.onImeDeleteSurrounding(
+                    beforeLength.coerceAtLeast(0),
+                    afterLength.coerceAtLeast(0),
+                )
+            }
+            return true
+        }
+
+        override fun sendKeyEvent(event: KeyEvent?): Boolean {
+            val ev = event ?: return false
+            val action = ev.action
+            if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
+                return true
+            }
+            val pressed = action == KeyEvent.ACTION_DOWN
+            when (val keyCode = ev.keyCode) {
+                KeyEvent.KEYCODE_DEL,
+                KeyEvent.KEYCODE_FORWARD_DEL,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_ESCAPE -> {
+                    if (pressed &&
+                        (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+                        composingText.isNotEmpty()
+                    ) {
+                        val committed = composingText
+                        composingText = ""
+                        NativeBridge.onImeCommit(committed)
+                    }
+                    NativeBridge.onImeKey(keyCode, pressed)
+                    return true
+                }
+            }
+            if (pressed && !ev.isCtrlPressed) {
+                val ch = ev.unicodeChar
+                if (ch != 0 && (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 && ch >= 0x20) {
+                    composingText = ""
+                    NativeBridge.onImeCommit(String(Character.toChars(ch)))
+                    return true
+                }
+            }
+            return true
+        }
+
+        override fun performEditorAction(editorAction: Int): Boolean {
+            if (composingText.isNotEmpty()) {
+                val committed = composingText
+                composingText = ""
+                NativeBridge.onImeCommit(committed)
+            }
+            NativeBridge.onImeKey(KeyEvent.KEYCODE_ENTER, true)
+            NativeBridge.onImeKey(KeyEvent.KEYCODE_ENTER, false)
+            return true
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // Push initial connectivity before super.onCreate() spawns android_main
+        // so PhoneConfig.network_offline sees the OS state on cold offline launch.
+        syncConnectivityState(force = true)
         super.onCreate(savedInstanceState)
         installLaunchOverlay()
 
         NativeBridge.attachActivity(this)
         registerPhysicalWifiTracker()
         registerConnectivityTracker()
-        syncConnectivityState(force = true)
+        syncConnectivityState(force = false)
         ensurePlaybackServiceStarted()
         requestNotificationPermissionIfNeeded()
 
         onBackPressedDispatcher.addCallback(this, backCallback)
         installInsetsListener()
         syncReducedMotion()
+        applyHighRefreshRateHint()
+        dispatchIntentUrl(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        dispatchIntentUrl(intent)
+    }
+
+    private fun dispatchIntentUrl(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val url = intent.dataString?.trim() ?: return
+        if (url.isNotEmpty()) {
+            NativeBridge.onOpenUrl(url)
+        }
     }
 
     override fun onStart() {
@@ -115,6 +302,7 @@ class MainActivity : GameActivity() {
         ensurePlaybackServiceStarted()
         syncReducedMotion()
         syncConnectivityState(force = false)
+        applyHighRefreshRateHint()
     }
 
     internal fun ensurePlaybackServiceStarted() {
@@ -133,12 +321,14 @@ class MainActivity : GameActivity() {
     }
 
     override fun onDestroy() {
-        mainHandler.removeCallbacks(overlayTimeoutRunnable)
+        mainHandler.removeCallbacksAndMessages(null)
         launchOverlay = null
+        ViewCompat.setOnApplyWindowInsetsListener(window.decorView, null)
         unregisterConnectivityTracker()
         unregisterPhysicalWifiTracker()
-        NativeBridge.attachActivity(null)
+        NativeBridge.detachActivity(this)
         super.onDestroy()
+        imeSurfaceView = null
     }
 
     /**
@@ -197,10 +387,7 @@ class MainActivity : GameActivity() {
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                val online = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                    (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
-                        networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
-                pushConnectivityState(online, force = false)
+                pushConnectivityState(isCapsOnline(cm, networkCapabilities), force = false)
             }
 
             override fun onLost(network: Network) {
@@ -238,9 +425,36 @@ class MainActivity : GameActivity() {
     private fun isNetworkOnline(cm: ConnectivityManager): Boolean {
         val active = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(active) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ||
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN))
+        return isCapsOnline(cm, caps)
+    }
+
+    private fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        // Some VPN profiles do not mirror NET_CAPABILITY_VALIDATED onto the
+        // tunnel interface itself; consider the VPN online only when at least
+        // one underlying non-VPN network is validated.
+        return hasValidatedUnderlyingNetwork(cm)
+    }
+
+    private fun hasValidatedUnderlyingNetwork(cm: ConnectivityManager): Boolean {
+        @Suppress("DEPRECATION")
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Throwable) {
+            return false
+        }
+        for (net in networks) {
+            val c = cm.getNetworkCapabilities(net) ?: continue
+            if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun pushConnectivityState(online: Boolean, force: Boolean) {
@@ -392,6 +606,49 @@ class MainActivity : GameActivity() {
         NativeBridge.onReducedMotion(scale == 0f)
     }
 
+    /**
+     * Requests the highest seamless refresh rate matching the display's active
+     * physical resolution on API 30+ so LTPO 90/120 Hz panels do not step down
+     * to 60 Hz during UI animations.
+     */
+    private fun applyHighRefreshRateHint(surface: Surface? = imeSurfaceView?.holder?.surface) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val currentDisplay = display ?: window?.decorView?.display ?: return
+            val activeMode = currentDisplay.mode
+            val bestMode = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == activeMode.physicalWidth &&
+                        it.physicalHeight == activeMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: activeMode
+            if (bestMode.refreshRate <= 60.5f) return
+
+            val lp = window.attributes
+            if (lp.preferredDisplayModeId != bestMode.modeId) {
+                lp.preferredDisplayModeId = bestMode.modeId
+                window.attributes = lp
+            }
+
+            if (surface != null && surface.isValid) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    surface.setFrameRate(
+                        bestMode.refreshRate,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                    )
+                } else {
+                    surface.setFrameRate(
+                        bestMode.refreshRate,
+                        Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun requestNotificationPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         val perm = Manifest.permission.POST_NOTIFICATIONS
@@ -402,12 +659,16 @@ class MainActivity : GameActivity() {
 
     fun applyKeyboard(wants: Boolean) {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
-        val view = window.decorView
+        val surface = imeSurfaceView ?: mSurfaceView ?: return
+        imeSurfaceView?.resetComposing()
         if (wants) {
-            view.requestFocus()
-            imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            surface.isFocusable = true
+            surface.isFocusableInTouchMode = true
+            surface.requestFocus()
+            imm.restartInput(surface)
+            imm.showSoftInput(surface, InputMethodManager.SHOW_IMPLICIT)
         } else {
-            imm.hideSoftInputFromWindow(view.windowToken, 0)
+            imm.hideSoftInputFromWindow(surface.windowToken, 0)
         }
     }
 

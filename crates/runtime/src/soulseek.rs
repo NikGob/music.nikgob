@@ -605,7 +605,7 @@ impl Source for SlskSource {
             match want.scope {
                 WantScope::Track => {
                     let mut offers: Vec<Offer> = Vec::new();
-                    for q in catalogue_queries(want).into_iter().take(2) {
+                    for q in soulseek_track_queries(want) {
                         let found = self.search_text(q.clone(), QueryKind::Track).await?;
                         // Raw results against what the filter kept: a
                         // filter too strict shows up here.
@@ -623,13 +623,22 @@ impl Source for SlskSource {
                     Ok(offers)
                 }
                 WantScope::Album => {
-                    let Some(album) = want.album.as_deref().or(want.title.as_deref()) else { return Ok(Vec::new()) };
-                    let text = format!("{} {}", main_artist(want.artist()), album_core(album)).trim().to_owned();
-                    let found = self.search_text(text.clone(), QueryKind::Album).await?;
-                    let albums = nikgob_soulseek::group_albums(&found);
-                    let kept = album_offers(&albums);
-                    log::info!("soulseek: {} results for \"{text}\", {} offers kept", found.len(), kept.len());
-                    Ok(kept)
+                    let mut offers: Vec<Offer> = Vec::new();
+                    for text in soulseek_album_queries(want) {
+                        let found = self.search_text(text.clone(), QueryKind::Album).await?;
+                        let albums = nikgob_soulseek::group_albums(&found);
+                        let kept = album_offers(&albums);
+                        log::info!("soulseek: {} results for \"{text}\", {} offers kept", found.len(), kept.len());
+                        for o in kept {
+                            if !offers.iter().any(|x| x.id == o.id) {
+                                offers.push(o);
+                            }
+                        }
+                        if offers.iter().any(Offer::lossless) {
+                            break;
+                        }
+                    }
+                    Ok(offers)
                 }
             }
         })
@@ -668,9 +677,143 @@ impl Source for SlskSource {
     }
 }
 
+fn push_unique_query(out: &mut Vec<String>, q: String) {
+    let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !q.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(&q)) {
+        out.push(q);
+    }
+}
+
+/// Stepped Soulseek track queries: original catalogue queries, plus a
+/// punctuation-spaced form (`nyan.mp3` → `nyan mp3`) and a Cyrillic-to-Latin
+/// transliteration when applicable, capped at 3 searches.
+fn soulseek_track_queries(want: &Want) -> Vec<String> {
+    let mut out = Vec::new();
+    for q in catalogue_queries(want).into_iter().take(2) {
+        push_unique_query(&mut out, q);
+    }
+    if let Some(first) = out.first().cloned() {
+        let spaced = space_punctuation(&first);
+        if spaced != first {
+            push_unique_query(&mut out, spaced);
+        }
+        if let Some(latin) = translit_cyrillic_query(&first) {
+            push_unique_query(&mut out, latin);
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+/// Stepped Soulseek album queries: original `artist album`, punctuation-spaced
+/// form (`nyan.mp3 digital.castle` → `nyan mp3 digital castle`), and
+/// Cyrillic-to-Latin transliteration when applicable, capped at 3 searches.
+fn soulseek_album_queries(want: &Want) -> Vec<String> {
+    let Some(album) = want.album.as_deref().or(want.title.as_deref()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let primary = format!("{} {}", main_artist(want.artist()), album_core(album));
+    push_unique_query(&mut out, primary);
+    if let Some(first) = out.first().cloned() {
+        let spaced = space_punctuation(&first);
+        if spaced != first {
+            push_unique_query(&mut out, spaced);
+        }
+        if let Some(latin) = translit_cyrillic_query(&first) {
+            push_unique_query(&mut out, latin);
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+fn space_punctuation(s: &str) -> String {
+    let replaced: String = s
+        .chars()
+        .map(|c| match c {
+            '.' | '_' | '/' | '-' | ':' => ' ',
+            other => other,
+        })
+        .collect();
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn translit_cyrillic_query(s: &str) -> Option<String> {
+    let mut has_cyr = false;
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        let lower = ch.to_lowercase().next().unwrap_or(ch);
+        let mapped = match lower {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' | 'ґ' => "g",
+            'д' => "d",
+            'е' | 'ё' | 'э' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' | 'і' => "i",
+            'й' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'ю' => "yu",
+            'я' => "ya",
+            _ => {
+                out.push(ch);
+                continue;
+            }
+        };
+        has_cyr = true;
+        out.push_str(mapped);
+    }
+    has_cyr.then(|| out.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soulseek_queries_add_spaced_punctuation_and_cyrillic_translit() {
+        let album = Want {
+            artists: vec!["nyan.mp3".into()],
+            album: Some("digital.castle".into()),
+            scope: WantScope::Album,
+            ..Want::default()
+        };
+        assert_eq!(
+            soulseek_album_queries(&album),
+            vec!["nyan.mp3 digital.castle".to_owned(), "nyan mp3 digital castle".to_owned()]
+        );
+
+        let track = Want {
+            artists: vec!["nyan.mp3".into()],
+            title: Some("бездомный король".into()),
+            scope: WantScope::Track,
+            ..Want::default()
+        };
+        let qs = soulseek_track_queries(&track);
+        assert!(qs.iter().any(|q| q == "nyan.mp3 бездомный король"), "{qs:?}");
+        assert!(qs.iter().any(|q| q == "nyan mp3 бездомный король"), "{qs:?}");
+        assert!(qs.iter().any(|q| q == "nyan.mp3 bezdomnyy korol"), "{qs:?}");
+    }
     use nikgob_soulseek::codec::{read_frame, split_u32, write_all};
     use nikgob_soulseek::msg::{FromServer, ToServer};
 

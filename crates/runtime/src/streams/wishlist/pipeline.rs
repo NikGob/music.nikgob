@@ -9,12 +9,184 @@ pub(super) fn is_soulseek_peer_denial(source: SourceKey, e: &SourceError) -> boo
         && matches!(e, SourceError::Blocked(msg) if !msg.to_ascii_lowercase().contains("login"))
 }
 
+/// Result of deciding which sources to query for a wishlist item right now.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SearchPlan {
+    /// Query `ask` now; `paused` sit out and are carried as down / not asked.
+    Search {
+        ask: Vec<SourceKey>,
+        paused: Vec<(SourceKey, SourceError)>,
+    },
+    /// Every candidate source is paused right now: defer until `wait` without
+    /// spawning an empty search or burning `attempts` / `LATER_TRIES`.
+    Defer {
+        paused: Vec<(SourceKey, SourceError)>,
+        wait: Duration,
+    },
+    /// No download sources are enabled.
+    None,
+}
+
+/// Decides which sources to ask for a wishlist item at `now` (`now_ms`).
+pub(super) fn plan_search(
+    all: &[SourceKey],
+    retry_only: Option<&[SourceKey]>,
+    asked: Option<&HashMap<SourceKey, i64>>,
+    pauses: &backoff::Pauses,
+    now: Instant,
+    now_ms: i64,
+) -> SearchPlan {
+    if all.is_empty() {
+        return SearchPlan::None;
+    }
+    let ask_again_ms = ASK_AGAIN_AFTER.as_millis() as i64;
+    // Searched again because sources turned it away: those are asked,
+    // and the others once they had their [`ASK_AGAIN_AFTER`] (what had
+    // nothing then may have it now).
+    let candidates: Vec<SourceKey> = match retry_only {
+        Some(only) => {
+            let stale = |k: SourceKey| {
+                asked
+                    .and_then(|a| a.get(&k))
+                    .is_some_and(|t| now_ms < *t || now_ms - *t >= ask_again_ms)
+            };
+            let some: Vec<SourceKey> = all.iter().copied().filter(|k| only.contains(k) || stale(*k)).collect();
+            if some.is_empty() { all.to_vec() } else { some }
+        }
+        None => all.to_vec(),
+    };
+    // A web source sitting out (a bot check, a day's limit) is not asked:
+    // it counts as having said no again, without a request.
+    let mut paused: Vec<(SourceKey, SourceError)> = Vec::new();
+    let mut ask: Vec<SourceKey> = Vec::new();
+    for k in candidates {
+        if let Some(e) = pauses.error(k, now) {
+            paused.push((k, e));
+        } else {
+            ask.push(k);
+        }
+    }
+    if ask.is_empty() {
+        let soonest = paused.iter().filter_map(|(k, _)| pauses.until(*k, now)).min();
+        let wait = soonest
+            .map_or(LATER_FIRST, |u| u.saturating_duration_since(now))
+            .max(Duration::from_secs(1));
+        return SearchPlan::Defer { paused, wait };
+    }
+    SearchPlan::Search { ask, paused }
+}
+
+/// Whether an empty search result should settle directly to not-found instead
+/// of looping in `wish_later`.
+pub(super) fn should_settle_not_found(
+    origin: WishlistOrigin,
+    any_answered: bool,
+    turned: &[(SourceKey, SourceError)],
+    pre_paused: &[SourceKey],
+    pauses: &backoff::Pauses,
+    now: Instant,
+) -> bool {
+    if turned.is_empty() {
+        return true;
+    }
+    if !any_answered {
+        return false;
+    }
+    if origin == WishlistOrigin::Upgrade {
+        return true;
+    }
+    turned
+        .iter()
+        .all(|(k, _)| pre_paused.contains(k) && pauses.is_long_pause(*k, now))
+}
+
+/// Whether an empty search across `asked` sources counts as a clean miss.
+/// `SourceError::NothingToFetch` (e.g. a source that currently has no working
+/// download/streaming instances) is still kept in `w.down` for the Sources UI,
+/// but must not permanently block `wish_nothing_found` / `youtube_fallback`.
+pub(super) fn search_is_clean(down: &[(SourceKey, SourceError)], answered: usize, asked: usize) -> bool {
+    asked > 0
+        && answered == asked
+        && down.iter().all(|(_, e)| matches!(e, SourceError::NothingToFetch))
+}
+
+/// Grace window before a `Downloading` item with no `download` row at all is
+/// treated as orphaned, avoiding races with transient state handoffs.
+pub(super) const ORPHAN_NO_DOWNLOAD_GRACE_MS: i64 = 30_000;
+
+/// Snapshot of active work for a `WishlistStatus::Downloading` item.
+#[derive(Default)]
+pub(super) struct DownloadingActivity<'a> {
+    pub(super) has_run: bool,
+    pub(super) has_saving: bool,
+    pub(super) has_import_job: bool,
+    pub(super) has_queued_import: bool,
+    pub(super) has_pending_confirm: bool,
+    pub(super) has_album_copy: bool,
+    pub(super) has_pending_torrent_add: bool,
+    pub(super) torrent_client_starting: bool,
+    /// `Some(live_hashes)` when the torrent client is running (incomplete
+    /// torrents, or completed ones not yet handed to the importer); `None`
+    /// when the client is not running.
+    pub(super) live_torrent_hashes: Option<&'a HashSet<String>>,
+    /// All `download` rows whose `wishlist_id == Some(item.id)`.
+    pub(super) downloads: &'a [nikgob_core::model::Download],
+    /// True when the importer has active work running that could race.
+    pub(super) importer_busy: bool,
+    /// Non-negative elapsed milliseconds since `item.updated_at`.
+    pub(super) age_ms: i64,
+}
+
+/// Returns `true` when a `WishlistStatus::Downloading` item has no active run,
+/// import, pending confirmation, or live torrent bringing it a file.
+pub(super) fn is_orphaned_downloading(act: &DownloadingActivity<'_>) -> bool {
+    if act.has_run
+        || act.has_saving
+        || act.has_import_job
+        || act.has_queued_import
+        || act.has_pending_confirm
+        || act.has_album_copy
+        || act.has_pending_torrent_add
+        || act.importer_busy
+    {
+        return false;
+    }
+    if act.downloads.is_empty() {
+        return act.age_ms >= ORPHAN_NO_DOWNLOAD_GRACE_MS;
+    }
+    let any_non_terminal = act.downloads.iter().any(|d| {
+        !matches!(
+            d.status,
+            nikgob_core::model::DownloadStatus::Done | nikgob_core::model::DownloadStatus::Failed
+        )
+    });
+    if !any_non_terminal {
+        return true;
+    }
+    if act.torrent_client_starting {
+        return false;
+    }
+    match act.live_torrent_hashes {
+        Some(live) => !act.downloads.iter().any(|d| {
+            !matches!(
+                d.status,
+                nikgob_core::model::DownloadStatus::Done | nikgob_core::model::DownloadStatus::Failed
+            ) && live.contains(&d.info_hash)
+        }),
+        None => false,
+    }
+}
+
 impl Worker {
     // ------------------------------------------------------------- scheduler
 
     /// Starts searches while there are free slots.
     pub(crate) fn wish_tick(&mut self) {
+        let mut dirty = self.reconcile_orphaned_downloading();
         if self.import.is_none() || !self.can_download() {
+            if dirty {
+                self.publish_wishlist();
+            }
             return;
         }
         let limit = self.state.read().prefs.auto_download_limit.max(1) as usize;
@@ -24,6 +196,9 @@ impl Worker {
             .sum::<usize>();
         let mut free = limit.saturating_sub(busy);
         if free == 0 {
+            if dirty {
+                self.publish_wishlist();
+            }
             return;
         }
         let now = Self::now();
@@ -33,7 +208,7 @@ impl Worker {
             Ok(0) => {}
             Ok(n) => {
                 log::info!("wishlist: {n} items have their file already");
-                self.publish_wishlist();
+                dirty = true;
             }
             Err(e) => log::warn!("wishlist: settling the downloaded items: {e}"),
         }
@@ -61,59 +236,130 @@ impl Worker {
             if free == 0 {
                 break;
             }
-            free -= 1;
-            self.wish_search(item);
+            let (started, touched) = self.wish_search_item_batch(item, false);
+            dirty |= touched;
+            if started {
+                free -= 1;
+            }
+        }
+        if dirty {
+            self.publish_wishlist();
         }
     }
 
-    pub(super) fn wish_search(&mut self, item: WishlistItem) {
-        let mut sources = self.download_sources();
-        // Searched again because sources turned it away: those are asked,
-        // and the others once they had their [`ASK_AGAIN_AFTER`] (what had
-        // nothing then may have it now).
-        if let Some(only) = self.streaming.wish.retry_only.remove(&item.id) {
-            let asked = self.streaming.wish.asked.get(&item.id);
-            let stale = |k: SourceKey| asked.and_then(|a| a.get(&k)).is_some_and(|t| t.elapsed() >= ASK_AGAIN_AFTER);
-            let some: Vec<Arc<dyn Source>> =
-                sources.iter().filter(|s| only.contains(&s.key()) || stale(s.key())).cloned().collect();
-            if !some.is_empty() {
-                sources = some;
-            }
+    /// Starts a search for `item` if at least one eligible non-paused source
+    /// is available; returns `true` when a search task was spawned and `false`
+    /// when the item was deferred, blocked, already active, or settled without
+    /// occupying a search slot.
+    pub(super) fn wish_search_item(&mut self, item: WishlistItem) -> bool {
+        self.wish_search_item_batch(item, true).0
+    }
+
+    /// Like [`Self::wish_search_item`], optionally deferring `publish_wishlist`
+    /// to a batch caller. Returns `(started, wishlist_modified)`.
+    pub(super) fn wish_search_item_batch(&mut self, item: WishlistItem, publish: bool) -> (bool, bool) {
+        if matches!(
+            item.status,
+            WishlistStatus::Searching | WishlistStatus::Downloading | WishlistStatus::Done | WishlistStatus::Dismissed
+        ) {
+            return (false, false);
         }
-        if sources.is_empty() {
-            return;
+        let all_sources = self.download_sources();
+        if all_sources.is_empty() {
+            return (false, false);
         }
-        // A web source sitting out (a bot check, a day's limit) is not
-        // asked: it counts as having said no again, without a request.
-        let now = Instant::now();
-        let paused: Vec<(SourceKey, SourceError)> = sources
-            .iter()
-            .filter_map(|s| self.streaming.wish.pauses.error(s.key(), now).map(|e| (s.key(), e)))
-            .collect();
-        sources.retain(|s| !paused.iter().any(|(k, _)| *k == s.key()));
-        let not_asked: Vec<SourceKey> = paused.iter().map(|(k, _)| *k).collect();
         let want = self.want_of(&item);
         if want.artists.is_empty() || (want.title.is_none() && want.album.is_none()) {
             self.no_torrent(item.id, false);
-            return;
+            return (false, false);
         }
         let id = item.id;
-        // A few searches a day at most (better copies keep their own pace).
-        if !sources.is_empty() && item.origin != WishlistOrigin::Upgrade {
-            let day = self.streaming.wish.tries.take(id, Self::now());
-            self.save_backoff();
-            if let Err(at) = day {
-                let wait = Duration::from_millis((at - Self::now()).max(0) as u64);
-                log::info!("wishlist: {id} searched {} times today, again in {} min", backoff::DAY_TRIES, wait.as_secs() / 60);
+        let now = Instant::now();
+        let now_ms = Self::now();
+        let all_keys: Vec<SourceKey> = all_sources.iter().map(|s| s.key()).collect();
+        let plan = plan_search(
+            &all_keys,
+            self.streaming.wish.retry_only.get(&id).map(Vec::as_slice),
+            self.streaming.wish.asked.get(&id),
+            &self.streaming.wish.pauses,
+            now,
+            now_ms,
+        );
+        let (ask, paused) = match plan {
+            SearchPlan::None => return (false, false),
+            SearchPlan::Defer { paused, wait } => {
+                // Keep `retry_only` intact and reschedule for the soonest pause
+                // expiry without incrementing `attempts`, burning `LATER_TRIES`,
+                // or spawning an empty search.
+                let ready_at = now + wait;
+                let asked_next: Vec<SourceKey> = paused
+                    .iter()
+                    .filter(|(k, _)| self.streaming.wish.pauses.until(*k, now).is_none_or(|u| u <= ready_at))
+                    .map(|(k, _)| *k)
+                    .collect();
+                let partly = match item.scope {
+                    WishlistScope::Album => match self.album_files(&item) {
+                        (have, all) if have > 0 && have < all => Some((have, all)),
+                        _ => None,
+                    },
+                    WishlistScope::Track => None,
+                };
+                let what = match (item.scope, partly) {
+                    (_, Some(_)) => What::Rest,
+                    (WishlistScope::Album, None) => What::Album,
+                    (WishlistScope::Track, None) => What::Track,
+                };
+                let why: Vec<Refusal> = paused.iter().map(|(k, e)| refusal_at(*k, e, what, unix_now())).collect();
+                let note = StoredLine::Later {
+                    have: partly,
+                    why,
+                    at: at_words(wait),
+                    asked: asked_next,
+                }
+                .encode();
+                let at = now_ms + wait.as_millis() as i64;
+                let paused_keys: Vec<SourceKey> = paused.iter().map(|(k, _)| *k).collect();
+                log::info!(
+                    "wishlist: {id} deferred for {} min (all candidate sources paused: {paused_keys:?})",
+                    wait.as_secs().div_ceil(60),
+                );
                 self.set_item(id, |i| {
-                    i.status = WishlistStatus::New;
                     i.next_try_at = Some(at);
-                    i.note = Some(StoredLine::SearchAgain { at: at_words(wait) }.encode());
+                    i.note = Some(note);
                 });
-                self.publish_wishlist();
-                return;
+                if publish {
+                    self.publish_wishlist();
+                }
+                return (false, true);
             }
+            SearchPlan::Search { ask, paused } => (ask, paused),
+        };
+        let sources: Vec<Arc<dyn Source>> = ask
+            .iter()
+            .filter_map(|k| all_sources.iter().find(|s| s.key() == *k).cloned())
+            .collect();
+        if sources.is_empty() {
+            return (false, false);
         }
+        // A few searches a day at most (including quality upgrades).
+        let day = self.streaming.wish.tries.take(id, now_ms);
+        if let Err(at) = day {
+            self.save_backoff();
+            let wait = Duration::from_millis((at - now_ms).max(0) as u64);
+            log::info!("wishlist: {id} searched {} times today, again in {} min", backoff::DAY_TRIES, wait.as_secs() / 60);
+            self.set_item(id, |i| {
+                i.status = WishlistStatus::New;
+                i.next_try_at = Some(at);
+                i.note = Some(StoredLine::SearchAgain { at: at_words(wait) }.encode());
+            });
+            if publish {
+                self.publish_wishlist();
+            }
+            return (false, true);
+        }
+        self.streaming.wish.retry_only.remove(&id);
+        self.save_backoff();
+        let not_asked: Vec<SourceKey> = paused.iter().map(|(k, _)| *k).collect();
         self.set_item(id, |i| {
             i.status = WishlistStatus::Searching;
             i.attempts += 1;
@@ -165,10 +411,10 @@ impl Worker {
             } else {
                 Ok(offers)
             };
-            // A genuine miss only when every source that was asked answered
-            // (none sat out, errored or had nothing to fetch, none was left
-            // unconfigured).
-            let clean = down.is_empty() && answered.len() == asked;
+            // A genuine miss when every asked source answered and none sat out,
+            // errored, or was unconfigured (`NothingToFetch` stays in `down`
+            // for the Sources UI without blocking `youtube_fallback`).
+            let clean = search_is_clean(&down, answered.len(), asked);
             Msg::Wish(WishMsg::Searched {
                 item: id,
                 result,
@@ -178,7 +424,234 @@ impl Worker {
                 clean,
             })
         });
+        if publish {
+            self.publish_wishlist();
+        }
+        (true, true)
+    }
+
+    /// Reconciles any `WishlistStatus::Downloading` items that have no active
+    /// run, import, pending confirmation, or live torrent bringing them a file
+    /// (such as items whose linked torrent row is already `Done` or `Failed`
+    /// while the target track still has no local file). Returns `true` when at
+    /// least one item changed.
+    pub(crate) fn reconcile_orphaned_downloading(&mut self) -> bool {
+        let items = self.lib.list_wishlist_by_status(WishlistStatus::Downloading).unwrap_or_default();
+        if items.is_empty() {
+            return false;
+        }
+        let all_downloads = self.lib.list_downloads().unwrap_or_default();
+        let mut by_wish: HashMap<WishlistId, Vec<nikgob_core::model::Download>> = HashMap::new();
+        let mut by_hash: HashMap<String, nikgob_core::model::Download> = HashMap::with_capacity(all_downloads.len());
+        for d in all_downloads {
+            if let Some(w) = d.wishlist_id {
+                by_wish.entry(w).or_default().push(d.clone());
+            }
+            by_hash.insert(d.info_hash.clone(), d);
+        }
+        let client_hashes = self.torrents.live_torrent_hashes(&by_hash);
+        let importing = self.importing_wishes();
+        let now_ms = Self::now();
+        let mut changed = false;
+        for item in items {
+            let item_downloads = by_wish.get(&item.id).map(Vec::as_slice).unwrap_or(&[]);
+            let age_ms = now_ms.saturating_sub(item.updated_at).max(0);
+            let importer_busy = self.import.as_ref().is_some_and(|s| {
+                !s.quiet() && (s.pending().is_empty() || age_ms < ORPHAN_NO_DOWNLOAD_GRACE_MS)
+            });
+            let act = DownloadingActivity {
+                has_run: self.streaming.wish.runs.runs(item.id),
+                has_saving: self.streaming.wish.saving.values().any(|w| *w == item.id),
+                has_import_job: importing.contains(&item.id),
+                has_queued_import: self.torrents.imports_after.iter().any(|(_, _, _, t)| t.wishlist == Some(item.id)),
+                has_pending_confirm: self.files_wait(item.id),
+                has_album_copy: self.album_copy_waits(item.id),
+                has_pending_torrent_add: self.torrents.has_pending_add(item.id),
+                torrent_client_starting: self.torrents.is_starting(),
+                live_torrent_hashes: client_hashes.as_ref().map(|(live, _)| live),
+                downloads: item_downloads,
+                importer_busy,
+                age_ms,
+            };
+            if is_orphaned_downloading(&act) {
+                self.reconcile_downloading_item(&item, item_downloads, client_hashes.as_ref());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn reconcile_downloading_item(
+        &mut self,
+        item: &WishlistItem,
+        item_downloads: &[nikgob_core::model::Download],
+        client_hashes: Option<&(HashSet<String>, HashSet<String>)>,
+    ) {
+        let id = item.id;
+        let satisfied = match (item.origin, item.scope) {
+            (WishlistOrigin::Upgrade, _) => self.upgrade_reached(item),
+            (_, WishlistScope::Track) => item
+                .track_id
+                .and_then(|t| self.lib.active_source(t).ok().flatten())
+                .is_some_and(|s| s.kind.is_local() && s.quality_score > score::SAVED_STREAM),
+            (_, WishlistScope::Album) => self.album_files(item).0 > 0,
+        };
+        let live_hashes = client_hashes.map(|(live, _)| live);
+        let all_client_hashes = client_hashes.map(|(_, all)| all);
+        for d in item_downloads {
+            if live_hashes.is_some_and(|live| live.contains(&d.info_hash)) {
+                continue;
+            }
+            if !satisfied {
+                self.note_torrent_miss_hash(item, &d.info_hash);
+            }
+            let mut detached = d.clone();
+            detached.wishlist_id = None;
+            if !matches!(
+                detached.status,
+                nikgob_core::model::DownloadStatus::Done | nikgob_core::model::DownloadStatus::Failed
+            ) && all_client_hashes.is_some_and(|all| !all.contains(&d.info_hash))
+            {
+                detached.status = nikgob_core::model::DownloadStatus::Failed;
+            }
+            detached.updated_at = Self::now();
+            if let Err(e) = self.lib.put_download(&detached) {
+                log::warn!("wishlist: detaching orphaned download {}: {e}", d.info_hash);
+            }
+        }
+        log::warn!(
+            "wishlist: reconciling orphaned Downloading item {id} ({}, satisfied={satisfied})",
+            item.title.as_deref().unwrap_or("?"),
+        );
+        {
+            let w = &mut self.streaming.wish;
+            w.live.lock().remove(&id);
+            w.from.remove(&id);
+            w.offer_keys.remove(&id);
+            w.confirmed_fetch.remove(&id);
+            w.torrent_transfers.remove(&id);
+        }
+        self.drop_direct(id);
+        if satisfied {
+            if item.origin == WishlistOrigin::Upgrade {
+                self.upgrade_done(item);
+                return;
+            }
+            let note = match item.scope {
+                WishlistScope::Album => {
+                    let (have, all) = self.album_files(item);
+                    if all > 0 && have == all {
+                        note_code(WishNote::Done)
+                    } else {
+                        StoredLine::DoneCount { have, all }.encode()
+                    }
+                }
+                WishlistScope::Track => note_code(WishNote::Done),
+            };
+            {
+                let w = &mut self.streaming.wish;
+                w.cands.remove(&id);
+                w.doubtful.remove(&id);
+                w.relabel.remove(&id);
+                w.turned.remove(&id);
+                w.later.remove(&id);
+                w.retry_only.remove(&id);
+                w.asked.remove(&id);
+                w.tries.forget(id);
+            }
+            self.save_backoff();
+            self.wish_line_drop(id);
+            self.set_item(id, |i| {
+                i.status = WishlistStatus::Done;
+                i.next_try_at = None;
+                i.note = Some(note);
+            });
+            return;
+        }
+        let has_in_memory = self.streaming.wish.cands.contains_key(&id)
+            || self.streaming.wish.doubtful.contains_key(&id)
+            || self.streaming.wish.turned.contains_key(&id);
+        if has_in_memory {
+            let _ = self.wish_next_candidate(id);
+        } else if item.origin == WishlistOrigin::Upgrade {
+            self.upgrade_none(id, false);
+        } else {
+            self.set_item(id, |i| {
+                i.status = WishlistStatus::New;
+                i.next_try_at = None;
+                i.candidates_json = None;
+                i.note = None;
+            });
+        }
+    }
+
+    /// A wishlist torrent failed to add, stalled with zero byte progress, or
+    /// finished with no importable files: remember its hash as a miss so it is
+    /// not re-picked and advance to the next candidate.
+    pub(crate) fn wish_torrent_failed(&mut self, id: WishlistId, info_hash: Option<&str>) {
+        let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
+        if matches!(item.status, WishlistStatus::Dismissed | WishlistStatus::Done) {
+            return;
+        }
+        if let Some(hash) = info_hash {
+            self.note_torrent_miss_hash(&item, hash);
+            if let Some(mut d) = self.lib.get_download(hash).ok().flatten()
+                && d.wishlist_id == Some(id)
+            {
+                d.wishlist_id = None;
+                d.updated_at = Self::now();
+                let _ = self.lib.put_download(&d);
+            }
+        }
+        {
+            let w = &mut self.streaming.wish;
+            w.live.lock().remove(&id);
+            w.from.remove(&id);
+            w.offer_keys.remove(&id);
+            w.confirmed_fetch.remove(&id);
+            w.torrent_transfers.remove(&id);
+        }
+        let _ = self.wish_next_candidate(id);
         self.publish_wishlist();
+    }
+
+    /// A running direct / Soulseek download or YouTube save stalled past its
+    /// progress watchdog (its `Run` has already been stopped): record the
+    /// stalled offer as failed and advance the wishlist item.
+    pub(crate) fn wish_run_stalled(&mut self, id: WishlistId, is_youtube: bool, phase: v::TransferPhase, done: u64) {
+        log::warn!("wishlist: direct download for {id} stalled ({phase:?}, {done} bytes), cancelling");
+        let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
+        if matches!(item.status, WishlistStatus::Dismissed | WishlistStatus::Done) {
+            return;
+        }
+        if is_youtube {
+            self.streaming.wish.from.remove(&id);
+            self.set_item(id, |i| {
+                i.status = WishlistStatus::NoTorrent;
+                i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                i.note = Some(note_code(WishNote::SaveFailed));
+            });
+            self.publish_wishlist();
+            self.yt_fallback_next();
+            return;
+        }
+        let stalled_offer = self.streaming.wish.cands.get(&id).and_then(|l| l.first()).cloned();
+        let stalled_key = self.streaming.wish.offer_keys.remove(&id);
+        if let Some(offer) = &stalled_offer {
+            self.note_failed_offer(&item, offer, None);
+        } else if let Some(key) = &stalled_key {
+            self.note_failed_offer_key(&item, key);
+        }
+        self.streaming.wish.from.remove(&id);
+        if self.streaming.wish.confirmed_fetch.remove(&id) {
+            if let Some(offer) = stalled_offer {
+                self.confirmed_fetch_failed(id, &offer);
+            } else {
+                self.no_torrent(id, false);
+            }
+        } else {
+            let _ = self.wish_next_candidate(id);
+        }
     }
 
     pub(crate) fn wish_msg(&mut self, m: WishMsg) {
@@ -192,12 +665,17 @@ impl Worker {
                 clean,
             } => {
                 let now = Instant::now();
+                let now_ms = Self::now();
+                let any_answered = !answered.is_empty();
                 let mut kept = false;
                 for k in answered {
                     let w = &mut self.streaming.wish;
-                    w.down.remove(&k);
-                    w.asked.entry(item).or_default().insert(k, now);
-                    kept |= w.pauses.answered(k);
+                    w.asked.entry(item).or_default().insert(k, now_ms);
+                    kept = true;
+                    if !down.iter().any(|(dk, _)| *dk == k) {
+                        w.down.remove(&k);
+                        let _ = w.pauses.answered(k);
+                    }
                 }
                 for (k, e) in &down {
                     let w = &mut self.streaming.wish;
@@ -219,7 +697,7 @@ impl Worker {
                 let turned: Vec<(SourceKey, SourceError)> = down.into_iter().filter(|(_, e)| e.is_refusal()).collect();
                 self.streaming.wish.turned.insert(item, turned);
                 self.publish_sources();
-                self.wish_searched(item, result, clean);
+                self.wish_searched(item, result, clean, any_answered, &paused);
             }
             WishMsg::Fetched { item, offer, result } if self.streaming.wish.probe.contains_key(&item) => match result {
                 Ok(Fetched::Torrent(p)) => self.wish_inspect(item, *offer, p),
@@ -233,6 +711,21 @@ impl Worker {
                     self.probe_done(item, false);
                 }
             },
+            WishMsg::Fetched { item, offer, result }
+                if offer.source != SourceKey::Torrents
+                    && (!self.streaming.wish.runs.runs(item)
+                        || self.streaming.wish.offer_keys.get(&item).is_some_and(|k| *k != offer_key(&offer))) =>
+            {
+                log::debug!("wishlist: dropping stale fetch result for {item} from {:?}", offer.source);
+                match result {
+                    Ok(Fetched::Files(files)) | Ok(Fetched::Partial { files, .. }) => {
+                        for p in files {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             WishMsg::Fetched { item, offer, result } => match result {
                 Ok(Fetched::Torrent(p)) => self.wish_inspect(item, *offer, p),
                 Ok(Fetched::Files(files)) => {
@@ -300,7 +793,14 @@ impl Worker {
         }
     }
 
-    fn wish_searched(&mut self, id: WishlistId, result: Result<Vec<Offer>, String>, clean: bool) {
+    fn wish_searched(
+        &mut self,
+        id: WishlistId,
+        result: Result<Vec<Offer>, String>,
+        clean: bool,
+        any_answered: bool,
+        pre_paused: &[SourceKey],
+    ) {
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
         if item.status != WishlistStatus::Searching {
             return; // dismissed meanwhile
@@ -399,15 +899,34 @@ impl Worker {
                 None => true,
             })
             .collect();
+        let settle_miss = should_settle_not_found(
+            item.origin,
+            any_answered,
+            self.streaming.wish.turned.get(&id).map(Vec::as_slice).unwrap_or(&[]),
+            pre_paused,
+            &self.streaming.wish.pauses,
+            now,
+        );
         if ranked.is_empty() {
-            // Nothing found, but a source could not be asked: later, not
-            // in a week.
-            if self.streaming.wish.turned.get(&id).is_some_and(|t| !t.is_empty()) {
-                self.wish_later(id);
-            } else {
+            if settle_miss {
+                let cleared = {
+                    let w = &mut self.streaming.wish;
+                    w.turned.remove(&id);
+                    let had_later = w.later.remove(&id).is_some();
+                    let had_retry = w.retry_only.remove(&id).is_some();
+                    had_later || had_retry
+                };
+                if cleared {
+                    self.save_backoff();
+                }
                 self.wish_nothing_found(id, clean);
+            } else {
+                self.wish_later(id);
             }
             return;
+        }
+        if settle_miss {
+            self.streaming.wish.turned.remove(&id);
         }
         // It replaces a file the user has: asked first, unless they let it.
         if self.upgrade_asks(&item) {
@@ -822,8 +1341,6 @@ impl Worker {
             i.status = WishlistStatus::Downloading;
             i.note = Some(note);
         });
-        self.streaming.wish.cands.remove(&id);
-        self.streaming.wish.doubtful.remove(&id);
         let magnet = match &payload {
             TorrentPayload::Magnet(m) => Some(m.clone()),
             TorrentPayload::TorrentFile(_) => None,
@@ -866,6 +1383,21 @@ impl Worker {
     /// never looked into or offered for the item again.
     fn note_miss(&self, item: &WishlistItem, offer: &Offer, listed: Option<&str>) {
         for key in Self::miss_keys(item, offer, listed) {
+            if let Err(e) = self.lib.cache_put(&key, Self::now(), "1") {
+                log::warn!("wishlist: a torrent's miss is not kept: {e}");
+            }
+        }
+    }
+
+    /// Remembers a dead/stalled/unmatched torrent info hash for `item` so
+    /// subsequent searches skip that exact torrent.
+    fn note_torrent_miss_hash(&self, item: &WishlistItem, info_hash: &str) {
+        let h = info_hash.trim();
+        if h.is_empty() {
+            return;
+        }
+        if let Some(target) = Self::miss_target(item) {
+            let key = format!("{MISS_KEY}:{target}:{}", h.to_lowercase());
             if let Err(e) = self.lib.cache_put(&key, Self::now(), "1") {
                 log::warn!("wishlist: a torrent's miss is not kept: {e}");
             }
@@ -1159,6 +1691,7 @@ impl Worker {
             self.wish_line(id, title, String::new(), Some(line));
             return Next::NotFound;
         }
+        let now_ms = Self::now();
         let keys: Vec<SourceKey> = seen.iter().map(|(k, ..)| *k).collect();
         let asked = self.streaming.wish.asked.get(&id);
         let others: Vec<(SourceKey, Duration)> = self
@@ -1166,11 +1699,15 @@ impl Worker {
             .iter()
             .map(|s| s.key())
             .filter(|k| !keys.contains(k))
-            .filter_map(|k| asked.and_then(|a| a.get(&k)).map(|t| (k, t.elapsed())))
+            .filter_map(|k| {
+                asked
+                    .and_then(|a| a.get(&k))
+                    .map(|t| (k, Duration::from_millis(now_ms.saturating_sub(*t).max(0) as u64)))
+            })
             .collect();
         let backs: Vec<(SourceKey, Option<Duration>)> = seen.iter().map(|(k, _, b)| (*k, *b)).collect();
         let retry = plan_retry(n, &backs, &others);
-        let at = Self::now() + retry.wait.as_millis() as i64;
+        let at = now_ms + retry.wait.as_millis() as i64;
         self.streaming.wish.retry_only.insert(id, keys);
         self.save_backoff();
         let note = StoredLine::Later {
@@ -1249,5 +1786,481 @@ impl Worker {
             self.toast_err(text, action);
         }
         self.publish_wishlist();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nikgob_core::indexer::BoxFuture;
+    use nikgob_core::model::{ArtistCredit, Codec, Download, DownloadStatus, SeedPolicy, Track};
+
+    struct DummySource(SourceKey);
+
+    impl Source for DummySource {
+        fn key(&self) -> SourceKey {
+            self.0
+        }
+        fn name(&self) -> &str {
+            self.0.display_name()
+        }
+        fn search<'a>(&'a self, _: &'a Want) -> BoxFuture<'a, Result<Vec<Offer>, SourceError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn fetch<'a>(
+            &'a self,
+            _: &'a Offer,
+            _: &'a Want,
+            _: &'a Path,
+            _: nikgob_core::source::Progress,
+        ) -> BoxFuture<'a, Result<Fetched, SourceError>> {
+            Box::pin(async { Err(SourceError::NothingToFetch) })
+        }
+    }
+
+    fn test_worker(
+        lib: nikgob_library::Library,
+        prefs: v::Prefs,
+    ) -> (Worker, crossbeam_channel::Receiver<crate::import::Internal>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(parking_lot::RwLock::new(v::ViewState {
+            prefs: prefs.clone(),
+            ..v::ViewState::default()
+        }));
+        let (in_tx, in_rx) = crossbeam_channel::unbounded();
+        let w = Worker::new(
+            crate::RuntimeConfig {
+                library: lib,
+                library_dir: dir.path().to_path_buf(),
+                prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+                streams: Vec::new(),
+            },
+            Box::new(crate::NullPlayback),
+            state,
+            Arc::new(|| {}),
+            in_tx,
+        );
+        (w, in_rx, dir)
+    }
+
+    #[test]
+    fn plan_search_defers_when_all_retry_only_sources_are_paused_without_fanout() {
+        let now = Instant::now();
+        let now_ms = 1_000_000_000_000i64;
+        let mut pauses = backoff::Pauses::default();
+        pauses.failed(SourceKey::Qobuz, &SourceError::RateLimited { retry_after: Some(Duration::from_secs(600)) }, now);
+        pauses.failed(SourceKey::Junkyard, &SourceError::RateLimited { retry_after: Some(Duration::from_secs(1800)) }, now);
+
+        let all = [
+            SourceKey::Torrents,
+            SourceKey::Khinsider,
+            SourceKey::Bandcamp,
+            SourceKey::Soulseek,
+            SourceKey::Qobuz,
+            SourceKey::Tidal,
+            SourceKey::Squidify,
+            SourceKey::Archive,
+            SourceKey::Soundcloud,
+            SourceKey::Junkyard,
+        ];
+        let only = [SourceKey::Qobuz, SourceKey::Junkyard];
+        let asked = HashMap::from([(SourceKey::Torrents, now_ms)]);
+
+        let plan = plan_search(&all, Some(&only), Some(&asked), &pauses, now, now_ms);
+        match plan {
+            SearchPlan::Defer { paused, wait } => {
+                let keys: Vec<SourceKey> = paused.iter().map(|(k, _)| *k).collect();
+                assert_eq!(keys, vec![SourceKey::Qobuz, SourceKey::Junkyard]);
+                assert_eq!(wait, Duration::from_secs(600), "reschedules to soonest pause expiry");
+            }
+            other => panic!("expected Defer, got {other:?}"),
+        }
+
+        // Even with empty `asked` (e.g. after a restart), must NOT fan out to
+        // the other 8 non-paused sources.
+        let plan_empty_asked = plan_search(&all, Some(&only), None, &pauses, now, now_ms);
+        match plan_empty_asked {
+            SearchPlan::Defer { paused, wait } => {
+                let keys: Vec<SourceKey> = paused.iter().map(|(k, _)| *k).collect();
+                assert_eq!(keys, vec![SourceKey::Qobuz, SourceKey::Junkyard]);
+                assert_eq!(wait, Duration::from_secs(600));
+            }
+            other => panic!("expected Defer without fanout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upgrade_item_with_paused_source_settles_to_no_torrent_and_respects_day_tries() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Feel Good Inc.", ArtistCredit::single("Gorillaz", None)))
+            .unwrap();
+        let mut mp3 = nikgob_core::model::Source::new(track.id, SourceKind::LocalFile, "/music/fg.mp3", Codec::Mp3);
+        mp3.quality_score = 500;
+        lib.add_source(&mp3).unwrap();
+        lib.set_active_source(track.id).unwrap();
+
+        let mut item = WishlistItem::new(WishlistStatus::Searching, Worker::now());
+        item.origin = WishlistOrigin::Upgrade;
+        item.track_id = Some(track.id);
+        item.artist = Some("Gorillaz".into());
+        item.title = Some("Feel Good Inc.".into());
+        lib.put_wishlist_item(&item).unwrap();
+
+        let prefs = v::Prefs {
+            download_sources: vec![
+                v::SourceSwitch { key: SourceKey::Tidal, on: true },
+                v::SourceSwitch { key: SourceKey::Qobuz, on: true },
+            ],
+            ..v::Prefs::default()
+        };
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), prefs);
+        w.sources = vec![
+            Arc::new(DummySource(SourceKey::Tidal)),
+            Arc::new(DummySource(SourceKey::Qobuz)),
+        ];
+        let now = Instant::now();
+        let paused_err = SourceError::RateLimited { retry_after: Some(Duration::from_secs(7200)) };
+        w.streaming.wish.pauses.failed(SourceKey::Qobuz, &paused_err, now);
+
+        let before = Worker::now();
+        w.wish_msg(WishMsg::Searched {
+            item: item.id,
+            result: Ok(Vec::new()),
+            answered: vec![SourceKey::Tidal],
+            down: vec![(SourceKey::Qobuz, paused_err)],
+            paused: vec![SourceKey::Qobuz],
+            clean: false,
+        });
+
+        let stored = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(stored.status, WishlistStatus::NoTorrent, "upgrade settles to NoTorrent instead of wish_later");
+        assert!(stored.next_try_at.is_some_and(|at| at >= before + 6 * 86_400_000), "waits for upgrade_every");
+        assert!(w.streaming.wish.later.get(&item.id).is_none());
+        assert!(w.streaming.wish.retry_only.get(&item.id).is_none());
+        assert!(w.streaming.wish.asked.get(&item.id).is_some_and(|m| m.contains_key(&SourceKey::Tidal)));
+
+        // Upgrade items also respect DayTries.
+        for attempt in 0..backoff::DAY_TRIES {
+            w.set_item(item.id, |i| {
+                i.status = WishlistStatus::New;
+                i.next_try_at = None;
+            });
+            let fresh = lib.get_wishlist_item(item.id).unwrap().unwrap();
+            assert!(w.wish_search_item(fresh), "attempt {attempt} within daily limit");
+        }
+        w.set_item(item.id, |i| {
+            i.status = WishlistStatus::New;
+            i.next_try_at = None;
+        });
+        let fresh = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert!(!w.wish_search_item(fresh), "blocked after DAY_TRIES");
+        let capped = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(capped.status, WishlistStatus::New);
+        assert!(capped.next_try_at.is_some_and(|at| at > before + 23 * 3_600_000));
+    }
+
+    #[test]
+    fn non_upgrade_settles_on_pre_paused_long_pause_but_retries_fresh_rate_limit() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track1 = lib
+            .upsert_track(&Track::new("Song One", ArtistCredit::single("Artist", None)))
+            .unwrap();
+        let track2 = lib
+            .upsert_track(&Track::new("Song Two", ArtistCredit::single("Artist", None)))
+            .unwrap();
+        let mut item1 = WishlistItem::new(WishlistStatus::Searching, Worker::now());
+        item1.origin = WishlistOrigin::Like;
+        item1.track_id = Some(track1.id);
+        item1.artist = Some("Artist".into());
+        item1.title = Some("Song One".into());
+        lib.put_wishlist_item(&item1).unwrap();
+
+        let mut item2 = WishlistItem::new(WishlistStatus::Searching, Worker::now());
+        item2.origin = WishlistOrigin::Like;
+        item2.track_id = Some(track2.id);
+        item2.artist = Some("Artist".into());
+        item2.title = Some("Song Two".into());
+        lib.put_wishlist_item(&item2).unwrap();
+
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        let now = Instant::now();
+        let long_err = SourceError::RateLimited { retry_after: Some(Duration::from_secs(3 * 3600)) };
+        w.streaming.wish.pauses.failed(SourceKey::Qobuz, &long_err, now);
+
+        // Pre-paused long pause + another source answered -> settles to NoTorrent.
+        w.wish_msg(WishMsg::Searched {
+            item: item1.id,
+            result: Ok(Vec::new()),
+            answered: vec![SourceKey::Tidal],
+            down: vec![(SourceKey::Qobuz, long_err)],
+            paused: vec![SourceKey::Qobuz],
+            clean: false,
+        });
+        let s1 = lib.get_wishlist_item(item1.id).unwrap().unwrap();
+        assert_eq!(s1.status, WishlistStatus::NoTorrent);
+        assert!(w.streaming.wish.later.get(&item1.id).is_none());
+
+        // Fresh rate limit on this attempt -> keeps wish_later.
+        let fresh_err = SourceError::RateLimited { retry_after: Some(Duration::from_secs(120)) };
+        w.wish_msg(WishMsg::Searched {
+            item: item2.id,
+            result: Ok(Vec::new()),
+            answered: vec![SourceKey::Tidal],
+            down: vec![(SourceKey::Bandcamp, fresh_err)],
+            paused: Vec::new(),
+            clean: false,
+        });
+        let s2 = lib.get_wishlist_item(item2.id).unwrap().unwrap();
+        assert_eq!(s2.status, WishlistStatus::New);
+        assert_eq!(w.streaming.wish.later.get(&item2.id), Some(&1));
+        assert_eq!(w.streaming.wish.retry_only.get(&item2.id), Some(&vec![SourceKey::Bandcamp]));
+    }
+
+    #[test]
+    fn repeated_nothing_to_fetch_pauses_source_across_searched_messages() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Track", ArtistCredit::single("Artist", None)))
+            .unwrap();
+        let mut item = WishlistItem::new(WishlistStatus::Searching, Worker::now());
+        item.track_id = Some(track.id);
+        item.artist = Some("Artist".into());
+        item.title = Some("Track".into());
+        lib.put_wishlist_item(&item).unwrap();
+
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        for strike in 1..=nikgob_sources::http::STRIKES {
+            w.set_item(item.id, |i| i.status = WishlistStatus::Searching);
+            w.wish_msg(WishMsg::Searched {
+                item: item.id,
+                result: Ok(Vec::new()),
+                answered: vec![SourceKey::Tidal],
+                down: vec![(SourceKey::Tidal, SourceError::NothingToFetch)],
+                paused: Vec::new(),
+                clean: true,
+            });
+            let paused = w.streaming.wish.pauses.until(SourceKey::Tidal, Instant::now()).is_some();
+            assert_eq!(paused, strike >= nikgob_sources::http::STRIKES, "strike {strike}");
+        }
+        assert_eq!(
+            w.streaming.wish.pauses.error(SourceKey::Tidal, Instant::now()),
+            Some(SourceError::NothingToFetch),
+        );
+    }
+
+    #[test]
+    fn paused_retry_only_sources_do_not_spawn_empty_search_or_burn_attempts() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Feel Good Inc.", ArtistCredit::single("Gorillaz", None)))
+            .unwrap();
+        let mut item = WishlistItem::new(WishlistStatus::New, Worker::now());
+        item.track_id = Some(track.id);
+        item.artist = Some("Gorillaz".into());
+        item.title = Some("Feel Good Inc.".into());
+        lib.put_wishlist_item(&item).unwrap();
+
+        let prefs = v::Prefs {
+            download_sources: vec![
+                v::SourceSwitch { key: SourceKey::Qobuz, on: true },
+                v::SourceSwitch { key: SourceKey::Junkyard, on: true },
+            ],
+            ..v::Prefs::default()
+        };
+        let (mut w, in_rx, _dir) = test_worker(lib.clone(), prefs);
+        w.sources = vec![
+            Arc::new(DummySource(SourceKey::Qobuz)),
+            Arc::new(DummySource(SourceKey::Junkyard)),
+        ];
+        let now = Instant::now();
+        w.streaming
+            .wish
+            .pauses
+            .failed(SourceKey::Qobuz, &SourceError::RateLimited { retry_after: Some(Duration::from_secs(900)) }, now);
+        w.streaming
+            .wish
+            .pauses
+            .failed(SourceKey::Junkyard, &SourceError::RateLimited { retry_after: Some(Duration::from_secs(3600)) }, now);
+        w.streaming
+            .wish
+            .retry_only
+            .insert(item.id, vec![SourceKey::Qobuz, SourceKey::Junkyard]);
+        w.streaming.wish.later.insert(item.id, 2);
+
+        let before = Worker::now();
+        let started = w.wish_search_item(item.clone());
+        assert!(!started, "must not spawn an empty search task");
+        assert!(in_rx.try_recv().is_err(), "no background search message produced");
+
+        let stored = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(stored.status, WishlistStatus::New, "must not transition to Searching");
+        assert_eq!(stored.attempts, 0, "must not burn attempts");
+        assert_eq!(w.streaming.wish.later.get(&item.id), Some(&2), "must not burn LATER_TRIES");
+        assert_eq!(
+            w.streaming.wish.retry_only.get(&item.id),
+            Some(&vec![SourceKey::Qobuz, SourceKey::Junkyard]),
+            "retry_only must be preserved"
+        );
+        let next = stored.next_try_at.expect("rescheduled to soonest pause expiry");
+        assert!(next >= before + 890_000 && next <= before + 920_000, "next_try_at delta = {}", next - before);
+        assert!(stored.note.is_some(), "note updated cleanly");
+    }
+
+    #[test]
+    fn nothing_to_fetch_does_not_prevent_clean_miss() {
+        assert!(search_is_clean(&[(SourceKey::Tidal, SourceError::NothingToFetch)], 2, 2));
+        assert!(search_is_clean(&[(SourceKey::Tidal, SourceError::NothingToFetch)], 1, 1));
+        assert!(search_is_clean(&[], 3, 3));
+        assert!(
+            !search_is_clean(
+                &[
+                    (SourceKey::Tidal, SourceError::NothingToFetch),
+                    (SourceKey::Qobuz, SourceError::RateLimited { retry_after: None }),
+                ],
+                1,
+                2
+            ),
+            "other down source still makes search unclean"
+        );
+        assert!(
+            !search_is_clean(&[(SourceKey::Tidal, SourceError::NothingToFetch)], 1, 2),
+            "unconfigured / unanswered source makes search unclean"
+        );
+        assert!(!search_is_clean(&[], 0, 0), "empty search is never a clean miss");
+    }
+
+    #[test]
+    fn orphaned_downloading_item_with_done_torrent_and_no_local_file_is_reconciled() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Feel Good Inc.", ArtistCredit::single("Gorillaz, De La Soul", None)))
+            .unwrap();
+        let mut item = WishlistItem::new(WishlistStatus::Downloading, Worker::now() - 60_000);
+        item.track_id = Some(track.id);
+        item.artist = Some("Gorillaz, De La Soul".into());
+        item.title = Some("Feel Good Inc.".into());
+        lib.put_wishlist_item(&item).unwrap();
+
+        let dl = Download {
+            info_hash: "c20eff9d00000000000000000000000000000000".into(),
+            magnet: None,
+            torrent_file: None,
+            selected_files: vec!["0".into()],
+            status: DownloadStatus::Done,
+            seed_policy: SeedPolicy::Standard,
+            bytes_up: 0,
+            bytes_down: 24_508_889,
+            wishlist_id: Some(item.id),
+            created_at: Worker::now() - 120_000,
+            updated_at: Worker::now() - 60_000,
+        };
+        lib.put_download(&dl).unwrap();
+
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        assert!(w.reconcile_orphaned_downloading(), "orphaned Downloading item must be reconciled");
+
+        let reconciled = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(reconciled.status, WishlistStatus::New, "freed from stuck Downloading state");
+        assert_eq!(reconciled.next_try_at, None);
+
+        let detached = lib.get_download(&dl.info_hash).unwrap().unwrap();
+        assert_eq!(detached.status, DownloadStatus::Done, "download history row preserved");
+        assert_eq!(detached.wishlist_id, None, "stale wishlist link detached");
+
+        let miss_key = format!("{MISS_KEY}:t{}:{}", track.id, dl.info_hash);
+        assert!(lib.cache_get(&miss_key).unwrap().is_some(), "dead torrent hash cached as miss");
+
+        // Second pass is a no-op.
+        assert!(!w.reconcile_orphaned_downloading());
+    }
+
+    #[test]
+    fn orphaned_downloading_item_with_real_local_file_is_marked_done() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Clint Eastwood", ArtistCredit::single("Gorillaz", None)))
+            .unwrap();
+        let mut local = nikgob_core::model::Source::new(track.id, SourceKind::LocalFile, "/music/clint.flac", Codec::Flac);
+        local.quality_score = score::CD_LOSSLESS;
+        lib.add_source(&local).unwrap();
+        lib.set_active_source(track.id).unwrap();
+
+        let mut item = WishlistItem::new(WishlistStatus::Downloading, Worker::now() - 60_000);
+        item.track_id = Some(track.id);
+        item.artist = Some("Gorillaz".into());
+        item.title = Some("Clint Eastwood".into());
+        lib.put_wishlist_item(&item).unwrap();
+
+        let dl = Download {
+            info_hash: "deadbeef00000000000000000000000000000000".into(),
+            magnet: None,
+            torrent_file: None,
+            selected_files: vec!["0".into()],
+            status: DownloadStatus::Done,
+            seed_policy: SeedPolicy::Standard,
+            bytes_up: 0,
+            bytes_down: 10_000_000,
+            wishlist_id: Some(item.id),
+            created_at: Worker::now() - 120_000,
+            updated_at: Worker::now() - 60_000,
+        };
+        lib.put_download(&dl).unwrap();
+
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        assert!(w.reconcile_orphaned_downloading());
+
+        let reconciled = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(reconciled.status, WishlistStatus::Done);
+    }
+
+    #[test]
+    fn orphan_detector_protects_active_work_and_grace_window() {
+        let active_dl = Download {
+            info_hash: "aa".into(),
+            magnet: None,
+            torrent_file: None,
+            selected_files: Vec::new(),
+            status: DownloadStatus::Downloading,
+            seed_policy: SeedPolicy::Standard,
+            bytes_up: 0,
+            bytes_down: 0,
+            wishlist_id: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let done_dl = Download { status: DownloadStatus::Done, ..active_dl.clone() };
+        let live = HashSet::from(["aa".to_owned()]);
+
+        assert!(!is_orphaned_downloading(&DownloadingActivity { has_run: true, downloads: &[done_dl.clone()], ..Default::default() }));
+        assert!(!is_orphaned_downloading(&DownloadingActivity { importer_busy: true, downloads: &[done_dl.clone()], ..Default::default() }));
+        assert!(!is_orphaned_downloading(&DownloadingActivity { has_import_job: true, downloads: &[done_dl.clone()], ..Default::default() }));
+        assert!(
+            !is_orphaned_downloading(&DownloadingActivity {
+                live_torrent_hashes: Some(&live),
+                downloads: &[active_dl.clone()],
+                ..Default::default()
+            }),
+            "live torrent in client is not orphaned"
+        );
+        assert!(
+            is_orphaned_downloading(&DownloadingActivity {
+                live_torrent_hashes: Some(&HashSet::new()),
+                downloads: &[active_dl],
+                ..Default::default()
+            }),
+            "download row absent from running torrent client is orphaned"
+        );
+        assert!(
+            !is_orphaned_downloading(&DownloadingActivity { age_ms: ORPHAN_NO_DOWNLOAD_GRACE_MS - 1, ..Default::default() }),
+            "fresh Downloading row with no download row yet stays within grace window"
+        );
+        assert!(
+            is_orphaned_downloading(&DownloadingActivity { age_ms: ORPHAN_NO_DOWNLOAD_GRACE_MS, ..Default::default() }),
+            "stale Downloading row with no download row and no active work is orphaned"
+        );
     }
 }

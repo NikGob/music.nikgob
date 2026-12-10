@@ -206,6 +206,54 @@ pub fn on_lan(ip: IpAddr, subnets: &[Subnet]) -> bool {
     mesh_ip_ok(ip) && subnets.iter().any(|s| s.contains(ip))
 }
 
+/// Whether `ip` is a direct home-LAN address inside one of this device's
+/// physical (non-Tailscale) LAN subnets.
+pub fn is_direct_lan(ip: IpAddr, subnets: &[Subnet]) -> bool {
+    let ip = ip.to_canonical();
+    lan_ip_ok(ip) && subnets.iter().any(|s| !is_tailscale(s.ip) && s.contains(ip))
+}
+
+/// A single snapshot of this device's network interfaces and default route,
+/// deriving LAN addresses, subnets, reachable mesh addresses, and best LAN IP
+/// without repeated OS interface enumeration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetSnapshot {
+    pub lan_addrs: Vec<IpAddr>,
+    pub lan_subnets: Vec<Subnet>,
+    pub mesh_addrs: Vec<IpAddr>,
+    pub lan_ip: Option<IpAddr>,
+}
+
+impl NetSnapshot {
+    /// Derives a snapshot from interface tuples `(name, ip, prefix, usable)`
+    /// and the optional default-route address.
+    pub fn from_ifaces(ifaces: &[(&str, IpAddr, u8, bool)], route: Option<IpAddr>) -> Self {
+        let lan_subnets = subnets_in(ifaces);
+        let list: Vec<(&str, IpAddr, bool)> = ifaces.iter().map(|&(n, ip, _, u)| (n, ip, u)).collect();
+        let lan_addrs = pick_lan(&list, route);
+        let mut mesh_addrs = lan_addrs.clone();
+        for ip in pick_tailscale(&list) {
+            if !mesh_addrs.contains(&ip) {
+                mesh_addrs.push(ip);
+            }
+        }
+        let lan_ip = mesh_addrs
+            .iter()
+            .copied()
+            .find(|ip| ip.is_ipv4() && !is_tailscale(*ip))
+            .or_else(|| mesh_addrs.iter().copied().find(IpAddr::is_ipv4))
+            .or_else(|| mesh_addrs.first().copied());
+        Self { lan_addrs, lan_subnets, mesh_addrs, lan_ip }
+    }
+
+    /// Captures local interfaces and the default route once.
+    pub fn capture() -> Self {
+        let ifaces = local_ifaces();
+        let list: Vec<(&str, IpAddr, u8, bool)> = ifaces.iter().map(|(n, ip, p, u)| (n.as_str(), *ip, *p, *u)).collect();
+        Self::from_ifaces(&list, default_route_ip())
+    }
+}
+
 /// This computer's interface addresses: name, address, prefix length,
 /// usable (up and not point-to-point, except active Tailscale tunnels).
 fn local_ifaces() -> Vec<(String, IpAddr, u8, bool)> {
@@ -534,5 +582,28 @@ mod tests {
         assert!(!on_lan(ip("8.8.8.8"), &[Subnet { ip: ip("8.8.8.1"), prefix: 24 }]), "never a public one");
         assert!(!on_lan(ip("192.168.0.20"), &[]), "no card: nothing");
         assert!(Subnet { ip: ip("10.1.2.3"), prefix: 32 }.contains(ip("10.1.2.3")) && !Subnet { ip: ip("10.1.2.3"), prefix: 32 }.contains(ip("10.1.2.4")));
+        assert!(is_direct_lan(ip("192.168.0.20"), &subnets));
+        assert!(!is_direct_lan(ip("100.116.205.23"), &subnets), "Tailscale is not direct LAN");
+    }
+
+    #[test]
+    fn net_snapshot_derives_all_views_from_one_iface_list() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let ifaces = [
+            ("Wi-Fi", ip("192.168.0.157"), 24, true),
+            ("Ethernet", ip("10.0.0.7"), 24, true),
+            ("Tailscale", ip("100.101.1.2"), 32, true),
+            ("vEthernet (WSL)", ip("172.28.80.1"), 20, true),
+        ];
+        let snap = NetSnapshot::from_ifaces(&ifaces, Some(ip("192.168.0.157")));
+        assert_eq!(snap.lan_addrs, [ip("192.168.0.157"), ip("10.0.0.7")]);
+        assert_eq!(snap.mesh_addrs, [ip("192.168.0.157"), ip("10.0.0.7"), ip("100.101.1.2")]);
+        assert_eq!(snap.lan_ip, Some(ip("192.168.0.157")));
+        assert_eq!(snap.lan_subnets.len(), 3);
+
+        let ts_only = NetSnapshot::from_ifaces(&[("Tailscale", ip("100.101.1.2"), 32, true)], None);
+        assert!(ts_only.lan_addrs.is_empty());
+        assert_eq!(ts_only.mesh_addrs, [ip("100.101.1.2")]);
+        assert_eq!(ts_only.lan_ip, Some(ip("100.101.1.2")));
     }
 }

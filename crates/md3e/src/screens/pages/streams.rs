@@ -738,6 +738,7 @@ pub enum StreamPlaylistAct {
     Radio,
     Next,
     Queue,
+    Share,
     Playlist,
     Follow,
     Library,
@@ -760,6 +761,7 @@ pub fn stream_playlist_rows(on_page: bool, followed: bool) -> Vec<widgets::Row<S
         rows.push(Row::Item(A::Radio, MenuItem::new(s.playlist_radio).icon(Icon::Radio)));
         rows.push(Row::Item(A::Next, MenuItem::new(m.play_next).icon(Icon::QueueMusic)));
         rows.push(Row::Item(A::Queue, MenuItem::new(m.to_queue).icon(Icon::QueueMusic)));
+        rows.push(Row::Item(A::Share, MenuItem::new(m.share).icon(Icon::Share)));
         rows.push(Row::Divider);
         rows.push(Row::Item(A::Playlist, MenuItem::new(s.to_playlist).icon(Icon::PlaylistAdd)));
     } else {
@@ -768,6 +770,7 @@ pub fn stream_playlist_rows(on_page: bool, followed: bool) -> Vec<widgets::Row<S
         rows.push(Row::Item(A::Radio, MenuItem::new(s.playlist_radio).icon(Icon::Radio)));
         rows.push(Row::Item(A::Next, MenuItem::new(m.play_next).icon(Icon::QueueMusic)));
         rows.push(Row::Item(A::Queue, MenuItem::new(m.to_queue).icon(Icon::QueueMusic)));
+        rows.push(Row::Item(A::Share, MenuItem::new(m.share).icon(Icon::Share)));
         rows.push(Row::Divider);
         rows.push(if followed {
             Row::Item(A::Library, MenuItem::new(s.open_in_library).icon(Icon::LibraryMusic))
@@ -813,6 +816,7 @@ pub fn playlist_card(ui: &mut Ui, p: &StreamPlaylistCard, width: f32, row: &str,
         Some(StreamPlaylistAct::Library) => nav = p.playlist.map(Route::Playlist),
         Some(StreamPlaylistAct::Next) => out.push(Command::PlayStreamPlaylistNext(p.remote.clone())),
         Some(StreamPlaylistAct::Queue) => out.push(Command::EnqueueStreamPlaylist(p.remote.clone())),
+        Some(StreamPlaylistAct::Share) => out.push(Command::Share(ShareTarget::StreamPlaylist(p.remote.clone()))),
         Some(StreamPlaylistAct::Playlist) | None => {}
     }
     if o.play_clicked {
@@ -1073,6 +1077,7 @@ fn playlist_page(
     match menu.attach(&r[3]).and_then(|i| acts.get(i).copied()) {
         Some(StreamPlaylistAct::Next) => out.push(Command::PlayStreamNext(remotes.clone())),
         Some(StreamPlaylistAct::Queue) => out.push(Command::EnqueueStream(remotes.clone())),
+        Some(StreamPlaylistAct::Share) => out.push(Command::Share(ShareTarget::StreamPlaylist(id.clone()))),
         Some(StreamPlaylistAct::Playlist) => pages.add_stream_to_playlist(remotes.clone(), Some(r[3].rect)),
         Some(StreamPlaylistAct::Radio) => out.push(Command::StartRadio { seed: nikgob_view::RadioSeed::StreamPlaylist(id.clone()) }),
         _ => {}
@@ -1293,9 +1298,9 @@ mod menu_tests {
     #[test]
     fn a_service_playlist_offers_its_actions_by_right_click_and_by_more() {
         use StreamPlaylistAct as A;
-        assert_eq!(row_acts(&stream_playlist_rows(false, false)), [A::Play, A::Shuffle, A::Radio, A::Next, A::Queue, A::Follow]);
-        assert_eq!(row_acts(&stream_playlist_rows(false, true)), [A::Play, A::Shuffle, A::Radio, A::Next, A::Queue, A::Library]);
-        assert_eq!(row_acts(&stream_playlist_rows(true, true)), [A::Radio, A::Next, A::Queue, A::Playlist]);
-        assert_eq!(labels(&stream_playlist_rows(true, false)), ["Радио по плейлисту", "Сыграть следующим", "В очередь", "В плейлист…"]);
+        assert_eq!(row_acts(&stream_playlist_rows(false, false)), [A::Play, A::Shuffle, A::Radio, A::Next, A::Queue, A::Share, A::Follow]);
+        assert_eq!(row_acts(&stream_playlist_rows(false, true)), [A::Play, A::Shuffle, A::Radio, A::Next, A::Queue, A::Share, A::Library]);
+        assert_eq!(row_acts(&stream_playlist_rows(true, true)), [A::Radio, A::Next, A::Queue, A::Share, A::Playlist]);
+        assert_eq!(labels(&stream_playlist_rows(true, false)), ["Радио по плейлисту", "Сыграть следующим", "В очередь", "Поделиться", "В плейлист…"]);
     }
 }

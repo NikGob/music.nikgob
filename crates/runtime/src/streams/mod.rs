@@ -251,6 +251,55 @@ pub(crate) enum Msg {
     },
 }
 
+impl Msg {
+    pub(crate) fn turn_name(&self) -> &'static str {
+        match self {
+            Self::LoginDone(..) => "login",
+            Self::WebLoginDone(..) => "web login",
+            Self::Searched { .. } => "search",
+            Self::SearchRetry { .. } => "search retry",
+            Self::Loaded { .. } => "page loaded",
+            Self::Resolved { .. } => "resolved",
+            Self::IsrcFilled(..) => "isrc filled",
+            Self::SearchSettle { .. } => "search settle",
+            Self::ResolveRetry(..) => "resolve retry",
+            Self::LikesPulled(..) => "likes pulled",
+            Self::LikesHead(..) => "likes head",
+            Self::LikesConverted { .. } => "likes converted",
+            Self::ClipSong { .. } => "clip song",
+            Self::QueueClipSong { .. } => "queue clip song",
+            Self::QueueClipWait(..) => "queue clip wait",
+            Self::Preferred(..) => "preferred",
+            Self::PreferWait(..) => "prefer wait",
+            Self::PreferAhead(..) => "prefer ahead",
+            Self::LikeFlush(..) => "like flush",
+            Self::LikesPushed { .. } => "likes pushed",
+            Self::Wish(w) => match w {
+                wishlist::WishMsg::Searched { .. } => "wish searched",
+                wishlist::WishMsg::Fetched { .. } => "wish fetched",
+                wishlist::WishMsg::Inspected { .. } => "wish inspected",
+                wishlist::WishMsg::Saved { .. } => "wish saved",
+                wishlist::WishMsg::RunStopped { .. } => "wish run stopped",
+                wishlist::WishMsg::AlbumCame { .. } => "wish album came",
+                wishlist::WishMsg::AlbumRestored { .. } => "wish album restored",
+            },
+            Self::Shared { .. } => "shared",
+            Self::Cold(..) => "cold import",
+            Self::Sync(..) => "playlist sync",
+            Self::Disco(..) => "discography",
+            Self::Tracklist(..) => "tracklist",
+            Self::SongsFound { .. } => "songs found",
+            Self::ReplaceResolved { .. } => "replace resolved",
+            Self::Analysed(..) => "stream analysed",
+            Self::AnalysisWake => "stream analysis wake",
+            Self::FreePreview { .. } => "free preview",
+            Self::PauseLifted(..) => "pause lifted",
+            Self::CacheKnown { .. } => "cache known",
+            Self::Completed { .. } => "track completed",
+        }
+    }
+}
+
 /// The worker's streaming state.
 pub(crate) struct Streams {
     pub(crate) rt: tokio::runtime::Runtime,
@@ -309,9 +358,11 @@ pub(crate) struct Streams {
     share_seq: u64,
     /// The «Ищу ссылку…» toast of the share that runs, replaced by its end.
     share_toast: Option<u64>,
+    /// The «Открываю ссылку…» toast of an in-flight link open, dropped as soon as it finishes.
+    pub(crate) open_link_toast: Option<u64>,
     clipboard_id: u64,
     pub(crate) open_route_seq: u64,
-    share_clients: Option<share::Clients>,
+    pub(crate) share_clients: Option<share::Clients>,
     cold: cold::ColdState,
     sync: sync::SyncState,
     disco: discography::DiscoState,
@@ -322,6 +373,10 @@ pub(crate) struct Streams {
     completing: complete::Completing,
     /// The queue waiting out a service's pause (see [`held`]).
     pub(crate) held: held::Held,
+    /// True while a background `cache_size()` directory scan is in flight.
+    cache_scanning: bool,
+    /// Another cache-size refresh was requested while a scan was already running.
+    cache_rescan: bool,
 }
 
 impl Streams {
@@ -367,6 +422,7 @@ impl Streams {
             wish: wishlist::WishState::default(),
             share_seq: 0,
             share_toast: None,
+            open_link_toast: None,
             clipboard_id: 0,
             open_route_seq: 0,
             share_clients: None,
@@ -377,6 +433,8 @@ impl Streams {
             analysis: analysis::StreamAnalysis::default(),
             completing: complete::Completing::default(),
             held: held::Held::default(),
+            cache_scanning: false,
+            cache_rescan: false,
         }
     }
 
@@ -554,10 +612,31 @@ impl Worker {
     }
 
     pub(crate) fn publish_stream_cache(&mut self) {
-        let bytes: u64 = self.streams.iter().map(|s| s.cache_size()).sum();
-        if self.state.read().stream_cache_bytes != bytes {
-            self.publish(|s| s.stream_cache_bytes = bytes);
+        if self.streams.is_empty() {
+            if self.state.read().stream_cache_bytes != 0 {
+                self.publish(|s| s.stream_cache_bytes = 0);
+            }
+            return;
         }
+        if self.streaming.cache_scanning {
+            self.streaming.cache_rescan = true;
+            return;
+        }
+        self.streaming.cache_scanning = true;
+        let streams = self.streams.clone();
+        let later = self.later_tx.clone();
+        self.streaming.rt.spawn_blocking(move || {
+            let bytes: u64 = streams.iter().map(|s| s.cache_size()).sum();
+            let _ = later.send(crate::Later::new("stream cache size", move |w| {
+                w.streaming.cache_scanning = false;
+                if w.state.read().stream_cache_bytes != bytes {
+                    w.publish(|s| s.stream_cache_bytes = bytes);
+                }
+                if std::mem::take(&mut w.streaming.cache_rescan) {
+                    w.publish_stream_cache();
+                }
+            }));
+        });
     }
 
     /// Start-up: accounts, the first check of likes (each service as soon
@@ -619,7 +698,7 @@ impl Worker {
             self.turn.lap("stream cache");
             self.wish_tick();
             self.turn.lap("wishes");
-            if !quiet {
+            if !idle && !quiet {
                 self.upgrade_tick();
                 self.turn.lap("upgrades");
             }

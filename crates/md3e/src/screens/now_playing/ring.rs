@@ -3,8 +3,9 @@
 //! settings' live sample of it.
 
 use std::f32::consts::TAU;
+use std::sync::OnceLock;
 
-use egui::{Pos2, Rect, Stroke, Ui, vec2};
+use egui::{Color32, Mesh, Pos2, Rect, Shape, Stroke, Ui, pos2, vec2};
 use nikgob_view::{CoverShape, RingStyle};
 
 use crate::{
@@ -17,6 +18,56 @@ use super::shapes::{BINS, Outline, material, random_pool};
 
 /// Room the ring takes around the cover on each side.
 pub(super) const RING_PAD: f32 = 28.0;
+
+/// The cover side the ring's gaps and dots are drawn for at scale 1.
+pub(super) const RING_BASE: f32 = 544.0;
+/// The most the ring's gaps and dots grow around a big cover.
+pub(super) const RING_SCALE_MAX: f32 = 1.45;
+/// The dots' gap off the outline once the ring is fully in (scale 1).
+pub(super) const RING_REACH_GAP: f32 = 14.0;
+/// How far a dot jumps out on a spectrum spike and on a kick (scale 1).
+pub(super) const RING_REACH_LEVEL: f32 = 16.0;
+pub(super) const RING_REACH_KICK: f32 = 8.0;
+/// A dot's radius at rest and what a spike and a kick add to it (it goes
+/// with the square root of the scale).
+pub(super) const RING_REACH_DOT: f32 = 2.0;
+pub(super) const RING_REACH_DOT_LEVEL: f32 = 2.0;
+pub(super) const RING_REACH_DOT_KICK: f32 = 0.8;
+/// The bars' gap off the outline once the ring is fully in (scale 1) and
+/// their widest stroke.
+pub(super) const RING_REACH_BAR_GAP: f32 = 8.0;
+pub(super) const RING_REACH_BAR_W: f32 = 7.0;
+/// The bars' room around the cover as a share of its side, and its most.
+pub(super) const BARS_ROOM: f32 = 0.175;
+pub(super) const BARS_ROOM_MAX: f32 = 116.0;
+
+/// The ring's scale around a cover of side `cover`.
+pub(super) fn ring_scale(cover: f32) -> f32 {
+    (cover / RING_BASE).clamp(1.0, RING_SCALE_MAX)
+}
+
+/// How far the dotted rings («Круг», «Контур») reach past the circle the
+/// cover's outline fits in, at scale `sc`: (at rest, at a beat's peak with
+/// a full spike on top). «Контур» jumps less than «Круг», so this is the
+/// most of both.
+pub(super) fn dots_reach(sc: f32) -> (f32, f32) {
+    let kd = sc.sqrt();
+    let rest = RING_REACH_GAP * sc + RING_REACH_DOT * kd;
+    let peak = (RING_REACH_GAP + RING_REACH_LEVEL + RING_REACH_KICK) * sc
+        + (RING_REACH_DOT + RING_REACH_DOT_LEVEL + RING_REACH_DOT_KICK) * kd;
+    (rest, peak)
+}
+
+/// The bars' room around a cover of side `cover` at scale `sc`: the
+/// longest bar ends there.
+pub(super) fn bars_room(cover: f32, sc: f32) -> f32 {
+    (cover * BARS_ROOM).clamp(RING_PAD * sc, BARS_ROOM_MAX)
+}
+
+/// How far the resting bars (round dots) reach past the outline's circle.
+pub(super) fn bars_rest(sc: f32) -> f32 {
+    RING_REACH_BAR_GAP * sc + RING_REACH_BAR_W
+}
 
 /// The spectrum level for direction `theta`: low bands at the top, high at
 /// the bottom, mirrored left and right.
@@ -57,6 +108,51 @@ pub(super) struct RingInput<'a> {
     pub(super) key: egui::Id,
 }
 
+const DOT_SIDES: usize = 16;
+
+fn dot_unit_circle() -> &'static [(f32, f32); DOT_SIDES] {
+    static UNIT: OnceLock<[(f32, f32); DOT_SIDES]> = OnceLock::new();
+    UNIT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let a = i as f32 * TAU / DOT_SIDES as f32;
+            (a.cos(), a.sin())
+        })
+    })
+}
+
+/// Appends an anti-aliased disc (solid core + 1 physical pixel transparent fringe)
+/// to a single batched [`Mesh`].
+fn push_aa_dot(mesh: &mut Mesh, center: Pos2, radius: f32, color: Color32, half_feather: f32) {
+    if color.a() == 0 || radius <= 0.0 {
+        return;
+    }
+    let unit = dot_unit_circle();
+    let base = mesh.vertices.len() as u32;
+    let r_in = (radius - half_feather).max(0.0);
+    let r_out = radius + half_feather;
+    let inner_color = if radius < half_feather && half_feather > 0.0 {
+        color.gamma_multiply((radius / half_feather).clamp(0.0, 1.0))
+    } else {
+        color
+    };
+    mesh.colored_vertex(center, inner_color);
+    for &(ux, uy) in unit {
+        mesh.colored_vertex(pos2(center.x + ux * r_in, center.y + uy * r_in), inner_color);
+    }
+    for &(ux, uy) in unit {
+        mesh.colored_vertex(pos2(center.x + ux * r_out, center.y + uy * r_out), Color32::TRANSPARENT);
+    }
+    let sides = DOT_SIDES as u32;
+    let inner_start = base + 1;
+    let outer_start = inner_start + sides;
+    for i in 0..sides {
+        let j = (i + 1) % sides;
+        mesh.add_triangle(base, inner_start + i, inner_start + j);
+        mesh.add_triangle(inner_start + i, inner_start + j, outer_start + j);
+        mesh.add_triangle(inner_start + i, outer_start + j, outer_start + i);
+    }
+}
+
 /// The ring around the cover: dots on a circle (around the square, its
 /// rounded offset), as many dots riding the outline at a fixed gap, or
 /// rounded bars growing out of it. Dots and bars jump out on each beat
@@ -73,45 +169,66 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
     let sc = input.scale;
     // Dots shrink less than the gaps, so a sample stays legible.
     let kd = sc.sqrt();
+    let half_feather = 0.5 / crate::screens::stage::ppp(ui.ctx()).max(0.01);
     match input.style {
         RingStyle::Circle => {
             // A circle around a shape; around the square (and every outline
             // on the way between them) the outline's own offset, so no
             // corner covers a dot and the path morphs with the cover. The
             // dots sit evenly along it and keep the circle's speed.
-            let gap = (10.0 + 4.0 * input.shown) * sc;
+            let gap = (RING_REACH_GAP - 4.0 * (1.0 - input.shown)) * sc;
             let circle = outline.rect.width() * 0.5 + gap;
-            let path = circle_path(&outline.radii(), circle, gap);
-            let pts: Vec<Pos2> = (0..BINS).map(|i| center + dir(i as f32 * TAU / BINS as f32) * path[i]).collect();
-            let mut acc = Vec::with_capacity(BINS + 1);
-            let mut total = 0.0;
-            acc.push(0.0);
-            for i in 0..BINS {
-                total += pts[i].distance(pts[(i + 1) % BINS]);
-                acc.push(total);
-            }
             let n = ((72.0 * kd).round() as usize).max(24);
-            let spacing = total / n as f32;
-            let u = dot_phase(ui.ctx(), input.key, input.angle, circle / spacing.max(1e-3));
-            let mut bin = 0;
-            for k in 0..n {
-                let along = k as f32 + u;
-                let d = (along * spacing) % total;
-                while bin + 1 < BINS && acc[bin + 1] < d {
-                    bin += 1;
+            let mut mesh = Mesh::default();
+            mesh.reserve_vertices(n * (1 + 2 * DOT_SIDES));
+            mesh.reserve_triangles(n * 3 * DOT_SIDES);
+            if outline.is_steady_shape() {
+                let u = dot_phase(ui.ctx(), input.key, input.angle, n as f32 / TAU);
+                let step = TAU / n as f32;
+                for k in 0..n {
+                    let theta = (k as f32 + u) * step;
+                    let d = dir(theta);
+                    let level = band_at(input.transients, theta);
+                    let r = circle + (level * RING_REACH_LEVEL + kick * RING_REACH_KICK) * sc;
+                    let dot = (RING_REACH_DOT + level * RING_REACH_DOT_LEVEL + kick * RING_REACH_DOT_KICK) * kd;
+                    let alpha = input.alpha * (0.45 + 0.55 * level.max(kick * 0.6));
+                    push_aa_dot(&mut mesh, center + d * r, dot, s.primary.gamma_multiply(alpha), half_feather);
                 }
-                while bin > 0 && acc[bin] > d {
-                    bin -= 1;
+            } else {
+                let path = circle_path(&outline.radii(), circle, gap);
+                let pts: Vec<Pos2> = (0..BINS).map(|i| center + dir(i as f32 * TAU / BINS as f32) * path[i]).collect();
+                let mut acc = Vec::with_capacity(BINS + 1);
+                let mut total = 0.0;
+                acc.push(0.0);
+                for i in 0..BINS {
+                    total += pts[i].distance(pts[(i + 1) % BINS]);
+                    acc.push(total);
                 }
-                let seg = (acc[bin + 1] - acc[bin]).max(1e-3);
-                let f = ((d - acc[bin]) / seg).clamp(0.0, 1.0);
-                let (a, b) = (pts[bin], pts[(bin + 1) % BINS]);
-                let theta = (bin as f32 + f) * TAU / BINS as f32;
-                let level = band_at(input.transients, theta);
-                let out = dir(theta) * (level * 16.0 + kick * 8.0) * sc;
-                let dot = (2.0 + level * 2.0 + kick * 0.8) * kd;
-                let alpha = input.alpha * (0.45 + 0.55 * level.max(kick * 0.6));
-                painter.circle_filled(a + (b - a) * f + out, dot, s.primary.gamma_multiply(alpha));
+                let spacing = total / n as f32;
+                let u = dot_phase(ui.ctx(), input.key, input.angle, circle / spacing.max(1e-3));
+                let mut bin = 0;
+                for k in 0..n {
+                    let along = k as f32 + u;
+                    let d = (along * spacing) % total;
+                    while bin + 1 < BINS && acc[bin + 1] < d {
+                        bin += 1;
+                    }
+                    while bin > 0 && acc[bin] > d {
+                        bin -= 1;
+                    }
+                    let seg = (acc[bin + 1] - acc[bin]).max(1e-3);
+                    let f = ((d - acc[bin]) / seg).clamp(0.0, 1.0);
+                    let (a, b) = (pts[bin], pts[(bin + 1) % BINS]);
+                    let theta = (bin as f32 + f) * TAU / BINS as f32;
+                    let level = band_at(input.transients, theta);
+                    let out = dir(theta) * (level * RING_REACH_LEVEL + kick * RING_REACH_KICK) * sc;
+                    let dot = (RING_REACH_DOT + level * RING_REACH_DOT_LEVEL + kick * RING_REACH_DOT_KICK) * kd;
+                    let alpha = input.alpha * (0.45 + 0.55 * level.max(kick * 0.6));
+                    push_aa_dot(&mut mesh, a + (b - a) * f + out, dot, s.primary.gamma_multiply(alpha), half_feather);
+                }
+            }
+            if !mesh.is_empty() {
+                painter.add(Shape::mesh(mesh));
             }
         }
         RingStyle::Contour => {
@@ -119,7 +236,7 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
             // its length (not by angle: a square's corners would thin out),
             // sliding along it as the ring turns.
             let radii = outline.radii();
-            let gap = (10.0 + 4.0 * input.shown) * sc;
+            let gap = (RING_REACH_GAP - 4.0 * (1.0 - input.shown)) * sc;
             let pts: Vec<Pos2> = (0..BINS)
                 .map(|i| center + dir(i as f32 * TAU / BINS as f32) * (radii[i] + gap))
                 .collect();
@@ -135,6 +252,9 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
             // popped dots in and out.
             let spacing = 11.0 * kd;
             let n = ((TAU * (input.base * 0.5 + 14.0 * sc) / spacing).round() as usize).max(12);
+            let mut mesh = Mesh::default();
+            mesh.reserve_vertices(n * (1 + 2 * DOT_SIDES));
+            mesh.reserve_triangles(n * 3 * DOT_SIDES);
             let phase = (input.angle / TAU).rem_euclid(1.0) * total;
             let mut bin = 0;
             for k in 0..n {
@@ -151,10 +271,14 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
                 let p = a + (b - a) * f;
                 let theta = (bin as f32 + f) * TAU / BINS as f32;
                 let level = band_at(input.transients, theta);
+                // Within «Круг»'s reach ([`dots_reach`]).
                 let out = dir(theta) * (level * 14.0 + kick * 7.0) * sc;
                 let dot = (2.0 + level * 1.8 + kick * 0.8) * kd;
                 let alpha = input.alpha * (0.5 + 0.5 * level.max(kick * 0.6));
-                painter.circle_filled(p + out, dot, s.primary.gamma_multiply(alpha));
+                push_aa_dot(&mut mesh, p + out, dot, s.primary.gamma_multiply(alpha), half_feather);
+            }
+            if !mesh.is_empty() {
+                painter.add(Shape::mesh(mesh));
             }
         }
         RingStyle::Bars => {
@@ -165,12 +289,13 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
             // the cover.
             let radii = outline.radii();
             let n = BAR_COUNT;
-            let gap = (6.0 + 2.0 * input.shown) * sc;
+            let gap = (RING_REACH_BAR_GAP - 2.0 * (1.0 - input.shown)) * sc;
             let r_mid = outline.rect.width() * 0.5 + gap;
-            let width = (TAU * r_mid / n as f32 - 3.0).clamp(2.5, 7.0);
+            let width = (TAU * r_mid / n as f32 - 3.0).clamp(2.5, RING_REACH_BAR_W);
             let room = (input.room - gap - width).max(4.0);
             let color = s.primary.gamma_multiply(input.alpha);
             let stroke = Stroke::new(width, color);
+            let mut shapes = Vec::with_capacity(n * 3);
             for i in 0..n {
                 let theta = i as f32 / n as f32 * TAU;
                 let bin = (i * BINS / n) % BINS;
@@ -179,11 +304,12 @@ pub(super) fn ring(ui: &Ui, outline: &Outline, input: &RingInput<'_>) {
                 let a = center + d * (radii[bin] + gap + width * 0.5);
                 let b = a + d * value * room;
                 if value * room > 0.5 {
-                    painter.line_segment([a, b], stroke);
-                    painter.circle_filled(b, width * 0.5, color);
+                    shapes.push(Shape::line_segment([a, b], stroke));
+                    shapes.push(Shape::circle_filled(b, width * 0.5, color));
                 }
-                painter.circle_filled(a, width * 0.5, color);
+                shapes.push(Shape::circle_filled(a, width * 0.5, color));
             }
+            painter.extend(shapes);
         }
     }
 }
@@ -205,11 +331,13 @@ pub(super) fn circle_path(radii: &[f32], circle: f32, gap: f32) -> Vec<f32> {
 /// longer path too, and a path that changes length never makes them jump.
 pub(super) fn dot_phase(ctx: &egui::Context, key: egui::Id, angle: f32, per_radian: f32) -> f32 {
     use std::f32::consts::PI;
-    let (last, u): (f32, f32) = ctx.data(|d| d.get_temp(key)).unwrap_or((angle, 0.0));
-    let step = (angle - last + PI).rem_euclid(TAU) - PI;
-    let u = (u + step * per_radian).rem_euclid(1.0);
-    ctx.data_mut(|d| d.insert_temp(key, (angle, u)));
-    u
+    ctx.data_mut(|d| {
+        let (last, u) = d.get_temp_mut_or_insert_with(key, || (angle, 0.0_f32));
+        let step = (angle - *last + PI).rem_euclid(TAU) - PI;
+        *u = (*u + step * per_radian).rem_euclid(1.0);
+        *last = angle;
+        *u
+    })
 }
 
 /// An angle that turns one revolution per `period` seconds (faster with
@@ -222,13 +350,16 @@ pub(crate) fn turn(ui: &Ui, id: egui::Id, playing: bool, bass: f32, period: f32,
     // Not the cover morph: that one takes its time, and the ring would
     // keep turning through it after a pause.
     let go = anim::fraction(ctx, id.with("go"), if playing { 1.0 } else { 0.0 }, Theme::get(ctx).motion.fast_effects);
-    let (angle, last): (f32, f64) = ctx.data(|d| d.get_temp(id)).unwrap_or((0.0, now));
-    let dt = (now - last).clamp(0.0, 0.1) as f32;
     let speed = if period > 0.0 { TAU / period * (1.0 + bass * 0.8) } else { 0.0 };
     let sign = if ccw { -1.0 } else { 1.0 };
-    let angle = (angle + sign * dt * speed * go.clamp(0.0, 1.0)).rem_euclid(TAU);
-    ctx.data_mut(|d| d.insert_temp(id, (angle, now)));
-    angle
+    let go = go.clamp(0.0, 1.0);
+    ctx.data_mut(|d| {
+        let (angle, last) = d.get_temp_mut_or_insert_with(id, || (0.0_f32, now));
+        let dt = (now - *last).clamp(0.0, 0.1) as f32;
+        *angle = (*angle + sign * dt * speed * go).rem_euclid(TAU);
+        *last = now;
+        *angle
+    })
 }
 
 /// Beat follower over the analyzer's smoothed levels. Those sit high for
@@ -249,29 +380,31 @@ struct Pulse {
 pub(super) fn pulse(ui: &Ui, id: egui::Id, bass: f32, bands: &[f32], live: bool) -> (f32, Vec<f32>) {
     let ctx = ui.ctx();
     let now = anim::now(ctx);
-    let mut p: Pulse = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-    let dt = if p.last == 0.0 { 1.0 / 60.0 } else { (now - p.last).clamp(0.0, 0.1) as f32 };
-    p.last = now;
-    let ease = |tau: f32| 1.0 - (-dt / tau).exp();
+    ctx.data_mut(|d| {
+        let p = d.get_temp_mut_or_default::<Pulse>(id);
+        let dt = if p.last == 0.0 { 1.0 / 60.0 } else { (now - p.last).clamp(0.0, 0.1) as f32 };
+        p.last = now;
+        let ease = |tau: f32| 1.0 - (-dt / tau).exp();
 
-    let bass = if live { bass } else { 0.0 };
-    p.bass_avg += (bass - p.bass_avg) * ease(0.6);
-    let hit = ((bass - p.bass_avg - 0.03) * 5.0).clamp(0.0, 1.0);
-    p.kick = hit.max(p.kick * (-dt / 0.15).exp());
+        let bass = if live { bass } else { 0.0 };
+        p.bass_avg += (bass - p.bass_avg) * ease(0.6);
+        let hit = ((bass - p.bass_avg - 0.03) * 5.0).clamp(0.0, 1.0);
+        p.kick = hit.max(p.kick * (-dt / 0.15).exp());
 
-    if live && p.band_avg.len() != bands.len() {
-        p.band_avg = bands.to_vec();
-        p.bands = vec![0.0; bands.len()];
-    }
-    for (i, (avg, out)) in p.band_avg.iter_mut().zip(&mut p.bands).enumerate() {
-        let b = if live { bands.get(i).copied().unwrap_or(0.0) } else { 0.0 };
-        *avg += (b - *avg) * ease(0.45);
-        let target = ((b - *avg) * 4.0 + b * 0.2).clamp(0.0, 1.0);
-        *out = target.max(*out * (-dt / 0.12).exp());
-    }
-    let out = (p.kick, p.bands.clone());
-    ctx.data_mut(|d| d.insert_temp(id, p));
-    out
+        if live && p.band_avg.len() != bands.len() {
+            p.band_avg.clear();
+            p.band_avg.extend_from_slice(bands);
+            p.bands.clear();
+            p.bands.resize(bands.len(), 0.0);
+        }
+        for (i, (avg, out)) in p.band_avg.iter_mut().zip(&mut p.bands).enumerate() {
+            let b = if live { bands.get(i).copied().unwrap_or(0.0) } else { 0.0 };
+            *avg += (b - *avg) * ease(0.45);
+            let target = ((b - *avg) * 4.0 + b * 0.2).clamp(0.0, 1.0);
+            *out = target.max(*out * (-dt / 0.12).exp());
+        }
+        (p.kick, p.bands.clone())
+    })
 }
 
 /// Bars around the cover in [`RingStyle::Bars`].
@@ -298,29 +431,30 @@ pub(super) fn cava(ui: &Ui, stage: &Stage, bands: &[f32], active: bool) -> Vec<f
     let ctx = ui.ctx();
     let id = stage.id("np-cava");
     let now = anim::now(ctx);
-    let mut c: Cava = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-    let dt = if c.last == 0.0 { 1.0 / 60.0 } else { (now - c.last).clamp(0.0, 0.1) as f32 };
-    c.last = now;
-    let ease = |tau: f32| 1.0 - (-dt / tau).exp();
-    if c.shown.len() != BAR_COUNT {
-        c.shown = vec![0.0; BAR_COUNT];
-        c.fall = vec![0.0; BAR_COUNT];
-    }
-    let target = cava_targets(&mut c, bands, active, ease(2.5), ease(1.5));
-    for ((shown, fall), t) in c.shown.iter_mut().zip(&mut c.fall).zip(target) {
-        if t >= *shown {
-            *shown = t;
-            *fall = 0.0;
-        } else {
-            *fall += GRAVITY * dt;
-            *shown = (*shown - *fall * dt).max(t);
+    let out = ctx.data_mut(|d| {
+        let c = d.get_temp_mut_or_default::<Cava>(id);
+        let dt = if c.last == 0.0 { 1.0 / 60.0 } else { (now - c.last).clamp(0.0, 0.1) as f32 };
+        c.last = now;
+        let ease = |tau: f32| 1.0 - (-dt / tau).exp();
+        if c.shown.len() != BAR_COUNT {
+            c.shown = vec![0.0; BAR_COUNT];
+            c.fall = vec![0.0; BAR_COUNT];
         }
-    }
-    let out = c.shown.clone();
+        let target = cava_targets_array(c, bands, active, ease(2.5), ease(1.5));
+        for ((shown, fall), t) in c.shown.iter_mut().zip(&mut c.fall).zip(target) {
+            if t >= *shown {
+                *shown = t;
+                *fall = 0.0;
+            } else {
+                *fall += GRAVITY * dt;
+                *shown = (*shown - *fall * dt).max(t);
+            }
+        }
+        c.shown.clone()
+    });
     if out.iter().any(|v| *v > 0.011) {
         stage.repaint(ctx);
     }
-    ctx.data_mut(|d| d.insert_temp(id, c));
     out
 }
 
@@ -329,30 +463,30 @@ pub(super) fn cava(ui: &Ui, stage: &Stage, bands: &[f32], active: bool) -> Vec<f
 /// loudest band of its span, auto-scaled and smoothed. `peak_k` /
 /// `floor_k` are this frame's easing fractions for the sensitivity
 /// envelopes.
-pub(super) fn cava_targets(c: &mut Cava, bands: &[f32], active: bool, peak_k: f32, floor_k: f32) -> Vec<f32> {
+fn cava_targets_array(c: &mut Cava, bands: &[f32], active: bool, peak_k: f32, floor_k: f32) -> [f32; BAR_COUNT] {
     const HALF: usize = BAR_COUNT / 2;
-    let raw: Vec<f32> = (0..BAR_COUNT)
-        .map(|i| {
-            if !active || bands.is_empty() {
-                return 0.0;
-            }
+    let mut raw = [0.0f32; BAR_COUNT];
+    if active && !bands.is_empty() {
+        let last = (bands.len() - 1) as f32;
+        for (i, slot) in raw.iter_mut().enumerate() {
             let k = if i <= HALF { i } else { BAR_COUNT - i } as f32;
-            let last = (bands.len() - 1) as f32;
             let from = ((k - 0.5).max(0.0) / HALF as f32 * last).round() as usize;
             let to = ((k + 0.5).min(HALF as f32) / HALF as f32 * last).round() as usize;
-            bands[from..=to.max(from)].iter().copied().fold(0.0, f32::max)
-        })
-        .collect();
+            *slot = bands[from..=to.max(from)].iter().copied().fold(0.0, f32::max);
+        }
+    }
     let max = raw.iter().copied().fold(0.0, f32::max);
     let mean = raw.iter().sum::<f32>() / BAR_COUNT as f32;
     c.peak = if max > c.peak { max } else { c.peak + (max - c.peak) * peak_k };
     c.floor += (mean - c.floor) * floor_k;
     let lo = c.floor * 0.9;
     let span = (c.peak - lo).max(0.12);
-    let mut target: Vec<f32> = raw
-        .iter()
-        .map(|&v| if max < 0.05 { 0.0 } else { ((v - lo) / span).clamp(0.0, 1.0).powf(1.3) })
-        .collect();
+    let mut target = [0.0f32; BAR_COUNT];
+    if max >= 0.05 {
+        for (slot, &v) in target.iter_mut().zip(&raw) {
+            *slot = ((v - lo) / span).clamp(0.0, 1.0).powf(1.3);
+        }
+    }
     // Monstercat: a bar lifts its neighbours, less the further they are.
     for i in 0..BAR_COUNT {
         let v = target[i];
@@ -374,6 +508,11 @@ pub(super) fn cava_targets(c: &mut Cava, bands: &[f32], active: bool, peak_k: f3
         }
     }
     target
+}
+
+#[cfg(test)]
+pub(super) fn cava_targets(c: &mut Cava, bands: &[f32], active: bool, peak_k: f32, floor_k: f32) -> Vec<f32> {
+    cava_targets_array(c, bands, active, peak_k, floor_k).to_vec()
 }
 
 /// The ring is there (`ring`, «Кольцо») only around a shaped cover: the

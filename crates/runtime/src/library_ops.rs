@@ -36,7 +36,7 @@ impl Worker {
             .map(|r| r.tracks)
             .unwrap_or_default()
             .into_iter()
-            .filter(|t| t.has_local || !only_local)
+            .filter(|t| t.is_downloaded() || !only_local)
             .collect();
         let q = q.to_owned();
         let loc = self.locale();
@@ -70,6 +70,7 @@ impl Worker {
     }
 
     pub(crate) fn load_release(&mut self, id: nikgob_core::model::ReleaseId) {
+        self.mesh.detail_seq = self.mesh.detail_seq.wrapping_add(1);
         let Some(release) = self.lib.get_release(id).ok().flatten() else {
             return;
         };
@@ -163,6 +164,7 @@ impl Worker {
     }
 
     pub(crate) fn load_artist(&mut self, id: nikgob_core::model::ArtistId) {
+        self.mesh.detail_seq = self.mesh.detail_seq.wrapping_add(1);
         let Some(artist) = self.lib.get_artist(id).ok().flatten() else {
             return;
         };
@@ -216,6 +218,7 @@ impl Worker {
     }
 
     pub(crate) fn load_playlist(&mut self, id: PlaylistId) {
+        self.mesh.detail_seq = self.mesh.detail_seq.wrapping_add(1);
         let rows: Vec<nikgob_library::TrackRow> = if id == LIKED_PLAYLIST {
             self.lib.liked_tracks(0, u32::MAX).unwrap_or_default()
         } else {
@@ -257,6 +260,7 @@ impl Worker {
 impl Worker {
     /// A world's page ([`Command::LoadWorld`]).
     pub(crate) fn load_world(&mut self, key: &str) {
+        self.mesh.detail_seq = self.mesh.detail_seq.wrapping_add(1);
         let visit = self.visit();
         let Some(w) = home_v2::world(&self.lib, &visit, key) else {
             self.publish(|s| s.world = None);
@@ -624,14 +628,14 @@ impl Worker {
         if self.effective_offline() {
             return rows
                 .iter()
-                .filter(|r| r.has_local || self.track_playable_offline(r.id))
+                .filter(|r| r.is_downloaded() || self.track_playable_offline(r.id))
                 .map(|r| r.id)
                 .collect();
         }
         if self.only_downloaded() {
             return rows
                 .iter()
-                .filter(|r| r.has_local || Some(r.id) == start)
+                .filter(|r| r.is_downloaded() || Some(r.id) == start)
                 .map(|r| r.id)
                 .collect();
         }

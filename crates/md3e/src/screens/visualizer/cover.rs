@@ -168,7 +168,7 @@ impl Cover {
             painter.circle_filled(c + dir(i) * r, dot, s.tertiary);
         }
 
-        outline.paint(ui, uri);
+        outline.paint_swap(ui, egui::Id::new("vis-cover-shape"), uri);
     }
 }
 

@@ -227,9 +227,21 @@ fn outcome_of(complete: bool, position_ms: u32, duration_ms: Option<u32>, scrub:
     if complete && scrub.is_none_or(|s| s.blind) { Outcome::Complete } else { Outcome::Skip { position_ms, duration_ms, scrub } }
 }
 
+/// Autoplay state suspended while repeat (`All` or `One`) is active, keyed by
+/// the queue generation it belonged to so turning repeat back off at the end of
+/// the same queue restores the removed picks without re-querying the picker.
+struct SuspendedAutoplay {
+    queue_gen: u64,
+    run: Option<RadioRun>,
+    radio_tracks: Vec<(TrackId, Option<nikgob_core::i18n::PerLocale<String>>)>,
+    world_tracks: Vec<TrackId>,
+}
+
 #[derive(Default)]
 pub(crate) struct RadioState {
     run: Option<RadioRun>,
+    /// Autoplay parked while repeat is active for the same queue generation.
+    suspended_autoplay: Option<SuspendedAutoplay>,
     seq: u64,
     /// The queue generation autoplay found nothing for: not tried again
     /// until the queue is replaced.
@@ -477,6 +489,7 @@ impl Worker {
     pub(crate) fn autoplay_restore(&mut self, places: &[(usize, TrackId)]) {
         self.autoplay_entries = entries_at(&queue_order(&self.queue), places);
         self.autoplay_gen = Some(self.queue.generation());
+        self.recs.radio.suspended_autoplay = None;
     }
 
     /// Where the queue entry `entry` plays and what plays it, when the
@@ -622,6 +635,7 @@ impl Worker {
         };
         log::info!("radio «{}» starts ({:?})", run.title.title_in(v::Locale::Ru), run.state.seed);
         let origin = run.title.to_queue_origin();
+        r.suspended_autoplay = None;
         r.run = Some(run);
         if !self.radio_local_only() {
             self.radio_add_discoveries();
@@ -665,6 +679,7 @@ impl Worker {
         r.seq += 1;
         let id = r.seq;
         self.streaming.learn(&streams);
+        r.suspended_autoplay = None;
         r.run = Some(RadioRun {
             id,
             state: state.clone(),
@@ -715,6 +730,9 @@ impl Worker {
     pub(super) fn radio_alive(&mut self) -> bool {
         let generation = self.queue.generation();
         let r = &mut self.recs.radio;
+        if r.suspended_autoplay.as_ref().is_some_and(|s| s.queue_gen != generation) {
+            r.suspended_autoplay = None;
+        }
         match &r.run {
             Some(run) if run.queue_gen.is_none_or(|g| g == generation) => true,
             Some(run) => {
@@ -760,6 +778,9 @@ impl Worker {
         let left = self.queue.upcoming().len();
         let snap = self.snapshot();
         let Some(run) = &self.recs.radio.run else { return };
+        if run.autoplay && self.queue.repeat != v::Repeat::Off {
+            return;
+        }
         if run.extending || run.refill.as_ref().is_some_and(|r| !r.done) || (run.queue_gen.is_some() && left > EXTEND_AT) {
             return;
         }
@@ -780,6 +801,7 @@ impl Worker {
         if !self.state.read().prefs.autoplay || self.queue.repeat != v::Repeat::Off || !self.queue.upcoming().is_empty() {
             return;
         }
+        self.recs.radio.suspended_autoplay = None;
         let Some(e) = self.playing else { return };
         let generation = self.queue.generation();
         if self.recs.radio.autoplay_dry == Some(generation) {
@@ -912,6 +934,7 @@ impl Worker {
     /// «Автовоспроизведение» was switched off: its radio stops picking (what
     /// it queued stays).
     pub(crate) fn autoplay_off(&mut self) {
+        self.recs.radio.suspended_autoplay = None;
         if self.recs.radio.run.as_ref().is_some_and(|r| r.autoplay) {
             log::info!("autoplay switched off: its radio ends");
             self.recs.radio.run = None;
@@ -919,8 +942,167 @@ impl Worker {
         }
     }
 
+    /// Drops any repeat-suspended autoplay stash (e.g. on queue clear).
+    pub(crate) fn autoplay_clear_suspended(&mut self) {
+        self.recs.radio.suspended_autoplay = None;
+    }
+
+    /// Suspends active autoplay when repeat (`All` or `One`) is enabled so only
+    /// the user's album/playlist loops, and restores the stashed picks when
+    /// repeat turns back off while still at the end of the same queue.
+    /// Leaves `prefs.autoplay` and explicit user-started radios untouched.
+    pub(crate) fn autoplay_on_repeat_changed(&mut self) {
+        let generation = self.queue.generation();
+        if self.recs.radio.suspended_autoplay.as_ref().is_some_and(|s| s.queue_gen != generation) {
+            self.recs.radio.suspended_autoplay = None;
+        }
+        if self.queue.repeat != v::Repeat::Off {
+            let has_autoplay_run = self
+                .recs
+                .radio
+                .run
+                .as_ref()
+                .is_some_and(|r| r.autoplay && r.queue_gen == Some(generation));
+            let has_world_entries = self.autoplay_gen == Some(generation) && !self.autoplay_entries.is_empty();
+            if !has_autoplay_run && !has_world_entries {
+                return;
+            }
+
+            let current_is_autoplay = self.queue.current().is_some_and(|e| self.autoplay_owns(e.id));
+
+            let mut removed_ids: Vec<u64> = Vec::new();
+            let mut radio_tracks: Vec<(TrackId, Option<nikgob_core::i18n::PerLocale<String>>)> = Vec::new();
+            let mut world_tracks: Vec<TrackId> = Vec::new();
+
+            if !current_is_autoplay {
+                for e in self.queue.history() {
+                    if self.autoplay_owns(e.id) {
+                        removed_ids.push(e.id);
+                    }
+                }
+            }
+            for e in self.queue.upcoming() {
+                if self.autoplay_owns(e.id) {
+                    removed_ids.push(e.id);
+                    if self.autoplay_gen == Some(generation) && self.autoplay_entries.contains(&e.id) {
+                        world_tracks.push(e.track);
+                    } else {
+                        radio_tracks.push((e.track, self.recs.why.get(&e.id).cloned()));
+                    }
+                }
+            }
+
+            if !removed_ids.is_empty() {
+                self.sleep_replacing(&removed_ids);
+                for &id in &removed_ids {
+                    self.queue.remove(id);
+                    self.recs.why.remove(&id);
+                }
+            }
+
+            let mut run = if has_autoplay_run { self.recs.radio.run.take() } else { None };
+            if let Some(r) = run.as_mut() {
+                if self.recs.radio.paused_pick == Some(r.id) {
+                    self.recs.radio.paused_pick = None;
+                }
+                if self.recs.radio.paused_dry.is_some_and(|(id, _)| id == r.id) {
+                    self.recs.radio.paused_dry = None;
+                }
+                self.recs.radio.deferred.retain(|(id, ..)| *id != r.id);
+                for &id in &removed_ids {
+                    r.added.remove(&id);
+                    r.visited.remove(&id);
+                }
+                r.extending = false;
+                r.want = false;
+                r.stale = false;
+                r.resume = false;
+                r.redo = None;
+                r.marks.clear();
+                r.pending_new.clear();
+                r.forgotten.clear();
+                r.heard_later.clear();
+                r.slots.clear();
+            }
+
+            if has_world_entries {
+                self.autoplay_entries.clear();
+                self.autoplay_gen = None;
+            }
+
+            if run.is_some() || !radio_tracks.is_empty() || !world_tracks.is_empty() {
+                log::info!(
+                    "autoplay suspended for repeat {:?} ({} radio, {} world entries stashed)",
+                    self.queue.repeat,
+                    radio_tracks.len(),
+                    world_tracks.len()
+                );
+                self.recs.radio.suspended_autoplay = Some(SuspendedAutoplay {
+                    queue_gen: generation,
+                    run,
+                    radio_tracks,
+                    world_tracks,
+                });
+            }
+        } else {
+            let Some(suspended) = self.recs.radio.suspended_autoplay.take() else { return };
+            let autoplay_enabled = self.state.read().prefs.autoplay;
+            if suspended.queue_gen != generation || !autoplay_enabled || self.recs.radio.run.is_some() {
+                return;
+            }
+            if !self.queue.upcoming().is_empty() {
+                return;
+            }
+
+            let mut in_queue: HashSet<TrackId> = self.queue.tracks().into_iter().collect();
+
+            let mut world_restore: Vec<TrackId> = Vec::with_capacity(suspended.world_tracks.len());
+            for t in suspended.world_tracks {
+                if in_queue.insert(t) {
+                    world_restore.push(t);
+                }
+            }
+            if !world_restore.is_empty() {
+                let added = self.queue.enqueue(&world_restore);
+                if self.autoplay_gen != Some(generation) {
+                    self.autoplay_entries.clear();
+                    self.autoplay_gen = Some(generation);
+                }
+                self.autoplay_entries.extend(added.iter().map(|e| e.id));
+            }
+
+            let mut radio_ids: Vec<TrackId> = Vec::with_capacity(suspended.radio_tracks.len());
+            let mut radio_whys: Vec<Option<nikgob_core::i18n::PerLocale<String>>> = Vec::with_capacity(suspended.radio_tracks.len());
+            for (t, why) in suspended.radio_tracks {
+                if in_queue.insert(t) {
+                    radio_ids.push(t);
+                    radio_whys.push(why);
+                }
+            }
+
+            if let Some(mut run) = suspended.run {
+                let entries: Vec<u64> = if radio_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    self.queue.enqueue(&radio_ids).iter().map(|e| e.id).collect()
+                };
+                self.explain_entries(&entries, radio_whys);
+                run.added.extend(entries);
+                self.recs.radio.seq += 1;
+                run.id = self.recs.radio.seq;
+                log::info!(
+                    "autoplay restored after repeat off ({} radio, {} world entries)",
+                    radio_ids.len(),
+                    world_restore.len()
+                );
+                self.recs.radio.run = Some(run);
+            }
+        }
+    }
+
     /// Stops any active radio or wave without interrupting the current track.
     pub(super) fn stop_radio(&mut self) {
+        self.recs.radio.suspended_autoplay = None;
         if self.recs.radio.run.take().is_some() {
             self.publish_player();
         }

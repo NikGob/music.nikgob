@@ -84,6 +84,7 @@ impl ModalWindow {
     /// Puts the motion of the window `id` at its start, so that it opens
     /// from there.
     pub fn rewind(ctx: &Context, id: Id) {
+        super::sheet::BottomSheet::rewind(ctx, id);
         let motion = Theme::get(ctx).motion;
         let spatial = anim::effective(ctx, motion.default_spatial);
         let effects = anim::effective(ctx, motion.default_effects);
@@ -122,6 +123,9 @@ impl ModalWindow {
     /// its inner rect (usable once the window has nearly arrived). True
     /// when a click on the scrim or Escape closed it.
     pub fn show(self, ctx: &Context, open: bool, body: impl FnOnce(&mut Ui, Rect)) -> bool {
+        if crate::is_phone(ctx) {
+            return self.show_phone_sheet(ctx, open, body);
+        }
         let theme = Theme::get(ctx);
         let (s, motion) = (theme.scheme, theme.motion);
         let id = self.id;
@@ -213,6 +217,64 @@ impl ModalWindow {
                 }
             });
         open && (scrim_clicked || (self.escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))
+    }
+
+    /// Phone presentation: renders the modal as the unified spring-physics
+    /// bottom sheet (slide up, swipe down from handle/header/body, Back-aware).
+    fn show_phone_sheet(self, ctx: &Context, open: bool, body: impl FnOnce(&mut Ui, Rect)) -> bool {
+        let theme = Theme::get(ctx);
+        let s = theme.scheme;
+        let screen = ctx.content_rect();
+        let padding = if self.shell { SHELL_PADDING } else { PADDING };
+        let pad_x = if self.shell { SHELL_PADDING } else { 16.0 };
+        let pad_top = if self.shell { 4.0 } else { 8.0 };
+        let pad_bottom = if self.shell { SHELL_PADDING } else { 16.0 };
+        let tone = if self.shell {
+            s.surface_container
+        } else {
+            s.surface_container_low
+        };
+        let content_h = match self.height {
+            Some(h) => (h - 2.0 * padding).max(80.0),
+            None => (screen.height() * 0.72).min(self.max.y).max(200.0),
+        };
+        let sheet_h = 28.0 + pad_top + content_h + pad_bottom;
+
+        // If the modal body contains Track Info's own inner scroll area,
+        // connect it to the sheet's scroll-vs-drag arbiter.
+        let info_scroll_id = self
+            .id
+            .with("sheet")
+            .with(self.id.with("sheet-body"))
+            .with("modal-window-body")
+            .with("track-info-card")
+            .with("track-info");
+        let mut sheet = super::sheet::BottomSheet::with_id(self.id)
+            .height(sheet_h)
+            .max_width(screen.width().min(super::sheet::BOTTOM_SHEET_MAX_WIDTH))
+            .header_height(48.0)
+            .scrollable(false)
+            .escape(self.escape)
+            .padding(pad_x, pad_bottom)
+            .top_gap(pad_top)
+            .surface(tone)
+            .overlay_kind(super::sheet::OverlayKind::Modal);
+        if egui::containers::scroll_area::State::load(ctx, info_scroll_id).is_some() {
+            sheet = sheet.external_scroll(info_scroll_id);
+        }
+
+        let mut sheet_open = open;
+        let out = sheet.show_rect(ctx, &mut sheet_open, |ui, inner| {
+            let mut cui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(inner)
+                    .layout(Layout::top_down(Align::Min))
+                    .id_salt("modal-window-body"),
+            );
+            cui.set_clip_rect(inner.intersect(screen));
+            body(&mut cui, inner);
+        });
+        open && (out.dismissed || !sheet_open)
     }
 }
 

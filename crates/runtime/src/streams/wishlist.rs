@@ -87,14 +87,14 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const SOURCES_DIR: &str = ".sources";
 /// An item every offer of which was turned away is searched again after
 /// this, doubling each time in a row up to [`LATER_LONGEST`]…
-const LATER_FIRST: Duration = Duration::from_secs(5 * 60);
+const LATER_FIRST: Duration = Duration::from_secs(30 * 60);
 const LATER_LONGEST: Duration = Duration::from_secs(6 * 3600);
 /// …this many times; then it waits the week like an item not found.
-const LATER_TRIES: u32 = 6;
+const LATER_TRIES: u32 = 2;
 /// A retry asks the sources that turned the item away, and the others
 /// too once this passed since they last answered for it (Soulseek's peers
 /// come and go, new torrents come out).
-const ASK_AGAIN_AFTER: Duration = Duration::from_secs(6 * 3600);
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(24 * 3600);
 /// A shorter wait than this a source asks for is not told with its time.
 const WAIT_TOLD: Duration = Duration::from_secs(15 * 60);
 /// Downloads of a source turned away in a row that set it aside…
@@ -175,6 +175,9 @@ pub(crate) struct WishState {
     /// Items waiting for the YouTube-copy save that runs to end, to start
     /// their own ([`yt_fallback`]).
     yt_queue: Vec<WishlistId>,
+    /// Album wishes that already fell back to individual track wishes in this
+    /// run, so they do not spawn duplicate waves.
+    split_albums: std::collections::HashSet<WishlistId>,
     /// Where each item's running download is (its torrent's, its other
     /// source's, its import's), as the last poll found it: «Хочу скачать»
     /// and «Активные» both show these ([`crate::running`]).
@@ -225,11 +228,12 @@ pub(crate) struct WishState {
     unstuck: Unstuck,
     /// The sources an item searched again after being turned away asks.
     retry_only: HashMap<WishlistId, Vec<SourceKey>>,
-    /// When each source last answered a search for an item.
-    asked: HashMap<WishlistId, HashMap<SourceKey, Instant>>,
+    /// When each source last answered a search for an item (unix ms, kept
+    /// across restarts).
+    asked: HashMap<WishlistId, HashMap<SourceKey, i64>>,
     /// Better copies of the library's files ([`upgrade`]): when the last
-    /// searches for them started,
-    upgrade_runs: Vec<Instant>,
+    /// searches for them started (unix ms, kept across restarts),
+    upgrade_runs: Vec<i64>,
     /// when the worker first could start one,
     upgrade_since: Option<Instant>,
     /// what an item's file was before the copy on its way,

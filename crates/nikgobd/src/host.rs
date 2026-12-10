@@ -107,6 +107,7 @@ impl Host {
                 // Never into a library folder the app may export to; the
                 // user data goes between devices by the sync.
                 userdata_export: false,
+                initial_network_offline: false,
             },
         );
         if let Some(l) = &links {

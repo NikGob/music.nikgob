@@ -38,6 +38,12 @@ const RESULTS_PER_SEARCH: usize = 5000;
 const ANSWER_LIMIT: usize = 100;
 /// Search answers being sent at once; more are dropped.
 const ANSWERS_AT_ONCE: usize = 4;
+/// Concurrent inbound TCP handshakes awaiting `PeerInit`.
+const MAX_INBOUND_HANDSHAKES: usize = 32;
+/// Concurrent outbound `ConnectToPeer` pierce dials.
+const MAX_PIERCE_DIALS: usize = 16;
+/// Distributed parent candidates tried per `PossibleParents` batch.
+const MAX_PARENT_CANDIDATES: usize = 4;
 /// Once a search has a lossless answer and this long has brought nothing
 /// further, the search's wait ends early.
 const SEARCH_QUIET: Duration = Duration::from_secs(3);
@@ -171,6 +177,8 @@ struct Distrib {
     parent: Option<String>,
     parent_conn: Option<CancellationToken>,
     trying: bool,
+    trying_batch: u64,
+    trying_cancel: Option<CancellationToken>,
     /// We told the server we are a branch root.
     root: bool,
 }
@@ -203,6 +211,8 @@ pub(crate) struct Inner {
     pub(crate) limiter: Limiter,
     distrib: Mutex<Distrib>,
     answer_slots: Arc<Semaphore>,
+    inbound_slots: Arc<Semaphore>,
+    pierce_slots: Arc<Semaphore>,
     answered: Mutex<VecDeque<(String, u32)>>,
     pub(crate) uploaded_bytes: AtomicU64,
     /// Our average upload speed, bytes per second (what search answers
@@ -423,6 +433,8 @@ impl Client {
             excluded: RwLock::default(),
             distrib: Mutex::default(),
             answer_slots: Arc::new(Semaphore::new(ANSWERS_AT_ONCE)),
+            inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_HANDSHAKES)),
+            pierce_slots: Arc::new(Semaphore::new(MAX_PIERCE_DIALS)),
             answered: Mutex::default(),
             uploaded_bytes: AtomicU64::new(0),
             avg_speed: AtomicU32::new(0),
@@ -753,8 +765,14 @@ impl Inner {
                     let _ = self.server_send(ToServer::CantConnectToPeer { token, user });
                     return;
                 }
+                let Ok(permit) = self.pierce_slots.clone().try_acquire_owned() else {
+                    debug!("soulseek: too many outbound pierce dials; refusing {user}");
+                    let _ = self.server_send(ToServer::CantConnectToPeer { token, user });
+                    return;
+                };
                 let me = self.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let addr = SocketAddrV4::new(ip, port as u16);
                     let pierce = async {
                         let mut s = timeout(me.cfg.timeouts.connect, TcpStream::connect(addr)).await.ok()?.ok()?;
@@ -870,8 +888,16 @@ impl Inner {
                     }
                 },
             };
+            let Ok(permit) = self.inbound_slots.clone().try_acquire_owned() else {
+                debug!("soulseek: too many inbound handshakes; dropping connection");
+                drop(s);
+                continue;
+            };
             let me = self.clone();
-            tokio::spawn(async move { me.inbound(s).await });
+            tokio::spawn(async move {
+                let _permit = permit;
+                me.inbound(s).await;
+            });
         }
     }
 
@@ -961,6 +987,22 @@ impl Inner {
         Ok(s)
     }
 
+    /// Opens an indirect connection of `kind` to `user` via `ConnectToPeer`
+    /// and `PierceFirewall` only, without re-dialing TCP directly.
+    async fn connect_indirect(self: &Arc<Self>, user: &str, kind: ConnType) -> Result<TcpStream, Error> {
+        let token = self.token();
+        let (tx, rx) = oneshot::channel();
+        self.pierce.lock().insert(token, tx);
+        let _guard = PierceGuard(self, token);
+        self.server_send(ToServer::ConnectToPeer { token, user: user.to_owned(), kind })?;
+        let s = match timeout(self.cfg.timeouts.indirect, rx).await {
+            Ok(Ok(Some(s))) => s,
+            _ => return Err(Error::Unreachable(user.to_owned())),
+        };
+        let _ = s.set_nodelay(true);
+        Ok(s)
+    }
+
     /// The open `P` connection to `user`, if any.
     pub(crate) fn live_peer(&self, user: &str) -> Option<Arc<PeerHandle>> {
         self.peers.lock().get(user).filter(|h| h.live()).cloned()
@@ -990,7 +1032,9 @@ impl Inner {
             queued: queued.clone(),
             closed: closed.clone(),
         });
-        self.peers.lock().insert(user.to_owned(), h.clone());
+        if let Some(old) = self.peers.lock().insert(user.to_owned(), h.clone()) {
+            old.closed.cancel();
+        }
         // A peer that stops reading stalls a write; past this it is let go.
         let write_limit = self.cfg.timeouts.peer_idle;
         tokio::spawn(async move {
@@ -1127,6 +1171,9 @@ impl Inner {
     // ---- the distributed network ----
 
     fn became_root(&self) {
+        if !self.share_settings.lock().enabled {
+            return;
+        }
         let mut d = self.distrib.lock();
         if d.root || d.parent.is_some() {
             return;
@@ -1143,6 +1190,10 @@ impl Inner {
         if let Some(c) = d.parent_conn.take() {
             c.cancel();
         }
+        if let Some(c) = d.trying_cancel.take() {
+            c.cancel();
+        }
+        d.trying = false;
         drop(d);
         if ask_again && self.share_settings.lock().enabled {
             let _ = self.server_send(ToServer::HaveNoParent(true));
@@ -1150,21 +1201,30 @@ impl Inner {
     }
 
     fn try_parents(self: &Arc<Self>, list: Vec<(String, Ipv4Addr, u32)>) {
-        {
+        if !self.share_settings.lock().enabled {
+            return;
+        }
+        let batch_cancel = self.shutdown.child_token();
+        let batch_id = {
             let mut d = self.distrib.lock();
-            if d.parent.is_some() || d.trying || !self.share_settings.lock().enabled {
+            if d.parent.is_some() || d.trying {
                 return;
             }
             d.trying = true;
-        }
+            d.trying_batch = d.trying_batch.wrapping_add(1);
+            d.trying_cancel = Some(batch_cancel.clone());
+            d.trying_batch
+        };
         let me = self.clone();
         tokio::spawn(async move {
             let mut set = tokio::task::JoinSet::new();
-            for (user, ip, port) in list.into_iter().take(10) {
-                if user == me.cfg.username || port == 0 || port > u32::from(u16::MAX) {
-                    continue;
-                }
+            for (user, ip, port) in list
+                .into_iter()
+                .filter(|(user, _, port)| user != &me.cfg.username && *port > 0 && *port <= u32::from(u16::MAX))
+                .take(MAX_PARENT_CANDIDATES)
+            {
                 let me = me.clone();
+                let cancel = batch_cancel.clone();
                 set.spawn(async move {
                     let addr = SocketAddrV4::new(ip, port as u16);
                     let direct = async {
@@ -1173,42 +1233,72 @@ impl Inner {
                             .map_err(|_| Error::Timeout)??;
                         let init = PeerInit::Init { user: me.cfg.username.clone(), kind: ConnType::D, token: 0 };
                         codec::write_all(&mut s, &init.encode()).await?;
+                        let _ = s.set_nodelay(true);
                         Ok::<_, Error>(s)
                     };
-                    let s = match direct.await {
-                        Ok(s) => s,
-                        Err(_) => me.connect(&user, ConnType::D).await?,
+                    let direct_res = tokio::select! {
+                        _ = cancel.cancelled() => return Ok(()),
+                        r = direct => r,
                     };
-                    me.parent_conn(user, s).await;
+                    let s = match direct_res {
+                        Ok(s) => s,
+                        Err(_) => {
+                            if cancel.is_cancelled() {
+                                return Ok(());
+                            }
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Ok(()),
+                                r = me.connect_indirect(&user, ConnType::D) => r?,
+                            }
+                        }
+                    };
+                    me.parent_conn(user, s, cancel).await;
                     Ok::<_, Error>(())
                 });
             }
-            while set.join_next().await.is_some() {
-                if me.distrib.lock().parent.is_some() {
-                    // The others give up once they see a parent was taken.
-                    break;
+            loop {
+                tokio::select! {
+                    _ = batch_cancel.cancelled() => break,
+                    next = set.join_next() => {
+                        if next.is_none() {
+                            break;
+                        }
+                    }
                 }
             }
+            batch_cancel.cancel();
             set.detach_all();
             let mut d = me.distrib.lock();
-            if d.parent.is_none() {
-                d.trying = false;
+            if d.trying_batch == batch_id {
+                d.trying_cancel = None;
+                if d.parent.is_none() {
+                    d.trying = false;
+                }
             }
         });
     }
 
     /// Reads a (would-be) parent's connection; the first that sends its
-    /// branch level and a search becomes the parent.
-    async fn parent_conn(self: &Arc<Self>, user: String, s: TcpStream) {
+    /// branch level and a search becomes the parent and cancels all losing
+    /// candidates in the batch via `batch_cancel`.
+    async fn parent_conn(self: &Arc<Self>, user: String, s: TcpStream, batch_cancel: CancellationToken) {
         let (mut rd, _wr) = s.into_split();
         let stop = self.shutdown.child_token();
         let mut level: Option<i32> = None;
         let mut root: Option<String> = None;
         let mut adopted = false;
         loop {
-            let frame = tokio::select! {
-                _ = stop.cancelled() => break,
-                r = timeout(Duration::from_secs(300), read_frame(&mut rd, DISTRIB_FRAME_LIMIT)) => r,
+            let frame = if adopted {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    r = timeout(Duration::from_secs(300), read_frame(&mut rd, DISTRIB_FRAME_LIMIT)) => r,
+                }
+            } else {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = batch_cancel.cancelled() => break,
+                    r = timeout(Duration::from_secs(300), read_frame(&mut rd, DISTRIB_FRAME_LIMIT)) => r,
+                }
             };
             let Ok(Ok(frame)) = frame else { break };
             let Ok((code, body)) = split_u8(&frame) else { break };
@@ -1231,16 +1321,22 @@ impl Inner {
             let Some((from, token, query)) = search else { continue };
             if !adopted {
                 let Some(l) = level else { continue };
+                if !self.share_settings.lock().enabled {
+                    break;
+                }
                 let mut d = self.distrib.lock();
-                if d.parent.is_some() || !self.share_settings.lock().enabled {
+                if d.parent.is_some() {
                     break;
                 }
                 d.parent = Some(user.clone());
                 d.parent_conn = Some(stop.clone());
                 d.root = false;
                 d.trying = false;
+                d.trying_cancel = None;
                 drop(d);
                 adopted = true;
+                // Cancel all losing candidates; the adopted winner stays live on `stop`.
+                batch_cancel.cancel();
                 info!("soulseek: distributed parent {user} (branch level {})", l + 1);
                 let _ = self.server_send(ToServer::HaveNoParent(false));
                 let _ = self.server_send(ToServer::BranchLevel((l + 1).max(1) as u32));
@@ -1431,5 +1527,147 @@ mod tests {
         drop(holder);
         second.await.unwrap();
         assert!(locks.lock().is_empty());
+    }
+
+    fn test_inner(share_enabled: bool) -> Arc<Inner> {
+        let mut cfg = Config::default();
+        cfg.username = "alice".into();
+        cfg.password = "pw".into();
+        cfg.share.enabled = share_enabled;
+        Arc::new(Inner {
+            limiter: Limiter::new(0),
+            share_settings: Mutex::new(cfg.share),
+            cfg,
+            listen_port: 0,
+            server_tx: Mutex::new(None),
+            conn_state: watch::Sender::new(Connection::LoggedIn),
+            tokens: AtomicU32::new(1),
+            conn_ids: AtomicU64::new(1),
+            addr_waiters: Mutex::default(),
+            pierce: Mutex::default(),
+            peers: Mutex::default(),
+            connect_locks: Mutex::default(),
+            searches: Mutex::default(),
+            search_pace: SearchPace::default(),
+            folder_waiters: Mutex::default(),
+            transfer_responses: Mutex::default(),
+            downloads: Mutex::default(),
+            uploads: Mutex::default(),
+            share: RwLock::new(Arc::new(ShareIndex::empty())),
+            excluded: RwLock::default(),
+            distrib: Mutex::default(),
+            answer_slots: Arc::new(Semaphore::new(ANSWERS_AT_ONCE)),
+            inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_HANDSHAKES)),
+            pierce_slots: Arc::new(Semaphore::new(MAX_PIERCE_DIALS)),
+            answered: Mutex::default(),
+            uploaded_bytes: AtomicU64::new(0),
+            avg_speed: AtomicU32::new(0),
+            shutdown: CancellationToken::new(),
+            rescan: Notify::new(),
+        })
+    }
+
+    #[test]
+    fn became_root_ignores_when_sharing_disabled() {
+        let inner = test_inner(false);
+        inner.became_root();
+        assert!(!inner.distrib.lock().root);
+
+        inner.share_settings.lock().enabled = true;
+        inner.became_root();
+        assert!(inner.distrib.lock().root);
+    }
+
+    #[tokio::test]
+    async fn attach_peer_cancels_replaced_handle() {
+        let inner = test_inner(false);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (c1, _s1) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let h1 = inner.attach_peer("bob", c1.unwrap());
+        assert!(!h1.closed.is_cancelled());
+
+        let (c2, _s2) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let h2 = inner.attach_peer("bob", c2.unwrap());
+        assert!(h1.closed.is_cancelled(), "replaced peer handle must be cancelled immediately");
+        assert!(!h2.closed.is_cancelled());
+
+        inner.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn try_parents_caps_candidates_and_cancels_losers_on_adoption() {
+        use tokio::io::AsyncReadExt as _;
+
+        let inner = test_inner(true);
+        let mut listeners = Vec::new();
+        let mut candidates = Vec::new();
+        for i in 0..6u32 {
+            let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let port = u32::from(l.local_addr().unwrap().port());
+            candidates.push((format!("parent{i}"), Ipv4Addr::LOCALHOST, port));
+            listeners.push(l);
+        }
+
+        // Candidate 0 adopts immediately; candidates 1..4 stay quiet after accept;
+        // candidates 4..6 must never be dialed because MAX_PARENT_CANDIDATES == 4.
+        let l0 = listeners.remove(0);
+        let winner_task = tokio::spawn(async move {
+            let (mut s, _) = l0.accept().await.unwrap();
+            let _ = read_frame(&mut s, INIT_FRAME_LIMIT).await.unwrap();
+            codec::write_all(&mut s, &DistribMsg::BranchLevel(0).encode()).await.unwrap();
+            codec::write_all(&mut s, &DistribMsg::BranchRoot("root0".into()).encode()).await.unwrap();
+            codec::write_all(
+                &mut s,
+                &DistribMsg::Search { user: "carol".into(), token: 1, query: "test".into() }.encode(),
+            )
+            .await
+            .unwrap();
+            // Keep socket open to prove the adopted winner is not cancelled.
+            let mut buf = [0u8; 1];
+            let res = timeout(Duration::from_millis(400), s.read(&mut buf)).await;
+            assert!(res.is_err(), "adopted winner connection should stay open, got {res:?}");
+        });
+
+        let mut loser_tasks = Vec::new();
+        for _ in 0..3 {
+            let l = listeners.remove(0);
+            loser_tasks.push(tokio::spawn(async move {
+                if let Ok(Ok((mut s, _))) = timeout(Duration::from_secs(2), l.accept()).await {
+                    let _ = read_frame(&mut s, INIT_FRAME_LIMIT).await;
+                    // Expect EOF / reset promptly once candidate 0 is adopted and cancels the batch.
+                    let mut buf = [0u8; 1];
+                    let closed = timeout(Duration::from_secs(2), s.read(&mut buf)).await;
+                    assert!(
+                        matches!(closed, Ok(Ok(0) | Err(_))),
+                        "losing candidate socket must close promptly: {closed:?}"
+                    );
+                }
+            }));
+        }
+
+        let extra_listeners = listeners;
+        inner.try_parents(candidates);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while inner.distrib.lock().parent.as_deref() != Some("parent0") {
+            assert!(Instant::now() < deadline, "timed out waiting for parent0 adoption");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        for t in loser_tasks {
+            t.await.unwrap();
+        }
+        winner_task.await.unwrap();
+        assert_eq!(inner.distrib.lock().parent.as_deref(), Some("parent0"));
+
+        for l in extra_listeners {
+            assert!(
+                timeout(Duration::from_millis(100), l.accept()).await.is_err(),
+                "candidates past MAX_PARENT_CANDIDATES must not be dialed"
+            );
+        }
+        inner.shutdown.cancel();
     }
 }

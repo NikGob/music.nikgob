@@ -140,28 +140,33 @@ mod gpu {
 
     const FRAGMENT: &str = "
         #ifdef GL_ES
-            precision highp float;
+            precision mediump float;
+            #define HIGHP highp
+        #else
+            #define HIGHP
         #endif
-        // Per cloud: centre (fractions of the viewport, y up) and radius
-        // (a fraction of its width); colour premultiplied, in gamma space.
+        // Per cloud: centre (fractions of the viewport, y up), radius / width,
+        // and inv_r2 = (width / radius)^2; colour premultiplied, in gamma space.
         uniform vec4 u_cloud[4];
         uniform vec4 u_color[4];
         // The viewport in window pixels: left, bottom, width, height.
-        uniform vec4 u_viewport;
+        uniform HIGHP vec4 u_viewport;
         out vec4 f_color;
 
-        float interleaved_gradient_noise(vec2 n) {
-            float f = 0.06711056 * n.x + 0.00583715 * n.y;
+        float interleaved_gradient_noise(HIGHP vec2 n) {
+            HIGHP float f = 0.06711056 * n.x + 0.00583715 * n.y;
             return fract(52.9829189 * fract(f));
         }
 
         void main() {
-            vec2 px = gl_FragCoord.xy - u_viewport.xy;
+            HIGHP float inv_w = 1.0 / max(u_viewport.z, 1.0);
+            vec2 p = (gl_FragCoord.xy - u_viewport.xy) * inv_w;
+            vec2 aspect = vec2(1.0, u_viewport.w * inv_w);
             vec4 sum = vec4(0.0);
             for (int i = 0; i < 4; i++) {
-                vec2 d = px - u_cloud[i].xy * u_viewport.zw;
-                float k = length(d) / (u_cloud[i].z * u_viewport.z);
-                float q = max(1.0 - k * k, 0.0);
+                vec2 d = p - u_cloud[i].xy * aspect;
+                float k2 = dot(d, d) * u_cloud[i].w;
+                float q = max(1.0 - k2, 0.0);
                 vec4 c = u_color[i] * (q * q);
                 // Over the clouds before it, as the quads blended.
                 sum = c + sum * (1.0 - c.a);
@@ -231,10 +236,14 @@ mod gpu {
         let opacity = painter.opacity();
         let mut cloud = [0.0f32; 16];
         let mut color = [0.0f32; 16];
+        let inv_w = 1.0 / rect.width().max(1.0);
+        let inv_h = 1.0 / rect.height().max(1.0);
         for (i, (center, radius, c)) in clouds.iter().enumerate() {
-            cloud[i * 4] = (center.x - rect.left()) / rect.width();
-            cloud[i * 4 + 1] = (rect.bottom() - center.y) / rect.height();
-            cloud[i * 4 + 2] = radius / rect.width();
+            let r_frac = (radius * inv_w).max(1e-4);
+            cloud[i * 4] = (center.x - rect.left()) * inv_w;
+            cloud[i * 4 + 1] = (rect.bottom() - center.y) * inv_h;
+            cloud[i * 4 + 2] = r_frac;
+            cloud[i * 4 + 3] = 1.0 / (r_frac * r_frac);
             for (j, v) in c.to_array().into_iter().enumerate() {
                 color[i * 4 + j] = f32::from(v) / 255.0 * opacity;
             }

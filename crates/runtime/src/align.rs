@@ -1379,8 +1379,9 @@ impl Worker {
         }
     }
 
-    /// Made timing becomes the track's text at once (picking another
-    /// source undoes it); a failure stays for the control to say.
+    /// Made timing becomes the track's text at once and is saved to disk
+    /// automatically when the track can keep a file (without overwriting the
+    /// user's own text); a failure stays for the control to say.
     fn crafted(&mut self, track: TrackId, source: LyricsSource, result: Result<Vec<LyricLine>, String>) {
         let asked = self.state.read().align.craft.as_ref().is_some_and(|c| c.track == track && c.source == source);
         if !asked {
@@ -1426,7 +1427,24 @@ impl Worker {
         {
             log::warn!("forgetting how lyrics are seen: {e}");
         }
-        self.pick_lyrics_source(track, Some(source));
+        let can_save = (tl.place == Place::File || tl.folder) && (source == LyricsSource::Own || !tl.has_own());
+        if can_save {
+            // Skip `embed_lyrics` so raw unaligned text does not race against
+            // `save_lyrics` writing the crafted timing.
+            tl.set_pick(Some(source));
+            let view = tl.view(track);
+            if let Err(e) = self.lib.set_lyrics_pick(track, Some(source.key())) {
+                log::warn!("saving lyrics pick: {e}");
+            }
+            self.publish(|s| {
+                if s.lyrics.track == Some(track) {
+                    s.lyrics = view;
+                }
+            });
+            self.save_lyrics(track, source);
+        } else {
+            self.pick_lyrics_source(track, Some(source));
+        }
     }
 
     /// `Command::CancelCraft`: the timing being made stops (the aligner's

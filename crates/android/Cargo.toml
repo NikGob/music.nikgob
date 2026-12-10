@@ -25,6 +25,7 @@ eframe = { workspace = true, features = ["android-game-activity"] }
 android-activity = { version = "0.6", features = ["game-activity"] }
 jni = "0.22"
 libc = "0.2"
+nikgob-metadata = { path = "../metadata" }
 rustls-platform-verifier = "0.7"
 
 [lints]

@@ -104,12 +104,22 @@ pub struct TrackRow {
     /// is not.
     #[serde(default)]
     pub in_library: bool,
+    /// Another live track of the same recording (`recording_link`) has a real
+    /// local file (`quality_score > score::SAVED_STREAM`).
+    #[serde(default)]
+    pub recording_local: bool,
 }
 
 impl TrackRow {
     /// The first credited artist, when linked to an artist row.
     pub fn artist_id(&self) -> Option<nikgob_core::model::ArtistId> {
         self.credit.primary().and_then(|p| p.artist_id)
+    }
+
+    /// Either this track has its own local file or another live copy of the
+    /// same recording has a real local file.
+    pub fn is_downloaded(&self) -> bool {
+        self.has_local || self.recording_local
     }
 
     /// What plays is a YouTube music video, not the song (a liked clip
@@ -123,7 +133,9 @@ impl TrackRow {
     /// stream (`score::SAVED_STREAM`): a temporary copy the wishlist keeps
     /// looking to replace.
     pub fn is_temporary(&self) -> bool {
-        self.has_local && self.quality.is_some_and(|q| q <= nikgob_core::model::score::SAVED_STREAM)
+        self.has_local
+            && !self.recording_local
+            && self.quality.is_some_and(|q| q <= nikgob_core::model::score::SAVED_STREAM)
     }
 }
 
@@ -283,7 +295,7 @@ impl ReleaseListing {
     /// `unwanted`: the places of songs the user deleted from the album
     /// (`crate::unwanted`); within its count and free, they are no holes.
     pub(crate) fn new(rows: Vec<TrackRow>, total_tracks: Option<u32>, unwanted: &[(u32, u32)]) -> Self {
-        let local = rows.iter().filter(|r| r.has_local).count() as u32;
+        let local = rows.iter().filter(|r| r.is_downloaded() && !r.is_temporary()).count() as u32;
         let count = total_tracks.unwrap_or(0);
         let placed: std::collections::HashSet<(u32, u32)> = rows.iter().map(|r| (r.disc_no.max(1), r.track_no)).collect();
         let gone: std::collections::HashSet<(u32, u32)> =
@@ -355,7 +367,10 @@ impl ReleaseListing {
         whole: bool,
         view: Option<bool>,
     ) -> Self {
-        let local = self.tracks().filter(|t| t.has_local && wanted.contains(&t.id)).count() as u32;
+        let local = self
+            .tracks()
+            .filter(|t| t.is_downloaded() && !t.is_temporary() && wanted.contains(&t.id))
+            .count() as u32;
         self.progress = self.progress.mine(wanted.len() as u32, local, whole, !excluded.is_empty());
         self.wanted = wanted;
         self.excluded = excluded;
@@ -793,6 +808,16 @@ pub struct RemoteLike {
     /// may take it back); `false` = the user liked it here (or before).
     pub pulled: bool,
     pub seen_at: UnixMs,
+}
+
+/// A like of a streaming service taken back here, kept until the service's
+/// list stops showing it (so a like check does not bring it back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteUnlike {
+    /// When the unlike was last sent.
+    pub sent_at: UnixMs,
+    /// How many times it was sent.
+    pub tries: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

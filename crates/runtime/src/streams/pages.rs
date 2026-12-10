@@ -129,6 +129,13 @@ impl PageCache {
         }
     }
 
+    pub(crate) fn playlist(&self, id: &RemoteId) -> Option<&StreamPlaylist> {
+        match self.get(&(Kind::Playlist, id.clone())) {
+            Some(PageData::Playlist(p)) => Some(p),
+            _ => None,
+        }
+    }
+
     pub(crate) fn put(&mut self, data: PageData) {
         if self.entries.len() >= PAGES_MAX
             && let Some(oldest) = self
@@ -171,6 +178,14 @@ pub(crate) fn newest_release(a: &nikgob_core::streaming::StreamArtist) -> Option
 pub(crate) fn stream_row_of(lib: &nikgob_library::Library, t: &StreamTrack, track: Option<TrackId>) -> v::StreamTrackRow {
     let row = track.and_then(|id| lib.get_track_row(id).ok().flatten());
     let album = t.album.as_ref();
+    let shared_local = row.as_ref().is_some_and(|r| !r.has_local && r.recording_local);
+    let elsewhere = if shared_local {
+        track.and_then(|id| lib.recording_album(id).ok().flatten()).map(|(_, title)| title)
+    } else {
+        None
+    };
+    let has_local = row.as_ref().is_some_and(|r| r.is_downloaded());
+    let temporary = !shared_local && row.as_ref().is_some_and(|r| r.is_temporary());
     v::StreamTrackRow {
         remote: t.id.clone(),
         title: t.title.clone(),
@@ -188,9 +203,9 @@ pub(crate) fn stream_row_of(lib: &nikgob_library::Library, t: &StreamTrack, trac
             .and_then(|id| lib.track_in_library(id).ok().flatten())
             .unwrap_or(false),
         liked: row.as_ref().is_some_and(|r| r.liked),
-        has_local: row.as_ref().is_some_and(|r| r.has_local),
-        temporary: row.as_ref().is_some_and(|r| r.is_temporary()),
-        elsewhere: None,
+        has_local,
+        temporary,
+        elsewhere,
         track,
         also_on: Vec::new(),
     }
@@ -471,7 +486,10 @@ impl Worker {
                         mine: view.have.mine,
                     };
                 }
-                view.liked = !view.tracks.is_empty() && view.tracks.iter().all(|t| t.liked);
+                view.liked = view
+                    .release
+                    .and_then(|r| self.lib.release_liked(r).ok())
+                    .unwrap_or_else(|| !view.tracks.is_empty() && view.tracks.iter().all(|t| t.liked));
             }
             PageData::Playlist(p) => {
                 view.title = p.name.clone();
@@ -496,9 +514,21 @@ impl Worker {
         view
     }
 
-    /// A row with its library track looked up.
+    /// A row with its library track looked up, falling back to read-only
+    /// cross-release local recording matching for un-added album views.
     pub(crate) fn stream_row_auto(&self, t: &StreamTrack) -> v::StreamTrackRow {
-        self.stream_row(t, self.library_track_of(t))
+        let mut row = self.stream_row(t, self.library_track_of(t));
+        if !row.has_local
+            && let Ok(Some((_, album, twin_liked))) = self.lib.matching_local_recording(t)
+        {
+            row.has_local = true;
+            row.temporary = false;
+            row.liked = row.liked || twin_liked;
+            if row.elsewhere.is_none() {
+                row.elsewhere = album;
+            }
+        }
+        row
     }
 
     pub(crate) fn stream_row(&self, t: &StreamTrack, track: Option<TrackId>) -> v::StreamTrackRow {

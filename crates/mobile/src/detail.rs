@@ -473,6 +473,7 @@ fn stream_track_list(
                 Next,
                 Queue,
                 Download,
+                SaveYoutube,
                 Album,
                 Artist,
             }
@@ -488,6 +489,10 @@ fn stream_track_list(
             if !t.has_local || t.temporary {
                 menu = menu.item(MenuItem::new(menus().download).icon(Icon::Download));
                 acts.push(Act::Download);
+            }
+            if !t.has_local && phone::youtube_available(state) {
+                menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+                acts.push(Act::SaveYoutube);
             }
             if t.album_id.as_ref().is_some_and(|a| on_album != Some(a)) {
                 menu = menu.item(MenuItem::new(menus().to_album).icon(Icon::Album));
@@ -505,6 +510,10 @@ fn stream_track_list(
                     Act::Next => out.push(Command::PlayStreamNext(vec![t.remote.clone()])),
                     Act::Queue => out.push(Command::EnqueueStream(vec![t.remote.clone()])),
                     Act::Download => out.push(Command::DownloadStream { tracks: vec![t.remote.clone()] }),
+                    Act::SaveYoutube => match t.track {
+                        Some(track_id) => out.push(Command::SaveTrackFromYoutube(track_id)),
+                        None => out.push(Command::SaveStreamFromYoutube(vec![t.remote.clone()])),
+                    },
                     Act::Album => {
                         if let Some(a) = &t.album_id {
                             page.nav = Some(Route::Stream(StreamPage::Album(a.clone())));
@@ -562,7 +571,7 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
             })
             .collect();
         let n = lines.len() as u32;
-        let local = shown.iter().filter(|&&i| d.tracks[i].has_local && !d.tracks[i].temporary).count() as u32;
+        let local = shown.iter().filter(|&&i| d.tracks[i].is_downloaded() && !d.tracks[i].temporary).count() as u32;
         let lacking = n.saturating_sub(local);
         let length: Duration = if mine { shown.iter().filter_map(|&i| d.tracks[i].duration).sum() } else { d.total_duration };
         let missing = lacking > 0 && !(d.partial && whole);
@@ -678,11 +687,15 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
             out.push(Command::AddWholeAlbum { id, on: true });
         }
 
+        let has_unlocal = shown.iter().any(|&i| !d.tracks[i].is_downloaded());
+        let can_save_yt = missing && has_unlocal && phone::youtube_available(state);
+
         #[derive(Clone, Copy)]
         enum AlbumMenu {
             Next,
             Queue,
             Radio,
+            SaveYoutube,
             AddWhole,
             KeepMine,
         }
@@ -694,6 +707,10 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
         acts.push(AlbumMenu::Queue);
         menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
         acts.push(AlbumMenu::Radio);
+        if can_save_yt {
+            menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+            acts.push(AlbumMenu::SaveYoutube);
+        }
         if d.partial {
             menu = menu.item(MenuItem::new(menus().add_album).icon(Icon::LibraryMusic));
             acts.push(AlbumMenu::AddWhole);
@@ -708,6 +725,7 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
                 AlbumMenu::Next => out.push(Command::PlayReleaseNext(id)),
                 AlbumMenu::Queue => out.push(Command::EnqueueRelease(id)),
                 AlbumMenu::Radio => out.push(Command::StartRadio { seed: RadioSeed::Album(id) }),
+                AlbumMenu::SaveYoutube => out.push(Command::SaveReleaseFromYoutube(id)),
                 AlbumMenu::AddWhole => out.push(Command::AddWholeAlbum { id, on: true }),
                 AlbumMenu::KeepMine => out.push(Command::AddWholeAlbum { id, on: false }),
             }
@@ -772,12 +790,13 @@ fn playlist_menu_commands(
     pins: &MeshPins,
 ) -> Vec<Command> {
     let Some(i) = pick else { return Vec::new() };
-    let idx_pin = if has_missing { 4 } else { 3 };
+    let idx_pin = if has_missing { 5 } else { 4 };
     match i {
         0 if !empty => vec![Command::PlayPlaylistNext(id)],
         1 if !empty => vec![Command::EnqueuePlaylist(id)],
         2 if !empty => vec![Command::StartRadio { seed: RadioSeed::Playlist(id) }],
-        i if has_missing && i == 3 => vec![Command::DownloadTracks(missing_ids.to_vec())],
+        3 if !empty => vec![Command::Share(nikgob_view::ShareTarget::Playlist(id))],
+        i if has_missing && i == 4 => vec![Command::DownloadTracks(missing_ids.to_vec())],
         i if i == idx_pin && can_toggle_pin => vec![Command::MeshSetPins {
             node_id: node_id.to_owned(),
             pins: toggle_pin(pins, id),
@@ -803,7 +822,7 @@ fn playlist_missing_action(
     let mut missing_total = 0usize;
     let mut unqueued = 0usize;
     let mut confirm = 0usize;
-    for t in tracks.iter().filter(|t| !t.has_local || t.temporary) {
+    for t in tracks.iter().filter(|t| !t.is_downloaded() || t.temporary) {
         missing_total += 1;
         let status = wishlist
             .iter()
@@ -861,8 +880,8 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
             format!("{} • {}", text::tracks(d.tracks.len() as u64), text::total(d.total_duration))
         };
         let empty = d.tracks.is_empty();
-        let local_count = d.tracks.iter().filter(|t| t.has_local && !t.temporary).count();
-        let missing_ids: Vec<TrackId> = d.tracks.iter().filter(|t| !t.has_local || t.temporary).map(|t| t.id).collect();
+        let local_count = d.tracks.iter().filter(|t| t.is_downloaded() && !t.temporary).count();
+        let missing_ids: Vec<TrackId> = d.tracks.iter().filter(|t| !t.is_downloaded() || t.temporary).map(|t| t.id).collect();
         let all_downloaded = !empty && missing_ids.is_empty();
         let pins = &state.mesh.this.pins;
         let favorites_profile = matches!(state.mesh.this.profile, nikgob_view::MeshProfile::Favorites { .. });
@@ -972,8 +991,9 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
             .align_right(true)
             .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!empty))
             .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!empty))
-            .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(!empty));
-        // «Докачать недостающие» sits at index 3, and the pin row after it.
+            .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(!empty))
+            .item(MenuItem::new(menus().share).icon(Icon::Share).enabled(!empty));
+        // «Докачать недостающие» sits at index 4, and the pin row after it.
         if has_missing {
             menu = menu.item(MenuItem::new(mobile().download_missing).icon(Icon::Download));
         }
@@ -1268,16 +1288,36 @@ fn stream_album_body(
         }
     }
     let remotes: Vec<RemoteId> = v.tracks.iter().map(|t| t.remote.clone()).collect();
-    let menu = Menu::new(("st-album-menu", id))
-        .align_center(true)
-        .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled))
-        .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled))
-        .item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
-    match menu.attach(&resp[2]) {
-        Some(0) => out.push(Command::PlayStreamNext(remotes)),
-        Some(1) => out.push(Command::EnqueueStream(remotes)),
-        Some(2) => out.push(Command::StartRadio { seed: RadioSeed::StreamAlbum(id.clone()) }),
-        _ => {}
+    let has_unlocal = v.tracks.iter().any(|t| !t.has_local);
+    let can_save_yt = enabled && has_unlocal && phone::youtube_available(state);
+    #[derive(Clone, Copy)]
+    enum StAlbumMenu {
+        Next,
+        Queue,
+        Radio,
+        SaveYoutube,
+    }
+    let mut menu = Menu::new(("st-album-menu", id)).align_center(true);
+    let mut acts = Vec::new();
+    menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
+    acts.push(StAlbumMenu::Next);
+    menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
+    acts.push(StAlbumMenu::Queue);
+    menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
+    acts.push(StAlbumMenu::Radio);
+    if can_save_yt {
+        menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+        acts.push(StAlbumMenu::SaveYoutube);
+    }
+    if let Some(pick) = menu.attach(&resp[2])
+        && let Some(act) = acts.get(pick).copied()
+    {
+        match act {
+            StAlbumMenu::Next => out.push(Command::PlayStreamNext(remotes)),
+            StAlbumMenu::Queue => out.push(Command::EnqueueStream(remotes)),
+            StAlbumMenu::Radio => out.push(Command::StartRadio { seed: RadioSeed::StreamAlbum(id.clone()) }),
+            StAlbumMenu::SaveYoutube => out.push(Command::SaveStreamFromYoutube(remotes)),
+        }
     }
 
     stream_track_list(
@@ -1348,11 +1388,13 @@ fn stream_playlist_body(
         .align_center(true)
         .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled))
         .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled))
-        .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(enabled));
+        .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(enabled))
+        .item(MenuItem::new(menus().share).icon(Icon::Share));
     match menu.attach(&resp[1]) {
         Some(0) => out.push(Command::PlayStreamNext(remotes)),
         Some(1) => out.push(Command::EnqueueStream(remotes)),
         Some(2) => out.push(Command::StartRadio { seed: RadioSeed::StreamPlaylist(id.clone()) }),
+        Some(3) => out.push(Command::Share(nikgob_view::ShareTarget::StreamPlaylist(id.clone()))),
         _ => {}
     }
 
@@ -1595,8 +1637,8 @@ mod tests {
         let sent = playlist_menu_commands(None, false, false, true, id, &[], "node", &pins);
         assert!(sent.is_empty(), "{sent:?}");
         assert!(!sent.iter().any(|c| matches!(c, Command::DownloadTracks(_))));
-        // Index 3 is the pin row when nothing is missing: never a download.
-        let sent = playlist_menu_commands(Some(3), false, false, true, id, &[], "node", &pins);
+        // Index 4 is the pin row when nothing is missing: never a download.
+        let sent = playlist_menu_commands(Some(4), false, false, true, id, &[], "node", &pins);
         assert!(!sent.iter().any(|c| matches!(c, Command::DownloadTracks(_))), "{sent:?}");
     }
 
@@ -1613,14 +1655,15 @@ mod tests {
         assert_eq!(pick(0, false, true, true, &missing), vec![Command::PlayPlaylistNext(id)]);
         assert_eq!(pick(1, false, true, true, &missing), vec![Command::EnqueuePlaylist(id)]);
         assert_eq!(pick(2, false, true, true, &missing), vec![Command::StartRadio { seed: RadioSeed::Playlist(id) }]);
-        assert_eq!(pick(3, false, true, true, &missing), vec![Command::DownloadTracks(missing.to_vec())]);
-        assert!(matches!(pick(4, false, true, true, &missing).as_slice(), [Command::MeshSetPins { .. }]));
-        // Nothing missing: the pin row is at 3, and an empty playlist stays
+        assert_eq!(pick(3, false, true, true, &missing), vec![Command::Share(nikgob_view::ShareTarget::Playlist(id))]);
+        assert_eq!(pick(4, false, true, true, &missing), vec![Command::DownloadTracks(missing.to_vec())]);
+        assert!(matches!(pick(5, false, true, true, &missing).as_slice(), [Command::MeshSetPins { .. }]));
+        // Nothing missing: the pin row is at 4, and an empty playlist stays
         // empty whatever is asked of it.
-        assert!(matches!(pick(3, false, false, true, &[]).as_slice(), [Command::MeshSetPins { .. }]));
+        assert!(matches!(pick(4, false, false, true, &[]).as_slice(), [Command::MeshSetPins { .. }]));
         assert!(pick(0, true, true, true, &missing).is_empty());
         // A pin row that cannot be toggled asks for nothing.
-        assert!(pick(4, false, true, false, &missing).is_empty());
+        assert!(pick(5, false, true, false, &missing).is_empty());
     }
 
     #[test]
@@ -1649,6 +1692,7 @@ mod tests {
             quality: None,
             source: None,
             has_local,
+            recording_local: false,
             liked: false,
             cover: None,
             clip: false,

@@ -52,6 +52,9 @@ impl Worker {
         let prefs = self.state.read().prefs.clone();
         let Some(snap) = self.snapshot() else { return };
         let Some(run) = self.recs.radio.run.as_mut() else { return };
+        if run.autoplay && self.queue.repeat != v::Repeat::Off {
+            return;
+        }
         let share = super::super::new_share(&prefs, run.kind());
         // New music waits for YouTube Music's pause too.
         if self.pause_left(Service::Youtube).is_some() {

@@ -186,10 +186,15 @@ const KEEP_MAX: usize = 4096;
 pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
     use std::hash::{Hash, Hasher};
     let ctx = painter.ctx();
-    let kept = ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Kept>>>(egui::Id::new("md3e-kept-galleys"))
-            .clone()
-    });
+    let id = egui::Id::new("md3e-kept-galleys");
+    let kept = ctx
+        .data(|d| d.get_temp::<Arc<std::sync::Mutex<Kept>>>(id))
+        .unwrap_or_else(|| {
+            ctx.data_mut(|d| {
+                d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Kept>>>(id)
+                    .clone()
+            })
+        });
     let (now, pass) = (ctx.input(|i| i.time), ctx.cumulative_pass_nr());
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();

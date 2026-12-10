@@ -88,30 +88,30 @@
 
     const MIN: Duration = Duration::from_secs(60);
 
-    /// The first retry: five minutes, unless every source that said no
+    /// The first retry: [`LATER_FIRST`], unless every source that said no
     /// asked for longer; then not before the first of them is back.
     #[test]
     fn a_retry_waits_for_the_first_source_back() {
         let r = plan_retry(1, &[(SourceKey::Tidal, None)], &[]);
         assert_eq!(r, Retry { wait: LATER_FIRST, ask: vec![SourceKey::Tidal] });
-        // Qobuz is out of its day's requests for 6 h, Tidal set aside 30 min:
-        // Tidal's half hour, and only Tidal is named.
-        let r = plan_retry(1, &[(SourceKey::Qobuz, Some(360 * MIN)), (SourceKey::Tidal, Some(30 * MIN))], &[]);
-        assert_eq!(r, Retry { wait: 30 * MIN, ask: vec![SourceKey::Tidal] });
+        // Qobuz is out of its day's requests for 6 h, Tidal set aside 60 min:
+        // Tidal's hour, and only Tidal is named.
+        let r = plan_retry(1, &[(SourceKey::Qobuz, Some(360 * MIN)), (SourceKey::Tidal, Some(60 * MIN))], &[]);
+        assert_eq!(r, Retry { wait: 60 * MIN, ask: vec![SourceKey::Tidal] });
         // One of them can be asked any time: the backoff, doubling.
         let r = plan_retry(3, &[(SourceKey::Qobuz, Some(360 * MIN)), (SourceKey::Tidal, None)], &[]);
-        assert_eq!(r, Retry { wait: 20 * MIN, ask: vec![SourceKey::Tidal] });
+        assert_eq!(r, Retry { wait: 120 * MIN, ask: vec![SourceKey::Tidal] });
         // Never past a day, never more than the longest backoff otherwise.
         assert_eq!(plan_retry(1, &[(SourceKey::Qobuz, Some(72 * 60 * MIN))], &[]).wait, ASIDE_LONGEST);
         assert_eq!(plan_retry(30, &[(SourceKey::Tidal, None)], &[]).wait, LATER_LONGEST);
     }
 
     /// The sources that had nothing for the item are asked again with the
-    /// retry once their answer is six hours old: Soulseek answered 5 h 50
-    /// ago and the retry is in 20 min, torrents a minute ago.
+    /// retry once their answer is [`ASK_AGAIN_AFTER`] old: Soulseek answered
+    /// 23 h ago and the retry is in 2 h, torrents a minute ago.
     #[test]
     fn a_retry_asks_again_what_had_nothing_long_ago() {
-        let others = [(SourceKey::Soulseek, 350 * MIN), (SourceKey::Torrents, MIN)];
+        let others = [(SourceKey::Soulseek, 23 * 60 * MIN), (SourceKey::Torrents, MIN)];
         let r = plan_retry(3, &[(SourceKey::Tidal, None)], &others);
         assert_eq!(r.ask, [SourceKey::Tidal, SourceKey::Soulseek]);
     }
@@ -374,6 +374,7 @@
             codec: None,
             active_kind: Some(SourceKind::LocalFile),
             has_local,
+            recording_local: false,
             liked: false,
             credit: Default::default(),
             youtube_id: None,

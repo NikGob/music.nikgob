@@ -1,138 +1,49 @@
-//! «Rhythmax» (odskyler): a hifi API with its own Tidal accounts, the one
-//! site of this class that answered without a check when the source was
-//! written. It is not the hifi-api protocol of [`crate::tidal`]: the
-//! catalogue is Tidal's own v1 API, asked with a token a Cloudflare Worker
-//! hands out, and the file comes as an MPEG-DASH manifest of FLAC frames
-//! that is remuxed here into a plain `.flac` without decoding anything.
+//! «Rhythmax» (odskyler): a hifi API with its own Tidal accounts.
+//! The catalogue is Tidal's own v1 API ([`super::tidal_cat`]), and each
+//! track's audio comes as an MPEG-DASH manifest of FLAC frames remuxed into
+//! a plain `.flac` without decoding anything. Supports both tracks and whole
+//! albums.
 //!
-//! Two tokens, both free and both cached until shortly before they expire:
-//! the catalogue one ([`CATALOGUE_TOKEN`]) and the file one (`{base}/token`).
-//! A 401 drops the cached token and asks once more.
-//!
-//! The manifest's `uri` is a static MPD: an initialization segment (an
-//! `ftyp` + `moov` whose `stsd` carries the FLAC `dfLa` metadata blocks)
-//! and numbered media segments whose `mdat` payloads are the FLAC frames in
-//! order. The `.flac` is `fLaC`, the `dfLa` blocks, then every payload.
+//! Temporary account pool dips (`active: 0`) or upstream 429 spikes pause
+//! the base briefly (a few minutes) instead of triggering a 3–24h ban.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nikgob_core::indexer::BoxFuture;
-use nikgob_core::model::Codec;
-use nikgob_core::source::{Fetched, Format, Offer, OfferScope, Progress, SourceError, SourceKey, Want, WantScope};
-use serde::Deserialize;
+use nikgob_core::source::{Fetched, Offer, Progress, SourceError, Want, WantScope};
 
-use crate::dash::{Plan, classify, read_bytes, write_flac};
-use crate::http::{PAGE_TIMEOUT, Pace, Reply, client, safe_name, unreachable};
+use crate::album::{Patience, fetch_each, left_out};
+use crate::dash::{Plan, read_bytes, write_flac};
+use crate::http::{client, safe_name};
 use crate::instances::Instances;
-use crate::text::catalogue_queries;
 
+use super::tidal_cat::{TidalCatalogue, Token, album_offer, checked, enc, id_text, quality_of, read_with, track_offer, with_version};
 use super::{Backend, DEFAULT_RHYTHMAX};
 
-/// Where the catalogue token comes from: a Cloudflare Worker, free, no
-/// account of ours.
-const CATALOGUE_TOKEN: &str = "https://auth.odskyler.workers.dev/token";
-/// Tidal's own catalogue, as the web app asks it.
-const CATALOGUE: &str = "https://api.tidal.com/v1";
 /// The quality asked of the manifest: up to 24-bit Hi-Res FLAC. Tidal's
 /// adaptive MPD lists every available tier; [`Plan::of`] picks the best
 /// FLAC representation (24-bit hi-res when the track has one, CD FLAC
 /// otherwise).
 const QUALITY: &str = "HI_RES_LOSSLESS";
-/// A token is fetched again this long before it expires.
-const TOKEN_SLACK: Duration = Duration::from_secs(30);
-/// A token is never trusted for longer than this, whatever it says: an
-/// `expires_in` of `u64::MAX` is not a date.
-const LONGEST_TOKEN: Duration = Duration::from_secs(24 * 3600);
 /// The base is probed at most this often.
-const HEALTH_EVERY: Duration = Duration::from_secs(30 * 60);
+const HEALTH_EVERY: Duration = Duration::from_secs(15 * 60);
 /// One request to one site per this.
 const PACE: Duration = Duration::from_secs(1);
-
-/// A token and when it stops being good.
-#[derive(Clone)]
-struct Token {
-    value: String,
-    until: Instant,
-}
-
-#[derive(Deserialize)]
-struct TokenAnswer {
-    access_token: String,
-    #[serde(default)]
-    expires_in: u64,
-}
-
-impl Token {
-    fn of(body: &str) -> Result<Self, SourceError> {
-        let answer: TokenAnswer = serde_json::from_str(body).map_err(|e| SourceError::Parse(format!("a token: {e}")))?;
-        let life = Duration::from_secs(answer.expires_in).min(LONGEST_TOKEN).saturating_sub(TOKEN_SLACK);
-        Ok(Self { value: answer.access_token, until: Instant::now() + life })
-    }
-
-    fn good(&self) -> bool {
-        self.until > Instant::now()
-    }
-}
-
-#[derive(Deserialize)]
-struct Found {
-    #[serde(default)]
-    items: Vec<Item>,
-}
-
-/// One track of Tidal's catalogue answer.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Item {
-    id: serde_json::Value,
-    title: String,
-    #[serde(default)]
-    version: Option<String>,
-    /// Seconds.
-    #[serde(default)]
-    duration: Option<u32>,
-    #[serde(default)]
-    isrc: Option<String>,
-    #[serde(default)]
-    audio_quality: Option<String>,
-    #[serde(default)]
-    media_metadata: Option<MediaMetadata>,
-    #[serde(default)]
-    artist: Option<Named>,
-    #[serde(default)]
-    album: Option<Album>,
-}
-
-#[derive(Deserialize, Default)]
-struct MediaMetadata {
-    #[serde(default)]
-    tags: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Named {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Album {
-    #[serde(default)]
-    title: String,
-}
+/// Short retry pause when Rhythmax's account pool dips to zero active
+/// accounts (recovered automatically when accounts rotate back).
+const NO_ACTIVE_PAUSE: Duration = Duration::from_secs(3 * 60);
+/// Short retry pause when Rhythmax reports upstream Tidal 429 inside a 500.
+const UPSTREAM_429_PAUSE: Duration = Duration::from_secs(2 * 60);
 
 pub struct Rhythmax {
     /// The bases asked, each with its own pause.
     instances: Instances,
-    /// One request to Tidal's catalogue per this.
-    catalogue: Pace,
+    /// Shared Tidal v1 catalogue (search + album tracks).
+    catalogue: TidalCatalogue,
     http: reqwest::Client,
-    /// The catalogue's address and its token's, the built-in ones or a
-    /// test's.
-    api: String,
-    token_url: String,
-    catalogue_token: tokio::sync::Mutex<Option<Token>>,
     /// The file token and the base it came from.
     file_token: tokio::sync::Mutex<Option<(String, Token)>>,
     /// When the bases were last probed.
@@ -140,31 +51,30 @@ pub struct Rhythmax {
 }
 
 impl Rhythmax {
-    /// The backend on `urls`, asking Tidal's catalogue with the token
-    /// `auth.odskyler.workers.dev` hands out.
+    /// The backend on `urls`.
     pub fn new(urls: &[String]) -> Self {
-        Self::with(urls, CATALOGUE, CATALOGUE_TOKEN, PACE)
-    }
-
-    /// `api` and `token` are the catalogue's addresses and `every` the pace
-    /// between requests: the built-in ones, or a test's.
-    fn with(urls: &[String], api: &str, token: &str, every: Duration) -> Self {
+        let http = client();
         Self {
-            instances: Instances::with_own(urls, DEFAULT_RHYTHMAX, true, every),
-            catalogue: Pace::new(every),
-            http: client(),
-            api: api.trim_end_matches('/').to_owned(),
-            token_url: token.to_owned(),
-            catalogue_token: tokio::sync::Mutex::new(None),
+            instances: Instances::with_own(urls, DEFAULT_RHYTHMAX, true, PACE),
+            catalogue: TidalCatalogue::new(http.clone(), PACE),
+            http,
             file_token: tokio::sync::Mutex::new(None),
             probed: tokio::sync::Mutex::new(None),
         }
     }
 
-    /// The bases are probed at most every [`HEALTH_EVERY`], so one whose
-    /// accounts are all gone is skipped before a wish asks it. Between
-    /// probes nothing is asked: a call through [`Instances`] would count as
-    /// an answer and wipe the strikes of a base that is failing.
+    #[cfg(test)]
+    fn with(urls: &[String], api: &str, token: &str, every: Duration) -> Self {
+        let http = client();
+        Self {
+            instances: Instances::with_own(urls, DEFAULT_RHYTHMAX, true, every),
+            catalogue: TidalCatalogue::with(http.clone(), api, token, every),
+            http,
+            file_token: tokio::sync::Mutex::new(None),
+            probed: tokio::sync::Mutex::new(None),
+        }
+    }
+
     async fn health(&self) -> Result<(), SourceError> {
         let fresh = self.probed.lock().await.is_none_or(|t| t.elapsed() >= HEALTH_EVERY);
         if !fresh {
@@ -173,30 +83,16 @@ impl Rhythmax {
             }
             let urls = self.instances.urls();
             if urls.iter().all(|u| self.instances.paused(u)) {
-                return Err(SourceError::Blocked("every base is sitting out".into()));
+                return Err(SourceError::RateLimited { retry_after: Some(NO_ACTIVE_PAUSE) });
             }
             return Ok(());
         }
         let http = &self.http;
         let r = self.instances.call(|base| async move { probe(http, &base).await.map(|()| base) }).await;
-        // A probe that failed is asked again on the next wish; the base's
-        // own pause keeps that from being a request every time.
         if r.is_ok() {
             *self.probed.lock().await = Some(Instant::now());
         }
         r.map(|_| ())
-    }
-
-    /// The catalogue token, fetched again when it is spent.
-    async fn catalogue_token(&self) -> Result<String, SourceError> {
-        let mut slot = self.catalogue_token.lock().await;
-        if let Some(token) = slot.as_ref().filter(|t| t.good()) {
-            return Ok(token.value.clone());
-        }
-        let reply = read_with(&self.http, &self.token_url, None).await?;
-        let token = Token::of(&checked(reply)?)?;
-        *slot = Some(token.clone());
-        Ok(token.value)
     }
 
     /// The file token of `base`, fetched again when it is spent.
@@ -214,25 +110,6 @@ impl Rhythmax {
         Ok(token.value)
     }
 
-    /// Tidal's catalogue answer for `query`, with the catalogue token; a
-    /// 401 drops the token and asks once more.
-    async fn tracks(&self, query: &str) -> Result<Found, SourceError> {
-        let url = format!("{}/search/tracks?query={}&limit=25&offset=0&countryCode=US", self.api, enc(query));
-        let mut again = true;
-        loop {
-            let token = self.catalogue_token().await?;
-            self.catalogue.wait().await;
-            let reply = read_with(&self.http, &url, Some(&token)).await?;
-            if reply.status == 401 && again {
-                again = false;
-                *self.catalogue_token.lock().await = None;
-                continue;
-            }
-            let body = checked(reply)?;
-            return serde_json::from_str(&body).map_err(|e| SourceError::Parse(e.to_string()));
-        }
-    }
-
     /// The manifest's `uri` of `id` on `base`, with the file token; a 401
     /// drops the token and asks once more.
     async fn manifest(&self, base: &str, id: &str) -> Result<String, SourceError> {
@@ -247,6 +124,9 @@ impl Rhythmax {
                 *self.file_token.lock().await = None;
                 continue;
             }
+            if reply.status == 500 && reply.body.contains("(429)") {
+                return Err(SourceError::RateLimited { retry_after: Some(UPSTREAM_429_PAUSE) });
+            }
             return manifest_uri(&checked(reply)?);
         }
     }
@@ -257,6 +137,12 @@ impl Rhythmax {
         let mpd = read_bytes(&self.http, &uri, None).await?;
         let plan = Plan::of(&mpd)?;
         write_flac(&self.http, &plan, dest, progress).await
+    }
+
+    async fn fetch_track(&self, id: &str, dest: &Path, progress: &Progress) -> Result<PathBuf, SourceError> {
+        self.instances
+            .call(|base| async move { self.fetch_one(&base, id, dest, progress).await })
+            .await
     }
 }
 
@@ -273,24 +159,29 @@ impl Backend for Rhythmax {
         self.instances.urls()
     }
 
-    /// Tracks only: an album is asked of the backends that list one.
-    fn supports(&self, scope: WantScope) -> bool {
-        scope == WantScope::Track
+    fn supports(&self, _scope: WantScope) -> bool {
+        true
     }
 
     fn search<'a>(&'a self, want: &'a Want) -> BoxFuture<'a, Result<Vec<Offer>, SourceError>> {
         Box::pin(async move {
-            if !self.supports(want.scope) {
-                return Ok(Vec::new());
-            }
             self.health().await?;
-            let mut out: Vec<Offer> = Vec::new();
-            for q in catalogue_queries(want) {
-                out.extend(self.tracks(&q).await?.items.iter().filter_map(offer_of));
-                if !out.is_empty() {
-                    break;
-                }
-            }
+            let mut out: Vec<Offer> = match want.scope {
+                WantScope::Track => self
+                    .catalogue
+                    .search_tracks(want)
+                    .await?
+                    .iter()
+                    .filter_map(|i| track_offer("Rhythmax", "rhythmax", i, true))
+                    .collect(),
+                WantScope::Album => self
+                    .catalogue
+                    .search_albums(want)
+                    .await?
+                    .iter()
+                    .filter_map(|i| album_offer("Rhythmax", "rhythmax", i, true))
+                    .collect(),
+            };
             out.dedup_by(|a, b| a.id == b.id);
             Ok(out)
         })
@@ -299,85 +190,50 @@ impl Backend for Rhythmax {
     fn fetch<'a>(
         &'a self,
         offer: &'a Offer,
-        _want: &'a Want,
+        want: &'a Want,
         dest: &'a Path,
         progress: Progress,
     ) -> BoxFuture<'a, Result<Fetched, SourceError>> {
         Box::pin(async move {
-            let id = offer
+            let rest = offer
                 .handle
                 .strip_prefix("rhythmax:")
                 .ok_or_else(|| SourceError::Parse(format!("not a Rhythmax handle: {}", offer.handle)))?;
-            let name = safe_name(offer.track_title.as_deref().unwrap_or(&offer.title));
-            let progress = &progress;
-            let path = self
-                .instances
-                .call(|base| {
-                    let name = name.clone();
-                    async move { self.fetch_one(&base, id, &dest.join(format!("{name}.flac")), progress).await }
+            if let Some(album_id) = rest.strip_prefix("album:") {
+                let tracks = self.catalogue.album_tracks(album_id).await?;
+                let mut rows: Vec<(String, String, String)> = Vec::new();
+                for (idx, t) in tracks.iter().enumerate() {
+                    if quality_of(t.audio_quality.as_deref(), t.media_metadata.as_ref(), true).is_none() {
+                        continue;
+                    }
+                    let Some(id) = id_text(&t.id) else { continue };
+                    let disc = t.volume_number.unwrap_or(1);
+                    let num = t.track_number.unwrap_or(idx as u32 + 1);
+                    let prefix = if disc > 1 { format!("{disc}-{num:02}") } else { format!("{num:02}") };
+                    let title = with_version(&t.title, t.version.as_deref());
+                    let name = format!("{prefix} - {}", safe_name(&title));
+                    rows.push((id, name, title));
+                }
+                let todo = left_out(rows, &want.got);
+                let total_tracks = todo.len() as u64;
+                let done = Arc::new(AtomicU64::new(0));
+                return fetch_each(todo, Patience::default(), |id, name| {
+                    let done = done.clone();
+                    let progress = progress.clone();
+                    async move {
+                        let quiet: Progress = Arc::new(|_, _| {});
+                        let path = self.fetch_track(&id, &dest.join(format!("{name}.flac")), &quiet).await?;
+                        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                        progress(n, Some(total_tracks));
+                        Ok(path)
+                    }
                 })
-                .await?;
+                .await;
+            }
+            let name = safe_name(offer.track_title.as_deref().unwrap_or(&offer.title));
+            let path = self.fetch_track(rest, &dest.join(format!("{name}.flac")), &progress).await?;
             Ok(Fetched::Files(vec![path]))
         })
-    }
-}
-
-fn has_tag(item: &Item, tag: &str) -> bool {
-    item.media_metadata.as_ref().is_some_and(|m| m.tags.iter().any(|t| t == tag))
-}
-
-/// The offer of one catalogue item, `None` for one that has no lossless
-/// version (the manifest would give only AAC, not a FLAC).
-fn offer_of(item: &Item) -> Option<Offer> {
-    let hi_res = item.audio_quality.as_deref() == Some("HI_RES_LOSSLESS")
-        || has_tag(item, "HIRES_LOSSLESS")
-        || has_tag(item, "HI_RES_LOSSLESS");
-    let lossless = hi_res || item.audio_quality.as_deref() == Some("LOSSLESS") || has_tag(item, "LOSSLESS");
-    if !lossless {
-        return None;
-    }
-    let id = id_text(&item.id)?;
-    let title = with_version(&item.title, item.version.as_deref());
-    let artist = item.artist.as_ref().map(|a| a.name.clone()).filter(|n| !n.is_empty());
-    let format = if hi_res {
-        // Tidal's catalogue flags hi-res without naming the sample rate
-        // (44.1–192 kHz); 24-bit ranks it as hi-res without guessing a rate.
-        Format { bit_depth: Some(24), sample_rate: None, ..Format::new(Codec::Flac) }
-    } else {
-        Format { bit_depth: Some(16), sample_rate: Some(44_100), ..Format::new(Codec::Flac) }
-    };
-    Some(Offer {
-        source: SourceKey::Junkyard,
-        provider: "Rhythmax".into(),
-        id: format!("rhythmax:{id}"),
-        title: format!("{} — {title}", artist.as_deref().unwrap_or("?")),
-        artist,
-        track_title: Some(title),
-        album: item.album.as_ref().map(|a| a.title.clone()).filter(|t| !t.is_empty()),
-        duration_ms: item.duration.map(|d| d * 1000),
-        isrc: item.isrc.clone(),
-        scope: OfferScope::Track,
-        format: Some(format),
-        size_bytes: None,
-        seeders: None,
-        info_url: None,
-        handle: format!("rhythmax:{id}"),
-    })
-}
-
-fn id_text(v: &serde_json::Value) -> Option<String> {
-    match v {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-/// A version the title does not already say.
-fn with_version(title: &str, version: Option<&str>) -> String {
-    match version.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) if !title.to_lowercase().contains(&v.to_lowercase()) => format!("{title} ({v})"),
-        _ => title.to_owned(),
     }
 }
 
@@ -404,46 +260,15 @@ fn manifest_uri(body: &str) -> Result<String, SourceError> {
         .ok_or(SourceError::NothingToFetch)
 }
 
-/// The health answer of a base: no active account is a refusal, so the
-/// base sits out.
+/// The health answer of a base: `active: 0` is a short rate-limit pause
+/// ([`NO_ACTIVE_PAUSE`]) instead of a long bot-check ban.
 async fn probe(http: &reqwest::Client, base: &str) -> Result<(), SourceError> {
     let body = checked(read_with(http, &format!("{base}/"), None).await?)?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| SourceError::Parse(format!("the health: {e}")))?;
     match v.get("active").and_then(serde_json::Value::as_u64) {
-        Some(0) => Err(SourceError::Blocked("no active account".into())),
+        Some(0) => Err(SourceError::RateLimited { retry_after: Some(NO_ACTIVE_PAUSE) }),
         _ => Ok(()),
     }
-}
-
-/// The body of a reply that came, or the error it is.
-fn checked(reply: Reply) -> Result<String, SourceError> {
-    let status = reqwest::StatusCode::from_u16(reply.status).unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR);
-    if status.is_success() {
-        return Ok(reply.body);
-    }
-    Err(classify(status, &reply.body, reply.retry_after))
-}
-
-/// `url` with a bearer token, as [`crate::http::read`] reads it.
-async fn read_with(http: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Reply, SourceError> {
-    let mut req = http.get(url).timeout(PAGE_TIMEOUT);
-    if let Some(token) = token {
-        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-    }
-    let resp = req.send().await.map_err(unreachable)?;
-    let status = resp.status().as_u16();
-    let retry_after = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(Duration::from_secs);
-    let body = resp.text().await.map_err(unreachable)?;
-    Ok(Reply { status, body, retry_after })
-}
-
-fn enc(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 #[cfg(test)]
@@ -452,14 +277,16 @@ mod tests {
     use std::sync::Arc;
 
     use nikgob_core::model::score;
-    use nikgob_core::source::Source;
+    use nikgob_core::source::{Source, SourceKey};
     use wiremock::matchers::{path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::super::tidal_cat::TrackItem;
 
     /// One real item of `/search/tracks`, trimmed.
     const ITEM: &str = r#"{"id":172802834,"title":"Warum warum (Supraland Credits Song)","version":null,"duration":161,"trackNumber":1,"volumeNumber":1,"isrc":"DEHY11900690","audioQuality":"LOSSLESS","mediaMetadata":{"tags":["LOSSLESS"]},"artist":{"id":8563652,"name":"Con Fetti Pesto","type":"MAIN"},"artists":[{"id":8563652,"name":"Con Fetti Pesto","type":"MAIN"}],"album":{"id":172802830,"title":"Warum Warum (Supraland Credits Song)","cover":"f287eadb-b7d0-40a8-875a-d3fbe4bec7e6"}}"#;
 
-    fn item(json: &str) -> Item {
+    fn item(json: &str) -> TrackItem {
         serde_json::from_str(json).unwrap()
     }
 
@@ -513,12 +340,9 @@ mod tests {
         assert!(Token::of(r#"{"access_token":"x","expires_in":18446744073709551615}"#).is_ok());
     }
 
-    /// A catalogue item becomes an offer of this source: CD or 24-bit Hi-Res
-    /// FLAC (from `audioQuality` or `mediaMetadata.tags`), the length in ms,
-    /// the artist, the title with its version.
     #[test]
     fn a_catalogue_item_becomes_an_offer() {
-        let offer = offer_of(&item(ITEM)).unwrap();
+        let offer = track_offer("Rhythmax", "rhythmax", &item(ITEM), true).unwrap();
         assert_eq!(offer.source, SourceKey::Junkyard);
         assert_eq!(offer.provider, "Rhythmax");
         assert_eq!(offer.handle, "rhythmax:172802834");
@@ -531,32 +355,28 @@ mod tests {
         assert_eq!(offer.quality(), score::CD_LOSSLESS);
         assert_eq!(offer.format.unwrap().label(), "FLAC");
 
-        // Real Tidal hi-res catalogue shape: audioQuality is still LOSSLESS,
-        // while mediaMetadata.tags carries HIRES_LOSSLESS.
         let tagged_hires = item(
             r#"{"id":68714461,"title":"Dreams","audioQuality":"LOSSLESS","mediaMetadata":{"tags":["LOSSLESS","HIRES_LOSSLESS"]}}"#,
         );
-        let hires_offer = offer_of(&tagged_hires).unwrap();
+        let hires_offer = track_offer("Rhythmax", "rhythmax", &tagged_hires, true).unwrap();
         assert_eq!(hires_offer.quality(), score::HI_RES_LOSSLESS);
         assert_eq!(hires_offer.format.as_ref().and_then(|f| f.bit_depth), Some(24));
         assert_eq!(hires_offer.format.as_ref().and_then(|f| f.sample_rate), None);
 
         let versioned = item(r#"{"id":7,"title":"Avant","version":"Remastered","audioQuality":"HI_RES_LOSSLESS"}"#);
-        let versioned_offer = offer_of(&versioned).unwrap();
+        let versioned_offer = track_offer("Rhythmax", "rhythmax", &versioned, true).unwrap();
         assert_eq!(versioned_offer.track_title.as_deref(), Some("Avant (Remastered)"));
         assert_eq!(versioned_offer.quality(), score::HI_RES_LOSSLESS);
 
         let legacy_mqa = item(r#"{"id":9,"title":"Legacy","audioQuality":"HI_RES","mediaMetadata":{"tags":["LOSSLESS","HIRES_LOSSLESS"]}}"#);
-        assert_eq!(offer_of(&legacy_mqa).unwrap().quality(), score::HI_RES_LOSSLESS);
+        assert_eq!(track_offer("Rhythmax", "rhythmax", &legacy_mqa, true).unwrap().quality(), score::HI_RES_LOSSLESS);
 
         let lossy = item(r#"{"id":8,"title":"Avant","audioQuality":"HIGH"}"#);
-        assert!(offer_of(&lossy).is_none(), "no lossless version: no offer");
+        assert!(track_offer("Rhythmax", "rhythmax", &lossy, true).is_none(), "no lossless version: no offer");
         let atmos_only = item(r#"{"id":10,"title":"Dreams","audioQuality":"LOW","mediaMetadata":{"tags":["DOLBY_ATMOS"]}}"#);
-        assert!(offer_of(&atmos_only).is_none(), "Dolby Atmos without FLAC: no offer");
+        assert!(track_offer("Rhythmax", "rhythmax", &atmos_only, true).is_none(), "Dolby Atmos without FLAC: no offer");
     }
 
-    /// A preview is no file; the two shapes of the answer both give the
-    /// `uri`.
     #[test]
     fn a_preview_is_no_file() {
         let full = r#"{"data":{"data":{"attributes":{"trackPresentation":"FULL","uri":"https://im-fa.manifest.tidal.com/1/manifests/x.mpd?token=1"}}}}"#;
@@ -569,11 +389,19 @@ mod tests {
         assert_eq!(manifest_uri(no_uri).unwrap_err(), SourceError::NothingToFetch);
     }
 
-    /// The whole chain against a mock: token, search, HI_RES_LOSSLESS
-    /// manifest, adaptive MPD (AAC + CD FLAC + 24-bit FLAC), init and two
-    /// hi-res segments, and the `.flac` on disk.
     #[tokio::test]
-    async fn the_whole_chain_gives_a_flac() {
+    async fn zero_active_accounts_is_a_short_rate_limit_not_a_long_ban() {
+        let server = MockServer::start().await;
+        Mock::given(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(r#"{"accounts":44,"active":0}"#, "application/json"))
+            .mount(&server)
+            .await;
+        let err = probe(&client(), &server.uri()).await.unwrap_err();
+        assert_eq!(err, SourceError::RateLimited { retry_after: Some(NO_ACTIVE_PAUSE) });
+    }
+
+    #[tokio::test]
+    async fn the_whole_chain_gives_a_flac_for_track_and_album() {
         let server = MockServer::start().await;
         let json = |body: String| ResponseTemplate::new(200).set_body_raw(body, "application/json");
         let init = init_segment();
@@ -596,6 +424,11 @@ mod tests {
                 json(r#"{"access_token":"cat-token","clientName":"x","expires_in":14400,"scope":"","token_type":"Bearer"}"#.into()),
             ),
             ("/v1/search/tracks", json(format!(r#"{{"items":[{ITEM}],"totalNumberOfItems":1}}"#))),
+            (
+                "/v1/search/albums",
+                json(r#"{"items":[{"id":172802830,"title":"Warum Warum (Supraland Credits Song)","numberOfTracks":1,"duration":161,"audioQuality":"LOSSLESS","artist":{"name":"Con Fetti Pesto"}}]}"#.into()),
+            ),
+            ("/v1/albums/172802830/tracks", json(format!(r#"{{"items":[{ITEM}],"totalNumberOfItems":1}}"#))),
             ("/track.mpd", ResponseTemplate::new(200).set_body_raw(adaptive_mpd, "application/dash+xml")),
             ("/hires/0.mp4", ResponseTemplate::new(200).set_body_bytes(init)),
             ("/hires/1.mp4", ResponseTemplate::new(200).set_body_bytes(first)),
@@ -631,5 +464,14 @@ mod tests {
         assert!(bytes.starts_with(b"fLaC"), "a FLAC file");
         assert!(bytes.ends_with(b"frame-two"), "the last segment's frames");
         assert!(bytes.windows(9).any(|w| w == b"frame-one".as_slice()), "the first segment's frames");
+
+        let album_want = Want { scope: WantScope::Album, title: None, ..want() };
+        let albums = junkyard.search(&album_want).await.unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].handle, "rhythmax:album:172802830");
+        let got = junkyard.fetch(&albums[0], &album_want, dir.path(), progress()).await.unwrap();
+        let Fetched::Files(files) = got else { panic!("{got:?}") };
+        assert_eq!(files.len(), 1);
+        assert!(std::fs::read(&files[0]).unwrap().starts_with(b"fLaC"));
     }
 }

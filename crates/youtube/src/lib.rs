@@ -379,6 +379,12 @@ impl Youtube {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(Duration::from_secs(20))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(false)
             .build()
             .map_err(|e| StreamError::Network(e.to_string()))?;
         let notes: AccountNotes = std::fs::read(config.data_dir.join(ACCOUNT_FILE))
@@ -431,6 +437,14 @@ impl Youtube {
     /// version, a pooled connection), so the first search of a session does
     /// not pay for it (~2.2 s instead of ~0.6 s). One small request.
     pub fn warm_up(&self) {
+        let http = self.inner.http.clone();
+        self.runtime.handle().spawn(async move {
+            let _ = http
+                .get("https://www.youtube.com/generate_204")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await;
+        });
         let inner = Arc::clone(&self.inner);
         self.runtime.handle().spawn(async move {
             let started = std::time::Instant::now();
@@ -440,6 +454,23 @@ impl Youtube {
                 Err(panic) => log::info!("youtube: warm-up failed: RustyPipe failed: {panic}"),
             }
         });
+    }
+
+    /// Opens an audio stream whose range fetches and reads are capped at `max_bytes`.
+    pub fn open_audio_prefix(&self, id: &str, max_bytes: u64) -> Result<Box<dyn AudioStream>, StreamError> {
+        if id.is_empty() {
+            return Err(StreamError::Unavailable);
+        }
+        if let Some(cached) = self.inner.cache.open(id) {
+            return Ok(Box::new(cached));
+        }
+        Ok(Box::new(stream_with_limit(
+            &self.inner,
+            self.runtime.handle().clone(),
+            id,
+            false,
+            Some(max_bytes),
+        )))
     }
 
     /// Runs `f` on the service's runtime; the returned future cancels it
@@ -682,6 +713,16 @@ pub(crate) fn map_err(e: RpError) -> StreamError {
 /// The audio of `id` over HTTP; a complete download goes to the cache when
 /// `keep`.
 fn stream(inner: &Arc<Inner>, runtime: tokio::runtime::Handle, id: &str, keep: bool) -> HttpStream {
+    stream_with_limit(inner, runtime, id, keep, None)
+}
+
+fn stream_with_limit(
+    inner: &Arc<Inner>,
+    runtime: tokio::runtime::Handle,
+    id: &str,
+    keep: bool,
+    max_bytes: Option<u64>,
+) -> HttpStream {
     let (inner2, id2) = (Arc::clone(inner), id.to_owned());
     // The first resolve may reuse a URL resolved lately; one after a
     // refusal forgets that URL, benches the client that gave it and asks
@@ -736,7 +777,10 @@ fn stream(inner: &Arc<Inner>, runtime: tokio::runtime::Handle, id: &str, keep: b
         let (inner, id) = (Arc::clone(inner), id.to_owned());
         Box::new(move |r: &range::Resolved, bytes: &mut dyn std::io::Read| inner.cache.store(&id, r, bytes)) as range::CompleteFn
     });
-    HttpStream::new(runtime, inner.http.clone(), resolve, on_complete)
+    match max_bytes {
+        Some(cap) => HttpStream::with_max_bytes(runtime, inner.http.clone(), resolve, on_complete, Some(cap)),
+        None => HttpStream::new(runtime, inner.http.clone(), resolve, on_complete),
+    }
 }
 
 /// Unix ms of a history entry. YouTube only gives the day; entries of one

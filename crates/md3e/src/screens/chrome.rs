@@ -143,6 +143,37 @@ pub struct Chrome {
     ask: Option<Ask>,
     ask_text: String,
     vol: Volume,
+    /// A play or pause asked from the interface that the player has not
+    /// shown yet: what to show (playing), and when it was asked. The play
+    /// buttons and the cover show it at once ([`settle_pending_play`]).
+    pub pending_play: Option<(bool, f64)>,
+}
+
+/// How long a play or pause asked from the interface shows before the
+/// player has said so; past it, what the player says.
+pub const PENDING_PLAY_S: f64 = 0.8;
+
+/// Whether the player shows itself playing: playing (not another device's
+/// that lost its link) or still opening the stream, as the play button
+/// takes it.
+pub(crate) fn plays(state: &ViewState) -> bool {
+    let p = &state.player;
+    (p.status == nikgob_view::Status::Playing && !super::output::lost(state))
+        || p.status == nikgob_view::Status::Buffering
+        || super::output::reconnecting(state)
+}
+
+/// What to show as playing at `now`: `pending` while the player (`truth`)
+/// has not caught up with it and it is younger than [`PENDING_PLAY_S`];
+/// otherwise `truth`, and `pending` is let go.
+pub fn settle_pending_play(pending: &mut Option<(bool, f64)>, truth: bool, now: f64) -> bool {
+    match *pending {
+        Some((target, at)) if target != truth && now < at + PENDING_PLAY_S && now >= at => target,
+        _ => {
+            *pending = None;
+            truth
+        }
+    }
 }
 
 /// ⏮: a second press within 400 ms of one that restarted the track goes to
@@ -160,6 +191,37 @@ pub fn press_previous(ctx: &Context, state: &ViewState, out: &mut Vec<Command>) 
 }
 
 impl Chrome {
+    // ---- play and pause -------------------------------------------------
+
+    /// Once a frame, before anything draws the play state: a press the
+    /// player has caught up with (or that went stale) is let go.
+    pub fn settle_play(&mut self, ctx: &Context, state: &ViewState) {
+        let now = ctx.input(|i| i.time);
+        settle_pending_play(&mut self.pending_play, plays(state), now);
+    }
+
+    /// The press the player has not shown yet, if any: what to show.
+    pub fn pending_play(&self) -> Option<bool> {
+        self.pending_play.map(|(target, _)| target)
+    }
+
+    /// The play button turns at once, before the player hears of it (the
+    /// command itself may follow later, as a tap on the cover's does).
+    pub fn show_toggled(&mut self, ctx: &Context, state: &ViewState) {
+        if state.player.current.is_none() && state.queue.next.is_empty() {
+            return;
+        }
+        let shown = self.pending_play().unwrap_or_else(|| plays(state));
+        self.pending_play = Some((!shown, ctx.input(|i| i.time)));
+    }
+
+    /// Plays or pauses from the interface (the play buttons, Space): the
+    /// button turns at once and the player is told.
+    pub fn toggle_play(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
+        self.show_toggled(ctx, state);
+        out.push(Command::TogglePlay);
+    }
+
     // ---- track menu -----------------------------------------------------
 
     fn item(act: Act, t: &TrackRow, state: &ViewState) -> MenuItem {
@@ -213,8 +275,12 @@ impl Chrome {
 
     /// The player's ⋮ while nothing plays ([`Self::own_rows`]) on
     /// `anchor`, right-aligned.
-    pub fn own_menu(&mut self, anchor: &Response, salt: &'static str, rows: Vec<Row<PlayerAct>>, state: &ViewState, out: &mut Vec<Command>) {
-        let (menu, picks) = super::pages::widgets::menu_of(("md3e-own-menu", salt), rows);
+    pub fn own_menu(&mut self, anchor: &Response, salt: &'static str, rows: impl FnOnce() -> Vec<Row<PlayerAct>>, state: &ViewState, out: &mut Vec<Command>) {
+        let key = ("md3e-own-menu", salt);
+        if Menu::attach_idle(anchor, key) {
+            return;
+        }
+        let (menu, picks) = super::pages::widgets::menu_of(key, rows());
         match menu.align_right(true).attach(anchor).and_then(|i| picks.get(i).copied()) {
             Some(PlayerAct::Own(Act::Volume)) => self.vol.pinned = Some(anchor.rect),
             Some(PlayerAct::Own(Act::Output)) => self.output.open_at(Id::new("md3e-output-menu"), anchor.rect),
@@ -307,19 +373,24 @@ impl Chrome {
         })
     }
 
-    /// A ⋮ menu of `rows` ([`Self::player_rows`]) on `anchor`, right-aligned.
+    /// A ⋮ menu of `rows` ([`Self::player_rows`]) on `anchor`, right-aligned;
+    /// `rows` is built only while the menu shows ([`Menu::attach_idle`]).
     #[allow(clippy::too_many_arguments)]
     pub fn track_menu(
         &mut self,
         anchor: &Response,
         salt: &'static str,
-        rows: Vec<Row<PlayerAct>>,
+        rows: impl FnOnce() -> Vec<Row<PlayerAct>>,
         track: &TrackRow,
         state: &ViewState,
         wh: Where,
         out: &mut Vec<Command>,
     ) {
-        let (menu, picks) = super::pages::widgets::menu_of(("md3e-track-menu", salt), rows);
+        let key = ("md3e-track-menu", salt);
+        if Menu::attach_idle(anchor, key) {
+            return;
+        }
+        let (menu, picks) = super::pages::widgets::menu_of(key, rows());
         if let Some(act) = menu.align_right(true).attach(anchor).and_then(|i| picks.get(i).copied()) {
             self.pick(&anchor.ctx, act, track, state, anchor.rect, wh, out);
         }
@@ -486,6 +557,7 @@ impl Chrome {
         self.dialogs(ctx, out);
         self.tag.show(ctx, state, out);
         self.volume_ui(ctx, state, out);
+        super::output::handoff_prune(ctx, state);
         super::output::popover(self, ctx, state, out);
         super::sleep_ui::dialog(ctx, state, out);
         super::sonic_route::dialog(ctx, state, out);
@@ -953,13 +1025,58 @@ mod tests {
 
     use nikgob_view::TrackId;
 
+    /// A press shows at once, holds until the player shows the same, and
+    /// lets go after [`PENDING_PLAY_S`] when the player never does.
+    #[test]
+    fn a_pressed_play_shows_until_the_player_catches_up_or_it_goes_stale() {
+        let mut pending = Some((false, 1.0));
+        assert!(!settle_pending_play(&mut pending, true, 1.01), "the pause shows at once");
+        assert!(!settle_pending_play(&mut pending, true, 1.5), "until the player hears it");
+        assert!(!settle_pending_play(&mut pending, false, 1.6), "the player caught up");
+        assert_eq!(pending, None, "and the press is let go");
+        assert!(settle_pending_play(&mut pending, true, 1.7), "the player's own state then");
+
+        let mut stale = Some((true, 2.0));
+        assert!(settle_pending_play(&mut stale, false, 2.0 + PENDING_PLAY_S * 0.5));
+        assert!(!settle_pending_play(&mut stale, false, 2.0 + PENDING_PLAY_S), "past its time: the truth");
+        assert_eq!(stale, None);
+
+        // Opening a stream counts as playing.
+        let mut state = ViewState::default();
+        state.player.status = nikgob_view::Status::Buffering;
+        assert!(plays(&state));
+        state.player.status = nikgob_view::Status::Paused;
+        assert!(!plays(&state));
+    }
+
+    /// The play buttons and Space turn the button before the player hears of
+    /// them; two presses in a row come back to what plays.
+    #[test]
+    fn toggling_shows_the_other_state_and_a_second_toggle_undoes_it() {
+        let ctx = Context::default();
+        let mut chrome = Chrome::default();
+        let mut state = ViewState::default();
+        let mut out = Vec::new();
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play(), None, "nothing to play: nothing shown");
+        state.player.current = Some(track(true, false));
+        state.player.status = nikgob_view::Status::Playing;
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play(), Some(false), "paused at once");
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play(), Some(true));
+        chrome.settle_play(&ctx, &state);
+        assert_eq!(chrome.pending_play(), None, "back to what plays");
+        assert_eq!(out.iter().filter(|c| matches!(c, Command::TogglePlay)).count(), 3);
+    }
+
     use crate::screens::pages::{LibraryRowsOf, TrackAct as A, library_track_rows, widgets::{SubId, row_acts, row_items, sub_rows}};
 
     fn track(has_local: bool, liked: bool) -> TrackRow {
         TrackRow {
             id: TrackId::new(), title: "Track".into(), artist: "Artist".into(),
             album: None, release_id: None, artists: Default::default(), disc_no: 1, track_no: 1,
-            duration: None, quality: None, source: None, has_local, liked, cover: None, clip: false, in_library: true, temporary: false,
+            duration: None, quality: None, source: None, has_local, recording_local: false, liked, cover: None, clip: false, in_library: true, temporary: false,
         }
     }
 

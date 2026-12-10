@@ -36,12 +36,22 @@ pub struct TrackRow {
     /// and menus keep asking for one.
     #[serde(default)]
     pub temporary: bool,
+    /// Another live track of the same recording (`recording_link`) has a real
+    /// local file (`quality_score > score::SAVED_STREAM`).
+    #[serde(default)]
+    pub recording_local: bool,
 }
 
 impl TrackRow {
     /// The first (main) credited artist.
     pub fn artist_id(&self) -> Option<ArtistId> {
         self.artists.main().copied()
+    }
+
+    /// Either this track has its own local file or another live copy of the
+    /// same recording has a real local file.
+    pub fn is_downloaded(&self) -> bool {
+        self.has_local || self.recording_local
     }
 }
 

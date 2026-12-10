@@ -77,6 +77,8 @@ impl Worker {
             .unwrap_or_default()
             .into_iter()
             .map(|k| k.remote.id)
+            // Unliked here, still listed there.
+            .chain(self.lib.remote_unlikes(service).unwrap_or_default().into_keys())
             .collect();
         let new: Vec<StreamTrack> = liked
             .iter()

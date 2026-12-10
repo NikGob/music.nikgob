@@ -9,7 +9,7 @@ use nikgob_core::i18n::activity::{fmt_count_in, fmt_heard_when_in, fmt_newest_in
 use nikgob_core::i18n::{Locale, activity_in, common_in, hours_minutes_in};
 use nikgob_core::model::{ArtistId, EventContext, EventType, PlaylistId, ReleaseId, TrackId, UnixMs};
 use nikgob_library::{
-    ArtistRow, ArtistSortKey, Library, PlaylistSummary, RecTrack, ReleaseRow, ReleaseSortKey, Sort, TrackFactsRow,
+    ArtistRow, Library, PlaylistSummary, RecTrack, ReleaseRow, ReleaseSortKey, Sort, TrackFactsRow,
     TrackRow, now_ms,
 };
 use nikgob_recs::rng::Rng;
@@ -339,17 +339,28 @@ impl Facts {
     }
 }
 
+#[cfg(test)]
 pub fn build(lib: &Library, visit: &Visit) -> HomeV2 {
+    let releases: Vec<ReleaseRow> = lib.releases(0, 20_000, Sort::desc(ReleaseSortKey::Added)).unwrap_or_default();
+    let artists: Vec<ArtistRow> = lib.artists(0, 20_000, Sort::asc(nikgob_library::ArtistSortKey::Name)).unwrap_or_default();
+    build_with_catalog(lib, visit, &releases, &artists)
+}
+
+pub(crate) fn build_with_catalog(
+    lib: &Library,
+    visit: &Visit,
+    releases: &[ReleaseRow],
+    artists: &[ArtistRow],
+) -> HomeV2 {
     let f = Facts::read(lib, visit.now);
     let history = !f.starts.is_empty() || !f.liked.is_empty();
-    let releases: Vec<ReleaseRow> = lib.releases(0, 20_000, Sort::desc(ReleaseSortKey::Added)).unwrap_or_default();
-    let worlds = worlds(&f, &releases, visit);
+    let worlds = worlds(&f, releases, visit);
     // The shelves and the shortcuts offer the user's albums: not an album
     // only a song or a few of which are theirs (those songs are on the
     // songs' rows).
     let albums: Vec<ReleaseRow> = releases.iter().filter(|r| visit.album_shows(r)).cloned().collect();
     let from_library = shelf(&f, &albums, visit, history);
-    let places = Places::read(lib, &albums, visit.local_only);
+    let places = Places::read(lib, &albums, artists, visit.local_only);
     // The epoch's shortcuts and «Слушать снова», kept; drawn at its first
     // visit (again once the taste profiles are read), by what the epochs
     // before showed.
@@ -378,7 +389,9 @@ pub fn build(lib: &Library, visit: &Visit) -> HomeV2 {
                 sc.extend(more.into_iter().take(want - sc.len()));
             }
             let fits = |t: &TrackId| f.rows.get(t).is_some_and(|r| r.in_library && (r.has_local || !visit.local_only));
-            let mut again: Vec<TrackRow> = k.again.iter().filter(|t| fits(t)).filter_map(|t| lib.get_track_row(*t).ok().flatten()).collect();
+            let again_ids: Vec<TrackId> = k.again.iter().copied().filter(|t| fits(t)).collect();
+            let mut again_rows = lib.get_track_rows(&again_ids).unwrap_or_default();
+            let mut again: Vec<TrackRow> = again_ids.into_iter().filter_map(|t| again_rows.remove(&t)).collect();
             if k.again.len() < again_n {
                 // More asked for: the epoch's draw goes on past what it
                 // showed, which stays as it was.
@@ -428,16 +441,16 @@ pub fn build(lib: &Library, visit: &Visit) -> HomeV2 {
 struct Places<'a> {
     releases: HashMap<ReleaseId, &'a ReleaseRow>,
     playlists: HashMap<PlaylistId, PlaylistSummary>,
-    artists: HashMap<ArtistId, ArtistRow>,
+    artists: HashMap<ArtistId, &'a ArtistRow>,
     local_only: bool,
 }
 
 impl<'a> Places<'a> {
-    fn read(lib: &Library, releases: &'a [ReleaseRow], local_only: bool) -> Self {
+    fn read(lib: &Library, releases: &'a [ReleaseRow], artists: &'a [ArtistRow], local_only: bool) -> Self {
         Self {
             releases: releases.iter().map(|r| (r.release.id, r)).collect(),
             playlists: lib.list_playlists().unwrap_or_default().into_iter().filter_map(|p| Some((p.id?, p))).collect(),
-            artists: lib.artists(0, 20_000, Sort::asc(ArtistSortKey::Name)).unwrap_or_default().into_iter().map(|a| (a.artist.id, a)).collect(),
+            artists: artists.iter().map(|a| (a.artist.id, a)).collect(),
             local_only,
         }
     }
@@ -450,7 +463,10 @@ impl<'a> Places<'a> {
                 Some(ShortcutRef::Release((*r).clone()))
             }
             Key::Playlist(p) => Some(ShortcutRef::Playlist(self.playlists.get(&p).filter(|p| p.track_count > 0)?.clone())),
-            Key::Artist(a) => Some(ShortcutRef::Artist(self.artists.get(&a).filter(|a| a.local_track_count > 0 || !self.local_only)?.clone())),
+            Key::Artist(a) => {
+                let a = self.artists.get(&a).filter(|a| a.local_track_count > 0 || !self.local_only)?;
+                Some(ShortcutRef::Artist((*a).clone()))
+            }
         }
     }
 
@@ -722,7 +738,8 @@ fn listen_again(lib: &Library, f: &Facts, visit: &Visit, exposure: &Exposure, li
         Some(p) => nikgob_recs::regions::spread(&eligible, &p.shares, limit),
         None => eligible.into_iter().take(limit).map(|e| e.0).collect(),
     };
-    picked.into_iter().filter_map(|t| lib.get_track_row(t).ok().flatten()).collect()
+    let mut rows = lib.get_track_rows(&picked).unwrap_or_default();
+    picked.into_iter().filter_map(|t| rows.remove(&t)).collect()
 }
 
 

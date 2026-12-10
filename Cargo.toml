@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.5"
 authors = ["NikGob <https://github.com/NikGob>"]
 edition = "2024"
 rust-version = "1.98"
@@ -51,6 +51,8 @@ dbg_macro = "warn"
 # times bigger and every link slower. Dependencies carry none at all.
 [profile.dev]
 debug = "line-tables-only"
+debug-assertions = false
+overflow-checks = false
 codegen-units = 32
 
 [profile.dev.build-override]
@@ -61,6 +63,8 @@ debug = false
 # caches to avoid per-binary PDB bloat and excessive disk churn.
 [profile.test]
 debug = false
+debug-assertions = true
+overflow-checks = true
 incremental = false
 
 [profile.dev.package."*"]
@@ -104,6 +108,15 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.nikgob-view]
+opt-level = 2
+
+[profile.dev.package.nikgob-mobile]
+opt-level = 2
+
+[profile.dev.package.nikgob-android]
+opt-level = 2
+
+[profile.dev.package.nikgob-playback]
 opt-level = 2
 
 # The player's loop (commands, the home and the recommendations it builds,
@@ -158,6 +171,15 @@ opt-level = 0
 [profile.test.package.nikgob-sources]
 opt-level = 0
 
+[profile.test.package.nikgob-mobile]
+opt-level = 0
+
+[profile.test.package.nikgob-android]
+opt-level = 0
+
+[profile.test.package.nikgob-playback]
+opt-level = 0
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -165,7 +187,8 @@ codegen-units = 1
 # The egui/winit forks fastframe's apps build against (see fastframe README).
 [patch.crates-io]
 ecolor = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-eframe = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
+# eframe 0.36.1 (crmne/egui ba6790f) patched for Android teardown/recreation and Windows GL context reuse (vendor/eframe/README.nikgob.md).
+eframe = { path = "vendor/eframe" }
 egui = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 egui-winit = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 egui_extras = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
@@ -173,9 +196,18 @@ egui_glow = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d2
 emath = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 epaint = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-winit = { git = "https://github.com/crmne/winit", rev = "ed7caa9023f10b397f5b6ec8284a840cbd8a6f65" }
+# winit (crmne/winit ed7caa9) patched to exit on Android MainEvent::Destroy and allow recreation (vendor/winit/README.nikgob.md).
+winit = { path = "vendor/winit" }
+# rustypipe 0.11.4 patched so offline visitor_data network errors return Err instead of panicking (vendor/rustypipe/README.nikgob.md).
+rustypipe = { path = "vendor/rustypipe" }
 # librespot-core 0.8.0 with a one-line fix so it builds next to librqbit (vendor/librespot-core/README.nikgob.md).
 librespot-core = { path = "vendor/librespot-core" }
 # librqbit-dualstack-sockets 0.7.0 that skips Windows per-datagram UDP receive errors, which
 # otherwise stop DHT and uTP for the session (vendor/librqbit-dualstack-sockets/README.nikgob.md).
 librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
+# librqbit 9.0.1 patched for passive seeding, global outgoing connect concurrency cap, and PEX fix (vendor/librqbit/README.nikgob.md).
+librqbit = { path = "vendor/librqbit" }
+# librqbit-dht 9.0.1 patched to remove duplicate DHT node requests and calm requery cadence (vendor/librqbit-dht/README.nikgob.md).
+librqbit-dht = { path = "vendor/librqbit-dht" }
+# librqbit-tracker-comms 9.0.1 patched with UDP/HTTP tracker backoff, 300s min interval, and single EVENT_COMPLETED (vendor/librqbit-tracker-comms/README.nikgob.md).
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

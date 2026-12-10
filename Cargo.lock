@@ -2032,7 +2032,6 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dpi"
 version = "0.1.1"
-source = "git+https://github.com/crmne/winit?rev=ed7caa9023f10b397f5b6ec8284a840cbd8a6f65#ed7caa9023f10b397f5b6ec8284a840cbd8a6f65"
 
 [[package]]
 name = "dpi"
@@ -2118,7 +2117,6 @@ dependencies = [
 [[package]]
 name = "eframe"
 version = "0.36.1"
-source = "git+https://github.com/crmne/egui?rev=ba6790fe7cf46e58e8d27ce1524cbfdee745e938#ba6790fe7cf46e58e8d27ce1524cbfdee745e938"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -4701,8 +4699,6 @@ dependencies = [
 [[package]]
 name = "librqbit"
 version = "9.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4349c0f35ede576a87cc2881dc6eb286ff7a1c8fc4d1f7fef95b5c5a530a7174"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4833,8 +4829,6 @@ dependencies = [
 [[package]]
 name = "librqbit-dht"
 version = "9.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "575f94f543c16de3088f8aa84175203d65437c8886dc24d383941f408dc26488"
 dependencies = [
  "anyhow",
  "backon",
@@ -4930,8 +4924,6 @@ dependencies = [
 [[package]]
 name = "librqbit-tracker-comms"
 version = "9.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b561cb29abec85eee031c998f9e0c987f82d3e193b087f4d2bdc8f00d825796c"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -5744,7 +5736,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nikgob"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "directories",
@@ -5798,7 +5790,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-align"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "hound",
  "log",
@@ -5819,7 +5811,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-android"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "android-activity",
  "eframe",
@@ -5827,6 +5819,7 @@ dependencies = [
  "libc",
  "log",
  "nikgob-core",
+ "nikgob-metadata",
  "nikgob-mobile",
  "rustls-platform-verifier",
  "serde_json",
@@ -5834,7 +5827,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-api"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "axum",
  "blake3",
@@ -5863,7 +5856,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-audio"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -5883,7 +5876,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-core"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "blake3",
  "directories",
@@ -5900,7 +5893,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-deezer"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5913,7 +5906,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-import"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5947,7 +5940,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-indexer-prowlarr"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5961,7 +5954,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-library"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5974,7 +5967,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mcp"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "env_logger",
  "log",
@@ -5987,7 +5980,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-md3e"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "egui",
  "egui_extras",
@@ -6008,7 +6001,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mesh"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "axum",
  "blake3",
@@ -6040,7 +6033,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-metadata"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "log",
  "nikgob-core",
@@ -6057,7 +6050,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mobile"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "directories",
  "eframe",
@@ -6090,11 +6083,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-motion"
-version = "0.1.0"
+version = "0.1.5"
 
 [[package]]
 name = "nikgob-playback"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -6108,7 +6101,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-recs"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "bliss-audio",
  "nikgob-core",
@@ -6123,7 +6116,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-runtime"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "crossbeam-channel",
  "fastrand",
@@ -6159,7 +6152,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sc-widget"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "log",
  "nikgob-audio",
@@ -6168,14 +6161,14 @@ dependencies = [
 
 [[package]]
 name = "nikgob-shapes"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "nikgob-soloist"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "cpal",
  "flate2",
@@ -6200,7 +6193,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soulseek"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "axum",
  "env_logger",
@@ -6227,7 +6220,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soundcloud"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "fastrand",
  "keyring-core",
@@ -6244,7 +6237,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sources"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6266,7 +6259,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-spotify"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "base64 0.22.1",
  "keyring-core",
@@ -6295,7 +6288,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-torrent"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "librqbit",
  "librqbit-utp",
@@ -6310,7 +6303,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-view"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "nikgob-core",
  "serde",
@@ -6319,7 +6312,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-youtube"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "env_logger",
  "fastrand",
@@ -6339,7 +6332,7 @@ dependencies = [
 
 [[package]]
 name = "nikgobd"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "directories",
  "env_logger",
@@ -8295,6 +8288,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -8336,6 +8330,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -8820,8 +8815,6 @@ dependencies = [
 [[package]]
 name = "rustypipe"
 version = "0.11.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bf8d7c42ac7860a078f63f90d6513dd3833585337e65b5fca9f74ddba2d59ef"
 dependencies = [
  "data-encoding",
  "fancy-regex",
@@ -12046,7 +12039,6 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "git+https://github.com/crmne/winit?rev=ed7caa9023f10b397f5b6ec8284a840cbd8a6f65#ed7caa9023f10b397f5b6ec8284a840cbd8a6f65"
 dependencies = [
  "ahash",
  "android-activity",

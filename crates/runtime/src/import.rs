@@ -11,7 +11,7 @@ use nikgob_core::lyrics::LyricsSource;
 use nikgob_core::i18n::status::StoredLine;
 use nikgob_core::model::{SourceOrigin, TrackId, WishlistId};
 use nikgob_import::{ImportConfig, ImportEvent, Importer, InboxWatcher, ItemId, Stage};
-use nikgob_metadata::{Metadata, MetadataConfig};
+use nikgob_metadata::{Http, Metadata, MetadataConfig};
 use nikgob_view::{self as v, Command};
 
 use crate::Worker;
@@ -38,7 +38,7 @@ impl Internal {
         match self {
             Self::Import(_) => "an import event".into(),
             Self::WishesLater => "the imported likes' wishes".into(),
-            Self::Stream(_) => "a streaming answer".into(),
+            Self::Stream(m) => format!("a streaming answer ({})", m.turn_name()),
             Self::Analysis(_) => "the sound analysis".into(),
             Self::Recs(m) => format!("the recommendations ({})", m.turn_name()),
             Self::LyricsFetched(..) | Self::LyricsEmbedded(..) | Self::Align(_) => "lyrics".into(),
@@ -273,6 +273,7 @@ enum ImportJobKind {
 pub(crate) struct ImportService {
     rt: tokio::runtime::Runtime,
     importer: Importer,
+    http: Option<(String, Http)>,
     metadata: Option<Metadata>,
     watch_inbox: bool,
     watcher: Option<InboxWatcher>,
@@ -321,11 +322,21 @@ impl ImportService {
             .build()
             .map_err(|e| log::error!("import runtime: {e}"))
             .ok()?;
-        let metadata = setup.metadata.as_ref().and_then(|c| {
-            Metadata::new(c)
-                .map_err(|e| log::warn!("online metadata disabled: {e}"))
-                .ok()
-        });
+        let (http, metadata) = match setup.metadata.as_ref() {
+            Some(c) => match Http::new(c) {
+                Ok(h) => {
+                    let meta = Metadata::from_http(h.clone(), c)
+                        .map_err(|e| log::warn!("online metadata disabled: {e}"))
+                        .ok();
+                    (Some((c.contact.clone(), h)), meta)
+                }
+                Err(e) => {
+                    log::warn!("online metadata disabled: {e}");
+                    (None, None)
+                }
+            },
+            None => (None, None),
+        };
         if let Some(meta) = &metadata {
             crate::lyrics::restore_pauses(meta, &library);
         }
@@ -367,6 +378,7 @@ impl ImportService {
         let mut svc = Self {
             rt,
             importer,
+            http,
             metadata,
             watch_inbox: setup.watch_inbox,
             watcher: None,
@@ -458,6 +470,17 @@ impl ImportService {
 
     pub(crate) fn metadata(&self) -> Option<Metadata> {
         self.metadata.clone()
+    }
+
+    pub(crate) fn http(&self) -> Option<Http> {
+        self.http.as_ref().map(|(_, h)| h.clone())
+    }
+
+    pub(crate) fn http_for(&self, contact: &str) -> Option<Http> {
+        self.http
+            .as_ref()
+            .filter(|(c, _)| c == contact)
+            .map(|(_, h)| h.clone())
     }
 
     pub(crate) fn internal(&self) -> Sender<Internal> {
@@ -1648,17 +1671,53 @@ impl Worker {
         self.publish_downloads();
     }
 
+    /// Shared [`Http`] client & rate-limiter pool for metadata/scrobble/share/Discord requests.
+    pub(crate) fn metadata_http(&mut self, contact: &str) -> Option<Http> {
+        if let Some(h) = self.import.as_ref().and_then(|s| s.http_for(contact)) {
+            return Some(h);
+        }
+        if let Some((cached, h)) = &self.metadata_http
+            && cached == contact
+        {
+            return Some(h.clone());
+        }
+        if contact.is_empty()
+            && let Some(h) = self.import.as_ref().and_then(|s| s.http())
+        {
+            return Some(h);
+        }
+        let h = Http::new(&MetadataConfig::new(contact.to_owned())).ok()?;
+        self.metadata_http = Some((contact.to_owned(), h.clone()));
+        Some(h)
+    }
+
     /// The MusicBrainz contact or AcoustID key changed.
     pub(crate) fn set_metadata_config(&mut self, cfg: &MetadataConfig) {
         let Some(svc) = &mut self.import else { return };
-        svc.metadata = Metadata::new(cfg)
-            .map_err(|e| log::warn!("online metadata disabled: {e}"))
-            .ok();
+        let same_contact = svc.http.as_ref().is_some_and(|(c, _)| c == &cfg.contact);
+        let http = if same_contact {
+            svc.http.as_ref().map(|(_, h)| h.clone())
+        } else {
+            let created = Http::new(cfg)
+                .map_err(|e| log::warn!("online metadata disabled: {e}"))
+                .ok();
+            svc.http = created.as_ref().map(|h| (cfg.contact.clone(), h.clone()));
+            created
+        };
+        svc.metadata = http.and_then(|h| {
+            Metadata::from_http(h, cfg)
+                .map_err(|e| log::warn!("online metadata disabled: {e}"))
+                .ok()
+        });
         if let Some(meta) = &svc.metadata {
             crate::lyrics::restore_pauses(meta, &self.lib);
         }
         svc.reconfigure = Some(svc.reconfigure.take().unwrap_or_else(|| svc.config().clone()));
         svc.apply_reconfigure();
+        if !same_contact {
+            self.metadata_http = None;
+            self.streaming.share_clients = None;
+        }
         self.start_enrich();
     }
 

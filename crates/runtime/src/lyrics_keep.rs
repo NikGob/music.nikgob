@@ -310,6 +310,7 @@ impl Worker {
         }
         let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else { return };
         tl.set_text(LyricsSource::Own, Some(text));
+        tl.aligned.remove(&LyricsSource::Own);
         tl.set_pick(None);
         if tl.display.take().is_some()
             && let Err(e) = self.lib.set_lyrics_show(track, None)
@@ -386,9 +387,10 @@ impl Worker {
         if later {
             self.align.tag_later.insert(track, (file.clone(), keep.clone()));
         }
-        let Some(svc) = self.import.as_ref() else { return };
-        let tx = svc.internal();
         let loc = self.locale();
+        let Some(svc) = self.import.as_mut() else { return };
+        svc.embed_later.remove(&track);
+        let tx = svc.internal();
         svc.spawn_blocking(move || {
             let result = write_ttml(&file.with_extension("ttml"), &keep, loc).and_then(|text| {
                 if !later {
@@ -529,6 +531,7 @@ impl Worker {
         }
         let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else { return };
         tl.set_text(LyricsSource::File, Some(text));
+        tl.aligned.remove(&LyricsSource::File);
         tl.set_pick(None);
         let view = tl.view(track);
         self.publish(|s| {
@@ -940,5 +943,222 @@ mod tests {
         assert_eq!(m.start, Duration::from_millis(1234));
         assert_eq!(m.words[0].end, Duration::from_millis(2000));
         assert_eq!(m.end, Some(Duration::from_millis(2000)));
+    }
+
+    fn test_worker(
+        lib: &nikgob_library::Library,
+        prefs: nikgob_view::Prefs,
+        dir: &Path,
+    ) -> (Worker, crate::ImportConfig, crossbeam_channel::Receiver<Internal>) {
+        let cfg = crate::ImportConfig::with_root(dir);
+        for d in [&cfg.library_dir, &cfg.inbox_dir, &cfg.downloads_dir, &cfg.trash_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let state = std::sync::Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState {
+            prefs: prefs.clone(),
+            ..Default::default()
+        }));
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let w = Worker::new(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: vec![std::sync::Arc::new(nikgob_core::streaming::FakeService::youtube().logged_out())],
+                library_dir: cfg.library_dir.clone(),
+                prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: Some(crate::ImportSetup {
+                    config: cfg.clone(),
+                    metadata: None,
+                    watch_inbox: false,
+                    torrent_state_dir: dir.join("torrent-state"),
+                    torrent_offline: true,
+                    models_dir: None,
+                }),
+            },
+            Box::new(crate::NullPlayback),
+            state,
+            std::sync::Arc::new(|| {}),
+            tx,
+        );
+        (w, cfg, rx)
+    }
+
+    fn recv_align_until(
+        rx: &crossbeam_channel::Receiver<Internal>,
+        what: &str,
+        pred: impl Fn(&Msg) -> bool,
+    ) -> Msg {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for {what}");
+            match rx.recv_timeout(left) {
+                Ok(Internal::Align(m)) if pred(&m) => return m,
+                Ok(Internal::LyricsEmbedded(..)) => panic!("unexpected raw embed while waiting for {what}"),
+                Ok(_) => {}
+                Err(_) => panic!("timed out waiting for {what}"),
+            }
+        }
+    }
+
+    /// Crafted timing for a local track saves `.ttml` and the audio tag
+    /// automatically without needing an extra `Command::SaveLyrics` and
+    /// without racing raw `embed_lyrics`.
+    #[test]
+    fn crafted_local_lyrics_auto_save_without_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let (mut w, cfg, rx) = test_worker(&lib, prefs(), dir.path());
+        let file = cfg.library_dir.join("Song.opus");
+        opus(&file);
+        let track = lib
+            .upsert_track(&Track::new("Song", nikgob_core::model::ArtistCredit::single("Artist", None)))
+            .unwrap()
+            .id;
+        lib.add_source(&nikgob_core::model::Source::new(track, SourceKind::LocalFile, "Song.opus", nikgob_core::model::Codec::Opus))
+            .unwrap();
+        let text = Text::from_plain(PLAIN).unwrap();
+        lib.put_lyrics_text(track, LyricsSource::Genius.key(), text.body().as_deref()).unwrap();
+
+        w.load_lyrics(track, Some(file.clone()), None);
+        assert_eq!(w.state.read().lyrics.source, Some(LyricsSource::Genius));
+        // Turn on `save_found_lyrics` right before craft completes to confirm
+        // `crafted()` does not race raw `embed_lyrics` against `save_lyrics`.
+        w.state.write().prefs.save_found_lyrics = true;
+        w.publish(|s| {
+            s.align.craft = Some(nikgob_view::Craft {
+                track,
+                source: LyricsSource::Genius,
+                target: nikgob_view::LyricsSync::Word,
+                lines: None,
+                failed: None,
+            });
+        });
+
+        w.align_msg(Msg::Crafted { track, source: LyricsSource::Genius, result: Ok(timed()) });
+        let msg = recv_align_until(&rx, "auto-saved local lyrics", |m| matches!(m, Msg::Kept { track: t, .. } if *t == track));
+        w.align_msg(msg);
+
+        let ttml = file.with_extension("ttml");
+        assert!(ttml.is_file(), "{}", ttml.display());
+        let (tags, _) = nikgob_import::tags::read_tags(&file).unwrap();
+        assert!(tags.lyrics.as_deref().is_some_and(|t| t.contains("<00:01.600>беда")));
+        let st = w.state.read();
+        assert_eq!(st.lyrics.source, Some(LyricsSource::File));
+        assert_eq!(st.lyrics.home, nikgob_view::LyricsHome::Computer);
+        assert!(!st.lyrics.savable);
+        assert!(st.toasts.is_empty(), "no toast spam: {:?}", st.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
+    }
+
+    /// Crafted timing for a stream track saves `.ttml` automatically into the
+    /// artist's folder (with default `lyrics_stream_keep == 0`), transitions
+    /// to `LyricsHome::Computer`, and does not trigger a song download.
+    #[test]
+    fn crafted_stream_lyrics_auto_save_to_artist_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let song = stream_track(&lib, "yt-gruppa-2", false);
+        let row = lib.get_track(song).unwrap().unwrap();
+        let (mut w, cfg, rx) = test_worker(&lib, prefs(), dir.path());
+
+        w.load_lyrics(song, None, None);
+        assert!(w.state.read().lyrics.stream);
+        assert_eq!(w.state.read().lyrics.source, Some(LyricsSource::Genius));
+        w.publish(|s| {
+            s.align.craft = Some(nikgob_view::Craft {
+                track: song,
+                source: LyricsSource::Genius,
+                target: nikgob_view::LyricsSync::Word,
+                lines: None,
+                failed: None,
+            });
+        });
+
+        w.align_msg(Msg::Crafted { track: song, source: LyricsSource::Genius, result: Ok(timed()) });
+        let msg = recv_align_until(&rx, "auto-saved stream lyrics", |m| matches!(m, Msg::Kept { track: t, .. } if *t == song));
+        w.align_msg(msg);
+
+        let kept = nikgob_import::layout::kept_text_path(&cfg.library_dir, &artist_of(&row), &row.title);
+        assert!(kept.is_file(), "{}", kept.display());
+        assert!(file_of(&lib, &cfg, song).is_none(), "still a stream");
+        let st = w.state.read();
+        assert_eq!(st.lyrics.source, Some(LyricsSource::File));
+        assert_eq!(st.lyrics.home, nikgob_view::LyricsHome::Computer);
+        assert!(!st.lyrics.savable);
+        assert!(st.lyrics.stream);
+        assert!(st.toasts.is_empty(), "no toast spam: {:?}", st.toasts.iter().map(|t| &t.text).collect::<Vec<_>>());
+    }
+
+    /// Crafting an online source never overwrites an existing hand-edited `Own`
+    /// `.ttml`, while crafting `Own` itself auto-saves the updated own `.ttml`.
+    #[test]
+    fn crafted_lyrics_preserve_own_text_and_auto_save_own_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let (mut w, cfg, rx) = test_worker(&lib, prefs(), dir.path());
+        let file = cfg.library_dir.join("Song.opus");
+        opus(&file);
+        let ttml = file.with_extension("ttml");
+        write_own_ttml(&ttml, &Keep::Plain("Своя строка".into()), Locale::Ru).unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Song", nikgob_core::model::ArtistCredit::single("Artist", None)))
+            .unwrap()
+            .id;
+        lib.add_source(&nikgob_core::model::Source::new(track, SourceKind::LocalFile, "Song.opus", nikgob_core::model::Codec::Opus))
+            .unwrap();
+        let text = Text::from_plain(PLAIN).unwrap();
+        lib.put_lyrics_text(track, LyricsSource::Genius.key(), text.body().as_deref()).unwrap();
+
+        w.load_lyrics(track, Some(file.clone()), None);
+        assert_eq!(w.state.read().lyrics.source, Some(LyricsSource::Own));
+
+        // Crafting Genius must not clobber the user's own `.ttml`.
+        w.publish(|s| {
+            s.align.craft = Some(nikgob_view::Craft {
+                track,
+                source: LyricsSource::Genius,
+                target: nikgob_view::LyricsSync::Word,
+                lines: None,
+                failed: None,
+            });
+        });
+        w.align_msg(Msg::Crafted { track, source: LyricsSource::Genius, result: Ok(timed()) });
+        let until = std::time::Instant::now() + Duration::from_millis(150);
+        while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok(Internal::Align(Msg::Kept { .. } | Msg::KeptOwn { .. })) => {
+                    panic!("crafting an online source must not overwrite the user's own .ttml")
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let (on_disk, own) = crate::lyrics::read_ttml(&ttml).unwrap();
+        assert!(own);
+        assert_eq!(on_disk.plain.as_deref(), Some("Своя строка"));
+        assert_eq!(w.state.read().lyrics.source, Some(LyricsSource::Genius));
+
+        // Crafting `Own` saves the crafted timing as the user's own `.ttml`.
+        w.publish(|s| {
+            s.align.craft = Some(nikgob_view::Craft {
+                track,
+                source: LyricsSource::Own,
+                target: nikgob_view::LyricsSync::Word,
+                lines: None,
+                failed: None,
+            });
+        });
+        w.align_msg(Msg::Crafted { track, source: LyricsSource::Own, result: Ok(timed()) });
+        let msg = recv_align_until(&rx, "auto-saved own lyrics", |m| matches!(m, Msg::KeptOwn { track: t, .. } if *t == track));
+        w.align_msg(msg);
+
+        let (on_disk, own) = crate::lyrics::read_ttml(&ttml).unwrap();
+        assert!(own);
+        assert_eq!(on_disk.lines, to_millis(&timed()));
+        let st = w.state.read();
+        assert_eq!(st.lyrics.source, Some(LyricsSource::Own));
+        assert_eq!(st.lyrics.home, nikgob_view::LyricsHome::Computer);
+        assert!(!st.lyrics.savable);
     }
 }

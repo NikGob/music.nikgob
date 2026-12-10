@@ -1,5 +1,15 @@
 use super::*;
 
+/// Dedicated timeout for Genius: search + optional album check + HTML fetch + transient retries.
+pub(super) const GENIUS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(45);
+
+pub(super) const fn lookup_timeout(source: LyricsSource) -> Duration {
+    match source {
+        LyricsSource::Genius => GENIUS_LOOKUP_TIMEOUT,
+        _ => LOOKUP_TIMEOUT,
+    }
+}
+
 /// A `.ttml` (Apple Music style, word-synced) next to the file, and
 /// whether it is the user's own text.
 fn local_ttml(file: &Path) -> Option<(Text, bool)> {
@@ -97,7 +107,7 @@ pub(super) async fn fetch_online(
             LyricsSource::Own | LyricsSource::File | LyricsSource::Lrclib | LyricsSource::Recognized => None,
         })
     };
-    let text = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+    let text = tokio::time::timeout(lookup_timeout(source), lookup)
         .await
         .unwrap_or_else(|_| Err(MetadataError::Network("timeout".into())))?;
     // A miss never takes the place of a text found earlier (a search
@@ -187,9 +197,8 @@ pub(super) fn next_asked(tl: &mut TrackLyrics, meta: &Metadata) -> Vec<LyricsSou
             return ask;
         }
         for s in &held {
-            tl.pending.remove(s);
+            tl.mark_paused(*s);
         }
-        tl.failed = true;
         if !ask.is_empty() {
             return ask;
         }
@@ -344,8 +353,7 @@ pub(crate) async fn fetch_track_lyrics(meta: Metadata, lib: Library, row: TrackR
                 Err(e) => {
                     // Logged as a playback lookup is: not a miss, asked again.
                     log::info!("lyrics backfill ({}): {e}", source.key());
-                    tl.pending.remove(&source);
-                    tl.failed = true;
+                    tl.mark_failed(source);
                 }
             }
         }

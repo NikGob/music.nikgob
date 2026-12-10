@@ -45,6 +45,10 @@ pub struct PhoneConfig {
     pub enable_api: bool,
     /// Disable online lyrics, cover and metadata lookups.
     pub offline: bool,
+    /// Start with `ViewState::network_offline = true` (e.g., OS reports no
+    /// internet at launch) without permanently disabling online lookups once
+    /// connectivity returns.
+    pub network_offline: bool,
     /// Run without opening an audio output device (headless / screenshot runs).
     pub no_audio: bool,
     /// Override streaming services (None = real YouTube Music + Deezer).
@@ -62,6 +66,7 @@ impl PhoneConfig {
             enable_mesh: true,
             enable_api: true,
             offline: false,
+            network_offline: false,
             no_audio: false,
             streams: None,
             seed_library: None,
@@ -160,6 +165,7 @@ pub struct PhoneHost {
     pub window: Arc<Mutex<Option<egui::Context>>>,
     pub covers_cache_dir: PathBuf,
     offline: Arc<AtomicBool>,
+    pending_yt_warmup: Mutex<Option<Arc<nikgob_youtube::Youtube>>>,
     api: Mutex<Option<nikgob_api::ApiHandle>>,
     mesh: Mutex<Option<nikgob_mesh::MeshHandle>>,
     notice: Arc<NoticeSignal>,
@@ -197,7 +203,10 @@ impl PhoneHost {
         }
         prefs.output_devices = nikgob_audio::output_device_names().unwrap_or_default();
 
-        let streams = cfg.streams.unwrap_or_else(|| real_streams(&paths.data));
+        let (streams, pending_yt_warmup) = match cfg.streams {
+            Some(s) => (s, None),
+            None => real_streams_with(&paths.data, !(cfg.offline || cfg.network_offline || prefs.offline_mode)),
+        };
         let (backend, links): (Box<dyn Playback>, _) = if cfg.no_audio {
             (Box::new(NullPlayback), None)
         } else {
@@ -255,6 +264,7 @@ impl PhoneHost {
                 // pre-computed from the desktop or Raspberry Pi over mesh.
                 background_compute: false,
                 userdata_export: false,
+                initial_network_offline: cfg.network_offline,
             },
         );
         if let Some(l) = &links {
@@ -319,6 +329,7 @@ impl PhoneHost {
             window,
             covers_cache_dir: paths.covers_cache,
             offline,
+            pending_yt_warmup: Mutex::new(pending_yt_warmup),
             api: Mutex::new(api),
             mesh: Mutex::new(mesh),
             notice,
@@ -363,6 +374,13 @@ impl PhoneHost {
     pub fn set_network_online(&self, online: bool) {
         let was_offline = self.offline.swap(!online, Ordering::AcqRel);
         self.runtime.send(Command::SetNetworkOnline(online));
+        let user_offline = self.runtime.state().prefs.offline_mode;
+        if online
+            && !user_offline
+            && let Some(yt) = self.pending_yt_warmup.lock().unwrap_or_else(PoisonError::into_inner).take()
+        {
+            yt.warm_up();
+        }
         if was_offline && online {
             if let Some(c) = self.window.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                 c.request_repaint();
@@ -406,16 +424,41 @@ impl PhoneHost {
         self.runtime.shutdown();
     }
 
-    /// Live bass energy and spectrum bands for the currently playing track.
+    /// Live bass energy for the currently playing track.
+    ///
+    /// Mobile UI effects only consume bass energy, so this runs the bass-only
+    /// analyzer pass and returns an empty `Vec` (zero allocation per frame).
+    /// Call [`Self::levels_into`] when full spectrum bands are needed.
     pub fn levels(&self) -> (f32, Vec<f32>) {
         let Some(slot) = &self.analyzer else { return (0.0, Vec::new()) };
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.as_mut() {
             Some(a) => {
-                a.update();
-                (a.bass_energy(), a.bands().to_vec())
+                a.update_bass_only();
+                (a.bass_energy(), Vec::new())
             }
             None => (0.0, Vec::new()),
+        }
+    }
+
+    /// Live bass energy and full spectrum bands copied into `bands`, reusing
+    /// its allocation.
+    pub fn levels_into(&self, bands: &mut Vec<f32>) -> f32 {
+        let Some(slot) = &self.analyzer else {
+            bands.clear();
+            return 0.0;
+        };
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_mut() {
+            Some(a) => {
+                a.update();
+                a.copy_bands_into(bands);
+                a.bass_energy()
+            }
+            None => {
+                bands.clear();
+                0.0
+            }
         }
     }
 }
@@ -531,12 +574,22 @@ fn import_setup(
 /// Real streaming services for the phone: YouTube Music (its own sign-in) and
 /// the Deezer catalogue.
 pub fn real_streams(data: &Path) -> Vec<Arc<dyn StreamService>> {
+    real_streams_with(data, true).0
+}
+
+fn real_streams_with(data: &Path, warm_up: bool) -> (Vec<Arc<dyn StreamService>>, Option<Arc<nikgob_youtube::Youtube>>) {
     let mut out: Vec<Arc<dyn StreamService>> = Vec::new();
+    let mut pending_yt = None;
     let cache = data.join("cache").join("streams");
     match nikgob_youtube::Youtube::new(nikgob_youtube::YoutubeConfig::new(data.join("youtube"))) {
         Ok(yt) => {
-            yt.warm_up();
-            out.push(yt.with_audio_cache(cache.join("youtube")));
+            let yt = yt.with_audio_cache(cache.join("youtube"));
+            if warm_up {
+                yt.warm_up();
+            } else {
+                pending_yt = Some(Arc::clone(&yt));
+            }
+            out.push(yt);
         }
         Err(e) => log::error!("YouTube Music did not start: {e}"),
     }
@@ -544,7 +597,7 @@ pub fn real_streams(data: &Path) -> Vec<Arc<dyn StreamService>> {
         Ok(dz) => out.push(dz),
         Err(e) => log::error!("Deezer did not start: {e}"),
     }
-    out
+    (out, pending_yt)
 }
 
 #[cfg(test)]

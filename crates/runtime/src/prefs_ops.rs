@@ -422,52 +422,81 @@ impl Worker {
     }
 }
 
+const SOURCES_RELOAD_INTERVAL: Duration = Duration::from_secs(15);
+
 impl Worker {
     fn sources_file(&self) -> Option<std::path::PathBuf> {
         self.settings_path.as_ref().map(|p| nikgob_sources::config::beside(p))
     }
 
-    /// `sources.toml` changed: the new lists take over. A pause of an
-    /// instance that stays is kept. A file that does not parse is left as
-    /// it is, and the lists in use stay.
+    /// Checks `sources.toml` on a 15 s cadence off the worker loop, reading and
+    /// parsing only when the file's mtime changed.
     pub(crate) fn reload_sources_file(&mut self) {
-        let Some(path) = self.sources_file() else { return };
-        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if modified.is_none() || modified == self.sources_mtime {
+        if self.sources_reloading || self.sources_checked.elapsed() < SOURCES_RELOAD_INTERVAL {
             return;
         }
+        let Some(path) = self.sources_file() else { return };
+        self.sources_checked = Instant::now();
+        self.sources_reloading = true;
+        let prev_mtime = self.sources_mtime;
+        let later = self.later_tx.clone();
+        self.streaming.rt.spawn_blocking(move || {
+            let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let parsed = if modified.is_some() && modified != prev_mtime {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => match nikgob_sources::config::parse(&text, source_defaults()) {
+                        Ok(lists) => Some((modified, Some(lists))),
+                        Err(e) => {
+                            log::warn!("sources.toml: {e}");
+                            Some((modified, None))
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!("sources.toml: {e}");
+                        Some((modified, None))
+                    }
+                }
+            } else {
+                None
+            };
+            let _ = later.send(Later::new("sources file", move |w| {
+                w.apply_sources_reload(parsed);
+            }));
+        });
+    }
+
+    fn apply_sources_reload(&mut self, parsed: Option<(Option<SystemTime>, Option<nikgob_sources::config::Lists>)>) {
+        self.sources_reloading = false;
+        let Some((modified, lists)) = parsed else { return };
         self.sources_mtime = modified;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) => {
-                log::warn!("sources.toml: {e}");
-                return;
-            }
-        };
-        let defaults = source_defaults();
-        let lists = match nikgob_sources::config::parse(&text, defaults) {
-            Ok(l) => l,
-            Err(e) => {
-                log::warn!("sources.toml: {e}");
-                return;
-            }
-        };
+        let Some(lists) = lists else { return };
         if self.qobuz.as_ref().is_some_and(|q| q.instances_now() != (lists.qobuz.clone(), lists.qobuz_own)) {
             if let Some(q) = &self.qobuz {
                 q.set_instances(&lists.qobuz, lists.qobuz_own);
             }
             log::info!("sources.toml: qobuz {:?}", lists.qobuz);
+            self.streaming.wish.enabled.insert(nikgob_view::SourceKey::Qobuz);
         }
         if self.tidal.as_ref().is_some_and(|t| t.instances_now() != (lists.tidal.clone(), lists.tidal_own)) {
             if let Some(t) = &self.tidal {
                 t.set_instances(&lists.tidal, lists.tidal_own);
             }
             log::info!("sources.toml: tidal {:?}", lists.tidal);
+            self.streaming.wish.enabled.insert(nikgob_view::SourceKey::Tidal);
+        }
+        if self.monochrome.as_ref().is_some_and(|m| m.instances_now() != (lists.monochrome.clone(), lists.monochrome_own)) {
+            if let Some(m) = &self.monochrome {
+                m.set_instances_async(&lists.monochrome, lists.monochrome_own);
+            }
+            log::info!("sources.toml: monochrome {:?}", lists.monochrome);
+            self.streaming.wish.enabled.insert(nikgob_view::SourceKey::Monochrome);
         }
         if let Some(j) = &self.junkyard {
             j.set_sites(&lists.junkyard);
             log::info!("sources.toml: junkyard {:?}", lists.junkyard);
+            self.streaming.wish.enabled.insert(nikgob_view::SourceKey::Junkyard);
         }
+        self.wish_sources_ready();
     }
 
     /// Creates `sources.toml` if it is missing and opens it for editing.
@@ -500,6 +529,7 @@ fn source_defaults() -> nikgob_sources::config::Defaults<'static> {
     nikgob_sources::config::Defaults {
         qobuz: nikgob_sources::qobuz::DEFAULT_INSTANCES,
         tidal: nikgob_sources::tidal::DEFAULT_INSTANCES,
+        monochrome: nikgob_sources::monochrome::DEFAULT_INSTANCES,
     }
 }
 
@@ -718,14 +748,62 @@ fn write_prefs(path: &std::path::Path, prefs: &nikgob_view::Prefs) -> std::io::R
 }
 
 impl Worker {
-    /// Writes the prefs; a failure is said, and they are written again at
-    /// the next tick and at the end ([`Self::save_prefs_due`]).
+    /// Schedules a coalescing background write of `prefs.json` so rapid
+    /// clicks/sliders never stall the runtime worker thread on disk I/O.
     pub(crate) fn save_prefs(&mut self) {
-        self.write_prefs_now(true);
+        self.save_prefs_async(true);
     }
 
-    /// Writes the prefs now: done, nothing left to write; failed, written
-    /// again later, the error said when `say`. True when written.
+    pub(crate) fn save_prefs_async(&mut self, say: bool) {
+        let Some(path) = self.prefs_path.clone() else {
+            self.prefs_unsaved = false;
+            return;
+        };
+        if self.prefs_writing {
+            self.prefs_unsaved = true;
+            return;
+        }
+        self.prefs_writing = true;
+        self.prefs_unsaved = false;
+        let prefs = self.state.read().prefs.clone();
+        let tx = self.later_tx.clone();
+        self.streaming.rt.spawn_blocking(move || {
+            let res = write_prefs(&path, &prefs);
+            let _ = tx.send(Later::new("save prefs", move |w| {
+                w.on_prefs_written(&path, res, say);
+            }));
+        });
+    }
+
+    fn on_prefs_written(&mut self, path: &std::path::Path, res: std::io::Result<()>, say: bool) {
+        self.prefs_writing = false;
+        match res {
+            Ok(()) => {
+                if std::mem::take(&mut self.prefs_failing) {
+                    log::info!("{} written again", path.display());
+                }
+                if self.prefs_unsaved {
+                    self.save_prefs_async(true);
+                }
+            }
+            Err(e) => {
+                if self.prefs_failing {
+                    log::debug!("cannot save {} yet: {e}", path.display());
+                } else {
+                    log::error!("cannot save {}: {e}", path.display());
+                }
+                self.prefs_failing = true;
+                self.prefs_unsaved = true;
+                if say {
+                    self.toast_failed_save_prefs();
+                }
+            }
+        }
+    }
+
+    /// Writes the prefs synchronously (used on shutdown flush and tests):
+    /// done, nothing left to write; failed, written again later, the error
+    /// said when `say`. True when written.
     pub(crate) fn write_prefs_now(&mut self, say: bool) -> bool {
         let Some(path) = self.prefs_path.clone() else {
             self.prefs_unsaved = false;

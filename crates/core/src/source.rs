@@ -27,12 +27,16 @@ pub enum SourceKey {
     Torrents,
     /// downloads.khinsider.com: game soundtracks.
     Khinsider,
+    /// zophar.net/music: retro and console game soundtracks.
+    Zophar,
     /// The Soulseek network (crates/soulseek).
     Soulseek,
     /// Qobuz through a public Qobuz-DL instance.
     Qobuz,
     /// Tidal through a public hifi-api instance.
     Tidal,
+    /// Monochrome's direct FLAC track streamer (tracks.monochrome.st).
+    Monochrome,
     /// squidify.org (or any Subsonic server): anime, game and film
     /// soundtracks in FLAC.
     Squidify,
@@ -46,6 +50,8 @@ pub enum SourceKey {
     Soundcloud,
     /// play.dogmazic.net: an archive of free (Creative Commons) music.
     Dogmazic,
+    /// JioSaavn direct web API: up to 320 kbps AAC fallback.
+    JioSaavn,
     /// «Барахолка»: the grey ripper sites of the Lucida kind (public
     /// Qobuz/Tidal/Deezer proxies of someone else's account), one switch
     /// for all of them. They come and go; one behind a captcha or a
@@ -56,17 +62,20 @@ pub enum SourceKey {
 impl SourceKey {
     /// Every key, in the default order of «Источники»: the cheap and
     /// reliable first, the free services last.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::Torrents,
         Self::Khinsider,
+        Self::Zophar,
         Self::Bandcamp,
         Self::Soulseek,
         Self::Qobuz,
         Self::Tidal,
+        Self::Monochrome,
         Self::Squidify,
         Self::Archive,
         Self::Soundcloud,
         Self::Dogmazic,
+        Self::JioSaavn,
         Self::Junkyard,
     ];
 
@@ -74,14 +83,17 @@ impl SourceKey {
         match self {
             Self::Torrents => "torrents",
             Self::Khinsider => "khinsider",
+            Self::Zophar => "zophar",
             Self::Soulseek => "soulseek",
             Self::Qobuz => "qobuz",
             Self::Tidal => "tidal",
+            Self::Monochrome => "monochrome",
             Self::Squidify => "squidify",
             Self::Archive => "archive",
             Self::Bandcamp => "bandcamp",
             Self::Soundcloud => "soundcloud",
             Self::Dogmazic => "dogmazic",
+            Self::JioSaavn => "jiosaavn",
             Self::Junkyard => "junkyard",
         }
     }
@@ -99,7 +111,7 @@ impl SourceKey {
     /// A free service of someone else's account (a public instance): the
     /// group that needs no account of the user's own.
     pub fn is_service(self) -> bool {
-        matches!(self, Self::Qobuz | Self::Tidal | Self::Junkyard)
+        matches!(self, Self::Qobuz | Self::Tidal | Self::Monochrome | Self::JioSaavn | Self::Junkyard)
     }
 }
 

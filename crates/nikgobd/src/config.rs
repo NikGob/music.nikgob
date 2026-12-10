@@ -71,7 +71,22 @@ impl Default for Config {
     }
 }
 
+/// Third-party targets whose routine warnings are harmless noise.
+pub const QUIET_LOG_FILTERS: &str = "netwatch::netmon::windows=error";
+
 impl Config {
+    /// Effective `env_logger` filter string: silences harmless third-party
+    /// warnings unless the caller configured that target explicitly.
+    pub fn log_filters(&self) -> String {
+        if self.log.contains("netwatch") {
+            self.log.clone()
+        } else if self.log.trim().is_empty() {
+            QUIET_LOG_FILTERS.to_owned()
+        } else {
+            format!("{QUIET_LOG_FILTERS},{}", self.log)
+        }
+    }
+
     /// The kind of device this is ([`Config::kind`], else by the machine).
     pub fn mesh_kind(&self) -> nikgob_view::MeshKind {
         self.kind.as_deref().and_then(nikgob_view::MeshKind::parse).unwrap_or(if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
@@ -296,5 +311,13 @@ mod tests {
         assert_eq!(expand_home(Path::new("~/music"), None), PathBuf::from("~/music"));
         // A blank device is no device.
         assert_eq!(parse("output_device = \"  \"").unwrap().output_device, None);
+    }
+
+    #[test]
+    fn log_filters_silence_netwatch_windows_warnings_unless_overridden() {
+        let cfg = Config::default();
+        assert_eq!(cfg.log_filters(), "netwatch::netmon::windows=error,info");
+        let custom = Config { log: "debug,netwatch::netmon::windows=warn".into(), ..Config::default() };
+        assert_eq!(custom.log_filters(), "debug,netwatch::netmon::windows=warn");
     }
 }

@@ -13,7 +13,7 @@ publish.workspace = true
 [dependencies]
 nikgob-core.workspace = true
 log.workspace = true
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

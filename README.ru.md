@@ -9,7 +9,7 @@
 Автор — **[NikGob](https://github.com/NikGob)**
 
 [![English](https://img.shields.io/badge/README-English-2b6cb0?style=for-the-badge)](README.md)
-[![Version](https://img.shields.io/badge/version-0.1.0%20pre--release-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.1.5-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,12 +21,12 @@
 ---
 
 > [!WARNING]
-> **Ранняя пре-версия (`v0.1.0`) — продукт сырой и требует обкатки**
+> **Ранняя версия (`v0.1.5`) — продукт сырой и требует обкатки**
 >
-> Это первый публичный пре-релиз плеера, который делался для себя. Сейчас в нём много мест, требующих тестирования и доводки:
+> Это плеер, который делался для себя и теперь открыт для тестирования. Сейчас в нём много мест, требующих тестирования и доводки:
 > - **Spotify и SoundCloud** работают, но **очень мало тестировались вживую** на разных типах подписок, региональных ограничениях, лимитах запросов и переключении между устройствами.
 > - **Linux-сборки** (`x86_64` под Wayland/X11, NixOS flake и консольный демон `nikgobd` под `aarch64`) собираются и запускаются, но **тестировались заметно меньше Windows** (особенно переключение устройств PipeWire/PulseAudio, окна входа на WebKitGTK и связки ключей).
-> - **Мобильная версия (`crates/mobile`)** находится в **ОЧЕНЬ ранней стадии прототипа** — сейчас это портретный тач-интерфейс в десктопной обёртке (`nikgob-phone`) поверх общего рантайма, а не готовое Android-приложение.
+> - **Android-приложение** (`android/` + `crates/mobile`, ARM64) — **новое и сырое**: весь интерфейс, звук и библиотека работают на нативном Rust поверх тонкой оболочки на Kotlin, тестировалось оно заметно меньше десктопа.
 > - **Язык интерфейса**: поддерживаются **русский и английский** языки по всему десктопному и мобильному интерфейсу с переключением на лету в настройках.
 
 ---
@@ -71,8 +71,8 @@
 </tr>
 </table>
 
-### Ранний прототип мобильной версии (`nikgob-phone`)
-> **Важно:** мобильный интерфейс (`crates/mobile`) сейчас в **очень ранней версии**. Это портретная раскладка под палец, которая запускается на ПК в окне `nikgob-phone` поверх общего рантайма и сети устройств; сборка нативной оболочки под Android ещё впереди.
+### Android-приложение (ранняя версия)
+> **Важно:** Android-приложение (`crates/mobile` поверх тонкой оболочки на Kotlin в `android/`) пока **в ранней версии**. Внутри тот же Rust-рантайм, библиотека и сеть устройств, что у десктопа; для разработки тот же интерфейс запускается на ПК как `nikgob-phone`.
 
 <div align="center">
 <img src="assets/preview/mobile-preview.png" width="72%" alt="Ранний прототип мобильного интерфейса в nikgob-phone" />
@@ -83,11 +83,12 @@
 ## Установка и сборка
 
 ### Готовые сборки
-Скачать актуальную пре-версию `v0.1.0` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.1.0.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
-- **Linux (`x86_64`)**: архив `music.nikgob-0.1.0-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.1.0-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: `music.nikgob-0.1.0-nixos-x86_64.tar.gz` (либо сборка напрямую из `flake.nix`).
-- **Linux `aarch64` (Raspberry Pi 4/5 / сервер)**: `nikgobd-0.1.0-linux-aarch64.tar.gz` — консольный демон плеера без окна с юнитом `systemd --user`.
+Скачать актуальную версию `v0.1.5` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.1.5.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
+- **Linux (`x86_64`)**: архив `music.nikgob-0.1.5-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.1.5-1-x86_64.pkg.tar.zst`.
+- **NixOS (`x86_64`)**: `music.nikgob-0.1.5-nixos-x86_64.tar.gz` (либо сборка напрямую из `flake.nix`).
+- **Linux `aarch64` (Raspberry Pi 4/5 / сервер)**: `nikgobd-0.1.5-linux-aarch64.tar.gz` — консольный демон плеера без окна с юнитом `systemd --user`.
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.1.5-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
 
 ### Сборка из исходников
 
@@ -106,10 +107,10 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Скрипты упаковки релизов:**
 ```powershell
-# Чистый релизный .exe -> releases\music.nikgob-0.1.0.exe
+# Чистый релизный .exe -> releases\music.nikgob-0.1.5.exe
 .\scripts\release.ps1
 
-# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.1.0-dev.exe
+# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.1.5-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash
@@ -171,7 +172,7 @@ cargo run --features dev -p nikgob -- --demo-profile
 - **Рекомендации и «Моя волна» (`crates/recs`, `crates/runtime/src/recs`)**
   - Прокачка «Моей волны» и «Миксов дня»: добор новинок при пустом фильтре, свежие релизы в волне, сглаживание ротации исполнителей и частичное ежедневное обновление миксов с большей долей новой музыки.
 - **Мобильное приложение (`crates/mobile`)**
-  - Развитие раннего прототипа `nikgob-mobile` в полноценную Android-оболочку (Kotlin/Media3 + общее Rust-ядро) и доводка тач-жестов.
+  - Обкатка Android-приложения на разных телефонах (аудиофокус, Bluetooth, фоновые ограничения разных производителей) и доводка тач-жестов.
 
 ---
 

@@ -603,6 +603,9 @@ struct State {
     no_top_scope: bool,
     /// Its Spotify Soloist ([`FakeService::with_soloist`]).
     soloist: Option<SoloistStatus>,
+    /// Unlikes answer success and change nothing
+    /// ([`FakeService::ignoring_unlikes`]).
+    deaf_unlikes: bool,
 }
 
 /// Deterministic fake of a streaming service (feature `fake`).
@@ -677,6 +680,7 @@ impl FakeService {
                 cached: HashSet::new(),
                 no_top_scope: false,
                 soloist: None,
+                deaf_unlikes: false,
             }),
         }
     }
@@ -720,6 +724,12 @@ impl FakeService {
 
     /// Starts logged out instead.
     #[must_use]
+    /// Unlikes answer success and change nothing, as YouTube sometimes does.
+    pub fn ignoring_unlikes(self) -> Self {
+        self.lock().deaf_unlikes = true;
+        self
+    }
+
     pub fn logged_out(self) -> Self {
         self.lock().account = Account::LoggedOut;
         self
@@ -1162,6 +1172,9 @@ impl FakeService {
         self.need_login()?;
         self.track_now(id)?;
         let mut st = self.lock();
+        if !liked && st.deaf_unlikes {
+            return Ok(());
+        }
         st.liked.retain(|l| l != id);
         if liked {
             st.liked.insert(0, id.to_owned());

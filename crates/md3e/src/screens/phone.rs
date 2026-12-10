@@ -66,6 +66,11 @@ impl PhonePages {
         self.pages.levels_bass = bass;
     }
 
+    /// Shows `tab` of «Загрузки» (a route that names one).
+    pub fn set_downloads_tab(&mut self, tab: nikgob_view::DownloadsTab) {
+        self.pages.set_downloads_tab(tab);
+    }
+
     /// The start of a frame: the theme from the playing cover and the
     /// settings, what the pages read from the context (the marks, the
     /// track menu's places), the covers kept loaded.
@@ -426,6 +431,11 @@ pub fn show_whole(ctx: &Context, id: nikgob_view::ReleaseId, whole: bool) {
 /// services.
 pub fn youtube_plays(state: &ViewState) -> bool {
     pages::streams::youtube_plays(state)
+}
+
+/// True when YouTube Music is enabled and usable for saving audio.
+pub fn youtube_available(state: &ViewState) -> bool {
+    pages::youtube_available(state)
 }
 
 /// True when a streaming track row can be played right now.

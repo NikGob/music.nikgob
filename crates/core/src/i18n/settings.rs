@@ -24,6 +24,7 @@ pub struct SettingsStrings {
     pub lang_auto_help: &'static str,
     pub lang_ru_help: &'static str,
     pub lang_en_help: &'static str,
+    pub mesh_keep_masters_note: &'static str,
 }
 
 pub static RU: SettingsStrings = SettingsStrings {
@@ -45,6 +46,7 @@ pub static RU: SettingsStrings = SettingsStrings {
     lang_auto_help: "Определяется по языку операционной системы.",
     lang_ru_help: "Интерфейс на русском языке.",
     lang_en_help: "Интерфейс на английском языке.",
+    mesh_keep_masters_note: "Предлагать убрать в Корзину, когда есть копия",
 };
 
 pub static EN: SettingsStrings = SettingsStrings {
@@ -66,6 +68,7 @@ pub static EN: SettingsStrings = SettingsStrings {
     lang_auto_help: "Follows your operating system language.",
     lang_ru_help: "Russian interface.",
     lang_en_help: "English interface.",
+    mesh_keep_masters_note: "Offer to move FLAC to Trash once backed up",
 };
 
 locale_table! {
@@ -1216,7 +1219,7 @@ pub static ROW_LABELS_RU: SettingsRowLabels = SettingsRowLabels {
     mesh_enabled: "Связь с устройствами",
     mesh_devices: "Устройства",
     mesh_nearby: "Рядом",
-    mesh_keep_masters: "Оригиналы FLAC на ПК",
+    mesh_keep_masters: "Удалять FLAC с ПК после бэкапа",
     preset_recs: "Рекомендации",
     preset_lyrics_view: "Вид текста",
     preset_track: "Экран трека",
@@ -1430,7 +1433,7 @@ pub static ROW_LABELS_EN: SettingsRowLabels = SettingsRowLabels {
     mesh_enabled: "Device connections",
     mesh_devices: "Devices",
     mesh_nearby: "Nearby",
-    mesh_keep_masters: "FLAC masters on the PC",
+    mesh_keep_masters: "Offload FLAC originals from PC",
     preset_recs: "Recommendations",
     preset_lyrics_view: "Lyrics appearance",
     preset_track: "Track screen",
@@ -1632,14 +1635,17 @@ pub struct SettingsRowHelp {
     pub upgrade_auto: &'static str,
     pub download_torrents: &'static str,
     pub download_khinsider: &'static str,
+    pub download_zophar: &'static str,
     pub download_soulseek: &'static str,
     pub download_qobuz: &'static str,
     pub download_tidal: &'static str,
+    pub download_monochrome: &'static str,
     pub download_squidify: &'static str,
     pub download_archive: &'static str,
     pub download_bandcamp: &'static str,
     pub download_soundcloud: &'static str,
     pub download_dogmazic: &'static str,
+    pub download_jiosaavn: &'static str,
     pub download_junkyard: &'static str,
     pub youtube_fallback: &'static str,
     pub playlist_sync: &'static str,
@@ -1844,7 +1850,7 @@ pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     api_tokens: "Токен — пароль для одной программы. Он показывается один раз, сразу после создания: скопируй его тогда, потом плеер хранит только его отпечаток и показать снова не сможет. Права: «Управление» — плеер, очередь, громкость, приглушение, вывод звука, поиск и чтение библиотеки; «Полный» — то же и сами файлы песен и обложки; «Только чтение» — смотреть и искать. «Кто включает» — кто будет пользоваться токеном: ты, ассистент, агент или гость. «Отозвать» отключает токен сразу; передумал — «Отменить».",
     mesh_enabled: "Плеер сам находит другие твои устройства в домашней сети — компьютер, Raspberry Pi с nikgobd, потом телефон и телевизор — и держит с ними связь. Выключи — он не виден в сети и никого не видит; привязки при этом сохраняются.",
     mesh_devices: "Первая строка — этот компьютер, ниже — привязанные устройства: они доверяют друг другу, видят, что где играет, и могут управлять друг другом. Форма значка — какое это устройство, заливка — в сети ли оно; пока там играет музыка, значок крутится. Число — сколько места занимает музыка на устройстве. Чип справа — что устройство хранит: полную копию, библиотеку без оригиналов, только избранное (до выбранного объёма) или ничего. «Гость» — устройство может играть и читать, но ничего твоего не меняет. Пока на устройство едут файлы, по нижнему краю строки бежит волна. «Добавить устройство» даёт одноразовое приглашение на 15 минут: QR-код и команду установки для Linux и Raspberry Pi. «Забыть» отключает устройство на всех сразу; передумал — «Отменить». «Карта сети» показывает, как устройства связаны и что между ними идёт. Windows при первом включении спросит, разрешить ли плееру связь в сети, — разреши для частных сетей, иначе устройства друг друга не увидят. Пока этот компьютер ни к чему не привязан, в его строке стоит код из шести цифр: его вводят в «Подключить» на другом устройстве.",
-    mesh_keep_masters: "Оригиналы FLAC занимают больше всего места. «Всегда» — они остаются на этом компьютере, что бы ни хранили другие устройства. «После 1 копии» и «После 2 копий» — компьютер может отпустить оригинал, когда его проверенная копия лежит на одном или двух других устройствах (например, на Raspberry Pi с полной копией); файл уходит в корзину, а не удаляется сразу. Пока у какого-то устройства единственные копии, «Забыть» его сначала спросит.",
+    mesh_keep_masters: "Оригиналы FLAC занимают больше всего места. «Не удалять» — они всегда остаются на этом компьютере, что бы ни хранили другие устройства. «После 1 бэкапа» и «После 2 бэкапов» — плеер предложит убрать оригинал в Корзину, когда его проверенная копия есть на одном или двух других устройствах (например, на Raspberry Pi с полной копией); файлы не удаляются сами и без подтверждения. Пока у какого-то устройства единственные копии, «Забыть» его сначала спросит.",
     mesh_nearby: "Плееры в домашней сети, ещё не привязанные к твоим устройствам. «Подключить» спросит код, который показывает то устройство; на Raspberry Pi его печатает команда nikgobd pair-code. После пяти неверных кодов устройство покажет новый.",
     spotify: "Вход в аккаунт Spotify через браузер со своим ключом: поиск, лайки, плейлисты и история. Нужен Premium — без него Spotify не подключить, а YouTube Music работает и так. Пароль приложение не видит.",
     spotify_enabled: "Выключи — Spotify не используется нигде: ни в поиске, ни для звука, ни для лайков. Вход при этом не забывается.",
@@ -1872,17 +1878,20 @@ pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     upgrade_bar: "Какое качество считать достаточным. Файлы хуже ищутся снова, и заменяет их только копия не хуже этого.",
     upgrade_auto: "Найденная копия может оказаться другим изданием (ремастер, другой трек-лист), поэтому по умолчанию замена ждёт тебя в «Подтверди». «Заменять сам» — плеер скачивает и заменяет без вопросов.",
     download_torrents: "Раздачи, которые находит Prowlarr. Из альбома или дискографии берётся только нужный трек. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
-    download_khinsider: "Саундтреки игр с downloads.khinsider.com, часто во FLAC. Спрашивается только для саундтреков: альбом так и называется или песня написана для игры. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
+    download_khinsider: "Саундтреки игр с downloads.khinsider.com (с запасным зеркалом khinsider.squid.wtf), часто во FLAC. Спрашивается только для саундтреков: альбом так и называется или песня написана для игры. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
+    download_zophar: "Архив игровых саундтреков для консолей и ретро-платформ с zophar.net/music, без аккаунта. Спрашивается только для саундтреков. В основном MP3 и оригинальные игровые рипы; формат узнаётся по файлу. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше.",
     download_soulseek: "Отдельные треки от других людей в сети Soulseek, часто во FLAC. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
     download_qobuz: "Каталог Qobuz во FLAC (до Hi-Res) через открытый сервис-посредник, без своего аккаунта. Такие сервисы то работают, то нет: если не отвечает, плеер просто попробует позже. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
     download_tidal: "Каталог Tidal во FLAC через открытые сервисы-посредники, без своего аккаунта. Их часто блокируют: если не отвечают, плеер попробует позже. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
+    download_monochrome: "Открытый стример Monochrome (tracks.monochrome.st): отдаёт FLAC напрямую без аккаунта и капчи, поддерживает альбомы и треки. Новинки появляются с задержкой, но основной каталог и OST покрыты хорошо. Свой адрес можно задать в sources.toml, раздел [monochrome]. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше.",
     download_squidify: "Открытый сервер squidify.org: саундтреки аниме, игр и кино во FLAC, гостевой вход. Файлы берутся по одному, с паузами. Можно подключить свой сервер Subsonic или Navidrome: адрес и вход — в settings.toml, раздел [sources] (subsonic_url, subsonic_user, subsonic_password). Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
     download_archive: "Загрузки людей на archive.org: оцифровки дисков, редкие и старые альбомы, часто во FLAC. Названия там свободные, поэтому берётся только то, что сходится с заявкой: исполнитель, название и длина трека, у альбома — число треков. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
     download_bandcamp: "Релизы, которые музыканты на Bandcamp отдают бесплатно или за сколько не жалко, во FLAC. Платные и те, что просят почту, не берутся. Трек, который продаётся отдельно, берётся из бесплатного альбома. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
     download_soundcloud: "Оригиналы треков, которые авторы на SoundCloud разрешили скачивать: часто WAV или AIFF, бывает MP3. Нужен вход в SoundCloud в «Сервисах», без него отсюда ничего не берётся. Формат узнаётся по самому файлу, а не по названию. Только треки. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
-    download_junkyard: "Сайты вроде Lucida: бесплатно отдают FLAC из Qobuz, Tidal и других сервисов через чужие аккаунты. Работают нестабильно: сегодня есть, завтра закрылись. Сайт, который просит капчу или проверку Cloudflare, пропускается и спрашивается снова позже. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше.",
+    download_junkyard: "Публичные шлюзы (ARCOD, Loudl, Rhythmax и адреса из sources.toml): бесплатно отдают FLAC из Qobuz и Tidal без своего аккаунта, в том числе свежие релизы и альбомы. Сайт, который просит капчу или проверку Cloudflare, пропускается и спрашивается снова позже. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше.",
     youtube_fallback: "Если трек не нашёлся ни в одном источнике, плеер сам сохраняет звук с YouTube Music (Opus ~160 кбит/с) как временную копию. Она помечена в библиотеке; поиск продолжается, и настоящий файл заменит её сам. Клипы и короткие версии так не сохраняются.",
     download_dogmazic: "Свободная музыка с play.dogmazic.net под лицензиями Creative Commons, без аккаунта. В основном MP3, иногда Ogg и WAV: формат узнаётся по самому файлу. Только треки; со своим бесплатным входом Dogmazic — и альбомы: dogmazic_user и dogmazic_password в settings.toml, раздел [sources]. Файлы берутся по одному, с паузами. Сначала берётся FLAC, где бы он ни был; при равном качестве — источник выше. Копия с YouTube — только когда нигде нет.",
+    download_jiosaavn: "Прямой веб-API JioSaavn без аккаунта: отдаёт официальные файлы AAC до 320 кбит/с как запасной lossy-вариант выше YouTube Music. Никогда не перебивает FLAC из других источников.",
     playlist_sync: "Как новый плейлист, связанный с сервисом, следит за ним. У каждого плейлиста это можно поменять в его меню ⋮.",
     import_files: "Файлы выгрузки — вся история прослушиваний за годы, папкой или .zip. Spotify: Аккаунт → Конфиденциальность → «Расширенная история стриминга» (готовится до 30 дней). Google Takeout: YouTube и YouTube Music. История учит рекомендации и не добавляет в библиотеку ни треков, ни альбомов; само ничего не скачивается.",
     import_saved_songs: "Песни, сохранённые в медиатеке YouTube Music (в Takeout — файл «music library songs»), учат рекомендации, что тебе нравится: без лайков, без загрузок, в «Библиотеке» и «Любимых» их не будет. Выключи — этот файл при импорте пропускается.",
@@ -2085,7 +2094,7 @@ pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     api_tokens: "A token is a password for one program. It's shown only once after creation, so copy it then. Only its fingerprint is stored. “Control” allows playback, queue, volume, muting, audio output, search and library reading. “Full” also includes song files and covers. “Read-only” allows browsing and search. “Who uses it” identifies you, an assistant, an agent or a guest. “Revoke” disables a token immediately; select “Undo” to restore it.",
     mesh_enabled: "Automatically finds your devices on the home network, including computers, Raspberry Pi running nikgobd, phones and TVs. Turn off to stop discovering devices and hide this player from the network. Pairings stay saved.",
     mesh_devices: "This computer appears first, followed by paired devices. They trust each other, show what's playing and can control each other. Icon shape shows device type; fill shows whether it's online. The icon spins during playback. The number shows music storage used. The label on the right shows what it stores: Full copy, Library without masters, Favorites up to a size limit, or nothing. A Guest can play and browse but cannot change your data. A wave along the row shows file transfers. “Add device” creates a single-use invitation valid for 15 minutes, with a QR code and a Linux or Raspberry Pi install command. “Forget” disconnects a device everywhere; “Undo” restores it. “Network map” shows connections and transfers. Allow Windows network access on private networks so devices can find each other. Before this computer is paired, its row shows a six-digit code to enter under “Connect” on another device.",
-    mesh_keep_masters: "FLAC masters use the most space. “Always” keeps them on this computer. “After 1 copy” or “After 2 copies” moves a master to the Trash once verified copies exist on that many other devices, such as a Raspberry Pi with a Full copy. Files are not deleted immediately. Forgetting a device that holds the only copies asks for confirmation first.",
+    mesh_keep_masters: "FLAC originals use the most space. “Keep on PC” always keeps them on this computer regardless of what other devices store. “After 1 backup” and “After 2 backups” offer to move a local FLAC file to the Trash once verified backups exist on that many other devices, such as a Raspberry Pi with a Full copy. Nothing is deleted automatically or without confirmation. Forgetting a device that holds the only copies asks for confirmation first.",
     mesh_nearby: "Players on the home network not yet paired with your devices. “Connect” asks for the code the other device shows; on a Raspberry Pi the nikgobd pair-code command prints it. After five wrong codes the device shows a new one.",
     spotify: "Sign in through your browser with your own key to use Spotify search, likes, playlists and history. Spotify Premium is required to connect; YouTube Music works without it. The app never sees your password.",
     spotify_enabled: "Turn off to stop using Spotify for search, audio and likes. Your sign-in stays saved.",
@@ -2113,17 +2122,20 @@ pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     upgrade_bar: "The minimum acceptable quality. Files below it are searched for again and replaced only by copies that meet this level.",
     upgrade_auto: "A better copy may be a different edition, such as a remaster or a different track list. Replacements wait in “Confirm” by default. “Replace automatically” downloads and replaces without asking.",
     download_torrents: "Music torrents found by Prowlarr. Downloads only the selected track from an album or discography. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
-    download_khinsider: "Game soundtracks from downloads.khinsider.com, often in FLAC. Searched only for soundtrack albums or songs written for games. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
+    download_khinsider: "Game soundtracks from downloads.khinsider.com (with khinsider.squid.wtf as a fallback mirror), often in FLAC. Searched only for soundtrack albums or songs written for games. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
+    download_zophar: "Console and retro video game soundtracks from zophar.net/music, with no account needed. Searched only for soundtracks. Mostly MP3 and game rips; detects format from the file. Prefers FLAC from any source; at equal quality, uses the source higher in the list.",
     download_soulseek: "Individual tracks shared by others on Soulseek, often in FLAC. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
     download_qobuz: "Qobuz's FLAC catalog, up to Hi-Res, through a public third-party service. No personal account needed. Availability varies; if a service doesn't respond, the player tries later. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
     download_tidal: "Tidal's FLAC catalog through public third-party services, with no personal account needed. These services are often blocked; the player tries later if they don't respond. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
+    download_monochrome: "Monochrome's direct FLAC streamer (tracks.monochrome.st), with no account or captcha. Supports both albums and tracks; brand-new releases may lag behind, while catalog and OST coverage is strong. Custom addresses can be set in sources.toml under [monochrome]. Prefers FLAC from any source; at equal quality, uses the source higher in the list.",
     download_squidify: "Anime, game and film soundtracks in FLAC from squidify.org, with guest access. Downloads one file at a time, with pauses. To use your own Subsonic or Navidrome server, set subsonic_url, subsonic_user and subsonic_password in settings.toml under [sources]. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
     download_archive: "Disc rips and rare or older albums shared on archive.org, often in FLAC. Since names vary, downloads must match the requested artist, title and duration, plus track count for albums. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
     download_bandcamp: "Free and name-your-price FLAC releases on Bandcamp. Skips paid releases and those requiring an email address. Tracks sold individually may be downloaded from a free album. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
     download_soundcloud: "Original files artists allow you to download from SoundCloud, often WAV or AIFF, sometimes MP3. Sign in to SoundCloud under “Services” first. Detects format from the file, not its name. Tracks only. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
-    download_junkyard: "Sites like Lucida that give out FLAC from Qobuz, Tidal and other services through someone else's account. They break often and come and go. A site that asks for a captcha or a Cloudflare check is skipped and asked again later. Prefers FLAC from any source; at equal quality, uses the source higher in the list.",
+    download_junkyard: "Public gateways (ARCOD, Loudl, Rhythmax and addresses from sources.toml) that serve FLAC from Qobuz and Tidal without a personal account, including fresh releases and albums. Sites behind a captcha or Cloudflare check are skipped and retried later. Prefers FLAC from any source; at equal quality, uses the source higher in the list.",
     youtube_fallback: "When no source has a track, the player saves its audio from YouTube Music (Opus ~160 kbps) as a temporary copy. The library marks it; the search goes on, and a real file replaces it by itself. Music videos and short versions are never saved this way.",
     download_dogmazic: "Creative Commons music from play.dogmazic.net, with no account needed. Mostly MP3, sometimes Ogg or WAV; detects format from the file. Tracks only unless you add free Dogmazic credentials: dogmazic_user and dogmazic_password in settings.toml under [sources]. Downloads one file at a time, with pauses. Prefers FLAC from any source; at equal quality, uses the source higher in the list. Uses YouTube only when no other copy is available.",
+    download_jiosaavn: "JioSaavn's direct web API with no account needed: serves official AAC streams up to 320 kbps as a lossy fallback above YouTube Music. Never beats FLAC from any other source.",
     playlist_sync: "Default sync mode for new playlists linked to a service. Change it for each playlist in its ⋮ menu.",
     import_files: "Export files — years of listening history, as a folder or .zip. Spotify: Account → Privacy → “Extended streaming history” (takes up to 30 days to prepare). Google Takeout: YouTube and YouTube Music. The history teaches the recommendations and adds no tracks or albums to the library; nothing downloads on its own.",
     import_saved_songs: "Songs saved in the YouTube Music library (the “music library songs” file in Takeout) teach the recommendations what you like: no likes, no downloads — they show up neither in “Library” nor in “Liked Songs”. Turn it off and the file is skipped on import.",
@@ -2358,5 +2370,15 @@ mod tests {
     fn tab_labels_cover_both_locales_in_order() {
         assert_eq!(tabs_in(Locale::Ru), ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"]);
         assert_eq!(tabs_in(Locale::En), ["Music", "Lyrics", "Appearance", "Services", "Downloads", "Mesh", "System"]);
+    }
+
+    #[test]
+    fn keep_masters_strings_cover_both_locales() {
+        assert_eq!(settings_row_labels_in(Locale::Ru).mesh_keep_masters, "Удалять FLAC с ПК после бэкапа");
+        assert_eq!(settings_row_labels_in(Locale::En).mesh_keep_masters, "Offload FLAC originals from PC");
+        assert!(!settings_in(Locale::Ru).mesh_keep_masters_note.is_empty());
+        assert!(!settings_in(Locale::En).mesh_keep_masters_note.is_empty());
+        assert!(settings_row_help_in(Locale::Ru).mesh_keep_masters.contains("«Не удалять»"));
+        assert!(settings_row_help_in(Locale::En).mesh_keep_masters.contains("“Keep on PC”"));
     }
 }

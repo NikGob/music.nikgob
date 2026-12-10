@@ -78,7 +78,7 @@ impl Look {
         Self {
             lead: Lead::Cover,
             playing: playing(t, state),
-            muted: t.source.is_none() && !t.has_local && !mesh_peer,
+            muted: t.source.is_none() && !t.is_downloaded() && !mesh_peer,
             swipe_next: true,
             swipe_remove: false,
             more: true,
@@ -192,7 +192,7 @@ pub fn track(ui: &mut Ui, rect: Rect, id: Id, t: &TrackRow, look: Look, state: &
     text::paint_line(ui, pos2(x, top), t.title.clone(), title_style, ink.gamma_multiply(alpha), w);
     let mut sx = x;
     let sy = top + title_style.line_height;
-    if t.has_local {
+    if t.is_downloaded() {
         Icon::DownloadDone
             .widget(true, s.primary.gamma_multiply(alpha), 14.0)
             .paint_at(ui, Rect::from_min_size(pos2(sx, sy + (sub_style.line_height - 14.0) * 0.5), vec2(14.0, 14.0)));

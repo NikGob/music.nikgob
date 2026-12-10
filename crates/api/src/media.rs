@@ -175,16 +175,43 @@ pub(crate) async fn serve_file(file: std::fs::File, path: &FsPath, headers: &Hea
     Ok(r)
 }
 
-/// The song's best local file inside the served folders, open: available,
-/// the best quality first.
+/// The song's best local file inside the served folders, open: own real file
+/// first, else a linked twin's real file, else own temporary file, else a
+/// linked twin's temporary file.
 fn best_file(shared: &Shared, track: TrackId) -> Result<Option<(std::fs::File, PathBuf)>, ApiError> {
     let sources = shared.lib.sources_of_track(track).map_err(db)?;
     let root = shared.rt.state().prefs.library_dir.clone();
     let resolver = Resolver::new(shared.lib.clone(), root);
     let roots = roots(shared);
-    let mut local: Vec<_> = sources.into_iter().filter(|s| s.kind == SourceKind::LocalFile && s.available && s.trashed_at.is_none()).collect();
+    let saved = nikgob_core::model::score::SAVED_STREAM;
+    let mut local: Vec<_> = sources
+        .into_iter()
+        .filter(|s| s.kind == SourceKind::LocalFile && s.available && s.trashed_at.is_none())
+        .collect();
     local.sort_by_key(|s| (std::cmp::Reverse(s.is_active), std::cmp::Reverse(s.quality_score)));
-    Ok(local.into_iter().find_map(|s| open_inside(&resolver.path(&s.locator), &roots)))
+    if let Some(found) = local
+        .iter()
+        .filter(|s| s.quality_score > saved)
+        .find_map(|s| open_inside(&resolver.path(&s.locator), &roots))
+    {
+        return Ok(Some(found));
+    }
+    let twin = shared.lib.recording_local_source(track).map_err(db)?;
+    if let Some(found) = twin
+        .as_ref()
+        .filter(|s| s.quality_score > saved)
+        .and_then(|s| open_inside(&resolver.path(&s.locator), &roots))
+    {
+        return Ok(Some(found));
+    }
+    if let Some(found) = local
+        .iter()
+        .filter(|s| s.quality_score <= saved)
+        .find_map(|s| open_inside(&resolver.path(&s.locator), &roots))
+    {
+        return Ok(Some(found));
+    }
+    Ok(twin.and_then(|s| open_inside(&resolver.path(&s.locator), &roots)))
 }
 
 /// The song's local file whose BLAKE3 the library knows as `hash`, inside

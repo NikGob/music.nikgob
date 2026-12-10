@@ -223,8 +223,8 @@ impl Worker {
     /// Every tick: a pass when one is due, its next request when it is
     /// time.
     pub(crate) fn suggest_tick(&mut self) {
-        // Not while a game is in front (the tick goes on when it is over).
-        if crate::quiet::busy() {
+        // Not while offline or while a game is in front (the tick goes on when it is over).
+        if self.effective_offline() || crate::quiet::busy() {
             return;
         }
         self.suggest_load();
@@ -275,6 +275,9 @@ impl Worker {
 
     /// Sends the next request of the pass when everything allows it.
     fn suggest_step(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let st = &self.recs.suggest;
         if st.busy || st.next_at.is_some_and(|t| Instant::now() < t) {
             return;
@@ -323,6 +326,7 @@ impl Worker {
         let gap = StreamSchedule::between(self.streaming.schedule.discover_gap);
         let unknown = self.streaming.schedule.rate_limit_unknown;
         let paused = self.pause_left(service);
+        let offline = self.effective_offline();
         let Some(pass) = self.recs.suggest.pass.as_mut().filter(|p| p.service == service) else { return };
         match result {
             Ok(s) => {
@@ -335,7 +339,12 @@ impl Worker {
                 pass.feeds.push_front(feed);
                 let wait = retry_after.or(paused).unwrap_or(unknown);
                 log::info!("suggest: rate limited by {service}, again in {} s", wait.as_secs());
-                self.suggest_wait(wait + crate::streams::wake_jitter());
+                let delay = wait + crate::streams::wake_jitter();
+                if offline {
+                    self.recs.suggest.next_at = Some(Instant::now() + delay);
+                } else {
+                    self.suggest_wait(delay);
+                }
                 return;
             }
             Err(StreamError::NotLoggedIn) => {
@@ -343,11 +352,16 @@ impl Worker {
                 self.recs.suggest.pass = None;
                 return;
             }
+            Err(_) if offline => {
+                pass.requests = pass.requests.saturating_sub(1);
+                pass.feeds.push_front(feed);
+                return;
+            }
             Err(e) => log::info!("suggest: {service} {feed:?}: {e}"),
         }
         if pass.feeds.is_empty() {
             self.suggest_finish();
-        } else {
+        } else if !offline {
             self.suggest_wait(gap);
         }
     }

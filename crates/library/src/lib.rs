@@ -61,6 +61,7 @@ mod tests;
 
 pub use db::{Library, register_functions};
 pub use lyrics::{AlignCounts, AlignedLyrics, LyricsPhraseHit, StoredLyrics};
+pub use masters::{WishlistPublishMeta, WishlistTrackMeta};
 pub use error::{LibraryError, Result};
 pub use joblog::JOB_LOG_KEEP;
 pub use latin::{ArtistLatin, LatinFound, ROMAJI};
@@ -71,7 +72,7 @@ pub use playlists::LIKED_PLAYLIST_NAME;
 pub use prints::{AudioPrint, NearPrint, PrintTodo, SameAudioOffer, SameSide, WrongAudio};
 pub use quality::{Conversion, FakeOffer, QualityTodo};
 pub use storage::LocalFileSizes;
-pub use sync::{SyncApplied, SyncConflicts, SyncCursors, SyncGroup, SyncHeads, SyncPage, SyncRow, SyncTable, TABLES as SYNC_TABLES, page_ahead, sync_table};
+pub use sync::{SyncApplied, SyncCategory, SyncConflicts, SyncCursors, SyncGroup, SyncHeads, SyncPage, SyncRow, SyncTable, TABLES as SYNC_TABLES, page_ahead, sync_table};
 pub use rec_facts::{LyricsLevel, LyricsSample, PlaylistTracks, TrackFactsRow};
 pub use graph::{GraphEntry, GraphFetch, GraphRow, GraphTag};
 pub use recordings::{PrintToLink, RecordingSide};
@@ -82,11 +83,11 @@ pub use stats::{
     StatArtist, StatTrack, format_group,
 };
 pub use unwanted::Unwanted;
-pub use streams::{LikedClip, MatchRow, TrackSnapshot, event_id, is_web_ref, other_scripts};
+pub use streams::{AdoptOutcome, LikedClip, MatchRow, TrackSnapshot, event_id, is_web_ref, other_scripts};
 pub use types::{
     AlbumPlan, AlbumRules, AnalysisCounts, AnalysisTodo, ArtistRow, ArtistSort, ArtistSortKey, ConfirmRow, DeletedTrack, ExportReport, ImportReport, JobLogEntry,
     PlaylistEntryRow, PlaylistKind, PlaylistRemote, PlaylistSummary, PurgedFile, PurgedTrack,
-    ListingEntry, Membership, RecFeedback, ReleaseListing, ReleaseProgress, RemoteLike, SketchRow, StreamAnalysisTodo,
+    ListingEntry, Membership, RecFeedback, ReleaseListing, ReleaseProgress, RemoteLike, RemoteUnlike, SketchRow, StreamAnalysisTodo,
     ReleaseRow, ReleaseSort, ReleaseSortKey, SearchResults, Sort, TrackFilter, TrackRow,
     TrackSort, TrackSortKey, TrackStats, TrashEntry,
 };

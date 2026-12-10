@@ -47,6 +47,8 @@ mod replica;
 const HEARTBEAT: Duration = Duration::from_secs(5);
 /// …and a link that hears nothing for this long is dropped (offline).
 const OFFLINE_AFTER: Duration = Duration::from_secs(15);
+/// A control frame write must complete within this or the link is dropped.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the devices without a link are dialled.
 const DIAL_EVERY: Duration = Duration::from_secs(2);
 /// Backed-off dial interval when offline (no subnets and no peers to dial/verify).
@@ -62,8 +64,10 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 /// An endpoint that could not be bound is tried again this often.
 const RETRY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(2);
-/// Backed-off tick interval when offline (no local subnets / interfaces).
-const TICK_IDLE_MAX: Duration = Duration::from_secs(15);
+/// Relaxed tick interval when steady (no active invite and not headless).
+const TICK_STEADY: Duration = Duration::from_secs(15);
+/// Minimum interval between local `sync_rev` refreshes triggered by ViewState updates.
+const SYNC_REV_GAP: Duration = Duration::from_secs(1);
 /// Changes are reported to the runtime at most this often.
 const PUBLISH_GAP: Duration = Duration::from_millis(150);
 /// Incoming connections being set up at once (the QUIC handshake, then a
@@ -75,15 +79,6 @@ const MAX_STREAMS: usize = 32;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
-}
-
-/// This computer's best reachable mesh address (LAN IPv4 first, then
-/// Tailscale IPv4, then IPv6).
-fn lan_ip() -> Option<IpAddr> {
-    let all = discovery::mesh_addrs();
-    all.iter().copied().find(|ip| ip.is_ipv4() && !discovery::is_tailscale(*ip))
-        .or_else(|| all.iter().copied().find(IpAddr::is_ipv4))
-        .or_else(|| all.first().copied())
 }
 
 /// The control link's messages (ALPN `nikgob/ctl/1`).
@@ -183,6 +178,11 @@ struct State {
     /// This device's home network subnets: only addresses inside them are
     /// dialled or remembered.
     subnets: Vec<discovery::Subnet>,
+    /// Cached reachable mesh addresses (LAN + Tailscale) refreshed in `tick()`
+    /// and `start_node()` so `follow_view()` does zero OS interface queries.
+    cached_mesh_addrs: Vec<IpAddr>,
+    /// Peer ids currently marked sync-off in the view (change wakes `sync_poke`).
+    sync_off: HashSet<String>,
     peers: HashMap<PublicKey, Peer>,
     table: Table,
     /// Addresses the runtime keeps for the paired devices.
@@ -229,6 +229,8 @@ pub(crate) struct Shared {
     /// Each device's room for running tunnelled requests.
     streams: Mutex<HashMap<PublicKey, Arc<Semaphore>>>,
     library: Option<nikgob_library::Library>,
+    /// Cached revision hash of local sync change log, advertised in [`Presence::sync_rev`].
+    sync_rev: Mutex<Option<u64>>,
     /// This device's pull of the library's files and the pauses asked here.
     replica: replica::ReplicaShared,
     /// What each device holds of the files the replica plan gives it, here
@@ -282,6 +284,12 @@ async fn connect(ep: &Endpoint, id: PublicKey, addrs: &[SocketAddr], alpn: &[u8]
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("timed out".to_owned()),
     }
+}
+
+/// Writes one control frame with a bounded timeout so a stalled QUIC stream
+/// cannot starve `OFFLINE_AFTER` or shutdown.
+async fn write_ctl(send: &mut SendStream, msg: &Ctl) -> bool {
+    matches!(tokio::time::timeout(WRITE_TIMEOUT, write_frame(send, msg)).await, Ok(Ok(())))
 }
 
 /// Ends an exchange on one stream: this side's end is sent, the other
@@ -434,6 +442,8 @@ impl Shared {
             port: None,
             lan: None,
             subnets: Vec::new(),
+            cached_mesh_addrs: Vec::new(),
+            sync_off: HashSet::new(),
             peers: HashMap::new(),
             table: Table::default(),
             known: HashMap::new(),
@@ -465,6 +475,7 @@ impl Shared {
             http_in: Mutex::new((0, Vec::new())),
             streams: Mutex::new(HashMap::new()),
             library: ctx.library,
+            sync_rev: Mutex::new(None),
             replica,
             copies: Mutex::new(HashMap::new()),
         })
@@ -548,6 +559,67 @@ impl Shared {
     pub(crate) fn online(&self, node_id: &str) -> bool {
         let Some(id) = parse_id(node_id) else { return false };
         self.state.lock().peers.get(&id).is_some_and(|p| p.link.is_some())
+    }
+
+    /// Last `sync_rev` advertised by peer `node_id` in its presence.
+    pub(crate) fn peer_sync_rev(&self, node_id: &str) -> Option<u64> {
+        let id = parse_id(node_id)?;
+        self.state.lock().peers.get(&id).and_then(|p| p.presence.as_ref()).and_then(|pr| pr.sync_rev)
+    }
+
+    /// Whether connected peer `node_id` is reachable on a direct physical
+    /// (non-Tailscale) LAN subnet vs. only over Tailscale / another tunnel.
+    pub(crate) fn peer_on_lan(&self, node_id: &str) -> bool {
+        let Some(id) = parse_id(node_id) else { return false };
+        let s = self.state.lock();
+        if s.table.by_id(&id).is_some_and(|x| x.addrs.iter().any(|a| discovery::is_direct_lan(a.ip(), &s.subnets))) {
+            return true;
+        }
+        if let Some(p) = s.peers.get(&id) {
+            if !p.extra_addrs.is_empty() {
+                return p.extra_addrs.iter().any(|a| discovery::is_direct_lan(a.ip(), &s.subnets));
+            }
+            if let Some(a) = p.addr {
+                return discovery::is_direct_lan(a.ip(), &s.subnets);
+            }
+        }
+        s.known.get(&id).is_some_and(|a| discovery::is_direct_lan(a.ip(), &s.subnets))
+    }
+
+    /// Recomputes this device's compact sync revision off the async worker
+    /// thread and updates `Presence::sync_rev` if it changed.
+    pub(crate) async fn refresh_sync_rev(&self) -> bool {
+        let Some(lib) = self.library.clone() else {
+            return false;
+        };
+        let rev = if lib.sync_blocked().is_some() {
+            None
+        } else {
+            tokio::task::spawn_blocking(move || lib.sync_heads().ok().map(|h| sync::heads_rev(&h)))
+                .await
+                .ok()
+                .flatten()
+        };
+        let changed = {
+            let mut g = self.sync_rev.lock();
+            if *g == rev {
+                false
+            } else {
+                *g = rev;
+                true
+            }
+        };
+        if changed {
+            self.presence.send_if_modified(|cur| {
+                if cur.sync_rev != rev {
+                    cur.sync_rev = rev;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        changed
     }
 
     fn trusted_cert(&self, id: &PublicKey) -> Option<Cert> {
@@ -661,6 +733,7 @@ impl Shared {
             p.assign.clear();
             p.pause.clear();
             p.peer_addrs.clear();
+            p.sync_rev = None;
         } else {
             let s = self.state.lock();
             if let Some(r) = s.ring.as_ref() {
@@ -872,6 +945,11 @@ impl Shared {
     }
 
     fn announce(&self, node: &Node) {
+        let ips = discovery::lan_addrs();
+        self.announce_with(node, &ips);
+    }
+
+    fn announce_with(&self, node: &Node, ips: &[IpAddr]) {
         let Some(d) = &node.mdns else { return };
         let (name, tag, kind) = {
             let s = self.state.lock();
@@ -881,16 +959,15 @@ impl Shared {
             let _ = d.unregister(&old);
         }
         // The home network's addresses only, told once when they change.
-        let ips = discovery::lan_addrs();
         {
             let mut said = node.said.lock();
-            if *said != ips {
+            if said.as_slice() != ips {
                 let list: Vec<String> = ips.iter().map(ToString::to_string).collect();
                 log::info!("mesh: announced on the home network at {}", if list.is_empty() { "no address".to_owned() } else { list.join(", ") });
-                *said = ips.clone();
+                *said = ips.to_vec();
             }
         }
-        match discovery::announce(d, &name, &self.key.public(), tag.as_deref(), kind, node.port, &ips) {
+        match discovery::announce(d, &name, &self.key.public(), tag.as_deref(), kind, node.port, ips) {
             Ok(full) => *node.announced.lock() = Some(full),
             Err(e) => log::warn!("mesh: cannot announce on the network: {e}"),
         }
@@ -900,7 +977,7 @@ impl Shared {
     /// runtime keeps, this device's presence. Whether the mesh is wanted.
     fn follow_view(&self) -> bool {
         let kind = self.state.lock().kind;
-        let (enabled, name, known, p) = {
+        let (enabled, name, known, sync_off, p) = {
             let st = self.rt.state();
             let set = clean_name(&st.mesh.name_setting);
             let name = if set.is_empty() { self.default_name.clone() } else { set };
@@ -910,8 +987,9 @@ impl Shared {
                 .iter()
                 .filter_map(|n| Some((parse_id(&n.id)?, n.addr.as_deref()?.parse().ok()?)))
                 .collect();
+            let sync_off: HashSet<String> = st.mesh.nodes.iter().filter(|n| n.sync.off).map(|n| n.id.clone()).collect();
             let p = presence::of_view(&st, &name, kind, &self.version, now_ms());
-            (st.mesh.enabled, name, known, p)
+            (st.mesh.enabled, name, known, sync_off, p)
         };
         // The copies: this device's pull, what its own plan gives it and
         // holds, and the devices whose pulls the owner paused here.
@@ -919,21 +997,26 @@ impl Shared {
         p.transfer = self.replica.transfer();
         p.copy = self.replica.copy();
         p.pause = self.replica.pause_list();
-        let port = self.state.lock().port;
+        p.sync_rev = *self.sync_rev.lock();
+        let (renamed, sync_off_changed, port, mesh_addrs) = {
+            let mut s = self.state.lock();
+            s.known = known.into_iter().collect();
+            let renamed = s.name != name;
+            s.name = name;
+            let sync_off_changed = s.sync_off != sync_off;
+            s.sync_off = sync_off;
+            (renamed, sync_off_changed, s.port, s.cached_mesh_addrs.clone())
+        };
         if let Some(port) = port {
-            p.addrs = discovery::mesh_addrs()
+            p.addrs = mesh_addrs
                 .into_iter()
                 .take(8)
                 .map(|ip| SocketAddr::new(ip, port).to_string())
                 .collect();
         }
-        let renamed = {
-            let mut s = self.state.lock();
-            s.known = known.into_iter().collect();
-            let renamed = s.name != name;
-            s.name = name;
-            renamed
-        };
+        if sync_off_changed {
+            self.sync_poke.notify_one();
+        }
         if renamed {
             self.reannounce();
             self.notify();
@@ -982,20 +1065,23 @@ impl Shared {
         bound_ports.sort_unstable();
         bound_ports.dedup();
         crate::record_bound_ports(bound_ports);
+        let net = discovery::NetSnapshot::capture();
         {
             let mut s = self.state.lock();
             s.running = true;
             s.port = Some(port);
-            s.lan = lan_ip();
-            s.subnets = discovery::lan_subnets();
+            s.lan = net.lan_ip;
+            s.subnets = net.lan_subnets;
+            s.cached_mesh_addrs = net.mesh_addrs;
             s.error = None;
             if s.ring.is_none() && s.code.is_none() {
                 self.fresh_code(&mut s);
             }
         }
         *self.node.lock() = Some(node.clone());
+        self.refresh_sync_rev().await;
         self.write_code_file();
-        self.announce(&node);
+        self.announce_with(&node, &net.lan_addrs);
         tokio::spawn(accept_loop(self.clone(), node.clone()));
         tokio::spawn(dial_loop(self.clone(), node.clone()));
         if let Some(d) = &node.mdns {
@@ -1030,6 +1116,7 @@ impl Shared {
             let mut s = self.state.lock();
             s.running = false;
             s.port = None;
+            s.cached_mesh_addrs.clear();
             s.table = Table::default();
             for p in s.peers.values_mut() {
                 p.link = None;
@@ -1237,6 +1324,7 @@ impl Shared {
             self.set_pairing(MeshPairing::Failed(MeshPairingError::InviteNotMade));
             return;
         };
+        let net = discovery::NetSnapshot::capture();
         let made;
         {
             let mut st = self.state.lock();
@@ -1259,13 +1347,18 @@ impl Shared {
             id.copy_from_slice(&a[..8]);
             let mut secret = [0u8; 16];
             secret.copy_from_slice(&b[..16]);
-            let mut ticket_addrs: Vec<SocketAddr> = discovery::mesh_addrs()
-                .into_iter()
+            st.lan = net.lan_ip;
+            st.subnets = net.lan_subnets;
+            st.cached_mesh_addrs = net.mesh_addrs;
+            let mut ticket_addrs: Vec<SocketAddr> = st
+                .cached_mesh_addrs
+                .iter()
+                .copied()
                 .take(4)
                 .map(|ip| SocketAddr::new(ip, node.port))
                 .collect();
             if ticket_addrs.is_empty() {
-                let ip = st.lan.or_else(lan_ip).unwrap_or(IpAddr::from([127, 0, 0, 1]));
+                let ip = st.lan.unwrap_or(IpAddr::from([127, 0, 0, 1]));
                 ticket_addrs.push(SocketAddr::new(ip, node.port));
             }
             let expires_ms = now_ms() + ticket::LIFETIME_MS;
@@ -1401,34 +1494,38 @@ impl Shared {
     /// instance, a ticket handed over by `nikgobd pair`.
     async fn tick(self: &Arc<Self>) {
         let running = self.state.lock().running;
-        let all = if running { discovery::lan_addrs() } else { Vec::new() };
-        let subnets = if running { discovery::lan_subnets() } else { Vec::new() };
-        let lan = if running { lan_ip() } else { None };
+        let net = if running { discovery::NetSnapshot::capture() } else { discovery::NetSnapshot::default() };
         // The home network's addresses changed (another network, a new
         // lease): announced again.
         let node = self.node.lock().clone();
         if let Some(node) = node
-            && *node.said.lock() != all
+            && *node.said.lock() != net.lan_addrs
         {
-            self.announce(&node);
+            self.announce_with(&node, &net.lan_addrs);
         }
-        let (expired, subnets_changed) = {
+        let (expired, subnets_changed, addrs_changed) = {
             let mut s = self.state.lock();
-            let subnets_changed = s.subnets != subnets;
-            s.lan = lan;
-            s.subnets = subnets;
+            let subnets_changed = s.subnets != net.lan_subnets;
+            let addrs_changed = s.cached_mesh_addrs != net.mesh_addrs;
+            s.lan = net.lan_ip;
+            s.subnets = net.lan_subnets;
+            s.cached_mesh_addrs = net.mesh_addrs;
             let expired = if s.invite.as_ref().is_some_and(|i| now_ms() >= i.expires_ms) {
                 s.invite = None;
                 true
             } else {
                 false
             };
-            (expired, subnets_changed)
+            (expired, subnets_changed, addrs_changed)
         };
+        if running {
+            self.refresh_sync_rev().await;
+        }
         if subnets_changed {
             self.dial_poke.notify_one();
+            self.replica.poke.notify_one();
         }
-        if expired {
+        if expired || addrs_changed {
             self.notify();
         }
         if !self.headless {
@@ -1540,6 +1637,14 @@ impl Shared {
         }
     }
 
+    /// Evicts and closes any cached outgoing `ALPN_HTTP` connection to `peer`.
+    fn evict_http(&self, peer: &PublicKey) {
+        let conn = self.http.lock().remove(peer);
+        if let Some(conn) = conn {
+            conn.close(VarInt::from_u32(0), b"link reset");
+        }
+    }
+
     /// A new link with `peer`: its number, or `None` when the link there is
     /// the one to keep (the one dialled by the smaller id).
     fn register_link(&self, peer: &PublicKey, outgoing: bool) -> Option<u64> {
@@ -1555,6 +1660,7 @@ impl Shared {
         {
             return None;
         }
+        let replaced = p.link.is_some();
         p.link = Some((n, outgoing));
         p.dialing = false;
         p.fails = 0;
@@ -1562,6 +1668,9 @@ impl Shared {
         p.wanted_since = None;
         p.last_seen_ms = Some(now_ms());
         drop(s);
+        if replaced {
+            self.evict_http(peer);
+        }
         self.sync_poke.notify_one();
         self.replica.poke.notify_one();
         self.notify();
@@ -1584,6 +1693,7 @@ impl Shared {
             }
         };
         if ended {
+            self.evict_http(peer);
             log::info!("mesh: {} disconnected", peer.fmt_short());
             self.dial_poke.notify_one();
             self.replica.poke.notify_one();
@@ -1593,13 +1703,18 @@ impl Shared {
 
     fn peer_presence(&self, peer: &PublicKey, presence: Presence) {
         self.learn_presence_addrs(peer, &presence);
-        let changed = {
+        let (changed, sync_changed) = {
             let mut s = self.state.lock();
             let p = s.peers.entry(*peer).or_default();
+            let prev_rev = p.presence.as_ref().and_then(|old| old.sync_rev);
+            let sync_changed = presence.sync_rev.is_some_and(|rev| prev_rev != Some(rev));
             let changed = p.presence.as_ref().is_none_or(|old| presence::differs(old, &presence));
             p.presence = Some(presence);
-            changed
+            (changed, sync_changed)
         };
+        if sync_changed {
+            self.sync_poke.notify_one();
+        }
         if changed {
             self.replica.poke.notify_one();
             self.notify();
@@ -1765,7 +1880,7 @@ impl Shared {
                         break;
                     }
                     let p = self.presence_for(&peer, pres.borrow_and_update().clone());
-                    if write_frame(&mut send, &Ctl::Presence { presence: p }).await.is_err() {
+                    if !write_ctl(&mut send, &Ctl::Presence { presence: p }).await {
                         break;
                     }
                 }
@@ -1775,7 +1890,7 @@ impl Shared {
                     }
                     ring_rx.borrow_and_update();
                     let Some(msg) = self.ring_msg() else { break };
-                    if write_frame(&mut send, &msg).await.is_err() {
+                    if !write_ctl(&mut send, &msg).await {
                         break;
                     }
                     if self.trusted_cert(&peer).is_none() {
@@ -1793,7 +1908,7 @@ impl Shared {
                         break;
                     }
                     let p = self.presence_for(&peer, self.presence.borrow().clone());
-                    if write_frame(&mut send, &Ctl::Presence { presence: p }).await.is_err() {
+                    if !write_ctl(&mut send, &Ctl::Presence { presence: p }).await {
                         break;
                     }
                 }
@@ -2115,6 +2230,13 @@ async fn publish_loop(sh: Arc<Shared>) {
     }
 }
 
+async fn sleep_opt(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(t) => tokio::time::sleep_until(t).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The mesh's loop: on while the view says so, the commands, the tick.
 pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut stop: oneshot::Receiver<()>) {
     let mut changes = sh.wake.subscribe();
@@ -2126,6 +2248,8 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
     let mut retry_at: Option<Instant> = None;
     let mut tick_wait = TICK;
     let mut next_tick = tokio::time::Instant::now() + tick_wait;
+    let mut last_rev_check: Option<tokio::time::Instant> = None;
+    let mut rev_dirty_at: Option<tokio::time::Instant> = None;
     let mut was_offline = sh.rt.state().network_offline;
     sh.notify();
     loop {
@@ -2136,7 +2260,10 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
         let running = sh.node.lock().is_some();
         if want && !running && retry_at.is_none_or(|t| Instant::now() >= t) {
             match sh.start_node().await {
-                Ok(()) => retry_at = None,
+                Ok(()) => {
+                    retry_at = None;
+                    let _ = sh.follow_view();
+                }
                 Err(e) => {
                     log::warn!("mesh: cannot start: {e}");
                     sh.state.lock().error = Some(MeshServiceError::Network(e));
@@ -2162,6 +2289,23 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
                 if r.is_err() {
                     break;
                 }
+                if sh.library.is_some() && sh.node.lock().is_some() {
+                    let now = tokio::time::Instant::now();
+                    if last_rev_check.is_none_or(|t| now.saturating_duration_since(t) >= SYNC_REV_GAP) {
+                        sh.refresh_sync_rev().await;
+                        last_rev_check = Some(tokio::time::Instant::now());
+                        rev_dirty_at = None;
+                    } else if let Some(last) = last_rev_check {
+                        rev_dirty_at.get_or_insert(last + SYNC_REV_GAP);
+                    }
+                }
+            }
+            _ = sleep_opt(rev_dirty_at) => {
+                rev_dirty_at = None;
+                if sh.library.is_some() && sh.node.lock().is_some() {
+                    sh.refresh_sync_rev().await;
+                    last_rev_check = Some(tokio::time::Instant::now());
+                }
             }
             c = cmds.recv() => match c {
                 Some(c) => {
@@ -2173,17 +2317,11 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
             },
             _ = tokio::time::sleep_until(next_tick) => {
                 sh.tick().await;
-                let idle = {
+                let steady = {
                     let s = sh.state.lock();
-                    !sh.headless
-                        && s.invite.is_none()
-                        && (!s.running || (s.subnets.is_empty() && s.lan.is_none()))
+                    !sh.headless && s.invite.is_none()
                 };
-                if idle {
-                    tick_wait = tick_wait.saturating_mul(2).min(TICK_IDLE_MAX);
-                } else {
-                    tick_wait = TICK;
-                }
+                tick_wait = if steady { TICK_STEADY } else { TICK };
                 next_tick = tokio::time::Instant::now() + tick_wait;
             }
         }

@@ -81,7 +81,7 @@ pub fn nodes(nodes: &[MeshNodeView], target: Option<&str>) -> Vec<Output> {
             system_name: None,
             current: target == Some(n.id.as_str()),
             kind: OutputKind::Node,
-            playing: Some(n.playing.as_ref().is_some_and(|p| !p.paused)),
+            playing: Some(n.online && n.playing.as_ref().is_some_and(|p| !p.paused)),
         })
         .collect()
 }
@@ -282,6 +282,7 @@ mod tests {
         assert_eq!(node_pick("local:default", "this-id", &nodes), NodePick::NoNode);
 
         let mut playing = nodes.clone();
+        playing[1].playing = Some(nikgob_view::MeshPlaying { title: "Stale".into(), ..Default::default() });
         playing[2].playing = Some(nikgob_view::MeshPlaying { title: "T".into(), ..Default::default() });
         let listed = super::nodes(&playing, Some("cccc3333dddd4444"));
         let ids: Vec<&str> = listed.iter().map(|o| o.id.as_str()).collect();

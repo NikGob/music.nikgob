@@ -215,7 +215,7 @@ mod tests {
             duration: Some(Duration::from_millis(318_000)),
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: true,
             cover: None,
             clip: false,

@@ -28,6 +28,8 @@ pub struct LyricsStrings {
     pub without_highlight: &'static str,
     pub state_loading: &'static str,
     pub state_missing: &'static str,
+    pub state_failed: &'static str,
+    pub state_paused: &'static str,
     pub state_mismatch: &'static str,
     // How the shown text is seen (segmented choices).
     pub show_word: &'static str,
@@ -94,6 +96,8 @@ pub static RU: LyricsStrings = LyricsStrings {
     without_highlight: "без подсветки",
     state_loading: "ищу…",
     state_missing: "нет текста",
+    state_failed: "не отвечает",
+    state_paused: "на паузе",
     state_mismatch: "текст другой песни или версии",
     show_word: "По словам",
     show_line: "По строкам",
@@ -154,6 +158,8 @@ pub static EN: LyricsStrings = LyricsStrings {
     without_highlight: "no highlighting",
     state_loading: "searching…",
     state_missing: "no lyrics",
+    state_failed: "failed",
+    state_paused: "paused",
     state_mismatch: "lyrics for a different song or version",
     show_word: "Word sync",
     show_line: "Line sync",
@@ -292,5 +298,15 @@ mod tests {
         let gb = 2_500_000_000u64;
         assert_eq!(fmt_amount_in(Locale::Ru, 429_496_730, gb), "0,4 из 2,3 ГБ");
         assert_eq!(fmt_amount_in(Locale::En, 429_496_730, gb), "0.4 of 2.3 GB");
+    }
+
+    #[test]
+    fn source_state_strings_are_localized() {
+        let ru = lyrics_in(Locale::Ru);
+        assert_eq!(ru.state_failed, "не отвечает");
+        assert_eq!(ru.state_paused, "на паузе");
+        let en = lyrics_in(Locale::En);
+        assert_eq!(en.state_failed, "failed");
+        assert_eq!(en.state_paused, "paused");
     }
 }

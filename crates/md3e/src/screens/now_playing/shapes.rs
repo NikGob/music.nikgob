@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
 use egui::{Color32, Mesh, Pos2, Rect, Shape, Ui, pos2, vec2};
-use nikgob_shapes::{CornerRounding, Cubic, MaterialShape, Morph, Point, RoundedPolygon, paint as shape_paint};
+use nikgob_shapes::{Cubic, MaterialShape, Morph, Point, RoundedPolygon, paint as shape_paint};
 use nikgob_view::{Command, CoverShape, TrackRow};
 
 use crate::{
@@ -84,14 +84,18 @@ pub(super) fn cover_shape_in(
     if choice != CoverShape::Random {
         return material(choice);
     }
-    let pool = random_pool(range);
     let key = track.map(|t| t.id);
     let reroll = ctx.data_mut(|d| d.remove_temp::<bool>(id.with("reroll"))).unwrap_or(false);
     let (seen, last): (Option<nikgob_view::TrackId>, Option<CoverShape>) =
         ctx.data(|d| d.get_temp(id)).unwrap_or((None, None));
+    let in_pool = |c: CoverShape| {
+        CoverShape::shapes().contains(&c)
+            && (range.contains(&c) || !CoverShape::shapes().iter().any(|s| range.contains(s)))
+    };
     let pick = match last {
-        Some(last) if seen == key && !reroll && pool.contains(&last) => last,
+        Some(last) if seen == key && !reroll && in_pool(last) => last,
         _ => {
+            let pool = random_pool(range);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             std::time::SystemTime::now().hash(&mut h);
             key.hash(&mut h);
@@ -110,14 +114,7 @@ pub(super) fn cover_shape_in(
 /// The playing outline of `shape`, centred (see [`centred`]), built once
 /// per shape.
 pub(crate) fn shape_cubics(shape: MaterialShape) -> &'static [Cubic] {
-    static CACHE: OnceLock<Mutex<HashMap<MaterialShape, &'static [Cubic]>>> = OnceLock::new();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache
-        .entry(shape)
-        .or_insert_with(|| Box::leak(centred(shape.polygon()).cubics().to_vec().into_boxed_slice()))
+    shape_paint::centred_cubics(shape)
 }
 
 /// `from` → `to`, both playing outlines, built once per pair.
@@ -128,7 +125,10 @@ pub(crate) fn pair_morph(from: MaterialShape, to: MaterialShape) -> &'static Mor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.entry((from, to)).or_insert_with(|| {
-        Box::leak(Box::new(Morph::new(&centred(from.polygon()), &centred(to.polygon()))))
+        Box::leak(Box::new(Morph::new(
+            shape_paint::centred_polygon(from),
+            shape_paint::centred_polygon(to),
+        )))
     })
 }
 
@@ -141,48 +141,70 @@ pub(super) fn cover_morph(shape: MaterialShape) -> &'static Morph {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     cache.entry(shape).or_insert_with(|| {
-        let square = RoundedPolygon::rectangle(
-            1.0,
-            1.0,
-            CornerRounding::new(0.1, 0.0),
-            None,
-            Point::new(0.5, 0.5),
-        )
-        .expect("unit square")
-        .normalized();
-        Box::leak(Box::new(Morph::new(&square, &centred(shape.polygon()))))
+        Box::leak(Box::new(Morph::new(
+            shape_paint::cover_square_polygon(),
+            shape_paint::centred_polygon(shape),
+        )))
     })
+}
+
+/// The most [`optical_boost`] grows a shape over the paused square.
+pub(super) const OPTICAL_MAX: f32 = 1.06;
+
+/// How much bigger the playing `shape` is drawn than the paused square so
+/// the two look as big: `(square's area / shape's area)^0.25`, halfway (in
+/// log) between the same box and the same area, at most [`OPTICAL_MAX`].
+/// Built once per shape.
+pub(super) fn optical_boost(shape: MaterialShape) -> f32 {
+    static CACHE: OnceLock<Mutex<HashMap<MaterialShape, f32>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache.entry(shape).or_insert_with(|| {
+        let square = area(&cover_morph(shape).as_cubics(0.0));
+        let own = area(shape_cubics(shape));
+        if own <= 1e-6 || square <= 1e-6 {
+            return 1.0;
+        }
+        (square / own).powf(0.25).clamp(1.0, OPTICAL_MAX)
+    })
+}
+
+/// The area inside a closed outline (shoelace over its flattened curves).
+fn area(cubics: &[Cubic]) -> f32 {
+    let pts: Vec<Point> = cubics
+        .iter()
+        .flat_map(|c| (0..16).map(move |k| c.point_on_curve(k as f32 / 16.0)))
+        .collect();
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let twice: f32 = pts.iter().enumerate().map(|(i, a)| {
+        let b = pts[(i + 1) % pts.len()];
+        a.x * b.y - b.x * a.y
+    }).sum();
+    (twice * 0.5).abs()
 }
 
 /// `polygon` moved so its centre of area sits at the middle of the unit
 /// square, and scaled to fit the circle there. Shapes come normalised by
 /// their bounds, which puts a pentagon or a heart off centre: it would sit
 /// lopsided in the ring and wobble as it turns.
+#[allow(dead_code)]
 pub(crate) fn centred(polygon: &RoundedPolygon) -> RoundedPolygon {
-    let pts: Vec<Point> = polygon
-        .cubics()
-        .iter()
-        .flat_map(|c| (0..16).map(move |k| c.point_on_curve(k as f32 / 16.0)))
-        .collect();
-    let (mut area, mut cx, mut cy) = (0.0f32, 0.0f32, 0.0f32);
-    for (i, a) in pts.iter().enumerate() {
-        let b = pts[(i + 1) % pts.len()];
-        let cross = a.x * b.y - b.x * a.y;
-        area += cross;
-        cx += (a.x + b.x) * cross;
-        cy += (a.y + b.y) * cross;
-    }
-    if area.abs() < 1e-6 {
-        return polygon.clone();
-    }
-    let (cx, cy) = (cx / (3.0 * area), cy / (3.0 * area));
-    let reach = pts
-        .iter()
-        .map(|p| ((p.x - cx).powi(2) + (p.y - cy).powi(2)).sqrt())
-        .fold(0.0f32, f32::max)
-        .max(1e-3);
-    let k = 0.5 / reach;
-    polygon.transformed(|x, y| (0.5 + (x - cx) * k, 0.5 + (y - cy) * k))
+    shape_paint::centre_polygon(polygon)
+}
+
+enum OutlineKind {
+    /// Settled playing outline of a centred [`MaterialShape`] — renders via the
+    /// pre-triangulated shape cache and precomputed unit radii without allocating.
+    Steady(MaterialShape),
+    /// Settled paused rounded square — renders via the pre-triangulated cover
+    /// square cache and precomputed unit radii without ear-clipping per frame.
+    Square,
+    /// In-flight morph outline.
+    Dynamic(Vec<Cubic>),
 }
 
 /// The cover's outline this frame: the morph towards `shape` at
@@ -190,32 +212,147 @@ pub(crate) fn centred(polygon: &RoundedPolygon) -> RoundedPolygon {
 /// `rotation`. The ring is built around it, so dots and bars follow the
 /// shape as it turns and swells.
 pub struct Outline {
-    cubics: Vec<Cubic>,
+    kind: OutlineKind,
     pub(super) rect: Rect,
     rotation: f32,
 }
 
 /// Bins of [`Outline::radii`]: one per degree.
 pub(super) const BINS: usize = 360;
+/// Oversampling for [`shape_unit_radii`] (`0.25°` spacing so 16-lobe shapes
+/// like `SoftBoom` rotate by `22.5°` with zero peak clipping).
+const UNIT_OVERSAMPLE: usize = 4;
+const UNIT_BINS: usize = BINS * UNIT_OVERSAMPLE;
+
+fn compute_radii<const N: usize>(cubics: &[Cubic], rect: Rect, rotation: f32, tolerance: f32) -> [f32; N] {
+    let c = rect.center();
+    let path = shape_paint::shape_path(cubics, rect, rotation, tolerance);
+    let mut out = [0.0f32; N];
+    let step = TAU / N as f32;
+    let polar = |v: egui::Vec2| v.x.atan2(-v.y).rem_euclid(TAU);
+    let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
+    for (k, a) in path.iter().enumerate() {
+        let (a, b) = (*a - c, path[(k + 1) % path.len()] - c);
+        let (ta, tb) = (polar(a), polar(b));
+        let span = (tb - ta + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
+        let (from, len) = if span >= 0.0 { (ta, span) } else { (tb, -span) };
+        let first = (from / step).ceil() as i64;
+        let last = ((from + len) / step).floor() as i64;
+        let e = b - a;
+        for bin in first..=last {
+            let th = bin as f32 * step;
+            let d = vec2(th.sin(), -th.cos());
+            let den = cross(d, e);
+            if den.abs() < 1e-6 {
+                continue;
+            }
+            let t = cross(a, e) / den;
+            let i = bin.rem_euclid(N as i64) as usize;
+            out[i] = out[i].max(t);
+        }
+    }
+    // Bins a segment skipped (path points exactly on a bin edge).
+    let fallback = rect.width() * 0.5;
+    for i in 0..N {
+        if out[i] <= 0.0 {
+            out[i] = [out[(i + N - 1) % N], out[(i + 1) % N]]
+                .into_iter()
+                .fold(0.0, f32::max)
+                .max(if out.iter().all(|r| *r <= 0.0) { fallback } else { 0.0 });
+        }
+    }
+    out
+}
+
+/// Precomputed high-resolution polar radii for a centred [`MaterialShape`]
+/// normalised to a `1 × 1` square at rotation `0`.
+fn shape_unit_radii(shape: MaterialShape) -> &'static [f32; UNIT_BINS] {
+    static CACHE: [OnceLock<[f32; UNIT_BINS]>; MaterialShape::ALL.len()] =
+        [const { OnceLock::new() }; MaterialShape::ALL.len()];
+    CACHE[shape.index()].get_or_init(|| {
+        const REF_SIZE: f32 = 1000.0;
+        let ref_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(REF_SIZE, REF_SIZE));
+        let mut r = compute_radii::<UNIT_BINS>(shape_cubics(shape), ref_rect, 0.0, 0.25);
+        for v in &mut r {
+            *v /= REF_SIZE;
+        }
+        r
+    })
+}
+
+/// Precomputed high-resolution polar radii for the paused rounded square
+/// normalised to a `1 × 1` square at rotation `0`.
+fn square_unit_radii() -> &'static [f32; UNIT_BINS] {
+    static CACHE: OnceLock<[f32; UNIT_BINS]> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        const REF_SIZE: f32 = 1000.0;
+        let ref_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(REF_SIZE, REF_SIZE));
+        let mut r = compute_radii::<UNIT_BINS>(shape_paint::cover_square_cubics(), ref_rect, 0.0, 0.25);
+        for v in &mut r {
+            *v /= REF_SIZE;
+        }
+        r
+    })
+}
 
 impl Outline {
     pub fn new(shape: Option<MaterialShape>, progress: f32, rect: Rect, rotation: f32) -> Self {
-        // The square cover never turns.
-        let (shape, progress, rotation) = match shape {
-            Some(shape) => (shape, progress.clamp(0.0, 1.0), rotation),
-            None => (MaterialShape::Cookie12Sided, 0.0, 0.0),
-        };
-        Self {
-            cubics: cover_morph(shape).as_cubics(progress),
-            rect,
-            rotation,
+        match shape {
+            Some(shape) => {
+                let progress = progress.clamp(0.0, 1.0);
+                let kind = if progress >= SHAPED {
+                    OutlineKind::Steady(shape)
+                } else if progress <= 1.0 - SHAPED {
+                    OutlineKind::Square
+                } else {
+                    OutlineKind::Dynamic(cover_morph(shape).as_cubics(progress))
+                };
+                Self { kind, rect, rotation }
+            }
+            // The square cover never turns.
+            None => Self {
+                kind: OutlineKind::Square,
+                rect,
+                rotation: 0.0,
+            },
         }
     }
 
     /// The playing outline turning from `from` into `to` (`t` 0 → 1, may
     /// overshoot a little) in `rect`, turned by `rotation`.
     pub fn swap(from: MaterialShape, to: MaterialShape, t: f32, rect: Rect, rotation: f32) -> Self {
-        Self { cubics: pair_morph(from, to).as_cubics(t.clamp(0.0, 1.1)), rect, rotation }
+        let kind = if from == to {
+            OutlineKind::Steady(to)
+        } else {
+            OutlineKind::Dynamic(pair_morph(from, to).as_cubics(t.clamp(0.0, 1.1)))
+        };
+        Self { kind, rect, rotation }
+    }
+
+    /// True when this outline is a settled centred [`MaterialShape`] inside a
+    /// square rect (inscribed in the circle of radius `rect.width() * 0.5`).
+    pub(super) fn is_steady_shape(&self) -> bool {
+        matches!(self.kind, OutlineKind::Steady(_))
+            && (self.rect.width() - self.rect.height()).abs() <= 1e-3
+    }
+
+    fn cubics(&self) -> &[Cubic] {
+        match &self.kind {
+            OutlineKind::Steady(shape) => shape_cubics(*shape),
+            OutlineKind::Square => shape_paint::cover_square_cubics(),
+            OutlineKind::Dynamic(cubics) => cubics,
+        }
+    }
+
+    fn unit_radii(&self) -> Option<&'static [f32; UNIT_BINS]> {
+        if (self.rect.width() - self.rect.height()).abs() > 1e-3 {
+            return None;
+        }
+        match self.kind {
+            OutlineKind::Steady(shape) => Some(shape_unit_radii(shape)),
+            OutlineKind::Square => Some(square_unit_radii()),
+            OutlineKind::Dynamic(_) => None,
+        }
     }
 
     /// Distance from the centre to the outline for [`BINS`] directions,
@@ -223,52 +360,42 @@ impl Outline {
     /// centre, so each direction meets the outline once; each segment of
     /// the flattened path fills the bins its two ends span.
     pub(crate) fn radii(&self) -> Vec<f32> {
-        let c = self.rect.center();
-        let path = shape_paint::shape_path(&self.cubics, self.rect, self.rotation, 0.5);
-        let mut out = vec![0.0f32; BINS];
-        let step = TAU / BINS as f32;
-        let polar = |v: egui::Vec2| v.x.atan2(-v.y).rem_euclid(TAU);
-        let cross = |a: egui::Vec2, b: egui::Vec2| a.x * b.y - a.y * b.x;
-        for (k, a) in path.iter().enumerate() {
-            let (a, b) = (*a - c, path[(k + 1) % path.len()] - c);
-            let (ta, tb) = (polar(a), polar(b));
-            let span = (tb - ta + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
-            let (from, len) = if span >= 0.0 { (ta, span) } else { (tb, -span) };
-            let first = (from / step).ceil() as i64;
-            let last = ((from + len) / step).floor() as i64;
-            let e = b - a;
-            for bin in first..=last {
-                let th = bin as f32 * step;
-                let d = vec2(th.sin(), -th.cos());
-                let den = cross(d, e);
-                if den.abs() < 1e-6 {
-                    continue;
-                }
-                let t = cross(a, e) / den;
-                let i = bin.rem_euclid(BINS as i64) as usize;
-                out[i] = out[i].max(t);
+        if let Some(unit) = self.unit_radii() {
+            let scale = self.rect.width();
+            let shift = (-self.rotation * (UNIT_BINS as f32 / TAU)).rem_euclid(UNIT_BINS as f32);
+            let base = (shift.floor() as usize) % UNIT_BINS;
+            let frac = shift - shift.floor();
+            let mut out = Vec::with_capacity(BINS);
+            for i in 0..BINS {
+                let i0 = (i * UNIT_OVERSAMPLE + base) % UNIT_BINS;
+                let i1 = (i0 + 1) % UNIT_BINS;
+                out.push((unit[i0] + (unit[i1] - unit[i0]) * frac) * scale);
             }
+            return out;
         }
-        // Bins a segment skipped (path points exactly on a bin edge).
-        let fallback = self.rect.width() * 0.5;
-        for i in 0..BINS {
-            if out[i] <= 0.0 {
-                out[i] = [out[(i + BINS - 1) % BINS], out[(i + 1) % BINS]]
-                    .into_iter()
-                    .fold(0.0, f32::max)
-                    .max(if out.iter().all(|r| *r <= 0.0) { fallback } else { 0.0 });
-            }
-        }
-        out
+        compute_radii::<BINS>(self.cubics(), self.rect, self.rotation, 0.5).to_vec()
     }
 
-    /// Whether `p` falls inside the outline itself (not just its square):
-    /// even-odd test on the flattened path.
+    /// Whether `p` falls inside the outline itself (not just its square).
     pub fn contains(&self, p: Pos2) -> bool {
         if !self.rect.expand(self.rect.width() * 0.1).contains(p) {
             return false;
         }
-        let path = shape_paint::shape_path(&self.cubics, self.rect, self.rotation, 0.5);
+        if let Some(unit) = self.unit_radii() {
+            let v = p - self.rect.center();
+            let d2 = v.length_sq();
+            if d2 <= 1e-6 {
+                return self.rect.width() > 0.0;
+            }
+            let th = v.x.atan2(-v.y);
+            let bin_f = ((th - self.rotation) * (UNIT_BINS as f32 / TAU)).rem_euclid(UNIT_BINS as f32);
+            let i0 = (bin_f.floor() as usize) % UNIT_BINS;
+            let i1 = (i0 + 1) % UNIT_BINS;
+            let frac = bin_f - bin_f.floor();
+            let r = (unit[i0] + (unit[i1] - unit[i0]) * frac) * self.rect.width();
+            return d2 <= r * r;
+        }
+        let path = shape_paint::shape_path(self.cubics(), self.rect, self.rotation, 0.5);
         let mut inside = false;
         for (k, a) in path.iter().enumerate() {
             let b = path[(k + 1) % path.len()];
@@ -282,23 +409,78 @@ impl Outline {
     /// The cover texture cropped to the outline. The picture itself never
     /// turns, only its outline.
     pub fn paint(&self, ui: &Ui, uri: Option<&str>) {
+        self.paint_at(ui, uri, 1.0);
+    }
+
+    /// [`Self::paint`] for a cover that changes with the track: the old one
+    /// flows into the new one ([`crate::covers::swap`]) under `id`.
+    pub fn paint_swap(&self, ui: &Ui, id: egui::Id, uri: Option<&str>) {
+        let swap = crate::covers::swap(ui.ctx(), id, uri, self.rect.size());
+        match swap.under {
+            Some(under) => {
+                self.paint_at(ui, Some(&under), 1.0);
+                self.paint_at(ui, uri, swap.k);
+            }
+            None => self.paint_at(ui, uri, 1.0),
+        }
+    }
+
+    fn paint_at(&self, ui: &Ui, uri: Option<&str>, alpha: f32) {
+        if alpha <= 0.0 {
+            return;
+        }
         let s = Theme::get(ui.ctx()).scheme;
         let rect = self.rect;
         let texture = uri
             .and_then(|u| crate::covers::texture(ui.ctx(), u, rect.size(), 1.0))
             .map(|t| t.id);
         let opts = shape_paint::FillOptions::for_ppp(crate::screens::stage::ppp(ui.ctx()));
-        let mesh: Mesh = match texture {
-            Some(tex) => shape_paint::texture_mesh(
-                &self.cubics,
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let tint = Color32::WHITE.gamma_multiply(alpha);
+        let fill = s.secondary_container.gamma_multiply(alpha);
+        let mesh: Mesh = match (&self.kind, texture) {
+            (OutlineKind::Steady(shape), Some(tex)) => shape_paint::texture_material_mesh_centred(
+                *shape,
                 rect,
                 self.rotation,
                 tex,
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                Color32::WHITE,
+                uv,
+                tint,
                 &opts,
             ),
-            None => shape_paint::fill_mesh(&self.cubics, rect, self.rotation, s.secondary_container, &opts),
+            (OutlineKind::Steady(shape), None) => shape_paint::fill_material_mesh_centred(
+                *shape,
+                rect,
+                self.rotation,
+                fill,
+                &opts,
+            ),
+            (OutlineKind::Square, Some(tex)) => shape_paint::texture_cover_square_mesh(
+                rect,
+                self.rotation,
+                tex,
+                uv,
+                tint,
+                &opts,
+            ),
+            (OutlineKind::Square, None) => shape_paint::fill_cover_square_mesh(
+                rect,
+                self.rotation,
+                fill,
+                &opts,
+            ),
+            (OutlineKind::Dynamic(cubics), Some(tex)) => shape_paint::texture_mesh(
+                cubics,
+                rect,
+                self.rotation,
+                tex,
+                uv,
+                tint,
+                &opts,
+            ),
+            (OutlineKind::Dynamic(cubics), None) => {
+                shape_paint::fill_mesh(cubics, rect, self.rotation, fill, &opts)
+            }
         };
         if !mesh.is_empty() {
             ui.painter().add(Shape::mesh(mesh));
@@ -306,7 +488,7 @@ impl Outline {
         if texture.is_none() {
             let icon = rect.width() * 0.3;
             Icon::MusicNote
-                .widget(false, s.on_secondary_container, icon)
+                .widget(false, s.on_secondary_container.gamma_multiply(alpha), icon)
                 .paint_at(ui, Rect::from_center_size(rect.center(), vec2(icon, icon)));
         }
     }
@@ -414,17 +596,19 @@ impl CoverTurn {
 /// the morph heads to the shape.
 pub(crate) fn cover_angle(ui: &Ui, id: egui::Id, shape: Option<MaterialShape>, spin: f32, morph: f32, toward: bool) -> f32 {
     let ctx = ui.ctx();
-    let mut turn: CoverTurn = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
+    let shaped = ctx.data(|d| d.get_temp::<CoverTurn>(id)).is_some_and(|t| t.shaped);
     // The spin comes in only once the shape is reached, gently.
     let ramp = anim::fraction(
         ctx,
         id.with("ramp"),
-        if toward && (turn.shaped || morph >= SHAPED) { 1.0 } else { 0.0 },
+        if toward && (shaped || morph >= SHAPED) { 1.0 } else { 0.0 },
         Theme::get(ctx).motion.slow_effects,
     );
-    let angle = turn.step(symmetry(shape), spin, morph, toward, ramp);
-    ctx.data_mut(|d| d.insert_temp(id, turn));
-    angle
+    let n = symmetry(shape);
+    ctx.data_mut(|d| {
+        let turn = d.get_temp_mut_or_default::<CoverTurn>(id);
+        turn.step(n, spin, morph, toward, ramp)
+    })
 }
 
 /// The cover outline turning into another shape (a new random shape, a
@@ -443,11 +627,16 @@ pub(crate) fn shape_swap(
     const DURATION: f64 = 0.65;
     let id = stage.id("np-shape-swap");
     let now = anim::now(ctx);
-    let (last, from, start): (Option<MaterialShape>, Option<MaterialShape>, f64) =
-        ctx.data(|d| d.get_temp(id)).unwrap_or((shape, None, 0.0));
-    let (from, start) = if last != shape { (last, now) } else { (from, start) };
-    let from = from.filter(|_| live && !reduced);
-    ctx.data_mut(|d| d.insert_temp(id, (shape, from, start)));
+    let (from, start) = ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_insert_with(id, || (shape, None::<MaterialShape>, 0.0_f64));
+        if st.0 != shape {
+            st.1 = st.0;
+            st.2 = now;
+        }
+        st.0 = shape;
+        st.1 = st.1.filter(|_| live && !reduced);
+        (st.1, st.2)
+    });
     let (Some(from), Some(to)) = (from, shape) else { return None };
     let x = ((now - start) / DURATION) as f32;
     if reduced || x >= 1.0 {

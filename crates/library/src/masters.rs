@@ -5,11 +5,11 @@
 //! masters/downloads are rebuilt from `.musiclib/masters` sidecars and the
 //! torrent client, so they stay out of the CRDT-synced user data.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nikgob_core::model::{
-    Codec, DeviceId, Download, DownloadStatus, Master, ReleaseId, Replica, SeedPolicy,
-    SourceOrigin, TrackId, WishlistId, WishlistItem, WishlistOrigin, WishlistScope,
+    ArtistCredit, ArtistId, Codec, DeviceId, Download, DownloadStatus, Master, ReleaseId, Replica,
+    SeedPolicy, SourceOrigin, TrackId, WishlistId, WishlistItem, WishlistOrigin, WishlistScope,
     WishlistStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -158,8 +158,9 @@ fn has_song_file(col: &str) -> String {
     format!("({} OR {})", has_file(col), has_recording_file(col))
 }
 
-/// SQL: every live track of the release `col` has a file, and the release
-/// knows its whole tracklist (no count, or as many tracks as it says).
+/// SQL: every live track of the release `col` has a file (or its recording
+/// on another album does), and the release knows its whole tracklist (no count,
+/// or as many tracks as it says).
 fn release_has_files(col: &str) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM track t WHERE t.release_id = {col} AND t.deleted_at IS NULL)
@@ -167,7 +168,7 @@ fn release_has_files(col: &str) -> String {
                            AND NOT {})
           AND coalesce((SELECT total_tracks FROM release r WHERE r.id = {col}), 0)
               <= (SELECT count(*) FROM track t WHERE t.release_id = {col} AND t.deleted_at IS NULL))",
-        has_file("t.id")
+        has_song_file("t.id")
     )
 }
 
@@ -201,11 +202,21 @@ pub(crate) fn settle_wishlist_in(tx: &Connection, track: &str) -> Result<usize> 
         ),
         params![track, now],
     )?;
-    let release: Option<String> = tx
-        .query_row("SELECT release_id FROM track WHERE id = ?1", [track], |r| r.get(0))
-        .optional()?
-        .flatten();
-    if let Some(r) = release {
+    let mut releases: Vec<String> = Vec::new();
+    {
+        let mut s = tx.prepare(
+            "SELECT DISTINCT release_id FROM track
+              WHERE release_id IS NOT NULL AND deleted_at IS NULL
+                AND (id = ?1
+                     OR id IN (SELECT rb.track_id FROM recording_link ra
+                                 JOIN recording_link rb ON rb.recording = ra.recording
+                                WHERE ra.track_id = ?1))",
+        )?;
+        for r in s.query_map([track], |r| r.get::<_, String>(0))? {
+            releases.push(r?);
+        }
+    }
+    for r in releases {
         n += tx.execute(
             &format!(
                 "UPDATE wishlist SET status = 'done', next_try_at = NULL, note = 'Скачано', updated_at = ?2
@@ -242,13 +253,19 @@ pub(crate) fn settle_downloaded_in(tx: &Connection) -> Result<usize> {
 }
 
 /// SQL: the track item `w` is covered by an open album item of its release
-/// (the album's search takes the track along).
+/// (the album's search takes the track along). Track items explicitly queued
+/// as `new` are only covered while the album item itself is actively running
+/// or immediately due — if the album wish is backed off or `no_torrent`, a
+/// manual per-track download or automatic album-to-track fallback runs freely.
 fn covered_by_album(w: &str) -> String {
     format!(
         "({w}.scope = 'track' AND {w}.status IN {UNSTARTED} AND EXISTS (
             SELECT 1 FROM wishlist a
              WHERE a.scope = 'album' AND a.id != {w}.id
                AND a.status NOT IN ('done', 'dismissed', 'failed') AND a.origin != 'upgrade'
+               AND ({w}.status != 'new'
+                    OR a.status IN ('searching', 'downloading', 'confirm')
+                    OR (a.status = 'new' AND a.next_try_at IS NULL))
                AND a.release_id = coalesce({w}.release_id, (SELECT t.release_id FROM track t WHERE t.id = {w}.track_id))))"
     )
 }
@@ -274,6 +291,47 @@ pub(crate) fn fold_track_items_in(tx: &Connection) -> Result<usize> {
         ),
         [],
     )?)
+}
+
+/// Per-track metadata loaded in batch for [`Library::wishlist_publish_meta`].
+#[derive(Clone, Debug, Default)]
+pub struct WishlistTrackMeta {
+    pub release_id: Option<ReleaseId>,
+    pub artist_id: Option<ArtistId>,
+    /// True when the track's active source is a local temporary stream copy
+    /// (`quality_score <= SAVED_STREAM`) and no other recording has a real file.
+    pub has_saved_copy: bool,
+    /// True when another live track of the same recording has a real local file.
+    pub recording_has_file: bool,
+}
+
+/// Batched read-only snapshot of everything `publish_wishlist` needs in a
+/// single SQLite read lock.
+#[derive(Clone, Debug, Default)]
+pub struct WishlistPublishMeta {
+    /// Non-covered wishlist items, oldest first.
+    pub items: Vec<WishlistItem>,
+    pub tracks: HashMap<TrackId, WishlistTrackMeta>,
+    /// `release_id -> (title, artist_display, first_artist_id)`.
+    pub releases: HashMap<ReleaseId, (String, String, Option<ArtistId>)>,
+    /// `artist_id -> name`.
+    pub artists: HashMap<ArtistId, String>,
+}
+
+fn wishlist_covered_in(c: &Connection) -> Result<HashSet<WishlistId>> {
+    let sql = format!(
+        "SELECT w.id FROM wishlist w
+          WHERE (w.status IN {UNSTARTED} AND w.origin != 'upgrade' AND (
+                   (w.scope = 'track' AND w.track_id IS NOT NULL AND {})
+                OR (w.scope = 'album' AND w.release_id IS NOT NULL AND {})))
+             OR {}",
+        has_song_file("w.track_id"),
+        release_has_files("w.release_id"),
+        covered_by_album("w")
+    );
+    let mut stmt = c.prepare_cached(&sql)?;
+    let rows = stmt.query_map([], |r| get_id(r, 0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 impl Library {
@@ -845,20 +903,112 @@ impl Library {
     /// unstarted ones whose track (every track of whose album) has a file,
     /// and unstarted track items an open album item of their album covers.
     pub fn wishlist_covered(&self) -> Result<std::collections::HashSet<WishlistId>> {
+        self.read(|c| wishlist_covered_in(c))
+    }
+
+    /// Loads non-covered wishlist items along with their track, release, artist,
+    /// saved-copy, and recording-file metadata in one read lock.
+    pub fn wishlist_publish_meta(&self) -> Result<WishlistPublishMeta> {
         self.read(|c| {
-            let sql = format!(
-                "SELECT w.id FROM wishlist w
-                  WHERE (w.status IN {UNSTARTED} AND w.origin != 'upgrade' AND (
-                           (w.scope = 'track' AND w.track_id IS NOT NULL AND {})
-                        OR (w.scope = 'album' AND w.release_id IS NOT NULL AND {})))
-                     OR {}",
-                has_song_file("w.track_id"),
-                release_has_files("w.release_id"),
-                covered_by_album("w")
+            let covered = wishlist_covered_in(c)?;
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {WISHLIST_COLS} FROM wishlist WHERE 1 ORDER BY created_at, id"
+            ))?;
+            let items: Vec<WishlistItem> = stmt
+                .query_map([], wishlist_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|i| !covered.contains(&i.id))
+                .collect();
+            if items.is_empty() {
+                return Ok(WishlistPublishMeta::default());
+            }
+
+            let track_sql = format!(
+                "SELECT DISTINCT t.id, t.release_id, t.artist_credit,
+                        EXISTS (SELECT 1 FROM source s
+                                 WHERE s.track_id = t.id AND s.is_active = 1
+                                   AND s.kind = 'local_file'
+                                   AND s.quality_score <= {saved}) AS is_saved_copy,
+                        {rec_has_file} AS rec_has_file
+                   FROM track t
+                   JOIN wishlist w ON w.track_id = t.id
+                  WHERE t.deleted_at IS NULL",
+                saved = nikgob_core::model::score::SAVED_STREAM,
+                rec_has_file = has_recording_file("t.id"),
             );
-            let mut stmt = c.prepare_cached(&sql)?;
-            let rows = stmt.query_map([], |r| get_id(r, 0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut tracks: HashMap<TrackId, WishlistTrackMeta> = HashMap::new();
+            let mut artist_ids: HashSet<ArtistId> = HashSet::new();
+            {
+                let mut stmt = c.prepare_cached(&track_sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let id: TrackId = get_id(r, 0)?;
+                    let release_id: Option<ReleaseId> = get_opt_id(r, 1)?;
+                    let credit: ArtistCredit = get_json(r, 2)?;
+                    let artist_id = credit.0.first().and_then(|p| p.artist_id);
+                    if let Some(a) = artist_id {
+                        artist_ids.insert(a);
+                    }
+                    let is_saved_copy: bool = r.get(3)?;
+                    let rec_has_file: bool = r.get(4)?;
+                    tracks.insert(
+                        id,
+                        WishlistTrackMeta {
+                            release_id,
+                            artist_id,
+                            has_saved_copy: !rec_has_file && is_saved_copy,
+                            recording_has_file: rec_has_file,
+                        },
+                    );
+                }
+            }
+
+            let release_sql =
+                "SELECT DISTINCT r.id, r.title, r.artist_credit
+                   FROM release r
+                  WHERE r.id IN (
+                        SELECT release_id FROM wishlist WHERE release_id IS NOT NULL
+                        UNION
+                        SELECT t.release_id FROM track t
+                          JOIN wishlist w ON w.track_id = t.id
+                         WHERE t.release_id IS NOT NULL AND t.deleted_at IS NULL)";
+            let mut releases: HashMap<ReleaseId, (String, String, Option<ArtistId>)> = HashMap::new();
+            {
+                let mut stmt = c.prepare_cached(release_sql)?;
+                let mut rows = stmt.query([])?;
+                while let Some(r) = rows.next()? {
+                    let id: ReleaseId = get_id(r, 0)?;
+                    let title: String = r.get(1)?;
+                    let credit: ArtistCredit = get_json(r, 2)?;
+                    let display = credit.display();
+                    let artist_id = credit.0.first().and_then(|p| p.artist_id);
+                    if let Some(a) = artist_id {
+                        artist_ids.insert(a);
+                    }
+                    releases.insert(id, (title, display, artist_id));
+                }
+            }
+
+            let mut artists: HashMap<ArtistId, String> = HashMap::with_capacity(artist_ids.len());
+            if !artist_ids.is_empty() {
+                let mut stmt = c.prepare_cached("SELECT name FROM artist WHERE id = ?1")?;
+                for a in artist_ids {
+                    if let Some(name) = stmt
+                        .query_row([a.to_string()], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        artists.insert(a, name);
+                    }
+                }
+            }
+
+            Ok(WishlistPublishMeta {
+                items,
+                tracks,
+                releases,
+                artists,
+            })
         })
     }
 
@@ -1552,5 +1702,29 @@ mod tests {
         assert!(lib.release_can_get_better(release).unwrap(), "a fake FLAC");
         file(&lib, tracks[2], score::CD_LOSSLESS);
         assert!(!lib.release_can_get_better(release).unwrap());
+    }
+
+    #[test]
+    fn wishlist_publish_meta_batches_items_tracks_releases_and_artists() {
+        let lib = lib();
+        let (release, tracks) = album(&lib, "Batch", 2);
+        // Track 0 has a saved stream copy (active_source quality_score == SAVED_STREAM).
+        file(&lib, tracks[0], score::SAVED_STREAM);
+        // Track 1 has no file.
+        let w0 = wish(&lib, Some(tracks[0]), Some(release), WishlistScope::Track, WishlistStatus::NoTorrent);
+        let w1 = wish(&lib, Some(tracks[1]), Some(release), WishlistScope::Track, WishlistStatus::New);
+        // A covered item (has real file) must be omitted.
+        let (done_rel, done_tracks) = album(&lib, "Done", 1);
+        file(&lib, done_tracks[0], score::CD_LOSSLESS);
+        let covered_id = wish(&lib, Some(done_tracks[0]), Some(done_rel), WishlistScope::Track, WishlistStatus::New);
+
+        let meta = lib.wishlist_publish_meta().unwrap();
+        let ids: HashSet<WishlistId> = meta.items.iter().map(|i| i.id).collect();
+        assert!(ids.contains(&w0));
+        assert!(ids.contains(&w1));
+        assert!(!ids.contains(&covered_id), "covered item excluded");
+        assert!(meta.tracks.get(&tracks[0]).unwrap().has_saved_copy);
+        assert!(!meta.tracks.get(&tracks[1]).unwrap().has_saved_copy);
+        assert!(meta.releases.contains_key(&release));
     }
 }

@@ -20,9 +20,11 @@ use crate::{Icon, Theme, TypeRole, components::paint::{self, Radii}, glass, toke
 /// The capsule's height.
 pub const HEIGHT: f32 = 58.0;
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     rect: Rect,
+    bar_headroom: f32,
     state: &ViewState,
     pane: Option<PaneTab>,
     medium: bool,
@@ -64,7 +66,7 @@ pub fn show(
         let cover_r = glass::concentric(22.0, 8.0, 12.0);
         let cover_rect = Rect::from_min_size(info_rect.min + vec2(0.0, (info_rect.height() - 42.0) * 0.5), vec2(42.0, 42.0));
         paint::shadow(ui.painter(), cover_rect, Radii::all(cover_r), Elevation::Level1);
-        common::cover(ui, current.and_then(|t| t.cover.as_ref()), cover_rect, cover_r);
+        common::cover_swap(ui, egui::Id::new("liquid-bar-cover"), current.and_then(|t| t.cover.as_ref()), cover_rect, cover_r);
         ui.painter().rect_stroke(
             cover_rect,
             cover_r,
@@ -72,7 +74,10 @@ pub fn show(
             egui::StrokeKind::Inside,
         );
         let text_rect = Rect::from_min_max(info_rect.min + vec2(52.0, 1.0), info_rect.max - vec2(4.0, 1.0));
+        let enter = common::enter_k(ui.ctx(), egui::Id::new("liquid-bar-text"), current.map(|t| t.id));
+        let text_rect = text_rect.translate(vec2(0.0, 6.0 * (1.0 - enter)));
         let mut tui = ui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+        tui.multiply_opacity(enter.clamp(0.0, 1.0));
         tui.spacing_mut().item_spacing.y = 0.0;
         match current {
             Some(t) => {
@@ -116,8 +121,12 @@ pub fn show(
         if btn(ui, "bar-prev", Icon::SkipPrevious, label, 26.0, true, tr.prev_tooltip).clicked() {
             chrome::press_previous(ui.ctx(), state, out);
         }
-        let playing = p.status == Status::Playing && !super::output::lost(state);
-        let buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+        let mut playing = p.status == Status::Playing && !super::output::lost(state);
+        let mut buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+        // A press the player has not shown yet shows at once.
+        if let Some(target) = chrome.pending_play() {
+            (playing, buffering) = (target, false);
+        }
         let tip = if buffering { tr.buffering_tip } else { tr.play_pause_tip };
         let (play_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
         let play_id = ui.make_persistent_id("bar-play");
@@ -130,7 +139,7 @@ pub fn show(
             common::buffering_overlay(ui, play.rect, egui::Color32::TRANSPARENT, label);
         }
         if play.clicked() {
-            out.push(Command::TogglePlay);
+            chrome.toggle_play(&ctx, state, out);
         }
         if btn(ui, "bar-next", Icon::SkipNext, label, 26.0, true, tr.next_tooltip).clicked() {
             out.push(Command::Next);
@@ -157,6 +166,41 @@ pub fn show(
             + if show_volume { 38.0 + vol_w + 8.0 } else { 0.0 }
             + if output_w > 0.0 { output_w + 4.0 } else { 0.0 }
             + sleep_w;
+        // Another device plays while nothing plays here: an inner glass pill
+        // that brings its music here, smaller as room runs short, gone
+        // before the progress line would.
+        let handoff = super::output::handoff_visible(&ctx, state);
+        let mut handoff_look = super::output::HandoffLook {
+            height: 30.0,
+            colors: (glass::inner_fill(&theme, 1.0), label),
+            size: if wide { super::output::HandoffSize::Full } else { super::output::HandoffSize::Short },
+        };
+        let handoff_extra_now = super::output::handoff_bar_extra(ui, "bar-handoff", handoff.as_ref(), handoff_look.height);
+        let handoff_room = |ui: &Ui, look| {
+            let w = super::output::handoff_measure(ui, handoff.as_ref(), look);
+            let growth = (w + 4.0 - handoff_extra_now).max(0.0).min(bar_headroom);
+            ui.available_width() + growth - trailing - 12.0 - w - 4.0
+        };
+        let mut handoff_on = handoff.is_some();
+        if handoff_on {
+            let min_room = if current.is_some() { 110.0 } else { 0.0 };
+            loop {
+                let need = match handoff_look.size {
+                    super::output::HandoffSize::Full | super::output::HandoffSize::Short => 180.0,
+                    super::output::HandoffSize::Icon => min_room,
+                };
+                if handoff_room(ui, handoff_look) >= need {
+                    break;
+                }
+                let Some(smaller) = handoff_look.size.smaller() else {
+                    handoff_on = false;
+                    break;
+                };
+                handoff_look.size = smaller;
+            }
+        }
+        let handoff_w = super::output::handoff_width(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on);
+        let trailing = trailing + if handoff_w > 0.0 { handoff_w + 4.0 } else { 0.0 };
 
         // Progress: its times either side of a hairline, with live elapsed
         // readout while scrubbing.
@@ -168,6 +212,7 @@ pub fn show(
             let (elapsed_rect, _) = ui.allocate_exact_size(vec2(40.0, 20.0), Sense::hover());
             let (line, _) = ui.allocate_exact_size(vec2(avail - 2.0 * 44.0, 24.0), Sense::hover());
             let o = liquid::thin_slider(ui, line, progress_id, p.fraction_now(), label, track);
+            common::progress_frames(ui.ctx(), p, line.width());
             if let Some(v) = o.committed {
                 out.push(Command::Seek(dur.mul_f32(v)));
             }
@@ -183,6 +228,7 @@ pub fn show(
         } else if avail > 0.0 {
             let (line, _) = ui.allocate_exact_size(vec2(avail, 24.0), Sense::hover());
             let o = liquid::thin_slider(ui, line, progress_id, p.fraction_now(), label, track);
+            common::progress_frames(ui.ctx(), p, line.width());
             if let Some(v) = o.committed {
                 out.push(Command::Seek(dur.mul_f32(v)));
             }
@@ -225,6 +271,7 @@ pub fn show(
         {
             result.toggle_pane = Some(PaneTab::Lyrics);
         }
+        super::output::handoff_pill(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on, out);
         super::output::button(ui, state, "bar-output", output_look, output_on, chrome);
         if show_volume {
             let level = chrome.volume_now(&ctx, state);
@@ -252,11 +299,10 @@ pub fn show(
         top.push(Act::SleepMenu);
         if let Some(t) = current {
             top.push(Act::SonicRoute);
-            let rows = Chrome::player_rows(&ctx, t, state, &top, true, false);
-            chrome.track_menu(&more, "bar-more", rows, t, state, Where::Bar, out);
+            chrome.track_menu(&more, "bar-more", || Chrome::player_rows(&ctx, t, state, &top, true, false), t, state, Where::Bar, out);
             chrome.track_context_menu(&info, "bar-track", || Chrome::player_rows(&ctx, t, state, &top, true, false), t, state, Where::Bar, out);
         } else {
-            chrome.own_menu(&more, "bar-more", Chrome::own_rows(state, &top), state, out);
+            chrome.own_menu(&more, "bar-more", || Chrome::own_rows(state, &top), state, out);
         }
     });
 

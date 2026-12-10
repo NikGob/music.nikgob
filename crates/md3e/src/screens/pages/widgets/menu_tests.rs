@@ -27,14 +27,15 @@ fn a_playlist_offers_the_same_actions_by_right_click_and_by_more() {
         assert!(acts.contains(&PlaylistAct::Next) && acts.contains(&PlaylistAct::Queue));
         assert_eq!(acts.last(), Some(&PlaylistAct::Delete));
     }
-    // The liked playlist: no edit, no delete, still next and queue.
+    // The liked playlist: no edit, no delete, still next, queue and share.
     let liked = row_acts(&playlist_rows(PlaylistMenuOf::default()));
-    assert_eq!(liked, [PlaylistAct::Play, PlaylistAct::Shuffle, PlaylistAct::Radio, PlaylistAct::Next, PlaylistAct::Queue]);
-    assert_eq!(&labels(&playlist_rows(PlaylistMenuOf::default()))[2..], ["Радио по плейлисту", "Сыграть следующим", "В очередь"]);
+    assert_eq!(liked, [PlaylistAct::Play, PlaylistAct::Shuffle, PlaylistAct::Radio, PlaylistAct::Next, PlaylistAct::Queue, PlaylistAct::Share]);
+    assert_eq!(&labels(&playlist_rows(PlaylistMenuOf::default()))[2..], ["Радио по плейлисту", "Сыграть следующим", "В очередь", "Поделиться"]);
     let id = PlaylistId::new();
     assert_eq!(playlist_command(PlaylistAct::Next, id), Some(Command::PlayPlaylistNext(id)));
     assert_eq!(playlist_command(PlaylistAct::Queue, id), Some(Command::EnqueuePlaylist(id)));
     assert_eq!(playlist_command(PlaylistAct::Radio, id), Some(Command::StartRadio { seed: nikgob_view::RadioSeed::Playlist(id) }));
+    assert_eq!(playlist_command(PlaylistAct::Share, id), Some(Command::Share(nikgob_view::ShareTarget::Playlist(id))));
 }
 
 /// A linked playlist's modes say what they do, and one stops the sync.
@@ -251,6 +252,7 @@ fn track(has_local: bool) -> nikgob_view::TrackRow {
         quality: None,
         source: None,
         has_local,
+        recording_local: false,
         liked: false,
         cover: None,
         clip: false,

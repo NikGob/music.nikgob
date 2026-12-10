@@ -181,6 +181,25 @@ impl QueueSheet {
         self.last_order.clear();
     }
 
+    /// Cancels any active sheet drag or row reorder so the sheet settles cleanly.
+    pub fn cancel_drag(&mut self, ctx: &Context) {
+        let now = anim::now(ctx);
+        let spring = Theme::get(ctx).motion.default_spatial;
+        let was_dragging = self.sheet_drag.take().is_some_and(|d| d.active)
+            || matches!(self.external_drag.take(), Some(ExternalDrag::Moving(_)));
+        self.reorder = None;
+        self.auto_scroll_target = None;
+        if was_dragging {
+            let dst = if self.open {
+                let at = self.height.value(now);
+                if at > (LOW + HIGH) * 0.5 { HIGH } else { LOW }
+            } else {
+                0.0
+            };
+            self.height.go(dst, spring, now);
+        }
+    }
+
     /// Interactively raises the Queue sheet from the bottom of the screen as
     /// the user swipes up on Now Playing (`dy` in dp, negative upward).
     pub fn external_drag_move(&mut self, dy: f32) {
@@ -290,7 +309,7 @@ impl QueueSheet {
         }
         Area::new(scrim_id).order(Order::Foreground).fixed_pos(screen.min).fade_in(false).show(ctx, |ui| {
             ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha((0.32 * 255.0 * shown) as u8));
-            if ui.interact(screen, Id::new("phone-queue-scrim-tap"), Sense::click()).clicked() {
+            if ui.interact(screen, Id::new("phone-queue-scrim-tap"), Sense::click_and_drag()).clicked() {
                 close = true;
             }
         });
@@ -477,7 +496,7 @@ impl QueueSheet {
                 if !suppress_clicks {
                     menu = menu.take().or(row_menu);
                 }
-                ui.add_space(24.0);
+                ui.add_space(24.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
             });
             // While a press on the list body is still watching for the axis
             // it commits to, the list is pinned to where it was pressed;
@@ -887,7 +906,7 @@ mod tests {
                 duration: None,
                 quality: None,
                 source: None,
-                has_local: true,
+                has_local: true, recording_local: false,
                 liked: false,
                 cover: None,
                 clip: false,
@@ -953,7 +972,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,

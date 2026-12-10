@@ -19,6 +19,11 @@
 //!   downloads like a new like); a remote unlike takes the like back only
 //!   if that like came from this service. Pulled likes are never pushed
 //!   back, so nothing echoes.
+//! * An unlike sent from here is remembered ([`nikgob_library::RemoteUnlike`])
+//!   until the service's list stops showing the track: a check never brings
+//!   it back as a new like, even when the service ignores the unlike. A
+//!   whole-list read that still shows it sends the unlike again, at most
+//!   [`UNLIKE_TRIES`] times in all; a like here forgets it.
 //! * The very first pull of a service behaves like an import: its likes land
 //!   in the library with wishlist items that wait (`import`, "ждёт") for the
 //!   user's "скачать" instead of starting hundreds of downloads. The API
@@ -56,9 +61,7 @@ pub(crate) struct LikeQueue {
 }
 
 impl LikeQueue {
-    /// Queues `remote` → `on`; a pending opposite cancels out (nothing is
-    /// sent). Returns whether the queue was empty (a flush must be armed).
-    pub(crate) fn push(&mut self, remote: RemoteId, on: bool) -> bool {
+    fn push_entry(&mut self, remote: RemoteId, on: bool) -> bool {
         let q = self.pending.entry(remote.service).or_default();
         if let Some(i) = q.iter().position(|(r, _)| *r == remote) {
             if q[i].1 != on {
@@ -66,8 +69,30 @@ impl LikeQueue {
             }
             return false;
         }
-        q.push((remote.clone(), on));
-        self.armed.insert(remote.service)
+        q.push((remote, on));
+        true
+    }
+
+    /// Queues `remote` → `on`; a pending opposite cancels out (nothing is
+    /// sent). Returns whether the queue was empty (a flush must be armed).
+    pub(crate) fn push(&mut self, remote: RemoteId, on: bool) -> bool {
+        let service = remote.service;
+        if !self.push_entry(remote, on) {
+            return false;
+        }
+        self.armed.insert(service)
+    }
+
+    /// Queues `remote` → `on` without arming a flush timer (used while
+    /// offline; `likes_tick` flushes unarmed entries once back online).
+    fn push_unarmed(&mut self, remote: RemoteId, on: bool) {
+        self.push_entry(remote, on);
+    }
+
+    /// Whether `service` has queued likes waiting without an armed flush timer.
+    fn has_unarmed(&self, service: Service) -> bool {
+        !self.armed.contains(&service)
+            && self.pending.get(&service).is_some_and(|q| !q.is_empty())
     }
 
     fn take(&mut self, service: Service) -> Vec<(RemoteId, bool)> {
@@ -75,9 +100,7 @@ impl LikeQueue {
         self.pending.remove(&service).unwrap_or_default()
     }
 
-    /// Puts what [`Self::take`] took back in front of anything queued
-    /// since, a flush armed for it (the caller sends it later).
-    fn put_back(&mut self, service: Service, taken: Vec<(RemoteId, bool)>) {
+    fn put_back_entries(&mut self, service: Service, taken: Vec<(RemoteId, bool)>) {
         let q = self.pending.entry(service).or_default();
         let since = std::mem::replace(q, taken);
         for (remote, on) in since {
@@ -89,13 +112,31 @@ impl LikeQueue {
                 q.push((remote, on));
             }
         }
+    }
+
+    /// Puts what [`Self::take`] took back in front of anything queued
+    /// since, a flush armed for it (the caller sends it later).
+    fn put_back(&mut self, service: Service, taken: Vec<(RemoteId, bool)>) {
+        self.put_back_entries(service, taken);
         self.armed.insert(service);
+    }
+
+    /// Puts what [`Self::take`] took back without arming a flush timer
+    /// (while offline; `likes_tick` flushes them once connectivity returns).
+    fn put_back_unarmed(&mut self, service: Service, taken: Vec<(RemoteId, bool)>) {
+        self.put_back_entries(service, taken);
     }
 }
 
 /// Queued likes of a service that is gone for a moment (switched off, an
 /// account change) are tried again this long after.
 const LIKES_AGAIN: Duration = Duration::from_secs(60);
+
+/// An unlike the service's list still shows this long after it was sent is
+/// sent again (by the next whole-list read).
+const UNLIKE_AGAIN: Duration = Duration::from_secs(10 * 60);
+/// How many times an unlike is sent in all.
+const UNLIKE_TRIES: u32 = 3;
 
 /// What a head check says.
 #[derive(Debug, PartialEq, Eq)]
@@ -141,6 +182,14 @@ impl Worker {
     /// From the tick: each logged-in service whose check is due (as soon as
     /// its login is up: the Spotify login is restored in the background).
     pub(crate) fn likes_tick(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
+        for &s in Service::ALL {
+            if self.streaming.like_queue.has_unarmed(s) {
+                self.flush_likes(s);
+            }
+        }
         let now = Instant::now();
         for &s in Service::ALL {
             let due = self
@@ -157,6 +206,9 @@ impl Worker {
     /// Window focus, a playback start: a check older than
     /// [`super::StreamSchedule::likes_fresh`] runs now.
     pub(crate) fn likes_if_stale(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let fresh = self.streaming.schedule.likes_fresh;
         for &s in Service::ALL {
             let stale = self
@@ -176,6 +228,9 @@ impl Worker {
     /// Checks a service's likes now: its head, or the whole list when that
     /// is due (first pull, once a day).
     pub(crate) fn pull_likes(&mut self, service: Service) {
+        if self.effective_offline() {
+            return;
+        }
         let Some(svc) = self.service(service) else { return };
         if svc.catalogue_only() || !svc.account().is_logged_in() {
             return;
@@ -230,12 +285,14 @@ impl Worker {
             self.likes_pulled(service, Ok(head.tracks));
             return;
         }
+        // Unliked here and still listed there: not news either.
         let known: HashSet<String> = self
             .lib
             .remote_likes(service)
             .unwrap_or_default()
             .into_iter()
             .map(|k| k.remote.id)
+            .chain(self.lib.remote_unlikes(service).unwrap_or_default().into_keys())
             .collect();
         match judge_head(&head, &known) {
             HeadVerdict::Same => {
@@ -248,6 +305,12 @@ impl Worker {
             }
             HeadVerdict::Full => {
                 log::debug!("{service}: likes changed beyond their first page: reading them all");
+                if self.effective_offline() {
+                    let l = self.streaming.likes.entry(service).or_default();
+                    l.pulling = false;
+                    l.next_at = None;
+                    return;
+                }
                 let Some(svc) = self.service(service) else {
                     self.streaming.likes.entry(service).or_default().pulling = false;
                     return;
@@ -280,7 +343,11 @@ impl Worker {
     /// Stores a pull's likes; a few new YouTube clips first ask for their
     /// songs (see [`super::clips`]).
     fn take_likes(&mut self, service: Service, liked: Vec<StreamTrack>, partial: bool) {
-        let videos = self.videos_to_convert(service, &liked);
+        let videos = if self.effective_offline() {
+            Vec::new()
+        } else {
+            self.videos_to_convert(service, &liked)
+        };
         if videos.is_empty() {
             self.apply_remote_likes(service, &liked, false, partial);
         } else {
@@ -293,6 +360,13 @@ impl Worker {
     /// within a minute or two even under 429s), then at the normal
     /// interval; anything else waits for the normal interval.
     fn likes_failed(&mut self, service: Service, e: &StreamError) {
+        if self.effective_offline() {
+            let l = self.streaming.likes.entry(service).or_default();
+            l.pulling = false;
+            l.limited = 0;
+            l.next_at = None;
+            return;
+        }
         let pause = match e {
             StreamError::RateLimited { retry_after } => Some(retry_after.or_else(|| self.pause_left(service))),
             _ => None,
@@ -350,6 +424,8 @@ impl Worker {
         let first = !self.lib.likes_pulled(service).unwrap_or(true);
         let known = self.lib.remote_likes(service).unwrap_or_default();
         let known_ids: HashSet<&str> = known.iter().map(|k| k.remote.id.as_str()).collect();
+        // Unliked here: no news while the service still lists them.
+        let held = self.lib.remote_unlikes(service).unwrap_or_default();
         let now = nikgob_library::now_ms();
         let origin = if first {
             WishlistOrigin::Import
@@ -366,7 +442,7 @@ impl Worker {
             .iter()
             .rev()
             .filter(|t| !known_ids.contains(t.id.id.as_str()) && seen.insert(t.id.id.as_str()))
-            .filter(|t| echo.echo(&t.id) != Some(false))
+            .filter(|t| echo.echo(&t.id) != Some(false) && !held.contains_key(t.id.id.as_str()))
             .cloned()
             .collect();
         // Gone from the service: the like goes only if it came from there.
@@ -380,6 +456,9 @@ impl Worker {
                 .cloned()
                 .collect()
         };
+        if !partial {
+            self.settle_unlikes(service, liked, &held, now);
+        }
         let (new, unliked) = if adds.is_empty() && gone.is_empty() {
             (Vec::new(), Vec::new())
         } else {
@@ -433,6 +512,42 @@ impl Worker {
         new.len()
     }
 
+    /// After a whole-list read: the unlikes no longer listed are forgotten
+    /// (they went through); those still listed a while after they were sent
+    /// go again, up to [`UNLIKE_TRIES`] times.
+    fn settle_unlikes(
+        &mut self,
+        service: Service,
+        liked: &[StreamTrack],
+        held: &HashMap<String, nikgob_library::RemoteUnlike>,
+        now: i64,
+    ) {
+        if held.is_empty() {
+            return;
+        }
+        let there: HashSet<&str> = liked.iter().map(|t| t.id.id.as_str()).collect();
+        let done: Vec<&str> = held.keys().map(String::as_str).filter(|id| !there.contains(id)).collect();
+        if !done.is_empty() {
+            log::debug!("{service}: {} unlikes went through", done.len());
+            let _ = self.lib.drop_remote_unlikes(service, done);
+        }
+        let push = self.state.read().prefs.push_likes;
+        let again_ms = UNLIKE_AGAIN.as_millis() as i64;
+        for (id, u) in held.iter().filter(|(id, _)| there.contains(id.as_str())) {
+            if u.tries >= UNLIKE_TRIES {
+                log::debug!("{service}: {id} is still liked there after {} unlikes", u.tries);
+                continue;
+            }
+            if !push || now - u.sent_at < again_ms {
+                continue;
+            }
+            let remote = RemoteId::new(service, id.clone());
+            log::info!("{service}: {id} is still liked there: unliking it again ({} of {UNLIKE_TRIES})", u.tries + 1);
+            let _ = self.lib.put_remote_unlike(&remote, now, u.tries + 1);
+            self.push_like_remote(remote, false);
+        }
+    }
+
     /// «Spotify: 312 лайков теперь в Любимых · ждут скачивания» with the way
     /// to «Хочу скачать».
     fn first_likes_toast(&mut self, service: Service, n: usize) {
@@ -484,6 +599,16 @@ impl Worker {
     /// Queues a like / unlike of a library track for its services (sent
     /// together a moment later, see the module docs).
     pub(crate) fn push_like(&mut self, track: TrackId, on: bool) {
+        if on {
+            // Liked again: the like checks may bring it in once more.
+            for r in self
+                .lib
+                .external_ids(nikgob_core::streaming::EntityKind::Track, *track.as_uuid())
+                .unwrap_or_default()
+            {
+                let _ = self.lib.drop_remote_unlikes(r.service, [r.id.as_str()]);
+            }
+        }
         if !self.state.read().prefs.push_likes {
             return;
         }
@@ -505,6 +630,8 @@ impl Worker {
                 });
             } else {
                 let _ = self.lib.delete_remote_like(&remote);
+                // Until the service's list stops showing it, it is no news.
+                let _ = self.lib.put_remote_unlike(&remote, now, 1);
             }
             self.queue_remote_like(remote, on);
         }
@@ -522,6 +649,10 @@ impl Worker {
 
     fn queue_remote_like(&mut self, remote: RemoteId, on: bool) {
         let service = remote.service;
+        if self.effective_offline() {
+            self.streaming.like_queue.push_unarmed(remote, on);
+            return;
+        }
         if self.streaming.like_queue.push(remote, on) {
             let wait = self.streaming.schedule.like_wait();
             self.streaming.spawn(async move {
@@ -535,6 +666,10 @@ impl Worker {
     pub(crate) fn flush_likes(&mut self, service: Service) {
         let queued = self.streaming.like_queue.take(service);
         if queued.is_empty() {
+            return;
+        }
+        if self.effective_offline() {
+            self.streaming.like_queue.put_back_unarmed(service, queued);
             return;
         }
         let Some(svc) = self.service(service) else {
@@ -579,6 +714,16 @@ impl Worker {
         r: Result<(), StreamError>,
     ) {
         if let Err(e) = r {
+            if self.effective_offline() {
+                log::debug!(
+                    "{service}: deferring {} {} while offline: {e}",
+                    remotes.len(),
+                    if on { "likes" } else { "unlikes" }
+                );
+                let retry = remotes.iter().cloned().map(|r| (r, on)).collect();
+                self.streaming.like_queue.put_back_unarmed(service, retry);
+                return;
+            }
             log::warn!("{service}: set_liked_many({on}, {}): {e}", remotes.len());
             if on {
                 for remote in remotes {
@@ -659,5 +804,24 @@ mod tests {
             vec![(a, true), (c, true), (RemoteId::new(Service::Spotify, "d"), true)],
             "nothing dropped, «b» cancelled out"
         );
+    }
+
+    #[test]
+    fn offline_likes_stay_unarmed_until_flushed_and_cancel_out() {
+        let mut q = LikeQueue::default();
+        let (a, b) = (RemoteId::new(Service::Youtube, "a"), RemoteId::new(Service::Youtube, "b"));
+        q.push_unarmed(a.clone(), true);
+        assert!(q.has_unarmed(Service::Youtube));
+        q.push_unarmed(a.clone(), false);
+        assert!(!q.has_unarmed(Service::Youtube), "cancelled while offline");
+        q.push_unarmed(b.clone(), true);
+        let taken = q.take(Service::Youtube);
+        assert_eq!(taken, vec![(b.clone(), true)]);
+        q.put_back_unarmed(Service::Youtube, taken);
+        assert!(q.has_unarmed(Service::Youtube));
+        // An online push arms the flush timer and carries the deferred entry too.
+        assert!(q.push(a.clone(), true));
+        assert!(!q.has_unarmed(Service::Youtube), "armed now");
+        assert_eq!(q.take(Service::Youtube), vec![(b, true), (a, true)]);
     }
 }

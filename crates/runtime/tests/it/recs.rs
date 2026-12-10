@@ -18,7 +18,7 @@ use nikgob_core::model::{
 use nikgob_core::streaming::{FakeService, Service, StreamService};
 use nikgob_library::{Library, now_ms};
 use nikgob_runtime::{PlayRequest, Playback, PlaybackEvent, Runtime, RuntimeConfig, StreamSchedule};
-use nikgob_view::{Command, Locale, MixId, MixTitle, Mood, Prefs, RadioSeed, RadioTitle, RecTarget, TileKind, ViewState};
+use nikgob_view::{Command, Locale, MixId, MixTitle, Mood, Prefs, RadioSeed, RadioTitle, RecTarget, Repeat, TileKind, ViewState};
 
 const DAY: i64 = 24 * 3600 * 1000;
 
@@ -393,6 +393,214 @@ fn autoplay_goes_on_after_the_last_track_with_nothing_the_queue_had() {
     std::thread::sleep(Duration::from_millis(300));
     let st = s.rt.state();
     assert!(st.queue.radio.is_none() && st.queue.next.is_empty(), "{:?}", st.queue.radio);
+}
+
+#[test]
+fn repeat_all_suspends_autoplay_and_loops_strictly_the_album() {
+    let l = library(3, 6, 5, &[]);
+    let s = start(&l.lib, Vec::new(), Prefs::default(), None);
+    wait_for(&s.rt, "the home", home_ready);
+    let album = vec![l.tracks[0], l.tracks[1], l.tracks[2]];
+    s.rt.send(Command::PlayTracks { tracks: album.clone(), start: 0, context: "Альбом".into() });
+    wait_until("the first plays", || !s.asked.lock().unwrap().is_empty());
+    wait_for(&s.rt, "the album queue", |st| st.queue.next.len() == 2);
+
+    end_current(&s);
+    end_current(&s);
+    wait_for(&s.rt, "autoplay active on last track", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == album[2])
+            && st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending)
+            && st.queue.next.len() == 3
+    });
+
+    // Repeat All suspends autoplay and strips its picks while preserving prefs.autoplay.
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat all strips autoplay", |st| {
+        st.player.repeat == Repeat::All && st.queue.radio.is_none() && st.queue.next.is_empty()
+    });
+    {
+        let st = s.rt.state();
+        assert!(st.prefs.autoplay, "prefs.autoplay must stay intact");
+        assert_eq!(st.player.current.as_ref().map(|t| t.id), Some(album[2]));
+        let prev_ids: Vec<TrackId> = st.queue.prev.iter().map(|e| e.track.id).collect();
+        assert_eq!(prev_ids, vec![album[0], album[1]]);
+    }
+
+    // Finishing the last track loops directly back to track 1 of the album.
+    end_current(&s);
+    wait_for(&s.rt, "wrapped to track 1", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == album[0]) && st.queue.next.len() == 2
+    });
+    {
+        let st = s.rt.state();
+        assert!(st.queue.radio.is_none());
+        assert!(st.queue.prev.is_empty());
+        let next_ids: Vec<TrackId> = st.queue.next.iter().map(|e| e.track.id).collect();
+        assert_eq!(next_ids, vec![album[1], album[2]]);
+    }
+
+    // Explicit user-started radios are untouched when cycling Repeat on.
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat one before explicit radio", |st| st.player.repeat == Repeat::One);
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat off before explicit radio", |st| st.player.repeat == Repeat::Off);
+    s.rt.send(Command::StartRadio { seed: RadioSeed::Track(l.tracks[5]) });
+    wait_for(&s.rt, "explicit radio active", |st| {
+        st.queue.radio.as_ref().is_some_and(|r| !r.autoplay && !r.extending) && st.queue.next.len() == 3
+    });
+    let explicit_next: Vec<TrackId> = {
+        let st = s.rt.state();
+        st.queue.next.iter().map(|e| e.track.id).collect()
+    };
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "explicit radio preserved under repeat all", |st| st.player.repeat == Repeat::All);
+    {
+        let st = s.rt.state();
+        assert!(st.queue.radio.as_ref().is_some_and(|r| !r.autoplay));
+        let next_ids: Vec<TrackId> = st.queue.next.iter().map(|e| e.track.id).collect();
+        assert_eq!(next_ids, explicit_next);
+    }
+}
+
+#[test]
+fn repeat_cycle_off_all_one_off_on_last_track_restores_stashed_autoplay() {
+    let l = library(3, 6, 5, &[]);
+    let s = start(&l.lib, Vec::new(), Prefs::default(), None);
+    wait_for(&s.rt, "the home", home_ready);
+    let album = vec![l.tracks[0], l.tracks[1], l.tracks[2]];
+    s.rt.send(Command::PlayTracks { tracks: album.clone(), start: 0, context: "Альбом".into() });
+    wait_until("the first plays", || !s.asked.lock().unwrap().is_empty());
+    wait_for(&s.rt, "the album queue", |st| st.queue.next.len() == 2);
+
+    end_current(&s);
+    end_current(&s);
+    wait_for(&s.rt, "autoplay ready", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == album[2])
+            && st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending)
+            && st.queue.next.len() == 3
+    });
+
+    let (stashed_tracks, stashed_whys, radio_title) = {
+        let st = s.rt.state();
+        let tracks: Vec<TrackId> = st.queue.next.iter().map(|e| e.track.id).collect();
+        let whys: Vec<Option<String>> = st.queue.next.iter().map(|e| e.why.clone()).collect();
+        let title = st.queue.radio.as_ref().unwrap().title.clone();
+        (tracks, whys, title)
+    };
+
+    // Off -> All -> One -> Off while remaining on the last track.
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat all", |st| {
+        st.player.repeat == Repeat::All && st.queue.radio.is_none() && st.queue.next.is_empty()
+    });
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat one", |st| {
+        st.player.repeat == Repeat::One && st.queue.radio.is_none() && st.queue.next.is_empty()
+    });
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat off restores stashed autoplay", |st| {
+        st.player.repeat == Repeat::Off
+            && st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending)
+            && st.queue.next.len() == 3
+    });
+    {
+        let st = s.rt.state();
+        assert!(st.prefs.autoplay);
+        assert_eq!(st.queue.radio.as_ref().unwrap().title, radio_title);
+        let restored_tracks: Vec<TrackId> = st.queue.next.iter().map(|e| e.track.id).collect();
+        let restored_whys: Vec<Option<String>> = st.queue.next.iter().map(|e| e.why.clone()).collect();
+        assert_eq!(restored_tracks, stashed_tracks, "exact stashed tracks restored in order");
+        assert_eq!(restored_whys, stashed_whys, "exact stashed explanations restored");
+    }
+
+    // Stepping into an autoplay track before Repeat keeps it playing uninterrupted while stripping upcoming picks.
+    let first_pick = stashed_tracks[0];
+    end_current(&s);
+    wait_for(&s.rt, "first autoplay pick playing", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == first_pick)
+            && st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending)
+            && st.queue.next.len() == 3
+    });
+    let upcoming_after_pick: Vec<TrackId> = {
+        let st = s.rt.state();
+        st.queue.next.iter().map(|e| e.track.id).collect()
+    };
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat all keeps playing autoplay track", |st| {
+        st.player.repeat == Repeat::All && st.queue.radio.is_none() && st.queue.next.is_empty()
+    });
+    assert_eq!(s.rt.state().player.current.as_ref().map(|t| t.id), Some(first_pick));
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat one on autoplay track", |st| st.player.repeat == Repeat::One);
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat off restores tail behind playing autoplay track", |st| {
+        st.player.repeat == Repeat::Off
+            && st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending)
+            && st.queue.next.len() == 3
+    });
+    let restored_tail: Vec<TrackId> = {
+        let st = s.rt.state();
+        st.queue.next.iter().map(|e| e.track.id).collect()
+    };
+    assert_eq!(restored_tail, upcoming_after_pick);
+}
+
+#[test]
+fn turning_repeat_off_mid_album_after_wrap_waits_for_last_track() {
+    let l = library(3, 6, 5, &[]);
+    let s = start(&l.lib, Vec::new(), Prefs::default(), None);
+    wait_for(&s.rt, "the home", home_ready);
+    let album = vec![l.tracks[0], l.tracks[1], l.tracks[2]];
+    s.rt.send(Command::PlayTracks { tracks: album.clone(), start: 0, context: "Альбом".into() });
+    wait_until("the first plays", || !s.asked.lock().unwrap().is_empty());
+    wait_for(&s.rt, "the album queue", |st| st.queue.next.len() == 2);
+
+    end_current(&s);
+    end_current(&s);
+    wait_for(&s.rt, "autoplay active", |st| {
+        st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending) && st.queue.next.len() == 3
+    });
+
+    // Enable Repeat All, wrap back to track 1, then disable Repeat mid-album.
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat all active", |st| {
+        st.player.repeat == Repeat::All && st.queue.radio.is_none() && st.queue.next.is_empty()
+    });
+    end_current(&s);
+    wait_for(&s.rt, "wrapped back to track 1", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == album[0]) && st.queue.next.len() == 2
+    });
+
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat one", |st| st.player.repeat == Repeat::One);
+    s.rt.send(Command::CycleRepeat);
+    wait_for(&s.rt, "repeat off mid-album", |st| st.player.repeat == Repeat::Off);
+    std::thread::sleep(Duration::from_millis(250));
+    {
+        let st = s.rt.state();
+        assert!(st.queue.radio.is_none(), "stash must be dropped mid-album");
+        let next_ids: Vec<TrackId> = st.queue.next.iter().map(|e| e.track.id).collect();
+        assert_eq!(next_ids, vec![album[1], album[2]], "no premature autoplay entries mid-album");
+    }
+
+    // Track 2 still has track 3 ahead: no autoplay yet.
+    end_current(&s);
+    wait_for(&s.rt, "track 2 playing", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == album[1]) && st.queue.next.len() == 1
+    });
+    assert!(s.rt.state().queue.radio.is_none());
+
+    // Reaching track 3 (last track) again triggers autoplay normally.
+    end_current(&s);
+    wait_for(&s.rt, "autoplay fires again at album end", |st| {
+        st.player.current.as_ref().is_some_and(|t| t.id == album[2])
+            && st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending)
+            && st.queue.next.len() == 3
+    });
+    {
+        let st = s.rt.state();
+        assert!(st.queue.next.iter().all(|e| !album.contains(&e.track.id)));
+    }
 }
 
 #[test]

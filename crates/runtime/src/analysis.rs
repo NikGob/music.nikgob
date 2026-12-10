@@ -50,7 +50,9 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::Sender;
 use nikgob_core::model::{Analysis, AnalysisSource, TrackId};
 use nikgob_import::ImportError;
-use nikgob_import::decode::{Feed, PcmSpec, Span, Take, decode_bytes_windows, decode_file_windows};
+use nikgob_import::decode::{
+    Feed, PcmSpec, Span, Take, decode_bytes_windows, decode_file_windows, decode_prefix_windows,
+};
 use nikgob_library::{AnalysisTodo, Library};
 use nikgob_recs::{
     ANALYZED_WITH, Analysed, AnalysisError, Compact, EMBEDDED_WITH, Part, SKETCHED_WITH, STYLED_WITH, SoundModel, SoundSketch,
@@ -141,17 +143,31 @@ fn preview_plan(duration: Option<f64>) -> Vec<(Window, Part)> {
 /// [`analyze_file`] for encoded audio in memory (a stream's; `ext` is its
 /// container as a file extension, `name` names it in the log); a
 /// `preview` (the head of a stream) is analysed in its one window
-/// ([`nikgob_recs::preview_windows`]).
+/// ([`nikgob_recs::preview_windows`]). When `truncated` is true, `bytes`
+/// is a leading prefix of a longer stream and is decoded sequentially
+/// without seeking ([`decode_prefix_windows`]).
 pub(crate) fn analyze_bytes(
     bytes: Vec<u8>,
     ext: &str,
     name: &str,
     preview: bool,
+    truncated: bool,
     want: Want<'_>,
     pacer: &mut Pacer<'_>,
 ) -> Result<Analysed, FileError> {
     let plan = if preview { preview_plan } else { nikgob_recs::file_plan };
-    analyze_decoded(|p, sink| decode_bytes_windows(bytes, ext, name, p, sink), plan, want, pacer)
+    analyze_decoded(
+        |p, sink| {
+            if truncated {
+                decode_prefix_windows(bytes, ext, name, p, sink)
+            } else {
+                decode_bytes_windows(bytes, ext, name, p, sink)
+            }
+        },
+        plan,
+        want,
+        pacer,
+    )
 }
 
 type Plan<'a> = &'a mut dyn FnMut(Option<f64>) -> Vec<Span>;
@@ -1065,6 +1081,23 @@ mod tests {
         assert!(matches!(bliss(&blip, &mut Pacer::unpaced(&stop)), Err(FileError::Undecodable(_))));
         stop.store(true, Ordering::Relaxed);
         assert!(matches!(bliss(&low, &mut Pacer::unpaced(&stop)), Err(FileError::Stopped)));
+    }
+
+    #[test]
+    fn truncated_preview_analyses_available_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.wav");
+        let (rate, full_secs, keep_secs) = (22_050u32, 50usize, 25usize);
+        write_wav(&path, rate, full_secs as f32, 440.0);
+        let full = std::fs::read(&path).unwrap();
+        let header = full.len() - full_secs * rate as usize * 4;
+        let prefix = full[..header + keep_secs * rate as usize * 4].to_vec();
+
+        let stop = AtomicBool::new(false);
+        let out = analyze_bytes(prefix, "wav", "youtube:preview", true, true, Want::BLISS, &mut Pacer::unpaced(&stop)).unwrap();
+        assert!((out.seconds - 10.0).abs() < 0.2, "expected ~10 s from [15..25] s, got {}", out.seconds);
+        let vec = out.bliss.unwrap().unwrap();
+        assert!(vec.iter().all(|x| x.is_finite()));
     }
 
     /// A long file is read only in its three windows: 45 s of audio reach

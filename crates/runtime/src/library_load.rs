@@ -90,9 +90,15 @@ impl LibraryLoad {
         };
         Self { jobs, seq: 0, shown: 0, tracks_asked: 0, downloaded_seq: 0 }
     }
+
+    #[cfg(test)]
+    pub(crate) fn seq(&self) -> u64 {
+        self.seq
+    }
 }
 
 fn run(inbox: &Receiver<Job>, later: &Sender<Later>, mut res: Resolver) {
+    crate::quiet::lower_priority();
     while let Ok(mut job) = inbox.recv() {
         while let Ok(newer) = inbox.try_recv() {
             job = newer;
@@ -318,21 +324,29 @@ impl Worker {
         for a in artists.iter_mut().filter(|a| a.image.is_none()) {
             a.image = self.res.photo(a.id);
         }
+        let mut old_releases = Vec::new();
+        let mut old_playlists = Vec::new();
+        let mut old_liked_albums = Vec::new();
+        let mut old_artists = Vec::new();
+        let mut old_recent = Vec::new();
+        let mut old_often = Vec::new();
+        let mut old_tracks = Vec::new();
         self.publish(|s| {
-            s.library.releases = releases;
-            s.library.playlists = playlists;
-            s.library.liked_albums = liked_albums;
-            s.library.artists = artists;
-            s.library.recently_added = recent;
-            s.library.often_played = often;
+            old_releases = std::mem::replace(&mut s.library.releases, releases);
+            old_playlists = std::mem::replace(&mut s.library.playlists, playlists);
+            old_liked_albums = std::mem::replace(&mut s.library.liked_albums, liked_albums);
+            old_artists = std::mem::replace(&mut s.library.artists, artists);
+            old_recent = std::mem::replace(&mut s.library.recently_added, recent);
+            old_often = std::mem::replace(&mut s.library.often_played, often);
             s.library.track_count = count;
             if tracks_fresh {
                 s.library.tracks_offset = 0;
-                s.library.tracks = tracks;
+                old_tracks = std::mem::replace(&mut s.library.tracks, tracks);
                 s.library.track_sort = track_sort;
             }
             s.library.loaded = true;
         });
+        drop((old_releases, old_playlists, old_liked_albums, old_artists, old_recent, old_often, old_tracks));
         self.turn.lap("shown");
     }
 }

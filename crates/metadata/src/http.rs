@@ -324,13 +324,23 @@ pub struct Http {
     has_contact: bool,
 }
 
+fn client_builder(user_agent: &str) -> reqwest::ClientBuilder {
+    Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .tcp_nodelay(true)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
+        .http2_adaptive_window(true)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(false)
+        .user_agent(user_agent)
+}
+
 impl Http {
     pub fn new(config: &MetadataConfig) -> Result<Self> {
         let user_agent = config.user_agent();
-        let client = Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .user_agent(user_agent.clone())
+        let client = client_builder(&user_agent)
             .build()
             .map_err(|e| MetadataError::Network(e.without_url().to_string()))?;
         Ok(Self {
@@ -401,19 +411,21 @@ impl Http {
                     // too, also when this caller gives up (the server is still angry).
                     limiter.penalize(delay);
                     if attempt >= max {
-                        if status.is_server_error() && matches!(service, Service::BetterLyrics) {
+                        if status.is_server_error()
+                            && matches!(service, Service::BetterLyrics | Service::LyricsPlus)
+                        {
                             return Ok(resp);
                         }
                         return Err(MetadataError::RateLimited(hinted));
                     }
                     log::warn!("{service:?}: HTTP {status}, retry {attempt}/{max} in {delay:?}");
                 }
-                Err(e) if e.is_connect() && attempt < max => {
+                Err(e) if e.is_connect() && !is_tls_cert_error(&e) && attempt < max => {
                     let delay = self.retry.backoff(attempt);
                     log::warn!("{service:?}: connect failed, retry {attempt}/{max} in {delay:?}");
                     sleep(delay).await;
                 }
-                Err(e) => return Err(MetadataError::Network(e.without_url().to_string())),
+                Err(e) => return Err(MetadataError::Network(network_error_detail(e))),
             }
         }
     }
@@ -480,10 +492,7 @@ impl Http {
         let client = match self.no_redirect.get() {
             Some(c) => c.clone(),
             None => {
-                let c = Client::builder()
-                    .connect_timeout(CONNECT_TIMEOUT)
-                    .timeout(REQUEST_TIMEOUT)
-                    .user_agent(self.user_agent.as_ref())
+                let c = client_builder(self.user_agent.as_ref())
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
                     .map_err(|e| MetadataError::Network(e.without_url().to_string()))?;
@@ -687,6 +696,83 @@ pub(crate) fn build_url(base: &Url, path: &str, params: &[(&str, &str)]) -> Resu
         url.query_pairs_mut().extend_pairs(params.iter().copied());
     }
     Ok(url)
+}
+
+impl crate::Metadata {
+    /// Builds all metadata clients from an existing shared [`Http`] pool and
+    /// rate limiters.
+    pub fn from_http(http: Http, config: &MetadataConfig) -> Result<Self> {
+        Ok(Self {
+            musicbrainz: crate::MusicBrainz::new(http.clone())?,
+            acoustid: crate::AcoustId::new(http.clone(), config).ok(),
+            cover_art: crate::CoverArtArchive::new(http.clone()),
+            deezer: crate::Deezer::new(http.clone()),
+            lrclib: crate::Lrclib::new(http.clone()),
+            lyricsplus: crate::LyricsPlus::new(http.clone()),
+            lrcred: crate::LrcRed::new(http.clone()),
+            betterlyrics: crate::BetterLyrics::new(http.clone()),
+            genius: crate::Genius::new(http.clone()),
+            itunes: crate::Itunes::new(http.clone()),
+            listenbrainz: crate::ListenBrainz::new(http.clone())
+                .with_token(config.listenbrainz_token.as_deref()),
+            wikidata: crate::Wikidata::new(http.clone()),
+            web_images: crate::WebImages::new(http.clone()),
+            lastfm: config.lastfm_key.as_deref().and_then(|k| crate::LastFm::new(http, k)),
+            lyrics_pauses: crate::Pauses::new(),
+        })
+    }
+}
+
+/// Whether an error message describes a TLS peer-certificate validation
+/// failure (server-side misconfiguration that will not heal on immediate
+/// retry and counts as a source refusal rather than a local network blip).
+pub(crate) fn is_tls_cert_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "invalid peer certificate",
+        "notvalidforname",
+        "unknownissuer",
+        "badcertificate",
+        "invalidcertificate",
+        "certificate verify failed",
+        "certificate expired",
+        "certificateexpired",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Walks the `std::error::Error::source` chain of a `reqwest::Error` to spot
+/// non-transient TLS certificate errors.
+fn is_tls_cert_error(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&dyn std::error::Error> = Some(err);
+    while let Some(e) = cur {
+        if is_tls_cert_message(&e.to_string()) || is_tls_cert_message(&format!("{e:?}")) {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Formats a `reqwest::Error` without its URL while keeping the leaf cause
+/// (e.g. `invalid peer certificate: NotValidForName`) visible in logs and
+/// pause verdicts.
+fn network_error_detail(err: reqwest::Error) -> String {
+    let mut leaf: Option<String> = None;
+    let mut cur = std::error::Error::source(&err);
+    while let Some(e) = cur {
+        let s = e.to_string();
+        if !s.is_empty() {
+            leaf = Some(s);
+        }
+        cur = e.source();
+    }
+    let clean = err.without_url().to_string();
+    match leaf {
+        Some(cause) if !clean.contains(&cause) => format!("{clean}: {cause}"),
+        _ => clean,
+    }
 }
 
 #[cfg(test)]
@@ -915,5 +1001,14 @@ mod tests {
         let snippet = format_error_body(html.as_bytes());
         assert_eq!(snippet.chars().count(), 200);
         assert!(snippet.starts_with("<html>"));
+    }
+
+    #[test]
+    fn tls_cert_messages_are_detected_without_matching_transient_errors() {
+        assert!(is_tls_cert_message("error sending request: invalid peer certificate: NotValidForName"));
+        assert!(is_tls_cert_message("tls error: UnknownIssuer"));
+        assert!(is_tls_cert_message("SSL: certificate verify failed"));
+        assert!(!is_tls_cert_message("error sending request: connection reset by peer"));
+        assert!(!is_tls_cert_message("operation timed out"));
     }
 }

@@ -37,6 +37,21 @@ impl Worker {
                 i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
                 i.note = Some(note_code(WishNote::HasCopy));
             });
+            if let Some(release) = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id) {
+                for album in self.lib.wishlist_for_release(release).unwrap_or_default() {
+                    if album.scope == WishlistScope::Album
+                        && album.origin != WishlistOrigin::Upgrade
+                        && matches!(album.status, WishlistStatus::NoTorrent | WishlistStatus::Failed | WishlistStatus::Waiting)
+                        && self.album_youtube_state(&album) == (false, true)
+                    {
+                        self.set_item(album.id, |i| {
+                            i.status = WishlistStatus::NoTorrent;
+                            i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                            i.note = Some(note_code(WishNote::HasCopy));
+                        });
+                    }
+                }
+            }
             self.publish_wishlist();
             // The slot freed: the next queued fallback save may start.
             self.yt_fallback_next();
@@ -47,19 +62,44 @@ impl Worker {
             return;
         }
         let mut changed = false;
-        let mut items = self.lib.wishlist_for_track(track).unwrap_or_default();
-        let release = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id);
-        if let Some(r) = release {
-            items.extend(
-                self.lib
-                    .wishlist_for_release(r)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|i| {
-                        i.scope == WishlistScope::Album
-                            && matches!(i.status, WishlistStatus::Downloading | WishlistStatus::Confirm)
-                    }),
-            );
+        let mut items = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut push = |i: WishlistItem| {
+            if seen_ids.insert(i.id) {
+                items.push(i);
+            }
+        };
+        let mut tracks = vec![track];
+        tracks.extend(self.lib.recording_twins(track).unwrap_or_default());
+        let mut releases = std::collections::HashSet::new();
+        for t in tracks {
+            for i in self.lib.wishlist_for_track(t).unwrap_or_default() {
+                push(i);
+            }
+            if let Some(r) = self.lib.get_track(t).ok().flatten().and_then(|tr| tr.release_id) {
+                releases.insert(r);
+            }
+        }
+        for r in releases {
+            for i in self
+                .lib
+                .wishlist_for_release(r)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|i| {
+                    i.scope == WishlistScope::Album
+                        && matches!(
+                            i.status,
+                            WishlistStatus::Downloading
+                                | WishlistStatus::Confirm
+                                | WishlistStatus::NoTorrent
+                                | WishlistStatus::New
+                                | WishlistStatus::Waiting
+                        )
+                })
+            {
+                push(i);
+            }
         }
         for i in items {
             if matches!(i.status, WishlistStatus::Done | WishlistStatus::Dismissed) {
@@ -83,11 +123,18 @@ impl Worker {
                 i.next_try_at = None;
                 i.note = Some(nikgob_core::i18n::status::NOTE_DONE.to_owned());
             });
-            self.streaming.wish.asked.remove(&i.id);
+            {
+                let w = &mut self.streaming.wish;
+                w.later.remove(&i.id);
+                w.retry_only.remove(&i.id);
+                w.asked.remove(&i.id);
+                w.tries.forget(i.id);
+            }
             self.wish_line_drop(i.id);
             changed = true;
         }
         if changed {
+            self.save_backoff();
             self.publish_wishlist();
             self.wish_tick();
         }
@@ -178,10 +225,14 @@ impl Worker {
                 _ => return,
             },
             WishlistScope::Track => {
-                let local = item
-                    .track_id
-                    .and_then(|t| self.lib.active_source(t).ok().flatten())
-                    .is_some_and(|s| s.kind.is_local() && s.quality_score > score::SAVED_STREAM);
+                let local = item.track_id.is_some_and(|t| {
+                    self.lib
+                        .active_source(t)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|s| s.kind.is_local() && s.quality_score > score::SAVED_STREAM)
+                        || self.lib.recording_has_file(t).unwrap_or(false)
+                });
                 if !local {
                     let mut status = item.status;
                     if status == WishlistStatus::Confirm && files_wait_note(item.note.as_deref()) {
@@ -229,17 +280,22 @@ impl Worker {
             }
         };
         if status == WishlistStatus::Done {
-            let w = &mut self.streaming.wish;
-            w.cands.remove(&id);
-            w.doubtful.remove(&id);
-            w.from.remove(&id);
-            w.relabel.remove(&id);
-            w.turned.remove(&id);
-            w.later.remove(&id);
-            w.retry_only.remove(&id);
-            w.asked.remove(&id);
-            w.offer_keys.remove(&id);
-            w.confirmed_fetch.remove(&id);
+            {
+                let w = &mut self.streaming.wish;
+                w.cands.remove(&id);
+                w.doubtful.remove(&id);
+                w.from.remove(&id);
+                w.relabel.remove(&id);
+                w.turned.remove(&id);
+                w.later.remove(&id);
+                w.retry_only.remove(&id);
+                w.asked.remove(&id);
+                w.tries.forget(id);
+                w.offer_keys.remove(&id);
+                w.confirmed_fetch.remove(&id);
+                w.split_albums.remove(&id);
+            }
+            self.save_backoff();
             self.wish_line_drop(id);
         }
         self.set_item(id, |i| {
@@ -260,6 +316,12 @@ impl Worker {
         let more = self.streaming.wish.cands.get(&id).is_some_and(|l| l.len() > 1);
         let turned = self.streaming.wish.turned.get(&id).is_some_and(|t| !t.is_empty());
         if !more && !turned {
+            if let Some(item) = self.lib.get_wishlist_item(id).ok().flatten()
+                && item.scope == WishlistScope::Album
+                && let Some(release) = item.release_id
+            {
+                self.album_fallback_to_tracks(id, release, item.origin);
+            }
             return false;
         }
         self.streaming.wish.from.remove(&id);
@@ -529,33 +591,81 @@ impl Worker {
         (band, sub, std::cmp::Reverse(created_at))
     }
 
+    /// For an album wishlist item, returns `(can_save_from_youtube, has_copy)`:
+    /// `can_save_from_youtube` is true while at least one track lacks any local
+    /// file; `has_copy` is true when every track has a local file and at least
+    /// one is still a temporary copy saved from a stream.
+    fn album_youtube_state(&self, item: &WishlistItem) -> (bool, bool) {
+        let mut release_tracks = HashMap::new();
+        self.album_youtube_state_cached(item, &HashMap::new(), &mut release_tracks)
+    }
+
+    fn album_youtube_state_cached(
+        &self,
+        item: &WishlistItem,
+        known_releases: &HashMap<ReleaseId, (String, String, Option<nikgob_core::model::ArtistId>)>,
+        release_tracks: &mut HashMap<ReleaseId, Vec<nikgob_library::TrackRow>>,
+    ) -> (bool, bool) {
+        let release = item
+            .release_id
+            .filter(|r| known_releases.contains_key(r))
+            .or_else(|| {
+                nikgob_import::wished_release(&self.lib, item)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.id)
+                    .or(item.release_id)
+            });
+        let Some(release) = release else {
+            return (false, false);
+        };
+        let tracks = release_tracks
+            .entry(release)
+            .or_insert_with(|| self.lib.tracks_of_release_all(release).unwrap_or_default());
+        if tracks.is_empty() {
+            return (false, false);
+        }
+        let needs_local = tracks.iter().any(|t| !t.is_downloaded());
+        let any_temp = tracks.iter().any(|t| t.is_temporary());
+        (needs_local, !needs_local && any_temp)
+    }
+
     pub(crate) fn publish_wishlist(&mut self) {
         // Downloaded already, or a track of an album item: not a row of
-        // its own.
-        let covered = self.lib.wishlist_covered().unwrap_or_default();
-        let raw_items = self.lib.list_wishlist().unwrap_or_default();
-        let mut items: Vec<(WishlistItem, bool)> = raw_items
+        // its own. All wishlist, track, release, artist, saved-copy, and
+        // recording-file metadata is loaded in a single read lock.
+        let meta = self.lib.wishlist_publish_meta().unwrap_or_default();
+        let mut release_tracks: HashMap<ReleaseId, Vec<nikgob_library::TrackRow>> = HashMap::new();
+        let mut items: Vec<(WishlistItem, bool, bool)> = meta
+            .items
             .into_iter()
-            .filter(|i| !covered.contains(&i.id))
             .map(|item| {
-                let copy = item.scope == WishlistScope::Track
-                    && !matches!(item.status, WishlistStatus::Done | WishlistStatus::Dismissed)
-                    && self.copy_quality(&item).is_some();
-                (item, copy)
+                let (album_can_save, copy) = if matches!(item.status, WishlistStatus::Done | WishlistStatus::Dismissed) {
+                    (false, false)
+                } else {
+                    match item.scope {
+                        WishlistScope::Track => (
+                            false,
+                            item.track_id
+                                .and_then(|t| meta.tracks.get(&t))
+                                .is_some_and(|m| m.has_saved_copy),
+                        ),
+                        WishlistScope::Album => {
+                            self.album_youtube_state_cached(&item, &meta.releases, &mut release_tracks)
+                        }
+                    }
+                };
+                (item, copy, album_can_save)
             })
             .collect();
-        items.sort_by_key(|(item, copy)| Self::wish_sort_key(item.status, item.origin, *copy, item.created_at));
+        items.sort_by_key(|(item, copy, _)| Self::wish_sort_key(item.status, item.origin, *copy, item.created_at));
         let now = Self::now();
         let loc = self.locale();
         let youtube = self.service(Service::Youtube).is_some();
         let can_search = self.can_download();
-        // Albums and artists repeat over the items (an album of 12 = 12
-        // items): each is read once per publish.
-        let mut releases: std::collections::HashMap<nikgob_core::model::ReleaseId, Option<nikgob_core::model::Release>> =
-            std::collections::HashMap::new();
-        let mut artist_names: std::collections::HashMap<nikgob_core::model::ArtistId, Option<String>> =
-            std::collections::HashMap::new();
-        let mut rows = Vec::new();
+        let mut done_album_files: HashMap<ReleaseId, (usize, usize)> = HashMap::new();
+        let mut cover_cache: HashMap<ReleaseId, Option<v::Cover>> = HashMap::new();
+        let mut rows = Vec::with_capacity(items.len());
         let mut by_album: Vec<v::WishlistGroup> = Vec::new();
         let mut by_artist: Vec<v::WishlistGroup> = Vec::new();
         let mut counts: Vec<(WishlistStatus, u32)> = Vec::new();
@@ -564,21 +674,16 @@ impl Worker {
         // Where the items searching again after an empty card are now.
         let mut seen: HashMap<WishlistId, (WishlistStatus, bool)> = HashMap::new();
         let recovering = !self.streaming.wish.unstuck.0.is_empty();
-        let mut covers = Vec::new();
-        for (item, copy) in &items {
+        let mut covers = Vec::with_capacity(items.len());
+        for (item, copy, album_can_save) in &items {
             let copy = *copy;
-            let track = item.track_id.and_then(|t| self.lib.get_track(t).ok().flatten());
-            let release_id = item.release_id.or(track.as_ref().and_then(|t| t.release_id));
-            let release = release_id.and_then(|r| {
-                releases
-                    .entry(r)
-                    .or_insert_with(|| self.lib.get_release(r).ok().flatten())
-                    .clone()
-            });
+            let album_can_save = *album_can_save;
+            let track_meta = item.track_id.and_then(|t| meta.tracks.get(&t));
+            let release_id = item.release_id.or(track_meta.and_then(|t| t.release_id));
+            let release = release_id.and_then(|r| meta.releases.get(&r).map(|info| (r, info)));
             let artist_id = release
-                .as_ref()
-                .and_then(|r| r.artist_credit.0.first().and_then(|p| p.artist_id))
-                .or_else(|| track.as_ref().and_then(|t| t.artist_credit.0.first().and_then(|p| p.artist_id)));
+                .and_then(|(_, (_, _, a))| *a)
+                .or_else(|| track_meta.and_then(|t| t.artist_id));
             let artist = item.artist.clone().unwrap_or_default();
             match counts.iter_mut().find(|(s, _)| *s == item.status) {
                 Some((_, n)) => *n += 1,
@@ -586,16 +691,16 @@ impl Worker {
             }
             let waiting = u32::from(item.status == WishlistStatus::Waiting);
             if item.status != WishlistStatus::Dismissed {
-                if let Some(r) = &release {
-                    match by_album.iter_mut().find(|g| g.release == Some(r.id)) {
+                if let Some((rid, (r_title, r_artist, _))) = release {
+                    match by_album.iter_mut().find(|g| g.release == Some(rid)) {
                         Some(g) => {
                             g.items.push(item.id);
                             g.waiting += waiting;
                         }
                         None => by_album.push(v::WishlistGroup {
-                            title: r.title.clone(),
-                            subtitle: r.artist_credit.display(),
-                            release: Some(r.id),
+                            title: r_title.clone(),
+                            subtitle: r_artist.clone(),
+                            release: Some(rid),
                             artist: artist_id,
                             items: vec![item.id],
                             waiting,
@@ -609,10 +714,10 @@ impl Worker {
                             g.waiting += waiting;
                         }
                         None => by_artist.push(v::WishlistGroup {
-                            title: artist_names
-                                .entry(a)
-                                .or_insert_with(|| self.lib.get_artist(a).ok().flatten().map(|a| a.name))
-                                .clone()
+                            title: meta
+                                .artists
+                                .get(&a)
+                                .cloned()
                                 .unwrap_or_else(|| artist.clone()),
                             subtitle: String::new(),
                             release: None,
@@ -645,7 +750,13 @@ impl Worker {
             }
             let missing = match (item.scope, item.status) {
                 (WishlistScope::Album, WishlistStatus::Done) => {
-                    let (have, all) = self.album_files(item);
+                    let (have, all) = if let Some(rid) = item.release_id.filter(|r| meta.releases.contains_key(r)) {
+                        *done_album_files
+                            .entry(rid)
+                            .or_insert_with(|| nikgob_import::release_files(&self.lib, rid).unwrap_or_default())
+                    } else {
+                        self.album_files(item)
+                    };
                     (all - have.min(all)) as u32
                 }
                 _ => 0,
@@ -655,7 +766,7 @@ impl Worker {
                 .filter(|_| item.status == WishlistStatus::NoTorrent)
                 .map(|at| {
                     let days = ((at - now).max(0) as u64).div_ceil(86_400_000);
-                    nikgob_core::i18n::status::fmt_search_again_days_in(self.locale(), days)
+                    nikgob_core::i18n::status::fmt_search_again_days_in(loc, days)
                 });
             let upgrade = self.upgrade_row_words(item, files_wait, next_try.as_deref(), can_search);
             rows.push(v::WishlistRow {
@@ -663,7 +774,7 @@ impl Worker {
                 title: item.title.clone().unwrap_or_default(),
                 artist,
                 album: (item.scope == WishlistScope::Track)
-                    .then(|| release.as_ref().map(|r| r.title.clone()))
+                    .then(|| release.map(|(_, (r_title, ..))| r_title.clone()))
                     .flatten(),
                 track: item.track_id,
                 release: release_id,
@@ -675,9 +786,15 @@ impl Worker {
                 next_try,
                 attempts: item.attempts,
                 can_save_from_youtube: youtube
-                    && item.track_id.is_some()
                     && item.origin != WishlistOrigin::Upgrade
-                    && !matches!(item.status, WishlistStatus::Done | WishlistStatus::Dismissed),
+                    && !matches!(item.status, WishlistStatus::Done | WishlistStatus::Dismissed)
+                    && match item.scope {
+                        WishlistScope::Track => {
+                            item.track_id.is_some()
+                                && !track_meta.is_some_and(|m| m.recording_has_file)
+                        }
+                        WishlistScope::Album => album_can_save,
+                    },
                 cover: None,
                 transfer: (item.status == WishlistStatus::Downloading)
                     .then(|| self.streaming.wish.transfers.get(&item.id).copied())
@@ -691,7 +808,7 @@ impl Worker {
             covers.push(release_id);
         }
         counts.sort_by_key(|(s, _)| status_rank(*s));
-        let view = v::WishlistView {
+        let mut view = v::WishlistView {
             loaded: true,
             items: rows,
             by_album,
@@ -699,9 +816,13 @@ impl Worker {
             counts,
             can_search,
         };
-        let mut view = view;
         for (row, release) in view.items.iter_mut().zip(covers) {
-            row.cover = release.and_then(|r| self.res.release_cover(r));
+            row.cover = release.and_then(|r| {
+                cover_cache
+                    .entry(r)
+                    .or_insert_with(|| self.res.release_cover(r))
+                    .clone()
+            });
         }
         self.publish(|s| {
             s.downloads.wishlist = view;

@@ -223,11 +223,15 @@ pub struct RuntimeOptions {
     /// library folder may be the one the app exports to, and its user data
     /// goes between devices another way.
     pub userdata_export: bool,
+    /// True when the host knows at startup that the device has no internet
+    /// connection, so `ViewState::network_offline` starts `true` before
+    /// `start_enrich()` and `start_streams()` run.
+    pub initial_network_offline: bool,
 }
 
 impl Default for RuntimeOptions {
     fn default() -> Self {
-        Self { background_compute: true, userdata_export: true }
+        Self { background_compute: true, userdata_export: true, initial_network_offline: false }
     }
 }
 
@@ -308,6 +312,7 @@ impl Runtime {
         let streams = config.streams.clone();
         let state = Arc::new(RwLock::new(ViewState {
             prefs: initial_prefs,
+            network_offline: options.initial_network_offline,
             home: nikgob_view::HomeView { loading: true, ..Default::default() },
             ..ViewState::default()
         }));

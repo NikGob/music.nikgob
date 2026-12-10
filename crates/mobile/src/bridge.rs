@@ -292,6 +292,8 @@ pub enum SystemEvent {
     ReducedMotion(bool),
     /// OS asked the app to release non-essential memory (onTrimMemory).
     LowMemory,
+    /// Deep link / custom protocol URI opened from the OS (`nikgob://…`).
+    OpenUrl(String),
 }
 
 /// UI-side events consumed once per frame by the mobile shell.
@@ -583,6 +585,11 @@ fn apply_player_event(
         SystemEvent::AppForeground(visible) => {
             out.push(Command::WindowState { visible, focused: visible });
         }
+        SystemEvent::OpenUrl(url) => {
+            if !url.trim().is_empty() {
+                out.push(Command::OpenUrl(url));
+            }
+        }
         SystemEvent::InsetsChanged(_)
         | SystemEvent::BackPressed
         | SystemEvent::ReducedMotion(_)
@@ -609,7 +616,7 @@ mod tests {
             duration: Some(Duration::from_secs(240)),
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked,
             cover: Some(Cover { path: PathBuf::from("/music/cover.jpg"), seed: None, ambient: None }),
             clip: false,
@@ -736,6 +743,7 @@ mod tests {
         bridge.attach_runtime(mock.clone());
         bridge.push(SystemEvent::ToggleLike);
         bridge.push(SystemEvent::SeekTo(Duration::from_secs(42)));
+        bridge.push(SystemEvent::OpenUrl("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fs%2FsAfDzH0d".into()));
 
         let sent = mock.sent.lock().unwrap().clone();
         assert_eq!(
@@ -744,6 +752,7 @@ mod tests {
                 Command::Next,
                 Command::Like(LikeTarget::Track(tid), true),
                 Command::Seek(Duration::from_secs(42)),
+                Command::OpenUrl("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fs%2FsAfDzH0d".into()),
             ]
         );
         assert!(wakes.load(Ordering::Relaxed) >= 3);

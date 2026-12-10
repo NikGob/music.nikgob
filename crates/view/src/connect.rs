@@ -321,7 +321,7 @@ impl ZoneTrack {
             duration: self.duration_ms.map(Duration::from_millis),
             quality: None,
             source: None,
-            has_local: false,
+            has_local: false, recording_local: false,
             liked: self.liked,
             cover: None,
             clip: false,
@@ -381,8 +381,27 @@ pub struct ZoneState {
 
 impl ZoneState {
     /// The zone of `st` at `now_ms` (unix ms of this device), the position
-    /// moved on to then.
+    /// moved on to then. While this window drives another device, `st.player`
+    /// mirrors that remote target, so this reports this device's own parked
+    /// zone (paused) instead of echoing remote playback.
     pub fn of(st: &ViewState, now_ms: i64) -> Self {
+        if st.target.is_some() {
+            let parked = st.parked.as_ref();
+            let current = parked.and_then(|z| z.current.as_ref());
+            let position_ms = parked
+                .filter(|_| current.is_some())
+                .map_or(0, |z| u64::try_from(z.position.as_millis()).unwrap_or(u64::MAX));
+            return Self {
+                status: if current.is_some() { ZoneStatus::Paused } else { ZoneStatus::Stopped },
+                position_ms,
+                server_time_ms: now_ms,
+                rate: 0.0,
+                speed: 1.0,
+                duration_ms: current.and_then(|t| t.duration).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                current: current.map(ZoneTrack::of),
+                ..Self::default()
+            };
+        }
         let p = &st.player;
         let q = &st.queue;
         let entry = |e: &crate::QueueEntry| ZoneEntry { entry: e.entry, track: ZoneTrack::of(&e.track) };
@@ -1052,5 +1071,45 @@ mod tests {
         }
         assert_eq!(RemoteCommand::SetVolume { volume: 3.0 }.command(), Command::SetVolume(2.0));
         assert_eq!(RemoteCommand::SetVolume { volume: f32::NAN }.command(), Command::SetVolume(0.0));
+    }
+
+    #[test]
+    fn zone_state_reports_parked_paused_when_driving_remote_target() {
+        let mut st = ViewState::default();
+        let remote_row = ZoneTrack { id: TrackId::new(), title: "Remote".into(), artist: "Other".into(), album: None, duration_ms: Some(200_000), liked: false }.row();
+        st.player.status = Status::Playing;
+        st.player.current = Some(remote_row.clone());
+        st.player.rate = 1.0;
+        st.player.volume = 0.7;
+        st.queue.current_entry = Some(9);
+        st.queue.next = vec![crate::QueueEntry { entry: 10, track: remote_row, why: None, guest: false }];
+        st.target = Some(RemoteTarget {
+            node_id: "pi".into(),
+            name: "Pi".into(),
+            kind: MeshKind::Pi,
+            link: RemoteLink::Live,
+            volume: 0.7,
+            muted: false,
+            how: RemoteHow::Attached,
+        });
+
+        let empty = ZoneState::of(&st, 2_000);
+        assert_eq!(empty.status, ZoneStatus::Stopped);
+        assert_eq!(empty.rate, 0.0);
+        assert_eq!(empty.position_ms, 0);
+        assert_eq!(empty.server_time_ms, 2_000);
+        assert!(empty.current.is_none());
+        assert!(empty.prev.is_empty() && empty.next.is_empty());
+
+        let own_row = ZoneTrack { id: TrackId::new(), title: "Own".into(), artist: "Me".into(), album: None, duration_ms: Some(180_000), liked: true }.row();
+        st.parked = Some(ParkedView { current: Some(own_row.clone()), position: Duration::from_secs(12) });
+        let parked = ZoneState::of(&st, 3_000);
+        assert_eq!(parked.status, ZoneStatus::Paused);
+        assert_eq!(parked.rate, 0.0);
+        assert_eq!(parked.position_ms, 12_000);
+        assert_eq!(parked.server_time_ms, 3_000);
+        assert_eq!(parked.duration_ms, Some(180_000));
+        assert_eq!(parked.current.as_ref().map(|c| (c.id, c.title.as_str())), Some((own_row.id, "Own")));
+        assert!(parked.prev.is_empty() && parked.next.is_empty());
     }
 }

@@ -704,7 +704,7 @@ fn wave_path(
         ui.painter().circle_filled(pos2(x0, cy), stroke.width * 0.5, stroke.color);
         return;
     }
-    let step = 2.0;
+    let step = 3.5;
     let n = ((x1 - x0) / step).ceil().max(1.0) as usize;
     let k = TAU / wavelength;
     let pts: Vec<Pos2> = (0..=n)
@@ -1053,6 +1053,9 @@ mod tests {
         for s in &out.shapes {
             match &s.shape {
                 Shape::Circle(c) if red(c.fill) => found.push((c.center.x - c.radius, c.center.x + c.radius)),
+                Shape::Rect(r) if r.rect.height() <= 30.0 && red(r.fill) => {
+                    found.push((r.rect.left(), r.rect.right()));
+                }
                 Shape::Path(p) => {
                     let (top, bottom) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| (lo.min(q.y), hi.max(q.y)));
                     if bottom - top > 30.0 {
@@ -1241,25 +1244,33 @@ mod tests {
             let mut wave_stroke_w = None;
             let mut bar_height = None;
             for s in &out.shapes {
-                if let Shape::Path(p) = &s.shape {
-                    if !p.closed && p.points.len() > 5 {
-                        let (lo, hi) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
-                            (lo.min(q.y), hi.max(q.y))
-                        });
-                        wave_extent = wave_extent.max(hi - lo);
-                        assert_eq!(p.stroke.color, egui::epaint::ColorMode::Solid(tokens.active));
-                        wave_stroke_w = Some(p.stroke.width);
-                    } else if p.closed && p.fill == tokens.active && !p.points.is_empty() {
-                        let (x0, x1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
-                            (lo.min(q.x), hi.max(q.x))
-                        });
-                        let (y0, y1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
-                            (lo.min(q.y), hi.max(q.y))
-                        });
-                        if x0 <= rect.left() + 2.0 && x1 > rect.left() + 50.0 {
-                            bar_height = Some(y1 - y0);
+                match &s.shape {
+                    Shape::Path(p) => {
+                        if !p.closed && p.points.len() > 5 {
+                            let (lo, hi) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
+                                (lo.min(q.y), hi.max(q.y))
+                            });
+                            wave_extent = wave_extent.max(hi - lo);
+                            assert_eq!(p.stroke.color, egui::epaint::ColorMode::Solid(tokens.active));
+                            wave_stroke_w = Some(p.stroke.width);
+                        } else if p.closed && p.fill == tokens.active && !p.points.is_empty() {
+                            let (x0, x1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
+                                (lo.min(q.x), hi.max(q.x))
+                            });
+                            let (y0, y1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
+                                (lo.min(q.y), hi.max(q.y))
+                            });
+                            if x0 <= rect.left() + 2.0 && x1 > rect.left() + 50.0 {
+                                bar_height = Some(y1 - y0);
+                            }
                         }
                     }
+                    Shape::Rect(r) if r.fill == tokens.active => {
+                        if r.rect.left() <= rect.left() + 2.0 && r.rect.right() > rect.left() + 50.0 {
+                            bar_height = Some(r.rect.height());
+                        }
+                    }
+                    _ => {}
                 }
             }
             (wave_extent, wave_stroke_w, bar_height)

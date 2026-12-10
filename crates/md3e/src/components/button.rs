@@ -210,6 +210,31 @@ pub(crate) struct Visual<'a> {
     pub colors: Option<Colors>,
 }
 
+/// The shortest a press is shown (seconds): a quick mouse click is down for
+/// a frame or two, too short for the press shape to get anywhere, and the
+/// spring's start and turn back read as a twitch.
+const MIN_PRESS_S: f64 = 0.11;
+
+/// Whether the button `id` shows as pressed: while it is held, and for at
+/// least [`MIN_PRESS_S`] after the press began.
+pub(crate) fn press_shown(ctx: &egui::Context, id: egui::Id, down: bool) -> bool {
+    let key = id.with("press-hold");
+    let now = anim::now(ctx);
+    let (start, last) = ctx.data(|d| d.get_temp::<(f64, f64)>(key)).unwrap_or((f64::NEG_INFINITY, f64::NEG_INFINITY));
+    if down {
+        // A press that is not the one still held starts anew.
+        let start = if now - last > 0.1 { now } else { start };
+        ctx.data_mut(|d| d.insert_temp(key, (start, now)));
+        return true;
+    }
+    let left = start + MIN_PRESS_S - now;
+    if left > 0.0 {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(left));
+        return true;
+    }
+    false
+}
+
 /// Paints the container, state layer and focus ring; returns the content colour.
 pub(crate) fn paint_container(ui: &Ui, v: &Visual<'_>) -> Color32 {
     let theme = Theme::get(ui.ctx());
@@ -217,7 +242,7 @@ pub(crate) fn paint_container(ui: &Ui, v: &Visual<'_>) -> Color32 {
     let s = &theme.scheme;
     let ctx = ui.ctx();
     let r = v.response;
-    let pressed = v.enabled && r.is_pointer_button_down_on();
+    let pressed = v.enabled && press_shown(ctx, v.id, r.is_pointer_button_down_on());
     let hovered = v.enabled && !crate::suppress_hover(ctx) && r.hovered();
     let focused = v.enabled && r.has_focus() && ctx.memory(|m| m.focused() == Some(r.id));
 

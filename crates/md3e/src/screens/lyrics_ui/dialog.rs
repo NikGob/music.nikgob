@@ -3,9 +3,8 @@
 //! default spatial spring, the content fades in once it has room). Inside:
 //! the sources as a choice, the shown text in full following the song,
 //! under it how the text is seen and the timing to make (or its
-//! progress), and at the foot where the text is kept with «Сохранить
-//! текст». The lyrics editor opens in the same kind of window
-//! ([`window`]).
+//! progress), and at the foot any failure or reason timing cannot be made.
+//! The lyrics editor opens in the same kind of window ([`window`]).
 
 use egui::{Align, Context, Id, Layout, Rect, Ui, UiBuilder, Vec2, pos2, vec2};
 use nikgob_view::{Command, LyricsAvail, ViewState};
@@ -108,7 +107,7 @@ fn body(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) {
     let mut left = ui.new_child(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)).id_salt("lyrics-dialog-head-left"));
     left.label(TypeRole::TitleLarge.style().rich(nikgob_core::i18n::lyrics().title, s.on_surface));
     ui.add_space(HEAD_GAP);
-    // The card: the sources, the text, its timing and keeping it.
+    // The card: the sources, the text and its timing.
     let card = Rect::from_min_max(ui.cursor().min, pos2(inner.right(), inner.bottom().max(ui.cursor().min.y)));
     paint::container(ui.painter(), card, Radii::all(CARD_RADIUS), s.surface_container_highest, egui::Stroke::NONE);
     let room = card.shrink(CARD_PAD);
@@ -143,7 +142,7 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
         ui.add_space(16.0);
     }
     // The text, then the timing (how it is seen and made, or its
-    // progress), then where it is kept and the way out.
+    // progress), then any failure or reason timing cannot be made.
     let busy = super::busy(state);
     let choice = !super::shows(state).is_empty();
     let actions = if busy.is_some() { Vec::new() } else { super::actions(state) };
@@ -164,10 +163,9 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
         _ => 1,
     };
     let rows = usize::from(choice) + make_rows;
-    let save = l.savable && busy.is_none();
     let reason = super::failed(state).filter(|_| busy.is_none()).map(|e| (e, true)).or_else(|| super::no_craft(state).map(|w| (w, false)));
-    // The foot only for keeping the text or a reason (the head closes it).
-    let foot = save || reason.is_some();
+    // The foot only for a failure or a reason timing cannot be made.
+    let foot = reason.is_some();
     let foot_h = if foot { 40.0 } else { 0.0 };
     // Room for the progress (48) with one row; rows of buttons 12 apart.
     let timing_h = if rows <= 1 { 56.0 } else { rows as f32 * ROW + (rows - 1) as f32 * 12.0 };
@@ -177,9 +175,6 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
     let below = if timing { 16.0 + timing_h + air + foot_h } else if foot { 16.0 + foot_h } else { 0.0 };
     let text_h = (inner.bottom() - ui.cursor().top() - below).max(120.0);
     super::text_card(ui, vec2(inner.width(), text_h), state, out);
-    // Keeping the text leads for timing the player made, or when there is
-    // nothing else to do; else making timing does.
-    let save_lead = save && (super::save_first(l) || actions.is_empty());
     if timing {
         ui.add_space(16.0);
         let top = ui.cursor().top();
@@ -207,26 +202,25 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
             };
             if beside {
                 // One row: the choice on the left, making timing at the
-                // right end, over the footer's buttons.
+                // right end.
                 let mut make = Vec::new();
                 ui.allocate_ui_with_layout(vec2(inner.width(), ROW), Layout::left_to_right(Align::Center), |ui| {
                     ui.allocate_ui_with_layout(vec2(choice_w, ROW), Layout::left_to_right(Align::Center), &mut show);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        super::make_row(ui, state, "lyrics-dialog", !save_lead, false, &mut make);
+                        super::make_row(ui, state, "lyrics-dialog", false, &mut make);
                     });
                 });
                 out.append(&mut make);
             } else if choice {
                 show(ui);
             }
-            // The timing to make under it: the finest is the primary action
-            // unless there is timing to keep; its deep variant is in the
-            // split button's menu.
+            // The timing to make under it: the finest is the primary action;
+            // its deep variant is in the split button's menu.
             if !actions.is_empty() && !beside {
                 if choice {
                     ui.add_space(12.0);
                 }
-                super::make_row(ui, state, "lyrics-dialog", !save_lead, make_rows > 1, out);
+                super::make_row(ui, state, "lyrics-dialog", make_rows > 1, out);
             }
         }
         // The same height however it is filled.
@@ -238,20 +232,10 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
     } else if foot {
         ui.add_space(16.0);
     }
-    if !foot {
+    let Some((why, error)) = reason else {
         return;
-    }
+    };
     ui.allocate_ui_with_layout(vec2(inner.width(), foot_h), Layout::left_to_right(Align::Center), |ui| {
-        if let Some((why, error)) = reason {
-            ui.label(TypeRole::BodyMedium.style().rich(why, if error { s.error } else { s.on_surface_variant }));
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            // Keeping the text: any text not on the computer yet.
-            let style = if save_lead { Style::Filled } else { Style::Tonal };
-            if save && ui.add(Button::new(super::save_label(state)).style(style).size(Size::S).id_salt("lyrics-dialog-save")).clicked() {
-                super::save(state, out);
-            }
-        });
+        ui.label(TypeRole::BodyMedium.style().rich(why, if error { s.error } else { s.on_surface_variant }));
     });
 }

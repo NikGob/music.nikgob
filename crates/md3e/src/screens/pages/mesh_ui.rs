@@ -43,10 +43,52 @@ pub(crate) struct MeshUi {
     favorites: Option<Favorites>,
     /// The forget asked about whose answer went (until the view drops it).
     answered: Option<String>,
+    /// The device id whose forget-confirmation dialog is currently shown.
+    forget_open: Option<String>,
     /// «Гость» clicked: (device, scope, when), until the view has it.
     scope_sent: Vec<(String, MeshScope, f64)>,
     /// «Карта сети».
     pub(crate) map: super::network::MapState,
+}
+
+impl MeshUi {
+    /// True while any mesh dialog, pairing sheet, or device passport is open.
+    pub(crate) fn has_overlay(&self) -> bool {
+        self.forget_open.is_some()
+            || self.rename.is_some()
+            || self.favorites.is_some()
+            || self.pair.open
+            || super::add_device::is_open(&self.add)
+            || self.map.is_open()
+    }
+
+    /// Closes the topmost open mesh dialog/window/passport. True when one closed.
+    pub(crate) fn close_overlay(&mut self, out: &mut Vec<Command>) -> bool {
+        if let Some(node_id) = self.forget_open.take() {
+            out.push(Command::MeshForgetAnswer {
+                node_id: node_id.clone(),
+                forget: false,
+            });
+            self.answered = Some(node_id);
+            return true;
+        }
+        if self.rename.take().is_some() {
+            return true;
+        }
+        if self.favorites.take().is_some() {
+            return true;
+        }
+        if super::add_device::close_pair_window(&mut self.pair, out) {
+            return true;
+        }
+        if super::add_device::close(&mut self.add, out) {
+            return true;
+        }
+        if self.map.close() {
+            return true;
+        }
+        false
+    }
 }
 
 /// «Переименовать»: of this device (`None`) or of a paired one.
@@ -601,11 +643,14 @@ fn check_row(ui: &mut Ui, salt: impl egui::AsId + Copy, name: &str, on: &mut boo
 fn forget_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) {
     let Some(d) = state.mesh.forget_ask.as_ref() else {
         mem.answered = None;
+        mem.forget_open = None;
         return;
     };
     if mem.answered.as_deref() == Some(d.node_id.as_str()) {
+        mem.forget_open = None;
         return;
     }
+    mem.forget_open = Some(d.node_id.clone());
     let ctx = ui.ctx().clone();
     let mut open = true;
     let r = Dialog::new("mesh-forget-dialog", nikgob_core::i18n::mesh::fmt_forget_in(nikgob_core::i18n::locale(), &d.name))
@@ -625,6 +670,7 @@ fn forget_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec
     if let Some(forget) = answer {
         out.push(Command::MeshForgetAnswer { node_id: d.node_id.clone(), forget });
         mem.answered = Some(d.node_id.clone());
+        mem.forget_open = None;
     }
 }
 

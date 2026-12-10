@@ -176,9 +176,20 @@ fn holder_assign(sh: &Shared) -> Option<Vec<Assigned>> {
 /// plans from them), this device's own too.
 async fn count_copies_once(sh: &Arc<Shared>, lib: &Library) -> Result<(), String> {
     let me = sh.key.public().to_string();
-    let owners: Vec<String> = {
+    let (owners, self_reported): (Vec<String>, HashSet<String>) = {
         let s = sh.state.lock();
-        s.ring.as_ref().map(|r| r.others().filter(|c| c.scope == MeshScope::Owner).map(|c| c.node.clone()).collect()).unwrap_or_default()
+        let owners = s
+            .ring
+            .as_ref()
+            .map(|r| r.others().filter(|c| c.scope == MeshScope::Owner).map(|c| c.node.clone()).collect())
+            .unwrap_or_default();
+        let self_reported = s
+            .peers
+            .iter()
+            .filter(|(_, p)| p.presence.as_ref().is_some_and(|pr| pr.copy.is_some()))
+            .map(|(id, _)| id.to_string())
+            .collect();
+        (owners, self_reported)
     };
     let peers: Vec<String> = std::iter::once(me).chain(owner_peers(sh)).collect();
     let Some(assign) = holder_assign(sh) else {
@@ -186,7 +197,11 @@ async fn count_copies_once(sh: &Arc<Shared>, lib: &Library) -> Result<(), String
         return Ok(());
     };
     let mut copies: HashMap<String, MeshCopy> = HashMap::new();
-    for a in assign.iter().filter(|a| owners.contains(&a.node)) {
+    for a in assign.iter().filter(|a| {
+        owners.contains(&a.node)
+            && !self_reported.contains(&a.node)
+            && matches!(a.profile, MeshProfile::Full | MeshProfile::Library)
+    }) {
         let from: Vec<String> = peers.iter().filter(|p| **p != a.node).cloned().collect();
         let (l, node, profile) = (lib.clone(), a.node.clone(), a.profile);
         if let Some(c) = blocking(move || copy_stats(&l, &node, profile, &from)).await? {

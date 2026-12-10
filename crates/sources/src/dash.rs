@@ -411,16 +411,25 @@ fn transient_segment(e: &SourceError) -> bool {
     }
 }
 
-async fn fetch_segment(http: &reqwest::Client, url: &str, retries_left: &mut u32) -> Result<Vec<u8>, SourceError> {
-    match read_bytes(http, url, None).await {
+async fn fetch_segment_with_token(
+    http: &reqwest::Client,
+    url: &str,
+    token: Option<&str>,
+    retries_left: &mut u32,
+) -> Result<Vec<u8>, SourceError> {
+    match read_bytes(http, url, token).await {
         Ok(b) => Ok(b),
         Err(e) if *retries_left > 0 && transient_segment(&e) => {
             *retries_left -= 1;
             tokio::time::sleep(SEGMENT_RETRY_WAIT).await;
-            read_bytes(http, url, None).await
+            read_bytes(http, url, token).await
         }
         Err(e) => Err(e),
     }
+}
+
+async fn fetch_segment(http: &reqwest::Client, url: &str, retries_left: &mut u32) -> Result<Vec<u8>, SourceError> {
+    fetch_segment_with_token(http, url, None, retries_left).await
 }
 
 /// The `.flac` of `plan` into `dest`, through a `.part` file renamed when
@@ -445,6 +454,55 @@ pub async fn write_flac(http: &reqwest::Client, plan: &Plan, dest: &Path, progre
             file.write_all(payload).await.map_err(io)?;
             done += payload.len() as u64;
             progress(done, plan.total);
+        }
+        file.flush().await.map_err(io)?;
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if let Err(e) = result {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Err(e);
+    }
+    tokio::fs::rename(&part, dest).await.map_err(io)?;
+    Ok(dest.to_owned())
+}
+
+/// Remuxes an explicit list of `(url, optional bearer token)` DASH segments
+/// (segment 0 = `ftyp`+`moov`/`dfLa` init segment, remaining = `mdat` FLAC
+/// frame segments) into a plain `.flac` at `dest`.
+pub async fn write_flac_segments(
+    http: &reqwest::Client,
+    segments: &[(String, Option<String>)],
+    total: Option<u64>,
+    dest: &Path,
+    progress: &Progress,
+) -> Result<PathBuf, SourceError> {
+    let Some(((init_url, init_tok), media)) = segments.split_first() else {
+        return Err(SourceError::Parse("no DASH segments to fetch".into()));
+    };
+    if media.is_empty() {
+        return Err(SourceError::Parse("DASH segment list has no media segments".into()));
+    }
+    let io = |e: std::io::Error| SourceError::Io(e.to_string());
+    let mut retries = MAX_SEGMENT_RETRIES;
+    let init = fetch_segment_with_token(http, init_url, init_tok.as_deref(), &mut retries).await?;
+    let header = flac_header(&init)?;
+    if let Some(dir) = dest.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(io)?;
+    }
+    let part = dest.with_extension("flac.part");
+    let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let mut done = header.len() as u64;
+    let result: Result<(), SourceError> = async {
+        file.write_all(&header).await.map_err(io)?;
+        progress(done, total);
+        for (url, tok) in media {
+            let segment = fetch_segment_with_token(http, url, tok.as_deref(), &mut retries).await?;
+            let payload = frames(&segment)?;
+            file.write_all(payload).await.map_err(io)?;
+            done += payload.len() as u64;
+            progress(done, total);
         }
         file.flush().await.map_err(io)?;
         Ok(())

@@ -5,7 +5,7 @@ use super::*;
 /// downloaded, and «Хочу скачать» asks for the track again (a real file
 /// replaces the copy by itself).
 pub(super) fn has_real_file(row: &nikgob_library::TrackRow) -> bool {
-    row.has_local && !row.is_temporary()
+    row.is_downloaded() && !row.is_temporary()
 }
 
 impl Worker {
@@ -38,11 +38,13 @@ impl Worker {
     /// it was not yet): a track item of it needs no download. An album
     /// item still completes its album.
     fn have_recording(&self, track: TrackId) -> bool {
-        let linked = crate::same_audio::link_by_ids(&self.lib, Some(track));
+        let linked = crate::same_audio::link_by_ids(&self.lib, Some(track))
+            + self.lib.link_recording_by_meta(track).unwrap_or(0);
         if linked > 0 {
             log::info!("wishlist: {track} is the same recording as a song on another album");
         }
         self.lib.recording_has_file(track).unwrap_or(false)
+            || self.lib.has_matching_local_recording(track).unwrap_or(false)
     }
 
     /// An open item of the same song as `item` under another track (a
@@ -210,7 +212,9 @@ impl Worker {
     /// A new like of an album: one album item, when some of it has no file
     /// (and likes download). True when an item was made.
     pub(crate) fn wish_for_album(&mut self, release: ReleaseId, tracks: &[TrackId], origin: WishlistOrigin) -> bool {
-        if !self.state.read().prefs.like_downloads || !tracks.iter().any(|&t| self.stream_only(t)) {
+        if !self.state.read().prefs.like_downloads
+            || !tracks.iter().any(|&t| self.stream_only(t) && !self.have_recording(t))
+        {
             return false;
         }
         let open = |i: &WishlistItem| !matches!(i.status, WishlistStatus::Done | WishlistStatus::Failed);
@@ -226,6 +230,7 @@ impl Worker {
             WishlistStatus::New
         };
         self.put_item(&item);
+        let _ = self.lib.link_recordings_for_release(release);
         true
     }
 
@@ -240,6 +245,7 @@ impl Worker {
             | WishlistStatus::Dismissed => {
                 self.streaming.wish.later.remove(&item.id);
                 self.streaming.wish.retry_only.remove(&item.id);
+                self.streaming.wish.asked.remove(&item.id);
                 self.streaming.wish.tries.forget(item.id);
                 self.save_backoff();
                 self.set_item(item.id, |i| {
@@ -255,6 +261,7 @@ impl Worker {
             {
                 self.streaming.wish.later.remove(&item.id);
                 self.streaming.wish.retry_only.remove(&item.id);
+                self.streaming.wish.asked.remove(&item.id);
                 self.streaming.wish.tries.forget(item.id);
                 self.save_backoff();
                 self.set_item(item.id, |i| {
@@ -290,14 +297,16 @@ impl Worker {
                     )
             })
         {
-            if album_item.status == WishlistStatus::New
+            let backed_off = album_item.status == WishlistStatus::New
                 && (album_item.next_try_at.is_some()
                     || self.streaming.wish.later.contains_key(&album_item.id)
-                    || self.streaming.wish.retry_only.contains_key(&album_item.id))
-            {
-                return self.start_again(&album_item);
+                    || self.streaming.wish.retry_only.contains_key(&album_item.id));
+            // Only suppress a manual per-track download while the album wish is
+            // actively in flight; if the album wish is sitting on a retry timer,
+            // allow creating a dedicated track wish instead of trapping the user.
+            if !backed_off {
+                return Wished::Already;
             }
-            return Wished::Already;
         }
         let Some(mut item) = self.item_for(Some(track), release) else { return Wished::Nothing };
         item.scope = WishlistScope::Track;
@@ -310,12 +319,76 @@ impl Worker {
         Wished::Started
     }
 
+    /// Automatic fallback when an album wish finds no full-album offer (or a
+    /// partial album leaves tracks missing): enqueues individual track wishes
+    /// for missing tracks so track-only or track-level sources can complete the
+    /// release. Returns true if at least one track wish was queued.
+    pub(super) fn album_fallback_to_tracks(
+        &mut self,
+        album_wish: WishlistId,
+        release: ReleaseId,
+        origin: WishlistOrigin,
+    ) -> bool {
+        const MAX_SPLIT_TRACKS: usize = 40;
+        if origin == WishlistOrigin::Upgrade
+            || self.streaming.wish.split_albums.contains(&album_wish)
+            || !self.can_download()
+        {
+            return false;
+        }
+        let missing: Vec<TrackId> = self
+            .lib
+            .tracks_of_release_all(release)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|t| !has_real_file(t) && !self.have_recording(t.id))
+            .map(|t| t.id)
+            .collect();
+        if missing.is_empty() || missing.len() > MAX_SPLIT_TRACKS {
+            return false;
+        }
+        self.streaming.wish.split_albums.insert(album_wish);
+        let mut created = 0usize;
+        for track in missing {
+            let has_open = self
+                .lib
+                .wishlist_for_track(track)
+                .unwrap_or_default()
+                .iter()
+                .any(|i| i.scope == WishlistScope::Track && !matches!(i.status, WishlistStatus::Done | WishlistStatus::Dismissed));
+            if has_open {
+                continue;
+            }
+            let Some(mut item) = self.item_for(Some(track), Some(release)) else { continue };
+            item.scope = WishlistScope::Track;
+            item.origin = origin;
+            item.status = WishlistStatus::New;
+            if self.open_twin(&item).is_some() {
+                continue;
+            }
+            self.put_item(&item);
+            created += 1;
+        }
+        if created > 0 {
+            log::info!("wishlist: album {album_wish} fell back to {created} track wishes");
+            self.publish_wishlist();
+            self.wish_tick();
+            true
+        } else {
+            false
+        }
+    }
+
     /// The missing files of `release` to «Хочу скачать» now: one album
     /// item (started at once).
     pub(super) fn wish_release_now(&mut self, release: ReleaseId) -> Wished {
         let p = self.lib.release_progress(release).ok().flatten();
         let tracks = self.lib.tracks_of_release_all(release).unwrap_or_default();
-        let missing = p.is_none_or(|p| p.local < p.total) || tracks.iter().any(|t| !has_real_file(t));
+        let covered = tracks
+            .iter()
+            .filter(|t| has_real_file(t) || self.have_recording(t.id))
+            .count() as u32;
+        let missing = p.is_none_or(|p| covered < p.total) || (covered as usize) < tracks.len();
         if !missing {
             return Wished::Nothing;
         }
@@ -331,6 +404,7 @@ impl Worker {
         item.origin = WishlistOrigin::Manual;
         item.status = WishlistStatus::New;
         self.put_item(&item);
+        let _ = self.lib.link_recordings_for_release(release);
         Wished::Started
     }
 
@@ -459,6 +533,7 @@ impl Worker {
     /// The like went away: items it made that did not start yet go too
     /// («Скачать» without a like stays: it was asked for on its own).
     pub(crate) fn wish_drop_unstarted(&mut self, track: TrackId) {
+        let mut dropped = false;
         for i in self.lib.wishlist_for_track(track).unwrap_or_default() {
             if !matches!(i.origin, WishlistOrigin::Manual | WishlistOrigin::Upgrade)
                 && matches!(
@@ -467,21 +542,41 @@ impl Worker {
                 )
             {
                 let _ = self.lib.delete_wishlist_item(i.id);
-                self.streaming.wish.cands.remove(&i.id);
+                let w = &mut self.streaming.wish;
+                w.cands.remove(&i.id);
+                w.later.remove(&i.id);
+                w.retry_only.remove(&i.id);
+                w.asked.remove(&i.id);
+                w.tries.forget(i.id);
+                dropped = true;
             }
+        }
+        if dropped {
+            self.save_backoff();
         }
     }
 
     /// The album's like went away: its album item goes too, unless it was
     /// asked for with «Скачать».
     pub(crate) fn wish_drop_album(&mut self, release: ReleaseId) {
+        let mut dropped = false;
         for i in self.lib.wishlist_for_release(release).unwrap_or_default() {
             if i.scope == WishlistScope::Album
                 && !matches!(i.origin, WishlistOrigin::Manual | WishlistOrigin::Upgrade)
                 && matches!(i.status, WishlistStatus::New | WishlistStatus::Waiting | WishlistStatus::NoTorrent | WishlistStatus::Confirm)
             {
                 let _ = self.lib.delete_wishlist_item(i.id);
+                let w = &mut self.streaming.wish;
+                w.cands.remove(&i.id);
+                w.later.remove(&i.id);
+                w.retry_only.remove(&i.id);
+                w.asked.remove(&i.id);
+                w.tries.forget(i.id);
+                dropped = true;
             }
+        }
+        if dropped {
+            self.save_backoff();
         }
     }
 
@@ -491,21 +586,31 @@ impl Worker {
     /// [`Self::wish_settle_albums`] once the tracks are gone.
     pub(crate) fn wish_drop_deleted(&mut self, tracks: &[TrackId]) -> Vec<ReleaseId> {
         let mut albums: Vec<ReleaseId> = Vec::new();
+        let mut dropped = false;
         for &t in tracks {
             for i in self.lib.wishlist_for_track(t).unwrap_or_default() {
                 if i.scope == WishlistScope::Track && !matches!(i.status, WishlistStatus::Done | WishlistStatus::Dismissed) {
-                    self.streaming.wish.cands.remove(&i.id);
+                    let w = &mut self.streaming.wish;
+                    w.cands.remove(&i.id);
+                    w.later.remove(&i.id);
+                    w.retry_only.remove(&i.id);
+                    w.asked.remove(&i.id);
+                    w.tries.forget(i.id);
                     self.wish_line_drop(i.id);
                     self.set_item(i.id, |i| {
                         i.status = WishlistStatus::Dismissed;
                         i.next_try_at = None;
                     });
+                    dropped = true;
                 }
             }
             let release = self.lib.get_track(t).ok().flatten().and_then(|t| t.release_id);
             if let Some(r) = release.filter(|r| !albums.contains(r)) {
                 albums.push(r);
             }
+        }
+        if dropped {
+            self.save_backoff();
         }
         albums
     }
@@ -538,8 +643,14 @@ impl Worker {
                 if status == i.status && (status != WishlistStatus::Done || i.note.as_deref() == Some(nikgob_core::i18n::status::NOTE_DONE)) {
                     continue;
                 }
-                self.streaming.wish.cands.remove(&i.id);
-                self.streaming.wish.later.remove(&i.id);
+                {
+                    let w = &mut self.streaming.wish;
+                    w.cands.remove(&i.id);
+                    w.later.remove(&i.id);
+                    w.retry_only.remove(&i.id);
+                    w.asked.remove(&i.id);
+                    w.tries.forget(i.id);
+                }
                 self.wish_line_drop(i.id);
                 self.set_item(i.id, |i| {
                     i.status = status;
@@ -552,6 +663,7 @@ impl Worker {
             }
         }
         if changed {
+            self.save_backoff();
             self.publish_wishlist();
         }
     }

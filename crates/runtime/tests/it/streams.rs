@@ -663,13 +663,15 @@ fn gapless_the_next_track_is_handed_over_with_its_spotify_copy_once_known() {
     play_both(&rig, [first, next]);
     let playing = rig.asked(0);
     assert_eq!(playing.source, stream(Service::Spotify, "sp-discovery-1"));
+    let tx = rig.rt.playback_sender();
+    tx.send(PlaybackEvent::Started { id: playing.id }).unwrap();
+    wait_for("playing", || rig.status() == Status::Playing);
+    rig.rt.send(Command::Seek(Duration::from_secs(20)));
     wait_for("the next one handed over", || {
         rig.nexts.lock().unwrap().iter().flatten().any(|n| n.source == stream(Service::Spotify, "sp-homogenic-3"))
     });
     assert!(!handed_youtube(&rig), "never its YouTube copy first: {:?}", rig.nexts.lock().unwrap());
     let handed = rig.nexts.lock().unwrap().iter().flatten().last().cloned().unwrap();
-    let tx = rig.rt.playback_sender();
-    tx.send(PlaybackEvent::Started { id: playing.id }).unwrap();
     tx.send(PlaybackEvent::TrackChanged { from: Some(playing.id), to: handed.id }).unwrap();
     wait_for("the next one plays", || rig.rt.state().player.current.as_ref().is_some_and(|t| t.id == next));
     wait_for("its start", || {
@@ -708,6 +710,10 @@ fn a_late_spotify_answer_leaves_the_next_track_its_youtube_copy_for_a_gapless_jo
     let t = Instant::now();
     play_both(&rig, [first, next]);
     let playing = rig.asked(0);
+    let tx = rig.rt.playback_sender();
+    tx.send(PlaybackEvent::Started { id: playing.id }).unwrap();
+    wait_for("playing", || rig.status() == Status::Playing);
+    rig.rt.send(Command::Seek(Duration::from_secs(20)));
     wait_for("the YouTube copy handed over", || handed_youtube(&rig));
     assert!(t.elapsed() < Duration::from_millis(1100), "before Spotify answered: {:?}", t.elapsed());
     wait_for("the Spotify copy", || has_spotify_copy(&lib, next));
@@ -716,8 +722,6 @@ fn a_late_spotify_answer_leaves_the_next_track_its_youtube_copy_for_a_gapless_jo
     assert!(!handed_spotify(&rig), "the handed request is never swapped: {:?}", rig.nexts.lock().unwrap());
     let last = rig.nexts.lock().unwrap().last().cloned().flatten();
     assert!(last.is_some_and(|n| n.source == stream(Service::Youtube, "yt-homogenic-3")), "never taken back");
-    let tx = rig.rt.playback_sender();
-    tx.send(PlaybackEvent::Started { id: playing.id }).unwrap();
     let handed = rig.nexts.lock().unwrap().iter().flatten().last().cloned().unwrap();
     tx.send(PlaybackEvent::TrackChanged { from: Some(playing.id), to: handed.id }).unwrap();
     assert_eq!(started_from(&lib, next), Some(SourceKind::Youtube), "what the engine plays");
@@ -764,6 +768,10 @@ fn a_file_that_comes_after_the_handover_leaves_the_engine_what_it_was_handed() {
     let rig = Rig::start_with(lib.clone(), streams, schedule);
     play_both(&rig, [first, next]);
     let playing = rig.asked(0);
+    let tx = rig.rt.playback_sender();
+    tx.send(PlaybackEvent::Started { id: playing.id }).unwrap();
+    wait_for("playing", || rig.status() == Status::Playing);
+    rig.rt.send(Command::Seek(Duration::from_secs(20)));
     wait_for("the YouTube copy handed over", || handed_youtube(&rig));
     let handed_at = rig.nexts.lock().unwrap().len();
     lib.add_source(&Source::new(next, SourceKind::LocalFile, "Music/homogenic-3.opus", Codec::Opus)).unwrap();
@@ -774,8 +782,6 @@ fn a_file_that_comes_after_the_handover_leaves_the_engine_what_it_was_handed() {
         after.iter().all(|n| n.as_ref().is_some_and(|n| n.source == stream(Service::Youtube, "yt-homogenic-3"))),
         "neither withdrawn nor swapped for the file: {after:?}"
     );
-    let tx = rig.rt.playback_sender();
-    tx.send(PlaybackEvent::Started { id: playing.id }).unwrap();
     let handed = rig.nexts.lock().unwrap().iter().flatten().last().cloned().unwrap();
     tx.send(PlaybackEvent::TrackChanged { from: Some(playing.id), to: handed.id }).unwrap();
     assert_eq!(started_from(&lib, next), Some(SourceKind::Youtube), "what the engine plays");
@@ -835,6 +841,28 @@ fn a_seek_near_the_end_hands_the_next_track_over_at_once() {
     wait_for("the YouTube copy handed over", || handed_youtube(&rig));
     assert!(t.elapsed() < Duration::from_millis(1500), "right after the seek: {:?}", t.elapsed());
     assert!(!handed_spotify(&rig));
+}
+
+#[test]
+fn remote_next_track_is_deferred_while_buffering_and_early_then_handed_over() {
+    let lib = Library::open_in_memory().unwrap();
+    let yt = Arc::new(FakeService::youtube());
+    let mut a = find(&yt, "yt-gruppa-1");
+    a.duration_ms = Some(200_000);
+    let first = lib.upsert_stream_track(&a).unwrap();
+    let next = youtube_only(&lib);
+    let streams: Vec<Arc<dyn StreamService>> = vec![yt as Arc<dyn StreamService>];
+    let rig = Rig::start(lib, streams);
+    play_both(&rig, [first, next]);
+    let playing = rig.asked(0);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!handed_youtube(&rig), "deferred while Track #1 is still buffering");
+    rig.rt.playback_sender().send(PlaybackEvent::Started { id: playing.id }).unwrap();
+    wait_for("playing", || rig.status() == Status::Playing);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(!handed_youtube(&rig), "deferred while Track #1 is still in its first seconds");
+    rig.rt.send(Command::Seek(Duration::from_secs(20)));
+    wait_for("the YouTube copy handed over", || handed_youtube(&rig));
 }
 
 #[test]

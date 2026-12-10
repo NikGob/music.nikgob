@@ -432,6 +432,8 @@ pub struct PageState {
     files_sel: std::collections::BTreeSet<usize>,
     /// The picker already answered; waiting for the runtime to close it.
     files_done: bool,
+    /// True while the torrent files dialog is visible on screen.
+    files_open: bool,
     /// Interactive export import preview selections keyed by `(path, playlist count)`.
     export_key: Option<(std::path::PathBuf, usize, usize, usize, usize)>,
     export_history: bool,
@@ -440,6 +442,8 @@ pub struct PageState {
     export_wishlist: bool,
     export_playlists: std::collections::BTreeSet<usize>,
     export_done: bool,
+    /// True while the export import preview dialog is visible on screen.
+    export_open: bool,
     indexer_url: String,
     indexer_key: String,
     /// «Soulseek» on «Загрузки»: what is typed (the password and the
@@ -534,6 +538,17 @@ pub(crate) fn mesh_overlays_elsewhere(ui: &mut Ui, state: &ViewState, pages: &mu
 /// The library as a list (true) or a grid.
 pub(crate) fn set_library_list(ctx: &Context, list: bool) {
     library::set_list_view(ctx, list);
+}
+
+/// True when YouTube Music is enabled and usable for saving audio.
+pub(crate) fn youtube_available(state: &ViewState) -> bool {
+    state.account(nikgob_view::Service::Youtube).is_some_and(|a| a.usable)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAct {
+    Track(TrackAct),
+    SaveYoutube,
 }
 
 impl PageState {
@@ -740,13 +755,27 @@ impl PageState {
         state: &ViewState,
         wish: &widgets::WishIndex,
         here: &Here,
-    ) -> (Menu, Vec<TrackAct>) {
+    ) -> (Menu, Vec<MenuAct>) {
         let rows = library_track_rows(track, LibraryRowsOf::of(state, track, wish));
         let mut rows = with_speed_row(rows, &state.speeds, is_playing(state, track.id));
         push_deletes(&mut rows, track);
         let also = state.also_on.get(&track.id).map(|(r, _)| *r);
         let rows = here.trim(rows, track, also, Some);
         let rows = placed(rows, &state.prefs.track_menu, |a| a.menu_item(track.has_local && !track.temporary));
+        let mut rows: Vec<widgets::Row<MenuAct>> = rows.into_iter().map(|r| r.map(&mut MenuAct::Track)).collect();
+        if !track.has_local && youtube_available(state) {
+            let yt = widgets::Row::Item(
+                MenuAct::SaveYoutube,
+                MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download),
+            );
+            let at = rows
+                .iter()
+                .position(|r| matches!(r, widgets::Row::Item(MenuAct::Track(TrackAct::Fetch), _)))
+                .map(|i| i + 1)
+                .or_else(|| rows.iter().position(|r| matches!(r, widgets::Row::Sub(widgets::SubId::File, _, _))))
+                .unwrap_or(rows.len());
+            rows.insert(at, yt);
+        }
         let (menu, acts) = widgets::menu_of(("track-menu", anchor), rows);
         (menu.align_right(true), acts)
     }
@@ -785,9 +814,11 @@ impl PageState {
             // Several artists: a chooser (not of the artist whose page
             // this is).
             A::Artist => return crate::screens::artist_links::go_to(ctx, here(ctx).artists(&track.artists)),
-            // The playing track's in the side pane when it is on; any
-            // other's in a window of its own.
-            A::Info if is_playing(state, track.id) && state.prefs.pane_info => self.open_pane = Some(PaneTab::Info),
+            // The playing track's in the side pane when it is on (desktop only;
+            // phone has no side pane, so it always opens the track-info sheet).
+            A::Info if !crate::is_phone(ctx) && is_playing(state, track.id) && state.prefs.pane_info => {
+                self.open_pane = Some(PaneTab::Info)
+            }
             A::Info => crate::screens::info_window::open(ctx, track.id, Some(track.clone()), out),
             A::Share => out.push(Command::Share(nikgob_view::ShareTarget::Track(track.id))),
             // Of this track, which need not be the one playing.
@@ -828,10 +859,20 @@ impl PageState {
         state: &ViewState,
         out: &mut Vec<Command>,
     ) -> Option<Route> {
+        // Every row has a ⋮: its menu is built only while it shows.
+        if Menu::attach_idle(anchor, ("track-menu", anchor.id)) {
+            return None;
+        }
         let wish = widgets::WishIndex::of(&anchor.ctx, &state.downloads.wishlist);
         let (menu, acts) = Self::track_menu_items(anchor.id, track, state, &wish, &here(&anchor.ctx));
         let act = menu.attach(anchor).and_then(|i| acts.get(i).copied())?;
-        self.track_apply(&anchor.ctx, act, track, state, Some(anchor.rect), out)
+        match act {
+            MenuAct::SaveYoutube => {
+                out.push(Command::SaveTrackFromYoutube(track.id));
+                None
+            }
+            MenuAct::Track(act) => self.track_apply(&anchor.ctx, act, track, state, Some(anchor.rect), out),
+        }
     }
 
     /// Right click on a track row.
@@ -848,7 +889,13 @@ impl PageState {
         let wish = widgets::WishIndex::of(&row.ctx, &state.downloads.wishlist);
         let (menu, acts) = Self::track_menu_items(row.id.with("ctx"), track, state, &wish, &here(&row.ctx));
         let act = menu.context_menu(row).and_then(|i| acts.get(i).copied())?;
-        self.track_apply(&row.ctx, act, track, state, None, out)
+        match act {
+            MenuAct::SaveYoutube => {
+                out.push(Command::SaveTrackFromYoutube(track.id));
+                None
+            }
+            MenuAct::Track(act) => self.track_apply(&row.ctx, act, track, state, None, out),
+        }
     }
 
     /// "В плейлист" picker anchored to a button.

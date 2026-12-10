@@ -39,6 +39,10 @@ pub struct Presence {
     /// Known reachable addresses of other owner devices gossiped across peers.
     #[serde(default)]
     pub peer_addrs: Vec<(String, Vec<String>)>,
+    /// Revision hash of this device's local sync change log (absent on older
+    /// builds or when sync is unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_rev: Option<u64>,
 }
 
 /// What a device stores: its profile, pins for «Избранное», and the unix ms
@@ -95,7 +99,7 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         }),
         (Status::Stopped, _) | (_, None) => None,
         (status, Some(t)) => {
-            let playing = status == Status::Playing;
+            let playing = status == Status::Playing && p.rate > 0.0;
             Some(MeshPlaying {
                 title: t.title.clone(),
                 artists: artists_of(t),
@@ -148,6 +152,7 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         pause: Vec::new(),
         addrs: Vec::new(),
         peer_addrs: Vec::new(),
+        sync_rev: None,
     }
 }
 
@@ -183,6 +188,7 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
         || old.pause != new.pause
         || old.addrs != new.addrs
         || old.peer_addrs != new.peer_addrs
+        || old.sync_rev != new.sync_rev
         || transfer_differs(&old.transfer, &new.transfer)
     {
         return true;
@@ -241,7 +247,7 @@ mod tests {
             duration: None,
             quality: None,
             source: None,
-            has_local: true,
+            has_local: true, recording_local: false,
             liked: false,
             cover: None,
             clip: false,
@@ -273,6 +279,29 @@ mod tests {
         st.parked = Some(nikgob_view::ParkedView { current: Some(own), position: std::time::Duration::from_secs(7) });
         let p = of_view(&st, "PC", MeshKind::Pc, "0.0.5", 1).playing.unwrap();
         assert_eq!((p.title.as_str(), p.paused, p.position_ms, p.rate), ("Own", true, 7_000, 0.0));
+    }
+
+    #[test]
+    fn stalled_playback_with_zero_rate_is_advertised_as_paused() {
+        let mut st = ViewState::default();
+        st.player.status = Status::Playing;
+        st.player.rate = 0.0;
+        st.player.current = Some(nikgob_view::ZoneTrack {
+            id: nikgob_view::TrackId::new(),
+            title: "Stalled".into(),
+            artist: "Band".into(),
+            album: None,
+            duration_ms: Some(120_000),
+            liked: false,
+        }.row());
+        let stalled = of_view(&st, "PC", MeshKind::Pc, "0.0.5", 1).playing.unwrap();
+        assert!(stalled.paused);
+        assert_eq!(stalled.rate, 0.0);
+
+        st.player.rate = 1.0;
+        let active = of_view(&st, "PC", MeshKind::Pc, "0.0.5", 1).playing.unwrap();
+        assert!(!active.paused);
+        assert_eq!(active.rate, 1.0);
     }
 
     /// The ring holder tells what each owner device stores (a guest
@@ -326,5 +355,21 @@ mod tests {
         assert!(transfer_differs(&t(0, 0), &None));
         let p = Presence { transfer: t(0, 5), ..Presence::default() };
         assert!(differs(&p, &Presence { pause: vec!["pi".into()], ..p.clone() }));
+    }
+
+    #[test]
+    fn sync_rev_is_optional_and_triggers_presence_diff() {
+        let base = Presence::default();
+        let json_none = serde_json::to_string(&base).unwrap();
+        assert!(!json_none.contains("sync_rev"), "omitted when None: {json_none}");
+        let with_rev = Presence { sync_rev: Some(42), ..base.clone() };
+        let json_some = serde_json::to_string(&with_rev).unwrap();
+        let back: Presence = serde_json::from_str(&json_some).unwrap();
+        assert_eq!(back.sync_rev, Some(42));
+        let legacy: Presence = serde_json::from_str(r#"{"name":"Pi","kind":"pi","version":"0.0.4","storage":null,"playing":null}"#).unwrap();
+        assert_eq!(legacy.sync_rev, None);
+        assert!(differs(&base, &with_rev));
+        assert!(differs(&with_rev, &Presence { sync_rev: Some(43), ..base }));
+        assert!(!differs(&with_rev, &with_rev));
     }
 }

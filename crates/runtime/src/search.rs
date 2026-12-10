@@ -32,6 +32,7 @@ pub(crate) fn web_sources_from(path: Option<&std::path::Path>) -> nikgob_sources
     let defaults = nikgob_sources::config::Defaults {
         qobuz: nikgob_sources::qobuz::DEFAULT_INSTANCES,
         tidal: nikgob_sources::tidal::DEFAULT_INSTANCES,
+        monochrome: nikgob_sources::monochrome::DEFAULT_INSTANCES,
     };
     let lists = nikgob_sources::config::load(&nikgob_sources::config::beside(path), defaults, &settings.sources);
     nikgob_sources::web_sources(&settings, &lists)

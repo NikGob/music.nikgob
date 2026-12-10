@@ -26,13 +26,13 @@ use crate::{DownloadInfo, DownloadState, Error, SearchResult, UploadInfo, Upload
 /// Tries of one download before it fails (an interrupted transfer, the
 /// sharer saying the upload failed).
 const DOWNLOAD_TRIES: u32 = 6;
-const MAX_QUEUED_PER_USER: usize = 200;
-const MAX_QUEUED: usize = 5000;
+const MAX_QUEUED_PER_USER: usize = 50;
+const MAX_QUEUED: usize = 500;
 /// Finished downloads kept in the list.
 const FINISHED_KEPT: usize = 200;
 /// Finished uploads kept in the list.
 const UPLOADS_KEPT: usize = 50;
-const BUF: usize = 64 * 1024;
+const BUF: usize = 256 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// A file bigger than this is refused whatever size the sharer gives (a
 /// long hi-res album as one FLAC stays well under it).

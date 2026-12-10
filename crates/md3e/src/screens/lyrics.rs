@@ -264,12 +264,13 @@ fn paint(
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
-    let items = display_lines(lines);
+    let id = ui.id().with("lyrics-view");
+    let display = cached_display(&ctx, id.with("display"), state.lyrics.track, lines);
+    let items: &[DisplayLine] = &display.items;
     if items.is_empty() {
         return;
     }
     let painter = ui.painter_at(rect);
-    let id = ui.id().with("lyrics-view");
     let now = anim::now(&ctx);
     let playing = state.player.status == Status::Playing;
     // The stage's copy plays a scene's own time, which runs as the scene
@@ -285,7 +286,8 @@ fn paint(
     // song's (timing made, another source), so nothing moves or dims then.
     // A wait new to a swapped text opens from folded instead of popping
     // open; the first frame of the view shows its state as it is.
-    let (slot_of, swapped) = slots(&ctx, id.with("slots"), &item_keys(lines, &items));
+    let (slots_state, swapped) = slots(&ctx, id.with("slots"), &display.keys);
+    let slot_of: &[u64] = &slots_state.slots;
     let first_frame = swapped.is_none();
     // When the text's timing turns from line times only to real times or
     // back (made timing arrives, «По строкам» picked), the calm Focus and
@@ -298,8 +300,8 @@ fn paint(
     // comes back.
     let back = Duration::from_secs_f32((-state.prefs.lyrics_lead.clamp(-0.5, 0.5)).max(0.0));
     let jump_id = id.with("jump");
-    let by_pos = current_item(lines, &items, pos);
-    let (cur, jump) = with_jump(ctx.data(|d| d.get_temp::<Jump>(jump_id)), lines, &items, by_pos, pos, back, now);
+    let by_pos = current_item(lines, items, pos);
+    let (cur, jump) = with_jump(ctx.data(|d| d.get_temp::<Jump>(jump_id)), lines, items, by_pos, pos, back, now);
     match jump {
         Some(j) => {
             ctx.data_mut(|d| d.insert_temp(jump_id, j));
@@ -548,7 +550,7 @@ fn paint(
     if swapped == Some(true)
         && !state.prefs.lyrics_cascade
         && !manual_on
-        && let Some(moved) = held_moved(ctx.data(|d| d.get_temp::<(u64, f32)>(held_id)), &slot_of, &tops)
+        && let Some(moved) = held_moved(ctx.data(|d| d.get_temp::<(u64, f32)>(held_id)), slot_of, &tops)
     {
         anim::shift_f32(&ctx, id.with("scroll"), moved);
     }

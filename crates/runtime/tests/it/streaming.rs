@@ -417,6 +417,42 @@ fn likes_go_both_ways_without_echo() {
     assert_eq!(spotify.liked_ids(), before, "nothing pushed back");
 }
 
+/// An unlike here that the service ignores (it answers success, its list
+/// keeps the track) is not brought back by the next checks; a like here
+/// lets the checks see the track again.
+#[test]
+fn an_unlike_the_service_ignores_does_not_come_back() {
+    let lib = Library::open_in_memory().unwrap();
+    let spotify = Arc::new(FakeService::spotify().ignoring_unlikes());
+    let r = rig(&lib, vec![spotify.clone()], false);
+    wait_for(&r.rt, "the first pull", |s| s.downloads.wishlist.count(WishlistStatus::Waiting) == 3);
+    let gruppa = lib.track_by_remote(&find(&spotify, "sp-gruppa-1").id).unwrap().unwrap();
+    assert!(lib.is_liked(gruppa).unwrap());
+
+    r.rt.send(Command::Like(LikeTarget::Track(gruppa), false));
+    wait_until("the unlike sent", || spotify.calls("set_liked_many") >= 1);
+    assert!(spotify.liked_ids().contains(&"sp-gruppa-1".to_owned()), "the service kept it");
+    assert!(!lib.is_liked(gruppa).unwrap());
+    assert!(lib.remote_unlikes(Service::Spotify).unwrap().contains_key("sp-gruppa-1"));
+
+    // Two checks (a login pulls again): still unliked here.
+    for _ in 0..2 {
+        let before = spotify.calls("liked") + spotify.calls("liked_head");
+        r.rt.send(Command::StreamLogin {
+            service: Service::Spotify,
+            input: nikgob_core::streaming::LoginInput::Browser,
+        });
+        wait_until("a check", || spotify.calls("liked") + spotify.calls("liked_head") > before);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!lib.is_liked(gruppa).unwrap(), "not brought back");
+    }
+
+    // Liked here again: the unlike is forgotten.
+    r.rt.send(Command::Like(LikeTarget::Track(gruppa), true));
+    wait_until("the like", || lib.is_liked(gruppa).unwrap());
+    wait_until("forgotten", || !lib.remote_unlikes(Service::Spotify).unwrap().contains_key("sp-gruppa-1"));
+}
+
 #[test]
 fn share_copies_a_song_link() {
     use wiremock::matchers::{method, path, query_param};

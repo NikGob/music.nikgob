@@ -717,7 +717,7 @@ fn placeholder(id: TrackId) -> TrackRow {
         duration: Some(Duration::from_secs(195)),
         quality: None,
         source: None,
-        has_local: true,
+        has_local: true, recording_local: false,
         liked: false,
         cover: None,
         clip: false,
@@ -936,7 +936,7 @@ fn catalogue_album(v: &ViewState, t: &TrackRow, seed: TrackId) -> Option<Release
             duration: r.duration,
             quality: None,
             source: t.source,
-            has_local: r.has_local,
+            has_local: r.has_local, recording_local: false,
             liked: r.liked,
             cover: r.cover_url.clone().map(Cover::web),
             clip: false,
@@ -964,7 +964,7 @@ fn queue_album(v: &ViewState, seed: TrackId) -> ReleaseDetail {
             tracks.push(r.clone());
         }
     }
-    tracks.sort_by_key(|r| (r.disc_no, r.track_no));
+    tracks.sort_by_key(|r| (r.disc_no.max(1), r.track_no == 0, r.track_no));
     let id = t.release_id.unwrap_or_else(|| ReleaseId::from_uuid(made_up(seed, 0)));
     let title = t.album.clone().unwrap_or_else(|| i18n::pages().scene_album.to_owned());
     let card = card_of(id, title, t.artist.clone(), ReleaseType::Album, t.cover.clone(), &tracks);

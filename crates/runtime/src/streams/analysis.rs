@@ -361,8 +361,8 @@ fn work(
     if off.load(Ordering::Acquire) || job.generation != generation.load(Ordering::Acquire) {
         return Outcome::Stopped;
     }
-    let (bytes, ext) = match job.bytes.take() {
-        Some(b) => b,
+    let (bytes, ext, truncated) = match job.bytes.take() {
+        Some((bytes, ext)) => (bytes, ext, false),
         None => match youtube_bytes(job, off, generation, active_interrupt) {
             Ok(b) => b,
             Err(o) => return o,
@@ -375,7 +375,7 @@ fn work(
     let model = job.model.as_deref().filter(|m| m.ready() && !m.resting()).map(|m| m as &dyn SoundModel);
     let want = Want { bliss: true, model };
     let preview = job.origin == Origin::Preview;
-    match analyze_bytes(bytes, ext, &format!("youtube:{}", job.video), preview, want, pacer) {
+    match analyze_bytes(bytes, ext, &format!("youtube:{}", job.video), preview, truncated, want, pacer) {
         Ok(out) => {
             let Some(Ok(vector)) = out.bliss else { return Outcome::Failed("no vector".into()) };
             match store_vector(lib, index, job.track, vector, AnalysisSource::Youtube) {
@@ -408,7 +408,7 @@ fn youtube_bytes(
     off: &AtomicBool,
     generation: &AtomicU64,
     active_interrupt: &ActiveInterrupt,
-) -> Result<(Vec<u8>, String), Outcome> {
+) -> Result<(Vec<u8>, String, bool), Outcome> {
     let Some(youtube) = job.youtube.as_ref() else { return Err(Outcome::Failed("no audio".into())) };
     let audio = match (youtube.cached_audio(&job.video), job.origin) {
         (Some(a), _) => a,
@@ -432,10 +432,9 @@ fn youtube_bytes(
     }
     let ext = audio.format_hint().to_owned();
     let max = if job.origin == Origin::Preview { PREVIEW_BYTES } else { MAX_BYTES };
-    Ok((
-        read_all(audio, max, job.origin, off, job.generation, generation, listening, active_interrupt)?,
-        ext,
-    ))
+    let (bytes, truncated) =
+        read_all(audio, max, job.origin, off, job.generation, generation, listening, active_interrupt)?;
+    Ok((bytes, ext, truncated))
 }
 
 /// Drops from `wanted` what needs no preview any more: a song heard already
@@ -466,7 +465,8 @@ fn ext_of(url: &str) -> String {
     }
 }
 
-/// The whole stream (up to `max` bytes) in memory.
+/// The whole stream (up to `max` bytes) in memory, and whether the read was
+/// capped at `max` before reaching the end of the stream (a truncated prefix).
 #[allow(clippy::too_many_arguments)]
 fn read_all(
     mut audio: Box<dyn AudioStream>,
@@ -477,11 +477,12 @@ fn read_all(
     generation: &AtomicU64,
     listening: Option<&AtomicBool>,
     active_interrupt: &ActiveInterrupt,
-) -> Result<Vec<u8>, Outcome> {
+) -> Result<(Vec<u8>, bool), Outcome> {
     let _guard = InterruptGuard::attach(active_interrupt, origin, audio.interrupter());
     let stopped = || off.load(Ordering::Acquire) || generation.load(Ordering::Acquire) != job_generation;
     let mut bytes = Vec::with_capacity(audio.byte_len().map_or(4 << 20, |n| n as usize).min(max));
     let mut buf = vec![0u8; CHUNK];
+    let mut eof = false;
     while bytes.len() < max {
         if stopped() {
             return Err(Outcome::Stopped);
@@ -491,7 +492,10 @@ fn read_all(
         }
         let want = buf.len().min(max - bytes.len());
         match audio.read(&mut buf[..want]) {
-            Ok(0) => break,
+            Ok(0) => {
+                eof = true;
+                break;
+            }
             Ok(n) => bytes.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             // A service error comes through the reader as its source.
@@ -509,7 +513,8 @@ fn read_all(
             }
         }
     }
-    Ok(bytes)
+    let truncated = !eof && audio.byte_len().is_none_or(|len| (bytes.len() as u64) < len);
+    Ok((bytes, truncated))
 }
 
 fn stream_outcome(e: StreamError) -> Outcome {
@@ -1415,5 +1420,71 @@ mod tests {
             bounded_insert(&mut set, TrackId::new(), SESSION_SET_MAX);
             assert!(set.len() <= SESSION_SET_MAX);
         }
+    }
+
+    struct MemStream {
+        cursor: std::io::Cursor<Vec<u8>>,
+        known_len: Option<u64>,
+    }
+
+    impl Read for MemStream {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.cursor.read(buf)
+        }
+    }
+
+    impl std::io::Seek for MemStream {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.cursor.seek(pos)
+        }
+    }
+
+    impl AudioStream for MemStream {
+        fn byte_len(&self) -> Option<u64> {
+            self.known_len
+        }
+
+        fn format_hint(&self) -> &'static str {
+            "webm"
+        }
+    }
+
+    #[test]
+    fn read_all_reports_truncation() {
+        let off = AtomicBool::new(false);
+        let generation = AtomicU64::new(0);
+        let intr: ActiveInterrupt = Arc::new(Mutex::new(None));
+
+        let run = |data: Vec<u8>, known_len: Option<u64>, max: usize| {
+            let stream = Box::new(MemStream { cursor: std::io::Cursor::new(data), known_len });
+            read_all(stream, max, Origin::Preview, &off, 0, &generation, None, &intr).unwrap()
+        };
+
+        // Longer than max -> truncated (both known and unknown length).
+        let (bytes, truncated) = run(vec![7u8; 2048], Some(2048), 1024);
+        assert_eq!(bytes.len(), 1024);
+        assert!(truncated);
+
+        let (bytes, truncated) = run(vec![7u8; 2048], None, 1024);
+        assert_eq!(bytes.len(), 1024);
+        assert!(truncated);
+
+        // Shorter than max -> EOF reached, not truncated.
+        let (bytes, truncated) = run(vec![5u8; 512], Some(512), 1024);
+        assert_eq!(bytes.len(), 512);
+        assert!(!truncated);
+
+        let (bytes, truncated) = run(vec![5u8; 512], None, 1024);
+        assert_eq!(bytes.len(), 512);
+        assert!(!truncated);
+
+        // Exact length == max: known length matches -> complete; unknown -> treated as truncated.
+        let (bytes, truncated) = run(vec![3u8; 1024], Some(1024), 1024);
+        assert_eq!(bytes.len(), 1024);
+        assert!(!truncated);
+
+        let (bytes, truncated) = run(vec![3u8; 1024], None, 1024);
+        assert_eq!(bytes.len(), 1024);
+        assert!(truncated);
     }
 }

@@ -388,7 +388,14 @@ impl Spotify {
         install_crypto_provider();
         let http = reqwest::Client::builder()
             .user_agent(config.user_agent.clone())
+            .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(false)
             .build()
             .unwrap_or_default();
         let device_id = {

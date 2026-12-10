@@ -2582,7 +2582,7 @@ fn an_album_page_counts_its_lines_and_shows_its_holes() {
     track(&lib, &a, Some(&r4), "No number", 0);
     track(&lib, &a, Some(&r4), "Second", 2);
     let l = lib.release_listing(r4.id).unwrap().unwrap();
-    assert_eq!(lines(&l), ["1-0", "#1-1", "1-2"]);
+    assert_eq!(lines(&l), ["#1-1", "1-2", "1-0"]);
     assert_eq!(l.progress.total as usize, l.entries.len());
 }
 

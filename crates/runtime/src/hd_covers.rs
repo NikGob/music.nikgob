@@ -9,7 +9,7 @@
 //! of its artist found by its title on the services (Deezer, YouTube Music, Spotify) —
 //! a single or an EP of its title never stands for an album of more songs
 //! (the first single often bears the album's name) unless its songs are
-//! counted as many — and kept in the library's cache (`cover_hd.v3.<album>`; a miss too, asked
+//! counted as many — and kept in the library's cache (`cover_hd.v4.<album>`; a miss too, asked
 //! again after [`RETRY_MS`]). Only the url is kept: the picture goes through
 //! the web cover cache like any cover of a service, never into the music
 //! folders. The stage shows the album's own cover at once and fades the
@@ -17,13 +17,13 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 use nikgob_core::model::{ReleaseId, ReleaseType};
-use nikgob_core::streaming::{EntityKind, RemoteId, Service, StreamAlbum, StreamService};
+use nikgob_core::streaming::{EntityKind, RemoteId, SearchKind, Service, StreamAlbum, StreamService};
 use nikgob_library::{Library, now_ms};
 use nikgob_metadata::itunes::sized_artwork;
 use nikgob_metadata::{CoverTarget, ItunesAlbum, Metadata};
@@ -57,8 +57,10 @@ const MAX_LINKED: usize = 4;
 
 pub(crate) fn key(id: ReleaseId) -> String {
     // `v2`: found with the album's artist (see [`Want::artists`]); `v3`:
-    // never a single's art for an album of more songs (see [`Want::takes`]).
-    format!("cover_hd.v3.{id}")
+    // never a single's art for an album of more songs (see [`Want::takes`]);
+    // `v4`: check synced local_picture copies, skip unsynced local covers,
+    // and include the artist in streaming searches.
+    format!("cover_hd.v4.{id}")
 }
 
 /// The larger cover found for `id`, if one was.
@@ -677,14 +679,14 @@ pub(crate) async fn find_all(meta: Option<&Metadata>, services: &[Arc<dyn Stream
                 break 'look;
             }
         }
-        // By its title on the services.
-        let query = search_query(&w.title);
+        // By its artist and title on the services.
+        let query = album_search_query(w);
         for s in services {
             if past(deadline) {
                 break 'look;
             }
             let order = source_order(Some(s.service()));
-            let found = match in_time(deadline, s.search(&query)).await {
+            let found = match in_time(deadline, s.search_kind(&query, SearchKind::Albums)).await {
                 Some(Ok(r)) => r.albums,
                 Some(Err(e)) => {
                     log::debug!("a larger cover of «{}» on {}: {e}", w.title, s.service());
@@ -736,8 +738,7 @@ pub(crate) async fn find_all(meta: Option<&Metadata>, services: &[Arc<dyn Stream
             && !past(deadline)
             && let Some(meta) = meta
         {
-            let term = w.artists.first().map_or_else(|| query.clone(), |a| format!("{a} {query}"));
-            match in_time(deadline, meta.itunes.search_albums(&term, 10)).await {
+            match in_time(deadline, meta.itunes.search_albums(&query, 10)).await {
                 Some(Ok(albums)) => {
                     if let Some((url, exact)) = itunes_pick(w, &albums) {
                         out.push(Found::new(false, exact, source_order(None), &url));
@@ -788,6 +789,49 @@ fn search_query(title: &str) -> String {
     s.replace("Special Edition", "").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Album search term for streaming services and the iTunes Store: pairs the
+/// cleaned title with the album's artist so common titles return the right
+/// artist's release.
+fn album_search_query(w: &Want) -> String {
+    let title = search_query(&w.title);
+    let artist = if nikgob_core::names::is_latin(&title) {
+        w.artists
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .find(|a| !a.is_empty() && nikgob_core::names::is_latin(a))
+            .or_else(|| w.artists.iter().map(String::as_str).map(str::trim).find(|a| !a.is_empty()))
+    } else {
+        w.artists.iter().map(String::as_str).map(str::trim).find(|a| !a.is_empty())
+    };
+    match artist {
+        Some(a) if title.is_empty() => a.to_owned(),
+        Some(a) if title.to_lowercase().contains(&a.to_lowercase()) => title,
+        Some(a) => format!("{a} {title}"),
+        None => title,
+    }
+}
+
+/// Whether release `id` with `cover_ref` needs a larger cover looked up
+/// online: resolves `<root>/<cover_ref>`, falling back to the mesh-synced
+/// `local_picture` copy, and returns `true` only when a cover file exists on
+/// disk and measures smaller than [`HD_SIDE`].
+fn needs_hd(lib: &Library, root: &Path, id: ReleaseId, cover_ref: Option<&str>) -> bool {
+    let Some(cover) = cover_ref.filter(|c| !nikgob_library::is_web_ref(c)) else {
+        return false;
+    };
+    let p = Path::new(cover);
+    let direct = if p.is_absolute() { p.to_owned() } else { root.join(p) };
+    let path = if direct.exists() {
+        direct
+    } else if let Some(copy) = lib.local_picture("release", &id.to_string()).ok().flatten().filter(|p| p.exists()) {
+        copy
+    } else {
+        return false;
+    };
+    side(&path).is_some_and(|s| s < HD_SIDE)
+}
+
 impl Worker {
     /// Looks up larger covers for these albums (the stages of the worlds)
     /// in the background, those whose own cover is small and that were not
@@ -796,38 +840,54 @@ impl Worker {
         if self.effective_offline() {
             return;
         }
-        let now = now_ms();
-        let mut wants = Vec::new();
-        for id in albums {
-            if wants.len() == BATCH {
-                break;
-            }
-            if self.hd_asked.contains(&id) || !due(&self.lib, id, now) {
-                continue;
-            }
-            let Ok(Some(r)) = self.lib.get_release(id) else { continue };
-            // Its cover was refreshed by hand.
-            if crate::cover_refresh::decided(&self.lib, id, r.cover_ref.as_deref()) {
-                continue;
-            }
-            // Only a file cover (a service's is as large as it comes).
-            let Some(cover) = r.cover_ref.as_deref().filter(|c| !nikgob_library::is_web_ref(c)) else { continue };
-            if side(&self.res.path(cover)).is_some_and(|s| s >= HD_SIDE) {
-                continue;
-            }
-            wants.push(want_of(&self.lib, &r, vec![r.artist_credit.display()]));
-        }
-        if wants.is_empty() {
-            return;
-        }
         let meta = self.import.as_ref().filter(|s| s.config().fetch_cover_online).and_then(|s| s.metadata());
         let services: Vec<Arc<dyn StreamService>> = [Service::Deezer, Service::Youtube, Service::Spotify].into_iter().filter_map(|k| self.service(k)).collect();
         if meta.is_none() && services.is_empty() {
             return;
         }
-        self.hd_asked.extend(wants.iter().map(|w| w.id));
+        let mut seen = HashSet::new();
+        let candidates: Vec<ReleaseId> = albums
+            .into_iter()
+            .filter(|id| seen.insert(*id) && !self.hd_asked.contains(id))
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let now = now_ms();
         let lib = self.lib.clone();
+        let root = self.res.root().to_owned();
+        let asked = self.hd_asked.clone();
         self.streaming.spawn_reporting(move |tx| async move {
+            let probe_lib = lib.clone();
+            let wants = tokio::task::spawn_blocking(move || {
+                let mut wants = Vec::new();
+                for id in candidates {
+                    if wants.len() == BATCH {
+                        break;
+                    }
+                    if asked.contains(&id) || !due(&probe_lib, id, now) {
+                        continue;
+                    }
+                    let Ok(Some(r)) = probe_lib.get_release(id) else { continue };
+                    // Its cover was refreshed by hand.
+                    if crate::cover_refresh::decided(&probe_lib, id, r.cover_ref.as_deref()) {
+                        continue;
+                    }
+                    // Only a local cover whose file (or synced copy) exists on disk
+                    // and is smaller than `HD_SIDE`.
+                    if !needs_hd(&probe_lib, &root, id, r.cover_ref.as_deref()) {
+                        continue;
+                    }
+                    asked.insert(id);
+                    wants.push(want_of(&probe_lib, &r, vec![r.artist_credit.display()]));
+                }
+                wants
+            })
+            .await
+            .unwrap_or_default();
+            if wants.is_empty() {
+                return;
+            }
             let mut failures = 0;
             for w in wants {
                 crate::quiet::free().await;
@@ -913,7 +973,19 @@ pub(crate) fn want_of(lib: &Library, r: &nikgob_core::model::Release, artists: V
 }
 
 /// The albums already asked in this run.
-pub(crate) type Asked = HashSet<ReleaseId>;
+/// Albums whose larger cover was already probed or looked up in this run.
+#[derive(Clone, Default)]
+pub(crate) struct Asked(Arc<Mutex<HashSet<ReleaseId>>>);
+
+impl Asked {
+    fn contains(&self, id: &ReleaseId) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).contains(id)
+    }
+
+    fn insert(&self, id: ReleaseId) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).insert(id);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1153,7 +1225,7 @@ mod tests {
         let services: Vec<Arc<dyn StreamService>> = vec![dz.clone(), yt.clone()];
         let w = Want { linked: ids, ..risunki(3) };
         assert_eq!(find(None, &services, &w).await.unwrap().as_deref(), Some("https://x/dz.jpg"));
-        assert_eq!((dz.calls("album"), yt.calls("album"), dz.calls("search")), (1, 0, 0));
+        assert_eq!((dz.calls("album"), yt.calls("album"), dz.calls("search") + dz.calls("search_kind")), (1, 0, 0));
         // A refresh asks them all.
         assert_eq!(find_all(None, &services, &w, true, None).await.found.iter().filter(|f| f.linked).count(), 2);
     }
@@ -1246,5 +1318,85 @@ mod tests {
         let both = [album("рисунки (Deluxe)", "nyan.mp3", 4), album("рисунки", "nyan.mp3", 3)];
         assert_eq!(itunes_pick(&w, &both), Some(("https://is1-ssl.mzstatic.com/image/thumb/3/cover.jpg/100x100bb.jpg".to_owned(), true)));
         assert_eq!(itunes_kind("X - EP"), ("X", ReleaseType::Ep));
+    }
+
+    #[test]
+    fn needs_hd_resolves_local_picture_and_skips_unsynced_local_covers() {
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sync_dir = dir.path().join(".musiclib/covers/sync");
+        std::fs::create_dir_all(&sync_dir).unwrap();
+
+        // Missing local file and no synced picture copy -> skip (do not look up online).
+        let pending = ReleaseId::new();
+        assert!(!needs_hd(&lib, dir.path(), pending, Some("Band/Pending/cover.jpg")));
+
+        // Synced picture copy exists and is already HD (>= 1000 px) -> skip.
+        let hd_synced = ReleaseId::new();
+        let hd_copy = sync_dir.join("hd.png");
+        image::RgbImage::from_pixel(1200, 1200, image::Rgb([10, 20, 30])).save(&hd_copy).unwrap();
+        lib.put_picture("release", &hd_synced.to_string(), "Band/Hd/cover.jpg", Some(("h-hd", hd_copy.as_path())))
+            .unwrap();
+        assert!(!needs_hd(&lib, dir.path(), hd_synced, Some("Band/Hd/cover.jpg")));
+
+        // Synced picture copy exists and is small (< 1000 px) -> eligible for HD lookup.
+        let small_synced = ReleaseId::new();
+        let small_copy = sync_dir.join("small.png");
+        image::RgbImage::from_pixel(600, 600, image::Rgb([30, 20, 10])).save(&small_copy).unwrap();
+        lib.put_picture("release", &small_synced.to_string(), "Band/Small/cover.jpg", Some(("h-small", small_copy.as_path())))
+            .unwrap();
+        assert!(needs_hd(&lib, dir.path(), small_synced, Some("Band/Small/cover.jpg")));
+
+        // Direct local cover on disk: big skips, small triggers; web/None always skip.
+        let direct = dir.path().join("Band/Direct/cover.png");
+        std::fs::create_dir_all(direct.parent().unwrap()).unwrap();
+        image::RgbImage::from_pixel(300, 300, image::Rgb([50, 50, 50])).save(&direct).unwrap();
+        assert!(needs_hd(&lib, dir.path(), ReleaseId::new(), Some("Band/Direct/cover.png")));
+        assert!(!needs_hd(&lib, dir.path(), ReleaseId::new(), Some("https://cdn.example/a.jpg")));
+        assert!(!needs_hd(&lib, dir.path(), ReleaseId::new(), None));
+    }
+
+    #[test]
+    fn hd_cache_key_v4_ignores_poisoned_v3_entries() {
+        let lib = Library::open_in_memory().unwrap();
+        let id = ReleaseId::new();
+        assert_eq!(key(id), format!("cover_hd.v4.{id}"));
+        lib.cache_put(&format!("cover_hd.v3.{id}"), now_ms(), "https://wrong/hd.jpg").unwrap();
+        assert_eq!(cached(&lib, id), None);
+    }
+
+    #[tokio::test]
+    async fn streaming_search_query_includes_artist_name() {
+        use nikgob_core::streaming::FakeService;
+
+        let w = risunki(3);
+        assert_eq!(album_search_query(&w), "nyan.mp3 рисунки");
+
+        let latin_title = Want {
+            title: "Plagiarism".into(),
+            artists: vec!["ヨルシカ".into(), "Yorushika".into()],
+            ..want(ReleaseType::Album, 10)
+        };
+        assert_eq!(album_search_query(&latin_title), "Yorushika Plagiarism");
+
+        let self_titled = Want {
+            title: "Земфира".into(),
+            artists: vec!["Земфира".into()],
+            ..want(ReleaseType::Album, 10)
+        };
+        assert_eq!(album_search_query(&self_titled), "Земфира");
+
+        let no_artist = Want { title: "Album".into(), artists: Vec::new(), ..want(ReleaseType::Album, 10) };
+        assert_eq!(album_search_query(&no_artist), "Album");
+
+        // Same album title from another artist is filtered out while our artist's album matches.
+        let yt = Arc::new(
+            FakeService::youtube()
+                .with_release("wrong", "рисунки", "Other Artist", ReleaseType::Album, 10, true, "https://x/wrong.jpg")
+                .with_release("right", "рисунки", "nyan.mp3", ReleaseType::Album, 3, true, "https://x/right.jpg"),
+        );
+        let services: Vec<Arc<dyn StreamService>> = vec![yt];
+        let found = find(None, &services, &w).await.unwrap();
+        assert_eq!(found.as_deref(), Some("https://x/right.jpg"));
     }
 }

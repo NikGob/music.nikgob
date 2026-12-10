@@ -863,3 +863,80 @@ fn a_page_of_another_version_merges_what_both_know() {
     assert_eq!(done.taken, 1);
     assert_eq!(pi.get_artist(a.id).unwrap().unwrap().name, "Сплин");
 }
+
+/// Dependency conflicts blocked on an unresolved `identity` conflict are parked
+/// (`next_try = i64::MAX`) so neither periodic retries nor `waits_on` page applies
+/// burn retries on them; resolving the identity conflict wakes and applies them.
+#[test]
+fn identity_blocked_dependencies_do_not_retry_until_identity_resolves() {
+    let pc = lib();
+    let laptop = lib();
+    let f = fill(&pc);
+    // Attach a synced stream source to the track on the clashing album so the
+    // cascading release -> track -> source chain is covered too.
+    pc.add_source(&Source::new(f.track.id, SourceKind::Youtube, "yt-zvezda", Codec::Opus).with_quality(false)).unwrap();
+    pc.like(f.artist.id).unwrap();
+    pc.like(f.release.id).unwrap();
+
+    let own = laptop.upsert_artist(&Artist::new("КИНО")).unwrap();
+    let credit = ArtistCredit::single("Кино".to_owned(), Some(own.id));
+    let _album = laptop.upsert_release(&Release::new("Группа Крови", credit)).unwrap();
+
+    pull(&laptop, &pc);
+    let kept = laptop.sync_conflicts(&id(&pc)).unwrap();
+    assert_eq!(kept.identity, 2);
+    assert!(kept.waiting >= 5, "{kept:?}");
+
+    let dep_rows = |l: &Library| -> Vec<(String, i64, i64)> {
+        l.read(|c| {
+            let mut s = c.prepare("SELECT tbl, next_try, tries FROM sync_conflict WHERE kind = 'dependency' ORDER BY tbl, key")?;
+            let rows = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap()
+    };
+
+    let initial = dep_rows(&laptop);
+    assert!(!initial.is_empty());
+    assert!(
+        initial.iter().all(|(_, next_try, tries)| *next_try == i64::MAX && *tries == 1),
+        "all identity-blocked dependencies start parked with 1 try: {initial:?}"
+    );
+
+    // Periodic retries (even far in the future) must skip every parked row.
+    assert_eq!(laptop.sync_retry_at(now_ms() + 10 * RETRY_MAX_MS).unwrap(), 0);
+    assert_eq!(laptop.sync_retry_at(i64::MAX).unwrap(), 0);
+    assert_eq!(dep_rows(&laptop), initial, "tries must not increase while identity is unresolved");
+
+    // Incoming unrelated pages of `waits_on` tables (release/source) must also skip parked rows.
+    let other_artist = pc.upsert_artist(&Artist::new("Аквариум")).unwrap();
+    let other_credit = ArtistCredit::single("Аквариум".to_owned(), Some(other_artist.id));
+    let _other_release = pc.upsert_release(&Release::new("Радио Африка", other_credit)).unwrap();
+    pull(&laptop, &pc);
+    assert_eq!(dep_rows(&laptop), initial, "Due::Of must not burn retries on parked rows");
+
+    // Resolving the artist identity conflict wakes and applies rows waiting on that artist.
+    pc.write(|tx| {
+        tx.execute("UPDATE artist SET name = 'Kino (band)' WHERE id = ?1", [f.artist.id.to_string()])?;
+        Ok(())
+    })
+    .unwrap();
+    pull(&laptop, &pc);
+    assert!(laptop.get_artist(f.artist.id).unwrap().is_some());
+    assert!(laptop.is_liked(f.artist.id).unwrap(), "artist like woke and applied immediately");
+    assert!(!laptop.is_liked(f.release.id).unwrap(), "release like still parked");
+    assert_eq!(laptop.sync_retry_at(now_ms() + 10 * RETRY_MAX_MS).unwrap(), 0, "release deps stay parked");
+
+    // Resolving the release identity conflict wakes track, release like, and cascaded stream source.
+    pc.write(|tx| {
+        tx.execute("UPDATE release SET title = 'Gruppa Krovi' WHERE id = ?1", [f.release.id.to_string()])?;
+        Ok(())
+    })
+    .unwrap();
+    pull(&laptop, &pc);
+    assert_eq!(laptop.sync_conflicts(&id(&pc)).unwrap(), SyncConflicts::default());
+    assert!(laptop.get_release(f.release.id).unwrap().is_some());
+    assert!(laptop.get_track(f.track.id).unwrap().is_some());
+    assert!(laptop.is_liked(f.release.id).unwrap());
+    assert_eq!(laptop.sources_of_track(f.track.id).unwrap().len(), 1);
+}

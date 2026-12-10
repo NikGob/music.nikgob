@@ -17,7 +17,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use nikgob_core::i18n::status::StoredLine;
 use nikgob_core::i18n::{Locale, status_in};
@@ -301,8 +300,10 @@ impl Worker {
             nikgob_core::i18n::common_in(loc).open,
             wishlist,
         );
-        self.streaming.wish.upgrade_runs.push(Instant::now());
-        self.wish_search(item);
+        if self.wish_search_item(item) {
+            self.streaming.wish.upgrade_runs.push(Self::now());
+            self.save_backoff();
+        }
         self.publish_wishlist();
     }
 
@@ -467,6 +468,7 @@ impl Worker {
         log::info!("upgrade: the user keeps the files of {}, the copy goes", self.item_title(id));
         self.album_files_go(id, &st.origin);
         self.upgrade_forget(id);
+        self.save_backoff();
         self.set_item(id, |i| {
             i.status = WishlistStatus::Dismissed;
             i.next_try_at = None;

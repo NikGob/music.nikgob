@@ -21,6 +21,10 @@ pub const SHUFFLE_REV: u8 = 1;
 /// ([`Prefs::album_rev`]): before 1 it was «Автоматически».
 pub const ALBUM_REV: u8 = 1;
 
+/// The default of the desktop `nikgob://` handler ([`Prefs::protocol_rev`]):
+/// before 1 it was off by default.
+pub const PROTOCOL_REV: u8 = 1;
+
 /// [`Prefs::lyrics_unit`]: letter by letter («По буквам») …
 pub const LYRICS_BY_LETTERS: u8 = 0;
 /// … syllable by syllable («По слогам», the default) …
@@ -571,10 +575,13 @@ pub struct Prefs {
     pub scrobble_listenbrainz: bool,
     /// Send Now Playing & completed scrobbles to Last.fm.
     pub scrobble_lastfm: bool,
-    /// Opt-in desktop URL handler for `nikgob://` links.
+    /// Desktop URL handler for `nikgob://` links (enabled by default).
     pub protocol_nikgob: bool,
     /// Opt-in desktop URL handler for `spotify:` links (backs up previous handler).
     pub protocol_spotify: bool,
+    /// Which `protocol_nikgob` default revision the prefs were written with
+    /// ([`PROTOCOL_REV`]).
+    pub protocol_rev: u8,
     /// «Не повторять сыгранное»: the radio and autoplay leave out what
     /// played this many hours ago or less (and in the session) while
     /// anything else is left.
@@ -1792,7 +1799,7 @@ impl Default for Prefs {
             acoustid_configured: false,
             seed_ratio: 2.0,
             download_limit_kbps: 0,
-            upload_limit_kbps: 0,
+            upload_limit_kbps: 512,
             np_slot: NpSlot::None,
             lyrics_style: 0,
             wave_syllables_only: true,
@@ -1949,8 +1956,9 @@ impl Default for Prefs {
             discord_rpc: false,
             scrobble_listenbrainz: false,
             scrobble_lastfm: false,
-            protocol_nikgob: false,
+            protocol_nikgob: true,
             protocol_spotify: false,
+            protocol_rev: PROTOCOL_REV,
             radio_no_repeat_hours: 3,
             radio_explore: RadioExplore::Rare,
             radio_unheard: RadioUnheard::Usual,
@@ -2068,5 +2076,20 @@ impl Prefs {
     /// Resolves [`Self::language`] against the active system locale.
     pub fn resolved_locale(&self) -> Locale {
         self.language.resolve_system()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn torrent_upload_limit_defaults_to_512_and_zero_stays_unlimited() {
+        for p in [Prefs::default(), Prefs::first_start()] {
+            assert_eq!(p.upload_limit_kbps, 512);
+            assert_eq!(p.download_limit_kbps, 0);
+        }
+        let unlimited: Prefs = serde_json::from_str(r#"{"upload_limit_kbps":0}"#).unwrap();
+        assert_eq!(unlimited.upload_limit_kbps, 0);
     }
 }

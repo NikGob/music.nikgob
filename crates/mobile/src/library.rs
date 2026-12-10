@@ -80,6 +80,34 @@ impl Library {
         self.chip = CHIP_TABS.contains(&tab).then_some(tab);
     }
 
+    /// True while the sort sheet or the new-playlist dialog is open.
+    pub fn has_overlay(&self) -> bool {
+        self.sorting || self.naming
+    }
+
+    /// Closes the topmost open library overlay (dialog or sort sheet).
+    pub fn close_overlay(&mut self) -> bool {
+        if self.naming {
+            self.naming = false;
+            return true;
+        }
+        if self.sorting {
+            self.sorting = false;
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_sort(&mut self) {
+        self.sorting = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_new_playlist(&mut self) {
+        self.naming = true;
+    }
+
     pub fn show(&mut self, ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
         let mut page = PageOut::default();
         let ctx = ui.ctx().clone();
@@ -437,7 +465,10 @@ impl Library {
         };
         let screen = ctx.content_rect();
         let mut picked = None;
-        BottomSheet::new("lib-sort-sheet").height(40.0 + options.len() as f32 * 56.0 + 24.0).max_width(screen.width()).show(ctx, &mut self.sorting, |ui| {
+        BottomSheet::new("lib-sort-sheet")
+            .height(36.0 + options.len() as f32 * 56.0 + 16.0)
+            .max_width(screen.width())
+            .show(ctx, &mut self.sorting, |ui| {
             let theme = Theme::get(ui.ctx());
             let s = theme.scheme;
             for (i, (label, on, _)) in options.iter().enumerate() {

@@ -18,16 +18,189 @@
 //!   a track item of «Хочу скачать» is done when another album has the
 //!   recording's file (`masters::has_recording_file`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use nikgob_core::model::{ReleaseId, SourceId, TrackId, Uuid};
+use nikgob_core::clip_title::{fold, same_dual_title, version_split};
+use nikgob_core::model::{ArtistCredit, ReleaseId, Source, SourceId, TrackId, Uuid, score};
+use nikgob_core::streaming::{EntityKind, StreamTrack, TrackKind};
+use nikgob_core::translit::same_translit;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::catalog::{SOURCE_COLS, source_from_row};
 use crate::db::Library;
 use crate::error::Result;
 use crate::prints::print_from_blob;
-use crate::streams::refresh_in_library;
-use crate::util::{get_id, get_opt_id, now_ms, opt_u32};
+use crate::streams::{credit_keys, linked, normal_isrc, refresh_in_library, song_key};
+use crate::util::{get_id, get_json, get_opt_id, meta_get, now_ms, opt_u32, sort_key};
+
+/// Maximum duration delta for metadata-based cross-release recording links
+/// (pre-release single vs album track padding/fade differences).
+pub const RECORDING_SLACK_MS: i64 = 2_000;
+
+/// Maximum duration delta when matching a stream track to a local file by ISRC.
+const ISRC_SLACK_MS: i64 = 10_000;
+
+/// SQL condition (track alias `t`): `t` is eligible for automatic recording
+/// linking. Prevents previewing an un-added album from spreading likes into
+/// `in_library = 1`.
+macro_rules! meta_eligible_sql {
+    () => {
+        "(t.in_library = 1 OR t.has_local = 1 \
+          OR EXISTS (SELECT 1 FROM wishlist w WHERE w.track_id = t.id) \
+          OR (t.release_id IS NOT NULL AND (\
+                EXISTS (SELECT 1 FROM wishlist w WHERE w.release_id = t.release_id) \
+                OR EXISTS (SELECT 1 FROM track o \
+                            WHERE o.release_id = t.release_id \
+                              AND o.deleted_at IS NULL \
+                              AND (o.in_library = 1 OR o.has_local = 1)))))"
+    };
+}
+
+const META_TRACK_COLS: &str = concat!(
+    "t.id, t.title, t.artist_display, t.artist_credit, t.release_id, ",
+    "t.duration_ms, t.isrc, t.recording_mbid, ",
+    "(t.has_local = 1 AND coalesce(t.active_quality, 0) > 295), ",
+    meta_eligible_sql!(),
+    ", (SELECT group_concat(ta.artist_id, ',') FROM track_artist ta WHERE ta.track_id = t.id)"
+);
+
+const META_TRACK_COL_COUNT: usize = 11;
+
+struct MetaTrack {
+    id: String,
+    title: String,
+    title_key: String,
+    version_tags: Vec<String>,
+    artist_ids: Vec<String>,
+    credit_keys: Vec<String>,
+    release_id: Option<String>,
+    duration_ms: i64,
+    isrc: Option<String>,
+    recording_mbid: Option<String>,
+    real_local: bool,
+    eligible: bool,
+}
+
+fn normal_mbid(mbid: Option<&str>) -> Option<String> {
+    let s = mbid?.trim().to_ascii_lowercase();
+    (!s.is_empty()).then_some(s)
+}
+
+fn version_tags(title: &str) -> Vec<String> {
+    let mut cur = title.to_owned();
+    let mut tags = Vec::new();
+    while let Some((base, ver)) = version_split(&cur) {
+        let f = fold(&ver);
+        if !f.is_empty() {
+            tags.push(f);
+        }
+        cur = base;
+    }
+    tags.sort();
+    tags
+}
+
+fn version_pair(a: &str, b: &str) -> bool {
+    version_tags(a) != version_tags(b)
+}
+
+fn same_artist_ids_or_keys(
+    a_ids: &[String],
+    a_keys: &[String],
+    b_ids: &[String],
+    b_keys: &[String],
+) -> bool {
+    if a_ids.iter().any(|id| b_ids.contains(id)) {
+        return true;
+    }
+    a_keys
+        .iter()
+        .any(|ka| b_keys.iter().any(|kb| ka == kb || same_translit(ka, kb)))
+}
+
+fn meta_track_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MetaTrack> {
+    let id: String = r.get(0)?;
+    let title: String = r.get(1)?;
+    let artist_display: String = r.get(2)?;
+    let credit: ArtistCredit = get_json(r, 3)?;
+    let release_id: Option<String> = r.get(4)?;
+    let duration_ms: i64 = r.get(5)?;
+    let isrc = normal_isrc(r.get::<_, Option<String>>(6)?.as_deref());
+    let recording_mbid = normal_mbid(r.get::<_, Option<String>>(7)?.as_deref());
+    let real_local: bool = r.get(8)?;
+    let eligible: bool = r.get(9)?;
+    let mut artist_ids: Vec<String> = r
+        .get::<_, Option<String>>(10)?
+        .map(|s| s.split(',').filter(|x| !x.is_empty()).map(str::to_owned).collect())
+        .unwrap_or_default();
+    for p in &credit.0 {
+        if let Some(aid) = p.artist_id {
+            let s = aid.to_string();
+            if !artist_ids.contains(&s) {
+                artist_ids.push(s);
+            }
+        }
+    }
+    let mut keys = credit_keys(&artist_display);
+    for p in &credit.0 {
+        for k in credit_keys(&p.name) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    let title_key = song_key(&title);
+    let version_tags = version_tags(&title);
+    Ok(MetaTrack {
+        id,
+        title,
+        title_key,
+        version_tags,
+        artist_ids,
+        credit_keys: keys,
+        release_id,
+        duration_ms,
+        isrc,
+        recording_mbid,
+        real_local,
+        eligible,
+    })
+}
+
+fn meta_match(a: &MetaTrack, b: &MetaTrack) -> bool {
+    if a.id == b.id {
+        return false;
+    }
+    if a.release_id.is_some() && a.release_id == b.release_id {
+        return false;
+    }
+    if (a.duration_ms - b.duration_ms).abs() > RECORDING_SLACK_MS {
+        return false;
+    }
+    if a.version_tags != b.version_tags {
+        return false;
+    }
+    if a.title_key.is_empty() || b.title_key.is_empty() {
+        return false;
+    }
+    if a.title_key != b.title_key
+        && !same_dual_title(&a.title, &b.title, song_key)
+        && !same_translit(&a.title_key, &b.title_key)
+    {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (&a.isrc, &b.isrc)
+        && x != y
+    {
+        return false;
+    }
+    if let (Some(x), Some(y)) = (&a.recording_mbid, &b.recording_mbid)
+        && x != y
+    {
+        return false;
+    }
+    same_artist_ids_or_keys(&a.artist_ids, &a.credit_keys, &b.artist_ids, &b.credit_keys)
+}
 
 /// What decides whether a track is the same recording as another one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,7 +365,92 @@ pub(crate) fn link_in(c: &Connection, a: &str, b: &str, how: &str, at: i64, devi
             like_row_in(c, t, false, like_at, device)?;
         }
     }
+    crate::masters::settle_wishlist_in(c, a)?;
+    crate::masters::settle_wishlist_in(c, b)?;
     Ok(true)
+}
+
+/// Fast single-track metadata linking inside an existing write transaction.
+/// Links `track` with any eligible cross-release twin (at least one side having
+/// a real local file) matching strict metadata rules. Returns how many links
+/// were added.
+pub(crate) fn link_recording_for_track_in(tx: &Connection, track: &str) -> Result<usize> {
+    let me: Option<MetaTrack> = tx
+        .prepare_cached(&format!(
+            "SELECT {META_TRACK_COLS} FROM track t
+              WHERE t.id = ?1 AND t.deleted_at IS NULL
+                AND coalesce(t.active_quality, 0) != {clip}
+                AND t.duration_ms IS NOT NULL",
+            clip = score::STREAM_YOUTUBE_CLIP,
+        ))?
+        .query_row([track], meta_track_from_row)
+        .optional()?;
+    let Some(me) = me else { return Ok(0) };
+    if !me.real_local && !me.eligible {
+        return Ok(0);
+    }
+    let other_guard = if me.real_local {
+        meta_eligible_sql!()
+    } else {
+        "(t.has_local = 1 AND coalesce(t.active_quality, 0) > 295)"
+    };
+    let sql = format!(
+        "SELECT {META_TRACK_COLS} FROM track t
+          WHERE t.deleted_at IS NULL AND t.id != ?1
+            AND coalesce(t.active_quality, 0) != {clip}
+            AND t.duration_ms IS NOT NULL
+            AND abs(t.duration_ms - ?2) <= {slack}
+            AND NOT (?3 IS NOT NULL AND t.release_id = ?3)
+            AND {other_guard}
+            AND NOT EXISTS (SELECT 1 FROM recording_link la
+                              JOIN recording_link lb ON lb.recording = la.recording
+                             WHERE la.track_id = ?1 AND lb.track_id = t.id)
+            AND NOT EXISTS (SELECT 1 FROM recording_apart ra
+                             WHERE (ra.track_id = ?1 AND ra.other_track = t.id)
+                                OR (ra.track_id = t.id AND ra.other_track = ?1))
+          ORDER BY t.has_local DESC, t.active_quality DESC, t.seq",
+        clip = score::STREAM_YOUTUBE_CLIP,
+        slack = RECORDING_SLACK_MS,
+    );
+    let candidates: Vec<MetaTrack> = {
+        let mut stmt = tx.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![&me.id, me.duration_ms, &me.release_id], meta_track_from_row)?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let matched: Vec<String> = candidates
+        .iter()
+        .filter(|other| meta_match(&me, other))
+        .map(|other| other.id.clone())
+        .collect();
+    if matched.is_empty() {
+        return Ok(0);
+    }
+    let device = meta_get(tx, "device_id")?.unwrap_or_default();
+    let at = now_ms();
+    let mut n = 0;
+    for other in &matched {
+        let (a, b) = if me.real_local { (&me.id, other) } else { (other, &me.id) };
+        if link_in(tx, a, b, "meta", at, &device)? {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Runs [`link_recording_for_track_in`] for every live track of `release`.
+pub(crate) fn link_recordings_for_release_in(tx: &Connection, release: &str) -> Result<usize> {
+    let ids: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM track WHERE release_id = ?1 AND deleted_at IS NULL ORDER BY disc_no, track_no, seq",
+        )?;
+        let rows = stmt.query_map([release], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let mut n = 0;
+    for id in &ids {
+        n += link_recording_for_track_in(tx, id)?;
+    }
+    Ok(n)
 }
 
 /// Sets the like row of track `t` (a tombstone only over a live like;
@@ -431,6 +689,398 @@ impl Library {
         })
     }
 
+    /// Best available non-trashed local file belonging to a live
+    /// `recording_link` twin of `track`, preferring real files
+    /// (`quality_score > score::SAVED_STREAM`), then highest `quality_score`
+    /// and oldest `added_at`.
+    pub fn recording_local_source(&self, track: TrackId) -> Result<Option<Source>> {
+        self.read(|c| {
+            let sql = format!(
+                "SELECT {SOURCE_COLS} FROM source
+                  WHERE kind = 'local_file' AND trashed_at IS NULL AND available = 1
+                    AND track_id IN (
+                        SELECT rb.track_id FROM recording_link ra
+                          JOIN recording_link rb ON rb.recording = ra.recording AND rb.track_id != ra.track_id
+                          JOIN track tb ON tb.id = rb.track_id
+                         WHERE ra.track_id = ?1 AND tb.deleted_at IS NULL)
+                  ORDER BY (quality_score > {saved}) DESC, quality_score DESC, added_at ASC, id ASC
+                  LIMIT 1",
+                saved = score::SAVED_STREAM,
+            );
+            Ok(c.prepare_cached(&sql)?
+                .query_row([track.to_string()], source_from_row)
+                .optional()?)
+        })
+    }
+
+    /// Links every live real-local track against eligible cross-release tracks
+    /// matching strict metadata rules (`how = "meta"`). Returns how many new
+    /// links were added.
+    pub fn link_recordings_by_meta(&self) -> Result<usize> {
+        let pairs: Vec<(String, String)> = self.read(|c| {
+            let sql = format!(
+                "SELECT {META_TRACK_COLS} FROM track t
+                  WHERE t.deleted_at IS NULL
+                    AND coalesce(t.active_quality, 0) != {clip}
+                    AND t.duration_ms IS NOT NULL
+                    AND {eligible}
+                  ORDER BY t.duration_ms, t.seq",
+                clip = score::STREAM_YOUTUBE_CLIP,
+                eligible = meta_eligible_sql!(),
+            );
+            let tracks: Vec<MetaTrack> = {
+                let mut stmt = c.prepare_cached(&sql)?;
+                let rows = stmt.query_map([], meta_track_from_row)?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let locals: Vec<usize> = tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| t.real_local.then_some(i))
+                .collect();
+            if locals.is_empty() || tracks.len() < 2 {
+                return Ok(Vec::new());
+            }
+            let links: HashMap<String, String> = {
+                let mut stmt = c.prepare_cached("SELECT track_id, recording FROM recording_link")?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let aparts: HashSet<(String, String)> = {
+                let mut stmt = c.prepare_cached("SELECT track_id, other_track FROM recording_apart")?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let mut out = Vec::new();
+            for &li in &locals {
+                let a = &tracks[li];
+                let lo = tracks.partition_point(|t| t.duration_ms < a.duration_ms - RECORDING_SLACK_MS);
+                let mut j = lo;
+                while j < tracks.len() && tracks[j].duration_ms <= a.duration_ms + RECORDING_SLACK_MS {
+                    let b = &tracks[j];
+                    j += 1;
+                    if b.real_local && li >= j - 1 {
+                        continue;
+                    }
+                    if a.id == b.id {
+                        continue;
+                    }
+                    if let (Some(ga), Some(gb)) = (links.get(&a.id), links.get(&b.id))
+                        && ga == gb
+                    {
+                        continue;
+                    }
+                    if !meta_match(a, b) {
+                        continue;
+                    }
+                    let key = if a.id <= b.id {
+                        (a.id.clone(), b.id.clone())
+                    } else {
+                        (b.id.clone(), a.id.clone())
+                    };
+                    if aparts.contains(&key) {
+                        continue;
+                    }
+                    out.push((a.id.clone(), b.id.clone()));
+                }
+            }
+            Ok(out)
+        })?;
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let device = self.device_id();
+        let now = self.tick();
+        self.write(|tx| {
+            let mut n = 0;
+            for (a, b) in &pairs {
+                if link_in(tx, a, b, "meta", now, device.as_str())? {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    /// Runs strict metadata linking for a single track; returns how many new
+    /// links were added.
+    pub fn link_recording_by_meta(&self, track: TrackId) -> Result<usize> {
+        let tid = track.to_string();
+        self.write(|tx| link_recording_for_track_in(tx, &tid))
+    }
+
+    /// Runs strict metadata linking for every live track of `release`; returns
+    /// how many new links were added.
+    pub fn link_recordings_for_release(&self, release: ReleaseId) -> Result<usize> {
+        let rid = release.to_string();
+        self.write(|tx| link_recordings_for_release_in(tx, &rid))
+    }
+
+    /// Read-only check: whether `track` matches any live cross-release track
+    /// with a real local file by strict metadata (ignoring eligibility, still
+    /// respecting `recording_apart` and excluding YouTube clips).
+    pub fn has_matching_local_recording(&self, track: TrackId) -> Result<bool> {
+        self.read(|c| {
+            let tid = track.to_string();
+            let me: Option<MetaTrack> = c
+                .prepare_cached(&format!(
+                    "SELECT {META_TRACK_COLS} FROM track t
+                      WHERE t.id = ?1 AND t.deleted_at IS NULL
+                        AND coalesce(t.active_quality, 0) != {clip}
+                        AND t.duration_ms IS NOT NULL",
+                    clip = score::STREAM_YOUTUBE_CLIP,
+                ))?
+                .query_row([&tid], meta_track_from_row)
+                .optional()?;
+            let Some(me) = me else { return Ok(false) };
+            let sql = format!(
+                "SELECT {META_TRACK_COLS} FROM track t
+                  WHERE t.deleted_at IS NULL AND t.id != ?1
+                    AND t.has_local = 1 AND coalesce(t.active_quality, 0) > {saved}
+                    AND t.duration_ms IS NOT NULL
+                    AND abs(t.duration_ms - ?2) <= {slack}
+                    AND NOT (?3 IS NOT NULL AND t.release_id = ?3)
+                    AND NOT EXISTS (SELECT 1 FROM recording_apart ra
+                                     WHERE (ra.track_id = ?1 AND ra.other_track = t.id)
+                                        OR (ra.track_id = t.id AND ra.other_track = ?1))",
+                saved = score::SAVED_STREAM,
+                slack = RECORDING_SLACK_MS,
+            );
+            let mut stmt = c.prepare_cached(&sql)?;
+            let rows = stmt.query_map(params![&me.id, me.duration_ms, &me.release_id], meta_track_from_row)?;
+            for row in rows {
+                let other = row?;
+                if meta_match(&me, &other) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
+    /// Read-only lookup of a live real-local track on another release matching
+    /// `stream` (by existing link, ISRC, or strict metadata), without mutating
+    /// the database. Ignores whether the local track already has a source of
+    /// `stream`'s service, and respects `recording_apart`.
+    /// Returns `(twin_track_id, twin_release_title, twin_liked)`.
+    pub fn matching_local_recording(&self, stream: &StreamTrack) -> Result<Option<(TrackId, Option<String>, bool)>> {
+        if stream.kind == TrackKind::Video {
+            return Ok(None);
+        }
+        self.read(|c| {
+            let existing = linked(c, "track", stream.id.service, EntityKind::Track, &stream.id.id)?;
+            let stream_release = match stream.album.as_ref().and_then(|a| a.id.as_ref()) {
+                Some(rid) => linked(c, "release", rid.service, EntityKind::Album, &rid.id)?,
+                None => None,
+            };
+            if let Some(eid) = existing.as_deref() {
+                let linked_twin: Option<(TrackId, Option<String>, bool)> = c
+                    .prepare_cached(
+                        "SELECT tb.id, r.title,
+                                EXISTS(SELECT 1 FROM likes lk WHERE lk.target_kind = 'track'
+                                          AND lk.target_id = tb.id AND lk.deleted = 0)
+                           FROM recording_link ra
+                           JOIN recording_link rb ON rb.recording = ra.recording AND rb.track_id != ra.track_id
+                           JOIN track tb ON tb.id = rb.track_id
+                           LEFT JOIN release r ON r.id = tb.release_id
+                          WHERE ra.track_id = ?1 AND tb.deleted_at IS NULL
+                            AND tb.has_local = 1 AND coalesce(tb.active_quality, 0) > ?2
+                          ORDER BY tb.active_quality DESC, tb.seq
+                          LIMIT 1",
+                    )?
+                    .query_row(params![eid, score::SAVED_STREAM], |r| {
+                        Ok((get_id::<TrackId>(r, 0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()?;
+                if linked_twin.is_some() {
+                    return Ok(linked_twin);
+                }
+            }
+            let stream_isrc = normal_isrc(stream.isrc.as_deref());
+            let stream_dur = stream.duration_ms.filter(|&d| d > 0).map(|d| d as i64);
+            if let Some(ref isrc) = stream_isrc {
+                struct IsrcCand {
+                    id: String,
+                    title: String,
+                    release_id: Option<String>,
+                    duration_ms: Option<i64>,
+                    release_title: Option<String>,
+                    liked: bool,
+                }
+                let cands: Vec<IsrcCand> = {
+                    let mut stmt = c.prepare_cached(
+                        "SELECT t.id, t.title, t.release_id, t.duration_ms, r.title,
+                                EXISTS(SELECT 1 FROM likes lk WHERE lk.target_kind = 'track'
+                                          AND lk.target_id = t.id AND lk.deleted = 0)
+                           FROM track t
+                           LEFT JOIN release r ON r.id = t.release_id
+                          WHERE t.deleted_at IS NULL AND t.has_local = 1
+                            AND coalesce(t.active_quality, 0) > ?1
+                            AND t.isrc = ?2
+                          ORDER BY t.active_quality DESC, t.seq",
+                    )?;
+                    let rows = stmt.query_map(params![score::SAVED_STREAM, isrc], |r| {
+                        Ok(IsrcCand {
+                            id: r.get(0)?,
+                            title: r.get(1)?,
+                            release_id: r.get(2)?,
+                            duration_ms: r.get(3)?,
+                            release_title: r.get(4)?,
+                            liked: r.get(5)?,
+                        })
+                    })?;
+                    rows.collect::<rusqlite::Result<_>>()?
+                };
+                for cand in cands {
+                    if existing.as_deref() == Some(cand.id.as_str()) {
+                        continue;
+                    }
+                    if stream_release.is_some() && stream_release == cand.release_id {
+                        continue;
+                    }
+                    if let Some(eid) = existing.as_deref()
+                        && apart_in(c, eid, &cand.id)?
+                    {
+                        continue;
+                    }
+                    if version_pair(&cand.title, &stream.title) {
+                        continue;
+                    }
+                    if let (Some(a), Some(b)) = (stream_dur, cand.duration_ms)
+                        && (a - b).abs() > ISRC_SLACK_MS
+                    {
+                        continue;
+                    }
+                    return Ok(Some((parse(&cand.id)?, cand.release_title, cand.liked)));
+                }
+            }
+            let Some(dur) = stream_dur else { return Ok(None) };
+            let stream_title_key = song_key(&stream.title);
+            if stream_title_key.is_empty() {
+                return Ok(None);
+            }
+            let stream_versions = version_tags(&stream.title);
+            let mut stream_artist_ids: Vec<String> = Vec::new();
+            let mut stream_artist_keys: Vec<String> = Vec::new();
+            for a in &stream.artists {
+                if let Some(remote) = &a.id
+                    && let Some(aid) = linked(c, "artist", remote.service, EntityKind::Artist, &remote.id)?
+                    && !stream_artist_ids.contains(&aid)
+                {
+                    stream_artist_ids.push(aid);
+                }
+                let by_name: Option<String> = c
+                    .prepare_cached("SELECT id FROM artist WHERE sort_key = ?1 ORDER BY seq LIMIT 1")?
+                    .query_row([sort_key(&a.name)], |r| r.get(0))
+                    .optional()?;
+                let aid = match by_name {
+                    Some(id) => Some(id),
+                    None => crate::aliases::alias_of(c, &a.name)?,
+                };
+                if let Some(aid) = aid
+                    && !stream_artist_ids.contains(&aid)
+                {
+                    stream_artist_ids.push(aid);
+                }
+                for k in credit_keys(&a.name) {
+                    if !stream_artist_keys.contains(&k) {
+                        stream_artist_keys.push(k);
+                    }
+                }
+            }
+            if stream_artist_ids.is_empty() && stream_artist_keys.is_empty() {
+                return Ok(None);
+            }
+            let sql = format!(
+                "SELECT {META_TRACK_COLS}, r.title,
+                        EXISTS(SELECT 1 FROM likes lk WHERE lk.target_kind = 'track'
+                                  AND lk.target_id = t.id AND lk.deleted = 0)
+                   FROM track t
+                   LEFT JOIN release r ON r.id = t.release_id
+                  WHERE t.deleted_at IS NULL AND t.has_local = 1
+                    AND coalesce(t.active_quality, 0) > {saved}
+                    AND t.duration_ms IS NOT NULL
+                    AND abs(t.duration_ms - ?1) <= {slack}
+                  ORDER BY t.active_quality DESC, t.seq",
+                saved = score::SAVED_STREAM,
+                slack = RECORDING_SLACK_MS,
+            );
+            let cands: Vec<(MetaTrack, Option<String>, bool)> = {
+                let mut stmt = c.prepare_cached(&sql)?;
+                let rows = stmt.query_map([dur], |r| {
+                    Ok((
+                        meta_track_from_row(r)?,
+                        r.get::<_, Option<String>>(META_TRACK_COL_COUNT)?,
+                        r.get::<_, bool>(META_TRACK_COL_COUNT + 1)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            for (cand, rtitle, liked) in cands {
+                if existing.as_deref() == Some(cand.id.as_str()) {
+                    continue;
+                }
+                if stream_release.is_some() && stream_release == cand.release_id {
+                    continue;
+                }
+                if let Some(eid) = existing.as_deref()
+                    && apart_in(c, eid, &cand.id)?
+                {
+                    continue;
+                }
+                if let (Some(x), Some(y)) = (&stream_isrc, &cand.isrc)
+                    && x != y
+                {
+                    continue;
+                }
+                if cand.version_tags != stream_versions {
+                    continue;
+                }
+                if cand.title_key.is_empty() {
+                    continue;
+                }
+                if cand.title_key != stream_title_key
+                    && !same_dual_title(&cand.title, &stream.title, song_key)
+                    && !same_translit(&cand.title_key, &stream_title_key)
+                {
+                    continue;
+                }
+                if !same_artist_ids_or_keys(
+                    &cand.artist_ids,
+                    &cand.credit_keys,
+                    &stream_artist_ids,
+                    &stream_artist_keys,
+                ) {
+                    continue;
+                }
+                return Ok(Some((parse(&cand.id)?, rtitle, liked)));
+            }
+            Ok(None)
+        })
+    }
+
+    /// Another album `track`'s recording is on (the one with a real local file
+    /// first, then any local file, then the oldest).
+    pub fn recording_album(&self, track: TrackId) -> Result<Option<(ReleaseId, String)>> {
+        self.read(|c| {
+            Ok(c.prepare_cached(
+                "SELECT r.id, r.title FROM recording_link a
+                   JOIN track ta ON ta.id = a.track_id
+                   JOIN recording_link b ON b.recording = a.recording AND b.track_id != a.track_id
+                   JOIN track tb ON tb.id = b.track_id
+                   JOIN release r ON r.id = tb.release_id
+                  WHERE a.track_id = ?1 AND ta.deleted_at IS NULL AND tb.deleted_at IS NULL
+                    AND (ta.release_id IS NULL OR ta.release_id != tb.release_id)
+                  ORDER BY (tb.has_local = 1 AND coalesce(tb.active_quality, 0) > ?2) DESC, tb.has_local DESC, tb.seq
+                  LIMIT 1",
+            )?
+            .query_row(params![track.to_string(), score::SAVED_STREAM], |r| {
+                Ok((get_id::<ReleaseId>(r, 0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?)
+        })
+    }
+
     /// For each linked track, another album its recording is on: the album
     /// and its title (the one with a file first, then the oldest).
     pub fn recording_albums(&self) -> Result<HashMap<TrackId, (ReleaseId, String)>> {
@@ -443,9 +1093,11 @@ impl Library {
                    JOIN release r ON r.id = tb.release_id
                   WHERE ta.deleted_at IS NULL AND tb.deleted_at IS NULL
                     AND (ta.release_id IS NULL OR ta.release_id != tb.release_id)
-                  ORDER BY a.track_id, tb.has_local DESC, tb.seq",
+                  ORDER BY a.track_id, (tb.has_local = 1 AND coalesce(tb.active_quality, 0) > ?1) DESC, tb.has_local DESC, tb.seq",
             )?;
-            let rows = stmt.query_map([], |r| Ok((get_id::<TrackId>(r, 0)?, get_id::<ReleaseId>(r, 1)?, r.get::<_, String>(2)?)))?;
+            let rows = stmt.query_map([score::SAVED_STREAM], |r| {
+                Ok((get_id::<TrackId>(r, 0)?, get_id::<ReleaseId>(r, 1)?, r.get::<_, String>(2)?))
+            })?;
             let mut out = HashMap::new();
             for row in rows {
                 let (t, r, title) = row?;
@@ -754,5 +1406,136 @@ mod tests {
         let after: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
         assert_eq!(after.len(), 2);
         assert_eq!(after[0], recent_track, "recently liked track stays on top: {after:?}");
+    }
+
+    /// Pre-release single (ISRC + real local file + YT ID A + liked) matched
+    /// with a newly released album track (`isrc = None` + YT ID B + 476 ms
+    /// delta): linked by metadata, like spreads, `recording_local = true`,
+    /// `recording_local_source` returns the single's file, and release counts
+    /// include it. Un-added album preview stays unpolluted (`in_library = 0`)
+    /// while read-only `matching_local_recording` still recognises the single.
+    #[test]
+    fn prerelease_single_links_to_album_track_by_metadata_without_polluting_preview() {
+        use nikgob_core::streaming::{AlbumRef, ArtistRef, RemoteId, Service, StreamTrack};
+
+        let lib = Library::open_in_memory().unwrap();
+        let artist = lib.upsert_artist(&nikgob_core::model::Artist::new("nyan.mp3")).unwrap();
+        let credit = ArtistCredit::single("nyan.mp3", Some(artist.id));
+        let title = "если я буду в средневековье у меня будет огромный меч";
+
+        // Pre-release single: local FLAC + ISRC + YT source A + liked.
+        let single_rel = lib.upsert_release(&Release::new(title, credit.clone())).unwrap().id;
+        let mut single = Track::new(title, credit.clone());
+        single.release_id = Some(single_rel);
+        single.isrc = Some("RU1234567890".into());
+        single.duration_ms = Some(142_000);
+        let single = lib.upsert_track(&single).unwrap();
+        let flac = Source::new(single.id, SourceKind::LocalFile, "/music/nyan/sword.flac", Codec::Flac);
+        let flac = lib.add_source(&flac).unwrap();
+        let yt_a = Source::new(single.id, SourceKind::Youtube, "yt-single-A", Codec::Opus);
+        lib.add_source(&yt_a).unwrap();
+        lib.set_external_id(EntityKind::Track, &RemoteId::new(Service::Youtube, "yt-single-A"), single.id.0).unwrap();
+        lib.like(single.id).unwrap();
+
+        // Stream album track on newly released `digital.castle` (no ISRC, YT ID B, +476 ms).
+        let mut st = StreamTrack::new(RemoteId::new(Service::Youtube, "yt-album-B"), title);
+        st.artists = vec![ArtistRef::new(None, "nyan.mp3")];
+        st.album = Some(AlbumRef::new(Some(RemoteId::new(Service::Youtube, "MPREb_dc")), "digital.castle"));
+        st.duration_ms = Some(142_476);
+        st.track_no = Some(3);
+
+        // Read-only matching before inserting anything into the library.
+        let ro = lib.matching_local_recording(&st).unwrap();
+        assert_eq!(ro, Some((single.id, Some(title.to_owned()), true)));
+
+        // Previewing the un-added album creates the track outside the library:
+        // must NOT link or spread likes into `in_library = 1`.
+        let album_track_id = lib.upsert_stream_track(&st).unwrap();
+        let album_rel = lib.get_track(album_track_id).unwrap().unwrap().release_id.unwrap();
+        assert_ne!(album_rel, single_rel);
+        assert!(!lib.same_recording(single.id, album_track_id).unwrap());
+        assert!(!lib.is_liked(album_track_id).unwrap());
+        assert!(!lib.get_track_row(album_track_id).unwrap().unwrap().in_library);
+        assert_eq!(lib.link_recordings_by_meta().unwrap(), 0, "un-added album stays unpolluted");
+        assert!(!lib.is_liked(album_track_id).unwrap());
+        // Read-only matching still recognises the single even with a stream row present.
+        assert_eq!(
+            lib.matching_local_recording(&st).unwrap(),
+            Some((single.id, Some(title.to_owned()), true))
+        );
+
+        // Once the album is added to the library, eager linking links the pair,
+        // spreads the like, and shares the local file.
+        lib.add_release_whole(album_rel).unwrap();
+        assert!(lib.same_recording(single.id, album_track_id).unwrap());
+        assert!(lib.is_liked(album_track_id).unwrap(), "like spread from pre-release single");
+        let row = lib.get_track_row(album_track_id).unwrap().unwrap();
+        assert!(!row.has_local, "has_local stays own-file only");
+        assert!(row.recording_local, "recording_local reflects linked single");
+        assert!(row.is_downloaded());
+        assert!(!row.is_temporary());
+        let shared = lib.recording_local_source(album_track_id).unwrap().unwrap();
+        assert_eq!(shared.id, flac.id);
+        assert_eq!(shared.locator, "/music/nyan/sword.flac");
+        assert_eq!(lib.recording_album(album_track_id).unwrap(), Some((single_rel, title.to_owned())));
+        let rel_row = lib.get_release_row(album_rel).unwrap().unwrap();
+        assert_eq!(rel_row.local_tracks, 1);
+        assert_eq!(rel_row.wanted_local, 1);
+        assert_eq!(lib.count_tracks(crate::TrackFilter::LocalOnly).unwrap(), 2);
+    }
+
+    /// Strict metadata linking rejects version mismatches (`(Live)`, `(Remix)`,
+    /// `(Acoustic)`, `(Instrumental)`, `(TV Size)`), conflicting ISRCs,
+    /// YouTube clips, durations past `RECORDING_SLACK_MS`, and `recording_apart`.
+    #[test]
+    fn metadata_linking_rejects_versions_conflicting_isrc_clips_and_apart() {
+        use nikgob_core::streaming::{AlbumRef, ArtistRef, RemoteId, Service, StreamTrack, TrackKind};
+
+        let lib = Library::open_in_memory().unwrap();
+        let (r_single, r_album) = (album(&lib, "Single"), album(&lib, "Full Album"));
+        let base = song(&lib, "Castle", Some(r_single), Some("ISRC00000001"), 180_000, true);
+
+        let variants = [
+            "Castle (Live)",
+            "Castle (Remix)",
+            "Castle (Acoustic)",
+            "Castle (Instrumental)",
+            "Castle (TV Size)",
+        ];
+        let mut rejected = Vec::new();
+        for title in variants {
+            let id = song(&lib, title, Some(r_album), None, 180_200, false);
+            rejected.push((title, id));
+        }
+        let wrong_isrc = song(&lib, "Castle", Some(r_album), Some("ISRC99999999"), 180_100, false);
+        let too_far = song(&lib, "Castle", Some(r_album), None, 185_000, false);
+
+        // YouTube clip on another release must be excluded even with identical title & duration.
+        let clips_rel = album(&lib, "Clips");
+        let clip_id = song(&lib, "Castle", Some(clips_rel), None, 180_100, false);
+        let mut clip_src = Source::new(clip_id, SourceKind::Youtube, "yt-clip-1", Codec::Opus);
+        clip_src.quality_score = score::STREAM_YOUTUBE_CLIP;
+        lib.add_source(&clip_src).unwrap();
+        lib.like(clip_id).unwrap();
+        let mut clip_st = StreamTrack::new(RemoteId::new(Service::Youtube, "yt-clip-1"), "Castle");
+        clip_st.kind = TrackKind::Video;
+        clip_st.artists = vec![ArtistRef::new(None, "Joe Hisaishi")];
+        clip_st.album = Some(AlbumRef::new(None, "Clips"));
+        clip_st.duration_ms = Some(180_100);
+        assert!(lib.matching_local_recording(&clip_st).unwrap().is_none());
+
+        // `recording_apart` pair must stay unlinked even when metadata matches.
+        let apart_rel = album(&lib, "Anthology");
+        let apart_id = song(&lib, "Castle", Some(apart_rel), None, 180_300, false);
+        lib.set_recording_apart(base, apart_id).unwrap();
+
+        assert_eq!(lib.link_recordings_by_meta().unwrap(), 0);
+        for (label, id) in rejected {
+            assert!(!lib.same_recording(base, id).unwrap(), "{label} must not link");
+        }
+        assert!(!lib.same_recording(base, wrong_isrc).unwrap(), "conflicting ISRC must not link");
+        assert!(!lib.same_recording(base, too_far).unwrap(), "duration delta > 2s must not link");
+        assert!(!lib.same_recording(base, clip_id).unwrap(), "YouTube clip must not link");
+        assert!(!lib.same_recording(base, apart_id).unwrap(), "recording_apart must not link");
     }
 }

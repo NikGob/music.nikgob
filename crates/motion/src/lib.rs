@@ -177,12 +177,32 @@ impl<T: Animatable> Animated<T> {
         (x, v)
     }
 
+    fn state_and_settled(&self, now: f64) -> ([f32; 4], [f32; 4], bool) {
+        if self.from == self.target && self.velocity == [0.0; 4] {
+            return (self.target, [0.0; 4], true);
+        }
+        let (x, v) = self.state(now);
+        let settled = (0..T::LEN).all(|i| {
+            (x[i] - self.target[i]).abs() < self.threshold
+                && (v[i] / 60.0).abs() < self.threshold
+        });
+        if settled {
+            (self.target, [0.0; 4], true)
+        } else {
+            (x, v, false)
+        }
+    }
+
+    /// The value at `now` and whether the spring has settled, computed in a
+    /// single closed-form solve.
+    pub fn value_and_settled(&self, now: f64) -> (T, bool) {
+        let (x, _, settled) = self.state_and_settled(now);
+        (T::from_components(x), settled)
+    }
+
     /// The value at `now`.
     pub fn value(&self, now: f64) -> T {
-        if self.is_settled(now) {
-            return T::from_components(self.target);
-        }
-        T::from_components(self.state(now).0)
+        self.value_and_settled(now).0
     }
 
     pub fn velocity(&self, now: f64) -> T {
@@ -192,14 +212,7 @@ impl<T: Animatable> Animated<T> {
     /// True once every component is within the threshold of its target and
     /// slower than the threshold per frame at 60 Hz.
     pub fn is_settled(&self, now: f64) -> bool {
-        if self.from == self.target && self.velocity == [0.0; 4] {
-            return true;
-        }
-        let (x, v) = self.state(now);
-        (0..T::LEN).all(|i| {
-            (x[i] - self.target[i]).abs() < self.threshold
-                && (v[i] / 60.0).abs() < self.threshold
-        })
+        self.state_and_settled(now).2
     }
 
     /// Move toward `target`, keeping the current position and velocity.
@@ -209,11 +222,7 @@ impl<T: Animatable> Animated<T> {
         if target == self.target {
             return;
         }
-        let (x, v) = if self.is_settled(now) {
-            (self.target, [0.0; 4])
-        } else {
-            self.state(now)
-        };
+        let (x, v, _) = self.state_and_settled(now);
         self.from = x;
         self.velocity = v;
         self.target = target;
@@ -222,11 +231,7 @@ impl<T: Animatable> Animated<T> {
 
     /// Like [`Self::set_target`], switching to another spring for this move.
     pub fn animate_to(&mut self, target: T, spring: Spring, now: f64) {
-        let (x, v) = if self.is_settled(now) {
-            (self.target, [0.0; 4])
-        } else {
-            self.state(now)
-        };
+        let (x, v, _) = self.state_and_settled(now);
         self.from = x;
         self.velocity = v;
         self.target = target.to_components();
@@ -333,6 +338,20 @@ mod tests {
         rest.shift(2.0);
         assert!(rest.is_settled(1.0));
         assert_eq!(rest.value(1.0), 7.0);
+    }
+
+    #[test]
+    fn value_and_settled_matches_separate_queries() {
+        for s in [EXPRESSIVE_FAST_SPATIAL, DEFAULT_EFFECTS, Spring::new(1.5, 300.0)] {
+            let mut a = Animated::new(0.0_f32, s).with_threshold(0.001);
+            assert_eq!(a.value_and_settled(0.0), (0.0, true));
+            a.set_target(1.0, 0.0);
+            for step in 0..=40 {
+                let t = f64::from(step) * 0.1;
+                assert_eq!(a.value_and_settled(t), (a.value(t), a.is_settled(t)));
+            }
+            assert_eq!(a.value_and_settled(5.0), (1.0, true));
+        }
     }
 
     #[test]

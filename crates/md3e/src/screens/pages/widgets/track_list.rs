@@ -70,7 +70,7 @@ fn is_compilation(tracks: &[TrackRow]) -> bool {
 /// has. A temporary copy does not say it — it is marked as temporary
 /// instead, and keeps asking for the real file.
 pub(crate) fn shows_you_have(t: &TrackRow, mark_local: bool) -> bool {
-    mark_local && t.has_local && !t.temporary
+    mark_local && t.is_downloaded() && !t.temporary
 }
 
 /// A track list. Double-click (or click on the number) plays from that
@@ -167,8 +167,13 @@ pub fn track_list_ext(
         match opts.playlist {
             Some(pl) => {
                 if let Some(m) = &o.more {
-                    let (menu, acts) = playlist_track_menu(&m.ctx, menu_key, t, pl, state, &wish);
-                    let act = menu.attach(m).and_then(|i| acts.get(i).copied());
+                    // Built only while it shows (every row has a ⋮).
+                    let act = if Menu::attach_idle(m, menu_key) {
+                        None
+                    } else {
+                        let (menu, acts) = playlist_track_menu(&m.ctx, menu_key, t, pl, state, &wish);
+                        menu.attach(m).and_then(|i| acts.get(i).copied())
+                    };
                     *nav = playlist_track_pick(&m.ctx, act, t, pl, Some(m.rect), pages, state, out).or(nav.take());
                 }
                 let act = if Menu::context_idle(&o.response, menu_key.with("ctx")) {
@@ -362,17 +367,18 @@ fn track_row(
     let streams = matches!(t.source, Some(SourceKind::Spotify | SourceKind::Youtube));
     // A temporary copy has a file, but the real one is still wanted: its
     // place in «Хочу скачать» shows all the same.
-    let wished = (!t.has_local || t.temporary).then(|| wish.of_track(Some(t.id), t.release_id)).flatten();
+    let downloaded = t.is_downloaded();
+    let wished = (!downloaded || t.temporary).then(|| wish.of_track(Some(t.id), t.release_id)).flatten();
     let track_id = t.id;
     // «Весь альбом»: the song is one of the user's (✓, a click takes it out)
     // or not (+, a click puts it in).
     let mark = opts.album_marks.and_then(|m| m.get(i).copied()).zip(t.release_id);
-    let (liked, has_local) = (t.liked, t.has_local);
+    let liked = t.liked;
     let mut menu_resp: Option<Response> = None;
     let mut item = ListItem::new(&t.title)
         .leading(leading)
         .selected(is_cur)
-        .muted(!has_local && (!streams || opts.mark_missing))
+        .muted(!downloaded && (!streams || opts.mark_missing))
         .hover_play(!is_cur)
         .enabled(true)
         .trailing(|ui| {
@@ -390,7 +396,7 @@ fn track_row(
                         out.push(Command::AlbumTrackMine { release, track: track_id, mine: !mine });
                     }
                 }
-                if !has_local || t.temporary {
+                if !downloaded || t.temporary {
                     match wished {
                         Some(st) => {
                             if wish_mark(ui, st, state.prefs.prowlarr_configured, ("track-wish", id, i)).clicked() {
@@ -426,9 +432,9 @@ fn track_row(
                 }
                 let variant = Theme::get(ui.ctx()).scheme.on_surface_variant;
                 ui.label(TypeRole::BodyMedium.style().rich(dur, variant));
-                if !has_local && !streams {
+                if !downloaded && !streams {
                     ui.label(TypeRole::LabelSmall.style().rich(i18n::pages().no_file, variant));
-                } else if !has_local && opts.mark_missing {
+                } else if !downloaded && opts.mark_missing {
                     ui.label(TypeRole::LabelSmall.style().rich(i18n::pages().stream, variant));
                 } else if t.temporary {
                     // A copy saved from a stream until a real file is found.

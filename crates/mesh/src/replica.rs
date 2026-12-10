@@ -53,7 +53,7 @@ use nikgob_core::model::{Codec, Source, SourceKind};
 use nikgob_library::Library;
 use nikgob_core::model::TrackId;
 use nikgob_library::replica::{CheckAnswer, CheckAsk, Held, HeldFile, Keep, MasterItem, MastersPage, Offer, Want, best_offers_for, held_satisfies, held_satisfies_for, plan_tracks, plan_tracks_for};
-use nikgob_view::{Command, MeshCopy, MeshProfile, MeshScope, MeshTransfer};
+use nikgob_view::{Command, MeshCopy, MeshProfile, MeshScope, MeshTransfer, Status};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -90,8 +90,10 @@ use io::{place_master, read_note};
 #[cfg(test)]
 use plan::{masters_bytes, masters_plan, masters_progress, planned_bytes, songs_progress};
 
-/// Files pulled at once per online peer.
+/// Files pulled at once per online LAN peer.
 pub(crate) const AT_ONCE: usize = 2;
+/// Files pulled at once over non-LAN / Tailscale tunnels.
+pub(crate) const TUNNEL_AT_ONCE: usize = 1;
 /// Upper cap on total concurrent pulls across all online owner peers.
 pub(crate) const MAX_AT_ONCE: usize = 6;
 /// How long a peer that failed a transfer is deprioritized behind healthy peers.
@@ -100,9 +102,12 @@ const PEER_COOL: Duration = Duration::from_secs(30);
 const PEER_COOL_MAX: Duration = Duration::from_secs(300);
 /// How far ahead in the queue we scan to keep idle peers busy in parallel.
 const PICK_WINDOW: usize = 32;
-/// Bytes a second all pulls together take at most (the home network and
-/// the music playing keep their room).
+/// Bytes a second all pulls together take at most on LAN (the home network
+/// and the music playing keep their room).
 pub(crate) const RATE: f64 = (32u64 << 20) as f64;
+/// Gentle rate limit when pulling over non-LAN / Tailscale peers so relays
+/// and interactive streaming never get saturated.
+pub(crate) const TUNNEL_RATE: f64 = (3u64 << 20) as f64;
 /// What the pacing lets run ahead of it.
 const BURST: Duration = Duration::from_millis(250);
 /// What is left on the disk: a file that would go below waits.
@@ -305,24 +310,33 @@ impl ReplicaShared {
     }
 }
 
-/// Keeps the pulls' bytes under [`RATE`] together.
-pub(crate) struct Pace {
+struct PaceState {
     rate: f64,
-    next: Mutex<Option<Instant>>,
+    next: Option<Instant>,
+}
+
+/// Keeps the pulls' bytes under its active rate together.
+pub(crate) struct Pace {
+    state: Mutex<PaceState>,
 }
 
 impl Pace {
     pub(crate) fn new(rate: f64) -> Self {
-        Self { rate: rate.max(1.0), next: Mutex::new(None) }
+        Self { state: Mutex::new(PaceState { rate: rate.max(1.0), next: None }) }
+    }
+
+    /// Updates the pacing rate live (e.g. LAN vs. non-LAN / Tailscale).
+    pub(crate) fn set_rate(&self, rate: f64) {
+        self.state.lock().rate = rate.max(1.0);
     }
 
     /// Waits as long as `n` bytes take at the rate.
     pub(crate) async fn take(&self, n: usize) {
         let wait = {
             let now = Instant::now();
-            let mut next = self.next.lock();
-            let at = next.filter(|t| *t > now).unwrap_or(now) + Duration::from_secs_f64(n as f64 / self.rate);
-            *next = Some(at);
+            let mut s = self.state.lock();
+            let at = s.next.filter(|t| *t > now).unwrap_or(now) + Duration::from_secs_f64(n as f64 / s.rate);
+            s.next = Some(at);
             at.saturating_duration_since(now).saturating_sub(BURST)
         };
         if !wait.is_zero() {
@@ -558,7 +572,22 @@ impl Puller {
 
     /// Picks the next launchable job from the front [`PICK_WINDOW`] entries of
     /// `self.queue`, returning the job and its load-balanced peer order.
+    #[cfg(test)]
     fn pick_next_job(&mut self, peers: &[String], now: Instant) -> Option<(Job, Vec<String>)> {
+        self.pick_next_job_for(peers, None, now)
+    }
+
+    /// Like [`Self::pick_next_job`], enforcing [`TUNNEL_AT_ONCE`] for peers not
+    /// in `lan_peers` and preferring direct LAN peers over tunnel peers.
+    fn pick_next_job_for(
+        &mut self,
+        peers: &[String],
+        lan_peers: Option<&HashSet<String>>,
+        now: Instant,
+    ) -> Option<(Job, Vec<String>)> {
+        let non_lan_in_flight: usize = lan_peers.map_or(0, |lan| {
+            self.in_flight.iter().filter(|(peer, _)| !lan.contains(*peer)).map(|(_, n)| *n).sum()
+        });
         let mut idx = 0usize;
         let mut inspected = 0usize;
         while idx < self.queue.len() && inspected < PICK_WINDOW {
@@ -569,15 +598,26 @@ impl Puller {
             }
             inspected += 1;
             let mut ordered = order_peers(&holders, &self.in_flight, &self.peer_fails, now, self.rr_cursor);
+            if let Some(lan) = lan_peers {
+                ordered.sort_by_key(|p| {
+                    let cooling = self.peer_fails.get(p).is_some_and(|(_, until)| now < *until);
+                    (cooling, !lan.contains(p))
+                });
+            }
             let any_healthy = ordered.iter().any(|p| !self.peer_fails.get(p).is_some_and(|(_, until)| now < *until));
             let chosen_pos = ordered.iter().position(|p| {
                 let cooling = self.peer_fails.get(p).is_some_and(|(_, until)| now < *until);
                 if any_healthy && cooling {
                     return false;
                 }
+                let is_lan = lan_peers.is_none_or(|lan| lan.contains(p));
+                if !is_lan && non_lan_in_flight >= TUNNEL_AT_ONCE {
+                    return false;
+                }
+                let cap = if is_lan { AT_ONCE } else { TUNNEL_AT_ONCE };
                 let load = self.in_flight.get(p).copied().unwrap_or(0);
                 let paced = self.peer_start.get(p).is_some_and(|t| now < *t);
-                load < AT_ONCE && !paced
+                load < cap && !paced
             });
             if let Some(pos) = chosen_pos {
                 if pos > 0 {
@@ -596,6 +636,17 @@ impl Puller {
 /// Effective total concurrent pulls across `peer_count` online owner peers.
 pub(crate) fn effective_limit(peer_count: usize) -> usize {
     peer_count.max(1).saturating_mul(AT_ONCE).min(MAX_AT_ONCE)
+}
+
+/// Effective total concurrent pulls given online `peers` and the subset on
+/// direct LAN (`lan_peers`); non-LAN / Tailscale pulls are capped to [`TUNNEL_AT_ONCE`].
+pub(crate) fn effective_limit_for(peers: &[String], lan_peers: &HashSet<String>) -> usize {
+    let lan_count = peers.iter().filter(|p| lan_peers.contains(*p)).count();
+    if lan_count == 0 {
+        TUNNEL_AT_ONCE
+    } else {
+        effective_limit(lan_count)
+    }
 }
 
 /// Orders online `holders` for balanced parallel pulling:
@@ -798,10 +849,27 @@ async fn masters_of(sh: &Arc<Shared>, peer: &str) -> Result<Vec<MasterItem>, Str
 /// A pull's end: the job, the plan it was of, primary peer slot, and outcome.
 type Done = (Job, u64, String, PullOutcome);
 
-/// Active poll cadence while transfers are running or owner peers are online.
+/// Active poll cadence while transfers are running or queued to start.
 const ACTIVE_TICK: Duration = Duration::from_secs(1);
-/// Gentle fallback cadence when idle with no running pulls and no online owner peers.
-const IDLE_TICK: Duration = Duration::from_secs(60);
+
+/// How long the loop sleeps when no pulls are running and the queue is empty:
+/// until [`PLAN_AGAIN`] (or woken earlier by `poke`).
+pub(crate) fn idle_wait(planned_at: Option<Instant>, paused: bool, now: Instant) -> Duration {
+    if paused {
+        return PLAN_AGAIN;
+    }
+    match planned_at {
+        Some(t) => {
+            let elapsed = now.saturating_duration_since(t);
+            if elapsed >= PLAN_AGAIN {
+                PLAN_AGAIN
+            } else {
+                PLAN_AGAIN - elapsed
+            }
+        }
+        None => PLAN_AGAIN,
+    }
+}
 
 /// Pulls what this device should hold, until the mesh stops (it is aborted
 /// then; the running pulls go with it, their parts stay).
@@ -813,9 +881,14 @@ pub(crate) async fn run(sh: Arc<Shared>) {
     let mut tasks: JoinSet<Done> = JoinSet::new();
     turn(&sh, &lib, &me, &ctl, &mut st, &mut tasks).await;
     loop {
-        let running = sh.node.lock().is_some();
-        let idle_offline = tasks.is_empty() && (!running || owner_peers(&sh).is_empty());
-        let wait = if idle_offline { IDLE_TICK } else { ACTIVE_TICK };
+        let paused = ctl.stop.load(Ordering::Relaxed);
+        let wait = if tasks.is_empty() && st.queue.is_empty() {
+            idle_wait(st.planned_at, paused, Instant::now())
+        } else if tasks.is_empty() && paused {
+            PLAN_AGAIN
+        } else {
+            ACTIVE_TICK
+        };
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = sh.replica.poke.notified() => {}
@@ -903,16 +976,18 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
     let running = sh.node.lock().is_some();
     let peers = if running { owner_peers(sh) } else { Vec::new() };
     let assigned = assignment(sh, me, st);
-    let dirs = {
+    let (dirs, buffering) = {
         let st = sh.rt.state();
         let library = st.prefs.library_dir.clone();
         let masters = if st.prefs.masters_dir.as_os_str().is_empty() { library.join(".musiclib").join("masters") } else { st.prefs.masters_dir.clone() };
-        Dirs {
+        let dirs = Dirs {
             library,
             masters,
             opus_only: st.prefs.phone_opus_only,
             opus_bitrate: st.prefs.opus_bitrate.clamp(64, 320),
-        }
+        };
+        let buffering = st.player.status == Status::Buffering;
+        (dirs, buffering)
     };
     let keeps = assigned.as_ref().filter(|a| a.profile.stores() && a.profile.format().ready());
     let Some(a) = keeps.filter(|_| running && !dirs.library.as_os_str().is_empty()).cloned() else {
@@ -947,41 +1022,49 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
     if tasks.is_empty() && !st.in_flight.is_empty() {
         st.in_flight.clear();
     }
+    let lan_peers: HashSet<String> = peers.iter().filter(|p| sh.peer_on_lan(p)).cloned().collect();
+    let using_tunnel = lan_peers.is_empty() || st.in_flight.keys().any(|p| !lan_peers.contains(p));
+    ctl.pace.set_rate(if using_tunnel { TUNNEL_RATE } else { RATE });
     let era = ctl.era.load(Ordering::Relaxed);
-    let limit = effective_limit(peers.len());
-    while tasks.len() < limit && st.room_wait.is_none_or(|t| Instant::now() >= t) {
-        let now = Instant::now();
-        let Some((job, from)) = st.pick_next_job(&peers, now) else { break };
-        let Some(primary) = from.first().cloned() else { continue };
-        // The disks it writes to (the part's and the file's) keep their
-        // reserve, the running pulls' bytes counted.
-        let dest = match &job {
-            Job::Track(_) => dirs.library.as_path(),
-            Job::Master { .. } => dirs.masters.as_path(),
-        };
-        let need = match job.size() {
-            0 => UNKNOWN_SIZE,
-            n => n,
-        };
-        if !has_room(&[dirs.library.as_path(), dest], need, ctl.reserved.load(Ordering::Relaxed)) {
-            log::info!("replica: no room kept on the disk (or its free space not known); the pulls wait");
-            st.queue.push_front(job);
-            st.room_wait = Some(now + ROOM_WAIT);
-            break;
-        }
-        *st.in_flight.entry(primary.clone()).or_insert(0) += 1;
-        st.peer_start.insert(primary.clone(), now + GAP);
-        st.rr_cursor = st.rr_cursor.wrapping_add(1);
-        let mut room = Reserve::new(ctl.clone(), need);
-        let (sh, lib, me, dirs, ctl) = (sh.clone(), lib.clone(), me.to_owned(), dirs.clone(), ctl.clone());
-        tasks.spawn(async move {
-            let outcome = pull(&sh, &lib, &me, &dirs, &job, &from, era, &ctl, &mut room).await;
-            drop(room);
-            if outcome.result.is_ok() {
-                sh.rt.send(Command::ReplicaFileKept);
+    let limit = effective_limit_for(&peers, &lan_peers);
+    if !buffering {
+        while tasks.len() < limit && st.room_wait.is_none_or(|t| Instant::now() >= t) {
+            let now = Instant::now();
+            let Some((job, from)) = st.pick_next_job_for(&peers, Some(&lan_peers), now) else { break };
+            let Some(primary) = from.first().cloned() else { continue };
+            // The disks it writes to (the part's and the file's) keep their
+            // reserve, the running pulls' bytes counted.
+            let dest = match &job {
+                Job::Track(_) => dirs.library.as_path(),
+                Job::Master { .. } => dirs.masters.as_path(),
+            };
+            let need = match job.size() {
+                0 => UNKNOWN_SIZE,
+                n => n,
+            };
+            if !has_room(&[dirs.library.as_path(), dest], need, ctl.reserved.load(Ordering::Relaxed)) {
+                log::info!("replica: no room kept on the disk (or its free space not known); the pulls wait");
+                st.queue.push_front(job);
+                st.room_wait = Some(now + ROOM_WAIT);
+                break;
             }
-            (job, era, primary, outcome)
-        });
+            if !lan_peers.contains(&primary) {
+                ctl.pace.set_rate(TUNNEL_RATE);
+            }
+            *st.in_flight.entry(primary.clone()).or_insert(0) += 1;
+            st.peer_start.insert(primary.clone(), now + GAP);
+            st.rr_cursor = st.rr_cursor.wrapping_add(1);
+            let mut room = Reserve::new(ctl.clone(), need);
+            let (sh, lib, me, dirs, ctl) = (sh.clone(), lib.clone(), me.to_owned(), dirs.clone(), ctl.clone());
+            tasks.spawn(async move {
+                let outcome = pull(&sh, &lib, &me, &dirs, &job, &from, era, &ctl, &mut room).await;
+                drop(room);
+                if outcome.result.is_ok() {
+                    sh.rt.send(Command::ReplicaFileKept);
+                }
+                (job, era, primary, outcome)
+            });
+        }
     }
     show(sh, st, ctl, tasks, false);
 }
@@ -1026,3 +1109,55 @@ fn show(sh: &Shared, st: &mut Puller, ctl: &Ctl, tasks: &JoinSet<Done>, paused: 
 #[cfg(test)]
 #[path = "replica/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tuning_tests {
+    use super::*;
+
+    #[test]
+    fn idle_wait_sleeps_until_plan_again_without_spinning() {
+        let t0 = Instant::now();
+        assert_eq!(idle_wait(None, false, t0), PLAN_AGAIN);
+        assert_eq!(idle_wait(Some(t0), false, t0), PLAN_AGAIN);
+        assert_eq!(idle_wait(Some(t0), false, t0 + Duration::from_secs(40)), PLAN_AGAIN - Duration::from_secs(40));
+        assert_eq!(idle_wait(Some(t0), false, t0 + PLAN_AGAIN), PLAN_AGAIN);
+        assert_eq!(idle_wait(Some(t0), true, t0 + Duration::from_secs(10)), PLAN_AGAIN);
+    }
+
+    #[test]
+    fn tunnel_peers_cap_concurrency_to_one_and_prefer_lan() {
+        let now = Instant::now();
+        let peers = vec!["ts1".to_owned(), "ts2".to_owned()];
+        let no_lan: HashSet<String> = HashSet::new();
+        assert_eq!(effective_limit_for(&peers, &no_lan), TUNNEL_AT_ONCE);
+
+        let mut st = Puller::default();
+        let m1 = MasterItem { hash: "a".repeat(64), codec: "flac".into(), size: 100, tracks: Vec::new() };
+        let m2 = MasterItem { hash: "b".repeat(64), codec: "flac".into(), size: 100, tracks: Vec::new() };
+        st.queue.push_back(Job::Master { item: m1, from: vec!["ts1".into()] });
+        st.queue.push_back(Job::Master { item: m2, from: vec!["ts2".into()] });
+        st.in_flight.insert("ts1".into(), 1);
+        assert!(st.pick_next_job_for(&peers, Some(&no_lan), now).is_none(), "tunnel cap is 1 total");
+
+        let mixed = vec!["ts1".to_owned(), "lan1".to_owned()];
+        let lan: HashSet<String> = ["lan1".to_owned()].into();
+        assert_eq!(effective_limit_for(&mixed, &lan), AT_ONCE);
+        let mut st2 = Puller::default();
+        let m3 = MasterItem { hash: "c".repeat(64), codec: "flac".into(), size: 100, tracks: Vec::new() };
+        st2.queue.push_back(Job::Master { item: m3, from: vec!["ts1".into(), "lan1".into()] });
+        let (_, order) = st2.pick_next_job_for(&mixed, Some(&lan), now).expect("LAN peer picked");
+        assert_eq!(order[0], "lan1", "direct LAN peer preferred ahead of Tailscale peer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pace_rate_adjusts_live() {
+        let pace = Pace::new(RATE);
+        pace.set_rate(TUNNEL_RATE);
+        let start = Instant::now();
+        // 6 MiB in 1.5 MiB chunks at 3 MiB/s takes exactly 2 s (minus 250 ms burst).
+        for _ in 0..4 {
+            pace.take(3 << 19).await;
+        }
+        assert!(start.elapsed() >= Duration::from_secs(2) - BURST);
+    }
+}

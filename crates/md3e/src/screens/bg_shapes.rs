@@ -11,14 +11,13 @@
 //! reopening Now Playing continues where it was; nothing moves while paused
 //! (bouncing shapes still land).
 
-use std::borrow::Cow;
 use std::f32::consts::TAU;
 
 use egui::{Color32, Rect, Shape, Ui, pos2, vec2};
 use nikgob_shapes::{MaterialShape, paint as shape_paint};
 use nikgob_view::{BgShapes, Prefs};
 
-use super::now_playing::{pair_morph, shape_cubics};
+use super::now_playing::pair_morph;
 use crate::{Theme, components::anim};
 
 /// The shapes they are drawn from (caelestia's pool plus a few softer ones).
@@ -59,7 +58,7 @@ const MAX_SIZE: f32 = 124.0;
 /// Seconds a shape takes to turn into another.
 const MORPH_S: f32 = 0.55;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Body {
     /// Centre, relative to the field's top-left.
     x: f32,
@@ -220,58 +219,66 @@ pub(crate) fn hue_color(s: &crate::ColorScheme, i: u8) -> Color32 {
 /// [`paint`] with the field kept under `id`, shapes sized by `scale`.
 #[allow(clippy::too_many_arguments)]
 fn field(ui: &Ui, id: egui::Id, rect: Rect, prefs: &Prefs, look: Look, playing: bool, kick: f32, transients: &[f32], bass: f32) {
-    let scale = look.scale;
+    let base_scale = look.scale;
     let mode = prefs.bg_shapes;
     if mode == BgShapes::Off || !rect.is_positive() {
         return;
     }
     let ctx = ui.ctx();
     let theme = Theme::get(ctx);
-    let count = prefs.bg_shapes_count.clamp(4, 32) as usize;
-    let mut f: Field = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
-    if f.rng == 0 {
-        f.rng = 0x9E37_79B9_7F4A_7C15;
-    }
-    let (w, h) = (rect.width(), rect.height());
-    f.jump = look.jump;
-    if f.mode != Some(mode) || f.count != count || f.bodies.is_empty() {
-        f.reset(mode, count, w, h);
-        f.size = rect.size();
-        if look.prewarm {
-            // Two quiet seconds: bouncing shapes land, the others spread.
-            let s = scale * prefs.bg_shapes_size.clamp(0.5, 2.0);
-            for _ in 0..120 {
-                step(&mut f, mode, 1.0 / 60.0, s, false, 0.0, &[], 0.0, 1.0, w, h);
-            }
-        }
-    } else if f.size != rect.size() {
-        // Keep the picture when the window resizes.
-        let (sx, sy) = (w / f.size.x.max(1.0), h / f.size.y.max(1.0));
-        for b in &mut f.bodies {
-            b.x *= sx;
-            b.y *= sy;
-        }
-        f.size = rect.size();
-    }
-
     let now = anim::now(ctx);
-    let dt = if f.last == 0.0 { 1.0 / 60.0 } else { (now - f.last).clamp(0.0, 0.05) as f32 };
-    f.last = now;
-    let scale = scale * prefs.bg_shapes_size.clamp(0.5, 2.0);
+    let ppp = super::stage::ppp(ctx).max(0.01);
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+    let count = prefs.bg_shapes_count.clamp(4, 32) as usize;
+    let (w, h) = (rect.width(), rect.height());
+    let scale = base_scale * prefs.bg_shapes_size.clamp(0.5, 2.0);
     let react = prefs.bg_shapes_react.clamp(0.0, 2.0);
     let speed = prefs.bg_shapes_speed.clamp(0.25, 3.0);
     let moving = !theme.reduced_motion && (playing || mode == BgShapes::Bounce);
-    let mut busy = false;
-    if moving {
-        busy = step(&mut f, mode, dt * speed, scale, playing, kick, transients, bass, react, w, h);
-    } else if mode == BgShapes::Bounce {
-        // Nothing falls without motion: they lie where they would land.
-        for b in &mut f.bodies {
-            b.y = h - b.size * scale * 0.5;
+
+    let mut shapes = Vec::with_capacity(count * 3);
+    let busy = ctx.data_mut(|d| {
+        let f = d.get_temp_mut_or_default::<Field>(id);
+        if f.rng == 0 {
+            f.rng = 0x9E37_79B9_7F4A_7C15;
         }
+        f.jump = look.jump;
+        if f.mode != Some(mode) || f.count != count || f.bodies.is_empty() {
+            f.reset(mode, count, w, h);
+            f.size = rect.size();
+            if look.prewarm {
+                // Two quiet seconds: bouncing shapes land, the others spread.
+                for _ in 0..120 {
+                    step(f, mode, 1.0 / 60.0, scale, false, 0.0, &[], 0.0, 1.0, w, h);
+                }
+            }
+        } else if f.size != rect.size() {
+            // Keep the picture when the window resizes.
+            let (sx, sy) = (w / f.size.x.max(1.0), h / f.size.y.max(1.0));
+            for b in &mut f.bodies {
+                b.x *= sx;
+                b.y *= sy;
+            }
+            f.size = rect.size();
+        }
+
+        let dt = if f.last == 0.0 { 1.0 / 60.0 } else { (now - f.last).clamp(0.0, 0.05) as f32 };
+        f.last = now;
+        let mut busy = false;
+        if moving {
+            busy = step(f, mode, dt * speed, scale, playing, kick, transients, bass, react, w, h);
+        } else if mode == BgShapes::Bounce {
+            // Nothing falls without motion: they lie where they would land.
+            for b in &mut f.bodies {
+                b.y = h - b.size * scale * 0.5;
+            }
+        }
+        draw(&mut shapes, rect, f, &theme, ppp, mode, prefs, scale, look.vis);
+        busy
+    });
+    if !shapes.is_empty() {
+        painter.extend(shapes);
     }
-    draw(ui, rect, &f, mode, prefs, scale, look.vis);
-    ctx.data_mut(|d| d.insert_temp(id, f));
     if busy || (moving && playing) {
         ctx.request_repaint();
     }
@@ -403,12 +410,10 @@ fn step(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw(ui: &Ui, rect: Rect, f: &Field, mode: BgShapes, prefs: &Prefs, scale: f32, vis: f32) {
-    let theme = Theme::get(ui.ctx());
+fn draw(out: &mut Vec<Shape>, rect: Rect, f: &Field, theme: &Theme, ppp: f32, mode: BgShapes, prefs: &Prefs, scale: f32, vis: f32) {
     let s = theme.scheme;
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    // On the settings' stage the feather follows its scale.
-    let opts = shape_paint::FillOptions::for_ppp(super::stage::ppp(ui.ctx()));
+    // Soft background silhouettes need only ~0.5 px curve flattening accuracy.
+    let opts = shape_paint::FillOptions { tolerance: 0.5 / ppp, feather: 1.0 / ppp };
     let opacity = prefs.bg_shapes_opacity.clamp(0.25, 2.0);
     let (colors, alphas): ([Color32; 4], [f32; 4]) = match prefs.bg_shapes_colors {
         1 => ([s.primary; 4], if theme.dark { [0.10, 0.07, 0.05, 0.12] } else { [0.16, 0.11, 0.08, 0.2] }),
@@ -443,24 +448,29 @@ fn draw(ui: &Ui, rect: Rect, f: &Field, mode: BgShapes, prefs: &Prefs, scale: f3
         let (bw, bh) = (size * swell * sx, size * swell * sy);
         let center = pos2(rect.left() + b.x, rect.top() + b.y + (size - bh) * 0.5);
         let shape_rect = Rect::from_center_size(center, vec2(bw, bh));
-        let cubics: Cow<'_, [_]> = if b.morph < 1.0 {
+        let morphed = if b.morph < 1.0 {
             // Ease out with a touch of overshoot.
             let x = b.morph;
             let t = 1.0 - (-6.0 * x).exp() * (7.0 * x).cos();
-            Cow::Owned(pair_morph(POOL[b.from], POOL[b.shape]).as_cubics(t.clamp(0.0, 1.1)))
+            Some(pair_morph(POOL[b.from], POOL[b.shape]).as_cubics(t.clamp(0.0, 1.1)))
         } else {
-            Cow::Borrowed(shape_cubics(POOL[b.shape]))
+            None
         };
+        let shape = POOL[b.shape];
         let rot = b.rot.to_radians().rem_euclid(TAU);
+        let fill_body = |r: Rect, c: Color32| match &morphed {
+            Some(cubics) => shape_paint::fill_mesh(cubics, r, rot, c, &opts),
+            None => shape_paint::fill_material_mesh_centred(shape, r, rot, c, &opts),
+        };
         let base = (alphas[b.color] * opacity * vis).min(1.0);
         let color = colors[b.color];
         if mode == BgShapes::Float && b.glow > 0.02 {
             // A soft halo: the same shape, larger and fainter, twice.
             for (grow, a) in [(1.55, 0.18), (1.25, 0.32)] {
                 let halo = Rect::from_center_size(center, shape_rect.size() * (1.0 + (grow - 1.0) * b.glow));
-                let mesh = shape_paint::fill_mesh(&cubics, halo, rot, color.gamma_multiply((a * b.glow * opacity.min(1.5) * vis).min(1.0)), &opts);
+                let mesh = fill_body(halo, color.gamma_multiply((a * b.glow * opacity.min(1.5) * vis).min(1.0)));
                 if !mesh.is_empty() {
-                    painter.add(Shape::mesh(mesh));
+                    out.push(Shape::mesh(mesh));
                 }
             }
         }
@@ -469,9 +479,9 @@ fn draw(ui: &Ui, rect: Rect, f: &Field, mode: BgShapes, prefs: &Prefs, scale: f3
             BgShapes::Bounce | BgShapes::Morph => base * (1.0 + 0.6 * b.glow),
             BgShapes::Off => base,
         };
-        let mesh = shape_paint::fill_mesh(&cubics, shape_rect, rot, color.gamma_multiply(lit.min(1.0)), &opts);
+        let mesh = fill_body(shape_rect, color.gamma_multiply(lit.min(1.0)));
         if !mesh.is_empty() {
-            painter.add(Shape::mesh(mesh));
+            out.push(Shape::mesh(mesh));
         }
     }
 }

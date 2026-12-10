@@ -529,6 +529,21 @@ impl RecsState {
         self.discover.is_busy()
     }
 
+    #[cfg(test)]
+    pub(crate) fn plays_count(&self) -> u32 {
+        self.plays
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_due(&self) -> bool {
+        self.due.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_due(&mut self) {
+        self.due = None;
+    }
+
     pub(crate) fn new(tx: Sender<Internal>) -> Self {
         Self {
             tx,

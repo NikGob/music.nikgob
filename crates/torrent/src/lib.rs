@@ -47,12 +47,25 @@ use crate::state::StateFile;
 
 type ManagedTorrentHandle = Arc<ManagedTorrent>;
 
+/// Default cap on simultaneously active seeding torrents.
+pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
+
+/// Per-torrent connected peer cap (librqbit defaults to 128).
+const PEER_LIMIT: usize = 24;
+/// Maximum concurrent incoming TCP handshakes awaiting info-hash matching.
+const MAX_PENDING_INCOMING_HANDSHAKE_CHECKS: usize = 32;
+/// Tracker announce interval applied to added torrents (30 minutes).
+const FORCE_TRACKER_INTERVAL: Duration = Duration::from_secs(1800);
+/// Maximum concurrent metadata resolves inside [`TorrentClient::inspect`].
+const MAX_CONCURRENT_INSPECTS: usize = 2;
 /// How long `inspect` waits for a magnet's metadata.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long `add` waits for a magnet's metadata.
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
-/// How often the background health task probes DHT / session liveness.
+/// How often the background health task probes DHT / session liveness while downloading.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30);
+/// Health probe interval when all live torrents are finished seeds or idle.
+const SEED_ONLY_HEALTH_INTERVAL: Duration = Duration::from_secs(120);
 /// How long a localhost BEP-5 DHT ping waits for a reply.
 const DHT_PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Consecutive missed DHT probes before restarting the session.
@@ -94,6 +107,8 @@ pub struct TorrentConfig {
     pub seed_days: u32,
     /// Cap on total uploaded GiB across held torrents; 0 = none.
     pub seed_limit_gb: u32,
+    /// Maximum completed torrents actively seeding at once; 0 = unlimited.
+    pub max_active_seeds: usize,
     /// Download limit in KiB/s; 0 = unlimited.
     pub download_limit_kbps: u32,
     /// Upload limit in KiB/s; 0 = unlimited.
@@ -107,6 +122,7 @@ impl TorrentConfig {
             seed_ratio: self.seed_ratio,
             seed_days: self.seed_days,
             seed_limit_gb: self.seed_limit_gb,
+            max_active_seeds: self.max_active_seeds,
         }
     }
 }
@@ -115,7 +131,7 @@ impl TorrentConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct NetOptions {
     pub dht: bool,
-    /// Accept incoming peer connections (TCP + uTP, random port).
+    /// Accept incoming peer connections (TCP, random port).
     pub listen: bool,
     pub upnp: bool,
     pub local_discovery: bool,
@@ -127,7 +143,7 @@ impl Default for NetOptions {
             dht: true,
             listen: true,
             upnp: true,
-            local_discovery: true,
+            local_discovery: false,
         }
     }
 }
@@ -190,8 +206,14 @@ struct Inner {
     state: Mutex<StateFile>,
     /// Writes the sidecar off the polling thread.
     saver: state::Saver,
+    /// Caps concurrent magnet/torrent metadata resolves in `inspect`.
+    inspect_sem: Arc<tokio::sync::Semaphore>,
     /// Consecutive missed localhost DHT probes.
     dht_misses: AtomicU32,
+    /// When the last blocking localhost DHT probe ran.
+    last_dht_probe: Mutex<Option<std::time::Instant>>,
+    /// Wakes the background health task when a torrent becomes active.
+    health_poke: Arc<tokio::sync::Notify>,
     /// Prevents overlapping session recovery restarts.
     recovering: AtomicBool,
     /// Set once `shutdown` begins so background recovery does not restart.
@@ -296,11 +318,64 @@ fn probe_dht_blocking(addr: SocketAddr) -> bool {
     }
 }
 
-async fn open_session(
-    cfg: &TorrentConfig,
-    net: NetOptions,
-    listener_mode: ListenerMode,
-) -> Result<Arc<Session>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionActivity {
+    /// Zero non-paused torrents in the session.
+    Idle,
+    /// At least one non-paused torrent, and all of them are finished seeds.
+    SeedingOnly,
+    /// At least one active downloading, initializing, or errored torrent.
+    Active,
+}
+
+fn health_interval_for(activity: SessionActivity) -> Duration {
+    match activity {
+        SessionActivity::Active => HEALTH_INTERVAL,
+        SessionActivity::SeedingOnly | SessionActivity::Idle => SEED_ONLY_HEALTH_INTERVAL,
+    }
+}
+
+fn upnp_enabled(cfg: &TorrentConfig, net: NetOptions) -> bool {
+    net.upnp && !cfg.no_seed
+}
+
+fn session_activity(session: &Session) -> (SessionActivity, bool) {
+    session.with_torrents(|it| {
+        let mut non_paused = 0usize;
+        let mut active = false;
+        let mut dispatcher_err = false;
+        for (_, h) in it {
+            let st = h.stats();
+            if matches!(st.state, TorrentStatsState::Error)
+                && st.error.as_deref().is_some_and(is_dispatcher_error)
+            {
+                dispatcher_err = true;
+            }
+            match st.state {
+                TorrentStatsState::Paused | TorrentStatsState::Initializing { paused: true } => {}
+                TorrentStatsState::Live if st.finished => {
+                    non_paused += 1;
+                }
+                TorrentStatsState::Live
+                | TorrentStatsState::Initializing { paused: false }
+                | TorrentStatsState::Error => {
+                    non_paused += 1;
+                    active = true;
+                }
+            }
+        }
+        let activity = if non_paused == 0 {
+            SessionActivity::Idle
+        } else if active {
+            SessionActivity::Active
+        } else {
+            SessionActivity::SeedingOnly
+        };
+        (activity, dispatcher_err)
+    })
+}
+
+async fn start_session(cfg: &TorrentConfig, net: NetOptions) -> Result<Arc<Session>> {
     let dht = net.dht.then(|| DhtSessionConfig {
         persistence: Some(librqbit::dht::DhtPersistenceConfig {
             config_filename: Some(cfg.state_dir.join("dht.json")),
@@ -309,8 +384,9 @@ async fn open_session(
         ..Default::default()
     });
     let listen = net.listen.then(|| ListenerOptions {
-        mode: listener_mode,
-        enable_upnp_port_forwarding: net.upnp,
+        mode: ListenerMode::TcpOnly,
+        enable_upnp_port_forwarding: upnp_enabled(cfg, net),
+        max_pending_incoming_handshake_checks: MAX_PENDING_INCOMING_HANDSHAKE_CHECKS,
         ..Default::default()
     });
     let opts = SessionOptions {
@@ -321,6 +397,7 @@ async fn open_session(
             folder: Some(cfg.state_dir.join("session")),
         }),
         ratelimits: limits(cfg),
+        peer_limit: Some(PEER_LIMIT),
         disable_local_service_discovery: !net.local_discovery,
         ..Default::default()
     };
@@ -329,22 +406,28 @@ async fn open_session(
         .map_err(engine)
 }
 
-async fn start_session(cfg: &TorrentConfig, net: NetOptions) -> Result<Arc<Session>> {
-    match open_session(cfg, net, ListenerMode::TcpAndUtp).await {
-        Ok(s) => Ok(s),
-        Err(err) if net.listen => {
-            log::warn!("torrent: TcpAndUtp listener failed ({err}), falling back to TcpOnly");
-            open_session(cfg, net, ListenerMode::TcpOnly).await
-        }
-        Err(err) => Err(err),
-    }
-}
-
 /// A status plus what the policy needs, computed in one pass over a handle.
 struct Snapshot {
     status: TorrentStatus,
     complete: bool,
+    live: bool,
+    auto_paused: bool,
     completed_age: Option<Duration>,
+}
+
+fn policy_items(snaps: &[Snapshot]) -> Vec<PolicyItem> {
+    snaps
+        .iter()
+        .map(|s| PolicyItem {
+            id: s.status.id,
+            complete: s.complete,
+            live: s.live,
+            auto_paused: s.auto_paused,
+            total: s.status.total,
+            uploaded: s.status.uploaded,
+            completed_age: s.completed_age,
+        })
+        .collect()
 }
 
 impl TorrentClient {
@@ -373,21 +456,28 @@ impl TorrentClient {
                 cfg: Mutex::new(cfg),
                 state: Mutex::new(state),
                 saver,
+                inspect_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_INSPECTS)),
                 dht_misses: AtomicU32::new(0),
+                last_dht_probe: Mutex::new(None),
+                health_poke: Arc::new(tokio::sync::Notify::new()),
                 recovering: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),
                 health_task: Mutex::new(None),
             }),
         };
 
+        client.enforce_seed_slots_on_start().await;
+
         if net.dht || net.listen {
             let weak = Arc::downgrade(&client.inner);
+            let poke = Arc::clone(&client.inner.health_poke);
             let handle = tokio::spawn(async move {
-                let mut tick = tokio::time::interval(HEALTH_INTERVAL);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                tick.tick().await;
+                let mut wait = HEALTH_INTERVAL;
                 loop {
-                    tick.tick().await;
+                    let woken = tokio::select! {
+                        _ = tokio::time::sleep(wait) => false,
+                        _ = poke.notified() => true,
+                    };
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
@@ -395,7 +485,10 @@ impl TorrentClient {
                     if c.inner.stopped.load(Ordering::Acquire) {
                         break;
                     }
-                    c.check_health().await;
+                    if !woken {
+                        c.check_health().await;
+                    }
+                    wait = c.next_health_interval();
                 }
             });
             *lock(&client.inner.health_task) = Some(handle);
@@ -406,6 +499,11 @@ impl TorrentClient {
 
     fn session(&self) -> Arc<Session> {
         Arc::clone(&lock(&self.inner.session))
+    }
+
+    fn next_health_interval(&self) -> Duration {
+        let (activity, _) = session_activity(&self.session());
+        health_interval_for(activity)
     }
 
     /// Checks whether the session, DHT, and uTP dispatchers are still alive,
@@ -419,6 +517,13 @@ impl TorrentClient {
         if session.cancellation_token().is_cancelled() {
             return self.recover("session cancelled", &session).await.is_ok();
         }
+        let (activity, dispatcher_err) = session_activity(&session);
+        if dispatcher_err {
+            return self
+                .recover("uTP/DHT dispatcher error", &session)
+                .await
+                .is_ok();
+        }
         if self.inner.net.dht {
             match session.get_dht() {
                 None => {
@@ -431,40 +536,41 @@ impl TorrentClient {
                         .is_ok();
                 }
                 Some(dht) => {
-                    let addr = dht.listen_addr();
-                    let alive = tokio::task::spawn_blocking(move || probe_dht_blocking(addr))
-                        .await
-                        .unwrap_or(false);
-                    if alive {
-                        self.inner.dht_misses.store(0, Ordering::Relaxed);
-                    } else {
-                        let misses = self.inner.dht_misses.fetch_add(1, Ordering::Relaxed) + 1;
-                        if misses >= DHT_MISS_LIMIT {
-                            return self
-                                .recover("DHT stopped answering", &session)
-                                .await
-                                .is_ok();
+                    // Skip active localhost UDP pings when no non-paused torrents exist,
+                    // and space probes to 120 s when all live torrents are finished seeds.
+                    let should_probe = match activity {
+                        SessionActivity::Idle => {
+                            self.inner.dht_misses.store(0, Ordering::Relaxed);
+                            false
+                        }
+                        SessionActivity::SeedingOnly => lock(&self.inner.last_dht_probe)
+                            .is_none_or(|at| {
+                                at.elapsed()
+                                    >= SEED_ONLY_HEALTH_INTERVAL
+                                        .saturating_sub(Duration::from_secs(1))
+                            }),
+                        SessionActivity::Active => true,
+                    };
+                    if should_probe {
+                        *lock(&self.inner.last_dht_probe) = Some(std::time::Instant::now());
+                        let addr = dht.listen_addr();
+                        let alive = tokio::task::spawn_blocking(move || probe_dht_blocking(addr))
+                            .await
+                            .unwrap_or(false);
+                        if alive {
+                            self.inner.dht_misses.store(0, Ordering::Relaxed);
+                        } else {
+                            let misses = self.inner.dht_misses.fetch_add(1, Ordering::Relaxed) + 1;
+                            if misses >= DHT_MISS_LIMIT {
+                                return self
+                                    .recover("DHT stopped answering", &session)
+                                    .await
+                                    .is_ok();
+                            }
                         }
                     }
                 }
             }
-        }
-        let dispatcher_err = session.with_torrents(|it| {
-            for (_, h) in it {
-                let st = h.stats();
-                if matches!(st.state, TorrentStatsState::Error)
-                    && st.error.as_deref().is_some_and(is_dispatcher_error)
-                {
-                    return true;
-                }
-            }
-            false
-        });
-        if dispatcher_err {
-            return self
-                .recover("uTP/DHT dispatcher error", &session)
-                .await
-                .is_ok();
         }
         true
     }
@@ -506,6 +612,8 @@ impl TorrentClient {
         fresh.ratelimits.set_upload_bps(latest.upload_bps);
         *lock(&self.inner.session) = fresh;
         self.inner.dht_misses.store(0, Ordering::Relaxed);
+        *lock(&self.inner.last_dht_probe) = None;
+        self.enforce_seed_slots_on_start().await;
         log::info!("torrent: session recovered");
         Ok(())
     }
@@ -513,18 +621,27 @@ impl TorrentClient {
     /// Lists a torrent's files without downloading. Magnets resolve metadata
     /// via DHT/trackers, giving up after 60 s ([`TorrentError::Timeout`]).
     pub async fn inspect(&self, payload: TorrentPayload) -> Result<TorrentMeta> {
+        let deadline = tokio::time::Instant::now() + INSPECT_TIMEOUT;
+        let permit = tokio::time::timeout_at(deadline, self.inner.inspect_sem.acquire())
+            .await
+            .map_err(|_| TorrentError::Timeout)?
+            .map_err(|_| TorrentError::Engine("inspect semaphore closed".into()))?;
         let opts = AddTorrentOptions {
             list_only: true,
             ..Default::default()
         };
         let session = self.session();
         let fut = session.add_torrent(add_torrent(payload), Some(opts));
-        let resp = match tokio::time::timeout(INSPECT_TIMEOUT, fut)
+        let resp = match tokio::time::timeout_at(deadline, fut)
             .await
             .map_err(|_| TorrentError::Timeout)?
         {
-            Ok(r) => r,
+            Ok(r) => {
+                drop(permit);
+                r
+            }
             Err(e) => {
+                drop(permit);
                 let err = engine(e);
                 if let TorrentError::Engine(ref msg) = err
                     && is_dispatcher_error(msg)
@@ -573,6 +690,7 @@ impl TorrentClient {
         let opts = AddTorrentOptions {
             overwrite: true,
             only_files: only_files.clone(),
+            force_tracker_interval: Some(FORCE_TRACKER_INTERVAL),
             ..Default::default()
         };
         let session = self.session();
@@ -594,11 +712,27 @@ impl TorrentClient {
         };
         match resp {
             AddTorrentResponse::Added(id, _) => {
+                self.inner.health_poke.notify_one();
                 self.flush();
                 Ok(id as u64)
             }
             AddTorrentResponse::AlreadyManaged(id, handle) => {
-                self.widen_selection(&handle, only_files).await?;
+                let widened = self.widen_selection(&handle, only_files).await?;
+                if handle.is_paused() && (widened || !handle.stats().finished) {
+                    let hash = handle.info_hash().as_string();
+                    {
+                        let mut state = lock(&self.inner.state);
+                        if let Some(rec) = state.torrents.get_mut(&hash)
+                            && rec.auto_paused
+                        {
+                            rec.auto_paused = false;
+                            state.dirty = true;
+                        }
+                    }
+                    session.unpause(&handle).await.map_err(engine)?;
+                    self.inner.health_poke.notify_one();
+                }
+                self.flush();
                 Ok(id as u64)
             }
             AddTorrentResponse::ListOnly(_) => {
@@ -611,9 +745,9 @@ impl TorrentClient {
         &self,
         handle: &ManagedTorrentHandle,
         wanted: Option<Vec<usize>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(current) = handle.only_files() else {
-            return Ok(()); // already everything
+            return Ok(false); // already everything
         };
         let merged: HashSet<usize> = match wanted {
             Some(w) => current.iter().chain(&w).copied().collect(),
@@ -625,7 +759,7 @@ impl TorrentClient {
             }
         };
         if merged.len() == current.len() {
-            return Ok(());
+            return Ok(false);
         }
         tokio::time::timeout(Duration::from_secs(30), handle.wait_until_initialized())
             .await
@@ -634,7 +768,8 @@ impl TorrentClient {
         self.session()
             .update_only_files(handle, &merged)
             .await
-            .map_err(engine)
+            .map_err(engine)?;
+        Ok(true)
     }
 
     fn handle(&self, id: u64) -> Result<ManagedTorrentHandle> {
@@ -686,18 +821,39 @@ impl TorrentClient {
 
     pub async fn pause(&self, id: u64) -> Result<()> {
         let h = self.handle(id)?;
-        if h.is_paused() {
-            return Ok(());
+        let hash = h.info_hash().as_string();
+        if !h.is_paused() {
+            self.session().pause(&h).await.map_err(engine)?;
         }
-        self.session().pause(&h).await.map_err(engine)
+        self.set_auto_paused(&hash, false);
+        Ok(())
     }
 
     pub async fn resume(&self, id: u64) -> Result<()> {
         let h = self.handle(id)?;
-        if h.with_state(|s| matches!(s, ManagedTorrentState::Live(_))) {
-            return Ok(());
+        let hash = h.info_hash().as_string();
+        if !h.with_state(|s| matches!(s, ManagedTorrentState::Live(_))) {
+            self.session().unpause(&h).await.map_err(engine)?;
         }
-        self.session().unpause(&h).await.map_err(engine)
+        self.set_auto_paused(&hash, false);
+        self.inner.health_poke.notify_one();
+        Ok(())
+    }
+
+    fn set_auto_paused(&self, hash: &str, auto_paused: bool) {
+        let mut state = lock(&self.inner.state);
+        let Some(rec) = state.torrents.get_mut(hash) else {
+            return;
+        };
+        if rec.auto_paused == auto_paused {
+            return;
+        }
+        rec.auto_paused = auto_paused;
+        state.dirty = true;
+        state.urgent = true;
+        if let Err(e) = state.save(&self.inner.saver) {
+            log::warn!("cannot save torrent state: {e}");
+        }
     }
 
     /// Removes from the session; `delete_files` also deletes the payload.
@@ -732,21 +888,103 @@ impl TorrentClient {
         *lock(&self.inner.cfg) = cfg;
     }
 
+    /// Enforces `max_active_seeds` right after session startup or recovery.
+    /// Waits briefly for previously completed torrents to finish fastresume so
+    /// excess restored seeds are paused before seeding freely.
+    async fn enforce_seed_slots_on_start(&self) {
+        let max_active_seeds = lock(&self.inner.cfg).max_active_seeds;
+        if max_active_seeds > 0 {
+            let completed_hashes: HashSet<String> = {
+                let state = lock(&self.inner.state);
+                state
+                    .torrents
+                    .iter()
+                    .filter(|(_, r)| r.completed_at.is_some())
+                    .map(|(h, _)| h.clone())
+                    .collect()
+            };
+            if !completed_hashes.is_empty() {
+                let waiting: Vec<ManagedTorrentHandle> = self.session().with_torrents(|it| {
+                    it.filter(|(_, h)| {
+                        completed_hashes.contains(&h.info_hash().as_string())
+                            && matches!(
+                                h.stats().state,
+                                TorrentStatsState::Initializing { paused: false }
+                            )
+                    })
+                    .map(|(_, h)| h.clone())
+                    .collect()
+                });
+                if !waiting.is_empty() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                        for h in &waiting {
+                            let _ = h.wait_until_initialized().await;
+                        }
+                    })
+                    .await;
+                }
+            }
+        }
+        self.enforce_seed_slots().await;
+    }
+
+    /// Pauses excess live seeds (marking `auto_paused = true`) and resumes
+    /// `auto_paused` seeds when active slots open up.
+    async fn enforce_seed_slots(&self) {
+        let max_active_seeds = lock(&self.inner.cfg).max_active_seeds;
+        let snaps = self.snapshots();
+        let items = policy_items(&snaps);
+        let actions = policy::seeds_to_pause_and_resume(&items, max_active_seeds);
+        if actions.pause.is_empty() && actions.resume.is_empty() {
+            return;
+        }
+        let session = self.session();
+        for id in actions.pause {
+            let Some(h) = usize::try_from(id)
+                .ok()
+                .and_then(|i| session.get(TorrentIdOrHash::Id(i)))
+            else {
+                continue;
+            };
+            let hash = h.info_hash().as_string();
+            let st = h.stats();
+            if !(matches!(st.state, TorrentStatsState::Live) && st.finished) {
+                continue;
+            }
+            match session.pause(&h).await {
+                Ok(()) => self.set_auto_paused(&hash, true),
+                Err(e) => log::warn!("cannot auto-pause seed {id}: {e:#}"),
+            }
+        }
+        for id in actions.resume {
+            let Some(h) = usize::try_from(id)
+                .ok()
+                .and_then(|i| session.get(TorrentIdOrHash::Id(i)))
+            else {
+                continue;
+            };
+            let hash = h.info_hash().as_string();
+            let still_auto_paused = lock(&self.inner.state)
+                .torrents
+                .get(&hash)
+                .is_some_and(|r| r.auto_paused);
+            if !still_auto_paused || !h.is_paused() {
+                continue;
+            }
+            match session.unpause(&h).await {
+                Ok(()) => self.set_auto_paused(&hash, false),
+                Err(e) => log::warn!("cannot auto-resume seed {id}: {e:#}"),
+            }
+        }
+    }
+
     /// Removes (keeping files) complete torrents that hit `no_seed`, the ratio,
-    /// the day limit or the total-upload cap, and returns them. Call periodically.
+    /// the day limit or the total-upload cap, enforces `max_active_seeds`, and
+    /// returns the removed torrents. Call periodically.
     pub async fn enforce_seed_policy(&self) -> Vec<TorrentStatus> {
         let policy = lock(&self.inner.cfg).policy();
         let snaps = self.snapshots();
-        let items: Vec<PolicyItem> = snaps
-            .iter()
-            .map(|s| PolicyItem {
-                id: s.status.id,
-                complete: s.complete,
-                total: s.status.total,
-                uploaded: s.status.uploaded,
-                completed_age: s.completed_age,
-            })
-            .collect();
+        let items = policy_items(&snaps);
 
         let mut stopped = Vec::new();
         let session = self.session();
@@ -768,6 +1006,7 @@ impl TorrentClient {
                 Err(e) => log::warn!("cannot stop seeding torrent {id}: {e:#}"),
             }
         }
+        self.enforce_seed_slots().await;
         stopped
     }
 
@@ -827,8 +1066,14 @@ fn snapshot(
         changed = true;
         state.urgent = true;
     }
+    if (live_state || (known_state && !complete)) && rec.auto_paused {
+        rec.auto_paused = false;
+        changed = true;
+        state.urgent = true;
+    }
     let uploaded = rec.uploaded;
     let completed_at = rec.completed_at;
+    let auto_paused = rec.auto_paused;
     state.dirty |= changed;
 
     let (down_bps, up_bps) = stats.live.as_ref().map_or((0, 0), |l| {
@@ -893,6 +1138,8 @@ fn snapshot(
             peers,
         },
         complete,
+        live: live_state,
+        auto_paused,
         completed_age: completed_at.map(|c| Duration::from_secs(now.saturating_sub(c))),
     }
 }
@@ -935,6 +1182,48 @@ mod tests {
         assert!(!is_dispatcher_error("piece hash mismatch"));
     }
 
+    #[test]
+    fn net_options_defaults_disable_local_discovery() {
+        let net = NetOptions::default();
+        assert!(net.dht);
+        assert!(net.listen);
+        assert!(net.upnp);
+        assert!(!net.local_discovery);
+    }
+
+    #[test]
+    fn upnp_disabled_when_no_seed_is_enabled() {
+        let net = NetOptions::default();
+        let mut cfg = TorrentConfig {
+            downloads_dir: PathBuf::new(),
+            state_dir: PathBuf::new(),
+            no_seed: true,
+            seed_ratio: 0.0,
+            seed_days: 0,
+            seed_limit_gb: 0,
+            max_active_seeds: 0,
+            download_limit_kbps: 0,
+            upload_limit_kbps: 0,
+        };
+        assert!(!upnp_enabled(&cfg, net));
+        cfg.no_seed = false;
+        assert!(upnp_enabled(&cfg, net));
+        assert!(!upnp_enabled(&cfg, NetOptions { upnp: false, ..net }));
+    }
+
+    #[test]
+    fn health_interval_relaxes_when_idle_or_seeding_only() {
+        assert_eq!(health_interval_for(SessionActivity::Active), HEALTH_INTERVAL);
+        assert_eq!(
+            health_interval_for(SessionActivity::SeedingOnly),
+            SEED_ONLY_HEALTH_INTERVAL
+        );
+        assert_eq!(
+            health_interval_for(SessionActivity::Idle),
+            SEED_ONLY_HEALTH_INTERVAL
+        );
+    }
+
     #[tokio::test]
     async fn health_check_recovers_cancelled_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -945,6 +1234,7 @@ mod tests {
             seed_ratio: 0.0,
             seed_days: 0,
             seed_limit_gb: 0,
+            max_active_seeds: 0,
             download_limit_kbps: 512,
             upload_limit_kbps: 128,
         };

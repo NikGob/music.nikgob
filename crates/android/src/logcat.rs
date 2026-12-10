@@ -6,7 +6,7 @@
 use std::ffi::{CString, c_char, c_int};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
@@ -61,37 +61,40 @@ impl Log for LogcatLogger {
 }
 
 static LOGGER: LogcatLogger = LogcatLogger;
+static INIT: Once = Once::new();
 
 pub fn set_crash_log_dir(dir: &std::path::Path) {
     let _ = CRASH_LOG.set(dir.join("crash.log"));
 }
 
 pub fn init() {
-    if log::set_logger(&LOGGER).is_ok() {
-        log::set_max_level(LevelFilter::Info);
-    }
-    let prev = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("unnamed");
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
-            .unwrap_or_else(|| "unknown".into());
-        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
-            (*s).to_owned()
-        } else if let Some(s) = info.payload().downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "non-string panic payload".into()
-        };
-        let line = format!("PANIC on thread '{name}' at {loc}: {payload}");
-        write_raw(7, &line); // ANDROID_LOG_FATAL
-        if let Some(path) = CRASH_LOG.get()
-            && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
-        {
-            let _ = writeln!(f, "{line}");
+    INIT.call_once(|| {
+        if log::set_logger(&LOGGER).is_ok() {
+            log::set_max_level(LevelFilter::Info);
         }
-        prev(info);
-    }));
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed");
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "unknown".into());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".into()
+            };
+            let line = format!("PANIC on thread '{name}' at {loc}: {payload}");
+            write_raw(7, &line); // ANDROID_LOG_FATAL
+            if let Some(path) = CRASH_LOG.get()
+                && let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+            {
+                let _ = writeln!(f, "{line}");
+            }
+            prev(info);
+        }));
+    });
 }

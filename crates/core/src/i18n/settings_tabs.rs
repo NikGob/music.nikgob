@@ -534,11 +534,11 @@ pub const fn api_access_in(loc: Locale) -> [&'static str; 2] {
     }
 }
 
-/// «Оригиналы FLAC на ПК»: always, after one copy elsewhere, after two.
+/// «Удалять FLAC с ПК после бэкапа»: keep on PC, after one backup elsewhere, after two.
 pub const fn keep_masters_in(loc: Locale) -> [&'static str; 3] {
     match loc {
-        Locale::Ru => ["Всегда", "После 1 копии", "После 2 копий"],
-        Locale::En => ["Always", "After 1 copy", "After 2 copies"],
+        Locale::Ru => ["Не удалять", "После 1 бэкапа", "После 2 бэкапов"],
+        Locale::En => ["Keep on PC", "After 1 backup", "After 2 backups"],
     }
 }
 
@@ -716,8 +716,8 @@ mod tests {
         assert_eq!(snippets_in(Locale::En)[3], "MCP over the network");
         assert_eq!(api_access_in(Locale::Ru), ["Этот компьютер", "Домашняя сеть"]);
         assert_eq!(api_access_in(Locale::En), ["This computer", "Home network"]);
-        assert_eq!(keep_masters_in(Locale::Ru), ["Всегда", "После 1 копии", "После 2 копий"]);
-        assert_eq!(keep_masters_in(Locale::En), ["Always", "After 1 copy", "After 2 copies"]);
+        assert_eq!(keep_masters_in(Locale::Ru), ["Не удалять", "После 1 бэкапа", "После 2 бэкапов"]);
+        assert_eq!(keep_masters_in(Locale::En), ["Keep on PC", "After 1 backup", "After 2 backups"]);
         assert_eq!(slsk_where_in(Locale::Ru), ["В плеере", "На сервере"]);
         assert_eq!(slsk_where_in(Locale::En), ["In the player", "On a server"]);
         assert_eq!(track_menu_places_in(Locale::Ru), ["В меню", "В «Файл»", "Скрыт"]);

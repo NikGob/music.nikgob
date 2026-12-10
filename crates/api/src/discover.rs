@@ -452,29 +452,31 @@ pub struct ShareAnswer {
     pub everywhere: bool,
 }
 
-/// A share page of a track or an album: a library id or `service:id`.
+/// A share page of a track, album, or playlist: a library id or `service:id`.
 pub fn share_target(kind: &str, id: &str) -> Result<ShareTarget, ApiError> {
     if let Some(r) = remote_id(id) {
         return match kind {
             "album" => Ok(ShareTarget::StreamAlbum(r)),
+            "playlist" => Ok(ShareTarget::StreamPlaylist(r)),
             _ => Ok(ShareTarget::StreamTrack(r)),
         };
     }
     let bad = || ApiError::bad_request("Invalid id");
     match kind {
         "album" => id.trim().parse().map(ShareTarget::Release).map_err(|_| bad()),
+        "playlist" => id.trim().parse().map(ShareTarget::Playlist).map_err(|_| bad()),
         "track" | "" => id.trim().parse().map(ShareTarget::Track).map_err(|_| bad()),
-        _ => Err(ApiError::bad_request("kind: track or album")),
+        _ => Err(ApiError::bad_request("kind: track, album, or playlist")),
     }
 }
 
-/// A song.link / album.link page (MusicLink first), as the app's Share finds
+/// A smart share card page, as the app's Share finds
 /// it; nothing is copied and no toast shows.
 #[utoipa::path(
     get,
     path = "/v1/discover/share",
     tag = "discover",
-    params(("kind" = Option<String>, Query, description = "track (default) or album"), ("id" = String, Query, description = "the library's id or service:id")),
+    params(("kind" = Option<String>, Query, description = "track (default), album, or playlist"), ("id" = String, Query, description = "the library's id or service:id")),
     responses((status = 200, body = ShareAnswer), (status = 400, body = crate::error::ErrorBody), (status = 404, body = crate::error::ErrorBody)),
     security(("bearer" = []))
 )]
@@ -488,6 +490,7 @@ pub async fn share(State(sh): State<Arc<Shared>>, Extension(caller): Extension<C
         let there = match &t {
             ShareTarget::Track(id) => lib.get_track_row(*id).map_err(db)?.is_some(),
             ShareTarget::Release(id) => lib.get_release(*id).map_err(db)?.is_some(),
+            ShareTarget::Playlist(id) => *id == nikgob_view::LIKED_PLAYLIST || lib.get_playlist(*id).map_err(db)?.is_some(),
             _ => true,
         };
         if there { Ok(()) } else { Err(ApiError::not_found("Not found")) }

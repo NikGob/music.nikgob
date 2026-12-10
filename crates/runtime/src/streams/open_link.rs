@@ -9,10 +9,13 @@
 //! 3. Graceful fallback (public Deezer API / cross-service search) if the target
 //!    service is disabled or not logged in.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use nikgob_core::i18n::activity::{activity_in, fmt_link_track_failed_in};
 use nikgob_core::model::{ArtistId, PlaylistId, ReleaseId, TrackId};
-use nikgob_core::streaming::{EntityKind, RemoteId, SearchKind, Service, StreamTrack};
-use nikgob_metadata::{Deezer, Http, MetadataConfig};
+use nikgob_core::streaming::{EntityKind, RemoteId, SearchKind, Service, StreamService, StreamTrack};
+use nikgob_metadata::{Deezer, Http};
 use nikgob_view as v;
 
 use crate::{Later, Worker};
@@ -34,6 +37,11 @@ pub enum ParsedLink {
     SoundCloudQuery {
         query: String,
         is_set: bool,
+    },
+    /// Short smart-link card hosted on `music.nikgob.com` (or custom share server),
+    /// resolved via `GET <api_url>`.
+    ShareCard {
+        api_url: String,
     },
 }
 
@@ -107,24 +115,57 @@ fn split_host_and_path(without_scheme: &str) -> (String, &str) {
     (host, rest)
 }
 
-fn matches_share_base(host: &str, path_only: &str, share_base: &str) -> bool {
-    let Some(base_rest) = strip_http_scheme(share_base.trim()) else {
-        return false;
-    };
+fn strip_share_base_path<'a>(host: &str, path_only: &'a str, share_base: &str) -> Option<&'a str> {
+    let base_rest = strip_http_scheme(share_base.trim())?;
     let (base_host, base_path_and_q) = split_host_and_path(base_rest);
     if host != base_host {
-        return false;
+        return None;
     }
     let base_path = base_path_and_q
         .split(['?', '#'])
         .next()
         .unwrap_or("")
         .trim_matches('/');
-    base_path.is_empty()
-        || path_only == base_path
-        || path_only
+    if base_path.is_empty() {
+        Some(path_only)
+    } else if path_only == base_path {
+        Some("")
+    } else {
+        path_only
             .strip_prefix(base_path)
-            .is_some_and(|rest| rest.starts_with('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+    }
+}
+
+fn valid_slug_part(s: &str, max_len: usize) -> bool {
+    !s.is_empty()
+        && s.len() <= max_len
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn parse_share_path(segs: &[&str], api_base: &str) -> Option<ParsedLink> {
+    if let ["t" | "a" | "p" | "s", id] = segs
+        && (6..=20).contains(&id.len())
+        && valid_id(id)
+    {
+        return Some(ParsedLink::ShareCard {
+            api_url: format!("{api_base}/api/card/{id}"),
+        });
+    }
+    if let [seg1, seg2] = segs {
+        let s1 = seg1.to_ascii_lowercase();
+        let s2 = seg2.to_ascii_lowercase();
+        if !matches!(s1.as_str(), "t" | "a" | "p" | "s" | "api" | "_app" | "static" | "assets")
+            && valid_slug_part(&s1, 64)
+            && valid_slug_part(&s2, 80)
+        {
+            return Some(ParsedLink::ShareCard {
+                api_url: format!("{api_base}/api/card-by-slug?slug={s1}/{s2}"),
+            });
+        }
+    }
+    None
 }
 
 fn is_deezer_locale(s: &str) -> bool {
@@ -230,9 +271,16 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
     let path_only = path_only.split('#').next().unwrap_or(path_only).trim_matches('/');
     let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
 
+    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>` and pretty `/<artist>/<slug>`).
+    if matches!(host.as_str(), "music.nikgob.com" | "music-api.nikgob.com") {
+        if let Some(parsed) = parse_share_path(&segs, super::share::DEFAULT_SHARE_API) {
+            return Some(parsed);
+        }
+    }
+
     // Custom universal share page (`metadata.share_page_url`).
     if let Some(base) = share_base.filter(|b| !b.trim().is_empty())
-        && matches_share_base(&host, path_only, base)
+        && let Some(rel_path) = strip_share_base_path(&host, path_only, base)
     {
         for key in ["url", "sp", "yt", "dz", "sc"] {
             if let Some(raw_target) = query_param(query, key) {
@@ -242,7 +290,14 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
                 }
             }
         }
-        return None;
+        let rel_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let origin = base
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        return parse_share_path(&rel_segs, origin);
     }
 
     // Spotify web URLs:
@@ -424,6 +479,18 @@ impl Worker {
         self.publish(|s| s.open_route = Some((seq, route)));
     }
 
+    fn show_open_link_toast(&mut self, text: &str) {
+        self.drop_open_link_toast();
+        let id = self.push_toast(v::ToastKind::Working, text.to_owned(), None, None, false);
+        self.streaming.open_link_toast = Some(id);
+    }
+
+    fn drop_open_link_toast(&mut self) {
+        if let Some(id) = self.streaming.open_link_toast.take() {
+            self.publish(|s| s.toasts.retain(|t| t.id != id));
+        }
+    }
+
     /// `Command::OpenUrl`: parses and opens a music URL in our player.
     pub(crate) fn open_url(&mut self, raw: String) {
         let s = activity_in(self.locale());
@@ -476,40 +543,310 @@ impl Worker {
             ParsedLink::SoundCloudQuery { query, is_set } => {
                 self.open_soundcloud_query(query, is_set);
             }
+            ParsedLink::ShareCard { api_url } => {
+                self.open_share_card(api_url);
+            }
         }
+    }
+
+    fn open_share_card(&mut self, api_url: String) {
+        let loc = self.locale();
+        let intent = self.bump_play_intent();
+        self.show_open_link_toast(activity_in(loc).link_opening);
+        let fast_url = if api_url.contains('?') {
+            format!("{api_url}&fast=1")
+        } else {
+            format!("{api_url}?fast=1")
+        };
+        let later = self.later_tx.clone();
+        self.streaming.rt.spawn(async move {
+            let web = nikgob_sources::http::client();
+            let card = nikgob_sources::http::get_json::<serde_json::Value>(&web, &fast_url)
+                .await
+                .ok()
+                .and_then(|v| parse_share_card_payload(&v));
+            let _ = later.send(Later::new("open share card", move |w| {
+                w.drop_open_link_toast();
+                if w.play_intent_gen != intent {
+                    return;
+                }
+                if let Some(card) = card {
+                    w.handle_share_card(card);
+                } else {
+                    w.toast_err(activity_in(w.locale()).link_unrecognized, None);
+                }
+            }));
+        });
+    }
+
+    fn enabled_share_services(&self) -> Vec<(Service, Arc<dyn StreamService>)> {
+        SHARE_SERVICE_ORDER
+            .iter()
+            .filter_map(|&svc| self.service(svc).map(|s| (svc, s)))
+            .collect()
+    }
+
+    fn try_open_local_remote(&mut self, remote: &RemoteId, kind: EntityKind) -> bool {
+        match kind {
+            EntityKind::Track => {
+                if let Ok(Some(tid)) = self.lib.track_by_remote(remote) {
+                    self.play_tracks(&[tid], Some(0), v::QueueOrigin::Search { service: None });
+                    return true;
+                }
+            }
+            EntityKind::Album => {
+                if let Ok(Some(rid)) = self.lib.release_by_remote(remote) {
+                    self.load_release(rid);
+                    self.request_route(v::Route::Release(rid));
+                    return true;
+                }
+            }
+            EntityKind::Artist => {
+                if let Ok(Some(aid)) = self.lib.artist_by_remote(remote) {
+                    self.load_artist(aid);
+                    self.request_route(v::Route::Artist(aid));
+                    return true;
+                }
+            }
+            EntityKind::Playlist => {
+                if let Ok(Some(pl)) = self.lib.playlist_by_remote(remote) {
+                    self.load_playlist(pl.playlist_id);
+                    self.request_route(v::Route::Playlist(pl.playlist_id));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn handle_share_card(&mut self, card: ShareCardPayload) {
+        // 1. Check local library across all links on the card regardless of enabled services.
+        for (_, url) in &card.links {
+            if let Some(ParsedLink::Remote { service, kind, id }) = parse_music_url_with_share_base(url, None)
+                && self.try_open_local_remote(&RemoteId::new(service, id), kind)
+            {
+                return;
+            }
+        }
+        if card.kind == "track"
+            && !card.title.is_empty()
+            && let Ok(Some(tid)) = self.lib.track_by_name(&card.artist, &card.title)
+        {
+            self.play_tracks(&[tid], Some(0), v::QueueOrigin::Search { service: None });
+            return;
+        }
+
+        let enabled_svcs = self.enabled_share_services();
+        let enabled_ids: Vec<Service> = enabled_svcs.iter().map(|(s, _)| *s).collect();
+
+        if card.kind == "track" {
+            // Instant playback if any linked remote track is already cached in streaming state.
+            for (_, url) in &card.links {
+                if let Some(ParsedLink::Remote {
+                    service,
+                    kind: EntityKind::Track,
+                    id,
+                }) = parse_music_url_with_share_base(url, None)
+                {
+                    let rid = RemoteId::new(service, id);
+                    if self.streaming.known.contains_key(&rid) {
+                        self.play_stream_tracks(&[rid], 0, v::QueueOrigin::Search { service: Some(service) });
+                        return;
+                    }
+                }
+            }
+            self.open_share_card_track(card, enabled_svcs);
+            return;
+        }
+
+        // For album or playlist cards, prefer a top-level link on an enabled service.
+        if let Some(url) = pick_enabled_card_url(&card.links, &enabled_ids) {
+            self.open_url(url);
+            return;
+        }
+
+        // Local playlist (or album whose linked services are disabled): open its full tracklist.
+        if !card.tracks.is_empty() {
+            self.open_share_card_tracklist(card.tracks, enabled_svcs);
+            return;
+        }
+
+        if let Some(url) = pick_card_service_url(&card.links, &enabled_ids) {
+            self.open_url(url);
+        } else {
+            self.toast_err(activity_in(self.locale()).link_unrecognized, None);
+        }
+    }
+
+    fn open_share_card_track(&mut self, card: ShareCardPayload, enabled_svcs: Vec<(Service, Arc<dyn StreamService>)>) {
+        let loc = self.locale();
+        let dz_http = if enabled_svcs.iter().any(|(s, _)| *s != Service::Deezer)
+            && card.links.iter().any(|(s, _)| *s == Service::Deezer)
+        {
+            let contact = self.state.read().prefs.metadata_contact.clone();
+            self.metadata_http(&contact)
+        } else {
+            None
+        };
+        let fallback_service_name = card
+            .links
+            .first()
+            .map(|(s, _)| s.display_name())
+            .unwrap_or("music.nikgob");
+        let intent = self.bump_play_intent();
+        self.show_open_link_toast(activity_in(loc).link_opening);
+        let later = self.later_tx.clone();
+        self.streaming.rt.spawn(async move {
+            let item = ShareCardTrack {
+                title: card.title,
+                artist: card.artist,
+                links: card.links,
+            };
+            let found = resolve_card_track_async(&item, &enabled_svcs, dz_http.as_ref()).await;
+            let _ = later.send(Later::new("open share card track", move |w| {
+                w.drop_open_link_toast();
+                if w.play_intent_gen != intent {
+                    return;
+                }
+                if let Some(track) = found {
+                    let rid = track.id.clone();
+                    let svc_origin = Some(rid.service);
+                    w.streaming.learn(std::slice::from_ref(&track));
+                    w.play_stream_tracks(&[rid], 0, v::QueueOrigin::Search { service: svc_origin });
+                } else {
+                    let msg = fmt_link_track_failed_in(w.locale(), fallback_service_name);
+                    w.toast_err(msg, None);
+                }
+            }));
+        });
+    }
+
+    fn open_share_card_tracklist(
+        &mut self,
+        tracks: Vec<ShareCardTrack>,
+        enabled_svcs: Vec<(Service, Arc<dyn StreamService>)>,
+    ) {
+        enum Slot {
+            Local(TrackId),
+            Pending(ShareCardTrack),
+        }
+
+        let mut slots: Vec<Slot> = Vec::with_capacity(tracks.len());
+        let mut pending_count = 0usize;
+
+        for tr in tracks {
+            let mut local_tid: Option<TrackId> = None;
+            for (_, url) in &tr.links {
+                if let Some(ParsedLink::Remote {
+                    service,
+                    kind: EntityKind::Track,
+                    id,
+                }) = parse_music_url_with_share_base(url, None)
+                {
+                    let rid = RemoteId::new(service, id);
+                    if let Ok(Some(tid)) = self.lib.track_by_remote(&rid) {
+                        local_tid = Some(tid);
+                        break;
+                    }
+                    if let Some(known) = self.streaming.known.get(&rid).cloned()
+                        && let Some(&tid) = self.upsert_streams(std::slice::from_ref(&known)).first()
+                    {
+                        local_tid = Some(tid);
+                        break;
+                    }
+                }
+            }
+            if local_tid.is_none()
+                && !tr.title.is_empty()
+                && let Ok(Some(tid)) = self.lib.track_by_name(&tr.artist, &tr.title)
+            {
+                local_tid = Some(tid);
+            }
+
+            if let Some(tid) = local_tid {
+                slots.push(Slot::Local(tid));
+            } else {
+                pending_count += 1;
+                slots.push(Slot::Pending(tr));
+            }
+        }
+
+        if pending_count == 0 || enabled_svcs.is_empty() {
+            let ids: Vec<TrackId> = slots
+                .into_iter()
+                .filter_map(|s| match s {
+                    Slot::Local(id) => Some(id),
+                    Slot::Pending(_) => None,
+                })
+                .collect();
+            if ids.is_empty() {
+                self.toast_err(activity_in(self.locale()).link_unrecognized, None);
+            } else {
+                self.play_tracks(&ids, Some(0), v::QueueOrigin::Search { service: None });
+            }
+            return;
+        }
+
+        let loc = self.locale();
+        let intent = self.bump_play_intent();
+        self.show_open_link_toast(activity_in(loc).link_opening);
+        let later = self.later_tx.clone();
+        self.streaming.rt.spawn(async move {
+            enum Resolved {
+                Local(TrackId),
+                Stream(StreamTrack),
+            }
+            const MAX_REMOTE_LOOKUPS: usize = 50;
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut lookups = 0usize;
+            let mut resolved = Vec::with_capacity(slots.len());
+
+            for slot in slots {
+                match slot {
+                    Slot::Local(tid) => resolved.push(Resolved::Local(tid)),
+                    Slot::Pending(tr) => {
+                        if lookups >= MAX_REMOTE_LOOKUPS || Instant::now() >= deadline {
+                            continue;
+                        }
+                        lookups += 1;
+                        if let Some(found) = resolve_card_track_async(&tr, &enabled_svcs, None).await {
+                            resolved.push(Resolved::Stream(found));
+                        }
+                    }
+                }
+            }
+
+            let _ = later.send(Later::new("open share card playlist", move |w| {
+                w.drop_open_link_toast();
+                if w.play_intent_gen != intent {
+                    return;
+                }
+                let mut ids = Vec::with_capacity(resolved.len());
+                for item in resolved {
+                    match item {
+                        Resolved::Local(tid) => ids.push(tid),
+                        Resolved::Stream(track) => {
+                            w.streaming.learn(std::slice::from_ref(&track));
+                            if let Some(&tid) = w.upsert_streams(std::slice::from_ref(&track)).first() {
+                                ids.push(tid);
+                            }
+                        }
+                    }
+                }
+                if ids.is_empty() {
+                    w.toast_err(activity_in(w.locale()).link_unrecognized, None);
+                } else {
+                    w.play_tracks(&ids, Some(0), v::QueueOrigin::Search { service: None });
+                }
+            }));
+        });
     }
 
     fn open_remote_link(&mut self, remote: RemoteId, kind: EntityKind) {
         let loc = self.locale();
         // Priority 1: Check local library first for instant local playback/navigation.
-        match kind {
-            EntityKind::Track => {
-                if let Ok(Some(tid)) = self.lib.track_by_remote(&remote) {
-                    self.play_tracks(&[tid], Some(0), v::QueueOrigin::Search { service: None });
-                    return;
-                }
-            }
-            EntityKind::Album => {
-                if let Ok(Some(rid)) = self.lib.release_by_remote(&remote) {
-                    self.load_release(rid);
-                    self.request_route(v::Route::Release(rid));
-                    return;
-                }
-            }
-            EntityKind::Artist => {
-                if let Ok(Some(aid)) = self.lib.artist_by_remote(&remote) {
-                    self.load_artist(aid);
-                    self.request_route(v::Route::Artist(aid));
-                    return;
-                }
-            }
-            EntityKind::Playlist => {
-                if let Ok(Some(pl)) = self.lib.playlist_by_remote(&remote) {
-                    self.load_playlist(pl.playlist_id);
-                    self.request_route(v::Route::Playlist(pl.playlist_id));
-                    return;
-                }
-            }
+        if self.try_open_local_remote(&remote, kind) {
+            return;
         }
 
         // Priority 2: Direct stream page or track resolution.
@@ -537,16 +874,21 @@ impl Worker {
                 }
                 let svc = self.service(remote.service);
                 let yt = self.service(Service::Youtube);
-                let contact = self.state.read().prefs.metadata_contact.clone();
+                let dz_http = if svc.is_none() && remote.service == Service::Deezer {
+                    let contact = self.state.read().prefs.metadata_contact.clone();
+                    self.metadata_http(&contact)
+                } else {
+                    None
+                };
                 let intent = self.bump_play_intent();
-                self.toast_work(activity_in(loc).link_opening, None);
+                self.show_open_link_toast(activity_in(loc).link_opening);
                 let later = self.later_tx.clone();
                 self.streaming.rt.spawn(async move {
                     let found: Option<StreamTrack> = if let Some(s) = svc {
                         s.track(&remote.id).await.ok()
                     } else if remote.service == Service::Deezer
                         && let Ok(dz_id) = remote.id.parse::<u64>()
-                        && let Ok(http) = Http::new(&MetadataConfig::new(contact))
+                        && let Some(http) = dz_http
                         && let Ok(dz_track) = Deezer::new(http).track(dz_id).await
                     {
                         // Deezer service disabled: resolve via YouTube Music using Deezer metadata.
@@ -566,6 +908,7 @@ impl Worker {
                     };
 
                     let _ = later.send(Later::new("open url track", move |w| {
+                        w.drop_open_link_toast();
                         if w.play_intent_gen != intent {
                             return;
                         }
@@ -589,7 +932,7 @@ impl Worker {
         let sc = self.service(Service::Soundcloud);
         let fallback = self.service(Service::Youtube);
         let intent = self.bump_play_intent();
-        self.toast_work(activity_in(loc).link_opening_soundcloud, None);
+        self.show_open_link_toast(activity_in(loc).link_opening_soundcloud);
         let later = self.later_tx.clone();
         self.streaming.rt.spawn(async move {
             enum Hit {
@@ -620,6 +963,7 @@ impl Worker {
                 None
             };
             let _ = later.send(Later::new("open soundcloud url", move |w| {
+                w.drop_open_link_toast();
                 if w.play_intent_gen != intent {
                     return;
                 }
@@ -642,6 +986,178 @@ impl Worker {
             }));
         });
     }
+}
+
+const SHARE_SERVICE_ORDER: [Service; 4] = [
+    Service::Spotify,
+    Service::Youtube,
+    Service::Deezer,
+    Service::Soundcloud,
+];
+
+struct ShareCardTrack {
+    title: String,
+    artist: String,
+    links: Vec<(Service, String)>,
+}
+
+struct ShareCardPayload {
+    kind: String,
+    title: String,
+    artist: String,
+    links: Vec<(Service, String)>,
+    tracks: Vec<ShareCardTrack>,
+}
+
+fn parse_card_links(val: Option<&serde_json::Value>) -> Vec<(Service, String)> {
+    let Some(obj) = val.and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    const KEYS: [(&str, Service); 4] = [
+        ("spotify", Service::Spotify),
+        ("youtube_music", Service::Youtube),
+        ("deezer", Service::Deezer),
+        ("soundcloud", Service::Soundcloud),
+    ];
+    let mut out = Vec::new();
+    for (key, svc) in KEYS {
+        if let Some(u) = obj.get(key).and_then(|x| x.as_str()).map(str::trim)
+            && !u.is_empty()
+        {
+            out.push((svc, u.to_owned()));
+        }
+    }
+    out
+}
+
+fn parse_share_card_payload(v: &serde_json::Value) -> Option<ShareCardPayload> {
+    let card = v.get("card").unwrap_or(v);
+    let kind = card.get("kind").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+    let title = card.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_owned();
+    let artist = card.get("artist").and_then(|x| x.as_str()).unwrap_or("").trim().to_owned();
+    let links = parse_card_links(card.get("links"));
+    let tracks = card
+        .get("tracks")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|tr| ShareCardTrack {
+                    title: tr.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_owned(),
+                    artist: tr.get("artist").and_then(|x| x.as_str()).unwrap_or("").trim().to_owned(),
+                    links: parse_card_links(tr.get("links")),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if links.is_empty() && tracks.is_empty() && title.is_empty() {
+        return None;
+    }
+    Some(ShareCardPayload {
+        kind,
+        title,
+        artist,
+        links,
+        tracks,
+    })
+}
+
+fn pick_enabled_card_url(links: &[(Service, String)], enabled: &[Service]) -> Option<String> {
+    for &svc in &SHARE_SERVICE_ORDER {
+        if enabled.contains(&svc)
+            && let Some((_, url)) = links.iter().find(|(s, _)| *s == svc)
+        {
+            return Some(url.clone());
+        }
+    }
+    None
+}
+
+fn pick_card_service_url(links: &[(Service, String)], enabled: &[Service]) -> Option<String> {
+    if let Some(url) = pick_enabled_card_url(links, enabled) {
+        return Some(url);
+    }
+    if enabled.contains(&Service::Youtube) {
+        for svc in [Service::Deezer, Service::Soundcloud] {
+            if let Some((_, url)) = links.iter().find(|(s, _)| *s == svc) {
+                return Some(url.clone());
+            }
+        }
+    }
+    links.first().map(|(_, u)| u.clone())
+}
+
+async fn resolve_card_track_async(
+    item: &ShareCardTrack,
+    enabled_svcs: &[(Service, Arc<dyn StreamService>)],
+    dz_http: Option<&Http>,
+) -> Option<StreamTrack> {
+    // 1. Try every linked URL whose service is enabled (falling back to the next link on failure).
+    for (svc, client) in enabled_svcs {
+        for (link_svc, url) in &item.links {
+            if link_svc != svc {
+                continue;
+            }
+            match parse_music_url_with_share_base(url, None) {
+                Some(ParsedLink::Remote {
+                    service,
+                    kind: EntityKind::Track,
+                    id,
+                }) if service == *svc => {
+                    if let Ok(track) = client.track(&id).await {
+                        return Some(track);
+                    }
+                }
+                Some(ParsedLink::SoundCloudQuery { query, is_set: false }) if *svc == Service::Soundcloud => {
+                    if let Ok(res) = client.search_kind(&query, SearchKind::Songs).await
+                        && let Some(track) = res.tracks.into_iter().next()
+                    {
+                        return Some(track);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. If Deezer is linked but disabled, resolve via Deezer public API -> any enabled service.
+    if let Some(http) = dz_http
+        && let Some((_, dz_url)) = item.links.iter().find(|(s, _)| *s == Service::Deezer)
+        && let Some(ParsedLink::Remote {
+            service: Service::Deezer,
+            kind: EntityKind::Track,
+            id,
+        }) = parse_music_url_with_share_base(dz_url, None)
+        && let Ok(dz_id) = id.parse::<u64>()
+        && let Ok(dz_track) = Deezer::new(http.clone()).track(dz_id).await
+    {
+        let artist = dz_track.artist.as_ref().map_or("", |a| a.name.as_str());
+        let q = format!("{artist} {}", dz_track.title);
+        for (_, client) in enabled_svcs {
+            if let Ok(res) = client.search_kind(q.trim(), SearchKind::Songs).await
+                && let Some(track) = res.tracks.into_iter().next()
+            {
+                return Some(track);
+            }
+        }
+    }
+
+    // 3. Fallback search by card metadata (`artist title`) across enabled services.
+    if !item.title.is_empty() {
+        let q = if item.artist.is_empty() {
+            item.title.clone()
+        } else {
+            format!("{} {}", item.artist, item.title)
+        };
+        for (_, client) in enabled_svcs {
+            if let Ok(res) = client.search_kind(&q, SearchKind::Songs).await
+                && let Some(track) = res.tracks.into_iter().next()
+            {
+                return Some(track);
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
@@ -718,6 +1234,18 @@ mod tests {
             parse_music_url(&format!("nikgob://track/{tid}")),
             Some(ParsedLink::LocalTrack(tid))
         );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/t/BB10fQ7S"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card/BB10fQ7S".into()
+            })
+        );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/a/TGMg25eJ"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card/TGMg25eJ".into()
+            })
+        );
         assert_eq!(parse_music_url("not a link at all"), None);
     }
 
@@ -778,7 +1306,41 @@ mod tests {
                 is_set: true,
             })
         );
-        // Custom universal share page resolution.
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/mzlff/odnopolyarnosti"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card-by-slug?slug=mzlff/odnopolyarnosti".into(),
+            })
+        );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/playlist/my-mix"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card-by-slug?slug=playlist/my-mix".into(),
+            })
+        );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/track/untitled"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card-by-slug?slug=track/untitled".into(),
+            })
+        );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/album/demo-tape"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card-by-slug?slug=album/demo-tape".into(),
+            })
+        );
+        // Short links with IDs shorter than 6 chars are rejected rather than colliding with slug prefixes.
+        assert_eq!(parse_music_url("https://music.nikgob.com/p/x"), None);
+        assert_eq!(parse_music_url("https://music.nikgob.com/t/abc"), None);
+        // nikgob:// wrapper pointing at music.nikgob.com short link.
+        assert_eq!(
+            parse_music_url("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fs%2FsAfDzH0d"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card/sAfDzH0d".into(),
+            })
+        );
+        // Custom universal share page resolution (including path prefix & canonical slugs).
         assert_eq!(
             parse_music_url_with_share_base(
                 "https://share.nikgob.com/?kind=track&sp=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F4cOdK2wGLETKBW3PvgPWqT",
@@ -792,10 +1354,56 @@ mod tests {
         );
         assert_eq!(
             parse_music_url_with_share_base(
+                "https://share.nikgob.com/music/mzlff/odnopolyarnosti",
+                Some("https://share.nikgob.com/music/"),
+            ),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://share.nikgob.com/music/api/card-by-slug?slug=mzlff/odnopolyarnosti".into(),
+            })
+        );
+        assert_eq!(
+            parse_music_url_with_share_base(
+                "https://share.nikgob.com/music/t/BB10fQ7S",
+                Some("https://share.nikgob.com/music/"),
+            ),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://share.nikgob.com/music/api/card/BB10fQ7S".into(),
+            })
+        );
+        assert_eq!(
+            parse_music_url_with_share_base(
                 "https://evil.example/?sp=https%3A%2F%2Fopen.spotify.com%2Ftrack%2F4cOdK2wGLETKBW3PvgPWqT",
                 Some("https://share.nikgob.com/"),
             ),
             None
+        );
+    }
+
+    #[test]
+    fn picks_enabled_service_link_from_share_card() {
+        let links = vec![
+            (Service::Spotify, "https://open.spotify.com/track/abc123456".into()),
+            (Service::Youtube, "https://music.youtube.com/watch?v=dQw4w9WgXcQ".into()),
+            (Service::Deezer, "https://www.deezer.com/track/3135556".into()),
+        ];
+        // When Spotify is disabled and YouTube is enabled, pick YouTube instead of Spotify.
+        assert_eq!(
+            pick_card_service_url(&links, &[Service::Youtube]).as_deref(),
+            Some("https://music.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
+        // When only Deezer is enabled, pick Deezer.
+        assert_eq!(
+            pick_card_service_url(&links, &[Service::Deezer]).as_deref(),
+            Some("https://www.deezer.com/track/3135556")
+        );
+        // When only Spotify & Deezer are linked and user only has YouTube, prefer Deezer fallback over Spotify.
+        let no_yt = vec![
+            (Service::Spotify, "https://open.spotify.com/track/abc123456".into()),
+            (Service::Deezer, "https://www.deezer.com/track/3135556".into()),
+        ];
+        assert_eq!(
+            pick_card_service_url(&no_yt, &[Service::Youtube]).as_deref(),
+            Some("https://www.deezer.com/track/3135556")
         );
     }
 }

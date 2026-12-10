@@ -215,6 +215,9 @@ impl Worker {
         if let Some(plus) = saved.plus {
             self.plus_restore(plus);
         }
+        if self.queue.repeat != nikgob_view::Repeat::Off {
+            self.autoplay_on_repeat_changed();
+        }
         if self.queue.current().is_some() {
             let at = Duration::from_millis(saved.position_ms);
             self.resume_at = Some(at);

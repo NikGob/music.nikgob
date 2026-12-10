@@ -72,6 +72,7 @@ class MediaPlaybackService : Service() {
         private const val ART_MAX_DOWNLOAD_BYTES = 8 * 1024 * 1024
         private const val ART_FAIL_RETRY_MS = 8_000L
         private const val ART_USER_AGENT = "nikgob-music/0.1.0"
+        private const val MEDIA_BUTTON_IDLE_TIMEOUT_MS = 1_500L
     }
 
     private fun JSONObject.optNonEmpty(key: String): String? =
@@ -121,12 +122,37 @@ class MediaPlaybackService : Service() {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var hasFocus = false
     private var inForeground = false
+    private var foregroundId = 0
+    private var foregroundType = 0
+    private var dataSyncTimedOut = false
     private var noisyRegistered = false
     @Volatile
     private var artLoadGen: Long = 0L
     private var currentArtKey: String? = null
     private var inFlightArtKey: String? = null
     private var lastSnapshot: NoticeSnapshot? = null
+
+    private val pendingFgsCleanup = Runnable {
+        val snap = lastSnapshot
+        val needsForeground = snap != null && (snap.playing || snap.buffering || (snap.syncActive && !dataSyncTimedOut))
+        if (needsForeground) return@Runnable
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (inForeground) {
+            val keepPaused = snap?.active == true
+            val flags = if (keepPaused) {
+                ServiceCompat.STOP_FOREGROUND_DETACH
+            } else {
+                ServiceCompat.STOP_FOREGROUND_REMOVE
+            }
+            stopForegroundCompat(flags)
+            if (!keepPaused) {
+                nm.cancel(NOTIFICATION_ID)
+            }
+        }
+        if (snap?.active != true && !NativeBridge.hasActivity()) {
+            stopSelf()
+        }
+    }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -193,7 +219,7 @@ class MediaPlaybackService : Service() {
                         mediaButtonEvent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                     } ?: return super.onMediaButtonEvent(mediaButtonEvent)
 
-                    if (event.action != KeyEvent.ACTION_DOWN) return true
+                    if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) return true
                     val code = when (event.keyCode) {
                         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
                         KeyEvent.KEYCODE_HEADSETHOOK -> NativeBridge.ACTION_TOGGLE_PLAY
@@ -257,6 +283,21 @@ class MediaPlaybackService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent != null) {
+            // MediaButtonReceiver starts this service via startForegroundService()
+            // on Android 8+. Satisfy the 5-second FGS contract immediately, then
+            // drop foreground (and stopSelf if idle with no Activity) if playback
+            // does not become active shortly afterward.
+            if (intent.action == Intent.ACTION_MEDIA_BUTTON && !inForeground) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    0
+                }
+                safeStartForeground(NOTIFICATION_ID, buildProvisionalNotification(), type, nm)
+                mainHandler.removeCallbacks(pendingFgsCleanup)
+                mainHandler.postDelayed(pendingFgsCleanup, MEDIA_BUTTON_IDLE_TIMEOUT_MS)
+            }
             MediaButtonReceiver.handleIntent(mediaSession, intent)
             val actionCode = intent.getIntExtra(EXTRA_ACTION, 0)
             if (actionCode != 0) {
@@ -269,14 +310,24 @@ class MediaPlaybackService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         // Android 14/15 enforces a 6-hour limit on dataSync foreground services.
-        // Drop out of foreground cleanly so the OS never throws a crash exception.
-        Log.w(TAG, "media-service: foreground timeout (type=$fgsType) -> detaching")
-        if (inForeground) {
-            try {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
-            } catch (_: Throwable) {
+        // Drop dataSync cleanly so the OS never throws a crash exception, while
+        // preserving mediaPlayback foreground if audio is still playing.
+        Log.w(TAG, "media-service: foreground timeout (type=$fgsType) -> detaching dataSync")
+        dataSyncTimedOut = true
+        val snap = lastSnapshot
+        if (snap != null && snap.active && (snap.playing || snap.buffering)) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val art = snap.artKey?.let { artCache.get(it) } ?: placeholderBitmap
+            val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            } else {
+                0
             }
-            inForeground = false
+            safeStartForeground(NOTIFICATION_ID, buildNotification(snap, true, art), type, nm)
+            return
+        }
+        if (inForeground) {
+            stopForegroundCompat(ServiceCompat.STOP_FOREGROUND_DETACH)
         }
     }
 
@@ -284,10 +335,10 @@ class MediaPlaybackService : Service() {
         // User explicitly swiped the app away from Recents: stop playback
         // cleanly and exit the process so reopening always starts fresh.
         Log.i(TAG, "media-service: task removed -> stopping playback and exiting")
+        mainHandler.removeCallbacks(pendingFgsCleanup)
         NativeBridge.onMediaAction(NativeBridge.ACTION_STOP)
         if (inForeground) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            inForeground = false
+            stopForegroundCompat(ServiceCompat.STOP_FOREGROUND_REMOVE)
         }
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.cancel(NOTIFICATION_ID)
@@ -300,6 +351,7 @@ class MediaPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         NativeBridge.attachService(null)
         artExecutor.shutdownNow()
         setNoisyReceiver(false)
@@ -431,6 +483,10 @@ class MediaPlaybackService : Service() {
 
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val isPlayingNow = snap.active && (snap.playing || snap.buffering)
+        if (!snap.syncActive) {
+            dataSyncTimedOut = false
+        }
+        val canSyncForeground = snap.syncActive && !dataSyncTimedOut
         val mediaNotification = if (snap.active) {
             buildNotification(snap, isPlayingNow, displayArt)
         } else {
@@ -443,9 +499,10 @@ class MediaPlaybackService : Service() {
         }
 
         if (isPlayingNow && mediaNotification != null) {
+            mainHandler.removeCallbacks(pendingFgsCleanup)
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                if (snap.syncActive) {
+                if (canSyncForeground) {
                     t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
                 }
                 t
@@ -458,7 +515,8 @@ class MediaPlaybackService : Service() {
             } else {
                 nm.cancel(SYNC_NOTIFICATION_ID)
             }
-        } else if (syncNotification != null) {
+        } else if (canSyncForeground && syncNotification != null) {
+            mainHandler.removeCallbacks(pendingFgsCleanup)
             val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             } else {
@@ -477,19 +535,29 @@ class MediaPlaybackService : Service() {
                 } else {
                     ServiceCompat.STOP_FOREGROUND_REMOVE
                 }
-                try {
-                    ServiceCompat.stopForeground(this, flags)
-                } catch (_: Throwable) {
-                }
-                inForeground = false
+                stopForegroundCompat(flags)
             }
-            nm.cancel(SYNC_NOTIFICATION_ID)
+            if (syncNotification != null) {
+                safeNotify(nm, SYNC_NOTIFICATION_ID, syncNotification)
+            } else {
+                nm.cancel(SYNC_NOTIFICATION_ID)
+            }
             if (mediaNotification != null) {
                 safeNotify(nm, NOTIFICATION_ID, mediaNotification)
             } else {
                 nm.cancel(NOTIFICATION_ID)
             }
         }
+    }
+
+    private fun stopForegroundCompat(flags: Int) {
+        try {
+            ServiceCompat.stopForeground(this, flags)
+        } catch (_: Throwable) {
+        }
+        inForeground = false
+        foregroundId = 0
+        foregroundType = 0
     }
 
     private fun safeNotify(nm: NotificationManager, id: Int, notification: Notification) {
@@ -501,13 +569,60 @@ class MediaPlaybackService : Service() {
     }
 
     private fun safeStartForeground(id: Int, notification: Notification, type: Int, nm: NotificationManager) {
+        if (inForeground && foregroundId == id && foregroundType == type) {
+            safeNotify(nm, id, notification)
+            return
+        }
         try {
             ServiceCompat.startForeground(this, id, notification, type)
             inForeground = true
+            foregroundId = id
+            foregroundType = type
         } catch (t: Throwable) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK) != 0 &&
+                (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) != 0
+            ) {
+                val mediaOnly = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                try {
+                    ServiceCompat.startForeground(this, id, notification, mediaOnly)
+                    inForeground = true
+                    foregroundId = id
+                    foregroundType = mediaOnly
+                    return
+                } catch (t2: Throwable) {
+                    Log.w(TAG, "media-service: media-only startForeground fallback failed: ${t2.message}")
+                }
+            }
             Log.w(TAG, "media-service: startForeground failed (id=$id, type=$type): ${t.message}")
             safeNotify(nm, id, notification)
         }
+    }
+
+    private fun buildProvisionalNotification(): Notification {
+        val snap = lastSnapshot
+        if (snap != null && snap.active) {
+            val art = snap.artKey?.let { artCache.get(it) } ?: placeholderBitmap
+            return buildNotification(snap, false, art)
+        }
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentIntent(openIntent)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setShowWhen(false)
+            .build()
     }
 
     private fun buildSyncNotification(done: Long, total: Long, speed: Long): Notification {

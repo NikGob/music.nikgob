@@ -28,6 +28,8 @@ use crate::matching::contains_words;
 use crate::text::{album_core, album_keys, franchise_of, is_soundtrack, title_keys};
 
 pub const DEFAULT_URL: &str = "https://downloads.khinsider.com";
+/// Fallback JSON mirror when downloads.khinsider.com hits a bot check or fails.
+pub const DEFAULT_MIRROR: &str = "https://khinsider.squid.wtf";
 /// Albums of a search looked into.
 const ALBUMS: usize = 3;
 /// A song title this alike is the track.
@@ -43,9 +45,11 @@ pub trait PageBrowser: Send + Sync {
 
 pub struct Khinsider {
     base: String,
+    mirror: Option<String>,
     http: reqwest::Client,
     pace: Pace,
     breaker: Breaker,
+    mirror_breaker: Breaker,
     cookies: Cookies,
     browser: Mutex<Option<Arc<dyn PageBrowser>>>,
 }
@@ -59,14 +63,24 @@ impl Khinsider {
     /// With another pace (tests).
     pub fn with_pace(base: &str, every: Duration) -> Self {
         let base = if base.trim().is_empty() { DEFAULT_URL } else { base.trim() };
+        let clean = base.trim_end_matches('/').to_owned();
+        let mirror = (clean == DEFAULT_URL).then(|| DEFAULT_MIRROR.to_owned());
         Self {
-            base: base.trim_end_matches('/').to_owned(),
+            base: clean,
+            mirror,
             http: client(),
             pace: Pace::new(every),
             breaker: Breaker::default(),
+            mirror_breaker: Breaker::default(),
             cookies: Cookies::default(),
             browser: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn with_mirror(mut self, mirror: impl Into<String>) -> Self {
+        self.mirror = Some(mirror.into().trim_end_matches('/').to_owned());
+        self
     }
 
     /// The hidden webview the app opens when a page is still a check.
@@ -92,6 +106,153 @@ impl Khinsider {
         self.breaker.note(&r);
         r
     }
+
+    async fn mirror_json<T: serde::de::DeserializeOwned>(&self, path_and_query: &str) -> Result<T, SourceError> {
+        let Some(mirror) = &self.mirror else {
+            return Err(SourceError::NotConfigured);
+        };
+        self.mirror_breaker.check()?;
+        self.pace.wait().await;
+        let url = format!("{mirror}{path_and_query}");
+        let r = crate::http::get_json(&self.http, &url).await;
+        self.mirror_breaker.note(&r);
+        r
+    }
+
+    async fn search_albums_for(&self, q: &str) -> Result<Vec<AlbumLink>, SourceError> {
+        let enc_q: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let url = format!("{}/search?search={enc_q}", self.base);
+        match self.page(&url).await {
+            Ok(html) => Ok(search_results(&html)),
+            Err(e) if self.mirror.is_some() && can_try_mirror(&e) => {
+                let ans: MirrorSearch = self.mirror_json(&format!("/api/search?q={enc_q}")).await?;
+                Ok(ans
+                    .items
+                    .into_iter()
+                    .filter_map(|i| {
+                        let href = if !i.url.is_empty() { i.url } else { i.id };
+                        (!href.is_empty() && !i.title.is_empty()).then_some(AlbumLink { href, name: i.title })
+                    })
+                    .collect())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn album_page_for(&self, page_url: &str) -> Result<AlbumPage, SourceError> {
+        match self.page(page_url).await {
+            Ok(html) => Ok(album_page(&html)),
+            Err(e) if self.mirror.is_some() && can_try_mirror(&e) => {
+                let enc_u: String = url::form_urlencoded::byte_serialize(page_url.as_bytes()).collect();
+                let ans: MirrorAlbum = self.mirror_json(&format!("/api/album?url={enc_u}")).await?;
+                let has_flac = ans.available_formats.iter().any(|f| f.eq_ignore_ascii_case("flac"));
+                let songs = ans
+                    .tracks
+                    .into_iter()
+                    .filter(|t| !t.url.is_empty() && !t.title.is_empty())
+                    .map(|t| {
+                        let bytes = t.file_size.as_deref().and_then(size_of).unwrap_or(1);
+                        Song {
+                            href: t.url,
+                            name: t.title,
+                            disc: 1,
+                            number: t.number.unwrap_or(0),
+                            duration_ms: t.duration.as_deref().and_then(duration_of),
+                            flac_bytes: has_flac.then_some(bytes),
+                            lossy: Some((Codec::Mp3, bytes)),
+                        }
+                    })
+                    .collect();
+                Ok(AlbumPage { name: ans.name, songs })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn song_files_for(&self, song_url: &str) -> Result<Vec<(String, bool)>, SourceError> {
+        match self.page(song_url).await {
+            Ok(html) => Ok(song_files(&html)),
+            Err(e) if self.mirror.is_some() && can_try_mirror(&e) => {
+                let enc_u: String = url::form_urlencoded::byte_serialize(song_url.as_bytes()).collect();
+                let ans: MirrorResolve = self.mirror_json(&format!("/api/resolve?url={enc_u}")).await?;
+                let mut out = Vec::new();
+                if let Some(f) = ans.flac.filter(|s| !s.is_empty()) {
+                    out.push((f, true));
+                }
+                if let Some(m) = ans.mp3.filter(|s| !s.is_empty()) {
+                    out.push((m, false));
+                }
+                if out.is_empty()
+                    && let Some(d) = ans.direct_url.filter(|s| !s.is_empty())
+                {
+                    let is_flac = d.to_ascii_lowercase().ends_with(".flac");
+                    out.push((d, is_flac));
+                }
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn can_try_mirror(e: &SourceError) -> bool {
+    matches!(
+        e,
+        SourceError::Blocked(_) | SourceError::Unreachable(_) | SourceError::Http { status: 403 | 429 | 500..=599 } | SourceError::RateLimited { .. }
+    )
+}
+
+#[derive(Deserialize, Default)]
+struct MirrorSearch {
+    #[serde(default)]
+    items: Vec<MirrorSearchItem>,
+}
+
+#[derive(Deserialize)]
+struct MirrorSearchItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MirrorAlbum {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    available_formats: Vec<String>,
+    #[serde(default)]
+    tracks: Vec<MirrorTrack>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MirrorTrack {
+    #[serde(default)]
+    number: Option<u32>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    duration: Option<String>,
+    #[serde(default)]
+    file_size: Option<String>,
+    #[serde(default)]
+    url: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MirrorResolve {
+    #[serde(default)]
+    flac: Option<String>,
+    #[serde(default)]
+    mp3: Option<String>,
+    #[serde(default)]
+    direct_url: Option<String>,
 }
 
 /// The path of `url`, without its query.
@@ -372,13 +533,12 @@ impl Source for Khinsider {
             let Some(q) = query_of(want) else { return Ok(Vec::new()) };
             let mut keys: Vec<String> = want.album.as_deref().map(album_keys).unwrap_or_default();
             keys.push(title_key(&q).base);
-            let url = format!("{}/search?search={}", self.base, url::form_urlencoded::byte_serialize(q.as_bytes()).collect::<String>());
-            let html = self.page(&url).await?;
-            let albums: Vec<AlbumLink> = search_results(&html).into_iter().filter(|a| names_like(&a.name, &keys)).take(ALBUMS).collect();
+            let albums: Vec<AlbumLink> =
+                self.search_albums_for(&q).await?.into_iter().filter(|a| names_like(&a.name, &keys)).take(ALBUMS).collect();
             let mut out = Vec::new();
             for a in albums {
                 let page_url = self.url(&a.href);
-                let page = album_page(&self.page(&page_url).await?);
+                let page = self.album_page_for(&page_url).await?;
                 let name = if page.name.is_empty() { a.name.clone() } else { page.name.clone() };
                 let has_flac = page.songs.iter().any(|s| s.flac_bytes.is_some());
                 let lossy_codec = page.songs.iter().find_map(|s| s.lossy.as_ref().map(|(c, _)| c.clone())).unwrap_or(Codec::Mp3);
@@ -452,7 +612,7 @@ impl Source for Khinsider {
             let songs: Vec<(String, String)> = match (h.song, h.album) {
                 (Some(s), _) => vec![(s, offer.track_title.clone().unwrap_or_else(|| offer.title.clone()))],
                 (None, Some(a)) => {
-                    let page = album_page(&self.page(&a).await?);
+                    let page = self.album_page_for(&a).await?;
                     let all = page.songs.iter().map(|s| (self.url(&s.href), s.name.clone(), s.name.clone())).collect();
                     left_out(all, &want.got)
                 }
@@ -464,8 +624,7 @@ impl Source for Khinsider {
                 let (before, progress) = (before.clone(), progress.clone());
                 async move {
                     use std::sync::atomic::Ordering;
-                    let html = self.page(&song).await?;
-                    let found = song_files(&html);
+                    let found = self.song_files_for(&song).await?;
                     let Some((url, _)) = found.iter().find(|(_, flac)| *flac == lossless).or(found.first()).cloned() else {
                         return Err(SourceError::Parse("a song page without a file".into()));
                     };
@@ -585,5 +744,56 @@ mod tests {
         let real = finish_page(Ok("albums".into()), Some(&fake), "u").await.unwrap();
         assert_eq!(real, "albums");
         assert_eq!(calls(&fake), 1, "a page that is not a check does not open the browser");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_json_mirror_on_bot_check() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let primary = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        Mock::given(path("/search"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("<title>Just a moment...</title>"))
+            .mount(&primary)
+            .await;
+        let album_url = format!("{}/game-soundtracks/album/hollow-knight-original-soundtrack", primary.uri());
+        let song_url = format!("{album_url}/01.mp3");
+        let flac_url = format!("{}/cdn/01.flac", mirror.uri());
+        let json = |b: String| ResponseTemplate::new(200).set_body_raw(b, "application/json");
+        Mock::given(path("/api/search"))
+            .respond_with(json(format!(r#"{{"items":[{{"title":"Hollow Knight","url":"{album_url}"}}]}}"#)))
+            .mount(&mirror)
+            .await;
+        Mock::given(path("/api/album"))
+            .respond_with(json(format!(
+                r#"{{"name":"Hollow Knight","availableFormats":["mp3","flac"],"tracks":[{{"number":1,"title":"Enter Hallownest","duration":"1:30","fileSize":"8.8 MB","url":"{song_url}"}}]}}"#
+            )))
+            .mount(&mirror)
+            .await;
+        Mock::given(path("/api/resolve"))
+            .respond_with(json(format!(r#"{{"flac":"{flac_url}","mp3":"{flac_url}"}}"#)))
+            .mount(&mirror)
+            .await;
+        Mock::given(path("/cdn/01.flac"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"fLaC0123456789".to_vec()))
+            .mount(&mirror)
+            .await;
+
+        let kh = Khinsider::with_pace(&primary.uri(), Duration::ZERO).with_mirror(mirror.uri());
+        let want = Want {
+            artists: vec!["Christopher Larkin".into()],
+            title: Some("Enter Hallownest".into()),
+            album: Some("Hollow Knight Original Soundtrack".into()),
+            ..Want::default()
+        };
+        let found = kh.search(&want).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].lossless());
+        let dir = tempfile::tempdir().unwrap();
+        let got = kh.fetch(&found[0], &want, dir.path(), std::sync::Arc::new(|_, _| {})).await.unwrap();
+        let Fetched::Files(files) = got else { panic!("{got:?}") };
+        assert_eq!(files.len(), 1);
+        assert!(std::fs::read(&files[0]).unwrap().starts_with(b"fLaC"));
     }
 }

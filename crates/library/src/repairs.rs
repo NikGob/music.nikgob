@@ -190,13 +190,8 @@ pub(crate) fn drop_empty_release_in(conn: &Connection, release: &str, prefer: Op
             conn.execute("UPDATE wishlist SET release_id = ?2 WHERE release_id = ?1", params![release, t])?;
             // The album taken whole stays whole there (the same album).
             crate::selection::carry_release_choices_in(conn, release, t, false, now, device)?;
+            crate::catalog::carry_release_like_in(conn, release, t, device, now)?;
             crate::streams::refresh_in_library_of_release(conn, t)?;
-            conn.execute(
-                "UPDATE likes SET target_id = ?2, updated_at = ?3, updated_by = ?4
-                  WHERE target_kind = 'release' AND target_id = ?1
-                    AND NOT EXISTS (SELECT 1 FROM likes WHERE target_kind = 'release' AND target_id = ?2)",
-                params![release, t, now, device],
-            )?;
         }
         None => {
             conn.execute("DELETE FROM external_id WHERE kind = 'release' AND local_id = ?1", [release])?;

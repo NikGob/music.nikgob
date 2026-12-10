@@ -300,7 +300,9 @@ impl<'a> LibraryRowsOf<'a> {
             info: has_info(track),
             also: state.also_on.get(&track.id),
             torrents: state.prefs.prowlarr_configured,
-            wished: (!track.has_local || track.temporary).then(|| wish.of_track(Some(track.id), track.release_id)).flatten(),
+            wished: (!track.is_downloaded() || track.temporary)
+                .then(|| wish.of_track(Some(track.id), track.release_id))
+                .flatten(),
         }
     }
 }
@@ -308,7 +310,7 @@ impl<'a> LibraryRowsOf<'a> {
 /// Whether «Источник и качество» of a library track shows something real:
 /// its file, or the source it streams from.
 pub(crate) fn has_info(track: &TrackRow) -> bool {
-    track.has_local || track.source.is_some()
+    track.is_downloaded() || track.source.is_some()
 }
 
 /// Whether `track` is the one playing.
@@ -344,7 +346,13 @@ pub(crate) fn library_track_rows(track: &TrackRow, o: LibraryRowsOf<'_>) -> Vec<
     // or look for a release by hand. A temporary copy (saved from a stream
     // until a real one is found) is asked for again, like a track without
     // a file: «Скачать», not the tags of the file standing in.
-    let fetch = if track.has_local && !track.temporary { Some(MenuItem::new(i18n::menus().edit_tags).icon(Icon::Edit)) } else { download_item(o.wished) };
+    let fetch = if track.has_local && !track.temporary {
+        Some(MenuItem::new(i18n::menus().edit_tags).icon(Icon::Edit))
+    } else if track.recording_local {
+        None
+    } else {
+        download_item(o.wished)
+    };
     let mut rows = track_rows(TrackMenuOf {
         playable: true,
         has_album: track.release_id.is_some(),
@@ -354,8 +362,8 @@ pub(crate) fn library_track_rows(track: &TrackRow, o: LibraryRowsOf<'_>) -> Vec<
         info: o.info,
         fetch,
         better: track.has_local,
-        pick_release: (!track.has_local || track.temporary) && o.torrents,
-        find_song: find_song::label(track),
+        pick_release: (!track.is_downloaded() || track.temporary) && o.torrents,
+        find_song: (!track.recording_local).then(|| find_song::label(track)).flatten(),
         wrong_file: track.has_local,
         dislike: dislike_item(o.marks.track(track.id)),
         ban: track.artist_id().map(|a| ban_item(a, o.marks)),

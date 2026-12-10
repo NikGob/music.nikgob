@@ -244,15 +244,21 @@ People pleasing planet"));
         tl.insert(LyricsSource::BetterLyrics, None);
         assert_eq!(tl.next_lookups(), [LyricsSource::Lrclib]);
 
-        for got in [Some(worded()), None] {
-            let mut tl = TrackLyrics::default();
-            tl.pending.extend([LyricsSource::BetterLyrics, LyricsSource::Lrclib]);
-            tl.insert(LyricsSource::LyricsPlus, got);
-            // lrc.red failed, so it is neither pending nor a confirmed miss.
-            tl.failed = true;
-            assert_eq!(tl.next_lookups(), [LyricsSource::Lrclib]);
-            assert!(!tl.pending.contains(&LyricsSource::BetterLyrics));
-        }
+        // When a primary source found lyrics, BetterLyrics is skipped even if the other failed.
+        let mut found = TrackLyrics::default();
+        found.pending.extend([LyricsSource::BetterLyrics, LyricsSource::Lrclib]);
+        found.insert(LyricsSource::LyricsPlus, Some(worded()));
+        found.failed = true;
+        assert_eq!(found.next_lookups(), [LyricsSource::Lrclib]);
+        assert!(!found.pending.contains(&LyricsSource::BetterLyrics));
+
+        // When neither primary source found lyrics (miss + failure), BetterLyrics still runs.
+        let mut missed_and_failed = TrackLyrics::default();
+        missed_and_failed.pending.extend([LyricsSource::BetterLyrics, LyricsSource::Lrclib]);
+        missed_and_failed.insert(LyricsSource::LyricsPlus, None);
+        missed_and_failed.failed = true;
+        assert_eq!(missed_and_failed.next_lookups(), [LyricsSource::BetterLyrics]);
+        assert!(missed_and_failed.pending.contains(&LyricsSource::BetterLyrics));
     }
 
     #[test]
@@ -377,7 +383,7 @@ People pleasing planet"));
             quality: Some(nikgob_core::model::score::STREAM_YOUTUBE_CLIP),
             codec: None,
             active_kind: Some(nikgob_core::model::SourceKind::Youtube),
-            has_local: false,
+            has_local: false, recording_local: false,
             liked: false,
             in_library: false,
             credit: Default::default(),
@@ -819,8 +825,12 @@ People pleasing planet"));
         assert!(one.failed && !one.pending.contains(&LyricsSource::LyricsPlus));
         meta.lyrics_pauses.note(LyricsSource::LrcRed.key(), Verdict::NeedsKey, now);
         let mut both = tl.clone();
-        assert_eq!(next_asked(&mut both, &meta), [LyricsSource::Lrclib]);
+        assert_eq!(next_asked(&mut both, &meta), [LyricsSource::BetterLyrics]);
         assert!(both.failed);
+        meta.lyrics_pauses.note(LyricsSource::BetterLyrics.key(), Verdict::NeedsKey, now);
+        let mut fallback = tl.clone();
+        assert_eq!(next_asked(&mut fallback, &meta), [LyricsSource::Lrclib]);
+        assert!(fallback.failed);
         // A clone of the clients shares the pauses.
         meta.clone().lyrics_pauses.note(LyricsSource::Lrclib.key(), Verdict::NeedsKey, now);
         let mut all = tl.clone();
@@ -948,4 +958,91 @@ People pleasing planet"));
         Mock::given(path("/v2/lyrics/get")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
         assert!(fetch_online(meta, lib.clone(), row, LyricsSource::LyricsPlus).await.unwrap().is_none());
         assert_eq!(lib.lyrics_text(t.id, "lyricsplus").unwrap().unwrap().0, body);
+    }
+
+    #[test]
+    fn genius_uses_dedicated_longer_lookup_timeout() {
+        assert_eq!(lookup_timeout(LyricsSource::Genius), GENIUS_LOOKUP_TIMEOUT);
+        assert_eq!(GENIUS_LOOKUP_TIMEOUT, Duration::from_secs(45));
+        assert_eq!(LOOKUP_TIMEOUT, Duration::from_secs(20));
+        for fast in [
+            LyricsSource::LyricsPlus,
+            LyricsSource::LrcRed,
+            LyricsSource::BetterLyrics,
+            LyricsSource::Lrclib,
+        ] {
+            assert_eq!(lookup_timeout(fast), LOOKUP_TIMEOUT);
+        }
+    }
+
+    #[test]
+    fn failed_and_paused_sources_appear_in_view_and_clear_on_search_again() {
+        use nikgob_metadata::{MetadataConfig, Verdict};
+        let meta = Metadata::new(&MetadataConfig::new("tests@example.invalid")).unwrap();
+        let now = std::time::Instant::now();
+        meta.lyrics_pauses.note(LyricsSource::BetterLyrics.key(), Verdict::NeedsKey, now);
+
+        let id = TrackId::new();
+        let mut tl = TrackLyrics { genius: true, ..Default::default() };
+        tl.pending.extend([
+            LyricsSource::LyricsPlus,
+            LyricsSource::LrcRed,
+            LyricsSource::BetterLyrics,
+            LyricsSource::Lrclib,
+            LyricsSource::Genius,
+        ]);
+
+        assert_eq!(next_asked(&mut tl, &meta), [LyricsSource::LyricsPlus, LyricsSource::LrcRed]);
+        tl.mark_failed(LyricsSource::LyricsPlus);
+        tl.found(LyricsSource::LrcRed, None);
+        // BetterLyrics is paused -> recorded in paused_sources and skipped directly to Lrclib.
+        assert_eq!(next_asked(&mut tl, &meta), [LyricsSource::Lrclib]);
+        tl.found(LyricsSource::Lrclib, None);
+        assert_eq!(next_asked(&mut tl, &meta), [LyricsSource::Genius]);
+        tl.mark_failed(LyricsSource::Genius);
+        assert!(next_asked(&mut tl, &meta).is_empty());
+
+        let v = tl.view(id);
+        let state_of = |src: LyricsSource| {
+            v.sources.iter().find(|o| o.source == src).map(|o| o.state)
+        };
+        assert_eq!(state_of(LyricsSource::LyricsPlus), Some(v::LyricsAvail::Failed));
+        assert_eq!(state_of(LyricsSource::LrcRed), Some(v::LyricsAvail::Missing));
+        assert_eq!(state_of(LyricsSource::BetterLyrics), Some(v::LyricsAvail::Paused));
+        assert_eq!(state_of(LyricsSource::Lrclib), Some(v::LyricsAvail::Missing));
+        assert_eq!(state_of(LyricsSource::Genius), Some(v::LyricsAvail::Failed));
+        // Failed/paused sources are never marked as misses and allow retry on revisit.
+        assert!(!tl.missing.contains(&LyricsSource::LyricsPlus));
+        assert!(!tl.missing.contains(&LyricsSource::BetterLyrics));
+        assert!(!tl.missing.contains(&LyricsSource::Genius));
+        assert!(!tl.cache_usable());
+
+        // SearchLyricsAgain clears failed/paused states and re-queues all enabled sources.
+        tl.search_again();
+        assert!(!tl.failed);
+        assert!(tl.failed_sources.is_empty());
+        assert!(tl.paused_sources.is_empty());
+        let after = tl.view(id);
+        for src in [
+            LyricsSource::LyricsPlus,
+            LyricsSource::LrcRed,
+            LyricsSource::BetterLyrics,
+            LyricsSource::Lrclib,
+            LyricsSource::Genius,
+        ] {
+            assert_eq!(
+                after.sources.iter().find(|o| o.source == src).map(|o| o.state),
+                Some(v::LyricsAvail::Loading),
+                "{src:?}"
+            );
+        }
+
+        // A later answer clears a previous failure/pause state for that source.
+        tl.mark_failed(LyricsSource::Genius);
+        tl.found(LyricsSource::Genius, Text::from_plain("recovered text"));
+        assert!(!tl.failed_sources.contains(&LyricsSource::Genius));
+        assert_eq!(
+            tl.view(id).sources.iter().find(|o| o.source == LyricsSource::Genius).map(|o| o.state),
+            Some(v::LyricsAvail::Ready(LyricsSync::Plain))
+        );
     }

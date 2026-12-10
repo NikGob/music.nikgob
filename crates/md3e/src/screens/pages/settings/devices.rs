@@ -8,7 +8,7 @@
 //! устройство» (a window grown out of the button) and «Карта сети» once
 //! there are two devices; a row opens the map at its device. «Рядом»: the
 //! unpaired players on the home network, «Подключить» each. In «Подробно»
-//! «Оригиналы FLAC на ПК» and «Связь с устройствами».
+//! «Удалять FLAC с ПК после бэкапа» and «Связь с устройствами».
 //!
 //! Nothing here says a state in words: shape, colour and motion do.
 
@@ -22,7 +22,7 @@ use super::super::PageState;
 use super::super::add_device::{self, AddTab};
 use super::super::mesh_ui::{self, Act, Look, MeshUi};
 use super::super::settings_help::{self, SettingId as Id};
-use super::rows::{dimmed, group, item, row, titled};
+use super::rows::{Note, dimmed, group, item, row, row_note, titled};
 use crate::{
     Icon, Theme, TypeRole,
     components::{Button, Position, Size, Style, Switch, anim, paint, paint::Radii},
@@ -35,7 +35,7 @@ use crate::{
 pub(crate) struct DevicesState {
     /// The switch just flipped (and when), until the runtime shows it.
     enabled_sent: Option<(bool, f64)>,
-    /// «Оригиналы FLAC на ПК» just picked, until the runtime shows it.
+    /// «Удалять FLAC с ПК после бэкапа» just picked, until the runtime shows it.
     keep_sent: Option<(KeepMasters, f64)>,
     /// The devices drawn before: a new one grows in.
     seen: HashSet<String>,
@@ -391,8 +391,8 @@ fn nearby(ui: &mut Ui, m: &MeshView, shared: &mut MeshUi, out: &mut Vec<Command>
     });
 }
 
-/// «Оригиналы FLAC на ПК» («Подробно»): always, after one copy elsewhere,
-/// after two.
+/// «Удалять FLAC с ПК после бэкапа» («Подробно»): keep on PC, after one
+/// backup elsewhere, after two.
 fn keep_masters_row(ui: &mut Ui, m: &MeshView, mem: &mut DevicesState, now: f64, out: &mut Vec<Command>) {
     let shown = match mem.keep_sent {
         Some((k, at)) if k != m.keep_masters && now - at < SENT_S => k,
@@ -401,8 +401,10 @@ fn keep_masters_row(ui: &mut Ui, m: &MeshView, mem: &mut DevicesState, now: f64,
             m.keep_masters
         }
     };
-    row(ui, Id::MeshKeepMasters, |ui| {
-        let labels = i18n::settings_tabs::keep_masters_in(i18n::locale());
+    let loc = super::rows::current_locale(ui.ctx());
+    let note = i18n::settings_in(loc).mesh_keep_masters_note;
+    row_note(ui, Id::MeshKeepMasters, Some(Note::Value(note)), |ui| {
+        let labels = i18n::settings_tabs::keep_masters_in(loc);
         let at = KeepMasters::ALL.iter().position(|k| *k == shown).unwrap_or(0);
         if let Some(n) = super::super::connected(ui, egui::Id::new("mesh-keep-masters"), &labels, at, &[]).0
             && n != at

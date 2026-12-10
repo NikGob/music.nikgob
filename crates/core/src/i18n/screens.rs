@@ -78,6 +78,10 @@ pub struct ScreensStrings {
     pub move_here: &'static str,
     pub guest: &'static str,
     pub network_map: &'static str,
+    // Picking up what another device plays.
+    pub continue_short: &'static str,
+    pub continue_from: &'static str,
+    pub dismiss: &'static str,
     // The sleep timer.
     pub sleep_timer: &'static str,
     pub sleep_off: &'static str,
@@ -175,6 +179,9 @@ pub static RU: ScreensStrings = ScreensStrings {
     move_here: "Перенести сюда",
     guest: "Гость",
     network_map: "Карта сети",
+    continue_short: "Продолжить",
+    continue_from: "Продолжить с",
+    dismiss: "Скрыть",
     sleep_timer: "Таймер сна",
     sleep_off: "Выключить таймер",
     sleep_track_end: "До конца трека",
@@ -268,6 +275,9 @@ pub static EN: ScreensStrings = ScreensStrings {
     move_here: "Move here",
     guest: "Guest",
     network_map: "Network map",
+    continue_short: "Continue",
+    continue_from: "Continue from",
+    dismiss: "Dismiss",
     sleep_timer: "Sleep timer",
     sleep_off: "Turn off timer",
     sleep_track_end: "When the track ends",
@@ -384,6 +394,17 @@ pub fn fmt_sleep_tip(left: &str) -> String {
     fmt_sleep_tip_in(locale(), left)
 }
 
+/// Formats the label that picks up another device's music
+/// (`"Продолжить с Pixel"` / `"Continue from Pixel"`).
+pub fn fmt_continue_from_in(loc: Locale, name: &str) -> String {
+    format!("{} {name}", screens_in(loc).continue_from)
+}
+
+/// Formats the pick-up label in the active locale.
+pub fn fmt_continue_from(name: &str) -> String {
+    fmt_continue_from_in(locale(), name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +428,12 @@ mod tests {
         assert_eq!(plural_forms(Locale::Ru, 15, &RU.minutes), "минут");
         assert_eq!(plural_forms(Locale::En, 1, &EN.minutes), "minute");
         assert_eq!(plural_forms(Locale::En, 15, &EN.minutes), "minutes");
+    }
+
+    #[test]
+    fn continue_from_reads_in_both_locales() {
+        assert_eq!(fmt_continue_from_in(Locale::Ru, "Pixel"), "Продолжить с Pixel");
+        assert_eq!(fmt_continue_from_in(Locale::En, "Pixel"), "Continue from Pixel");
     }
 
     #[test]

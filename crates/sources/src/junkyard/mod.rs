@@ -30,15 +30,21 @@ use crate::matching;
 use crate::qobuz;
 use crate::tidal;
 
+mod arcod;
+mod loudl;
 mod rhythmax;
+mod tidal_cat;
 
 /// The Qobuz-DL sites built in: none. A site of this class that answers
 /// without a check is the user's to name in `sources.toml`.
 pub const DEFAULT_QOBUZ_DL: &[&str] = &[];
 /// The hifi-api sites built in: none, for the same reason.
 pub const DEFAULT_HIFI: &[&str] = &[];
-/// The Rhythmax site built in: the one that answered search and gave a
-/// file without a check (22 Tidal accounts, 17 of them active).
+/// ARCOD Qobuz Hi-Res gateway (open search, albums and `/api/player/stream`).
+pub const DEFAULT_ARCOD: &[&str] = &["https://arcod.xyz"];
+/// Loudl Tidal lossless FLAC relay (open segmented DASH FLAC).
+pub const DEFAULT_LOUDL: &[&str] = &["https://loudl.top"];
+/// The Rhythmax site built in (Tidal DASH FLAC).
 pub const DEFAULT_RHYTHMAX: &[&str] = &["https://hifi.odskyler.com"];
 
 /// One request to one site per this, as the other free services keep.
@@ -51,6 +57,10 @@ pub struct Sites {
     pub qobuz_dl: Vec<String>,
     /// hifi-api instances.
     pub hifi: Vec<String>,
+    /// ARCOD Qobuz gateways.
+    pub arcod: Vec<String>,
+    /// Loudl Tidal FLAC relays.
+    pub loudl: Vec<String>,
     /// Rhythmax (odskyler) bases.
     pub rhythmax: Vec<String>,
 }
@@ -168,16 +178,20 @@ impl Backend for Delegated {
 enum Kind {
     QobuzDl,
     Hifi,
+    Arcod,
+    Loudl,
     Rhythmax,
 }
 
 impl Kind {
-    const ALL: [Self; 3] = [Self::QobuzDl, Self::Hifi, Self::Rhythmax];
+    const ALL: [Self; 5] = [Self::QobuzDl, Self::Hifi, Self::Arcod, Self::Loudl, Self::Rhythmax];
 
     fn key(self) -> &'static str {
         match self {
             Self::QobuzDl => "qobuz-dl",
             Self::Hifi => "hifi",
+            Self::Arcod => "arcod",
+            Self::Loudl => "loudl",
             Self::Rhythmax => "rhythmax",
         }
     }
@@ -187,6 +201,8 @@ impl Kind {
         match self {
             Self::QobuzDl => &sites.qobuz_dl,
             Self::Hifi => &sites.hifi,
+            Self::Arcod => &sites.arcod,
+            Self::Loudl => &sites.loudl,
             Self::Rhythmax => &sites.rhythmax,
         }
     }
@@ -201,6 +217,8 @@ impl Kind {
                 let inner = tidal::Tidal::from_list(urls, true, PACE);
                 Arc::new(Delegated::new("hifi", "hifi-api", urls, Arc::new(inner)))
             }
+            Self::Arcod => Arc::new(arcod::Arcod::new(urls)),
+            Self::Loudl => Arc::new(loudl::Loudl::new(urls)),
             Self::Rhythmax => Arc::new(rhythmax::Rhythmax::new(urls)),
         }
     }
@@ -304,7 +322,7 @@ impl Source for Junkyard {
                 match backend.search(want).await {
                     Ok(found) => {
                         answered = true;
-                        let enough = found.iter().any(|o| o.lossless() && matching::judge(o, want).is_some());
+                        let enough = found.iter().any(|o| o.lossless() && matching::judge(o, want).is_some_and(|v| v.sure));
                         offers.extend(found);
                         if enough {
                             break;
@@ -339,13 +357,16 @@ impl Source for Junkyard {
                 return Err(SourceError::NotConfigured);
             };
             match backends[at].fetch(offer, want, dest, progress.clone()).await {
-                // One site turning the file away is not the whole source
-                // sitting out: another backend may have the same track.
-                Err(e) if e.is_refusal() => {
-                    log::info!("junkyard: {} turned the file away: {e}", backends[at].name());
+                // One site turning the file away or hitting an upstream 5xx/429
+                // is not the whole source failing: try the remaining backends.
+                Err(e) if should_try_other_backend(&e) => {
+                    log::info!("junkyard: {} failed fetch ({e}), trying other backends", backends[at].name());
                     for other in backends.iter().filter(|b| b.key() != key && b.supports(want.scope)) {
                         let Ok(found) = other.search(want).await else { continue };
-                        let best = found.into_iter().filter(|o| matching::judge(o, want).is_some()).max_by_key(Offer::quality);
+                        let best = found
+                            .into_iter()
+                            .filter(|o| matching::judge(o, want).is_some_and(|v| v.sure))
+                            .max_by_key(Offer::quality);
                         let Some(best) = best else { continue };
                         if let Ok(got) = other.fetch(&best, want, dest, progress.clone()).await {
                             return Ok(got);
@@ -357,6 +378,17 @@ impl Source for Junkyard {
             }
         })
     }
+}
+
+fn should_try_other_backend(e: &SourceError) -> bool {
+    e.is_refusal()
+        || matches!(
+            e,
+            SourceError::RateLimited { .. }
+                | SourceError::Unreachable(_)
+                | SourceError::NothingToFetch
+                | SourceError::Http { status: 500..=599 }
+        )
 }
 
 #[cfg(test)]
@@ -666,9 +698,11 @@ mod tests {
         let both = Junkyard::new(&Sites {
             qobuz_dl: vec!["https://q.example".into()],
             hifi: vec!["https://h.example".into()],
+            arcod: vec!["https://a.example".into()],
+            loudl: vec!["https://l.example".into()],
             rhythmax: vec!["https://r.example".into()],
         });
-        assert_eq!(both.now().iter().map(|b| b.key()).collect::<Vec<_>>(), ["qobuz-dl", "hifi", "rhythmax"]);
+        assert_eq!(both.now().iter().map(|b| b.key()).collect::<Vec<_>>(), ["qobuz-dl", "hifi", "arcod", "loudl", "rhythmax"]);
     }
 
     /// A new list keeps the backend whose sites did not change, and with it
@@ -680,6 +714,8 @@ mod tests {
         junkyard.set_sites(&Sites {
             qobuz_dl: vec!["https://q.example".into()],
             hifi: vec!["https://h.example".into()],
+            arcod: Vec::new(),
+            loudl: Vec::new(),
             rhythmax: Vec::new(),
         });
         let after = junkyard.now();

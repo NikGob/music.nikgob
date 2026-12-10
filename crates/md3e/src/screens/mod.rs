@@ -39,6 +39,8 @@ mod tests;
 
 pub mod now_playing;
 pub use pages::brand;
+pub use chrome::{PENDING_PLAY_S, settle_pending_play};
+pub use output::{HandoffPeer, handoff_candidate, handoff_dismiss, handoff_visible};
 
 use egui::{Context, Key, Modifiers, Rect, Ui, UiBuilder, pos2, vec2};
 use nikgob_motion::Animated;
@@ -92,6 +94,17 @@ impl Place {
     fn same(&self, other: &Self) -> bool {
         self.stack == other.stack && self.tabs == other.tabs
     }
+}
+
+/// Key describing the active playback/navigation context for next-track cover prefetching.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrefetchKey {
+    revision: u64,
+    now_playing: bool,
+    route: Route,
+    real_covers_ptr: usize,
+    cover_files: u64,
+    viewport_px: [u32; 2],
 }
 
 /// Presentation state of the MD3E window.
@@ -166,6 +179,12 @@ pub struct Md3eUi {
     section_key: bool,
     /// Last `ViewState::open_route` sequence number already handled.
     opened_route: u64,
+    /// Context for which next-track cover prefetching is tracked.
+    prefetch_key: Option<PrefetchKey>,
+    /// True until next-track covers for [`Self::prefetch_key`] have finished loading.
+    prefetch_pending: bool,
+    /// Frames elapsed under [`Self::prefetch_key`] (waits one frame for new tiers).
+    prefetch_frames: u8,
 }
 
 impl Default for Md3eUi {
@@ -217,6 +236,9 @@ impl Md3eUi {
             synthetic_levels: false,
             section_key: false,
             opened_route: 0,
+            prefetch_key: None,
+            prefetch_pending: true,
+            prefetch_frames: 0,
         }
     }
 
@@ -451,6 +473,11 @@ impl Md3eUi {
         let scheme = self
             .scheme
             .frame(ctx, (seed, dark, variant, contrast), spring);
+        // The next track's scheme is made while this one plays, not in the
+        // frame it starts on.
+        if let Some(next) = state.queue.next.first().and_then(|e| e.track.cover.as_ref()).and_then(|c| c.seed) {
+            self.scheme.prewarm((next, dark, variant, contrast));
+        }
         // The cover's own colours stay at hand for what Liquid Glass still
         // paints with them (Now Playing's ambient).
         ctx.data_mut(|d| d.insert_temp(ambient::cover_scheme_id(), scheme));
@@ -470,6 +497,9 @@ impl Md3eUi {
         let theme_scope = crate::prof::scope("theme");
         self.update_theme(ctx, state);
         drop(theme_scope);
+        // A play or pause the player has caught up with is let go before
+        // anything draws the play state.
+        self.chrome.settle_play(ctx, state);
         // Keep the live playback progress wave synchronized across mini bar,
         // transition overlay, Now Playing, and hidden-slider states.
         crate::components::Slider::sync_wave(
@@ -479,17 +509,18 @@ impl Md3eUi {
         );
         // «Масштаб интерфейса» and its keys (Ctrl+=, Ctrl+-, Ctrl+0).
         zoom::apply(ctx, &state.prefs, out);
-        pages::set_marks(ctx, &state.dislikes);
         pages::set_track_menu(ctx, &state.prefs.track_menu);
         pages::set_window_can_hide(ctx, self.window_can_hide);
         crate::components::tooltip::set_enabled(ctx, state.prefs.tooltips);
         root.spacing_mut().scroll = crate::components::scrollbars::apply(ctx);
-        // The current and the next cover stay loaded while off screen (set
-        // again only when the state changed; kept in the context, so a new
-        // window's covers are pinned at once).
+        // The current and the next cover stay loaded while off screen, and
+        // dislike marks are synced (set again only when the state changed;
+        // kept in the context, so a new window updates at once).
         let pinned_id = egui::Id::new("md3e-pinned-revision");
-        if ctx.data(|d| d.get_temp::<u64>(pinned_id)) != Some(state.revision) {
+        let rev_changed = ctx.data(|d| d.get_temp::<u64>(pinned_id)) != Some(state.revision);
+        if rev_changed {
             ctx.data_mut(|d| d.insert_temp(pinned_id, state.revision));
+            pages::set_marks(ctx, &state.dislikes);
             let pinned: Vec<String> = (state.player.current.iter())
                 .chain(state.queue.next.iter().take(NEXT_COVERS).map(|e| &e.track))
                 .filter_map(|t| t.cover.as_ref().map(|c| c.uri()))
@@ -521,22 +552,70 @@ impl Md3eUi {
         // is drawn in their place, those drawn since the last frame are
         // looked up.
         crate::covers::set_real_covers(ctx, &state.real_covers);
-        let next_covers: Vec<String> =
-            state.queue.next.iter().take(NEXT_COVERS).filter_map(|e| e.track.cover.as_ref().map(nikgob_view::Cover::uri)).collect();
-        // The next ones' art is looked up while they wait, not as they start.
-        for n in &next_covers {
-            crate::covers::want_real_cover(ctx, n);
+        let real_ptr = std::sync::Arc::as_ptr(&state.real_covers) as usize;
+        let vp = ctx.content_rect().size();
+        let ppp = ctx.pixels_per_point();
+        let vp_px = [
+            (vp.x.max(0.0) * ppp).round() as u32,
+            (vp.y.max(0.0) * ppp).round() as u32,
+        ];
+        let key_changed = rev_changed
+            || self.prefetch_key.as_ref().is_none_or(|k| {
+                k.revision != state.revision
+                    || k.now_playing != self.now_playing
+                    || k.route != *self.route()
+                    || k.real_covers_ptr != real_ptr
+                    || k.cover_files != state.cover_files
+                    || k.viewport_px != vp_px
+            });
+        if key_changed {
+            self.prefetch_key = Some(PrefetchKey {
+                revision: state.revision,
+                now_playing: self.now_playing,
+                route: self.route().clone(),
+                real_covers_ptr: real_ptr,
+                cover_files: state.cover_files,
+                viewport_px: vp_px,
+            });
+            self.prefetch_pending = true;
+            self.prefetch_frames = 0;
+        }
+        if self.prefetch_pending {
+            let next_covers: Vec<String> = state
+                .queue
+                .next
+                .iter()
+                .take(NEXT_COVERS)
+                .filter_map(|e| e.track.cover.as_ref().map(nikgob_view::Cover::uri))
+                .collect();
+            if key_changed {
+                // The next ones' art is looked up while they wait, not as they start.
+                for n in &next_covers {
+                    crate::covers::want_real_cover(ctx, n);
+                }
+            }
+            // The next one is decoded and uploaded at the sizes the current one
+            // is drawn at, while nothing waits for it.
+            let mut all_ready = true;
+            if let Some(c) = state
+                .player
+                .current
+                .as_ref()
+                .and_then(|t| t.cover.as_ref().map(nikgob_view::Cover::uri))
+            {
+                for n in &next_covers {
+                    all_ready &= crate::covers::prefetch_like_ready(ctx, &c, n);
+                }
+            }
+            if self.prefetch_frames >= 1 && all_ready {
+                self.prefetch_pending = false;
+            } else {
+                self.prefetch_frames = self.prefetch_frames.saturating_add(1);
+            }
         }
         let thumbnails = crate::covers::take_thumbnails(ctx);
         if !thumbnails.is_empty() {
             out.push(Command::RealCovers(thumbnails));
-        }
-        // The next one is decoded and uploaded at the sizes the current one
-        // is drawn at, while nothing waits for it.
-        if let Some(c) = state.player.current.as_ref().and_then(|t| t.cover.as_ref().map(nikgob_view::Cover::uri)) {
-            for n in &next_covers {
-                crate::covers::prefetch_like(ctx, &c, n);
-            }
         }
         self.np_motion = state.prefs.np_motion;
         if self.synthetic_levels {
@@ -639,7 +718,10 @@ impl Md3eUi {
         let np_spot = (self.now_playing || self.chrome.np_covering)
             .then(|| ctx.data(|d| d.get_temp::<(Rect, f32)>(egui::Id::new(now_playing::SNACK_SPOT))))
             .flatten();
-        let bar_shown = state.player.current.is_some() || !state.queue.next.is_empty();
+        let bar_shown = state.player.current.is_some()
+            || !state.queue.next.is_empty()
+            || state.target.is_some()
+            || output::handoff_visible(ctx, state).is_some();
         let snack_bottom = if theme.glass.is_some() {
             if bar_shown {
                 if crate::glass::liquid(ctx) { liquid_player::HEIGHT + 14.0 + 16.0 } else { 64.0 + 16.0 + 16.0 }
@@ -668,8 +750,8 @@ impl Md3eUi {
         // container grows from the pill to the window while the content,
         // laid out for the full window, scales up from the pill and fades in.
         let t = anim::now(ctx);
-        let k = self.np_anim.value(t);
-        if !self.np_anim.is_settled(t) {
+        let (k, settled) = self.np_anim.value_and_settled(t);
+        if !settled {
             ctx.request_repaint();
         }
         if k > 0.001 && !viz_covers {
@@ -723,7 +805,7 @@ impl Md3eUi {
                             let mut bui = ui.new_child(UiBuilder::new().max_rect(bar).id_salt("np-bar"));
                             bui.multiply_opacity(fade * fade);
                             let medium = size_class(full.width()) == SizeClass::Medium;
-                            let bo = player_bar::show(&mut bui, bar, state, self.pane, medium, &mut self.chrome, &mut bar_out);
+                            let bo = player_bar::show(&mut bui, bar, 0.0, state, self.pane, medium, &mut self.chrome, &mut bar_out);
                             toggle |= bo.open_now_playing;
                         }
                     });
@@ -910,6 +992,7 @@ impl Md3eUi {
         let mut go = None;
         let mut queue = false;
         let mut sound = None;
+        let mut toggle = false;
         ctx.input_mut(|i| {
             // Ctrl+1…5: the rail's destinations.
             for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].into_iter().enumerate() {
@@ -957,7 +1040,7 @@ impl Md3eUi {
                 self.chrome.np_slot.toggle(NpSlot::Queue);
             }
             if i.consume_key(Modifiers::NONE, Key::Space) {
-                out.push(Command::TogglePlay);
+                toggle = true;
             }
             // The sound sheet: the playing track's speed, the equalizer.
             if i.consume_key(Modifiers::NONE, Key::S) {
@@ -993,6 +1076,9 @@ impl Md3eUi {
                 }
             }
         });
+        if toggle {
+            self.chrome.toggle_play(ctx, state, out);
+        }
         if previous {
             chrome::press_previous(ctx, state, out);
         }
@@ -1318,8 +1404,8 @@ impl Md3eUi {
 
         // Page with nav transition.
         let t = anim::now(&ctx);
-        let k = self.nav_anim.value(t);
-        if !self.nav_anim.is_settled(t) {
+        let (k, settled) = self.nav_anim.value_and_settled(t);
+        if !settled {
             ctx.request_repaint();
         }
         let offset = self.nav_dir * 48.0 * k;
@@ -1331,7 +1417,10 @@ impl Md3eUi {
         );
         page_ui.set_clip_rect(page_rect);
         page_ui.multiply_opacity((1.0 - k.abs()).clamp(0.0, 1.0));
-        let bar_shown = state.player.current.is_some() || !state.queue.next.is_empty();
+        let bar_shown = state.player.current.is_some()
+            || !state.queue.next.is_empty()
+            || state.target.is_some()
+            || output::handoff_visible(&ctx, state).is_some();
         let bottom_inset = if glass {
             if bar_shown {
                 if liquid { liquid_player::HEIGHT + 14.0 + 16.0 } else { 64.0 + 16.0 + 16.0 }
@@ -1491,13 +1580,19 @@ impl Md3eUi {
 
         drop(_page_scope);
         // Floating player.
-        // A running sleep timer's chip widens the pill by its own room
-        // (where the window has it), so it takes nothing from the rest.
-        let bar_w = (content.width() - 32.0).min(960.0 + sleep_ui::chip_width(ui, state, "bar-sleep", false));
+        // A running sleep timer's chip or a handoff pill widens the pill by its
+        // own room (where the window has it), so it takes nothing from the rest.
+        let max_bar_w = (content.width() - 32.0).max(0.0);
+        let sleep_extra = sleep_ui::chip_width(ui, state, "bar-sleep", false);
+        let handoff_h = if liquid { 30.0 } else { 32.0 };
+        let handoff_extra = output::handoff_bar_extra(ui, "bar-handoff", output::handoff_visible(&ctx, state).as_ref(), handoff_h);
+        let bar_cap = if liquid { 900.0 } else { 960.0 } + sleep_extra + handoff_extra;
+        let bar_w = max_bar_w.min(bar_cap);
+        let bar_headroom = (max_bar_w - bar_w).max(0.0);
         let bar = if liquid {
             // Liquid Glass: a slimmer capsule.
             let h = liquid_player::HEIGHT;
-            Rect::from_center_size(pos2(content.center().x, content.bottom() - 14.0 - h * 0.5), vec2(bar_w.min(900.0), h))
+            Rect::from_center_size(pos2(content.center().x, content.bottom() - 14.0 - h * 0.5), vec2(bar_w, h))
         } else {
             Rect::from_center_size(
                 pos2(content.center().x, content.bottom() - 16.0 - 32.0),
@@ -1511,6 +1606,7 @@ impl Md3eUi {
                 player_bar::show(
                     bar_ui,
                     bar,
+                    bar_headroom,
                     state,
                     self.pane,
                     class == SizeClass::Medium,
@@ -1726,6 +1822,13 @@ pub(crate) fn looks_like_music_url(raw: &str) -> bool {
         "youtu.be" => !first_seg.is_empty(),
         "deezer.com" | "www.deezer.com" => !path.is_empty(),
         "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" => !path.is_empty(),
+        "music.nikgob.com" | "music-api.nikgob.com" => {
+            let mut segs = path.split('/').filter(|s| !s.is_empty());
+            matches!(
+                (segs.next(), segs.next(), segs.next()),
+                (Some(a), Some(_), None) if !matches!(a, "api" | "_app" | "static" | "assets")
+            )
+        }
         _ => false,
     }
 }
@@ -1750,6 +1853,11 @@ mod url_tests {
             "http://youtu.be/dQw4w9WgXcQ",
             "http://deezer.com/track/123",
             "https://m.soundcloud.com/daft-punk/get-lucky",
+            "https://music.nikgob.com/t/BB10fQ7S",
+            "https://music.nikgob.com/a/TGMg25eJ",
+            "https://music.nikgob.com/p/pl123456",
+            "https://music.nikgob.com/mzlff/odnopolyarnosti",
+            "https://music.nikgob.com/nyan-mp3/digital-castle",
             "\"https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\"",
         ] {
             assert!(looks_like_music_url(url), "expected URL to match: {url}");

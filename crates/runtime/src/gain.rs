@@ -15,10 +15,9 @@ use nikgob_core::model::TrackId;
 use crate::{Later, Worker};
 
 /// How long a start waits for its file's tags before it plays with a
-/// guessed gain: a read of a warm file is done well within it, so the
-/// gain is then right from the first sample; a cold disk or a virus
-/// scanner (seconds) is not waited for.
-const FACTS_WAIT: Duration = Duration::from_millis(50);
+/// guessed gain: warm SSD reads finish within a couple milliseconds, while
+/// cold disks or AV scanners never stall the runtime command loop.
+const FACTS_WAIT: Duration = Duration::from_millis(4);
 /// Gains closer than this sound the same: a guess this close stays.
 const SAME_GAIN_DB: f32 = 0.05;
 
@@ -139,12 +138,25 @@ impl Worker {
     /// plays with until they are read off the loop (the engine then glides
     /// to the real one, see [`Self::facts_read`]).
     pub(crate) fn file_gain(&mut self, id: u64, path: &Path) -> f32 {
-        let prefer_album = self.prefer_album_gain_for(Some(id));
+        let (normalization, prefer_album) = (
+            self.state.read().prefs.normalization,
+            self.prefer_album_gain_for(Some(id)),
+        );
         if let Some(f) = self.res.facts().get(path) {
             return f.effective_gain(prefer_album);
         }
         if !self.read_facts_off_loop(path) {
-            return self.res.facts().of(path).effective_gain(prefer_album);
+            return if normalization {
+                self.res.facts().of(path).effective_gain(prefer_album)
+            } else {
+                0.0
+            };
+        }
+        if !normalization {
+            // Normalization is off: don't stall playback startup waiting on tags;
+            // the background read still populates track info / gain cache if enabled later.
+            self.facts_reads.guessed(path, id, 0.0);
+            return 0.0;
         }
         if let Some(gain) = self.facts_reads.wait(path, FACTS_WAIT) {
             return self

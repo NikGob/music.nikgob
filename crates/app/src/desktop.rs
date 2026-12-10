@@ -1,10 +1,39 @@
 //! The desktop around the player: tray item and media controls (Windows
 //! media overlay / SMTC, media keys), both alive with or without a window.
 
+use std::time::{Duration, Instant};
+
 use fastframe_now_playing::{self as np, NowPlaying};
 use fastframe_tray::{self as tray, Tray};
 use nikgob_core::i18n::{self, Locale};
-use nikgob_view::{Command, Repeat, Status, ViewState};
+use nikgob_view::{Command, Repeat, Status, TrackId, TrackRow, ViewState};
+
+/// How often playback position is republished while playing (matches
+/// `fastframe_now_playing`'s own throttle so we avoid allocating `np::Track`
+/// strings on intermediate frames).
+const POSITION_INTERVAL: Duration = Duration::from_secs(1);
+
+struct Published {
+    playback: np::Playback,
+    track_id: Option<TrackId>,
+    track: Option<np::Track>,
+    position: Duration,
+    volume: f64,
+    shuffle: bool,
+    repeat: np::Repeat,
+    controls: np::Controls,
+    sent_at: Instant,
+}
+
+struct Snapshot<'a> {
+    playback: np::Playback,
+    current: Option<&'a TrackRow>,
+    position: Duration,
+    volume: f64,
+    shuffle: bool,
+    repeat: np::Repeat,
+    controls: np::Controls,
+}
 
 /// What the desktop asked the app itself to do (beyond player commands).
 #[derive(Default)]
@@ -17,9 +46,11 @@ pub struct Requests {
 pub struct Desktop {
     tray: Option<Tray>,
     controls: NowPlaying,
-    last_track: Option<String>,
+    last_track: Option<TrackId>,
     last_label: Option<bool>,
     last_locale: Locale,
+    published: Option<Published>,
+    volume_requested: bool,
 }
 
 pub use crate::icon_art::icon_rgba;
@@ -60,6 +91,8 @@ impl Desktop {
             last_track: None,
             last_label: None,
             last_locale: loc,
+            published: None,
+            volume_requested: false,
         }
     }
 
@@ -101,7 +134,10 @@ impl Desktop {
                 np::Command::Previous => out.push(Command::Previous),
                 np::Command::SeekBy(ms) => out.push(Command::SeekBy(ms)),
                 np::Command::SetPosition { position, .. } => out.push(Command::Seek(position)),
-                np::Command::SetVolume(v) => out.push(Command::SetVolume(v as f32)),
+                np::Command::SetVolume(v) => {
+                    self.volume_requested = true;
+                    out.push(Command::SetVolume(v as f32));
+                }
                 np::Command::SetShuffle(on) => {
                     if on != state.player.shuffle {
                         out.push(Command::ToggleShuffle);
@@ -124,39 +160,68 @@ impl Desktop {
             Status::Paused => np::Playback::Paused,
             Status::Stopped => np::Playback::Stopped,
         };
-        let track = p.current.as_ref().map(|t| np::Track {
-            id: t.id.to_string(),
-            title: t.title.clone(),
-            artists: vec![t.artist.clone()],
-            album: t.album.clone().unwrap_or_default(),
-            duration: t.duration,
-            art_file: t.cover.as_ref().and_then(|c| c.file()).map(std::path::Path::to_path_buf),
-            ..np::Track::default()
-        });
-        let id = track.as_ref().map(|t| t.id.clone());
-        let changed = id != self.last_track;
-        self.last_track = id;
-        self.controls.update(np::State {
+        let position = p.position_now();
+        let volume = f64::from(p.volume);
+        let shuffle = p.shuffle;
+        let repeat = match p.repeat {
+            Repeat::Off => np::Repeat::Off,
+            Repeat::One => np::Repeat::Track,
+            Repeat::All => np::Repeat::Playlist,
+        };
+        let controls = np::Controls {
+            play: true,
+            pause: true,
+            next: !state.queue.next.is_empty() || p.repeat != Repeat::Off,
+            previous: p.current.is_some(),
+            seek: p.current.is_some(),
+        };
+        let track_id = p.current.as_ref().map(|t| t.id);
+        let changed = track_id != self.last_track;
+        self.last_track = track_id;
+
+        let snap = Snapshot {
             playback,
-            track,
-            position: p.position_now(),
-            volume: Some(f64::from(p.volume)),
-            shuffle: Some(p.shuffle),
-            repeat: Some(match p.repeat {
-                Repeat::Off => np::Repeat::Off,
-                Repeat::One => np::Repeat::Track,
-                Repeat::All => np::Repeat::Playlist,
-            }),
-            controls: np::Controls {
-                play: true,
-                pause: true,
-                next: !state.queue.next.is_empty() || p.repeat != Repeat::Off,
-                previous: p.current.is_some(),
-                seek: p.current.is_some(),
-            },
-        });
+            current: p.current.as_ref(),
+            position,
+            volume,
+            shuffle,
+            repeat,
+            controls,
+        };
+        let now = Instant::now();
+        let (due, metadata_changed) = should_publish(self.published.as_ref(), &snap, self.volume_requested, now);
+        if due {
+            self.volume_requested = false;
+            let track = if !metadata_changed {
+                self.published.as_ref().and_then(|prev| prev.track.clone())
+            } else {
+                p.current.as_ref().map(np_track)
+            };
+            self.controls.update(np::State {
+                playback,
+                track: track.clone(),
+                position,
+                volume: Some(volume),
+                shuffle: Some(shuffle),
+                repeat: Some(repeat),
+                controls,
+            });
+            // Timestamp after `controls.update` so our throttle never fires
+            // microseconds before `fastframe_now_playing`'s own interval.
+            self.published = Some(Published {
+                playback,
+                track_id,
+                track,
+                position,
+                volume,
+                shuffle,
+                repeat,
+                controls,
+                sent_at: Instant::now(),
+            });
+        }
         if changed {
-            self.controls.seeked(p.position_now());
+            self.controls.seeked(position);
         }
         let playing = p.status == Status::Playing;
         let loc = i18n::locale();
@@ -179,5 +244,160 @@ impl Desktop {
             };
             t.set_tooltip(&tip);
             self.last_label = Some(playing);
-        }    }
+        }
+    }
+}
+
+fn np_track(t: &TrackRow) -> np::Track {
+    np::Track {
+        id: t.id.to_string(),
+        title: t.title.clone(),
+        artists: vec![t.artist.clone()],
+        album: t.album.clone().unwrap_or_default(),
+        duration: t.duration,
+        art_file: t.cover.as_ref().and_then(|c| c.file()).map(std::path::Path::to_path_buf),
+        ..np::Track::default()
+    }
+}
+
+fn track_matches(cached_id: Option<TrackId>, cached: Option<&np::Track>, current: Option<&TrackRow>) -> bool {
+    match (cached_id, cached, current) {
+        (None, None, None) => true,
+        (Some(cid), Some(c), Some(t)) => {
+            cid == t.id
+                && c.title == t.title
+                && c.artists.len() == 1
+                && c.artists[0] == t.artist
+                && c.album == t.album.as_deref().unwrap_or("")
+                && c.duration == t.duration
+                && c.art_file.as_deref() == t.cover.as_ref().and_then(|cv| cv.file())
+        }
+        _ => false,
+    }
+}
+
+/// Decides whether `fastframe_now_playing` needs a new `State` update and
+/// whether `np::Track` metadata must be rebuilt from `current`.
+fn should_publish(
+    published: Option<&Published>,
+    next: &Snapshot<'_>,
+    volume_requested: bool,
+    now: Instant,
+) -> (bool, bool) {
+    let Some(prev) = published else {
+        return (true, true);
+    };
+    let metadata_changed = !track_matches(prev.track_id, prev.track.as_ref(), next.current);
+    let state_changed = volume_requested
+        || metadata_changed
+        || prev.playback != next.playback
+        || (prev.volume - next.volume).abs() >= 0.005
+        || prev.shuffle != next.shuffle
+        || prev.repeat != next.repeat
+        || prev.controls != next.controls;
+    let position_moved = prev.position != next.position;
+    let position_due =
+        next.playback != np::Playback::Playing || now.duration_since(prev.sent_at) >= POSITION_INTERVAL;
+    (state_changed || (position_moved && position_due), metadata_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use super::*;
+    use nikgob_view::{ArtistLinks, Cover};
+
+    fn local_cover(path: &str) -> Cover {
+        Cover { path: PathBuf::from(path), seed: None, ambient: None }
+    }
+
+    fn sample_row(id: TrackId) -> TrackRow {
+        TrackRow {
+            id,
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: Some("Record".into()),
+            release_id: None,
+            artists: ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(Duration::from_secs(180)),
+            quality: None,
+            source: None,
+            has_local: true,
+            liked: false,
+            cover: Some(local_cover("/tmp/cover.jpg")),
+            clip: false,
+            in_library: true,
+            temporary: false,
+            recording_local: false,
+        }
+    }
+
+    fn snapshot<'a>(row: Option<&'a TrackRow>, playback: np::Playback, position: Duration) -> Snapshot<'a> {
+        Snapshot {
+            playback,
+            current: row,
+            position,
+            volume: 0.8,
+            shuffle: false,
+            repeat: np::Repeat::Off,
+            controls: np::Controls::default(),
+        }
+    }
+
+    fn published_of(snap: &Snapshot<'_>, sent_at: Instant) -> Published {
+        Published {
+            playback: snap.playback,
+            track_id: snap.current.map(|t| t.id),
+            track: snap.current.map(np_track),
+            position: snap.position,
+            volume: snap.volume,
+            shuffle: snap.shuffle,
+            repeat: snap.repeat,
+            controls: snap.controls,
+            sent_at,
+        }
+    }
+
+    #[test]
+    fn skips_unchanged_frames_while_playing_until_position_interval() {
+        let row = sample_row(TrackId::new());
+        let t0 = Instant::now();
+        let first = snapshot(Some(&row), np::Playback::Playing, Duration::from_secs(1));
+        assert_eq!(should_publish(None, &first, false, t0), (true, true));
+
+        let prev = published_of(&first, t0);
+        // Intermediate frame 16 ms later: position advances, metadata unchanged.
+        let mid = snapshot(Some(&row), np::Playback::Playing, Duration::from_millis(1016));
+        assert_eq!(should_publish(Some(&prev), &mid, false, t0 + Duration::from_millis(16)), (false, false));
+
+        // 1 second later: position update is due, but metadata still matches.
+        let tick = snapshot(Some(&row), np::Playback::Playing, Duration::from_secs(2));
+        assert_eq!(should_publish(Some(&prev), &tick, false, t0 + Duration::from_secs(1)), (true, false));
+    }
+
+    #[test]
+    fn publishes_immediately_when_metadata_or_controls_change() {
+        let id = TrackId::new();
+        let row = sample_row(id);
+        let t0 = Instant::now();
+        let base = snapshot(Some(&row), np::Playback::Playing, Duration::from_secs(5));
+        let prev = published_of(&base, t0);
+
+        // Cover art arriving asynchronously for the same TrackId forces rebuild.
+        let mut with_new_art = row.clone();
+        with_new_art.cover = Some(local_cover("/tmp/cover2.jpg"));
+        let art_snap = snapshot(Some(&with_new_art), np::Playback::Playing, Duration::from_secs(5));
+        assert_eq!(should_publish(Some(&prev), &art_snap, false, t0 + Duration::from_millis(50)), (true, true));
+
+        // Volume request from OS media controls republishes immediately.
+        assert_eq!(should_publish(Some(&prev), &base, true, t0 + Duration::from_millis(50)), (true, false));
+
+        // Seeking while paused publishes immediately without rebuilding track.
+        let paused = snapshot(Some(&row), np::Playback::Paused, Duration::from_secs(5));
+        let prev_paused = published_of(&paused, t0);
+        let seeked = snapshot(Some(&row), np::Playback::Paused, Duration::from_secs(12));
+        assert_eq!(should_publish(Some(&prev_paused), &seeked, false, t0 + Duration::from_millis(16)), (true, false));
+    }
 }

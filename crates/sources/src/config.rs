@@ -15,10 +15,13 @@ use nikgob_core::settings::SourcesSettings;
 pub struct Lists {
     pub qobuz: Vec<String>,
     pub tidal: Vec<String>,
+    pub monochrome: Vec<String>,
     /// The file names a Qobuz list that is not the built-in one.
     pub qobuz_own: bool,
     /// The file names a Tidal list that is not the built-in one.
     pub tidal_own: bool,
+    /// The file names a Monochrome list that is not the built-in one.
+    pub monochrome_own: bool,
     /// The sites of «Барахолка», one list per backend kind.
     pub junkyard: crate::junkyard::Sites,
 }
@@ -28,17 +31,20 @@ pub struct Lists {
 pub struct Defaults<'a> {
     pub qobuz: &'a [&'a str],
     pub tidal: &'a [&'a str],
+    pub monochrome: &'a [&'a str],
 }
 
 impl Lists {
-    /// Both services on their built-in lists (not the user's own), and
+    /// Services on their built-in lists (not the user's own), and
     /// «Барахолка» on the sites built into it.
     pub fn from_defaults(defaults: Defaults<'_>) -> Self {
         Self {
             qobuz: owned(defaults.qobuz),
             tidal: owned(defaults.tidal),
+            monochrome: owned(defaults.monochrome),
             qobuz_own: false,
             tidal_own: false,
+            monochrome_own: false,
             junkyard: junkyard_defaults(),
         }
     }
@@ -102,19 +108,22 @@ pub fn parse(text: &str, defaults: Defaults<'_>) -> Result<Lists, String> {
     let doc: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
     let qobuz = field(&doc, "qobuz")?;
     let tidal = field(&doc, "tidal")?;
+    let monochrome = field(&doc, "monochrome")?;
     let junkyard = junkyard(&doc)?;
-    Ok(merge(qobuz, tidal, junkyard, defaults))
+    Ok(merge(qobuz, tidal, monochrome, junkyard, defaults))
 }
 
 fn merge(
     qobuz: Option<Vec<String>>,
     tidal: Option<Vec<String>>,
+    monochrome: Option<Vec<String>>,
     junkyard: crate::junkyard::Sites,
     defaults: Defaults<'_>,
 ) -> Lists {
     let (qobuz, qobuz_own) = one(qobuz, defaults.qobuz);
     let (tidal, tidal_own) = one(tidal, defaults.tidal);
-    Lists { qobuz, tidal, qobuz_own, tidal_own, junkyard }
+    let (monochrome, monochrome_own) = one(monochrome, defaults.monochrome);
+    Lists { qobuz, tidal, monochrome, qobuz_own, tidal_own, monochrome_own, junkyard }
 }
 
 /// `[junkyard]`: one list per backend kind, each the built-in one when it
@@ -123,6 +132,8 @@ fn junkyard(doc: &toml::Value) -> Result<crate::junkyard::Sites, String> {
     Ok(crate::junkyard::Sites {
         qobuz_dl: one(list_in(doc, "junkyard", "qobuz_dl")?, crate::junkyard::DEFAULT_QOBUZ_DL).0,
         hifi: one(list_in(doc, "junkyard", "hifi")?, crate::junkyard::DEFAULT_HIFI).0,
+        arcod: one(list_in(doc, "junkyard", "arcod")?, crate::junkyard::DEFAULT_ARCOD).0,
+        loudl: one(list_in(doc, "junkyard", "loudl")?, crate::junkyard::DEFAULT_LOUDL).0,
         rhythmax: one(list_in(doc, "junkyard", "rhythmax")?, crate::junkyard::DEFAULT_RHYTHMAX).0,
     })
 }
@@ -132,6 +143,8 @@ fn junkyard_defaults() -> crate::junkyard::Sites {
     crate::junkyard::Sites {
         qobuz_dl: owned(crate::junkyard::DEFAULT_QOBUZ_DL),
         hifi: owned(crate::junkyard::DEFAULT_HIFI),
+        arcod: owned(crate::junkyard::DEFAULT_ARCOD),
+        loudl: owned(crate::junkyard::DEFAULT_LOUDL),
         rhythmax: owned(crate::junkyard::DEFAULT_RHYTHMAX),
     }
 }
@@ -202,6 +215,7 @@ fn list_block(key: &str, urls: &[String]) -> String {
 fn template(defaults: Defaults<'_>, seed: &SourcesSettings) -> String {
     let qobuz = seed_or(&seed.qobuz_instances, defaults.qobuz);
     let tidal = seed_or(&seed.tidal_instances, defaults.tidal);
+    let monochrome = owned(defaults.monochrome);
     let junkyard = junkyard_defaults();
     format!(
         "\
@@ -210,27 +224,37 @@ fn template(defaults: Defaults<'_>, seed: &SourcesSettings) -> String {
 # и не перезаписывает правки.
 #
 # [qobuz] — Qobuz-DL (https://github.com/QobuzDL/Qobuz-DL), без /api на конце.
-# [tidal] — hifi-api (https://github.com/binimum/hifi-api). Не класть сюда
-# tracks.monochrome.st: у него другой API.
-# [junkyard] — «Барахолка»: те же два вида и Rhythmax, свои адреса для неё.
+# [tidal] — hifi-api (https://github.com/binimum/hifi-api).
+# [monochrome] — Monochrome Track Streamer (https://tracks.monochrome.st).
+# [junkyard] — «Барахолка»: Qobuz-DL, hifi-api, ARCOD, Loudl и Rhythmax.
 
 [qobuz]
 # Qobuz-DL, без /api на конце.
 {qobuz}
 [tidal]
-# hifi-api. Не tracks.monochrome.st.
+# hifi-api.
 {tidal}
+[monochrome]
+# Monochrome Track Streamer.
+{monochrome}
 [junkyard]
 # Qobuz-DL, без /api на конце.
 {qobuz_dl}
 # hifi-api.
 {hifi}
-# Rhythmax (hifi.odskyler.com): отвечает без проверок.
+# ARCOD (arcod.xyz): Qobuz Hi-Res.
+{arcod}
+# Loudl (loudl.top): Tidal FLAC.
+{loudl}
+# Rhythmax (hifi.odskyler.com): Tidal DASH FLAC.
 {rhythmax}",
         qobuz = list_block("instances", &qobuz),
         tidal = list_block("instances", &tidal),
+        monochrome = list_block("instances", &monochrome),
         qobuz_dl = list_block("qobuz_dl", &junkyard.qobuz_dl),
         hifi = list_block("hifi", &junkyard.hifi),
+        arcod = list_block("arcod", &junkyard.arcod),
+        loudl = list_block("loudl", &junkyard.loudl),
         rhythmax = list_block("rhythmax", &junkyard.rhythmax),
     )
 }
@@ -241,9 +265,10 @@ mod tests {
 
     const QOBUZ: &[&str] = &["https://qobuz.example"];
     const TIDAL: &[&str] = &["https://tidal.example"];
+    const MONOCHROME: &[&str] = &["https://tracks.monochrome.example"];
 
     fn defaults() -> Defaults<'static> {
-        Defaults { qobuz: QOBUZ, tidal: TIDAL }
+        Defaults { qobuz: QOBUZ, tidal: TIDAL, monochrome: MONOCHROME }
     }
 
     #[test]
@@ -320,6 +345,8 @@ rhythmax = ["https://r.example"]
             ["https://hifi.odskyler.com"],
             "a file without the table is the built-in lists"
         );
+        assert_eq!(none.junkyard.arcod, ["https://arcod.xyz"]);
+        assert_eq!(none.junkyard.loudl, ["https://loudl.top"]);
         assert!(none.junkyard.qobuz_dl.is_empty() && none.junkyard.hifi.is_empty());
         assert!(parse("[junkyard]\nqobuz_dl = \"no\"\n", defaults()).is_err());
         assert!(parse("[junkyard]\nhifi = [\"https://h.example\"]\n", defaults()).is_ok());

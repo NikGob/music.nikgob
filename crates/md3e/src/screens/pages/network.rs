@@ -85,6 +85,24 @@ impl MapState {
     pub(crate) fn select(&mut self, id: String) {
         self.selected = Some(id);
     }
+
+    /// True while a device passport is open.
+    pub(crate) fn is_open(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// Closes the device passport if open. True when one was open.
+    pub(crate) fn close(&mut self) -> bool {
+        self.selected.take().is_some()
+    }
+}
+
+/// What plays (or is paused) on a device card.
+struct DevPlaying {
+    title: String,
+    artists: String,
+    progress: Option<f32>,
+    paused: bool,
 }
 
 /// One device as the map draws it.
@@ -95,8 +113,7 @@ struct Dev<'a> {
     kind: MeshKind,
     look: Look,
     node: Option<&'a MeshNodeView>,
-    /// What plays there: title, artists, progress 0..1.
-    playing: Option<(String, String, Option<f32>)>,
+    playing: Option<DevPlaying>,
     /// The bar's parts and the number under it.
     bar: Option<(f32, f32)>,
     number: Option<(String, bool)>,
@@ -109,7 +126,12 @@ fn devices<'a>(state: &'a ViewState, wall: i64) -> Vec<Dev<'a>> {
     // remote: that card shows it, not this one.
     let here = p.current.as_ref().filter(|_| state.target.is_none() && p.status != nikgob_view::Status::Stopped).map(|t| {
         let progress = p.duration.filter(|d| !d.is_zero()).map(|d| (p.position_now().as_secs_f32() / d.as_secs_f32()).clamp(0.0, 1.0));
-        (t.title.clone(), t.artist.clone(), progress)
+        DevPlaying {
+            title: t.title.clone(),
+            artists: t.artist.clone(),
+            progress,
+            paused: p.status != nikgob_view::Status::Playing,
+        }
     });
     let (this_bar, this_number) = if let Some(t) = m.this.transfer {
         let f = if t.total == 0 { 0.0 } else { (t.done as f64 / t.total as f64).clamp(0.0, 1.0) as f32 };
@@ -140,7 +162,12 @@ fn devices<'a>(state: &'a ViewState, wall: i64) -> Vec<Dev<'a>> {
     for n in &m.nodes {
         let playing = n.playing.as_ref().filter(|_| n.online).map(|pl| {
             let progress = pl.duration_ms.filter(|d| *d > 0).map(|d| (pl.position_at(wall) as f32 / d as f32).clamp(0.0, 1.0));
-            (pl.title.clone(), pl.artists.join(", "), progress)
+            DevPlaying {
+                title: pl.title.clone(),
+                artists: pl.artists.join(", "),
+                progress,
+                paused: pl.paused,
+            }
         });
         let (bar, number) = mesh_ui::node_bar_and_line(n, &state.downloads.storage);
         out.push(Dev {
@@ -558,9 +585,9 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, selected: bool, m: &MeshView, mova
     let name_color = if d.look.online { s.on_surface } else { s.on_surface_variant };
     let g = mesh_ui::text_line(clip_ui.painter(), &d.name, TypeRole::TitleMedium, name_color, name_w);
     clip_ui.painter().galley(pos2(name_x, top.center().y - g.size().y * 0.5), g, name_color);
-    // Middle: what plays, while something does (the card grew for it).
+    // Middle: what plays (or sits paused), while something does (the card grew for it).
     let grown = ((rect.height() / scale - CARD_SHORT) / (CARD_H - CARD_SHORT)).clamp(0.0, 1.0);
-    if let Some((title, artists, progress)) = &d.playing
+    if let Some(pl) = &d.playing
         && grown > 0.05
     {
         let plate = Rect::from_min_size(pos2(inner.left(), top.bottom() + 10.0), vec2(inner.width(), 56.0));
@@ -571,20 +598,25 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, selected: bool, m: &MeshView, mova
         let bars = Rect::from_center_size(pos2(plate.left() + 24.0, plate.center().y - 2.0), vec2(24.0, 24.0));
         let mut eq_ui = clip_ui.new_child(UiBuilder::new().max_rect(plate));
         eq_ui.multiply_opacity(grown);
-        crate::components::Equalizer::new(("mesh-map-eq", d.id), s.primary).size(22.0).playing(d.look.playing).paint_at(&eq_ui, bars);
+        if pl.paused {
+            Icon::Pause.widget(true, s.on_surface_variant, 20.0).paint_at(&eq_ui, Rect::from_center_size(bars.center(), vec2(20.0, 20.0)));
+        } else {
+            crate::components::Equalizer::new(("mesh-map-eq", d.id), s.primary).size(22.0).playing(d.look.playing).paint_at(&eq_ui, bars);
+        }
         let tx = plate.left() + 48.0;
         let tw = plate.right() - 12.0 - tx;
-        let t = mesh_ui::text_line(&p, title, TypeRole::TitleSmall, s.on_surface, tw);
+        let t = mesh_ui::text_line(&p, &pl.title, TypeRole::TitleSmall, s.on_surface, tw);
         p.galley(pos2(tx, plate.top() + 8.0), t, s.on_surface);
-        let a = mesh_ui::text_line(&p, artists, TypeRole::BodySmall, s.on_surface_variant, tw);
+        let a = mesh_ui::text_line(&p, &pl.artists, TypeRole::BodySmall, s.on_surface_variant, tw);
         p.galley(pos2(tx, plate.top() + 28.0), a, s.on_surface_variant);
-        if let Some(f) = progress {
+        if let Some(f) = pl.progress {
             let (x0, x1, y) = (plate.left() + 12.0, plate.right() - 12.0, plate.bottom() - 4.0);
-            let xf = x0 + (x1 - x0) * *f;
+            let xf = x0 + (x1 - x0) * f;
+            let bar_fg = if pl.paused { s.on_surface_variant } else { s.primary };
             p.line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.0, s.secondary_container));
-            p.line_segment([pos2(x0, y), pos2(xf.max(x0), y)], Stroke::new(2.0, s.primary));
+            p.line_segment([pos2(x0, y), pos2(xf.max(x0), y)], Stroke::new(2.0, bar_fg));
         }
-        if d.look.playing {
+        if !pl.paused && d.look.playing {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
     }
@@ -769,20 +801,22 @@ fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: 
     {
         ui.label(TypeRole::BodyMedium.style().rich(nikgob_core::i18n::mesh::fmt_free_in(nikgob_core::i18n::locale(), &nikgob_view::free_in(nikgob_core::i18n::locale(), st.free)), s.on_surface_variant));
     }
-    // What plays there.
-    if let Some((title, artists, progress)) = &d.playing {
+    // What plays (or is paused) there.
+    if let Some(pl) = &d.playing {
         ui.add_space(16.0);
-        fact(ui, nikgob_core::i18n::mesh().playing, |ui| {
+        let label = if pl.paused { nikgob_core::i18n::mesh().paused } else { nikgob_core::i18n::mesh().playing };
+        fact(ui, label, |ui| {
             ui.vertical(|ui| {
-                ui.add(egui::Label::new(TypeRole::BodyLarge.style().rich(title, s.on_surface)).truncate());
-                if !artists.is_empty() {
-                    ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich(artists, s.on_surface_variant)).truncate());
+                ui.add(egui::Label::new(TypeRole::BodyLarge.style().rich(&pl.title, s.on_surface)).truncate());
+                if !pl.artists.is_empty() {
+                    ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich(&pl.artists, s.on_surface_variant)).truncate());
                 }
-                if let Some(f) = progress {
+                if let Some(f) = pl.progress {
                     ui.add_space(6.0);
                     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+                    let bar_fg = if pl.paused { s.on_surface_variant } else { s.primary };
                     ui.painter().rect_filled(r, 2.0, s.secondary_container);
-                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * *f, r.height())), 2.0, s.primary);
+                    ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f, r.height())), 2.0, bar_fg);
                 }
             });
         });
@@ -1021,10 +1055,44 @@ mod tests {
         let devs = devices(&state, 0);
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[0].id, "");
-        assert_eq!(devs[1].playing.as_ref().map(|p| p.1.as_str()), Some("A, B"));
+        assert_eq!(devs[1].playing.as_ref().map(|p| (p.artists.as_str(), p.paused)), Some(("A, B", false)));
         assert!(devs[1].look.playing);
         assert_eq!(devs[1].bar.map(|b| (b.0 * 10.0).round()), Some(1.0));
         assert_eq!(profile_word(nikgob_view::MeshProfile::Full), "Полная копия");
+    }
+
+    #[test]
+    fn paused_devices_carry_paused_flag_for_local_and_remote() {
+        let mut state = ViewState::default();
+        state.player.status = nikgob_view::Status::Paused;
+        state.player.current = Some(nikgob_view::ZoneTrack {
+            id: nikgob_view::TrackId::new(),
+            title: "Local".into(),
+            artist: "Band".into(),
+            album: None,
+            duration_ms: Some(120_000),
+            liked: false,
+        }.row());
+        state.mesh.nodes.push(MeshNodeView {
+            id: "pi".into(),
+            name: "Pi".into(),
+            kind: MeshKind::Pi,
+            online: true,
+            playing: Some(nikgob_view::MeshPlaying {
+                title: "Remote".into(),
+                artists: vec!["Singer".into()],
+                paused: true,
+                ..Default::default()
+            }),
+            ..MeshNodeView::default()
+        });
+        let devs = devices(&state, 0);
+        let local = devs[0].playing.as_ref().expect("local track shown while paused");
+        assert!(local.paused);
+        assert!(!devs[0].look.playing);
+        let remote = devs[1].playing.as_ref().expect("remote track shown while paused");
+        assert!(remote.paused);
+        assert!(!devs[1].look.playing);
     }
 
     /// The cards keep the room left beside an open passport: a window of

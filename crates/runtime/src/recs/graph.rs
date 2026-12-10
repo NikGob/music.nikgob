@@ -229,6 +229,12 @@ impl From<MetadataError> for Failed {
 
 pub(crate) enum GraphMsg {
     Answered { ask: Ask, result: Result<Answer, Failed> },
+    /// Background `graph_plan` scan finished on `spawn_blocking`.
+    Planned {
+        plan_gen: u64,
+        want: [bool; 5],
+        plans: [Vec<Ask>; 5],
+    },
     /// A gap or a pause is over.
     Wake,
 }
@@ -262,6 +268,10 @@ pub(crate) struct GraphState {
     closed: Vec<&'static str>,
     /// The log said where the popularity comes from without ListenBrainz.
     popularity_told: bool,
+    /// True while a background `graph_plan` SQLite scan is in flight.
+    planning: bool,
+    /// Monotonic generation bumped when `graph_now` resets coverage so stale plans are dropped.
+    plan_gen: u64,
     /// The online metadata to ask (tests set it; else the import's).
     pub(crate) metadata: Option<Metadata>,
 }
@@ -598,6 +608,142 @@ pub(crate) fn read(lib: &Library, rows: &[nikgob_library::RecTrack], artist_keys
     resolved
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_graph_plan(
+    lib: &Library,
+    snap: &super::Snapshot,
+    want: [bool; 5],
+    popularity: bool,
+    dz_lane: bool,
+    chunk: usize,
+    closed: &[&'static str],
+    now: i64,
+) -> [Vec<Ask>; 5] {
+    let fetches: HashMap<(String, String, String), GraphFetch> = lib
+        .graph_fetches()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| ((f.subject_kind.clone(), f.subject_id.clone(), f.source.clone()), f))
+        .collect();
+    let mut mbids: HashMap<String, String> = HashMap::new();
+    for (kind, id, mbid) in lib.graph_mbids().unwrap_or_default() {
+        mbids.insert(format!("{kind}:{id}"), mbid);
+    }
+    for f in fetches.values() {
+        if f.source == S_MUSICBRAINZ
+            && let Some(m) = &f.remote_id
+        {
+            mbids.entry(format!("artist:{}", f.subject_id)).or_insert_with(|| m.clone());
+        }
+    }
+    let model = &snap.model;
+    let cat = &snap.catalog;
+    let stands = |kind: &str, id: &str, source: &str| fresh(&fetches, kind, id, source, now);
+    let due = |kind: &str, id: &str, source: &'static str| !closed.contains(&source) && !stands(kind, id, source);
+    let mut plans: [Vec<Ask>; 5] = Default::default();
+    let room = |plans: &[Vec<Ask>; 5], l: Lane| want[l.index()] && plans[l.index()].len() < chunk;
+    let full = |plans: &[Vec<Ask>; 5]| Lane::ALL.iter().all(|l| !room(plans, *l));
+    // Artists: the loved first, then the ones with most tracks.
+    let mut artists: Vec<(ArtistId, f32, usize)> =
+        cat.artists().map(|a| (a, model.taste.artist_affinity(a), cat.of_artist(a).len())).collect();
+    artists.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    for (a, _, _) in artists {
+        if full(&plans) {
+            break;
+        }
+        let sid = a.to_string();
+        let yt = room(&plans, Lane::Youtube) && due("artist", &sid, GraphSource::YoutubeArtists.as_str());
+        let dz = room(&plans, Lane::Deezer) && due("artist", &sid, GraphSource::DeezerArtists.as_str());
+        let dz_top = room(&plans, Lane::Deezer) && due("artist", &sid, S_DEEZER_TOP);
+        let mb = room(&plans, Lane::MusicBrainz) && due("artist", &sid, S_MUSICBRAINZ);
+        // ListenBrainz knows the artist by the id MusicBrainz gave.
+        let mbid = mbids.get(&format!("artist:{sid}")).filter(|_| room(&plans, Lane::ListenBrainz) && stands("artist", &sid, S_MUSICBRAINZ));
+        let lb = mbid.is_some() && due("artist", &sid, GraphSource::ListenBrainz.as_str());
+        let lb_top = popularity && mbid.is_some() && due("artist", &sid, S_POPULARITY);
+        // Without it: Deezer's open top (unless the Deezer lane asks its
+        // own) and Last.fm's.
+        let dz_open = !popularity && !dz_lane && room(&plans, Lane::ListenBrainz) && due("artist", &sid, S_DEEZER_TOP);
+        let fm_top = !popularity && room(&plans, Lane::LastFm) && due("artist", &sid, S_LASTFM_TOP);
+        let fm = room(&plans, Lane::LastFm) && due("artist", &sid, GraphSource::LastFm.as_str());
+        if !(yt || dz || dz_top || mb || lb || lb_top || dz_open || fm_top || fm) {
+            continue;
+        }
+        let Some(name) = lib.get_artist(a).ok().flatten().map(|x| x.name) else { continue };
+        let known = if yt || dz || dz_top || dz_open { lib.external_ids(EntityKind::Artist, *a.as_uuid()).unwrap_or_default() } else { Vec::new() };
+        let id_in = |service: Service| known.iter().find(|r| r.service == service).map(|r| r.id.clone());
+        for (on, service, lane) in [(yt, Service::Youtube, Lane::Youtube), (dz, Service::Deezer, Lane::Deezer)] {
+            if on {
+                plans[lane.index()].push(match id_in(service) {
+                    Some(id) => Ask::Artists { artist: a, service, id },
+                    None => Ask::FindArtist { artist: a, service, name: name.clone() },
+                });
+            }
+        }
+        // Without the id yet, the artist search asks the top after it.
+        if dz_top
+            && let Some(id) = id_in(Service::Deezer)
+        {
+            plans[Lane::Deezer.index()].push(Ask::DzTop { artist: a, id });
+        }
+        if mb {
+            plans[Lane::MusicBrainz.index()].push(Ask::Tags { artist: a, name: name.clone(), mbid: mbids.get(&format!("artist:{sid}")).cloned() });
+        }
+        if let Some(m) = mbid {
+            if lb {
+                plans[Lane::ListenBrainz.index()].push(Ask::LbArtists { artist: a, mbid: m.clone() });
+            }
+            if lb_top {
+                plans[Lane::ListenBrainz.index()].push(Ask::LbTop { artist: a, mbid: m.clone() });
+            }
+        }
+        if dz_open {
+            let id = id_in(Service::Deezer).and_then(|s| s.parse().ok());
+            plans[Lane::ListenBrainz.index()].push(Ask::DzTopOpen { artist: a, name: name.clone(), id });
+        }
+        if fm {
+            plans[Lane::LastFm.index()].push(Ask::FmArtist { artist: a, name: name.clone() });
+        }
+        if fm_top {
+            plans[Lane::LastFm.index()].push(Ask::FmTop { artist: a, name: name.clone() });
+        }
+    }
+    // Tracks: the loved first, then the played, then the rest.
+    let mut tracks: Vec<(usize, f32, u32)> = (0..model.len()).map(|i| (i, model.tracks[i].aff_long(model.now()), model.tracks[i].starts)).collect();
+    tracks.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
+    for (i, _, _) in tracks {
+        if full(&plans) {
+            break;
+        }
+        let t = model.id(i);
+        let sid = t.to_string();
+        let need_yt = room(&plans, Lane::Youtube) && due("track", &sid, GraphSource::YoutubeRadio.as_str());
+        let mbid = mbids
+            .get(&format!("track:{sid}"))
+            .cloned()
+            .filter(|_| room(&plans, Lane::ListenBrainz) && due("track", &sid, GraphSource::ListenBrainz.as_str()));
+        let need_fm = room(&plans, Lane::LastFm) && due("track", &sid, GraphSource::LastFm.as_str());
+        if !need_yt && mbid.is_none() && !need_fm {
+            continue;
+        }
+        let Some(row) = lib.get_track(t).ok().flatten() else { continue };
+        let artist = row.artist_credit.display();
+        if need_yt {
+            let refs = lib.stream_refs(t).unwrap_or_default();
+            plans[Lane::Youtube.index()].push(match refs.iter().find(|r| r.id.service == Service::Youtube) {
+                Some(r) => Ask::Radio { track: t, id: r.id.id.clone() },
+                None => Ask::FindSong { track: t, query: format!("{artist} {}", row.title), key: song_key(&row.title, &artist) },
+            });
+        }
+        if let Some(m) = mbid {
+            plans[Lane::ListenBrainz.index()].push(Ask::LbRecordings { track: t, mbid: m });
+        }
+        if need_fm {
+            plans[Lane::LastFm.index()].push(Ask::FmTrack { track: t, artist: artist.clone(), title: row.title.clone() });
+        }
+    }
+    plans
+}
+
 impl Worker {
     /// The online metadata the pass asks: the test's, else the import's.
     pub(crate) fn graph_metadata(&self) -> Option<Metadata> {
@@ -606,6 +752,7 @@ impl Worker {
 
     /// A pass now (a source was switched on).
     pub(crate) fn graph_now(&mut self) {
+        self.recs.graph.plan_gen = self.recs.graph.plan_gen.wrapping_add(1);
         for l in &mut self.recs.graph.lanes {
             l.covered_at = None;
         }
@@ -639,6 +786,9 @@ impl Worker {
     /// Every tick: the next requests of the lanes that ran dry, the next
     /// request of each lane when it is time.
     pub(crate) fn graph_tick(&mut self) {
+        if self.effective_offline() {
+            return;
+        }
         let prefs = self.state.read().prefs.clone();
         let off = !prefs.graph_use || !(prefs.graph_services || prefs.graph_open_data);
         let meta = self.graph_metadata();
@@ -653,14 +803,14 @@ impl Worker {
             }
             want[lane.index()] = l.queue.is_empty() && !l.busy && l.covered_at.is_none_or(|t| t.elapsed() >= every);
         }
-        if want.contains(&true) {
+        if want.contains(&true) && !self.recs.graph.planning {
             let popularity = self.graph_popularity_open(meta.as_ref());
             let dz_lane = self.graph_lane_on(Lane::Deezer, &prefs, meta.as_ref());
             let lastfm = self.graph_lane_on(Lane::LastFm, &prefs, meta.as_ref());
             self.graph_plan(want, popularity, dz_lane, lastfm);
         }
         let g = &self.recs.graph;
-        if g.running && g.lanes.iter().all(|l| l.queue.is_empty() && !l.busy) {
+        if g.running && !g.planning && g.lanes.iter().all(|l| l.queue.is_empty() && !l.busy) {
             self.graph_done();
             return;
         }
@@ -669,11 +819,11 @@ impl Worker {
         }
     }
 
-    /// Plans the next requests of the lanes `want` names from the snapshot;
-    /// a lane with nothing due is covered. Without ListenBrainz's
-    /// `popularity` an artist's popularity comes from Deezer's open top
-    /// (unless the Deezer lane asks its own top: `dz_lane`) and from
-    /// Last.fm's (with its key: `lastfm`).
+    /// Plans the next requests of the lanes `want` names from the snapshot off
+    /// the worker loop via `spawn_blocking`; a lane with nothing due is covered.
+    /// Without ListenBrainz's `popularity` an artist's popularity comes from
+    /// Deezer's open top (unless the Deezer lane asks its own top: `dz_lane`)
+    /// and from Last.fm's (with its key: `lastfm`).
     fn graph_plan(&mut self, want: [bool; 5], popularity: bool, dz_lane: bool, lastfm: bool) {
         // Said once a run, when the lane that would ask it plans.
         if !popularity && want[Lane::ListenBrainz.index()] && !std::mem::replace(&mut self.recs.graph.popularity_told, true) {
@@ -683,131 +833,24 @@ impl Worker {
             log::info!("graph: {why}, the popularity comes from {from} this run");
         }
         let Some(snap) = self.snapshot() else { return };
-        let now = now_ms();
-        let fetches: HashMap<(String, String, String), GraphFetch> = self
-            .lib
-            .graph_fetches()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| ((f.subject_kind.clone(), f.subject_id.clone(), f.source.clone()), f))
-            .collect();
-        let mut mbids: HashMap<String, String> = HashMap::new();
-        for (kind, id, mbid) in self.lib.graph_mbids().unwrap_or_default() {
-            mbids.insert(format!("{kind}:{id}"), mbid);
-        }
-        for f in fetches.values() {
-            if f.source == S_MUSICBRAINZ
-                && let Some(m) = &f.remote_id
-            {
-                mbids.entry(format!("artist:{}", f.subject_id)).or_insert_with(|| m.clone());
-            }
-        }
+        self.recs.graph.planning = true;
+        let plan_gen = self.recs.graph.plan_gen;
+        let lib = self.lib.clone();
         let chunk = self.streaming.schedule.graph_chunk.max(1);
         let closed = self.recs.graph.closed.clone();
-        let model = &snap.model;
-        let cat = &snap.catalog;
-        let stands = |kind: &str, id: &str, source: &str| fresh(&fetches, kind, id, source, now);
-        let due = |kind: &str, id: &str, source: &'static str| !closed.contains(&source) && !stands(kind, id, source);
-        let mut plans: [Vec<Ask>; 5] = Default::default();
-        let room = |plans: &[Vec<Ask>; 5], l: Lane| want[l.index()] && plans[l.index()].len() < chunk;
-        let full = |plans: &[Vec<Ask>; 5]| Lane::ALL.iter().all(|l| !room(plans, *l));
-        // Artists: the loved first, then the ones with most tracks.
-        let mut artists: Vec<(ArtistId, f32, usize)> =
-            cat.artists().map(|a| (a, model.taste.artist_affinity(a), cat.of_artist(a).len())).collect();
-        artists.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
-        for (a, _, _) in artists {
-            if full(&plans) {
-                break;
-            }
-            let sid = a.to_string();
-            let yt = room(&plans, Lane::Youtube) && due("artist", &sid, GraphSource::YoutubeArtists.as_str());
-            let dz = room(&plans, Lane::Deezer) && due("artist", &sid, GraphSource::DeezerArtists.as_str());
-            let dz_top = room(&plans, Lane::Deezer) && due("artist", &sid, S_DEEZER_TOP);
-            let mb = room(&plans, Lane::MusicBrainz) && due("artist", &sid, S_MUSICBRAINZ);
-            // ListenBrainz knows the artist by the id MusicBrainz gave.
-            let mbid = mbids.get(&format!("artist:{sid}")).filter(|_| room(&plans, Lane::ListenBrainz) && stands("artist", &sid, S_MUSICBRAINZ));
-            let lb = mbid.is_some() && due("artist", &sid, GraphSource::ListenBrainz.as_str());
-            let lb_top = popularity && mbid.is_some() && due("artist", &sid, S_POPULARITY);
-            // Without it: Deezer's open top (unless the Deezer lane asks its
-            // own) and Last.fm's.
-            let dz_open = !popularity && !dz_lane && room(&plans, Lane::ListenBrainz) && due("artist", &sid, S_DEEZER_TOP);
-            let fm_top = !popularity && room(&plans, Lane::LastFm) && due("artist", &sid, S_LASTFM_TOP);
-            let fm = room(&plans, Lane::LastFm) && due("artist", &sid, GraphSource::LastFm.as_str());
-            if !(yt || dz || dz_top || mb || lb || lb_top || dz_open || fm_top || fm) {
-                continue;
-            }
-            let Some(name) = self.lib.get_artist(a).ok().flatten().map(|x| x.name) else { continue };
-            let known = if yt || dz || dz_top || dz_open { self.lib.external_ids(EntityKind::Artist, *a.as_uuid()).unwrap_or_default() } else { Vec::new() };
-            let id_in = |service: Service| known.iter().find(|r| r.service == service).map(|r| r.id.clone());
-            for (on, service, lane) in [(yt, Service::Youtube, Lane::Youtube), (dz, Service::Deezer, Lane::Deezer)] {
-                if on {
-                    plans[lane.index()].push(match id_in(service) {
-                        Some(id) => Ask::Artists { artist: a, service, id },
-                        None => Ask::FindArtist { artist: a, service, name: name.clone() },
-                    });
-                }
-            }
-            // Without the id yet, the artist search asks the top after it.
-            if dz_top
-                && let Some(id) = id_in(Service::Deezer)
-            {
-                plans[Lane::Deezer.index()].push(Ask::DzTop { artist: a, id });
-            }
-            if mb {
-                plans[Lane::MusicBrainz.index()].push(Ask::Tags { artist: a, name: name.clone(), mbid: mbids.get(&format!("artist:{sid}")).cloned() });
-            }
-            if let Some(m) = mbid {
-                if lb {
-                    plans[Lane::ListenBrainz.index()].push(Ask::LbArtists { artist: a, mbid: m.clone() });
-                }
-                if lb_top {
-                    plans[Lane::ListenBrainz.index()].push(Ask::LbTop { artist: a, mbid: m.clone() });
-                }
-            }
-            if dz_open {
-                let id = id_in(Service::Deezer).and_then(|s| s.parse().ok());
-                plans[Lane::ListenBrainz.index()].push(Ask::DzTopOpen { artist: a, name: name.clone(), id });
-            }
-            if fm {
-                plans[Lane::LastFm.index()].push(Ask::FmArtist { artist: a, name: name.clone() });
-            }
-            if fm_top {
-                plans[Lane::LastFm.index()].push(Ask::FmTop { artist: a, name: name.clone() });
-            }
-        }
-        // Tracks: the loved first, then the played, then the rest.
-        let mut tracks: Vec<(usize, f32, u32)> = (0..model.len()).map(|i| (i, model.tracks[i].aff_long(model.now()), model.tracks[i].starts)).collect();
-        tracks.sort_by(|a, b| b.1.total_cmp(&a.1).then(b.2.cmp(&a.2)).then(a.0.cmp(&b.0)));
-        for (i, _, _) in tracks {
-            if full(&plans) {
-                break;
-            }
-            let t = model.id(i);
-            let sid = t.to_string();
-            let need_yt = room(&plans, Lane::Youtube) && due("track", &sid, GraphSource::YoutubeRadio.as_str());
-            let mbid = mbids
-                .get(&format!("track:{sid}"))
-                .cloned()
-                .filter(|_| room(&plans, Lane::ListenBrainz) && due("track", &sid, GraphSource::ListenBrainz.as_str()));
-            let need_fm = room(&plans, Lane::LastFm) && due("track", &sid, GraphSource::LastFm.as_str());
-            if !need_yt && mbid.is_none() && !need_fm {
-                continue;
-            }
-            let Some(row) = self.lib.get_track(t).ok().flatten() else { continue };
-            let artist = row.artist_credit.display();
-            if need_yt {
-                let refs = self.lib.stream_refs(t).unwrap_or_default();
-                plans[Lane::Youtube.index()].push(match refs.iter().find(|r| r.id.service == Service::Youtube) {
-                    Some(r) => Ask::Radio { track: t, id: r.id.id.clone() },
-                    None => Ask::FindSong { track: t, query: format!("{artist} {}", row.title), key: song_key(&row.title, &artist) },
-                });
-            }
-            if let Some(m) = mbid {
-                plans[Lane::ListenBrainz.index()].push(Ask::LbRecordings { track: t, mbid: m });
-            }
-            if need_fm {
-                plans[Lane::LastFm.index()].push(Ask::FmTrack { track: t, artist: artist.clone(), title: row.title.clone() });
-            }
+        let now = now_ms();
+        let tx = self.internal_tx.clone();
+        self.streaming.rt.spawn_blocking(move || {
+            let plans = build_graph_plan(&lib, &snap, want, popularity, dz_lane, chunk, &closed, now);
+            let _ = tx.send(Internal::Recs(Msg::Graph(GraphMsg::Planned { plan_gen, want, plans })));
+        });
+    }
+
+    fn graph_planned(&mut self, plan_gen: u64, want: [bool; 5], mut plans: [Vec<Ask>; 5]) {
+        self.recs.graph.planning = false;
+        if plan_gen != self.recs.graph.plan_gen {
+            self.graph_tick();
+            return;
         }
         for lane in Lane::ALL {
             if !want[lane.index()] {
@@ -815,12 +858,26 @@ impl Worker {
             }
             let plan = std::mem::take(&mut plans[lane.index()]);
             let l = self.recs.graph.lane(lane);
+            if !l.queue.is_empty() || l.busy {
+                continue;
+            }
             if plan.is_empty() {
                 l.covered_at = Some(Instant::now());
                 continue;
             }
             log::info!("graph: {lane:?} plans {} requests", plan.len());
             l.queue = plan.into();
+        }
+        let prefs = self.state.read().prefs.clone();
+        let off = self.effective_offline() || !prefs.graph_use || !(prefs.graph_services || prefs.graph_open_data);
+        let meta = self.graph_metadata();
+        let g = &self.recs.graph;
+        if g.running && g.lanes.iter().all(|l| l.queue.is_empty() && !l.busy) {
+            self.graph_done();
+            return;
+        }
+        if !off {
+            self.graph_step(meta.as_ref());
         }
     }
 
@@ -858,8 +915,8 @@ impl Worker {
 
     /// Sends the next request of every lane that may ask now.
     fn graph_step(&mut self, meta: Option<&Metadata>) {
-        // Not while a game is in front either (the tick goes on after it).
-        if self.streaming.search.active() || self.streams_idle() || crate::quiet::busy() {
+        // Not while offline or while a game is in front (the tick goes on after it).
+        if self.effective_offline() || self.streaming.search.active() || self.streams_idle() || crate::quiet::busy() {
             return;
         }
         if !std::mem::replace(&mut self.recs.graph.warmed, true) {
@@ -917,6 +974,10 @@ impl Worker {
     pub(crate) fn graph_msg(&mut self, m: GraphMsg) {
         let (ask, result) = match m {
             GraphMsg::Answered { ask, result } => (ask, result),
+            GraphMsg::Planned { plan_gen, want, plans } => {
+                self.graph_planned(plan_gen, want, plans);
+                return;
+            }
             GraphMsg::Wake => {
                 self.graph_tick();
                 return;
@@ -931,6 +992,7 @@ impl Worker {
         });
         let (unknown, cap, debounce, build_every) = (s.rate_limit_unknown, s.rate_limit_cap, s.recs_debounce, s.graph_build_every);
         self.recs.graph.lane(lane).busy = false;
+        let offline = self.effective_offline();
         match result {
             Err(Failed::RateLimited(after)) => {
                 let l = self.recs.graph.lane(lane);
@@ -940,7 +1002,12 @@ impl Worker {
                 let wait = backoff(said, unknown, cap, n);
                 log::info!("graph: {lane:?} rate limited, again in {} s", wait.as_secs());
                 self.graph_push(ask);
-                self.graph_wait(lane, wait + crate::streams::wake_jitter());
+                let delay = wait + crate::streams::wake_jitter();
+                if offline {
+                    self.recs.graph.lane(lane).next_at = Some(Instant::now() + delay);
+                } else {
+                    self.graph_wait(lane, delay);
+                }
                 return;
             }
             Err(Failed::Closed(e)) => {
@@ -948,6 +1015,10 @@ impl Worker {
                 log::info!("graph: {source} is closed this run: {e}");
                 self.recs.graph.closed.push(source);
                 self.graph_keep(&ask, "error", None, &[], &[]);
+            }
+            Err(Failed::Other(_)) if offline => {
+                self.graph_push(ask);
+                return;
             }
             Err(Failed::Other(e)) => {
                 log::info!("graph: {ask:?}: {e}");
@@ -962,7 +1033,9 @@ impl Worker {
             g.built_at = Some(Instant::now());
             self.recs_dirty(debounce);
         }
-        self.graph_wait(lane, gap);
+        if !offline {
+            self.graph_wait(lane, gap);
+        }
     }
 
     fn graph_keep(&mut self, ask: &Ask, status: &str, remote: Option<&str>, entries: &[GraphEntry], tags: &[(String, f32)]) {
