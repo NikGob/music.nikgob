@@ -886,6 +886,15 @@ impl Worker {
                 }
                 !failed
             })
+            // An offer the user explicitly rejected in «Подтверди» (or that
+            // already downloaded a non-improving copy) is not re-offered.
+            .filter(|r| {
+                let rejected = self.offer_rejected_before(&item, &r.offer);
+                if rejected {
+                    log::info!("wishlist: {} was rejected or did not improve this item before, skipped", r.offer.title);
+                }
+                !rejected
+            })
             // A better copy of an album is a folder with the album's songs
             // in it, not one that only shares a word with it.
             .filter(|r| match crate::soulseek::folder_listing(&r.offer) {
@@ -1460,6 +1469,61 @@ impl Worker {
         false
     }
 
+    fn rejected_offer_cache_key(item: &WishlistItem, key: &str) -> Option<String> {
+        Self::miss_target(item).map(|t| format!("{REJECTED_OFFER_KEY}:{t}:{key}"))
+    }
+
+    /// Permanently remembers that `key` (`offer_key`) was rejected by the user
+    /// or downloaded a non-improving copy for `item`.
+    pub(super) fn note_rejected_offer_key(&self, item: &WishlistItem, key: &str) {
+        if let Some(cache_key) = Self::rejected_offer_cache_key(item, key)
+            && let Err(e) = self.lib.cache_put(&cache_key, Self::now(), "1")
+        {
+            log::warn!("wishlist: a rejected offer is not kept: {e}");
+        }
+    }
+
+    /// Permanently remembers that `offer` was rejected by the user for `item`.
+    pub(super) fn note_rejected_offer(&self, item: &WishlistItem, offer: &Offer) {
+        self.note_rejected_offer_key(item, &offer_key(offer));
+    }
+
+    /// Whether `offer` was previously rejected by the user (or proven
+    /// non-improving) for `item`.
+    fn offer_rejected_before(&self, item: &WishlistItem, offer: &Offer) -> bool {
+        Self::rejected_offer_cache_key(item, &offer_key(offer))
+            .is_some_and(|key| self.lib.cache_get(&key).ok().flatten().is_some())
+    }
+
+    fn upgrade_dup_count_key(item: &WishlistItem) -> Option<String> {
+        Self::miss_target(item).map(|t| format!("{UPGRADE_DUP_COUNT_KEY}:{t}"))
+    }
+
+    /// Increments and returns how many non-improving downloads landed for `item`.
+    pub(super) fn note_upgrade_dup_miss(&self, item: &WishlistItem) -> u32 {
+        let Some(key) = Self::upgrade_dup_count_key(item) else { return 0 };
+        let prev = self
+            .lib
+            .cache_get(&key)
+            .ok()
+            .flatten()
+            .and_then(|(_, v)| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        let next = prev.saturating_add(1);
+        let _ = self.lib.cache_put(&key, Self::now(), &next.to_string());
+        next
+    }
+
+    /// Clears the non-improving download counter when the user manually asks
+    /// for a better copy again.
+    pub(super) fn clear_upgrade_dup_miss(&self, item: &WishlistItem) {
+        if let Some(key) = Self::upgrade_dup_count_key(item)
+            && let Some((_, val)) = self.lib.cache_get(&key).ok().flatten()
+        {
+            let _ = self.lib.cache_forget(&key, &val);
+        }
+    }
+
     /// A download the user explicitly confirmed in «Подтверди» failed: notify
     /// clearly, clear pending retry state, and settle the item as not found /
     /// scheduled later so it never loops straight back into «Подтверди».
@@ -1765,6 +1829,7 @@ impl Worker {
         let Some(item) = self.set_item(id, |i| {
             i.status = WishlistStatus::NoTorrent;
             i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+            i.candidates_json = None;
             i.note = Some(note_code(note));
         }) else {
             return;
@@ -2262,5 +2327,186 @@ mod tests {
             is_orphaned_downloading(&DownloadingActivity { age_ms: ORPHAN_NO_DOWNLOAD_GRACE_MS, ..Default::default() }),
             "stale Downloading row with no download row and no active work is orphaned"
         );
+    }
+
+    #[test]
+    fn rejecting_non_upgrade_confirm_skips_same_offers_and_accepts_new_ones() {
+        use nikgob_core::source::{Format, OfferScope};
+
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("Feel Good Inc.", ArtistCredit::single("Gorillaz", None)))
+            .unwrap();
+        let make_offer = |id: &str, title: &str| Offer {
+            source: SourceKey::Soulseek,
+            provider: "peer1".into(),
+            id: id.into(),
+            title: title.into(),
+            artist: Some("Gorillaz".into()),
+            track_title: Some("Feel Good Inc.".into()),
+            album: None,
+            duration_ms: None,
+            isrc: None,
+            scope: OfferScope::Track,
+            format: Some(Format { codec: Codec::Mp3, bitrate_kbps: Some(192), bit_depth: None, sample_rate: None }),
+            size_bytes: Some(5_000_000),
+            seeders: Some(1),
+            info_url: None,
+            handle: String::new(),
+        };
+        let offer_a = make_offer("peer1\\a.mp3", "Gorillaz - Feel Good Inc. [MP3 192]");
+        let offer_b = make_offer("peer2\\b.mp3", "Gorillaz - Feel Good Inc. [MP3 192 alt]");
+
+        let mut item = WishlistItem::new(WishlistStatus::Confirm, Worker::now());
+        item.origin = WishlistOrigin::Like;
+        item.track_id = Some(track.id);
+        item.artist = Some("Gorillaz".into());
+        item.title = Some("Feel Good Inc.".into());
+        item.candidates_json = serde_json::to_string(&vec![offer_a.clone()]).ok();
+        lib.put_wishlist_item(&item).unwrap();
+
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        w.publish_wishlist();
+        let confirm_id = w.streaming.wish.confirm_ids[&item.id];
+
+        // User clicks «Поискать позже» -> rejects offer_a.
+        w.wish_confirm(confirm_id, None);
+        let after_reject = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(after_reject.status, WishlistStatus::NoTorrent);
+        assert_eq!(after_reject.candidates_json, None);
+
+        // Next search returning only offer_a must NOT re-enter Confirm.
+        w.set_item(item.id, |i| i.status = WishlistStatus::Searching);
+        w.wish_msg(WishMsg::Searched {
+            item: item.id,
+            result: Ok(vec![offer_a.clone()]),
+            answered: vec![SourceKey::Soulseek],
+            down: Vec::new(),
+            paused: Vec::new(),
+            clean: true,
+        });
+        assert_eq!(
+            lib.get_wishlist_item(item.id).unwrap().unwrap().status,
+            WishlistStatus::NoTorrent,
+            "rejected offer must not loop back into Confirm"
+        );
+
+        // Next search returning offer_a + a genuinely new offer_b offers only offer_b.
+        w.set_item(item.id, |i| i.status = WishlistStatus::Searching);
+        w.wish_msg(WishMsg::Searched {
+            item: item.id,
+            result: Ok(vec![offer_a, offer_b.clone()]),
+            answered: vec![SourceKey::Soulseek],
+            down: Vec::new(),
+            paused: Vec::new(),
+            clean: true,
+        });
+        let stored = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(stored.status, WishlistStatus::Confirm);
+        let shown = offers_of_json(stored.candidates_json.as_deref().unwrap());
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, offer_b.id);
+    }
+
+    #[test]
+    fn dismissed_track_upgrade_not_pulled_into_album_and_album_dismiss_clears_tracks() {
+        use nikgob_core::model::Release;
+
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let rel = lib
+            .upsert_release(&Release::new("Вот мой альбом", ArtistCredit::single("Серега Пират", None)))
+            .unwrap();
+        let mut t1 = Track::new("Трек 1", ArtistCredit::single("Серега Пират", None));
+        t1.release_id = Some(rel.id);
+        let t1 = lib.upsert_track(&t1).unwrap();
+        let mut t2 = Track::new("Трек 2", ArtistCredit::single("Серега Пират", None));
+        t2.release_id = Some(rel.id);
+        let t2 = lib.upsert_track(&t2).unwrap();
+        for t in [&t1, &t2] {
+            let mut src = nikgob_core::model::Source::new(t.id, SourceKind::LocalFile, format!("/m/{}.flac", t.id), Codec::Flac);
+            src.quality_score = score::FAKE_LOSSLESS;
+            lib.add_source(&src).unwrap();
+            lib.set_active_source(t.id).unwrap();
+        }
+
+        // User already dismissed upgrading track 1 («Оставить как есть»).
+        let mut dismissed_t1 = WishlistItem::new(WishlistStatus::Dismissed, Worker::now());
+        dismissed_t1.scope = WishlistScope::Track;
+        dismissed_t1.origin = WishlistOrigin::Upgrade;
+        dismissed_t1.track_id = Some(t1.id);
+        dismissed_t1.release_id = Some(rel.id);
+        lib.put_wishlist_item(&dismissed_t1).unwrap();
+
+        // Only track 2 remains eligible -> must create a Track upgrade for track 2,
+        // NOT an Album upgrade pulling dismissed track 1 back in.
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        let created = w.upgrade_new(v::UpgradeBar::Lossless).expect("track 2 candidate");
+        assert_eq!(created.scope, WishlistScope::Track);
+        assert_eq!(created.track_id, Some(t2.id));
+
+        // Now suppose an album upgrade is dismissed while track 2 has a waiting track upgrade:
+        // dismissing the album upgrade must also dismiss the child track upgrade.
+        let mut album_item = WishlistItem::new(WishlistStatus::Confirm, Worker::now());
+        album_item.scope = WishlistScope::Album;
+        album_item.origin = WishlistOrigin::Upgrade;
+        album_item.release_id = Some(rel.id);
+        album_item.title = Some(rel.title.clone());
+        lib.put_wishlist_item(&album_item).unwrap();
+
+        w.set_item(created.id, |i| i.status = WishlistStatus::NoTorrent);
+        assert!(w.upgrade_kept(album_item.id));
+        assert_eq!(lib.get_wishlist_item(album_item.id).unwrap().unwrap().status, WishlistStatus::Dismissed);
+        assert_eq!(
+            lib.get_wishlist_item(created.id).unwrap().unwrap().status,
+            WishlistStatus::Dismissed,
+            "dismissing album upgrade must also dismiss waiting child track upgrades"
+        );
+    }
+
+    #[test]
+    fn repeated_non_improving_downloads_over_lossless_retire_background_upgrade() {
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let track = lib
+            .upsert_track(&Track::new("прости я не знаю", ArtistCredit::single("Серега Пират", None)))
+            .unwrap();
+        let mut src = nikgob_core::model::Source::new(track.id, SourceKind::LocalFile, "/m/06.flac", Codec::Flac);
+        src.quality_score = score::FAKE_LOSSLESS;
+        lib.add_source(&src).unwrap();
+        lib.set_active_source(track.id).unwrap();
+
+        let mut item = WishlistItem::new(WishlistStatus::Downloading, Worker::now());
+        item.origin = WishlistOrigin::Upgrade;
+        item.track_id = Some(track.id);
+        item.artist = Some("Серега Пират".into());
+        item.title = Some("прости я не знаю".into());
+        item.attempts = 3;
+        lib.put_wishlist_item(&item).unwrap();
+
+        let (mut w, _in_rx, _dir) = test_worker(lib.clone(), v::Prefs::default());
+        let dup_q = QualityWords::Label { codec: Codec::Flac, bitrate_kbps: None, check: None };
+
+        // 1st non-improving download: permanently records offer key and backs off exponentially.
+        let before = Worker::now();
+        w.streaming.wish.offer_keys.insert(item.id, "soulseek:peer1\\06.flac".into());
+        w.streaming.wish.upgrade_dups.insert(item.id, dup_q.clone());
+        w.upgrade_settle(&item);
+        let after_first = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(after_first.status, WishlistStatus::NoTorrent);
+        assert!(
+            after_first.next_try_at.is_some_and(|at| at >= before + 27 * 86_400_000),
+            "attempts=3 backs off to 28 days"
+        );
+        let rejected_key = format!("{REJECTED_OFFER_KEY}:t{}:soulseek:peer1\\06.flac", track.id);
+        assert!(lib.cache_get(&rejected_key).unwrap().is_some(), "non-improving offer remembered permanently");
+
+        // 2nd non-improving download over existing lossless file: retires background upgrade.
+        w.set_item(item.id, |i| i.status = WishlistStatus::Downloading);
+        let item2 = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        w.streaming.wish.offer_keys.insert(item.id, "soulseek:peer2\\06.flac".into());
+        w.streaming.wish.upgrade_dups.insert(item.id, dup_q);
+        w.upgrade_settle(&item2);
+        let retired = lib.get_wishlist_item(item.id).unwrap().unwrap();
+        assert_eq!(retired.status, WishlistStatus::Dismissed);
+        assert_eq!(retired.next_try_at, None);
     }
 }

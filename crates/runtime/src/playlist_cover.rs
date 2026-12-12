@@ -4,12 +4,13 @@
 //! `.musiclib/covers/auto/` under a name derived from what they show, so every
 //! place that draws a cover image (cards, rows, headers) shows them as is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::path::{Path, PathBuf};
 
 use image::{Rgb, RgbImage, imageops};
-use nikgob_core::model::ReleaseId;
+use nikgob_core::model::{PlaylistId, ReleaseId};
 use nikgob_view::PlaylistCoverMode;
 
 /// Stored in `playlist.cover` for "collage" (NULL = smart, else a picture).
@@ -44,9 +45,10 @@ pub enum Pick {
 pub fn pick(covers: &[(ReleaseId, PathBuf)], mode: PlaylistCoverMode) -> Pick {
     let mut distinct: Vec<(ReleaseId, &PathBuf)> = Vec::new();
     let mut count: HashMap<ReleaseId, usize> = HashMap::new();
+    let mut paths = HashSet::new();
     for (r, p) in covers {
         let n = count.entry(*r).or_default();
-        if *n == 0 && !distinct.iter().any(|(_, q)| *q == p) {
+        if *n == 0 && paths.insert(p) {
             distinct.push((*r, p));
         }
         *n += 1;
@@ -60,8 +62,9 @@ pub fn pick(covers: &[(ReleaseId, PathBuf)], mode: PlaylistCoverMode) -> Pick {
             // The most common album; the earliest one among equals.
             let best = distinct
                 .iter()
-                .max_by_key(|(r, _)| (count[r], std::cmp::Reverse(distinct.iter().position(|(q, _)| q == r))))
-                .map(|(r, _)| *r)
+                .enumerate()
+                .max_by_key(|(i, (r, _))| (count[r], std::cmp::Reverse(*i)))
+                .map(|(_, (r, _))| *r)
                 .expect("not empty");
             Pick::Single(best)
         }
@@ -72,16 +75,100 @@ fn hash(key: &impl std::hash::Hash) -> u64 {
     BuildHasherDefault::<DefaultHasher>::default().hash_one(key)
 }
 
+/// Keep the filename stable across runs. A replacement of the same size
+/// also invalidates the image when its modification time advances.
+fn cached_path(root: &Path, covers: &[PathBuf]) -> (PathBuf, bool) {
+    let mut newest = None;
+    let key: Vec<_> = covers.iter().map(|p| {
+        let meta = p.metadata().ok();
+        newest = newest.max(meta.as_ref().and_then(|m| m.modified().ok()));
+        (p.display().to_string(), meta.map_or(0, |m| m.len()))
+    }).collect();
+    let out = root.join(AUTO_DIR).join(format!("collage-{:016x}.jpg", hash(&key)));
+    let ready = out.metadata().is_ok_and(|m| m.len() > 0 && m.modified().ok() >= newest);
+    (out, ready)
+}
+
+/// One renderer shared by all resolver forks. A playlist edit during a
+/// render replaces its pending inputs, so only the newest answer is shown.
+#[derive(Clone, Default)]
+pub(crate) struct Collages {
+    pending: Arc<parking_lot::Mutex<HashMap<PlaylistId, Vec<PathBuf>>>>,
+    jobs: Arc<std::sync::OnceLock<crossbeam_channel::Sender<(PathBuf, PlaylistId)>>>,
+    later: Option<crossbeam_channel::Sender<crate::Later>>,
+}
+
+impl Collages {
+    pub(crate) fn notify(&mut self, later: crossbeam_channel::Sender<crate::Later>) {
+        self.later = Some(later);
+    }
+
+    pub(crate) fn get(&self, root: &Path, id: PlaylistId, files: &[PathBuf]) -> Option<PathBuf> {
+        let (path, ready) = cached_path(root, files);
+        if ready {
+            return Some(path);
+        }
+        let jobs = self.jobs.get_or_init(|| {
+            let (tx, rx) = crossbeam_channel::unbounded::<(PathBuf, PlaylistId)>();
+            let pending = self.pending.clone();
+            let later = self.later.clone();
+            let spawn = std::thread::Builder::new().name("nikgob-collages".into()).spawn(move || {
+                crate::quiet::lower_priority();
+                while let Ok((root, id)) = rx.recv() {
+                    loop {
+                        let files = pending.lock()[&id].clone();
+                        let result = collage(&root, &files);
+                        {
+                            let mut queue = pending.lock();
+                            if queue[&id] != files {
+                                continue;
+                            }
+                            queue.remove(&id);
+                        }
+                        if let (Some(path), Some(tx)) = (result, &later) {
+                            let done = Rendered { id, files, path };
+                            if tx.send(crate::Later::new("playlist collage", move |w| w.collage_ready(done))).is_err() {
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+            if let Err(e) = spawn {
+                log::warn!("playlist cover renderer: {e}");
+            }
+            tx
+        });
+        let mut pending = self.pending.lock();
+        if pending.insert(id, files.to_vec()).is_none() && jobs.send((root.to_owned(), id)).is_err() {
+            pending.remove(&id);
+        }
+        None
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Rendered {
+    pub(crate) id: PlaylistId,
+    files: Vec<PathBuf>,
+    path: PathBuf,
+}
+
+impl Rendered {
+    pub(crate) fn apply(&self, card: &mut nikgob_view::PlaylistCard) {
+        if card.id == self.id && card.covers.iter().map(|c| &c.path).eq(&self.files) {
+            card.cover = Some(nikgob_view::Cover { path: self.path.clone(), seed: None, ambient: None });
+            card.covers.clear();
+        }
+    }
+}
+
 /// The collage file for these covers under `root`, rendered if missing.
 /// `None` when no cover could be read.
 pub fn collage(root: &Path, covers: &[PathBuf]) -> Option<PathBuf> {
-    // Name from the files and their sizes: a replaced cover makes a new collage.
-    let key: Vec<(String, u64)> = covers
-        .iter()
-        .map(|p| (p.display().to_string(), std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
-        .collect();
-    let out = root.join(AUTO_DIR).join(format!("collage-{:016x}.jpg", hash(&key)));
-    if out.exists() {
+    let (out, ready) = cached_path(root, covers);
+    if ready {
         return Some(out);
     }
     let tile = SIDE / 2;
@@ -138,7 +225,7 @@ fn save(img: &RgbImage, out: &Path) -> bool {
         let _ = std::fs::create_dir_all(dir);
     }
     // Written aside and renamed: a half-written file must never be shown.
-    let tmp = out.with_extension("tmp");
+    let tmp = out.with_extension(format!("{:016x}.tmp", fastrand::u64(..)));
     let format = if out.extension().is_some_and(|e| e == "png") {
         image::ImageFormat::Png
     } else {

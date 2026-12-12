@@ -230,6 +230,10 @@ impl Worker {
             self.apply_speed(None);
         }
         self.save_prefs();
+        if p.library_dir != old.library_dir || p.masters_dir != old.masters_dir {
+            self.storage_changed();
+            self.quality.kick();
+        }
         self.import_prefs(&p);
         if let Some(dir) = wanted_masters {
             self.move_masters_dir(dir);

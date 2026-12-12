@@ -200,7 +200,7 @@ pub fn show(
         // The playlists, scrolling between the sections and the bottom row
         // once the sidebar opens wide enough for their labels.
         let lists_alpha = ((k - 0.35) / 0.45).clamp(0.0, 1.0);
-        let lists: Vec<_> = state.library.playlists.iter().collect();
+        let lists = &state.library.playlists;
         if lists_alpha > 0.01 && !lists.is_empty() {
             y += 14.0;
             // A delicate translucent separator above the heading.
@@ -227,8 +227,11 @@ pub fn show(
                 }
                 scroll.show(&mut aui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    for p in &lists {
+                    for p in lists.iter() {
                         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), LIST_ROW_H), Sense::hover());
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
                         let cover = p.cover.as_ref().or(p.covers.first());
                         if row(ui, rect, id.with(("list", p.id)), Glyph::Cover(cover), &p.name, 0, playlist == Some(p.id), true, 1.0).clicked() {
                             out.playlist = Some(p.id);

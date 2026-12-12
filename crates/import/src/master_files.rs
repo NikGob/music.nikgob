@@ -415,9 +415,9 @@ pub fn place_master(src: &Path, target: &Path, hash: &str) -> Result<Placed> {
     let size = fsutil::file_size(src)?;
     let mut tmp: Option<PathBuf> = None;
     let mut placed = None;
+    let names = names_in(dir);
     for n in 1..=MAX_NAMES {
         let to = candidate(target, n);
-        let names = names_in(dir);
         if taken(&to, &names) {
             if same_content(&to, size, hash) {
                 placed = Some(Placed { path: to, written: false });

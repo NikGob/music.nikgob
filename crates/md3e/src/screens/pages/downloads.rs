@@ -60,7 +60,8 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     let labels = tabs.map(|(_, l)| l);
     let tab = pages.downloads_tab.min(TAB_COUNT - 1);
     let asks = d.confirm.iter().filter(|c| c.answerable()).count();
-    let picked = if phone {
+    let tabs_w = super::connected_width(ui, &labels);
+    let picked = if phone || ui.available_width() < 520.0_f32.max(tabs_w) {
         let view_w = ui.available_width().min(ui.clip_rect().width()).max(120.0);
         // A 16 dp count badge is centred on the tab's top edge: the strip
         // keeps 8 dp above the tabs for its upper half.
@@ -70,6 +71,7 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
         sui.set_clip_rect(strip_rect.intersect(ui.clip_rect()));
         let mut inner_picked = None;
         let so = crate::horizontal_scroll(&sui, "dl-tabs-scroll").show(&mut sui, |ui| {
+            ui.set_min_width(tabs_w + 8.0);
             ui.add_space(8.0);
             let (p, rects) = connected(ui, egui::Id::new("dl-tabs"), &labels, tab, &[]);
             inner_picked = p;
@@ -94,6 +96,9 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
         }
         inner_picked
     } else {
+        if asks > 0 {
+            ui.add_space(8.0);
+        }
         let (p, rects) = connected(ui, egui::Id::new("dl-tabs"), &labels, tab, &[]);
         if asks > 0
             && let Some(r) = rects.get(tab_index(DownloadsTab::Confirm))

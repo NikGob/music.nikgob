@@ -586,6 +586,7 @@ impl Worker {
         self.playing_fx = (req.speed, req.keep_timbre);
         self.speed = f64::from(req.speed.speed());
         self.sleep_before_play();
+        self.playing_duration = req.duration;
         self.playback.play(req);
         self.restarted = Some(e.id);
         self.playing = Some(e);
@@ -942,34 +943,15 @@ impl Worker {
     /// than [`REMOTE_NEXT_AFTER`] with more than [`REMOTE_NEXT_REMAINING`]
     /// left. Tracks with unknown duration are not deferred once playing.
     fn should_defer_remote_next(&self) -> bool {
-        let Some(playing) = self.playing else { return false };
-        if self.status != Status::Playing {
-            return true;
-        }
-        let Some(total_ms) = self
-            .lib
-            .get_track(playing.track)
-            .ok()
-            .flatten()
-            .and_then(|t| t.duration_ms)
-        else {
-            return false;
-        };
-        let pos = self.position_now();
-        if pos >= REMOTE_NEXT_AFTER {
-            return false;
-        }
-        let remaining = Duration::from_millis(u64::from(total_ms))
-            .saturating_sub(pos)
-            .div_f64(self.speed.max(0.25));
-        remaining > REMOTE_NEXT_REMAINING
+        self.playing.is_some()
+            && defer_remote_next(self.status, self.playing_duration, self.position_now(), self.speed)
     }
 
     /// Re-evaluates a previously deferred remote next-track handover once
     /// Track #1 starts playing, advances, seeks, changes speed, or learns its
     /// duration. No-op when nothing is deferred.
     pub(crate) fn maybe_prepare_deferred_next(&mut self) {
-        if self.deferred_next {
+        if self.deferred_next && !self.should_defer_remote_next() {
             self.prepare_next(true);
         }
     }
@@ -1105,6 +1087,9 @@ impl Worker {
     }
 
     pub(crate) fn seek(&mut self, p: Duration) {
+        if self.playing.is_some() || self.resume_at.is_some() {
+            self.session_saved.mark_dirty();
+        }
         if self.playing.is_none() {
             // The restored track: play will start from here.
             if self.resume_at.is_some() {
@@ -1174,6 +1159,8 @@ impl Worker {
 
     /// Records the start of `e` with who chose it and what plays it.
     fn record_start(&mut self, e: Entry, kind: Option<SourceKind>) {
+        // Repeat-one starts a new play without changing the queue cursor.
+        self.session_saved.mark_dirty();
         let origin = self.origin_of(e);
         // What the radio or autoplay added plays in it, even in the queue
         // of an album it went on after.
@@ -1385,6 +1372,7 @@ impl Worker {
                 .as_ref()
                 .map_or((nikgob_view::SpeedVariant::Normal, false), |(req, ..)| (req.speed, req.keep_timbre));
             self.speed = f64::from(self.playing_fx.0.speed());
+            self.playing_duration = taken.as_ref().and_then(|(req, ..)| req.duration);
             self.playing_source = taken.map(|(_, source, kind)| (source, kind));
             self.position = at_pos.unwrap_or(Duration::ZERO);
             self.position_at = Instant::now();
@@ -1586,6 +1574,7 @@ impl Worker {
                 if ms > 0 {
                     self.scrobble_on_duration_known(e.track, ms);
                     if self.lib.fill_duration(e.track, ms).unwrap_or(false) {
+                        self.playing_duration = Some(Duration::from_millis(u64::from(ms)));
                         log::debug!(target: "nikgob_runtime::streams", "{}: its length {ms} ms is the heard one", e.track);
                         self.publish_now_playing();
                         self.maybe_prepare_deferred_next();
@@ -1778,6 +1767,10 @@ impl Worker {
     }
 
     pub(crate) fn publish_player(&mut self) {
+        self.publish_player_with(|_| {});
+    }
+
+    fn publish_player_with(&mut self, update: impl FnOnce(&mut nikgob_view::ViewState)) {
         // «✦ С дополнением»: a guest for a place that came near.
         self.plus_top_up();
         // A radio picks more when its queue runs low.
@@ -1827,6 +1820,7 @@ impl Worker {
         let next = rows(&upcoming);
         let prev = rows(&history);
         self.publish(|s| {
+            update(s);
             let p = &mut s.player;
             p.status = status;
             p.audio_service = audio_service;
@@ -1952,7 +1946,8 @@ impl Worker {
             }
             info.quality = audio_quality;
         }
-        self.publish(|s| {
+        self.playing_duration = row.as_ref().and_then(|r| r.duration);
+        self.publish_player_with(|s| {
             s.player.duration = row.as_ref().and_then(|r| r.duration);
             s.player.current = row.clone();
             s.queue.current = row;
@@ -1963,10 +1958,17 @@ impl Worker {
             self.kick_better_covers(Some(t));
             self.complete_playing(t);
         }
-        self.publish_player();
         // The info window of another track follows the library too.
         self.refresh_track_info();
     }
+}
+
+fn defer_remote_next(status: Status, duration: Option<Duration>, position: Duration, speed: f64) -> bool {
+    status != Status::Playing
+        || (position < REMOTE_NEXT_AFTER
+            && duration.is_some_and(|total| {
+                total.saturating_sub(position).div_f64(speed.max(0.25)) > REMOTE_NEXT_REMAINING
+            }))
 }
 
 /// A playback error that is YouTube refusing a stream's URLs (every client
@@ -2003,6 +2005,16 @@ pub(super) fn playback_error_toast(
 mod event_writer_tests {
     use super::*;
     use nikgob_core::model::{ArtistCredit, Track};
+
+    #[test]
+    fn deferred_next_waits_only_while_early_and_far_from_the_end() {
+        let long = Some(REMOTE_NEXT_AFTER + REMOTE_NEXT_REMAINING + Duration::from_secs(5));
+        assert!(defer_remote_next(Status::Buffering, None, Duration::ZERO, 1.0));
+        assert!(!defer_remote_next(Status::Playing, None, Duration::ZERO, 1.0));
+        assert!(defer_remote_next(Status::Playing, long, REMOTE_NEXT_AFTER - Duration::from_millis(1), 1.0));
+        assert!(!defer_remote_next(Status::Playing, long, REMOTE_NEXT_AFTER, 1.0));
+        assert!(!defer_remote_next(Status::Playing, Some(REMOTE_NEXT_REMAINING * 2), Duration::ZERO, 2.0));
+    }
 
     #[test]
     fn event_writer_preserves_fifo_order_and_flushes_cleanly() {

@@ -219,15 +219,26 @@ pub(super) fn filter_hint(tab: LibraryTab) -> &'static str {
 }
 
 fn tabs(ui: &mut Ui, pages: &mut PageState, track_sort: TrackSort, out: &mut Vec<Command>) {
-    let labels: Vec<&str> = tab_list().iter().map(|t| t.1).collect();
-    let idx = tab_list().iter().position(|t| t.0 == pages.library_tab).unwrap_or(0);
-    let picked = ui
-        .allocate_ui_with_layout(vec2(ui.available_width(), 40.0), egui::Layout::left_to_right(Align::Center), |ui| {
+    let tabs = tab_list();
+    let labels = tabs.map(|(_, label)| label);
+    let idx = tabs.iter().position(|t| t.0 == pages.library_tab).unwrap_or(0);
+    let tabs_w = super::connected_width(ui, &labels);
+    let draw = |ui: &mut Ui| {
+        ui.allocate_ui_with_layout(vec2(tabs_w, 40.0), egui::Layout::left_to_right(Align::Center), |ui| {
             ConnectedGroup::new("lib-tabs", &labels).show(ui, idx)
         })
-        .inner;
+        .inner
+    };
+    let picked = if ui.available_width() < 680.0_f32.max(tabs_w) {
+        crate::horizontal_scroll(ui, "lib-tabs-scroll").show(ui, |ui| {
+            ui.set_min_width(tabs_w + 8.0);
+            draw(ui)
+        }).inner
+    } else {
+        draw(ui)
+    };
     if let Some(i) = picked {
-        open_tab(pages, tab_list()[i].0, track_sort, out);
+        open_tab(pages, tabs[i].0, track_sort, out);
     }
 }
 
@@ -548,7 +559,7 @@ fn album_chips(ui: &mut Ui, state: &ViewState, pages: &mut PageState, n: usize, 
     if !liked && pages.release_filter == LIKED_FILTER {
         pages.release_filter = 0;
     }
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), egui::Layout::left_to_right(Align::Center), |ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let l = i18n::library();
         let kinds = [l.tab_all, l.tab_albums, l.chip_singles, "EP", l.chip_liked];
@@ -571,9 +582,8 @@ fn album_chips(ui: &mut Ui, state: &ViewState, pages: &mut PageState, n: usize, 
                 pages.release_source = i;
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(TypeRole::LabelLarge.style().rich(i18n::pages::fmt_count(n as u64, &i18n::library().albums), s.on_surface_variant));
-        });
+        let count = i18n::pages::fmt_count(n as u64, &l.albums);
+        ui.add(egui::Label::new(TypeRole::LabelLarge.style().rich(count, s.on_surface_variant)).extend());
     });
     ui.add_space(8.0);
 }
@@ -1016,7 +1026,7 @@ fn line(
 ) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::single_section(text.to_owned(), style.text_format(color));
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(1.0));
-    painter.layout_job(job)
+    crate::typography::layout(painter, job)
 }
 
 fn plain(
@@ -1025,7 +1035,7 @@ fn plain(
     style: crate::TypeStyle,
     color: egui::Color32,
 ) -> std::sync::Arc<egui::Galley> {
-    painter.layout_job(egui::text::LayoutJob::single_section(text.to_owned(), style.text_format(color)))
+    crate::typography::layout(painter, egui::text::LayoutJob::single_section(text.to_owned(), style.text_format(color)))
 }
 
 /// `c` fully transparent, keeping its hue (colour springs avoid black).
@@ -1288,20 +1298,20 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
             if let Some(m) = stream.as_deref() {
                 let (fill, bfg, stroke) = crate::glass::surface::badge_pill(&theme, false)
                     .unwrap_or((s.secondary_container, s.on_secondary_container, Stroke::NONE));
-                let g = plain(ui.painter(), m, TypeRole::LabelSmall.style(), bfg);
+                let g = line(ui.painter(), m, TypeRole::LabelSmall.style(), bfg, (x1 - x0 - 12.0).max(8.0));
                 let r = Rect::from_min_size(pos2(x0, cy - 10.0), vec2((g.size().x + 12.0).min(x1 - x0), 20.0));
                 paint::container(ui.painter(), r, Radii::all(shape::SMALL), fill, stroke);
-                ui.painter().galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, bfg);
+                ui.painter().with_clip_rect(r).galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, bfg);
             } else if t.temporary {
                 // A copy saved from YouTube Music until a real file is
                 // found: its own colour, and on hover what it is.
                 let m = format!("{} · YouTube", i18n::pages().temporary);
                 let (fill, bfg, stroke) = crate::glass::surface::badge_pill(&theme, true)
                     .unwrap_or((s.tertiary_container, s.on_tertiary_container, Stroke::NONE));
-                let g = plain(ui.painter(), &m, TypeRole::LabelSmall.style(), bfg);
+                let g = line(ui.painter(), &m, TypeRole::LabelSmall.style(), bfg, (x1 - x0 - 12.0).max(8.0));
                 let r = Rect::from_min_size(pos2(x0, cy - 10.0), vec2((g.size().x + 12.0).min(x1 - x0), 20.0));
                 paint::container(ui.painter(), r, Radii::all(shape::SMALL), fill, stroke);
-                ui.painter().galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, bfg);
+                ui.painter().with_clip_rect(r).galley(pos2(r.left() + 6.0, cy - g.size().y * 0.5), g, bfg);
                 ui.interact(r, id.with(("temp", i)), Sense::hover()).on_hover_text(i18n::pages().temporary_tip);
             } else if let Some(q) = &t.quality {
                 let g = line(ui.painter(), q, TypeRole::BodyMedium.style(), variant, x1 - x0);

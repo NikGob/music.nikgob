@@ -293,6 +293,7 @@ struct Facts {
     completes: HashMap<TrackId, u32>,
     last_start: HashMap<TrackId, UnixMs>,
     liked: HashSet<TrackId>,
+    liked_order: Vec<TrackId>,
     /// The hot affinity of the history at the visit ([`nikgob_recs::hot_affinity`]).
     hot: HashMap<TrackId, f32>,
 }
@@ -312,7 +313,7 @@ impl Facts {
                 e.track_id = *c;
             }
         }
-        let liked: HashSet<TrackId> =
+        let liked_order: Vec<TrackId> =
             lib.liked_track_ids().unwrap_or_default().into_iter().map(|t| spares.get(&t).copied().unwrap_or(t)).collect();
         // Each play on its device (a guest's device left out); what a room
         // heard on and on from afar is not what was played here.
@@ -335,7 +336,8 @@ impl Facts {
             }
         }
         let hot = nikgob_recs::hot_affinity(&plays, |t| facts.get(&t).and_then(|f| f.duration_ms), now);
-        Self { rows, facts, starts, completes, last_start, liked, hot }
+        let liked = liked_order.iter().copied().collect();
+        Self { rows, facts, starts, completes, last_start, liked, liked_order, hot }
     }
 }
 
@@ -343,7 +345,7 @@ impl Facts {
 pub fn build(lib: &Library, visit: &Visit) -> HomeV2 {
     let releases: Vec<ReleaseRow> = lib.releases(0, 20_000, Sort::desc(ReleaseSortKey::Added)).unwrap_or_default();
     let artists: Vec<ArtistRow> = lib.artists(0, 20_000, Sort::asc(nikgob_library::ArtistSortKey::Name)).unwrap_or_default();
-    build_with_catalog(lib, visit, &releases, &artists)
+    build_with_catalog(lib, visit, &releases, &artists).0
 }
 
 pub(crate) fn build_with_catalog(
@@ -351,7 +353,7 @@ pub(crate) fn build_with_catalog(
     visit: &Visit,
     releases: &[ReleaseRow],
     artists: &[ArtistRow],
-) -> HomeV2 {
+) -> (HomeV2, Vec<TrackId>) {
     let f = Facts::read(lib, visit.now);
     let history = !f.starts.is_empty() || !f.liked.is_empty();
     let worlds = worlds(&f, releases, visit);
@@ -434,7 +436,8 @@ pub(crate) fn build_with_catalog(
             log::warn!("home: keeping what it shows: {e}");
         }
     }
-    HomeV2 { history, shortcuts: shortcuts.into_iter().map(|x| x.1).collect(), listen_again, from_library, worlds }
+    let page = HomeV2 { history, shortcuts: shortcuts.into_iter().map(|x| x.1).collect(), listen_again, from_library, worlds };
+    (page, f.liked_order)
 }
 
 /// The places a shortcut can lead to, as the page shows them.

@@ -34,6 +34,7 @@ mod streams;
 mod sweep;
 mod sysmotion;
 mod titlebar;
+mod ui_priority;
 mod scwidget;
 mod khpage;
 mod web_images;
@@ -1271,6 +1272,9 @@ fn main() -> eframe::Result {
     };
 
     stage("desktop");
+    // The interface runs on this thread: its frames go before the busy
+    // work of other programs.
+    ui_priority::raise();
     Shell::new(core, &waker).start_hidden(start_hidden).run(|lease| {
         let covers_dir = covers_dir.clone();
         let covers_wake = waker.clone();

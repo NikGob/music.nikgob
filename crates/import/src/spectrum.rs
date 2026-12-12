@@ -37,7 +37,7 @@
 //! better file, a missed fake is only a mislabel.
 
 use realfft::{RealFftPlanner, RealToComplex};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const WINDOW: usize = 4096;
 pub const MAX_WINDOWS: usize = 96;
@@ -90,7 +90,7 @@ pub struct SpectrumCollector {
     rate: u32,
     channels: usize,
     fft: Arc<dyn RealToComplex<f32>>,
-    hann: Vec<f32>,
+    hann: &'static [f32],
     hann_sum: f32,
     power: Vec<f64>,
     used: usize,
@@ -103,21 +103,29 @@ pub struct SpectrumCollector {
     filling: bool,
     scratch_in: Vec<f32>,
     scratch_out: Vec<realfft::num_complex::Complex<f32>>,
+    fft_scratch: Vec<realfft::num_complex::Complex<f32>>,
+}
+
+fn window_stride(rate: u32, duration_hint_secs: f64) -> u64 {
+    let min_stride = u64::from(rate) * 3;
+    let wanted = (duration_hint_secs.max(0.0) * f64::from(rate) / MAX_WINDOWS as f64) as u64;
+    min_stride.max(wanted).max(WINDOW as u64)
 }
 
 impl SpectrumCollector {
     /// `duration_hint` (seconds) spreads the windows over the whole file.
     pub fn new(rate: u32, channels: usize, duration_hint_secs: f64) -> Self {
-        let mut planner = RealFftPlanner::<f32>::new();
-        let fft = planner.plan_fft_forward(WINDOW);
-        let hann: Vec<f32> = (0..WINDOW)
-            .map(|i| {
-                0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / WINDOW as f32).cos()
-            })
-            .collect();
-        let hann_sum = hann.iter().sum();
-        let min_stride = u64::from(rate) * 3;
-        let wanted = (duration_hint_secs.max(0.0) * f64::from(rate) / MAX_WINDOWS as f64) as u64;
+        static FFT: OnceLock<Arc<dyn RealToComplex<f32>>> = OnceLock::new();
+        static HANN: OnceLock<(Vec<f32>, f32)> = OnceLock::new();
+        let fft = FFT.get_or_init(|| RealFftPlanner::<f32>::new().plan_fft_forward(WINDOW)).clone();
+        let (hann, hann_sum) = HANN.get_or_init(|| {
+            let hann: Vec<f32> = (0..WINDOW)
+                .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / WINDOW as f32).cos())
+                .collect();
+            let sum = hann.iter().sum();
+            (hann, sum)
+        });
+        let fft_scratch = fft.make_scratch_vec();
         let scratch_in = fft.make_input_vec();
         let scratch_out = fft.make_output_vec();
         Self {
@@ -125,10 +133,10 @@ impl SpectrumCollector {
             channels: channels.max(1),
             fft,
             hann,
-            hann_sum,
+            hann_sum: *hann_sum,
             power: vec![0.0; WINDOW / 2 + 1],
             used: 0,
-            stride: min_stride.max(wanted).max(WINDOW as u64),
+            stride: window_stride(rate, duration_hint_secs),
             // Start a little in: the first second is often a fade-in.
             next_start: u64::from(rate) / 2,
             frame: 0,
@@ -136,7 +144,38 @@ impl SpectrumCollector {
             filling: false,
             scratch_in,
             scratch_out,
+            fft_scratch,
         }
+    }
+
+    /// The streaming grid advances from the last sample of each window.
+    /// A quarter-frame margin avoids truncating a frame on conversion back
+    /// from seconds in the decoder.
+    pub(crate) fn spans(rate: u32, hint: f64, duration: f64) -> Vec<crate::decode::Span> {
+        let stride = window_stride(rate, hint);
+        let mut start = u64::from(rate) / 2;
+        let rate = f64::from(rate);
+        let end = (duration * rate).round() as u64;
+        let mut spans = Vec::new();
+        for _ in 0..MAX_WINDOWS {
+            if end.saturating_sub(start) < WINDOW as u64 {
+                break;
+            }
+            spans.push(crate::decode::Span {
+                start: (start as f64 + 0.25) / rate,
+                len: (WINDOW as f64 + 0.25) / rate,
+            });
+            start = start.saturating_add(stride).saturating_add(WINDOW as u64 - 1);
+        }
+        spans
+    }
+
+    /// The decoder skipped the gap before the next window.
+    pub(crate) fn push_span(&mut self, pcm: &[f32]) {
+        if !self.filling {
+            self.frame = self.next_start;
+        }
+        self.push(pcm);
     }
 
     /// Feeds interleaved samples.
@@ -164,12 +203,12 @@ impl SpectrumCollector {
         if rms < SILENCE_RMS {
             return;
         }
-        for ((dst, s), w) in self.scratch_in.iter_mut().zip(&self.cur).zip(&self.hann) {
+        for ((dst, s), w) in self.scratch_in.iter_mut().zip(&self.cur).zip(self.hann) {
             *dst = s * w;
         }
         if self
             .fft
-            .process(&mut self.scratch_in, &mut self.scratch_out)
+            .process_with_scratch(&mut self.scratch_in, &mut self.scratch_out, &mut self.fft_scratch)
             .is_err()
         {
             return;

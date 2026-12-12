@@ -203,6 +203,7 @@ impl Worker {
     /// The song playing, if it is one of `tracks` that took new tags: its
     /// row and info again.
     fn retagged_playing(&mut self, tracks: &[TrackId]) {
+        self.quality.kick();
         let Some(track) = self.playing.map(|e| e.track).filter(|t| tracks.contains(t)) else { return };
         // The view shows another device's zone: only the parked view.
         if self.connect.remote() {

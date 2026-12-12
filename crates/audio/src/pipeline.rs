@@ -357,6 +357,27 @@ impl Stream {
         })
     }
 
+    fn reset(&mut self) {
+        if let Some(rs) = &mut self.resampler {
+            rs.reset();
+        }
+        if let Some(post) = &mut self.post {
+            post.reset();
+        }
+        self.raw.clear();
+        self.tmp.clear();
+        self.stage.clear();
+        self.ready.clear();
+        self.ready_pos = 0;
+        self.src_done = false;
+        self.src_in = 0;
+        self.handed = 0;
+        self.out_base = 0;
+        self.boundary = None;
+        self.chained = false;
+        self.chain_id = None;
+    }
+
     fn ready_frames(&self) -> usize {
         (self.ready.len() - self.ready_pos) / self.cfg.channels
     }
@@ -716,11 +737,21 @@ impl Active {
     fn reposition(&mut self, src_frame: u64) -> Result<(), DecodeError> {
         self.item.src.seek(src_frame)?;
         self.stalled = false;
-        self.stream = None;
+        // An FX edit can change the input ratio or enable formant correction.
+        // Device format changes are handled by prepare and apply_fx.
+        if let Some(stream) = &mut self.stream {
+            let ratio = self.item.ratio(stream.cfg.rate);
+            if stream.ratio == ratio && stream.post.is_some() == (self.item.keeps_formants() && ratio.0 != ratio.1) {
+                stream.reset();
+            } else {
+                self.stream = None;
+            }
+        }
         self.start_src = src_frame;
         self.produced = 0;
-        self.fx = None;
-        self.fx_cfg = None;
+        if let Some(fx) = &mut self.fx {
+            fx.reset();
+        }
         self.ring = None;
         Ok(())
     }
@@ -818,6 +849,9 @@ pub(crate) struct Decoder {
     /// current item holds just short of its end for it (see
     /// [`Self::hold_for_next`]).
     pending_next_file: bool,
+    /// A cancelled pending next item's `Opened` arrived ahead of the command
+    /// (`SetNext`/`ClearNext`/`Play`/`Stop`) that cancelled it.
+    awaiting_next_cmd: bool,
     /// Id of that pending next item.
     pending_next_id: Option<u64>,
     /// A change of speed, tone and reverb asked for an item that is still
@@ -831,6 +865,10 @@ pub(crate) struct Decoder {
     ring_capacity: usize,
     marks: Producer<Mark>,
     pushed: u64,
+    /// Range `[at, skip_to)` of samples in the ring queued to be skipped by a
+    /// pending boundary mark (`restart_unheard`), so they are not counted as
+    /// playable headroom against `fill_target`.
+    skip_window: Option<(u64, u64)>,
     cfg: Cfg,
     fill_target: usize,
     last_gen: u64,
@@ -883,6 +921,7 @@ impl Decoder {
             pending_next: None,
             pending_next_slot: None,
             pending_next_file: false,
+            awaiting_next_cmd: false,
             pending_next_id: None,
             pending_fx: None,
             pending_gain: None,
@@ -892,6 +931,7 @@ impl Decoder {
             ring_capacity,
             marks,
             pushed: 0,
+            skip_window: None,
             cfg: Cfg::default(),
             fill_target: 0,
             last_gen: 0,
@@ -944,14 +984,22 @@ impl Decoder {
                 Ordering::Release,
             );
             if matches!(step, Step::Idle) {
+                // Openers also post DecCmd::Opened on rx. No other wake
+                // source is needed until a current item needs pumping.
+                if self.cur.is_none() && self.xfade.is_none() {
+                    let Ok(cmd) = self.rx.recv() else { return };
+                    if !self.handle(cmd) {
+                        return;
+                    }
+                    continue;
+                }
+                let ready_ms = self.buffered_ms();
                 let wait = if self.short_wait {
                     Duration::from_millis(2)
-                } else if self.cur.is_some() {
-                    Duration::from_millis(8)
                 } else {
-                    Duration::from_millis(25)
+                    Duration::from_millis(8)
                 };
-                buffered_before = Some(self.buffered_ms());
+                buffered_before = Some(ready_ms);
                 let waited = Instant::now();
                 match self.rx.recv_timeout(wait) {
                     Ok(cmd) => {
@@ -991,6 +1039,7 @@ impl Decoder {
             DecCmd::Play { item, gen_id, slot } => self.play(item, gen_id, slot),
             DecCmd::SetNext(item, slot) => self.set_next(item, slot),
             DecCmd::ClearNext => {
+                self.awaiting_next_cmd = false;
                 self.next = None;
                 self.release_next();
                 self.pending_next_slot = None;
@@ -1009,6 +1058,7 @@ impl Decoder {
                 self.seek(pos, id, gen_id);
             }
             DecCmd::Stop { gen_id } => {
+                self.awaiting_next_cmd = false;
                 self.release_play();
                 self.pending_play_slot = None;
                 self.drop_pending_seek();
@@ -1139,7 +1189,12 @@ impl Decoder {
             }
         } else if self.pending_next == Some(token) {
             self.pending_next = None;
-            if !cancelled(self.pending_next_slot.take().as_ref()) {
+            if cancelled(self.pending_next_slot.take().as_ref()) {
+                // Superseded by a SetNext / ClearNext / Play / Stop that is
+                // still on its way through the control thread: hold the
+                // current item at EOF until that command arrives.
+                self.awaiting_next_cmd = true;
+            } else {
                 self.accept_next(result);
             }
         }
@@ -1154,6 +1209,7 @@ impl Decoder {
     }
 
     fn play(&mut self, item: PlayItem, gen_id: u64, slot: Option<Arc<Slot>>) {
+        self.awaiting_next_cmd = false;
         self.release_play();
         self.pending_play_slot = None;
         self.release_next();
@@ -1200,6 +1256,7 @@ impl Decoder {
     }
 
     fn set_next(&mut self, item: PlayItem, slot: Option<Arc<Slot>>) {
+        self.awaiting_next_cmd = false;
         // A change asked for the next item that was opening is over with it
         // (the new item brings its own).
         if self
@@ -1432,6 +1489,7 @@ impl Decoder {
         }
         if is_current && let Some(cur) = self.cur.as_mut() {
             cur.item.set_fx(fx);
+            cur.fx_cfg = None;
         }
         // Otherwise the playing item's resampler had already run on into
         // the changed next item: it starts over to let go of that.
@@ -1451,6 +1509,7 @@ impl Decoder {
         let id = cur.id();
         let was_chained = cur.stream.as_ref().is_some_and(|s| s.chained);
         cur.item.set_fx(fx);
+        cur.fx_cfg = None;
         let result = cur.reposition(0);
         let start = cur.start_at(0, false);
         if was_chained && let Some(next) = self.next.as_mut() {
@@ -1458,16 +1517,21 @@ impl Decoder {
         }
         match result {
             Ok(()) => {
+                let skip_to = self.pushed;
                 self.push_mark(Mark {
                     at,
                     flush: false,
-                    skip_to: Some(self.pushed),
+                    skip_to: Some(skip_to),
                     cfg_gen: self.cfg.gen_id,
                     gen_id: self.last_gen,
                     ended: None,
                     start: Some(start),
                 });
-                self.cur_began = Began::Boundary(self.pushed);
+                self.skip_window = match self.skip_window {
+                    Some((prev_at, prev_end)) if prev_end == at => Some((prev_at, skip_to)),
+                    _ => Some((at, skip_to)),
+                };
+                self.cur_began = Began::Boundary(skip_to);
             }
             Err(e) => {
                 // It cannot start over: it ends here, as on a decode error.
@@ -1634,13 +1698,30 @@ impl Decoder {
         }
     }
 
+    fn effective_occupied(&mut self, occupied: usize) -> usize {
+        let popped = self.pushed.saturating_sub(occupied as u64);
+        let dead = match self.skip_window {
+            Some((at, skip_to)) if popped < skip_to => {
+                skip_to.saturating_sub(popped.max(at)) as usize
+            }
+            Some(_) => {
+                self.skip_window = None;
+                0
+            }
+            None => 0,
+        };
+        occupied.saturating_sub(dead)
+    }
+
     fn pump(&mut self) -> Step {
         self.short_wait = false;
         if self.cfg.rate == 0 || self.cur.is_none() {
             return Step::Idle;
         }
         let occupied = self.ring_capacity - self.ring.slots();
-        if occupied >= self.fill_target {
+        let effective = self.effective_occupied(occupied);
+        let hard_cap = self.ring_capacity.saturating_sub(self.ring_capacity / 4);
+        if effective >= self.fill_target || occupied >= hard_cap {
             return Step::Idle;
         }
         if self.xfade.is_some() {
@@ -1724,9 +1805,9 @@ impl Decoder {
                 self.short_wait = true;
                 Step::Idle
             }
-            Ok(StreamRead::Eof) if self.pending_next.is_some() => {
-                // The next item is a stream still opening: wait for it
-                // rather than end into nothing.
+            Ok(StreamRead::Eof) if self.pending_next.is_some() || self.awaiting_next_cmd => {
+                // The next item is a stream still opening (or a superseding
+                // command is on its way): wait rather than end into nothing.
                 self.short_wait = true;
                 Step::Idle
             }
@@ -2039,6 +2120,7 @@ impl Decoder {
     fn push_flush(&mut self, gen_id: u64, start: Option<Start>) {
         // What rang on from an earlier item is stale too.
         self.tail = None;
+        self.skip_window = None;
         self.cur_began = Began::Flush;
 
         self.push_mark(Mark {

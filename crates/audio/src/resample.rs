@@ -56,6 +56,17 @@ impl StreamResampler {
         })
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.rs.reset();
+        self.inbuf.clear();
+        self.in_pos = 0;
+        self.outbuf.fill(0.0);
+        self.delay_left = self.rs.output_delay();
+        self.in_total = 0;
+        self.out_total = 0;
+        self.finished = false;
+    }
+
     /// Feeds interleaved frames; appends whatever output is ready to `out`.
     pub(crate) fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), DecodeError> {
         debug_assert!(!self.finished);
@@ -188,6 +199,24 @@ mod tests {
         rs.finish(&mut out).unwrap();
         assert_eq!(rs.out_total() as usize, out.len());
         out
+    }
+
+    #[test]
+    fn reset_discards_overlap_and_partial_input_even_after_finish() {
+        let mut rs = StreamResampler::new(44_100, 48_000, 2).unwrap();
+        let mut out = Vec::new();
+        for finish in [false, true] {
+            rs.process(&vec![0.5; 5310], &mut out).unwrap();
+            if finish {
+                rs.finish(&mut out).unwrap();
+            }
+            rs.reset();
+            out.clear();
+            rs.process(&vec![0.0; 8820], &mut out).unwrap();
+            rs.finish(&mut out).unwrap();
+            assert_eq!(out, vec![0.0; 9600]);
+            rs.reset();
+        }
     }
 
     #[test]

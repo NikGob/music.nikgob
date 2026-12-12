@@ -552,7 +552,7 @@ impl Library {
     }
 
     pub fn get_palette(&self, release: ReleaseId) -> Result<Option<Palette>> {
-        self.read(|c| {
+        self.read_one(|c| {
             Ok(c
                 .prepare_cached("SELECT seed_argb, scheme_blob, ambient_blur FROM palette WHERE release_id = ?1")?
                 .query_row([release.to_string()], |r| {

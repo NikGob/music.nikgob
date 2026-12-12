@@ -534,6 +534,88 @@ fn move_and_remove_entries() {
 }
 
 #[test]
+fn batch_append_returns_one_entry_per_input_in_order() {
+    let lib = lib();
+    let a = artist(&lib, "A");
+    let p = lib.create_playlist("P").unwrap();
+    let ids: Vec<_> = (0..3).map(|i| track(&lib, &a, None, &format!("t{i}"), i).id).collect();
+    let first = lib.playlist_add(p.id, ids[0]).unwrap();
+    let entries = lib.playlist_add_many(p.id, &[ids[2], ids[0], ids[2], ids[1]]).unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0], entries[2]);
+    assert_eq!(entries[1], first);
+    assert_eq!(entry_tracks(&lib, p.id), ["t0", "t2", "t1"]);
+}
+
+#[test]
+fn change_revision_counts_committed_log_rows_across_clones() {
+    let lib = lib();
+    let other = lib.clone();
+    let before = lib.change_log_rev();
+    let a = artist(&lib, "Revision");
+    assert_eq!(other.change_log_rev(), before + 1);
+    lib.write_rolled_back(|tx| {
+        tx.execute("UPDATE artist SET name = 'Temporary' WHERE id = ?1", [a.id.to_string()])?;
+        Ok(())
+    }).unwrap();
+    lib.cache_put("unrelated", 1, "x").unwrap();
+    assert_eq!(lib.change_log_rev(), before + 1);
+    lib.create_playlist("New").unwrap();
+    assert!(other.change_log_rev() > before + 1);
+}
+
+#[test]
+fn batch_stamp_and_literal_cache_prefix_match_point_reads() {
+    let lib = lib();
+    lib.put_file_stamp("a.flac", 123, 456, "hash").unwrap();
+    let stamps = lib.file_stamps_all().unwrap();
+    assert_eq!(stamps.get("a.flac").cloned(), lib.file_stamp("a.flac").unwrap());
+    lib.cache_put("covers_%one", 12, "one|two").unwrap();
+    lib.cache_put("coversXXone", 13, "other").unwrap();
+    let cached = lib.cache_prefix("covers_%").unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached.get("covers_%one").cloned(), lib.cache_get("covers_%one").unwrap());
+}
+
+#[test]
+fn local_playlist_and_upgrade_sets_follow_available_files() {
+    let lib = lib();
+    let a = artist(&lib, "Radiohead");
+    let r = release(&lib, &a, "Album", None);
+    let t = track(&lib, &a, Some(&r), "Song", 1);
+    let p = lib.create_playlist("P").unwrap();
+    lib.playlist_add(p.id, t.id).unwrap();
+    assert!(lib.playlist_ids_with_local().unwrap().is_empty());
+    local(&lib, &t, "song.mp3", Codec::Mp3, Some(320));
+    assert!(lib.playlist_ids_with_local().unwrap().contains(&p.id));
+    assert!(lib.release_can_get_better(r.id).unwrap());
+    assert!(lib.releases_can_get_better().unwrap().contains(&r.id));
+    let mut album = r.clone();
+    album.total_tracks = Some(5);
+    lib.upsert_release(&album).unwrap();
+    let listing = lib.release_listing(r.id).unwrap().unwrap();
+    assert_eq!(listing.progress.total, 5);
+    assert_eq!(lib.release_local_file_counts(&[r.id, r.id]).unwrap()[&r.id], (1, 5));
+    local(&lib, &t, "song.flac", Codec::Flac, None);
+    assert!(!lib.releases_can_get_better().unwrap().contains(&r.id));
+}
+
+#[test]
+fn fuzzy_winners_are_hydrated_in_score_order() {
+    let lib = lib();
+    let a = artist(&lib, "Radiohead");
+    let r = release(&lib, &a, "Radiohead", None);
+    track(&lib, &a, Some(&r), "Other", 1);
+    let t = track(&lib, &a, Some(&r), "Radiohead", 2);
+    local(&lib, &t, "song.flac", Codec::Flac, None);
+    let found = lib.search("radiehead", 1).unwrap();
+    assert_eq!(found.tracks[0].id, t.id);
+    assert!(found.tracks[0].has_local);
+    assert_eq!(found.releases[0].local_tracks, 1);
+    assert_eq!(found.artists[0].artist.id, a.id);
+}
+
+#[test]
 fn adding_to_a_playlist_skips_what_it_has() {
     let lib = lib();
     let a = artist(&lib, "A");

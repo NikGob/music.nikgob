@@ -748,7 +748,7 @@ impl Library {
     }
 
     pub fn get_wishlist_item(&self, id: WishlistId) -> Result<Option<WishlistItem>> {
-        self.read(|c| {
+        self.read_one(|c| {
             Ok(c.query_row(
                 &format!("SELECT {WISHLIST_COLS} FROM wishlist WHERE id = ?1"),
                 [id.to_string()],
@@ -808,7 +808,7 @@ impl Library {
     pub fn upgrades_due(&self, now: nikgob_core::model::UnixMs, limit: u32) -> Result<Vec<WishlistItem>> {
         self.wishlist_where(
             "origin = 'upgrade' AND status IN ('new', 'no_torrent') AND (next_try_at IS NULL OR next_try_at <= ?1)
-              ORDER BY coalesce(next_try_at, 0), created_at, id LIMIT ?2",
+              ORDER BY CASE WHEN status = 'new' THEN 0 ELSE 1 END, attempts, coalesce(next_try_at, 0), created_at, id LIMIT ?2",
             rusqlite::params![now, limit],
         )
     }
@@ -847,7 +847,7 @@ impl Library {
     /// stream. Our Opus of a genuine FLAC ranks as the FLAC: never one
     /// (see `nikgob_core::quality::can_get_better`).
     pub fn release_can_get_better(&self, release: ReleaseId) -> Result<bool> {
-        self.read(|c| {
+        self.read_one(|c| {
             let sql = format!(
                 "SELECT EXISTS(SELECT 1 FROM track t
                    JOIN source s ON s.track_id = t.id AND s.is_active = 1
@@ -858,6 +858,22 @@ impl Library {
                 nikgob_core::model::score::CD_LOSSLESS
             );
             Ok(c.prepare_cached(&sql)?.query_row([release.to_string()], |r| r.get::<_, bool>(0))?)
+        })
+    }
+
+    /// All albums matching [`Self::release_can_get_better`].
+    pub fn releases_can_get_better(&self) -> Result<HashSet<ReleaseId>> {
+        use nikgob_core::model::score;
+        self.read_one(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT DISTINCT t.release_id FROM track t
+                   JOIN source s ON s.track_id = t.id AND s.is_active = 1
+                  WHERE t.release_id IS NOT NULL AND t.deleted_at IS NULL AND s.kind = 'local_file'
+                    AND s.trashed_at IS NULL AND s.available = 1
+                    AND s.quality_score > ?1 AND s.quality_score < ?2"
+            )?;
+            let rows = stmt.query_map(params![score::SAVED_STREAM, score::CD_LOSSLESS], |r| get_id(r, 0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -992,14 +1008,11 @@ impl Library {
 
             let mut artists: HashMap<ArtistId, String> = HashMap::with_capacity(artist_ids.len());
             if !artist_ids.is_empty() {
-                let mut stmt = c.prepare_cached("SELECT name FROM artist WHERE id = ?1")?;
-                for a in artist_ids {
-                    if let Some(name) = stmt
-                        .query_row([a.to_string()], |r| r.get::<_, String>(0))
-                        .optional()?
-                    {
-                        artists.insert(a, name);
-                    }
+                let list = serde_json::to_string(&artist_ids.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+                let mut stmt = c.prepare_cached("SELECT id, name FROM artist WHERE id IN (SELECT value FROM json_each(?1))")?;
+                let mut rows = stmt.query([list])?;
+                while let Some(r) = rows.next()? {
+                    artists.insert(get_id(r, 0)?, r.get(1)?);
                 }
             }
 
@@ -1593,6 +1606,30 @@ mod tests {
         // A finished one does not.
         wish(&lib, None, Some(release), WishlistScope::Album, WishlistStatus::Done);
         assert_eq!(ids(lib.upgrade_candidates(score::CD_LOSSLESS, 10).unwrap()), [tracks[1]]);
+    }
+
+    #[test]
+    fn upgrades_due_orders_new_before_retries_and_fewer_attempts_first() {
+        let lib = lib();
+        let mut stale = WishlistItem::new(WishlistStatus::NoTorrent, 10);
+        stale.origin = WishlistOrigin::Upgrade;
+        stale.attempts = 8;
+        stale.next_try_at = Some(100);
+        lib.put_wishlist_item(&stale).unwrap();
+
+        let mut fresher = WishlistItem::new(WishlistStatus::NoTorrent, 20);
+        fresher.origin = WishlistOrigin::Upgrade;
+        fresher.attempts = 1;
+        fresher.next_try_at = Some(200);
+        lib.put_wishlist_item(&fresher).unwrap();
+
+        let mut brand_new = WishlistItem::new(WishlistStatus::New, 30);
+        brand_new.origin = WishlistOrigin::Upgrade;
+        brand_new.attempts = 0;
+        lib.put_wishlist_item(&brand_new).unwrap();
+
+        let order: Vec<_> = lib.upgrades_due(500, 10).unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(order, vec![brand_new.id, fresher.id, stale.id]);
     }
 
     #[test]

@@ -656,7 +656,11 @@ impl Worker {
             Command::UndoFakeToMp3(pairs) => self.undo_fake_to_mp3(pairs),
             Command::RecordingApart(track) => self.recording_apart(track),
             Command::RestoreConvertedFlac => self.restore_converted_flac(),
-            Command::LoadLibrary => self.load_library(),
+            Command::LoadLibrary => {
+                self.storage_changed();
+                self.quality.kick();
+                self.load_library();
+            }
             Command::DownloadsShown(shown) => self.torrents.shown = shown,
             Command::LoadTracks {
                 offset,
@@ -873,7 +877,10 @@ impl Worker {
             Command::ReplicaRechecked { card, ok, failed } => self.replica_rechecked(card, ok, failed),
             Command::ReplicaUndoTrash { ids } => self.replica_undo(ids),
             Command::ReplicaCopiesChanged => self.replica_soon(),
-            Command::ReplicaFileKept => self.storage_changed(),
+            Command::ReplicaFileKept => {
+                self.storage_changed();
+                self.quality.kick();
+            }
             Command::PurgeLossless { masters, convert_tracks } => self.purge_lossless(masters, convert_tracks),
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }

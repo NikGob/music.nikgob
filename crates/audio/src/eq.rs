@@ -177,8 +177,12 @@ pub fn eq_response_db(gains: &[f32; EQ_BANDS], freq: f32) -> f32 {
 #[must_use]
 pub fn eq_preamp_db(gains: &[f32; EQ_BANDS]) -> f32 {
     let layout = Layout::new(NOMINAL_RATE);
-    let fitted = eq_filter_gains(gains);
-    let at = |freq: f32| layout.response_db(NOMINAL_RATE, &fitted, freq);
+    let fitted = layout.fit(gains);
+    if fitted.iter().all(|&g| g == 0.0) {
+        return -0.0;
+    }
+    let coefs = layout.coefs(&fitted.map(f64::from));
+    let at = |freq: f32| Layout::db_on(&coefs, &point(NOMINAL_RATE, f64::from(freq))) as f32;
     // The centres, and twelve points an octave from 16 Hz to 22 kHz: the
     // curve is far smoother than that.
     let mut peak = EQ_FREQS.iter().fold(0.0f32, |peak, freq| peak.max(at(*freq)));
@@ -533,6 +537,25 @@ mod tests {
         heard.extend(run(&mut eq, &sh, 100.0, 0.5, n * 3, n));
         let step = largest_step(&heard);
         assert!(step < 0.012, "a click: {step}");
+    }
+
+    #[test]
+    fn preamp_matches_per_frequency_response_exactly() {
+        for gains in [[0.0; EQ_BANDS], only(2, 8.0), alternating(6.0)] {
+            let layout = Layout::new(NOMINAL_RATE);
+            let fitted = eq_filter_gains(&gains);
+            let at = |freq| layout.response_db(NOMINAL_RATE, &fitted, freq);
+            let mut peak = EQ_FREQS.iter().fold(0.0f32, |p, &f| p.max(at(f)));
+            let mut freq = 16.0f32;
+            for _ in 0..150 {
+                if freq >= 22_000.0 {
+                    break;
+                }
+                peak = peak.max(at(freq));
+                freq *= 2f32.powf(1.0 / 12.0);
+            }
+            assert_eq!(eq_preamp_db(&gains).to_bits(), (-peak).to_bits());
+        }
     }
 
     #[test]

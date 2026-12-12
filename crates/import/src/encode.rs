@@ -405,8 +405,15 @@ pub(crate) mod testwav {
             .into_verified()
             .expect("flac config");
         let source = flacenc::source::MemSource::from_samples(&pcm, channels, 16, rate as usize);
-        let stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
+        let mut stream = flacenc::encode_with_fixed_block_size(&config, source, config.block_size)
             .expect("flac encode");
+        // flacenc shrinks min_block_size to the trailing partial block even
+        // though frames use fixed-blocksize numbering; keep STREAMINFO equal
+        // per RFC 9639 so strict demuxers (Symphonia) accept the fixture.
+        stream
+            .stream_info_mut()
+            .set_block_sizes(config.block_size, config.block_size)
+            .expect("flac block sizes");
         let mut sink = flacenc::bitsink::ByteSink::new();
         stream.write(&mut sink).expect("flac write");
         std::fs::write(path, sink.as_slice()).unwrap();

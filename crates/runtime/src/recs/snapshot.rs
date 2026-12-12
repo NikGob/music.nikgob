@@ -309,15 +309,16 @@ pub(super) fn read_parts(
     // The analysed previews of the new music found and the model's vectors
     // of them (their tracks are not the catalog's: the snapshot's index
     // drops them below).
+    // Take the snapshot once. Remote lookups below can block on SQLite.
+    let mut index = index.read().clone();
     let (new_vectors, new_embeddings) = {
-        let shared = index.read();
         let mut vectors: HashMap<String, nikgob_recs::Vector> = HashMap::new();
         let mut embeddings: HashMap<String, nikgob_recs::Compact> = HashMap::new();
         for t in &extra.new {
             let Some(id) = lib.track_by_remote(&t.id).ok().flatten() else { continue };
-            let Some(v) = shared.get(id) else { continue };
+            let Some(v) = index.get(id) else { continue };
             let key = stream_song_key(t);
-            if let Some(c) = shared.embedding(id) {
+            if let Some(c) = index.embedding(id) {
                 embeddings.insert(key.clone(), c);
             }
             vectors.insert(key, *v);
@@ -326,7 +327,6 @@ pub(super) fn read_parts(
     };
     // Vectors of tracks that are gone (or left the library) stay in the
     // shared index until a restart; not in the snapshot.
-    let mut index = index.read().clone();
     let index_len = index.len();
     let stale: Vec<TrackId> = index.iter().map(|(id, _)| id).filter(|id| catalog.position(*id).is_none()).collect();
     for id in stale {

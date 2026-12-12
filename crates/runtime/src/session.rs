@@ -2,14 +2,12 @@
 //! with the place in the current track. It comes back paused; play picks
 //! up where the last run left off.
 //!
-//! Written every few seconds, so a crash or a PC switched off at the wall
-//! loses at most those seconds: the new file reaches the disk before it
-//! replaces the old one, and the one before stays as `session.json.bak`
-//! for a file a power cut still broke.
+//! Structural edits are synced promptly. During playback the position is
+//! checkpointed every 30 seconds, leaving the last durable backup in place.
 
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nikgob_view::Status;
 use serde::{Deserialize, Serialize};
@@ -57,14 +55,16 @@ impl Session {
 
     /// Puts `json` at `path` so that a crash at any moment leaves a whole
     /// file there or at its backup.
-    fn write(path: &Path, json: &str) -> std::io::Result<()> {
+    fn write(path: &Path, json: &str, durable: bool) -> std::io::Result<()> {
         use std::io::Write;
         let tmp = path.with_extension("json.tmp");
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(json.as_bytes())?;
-        f.sync_all()?;
+        if durable {
+            f.sync_all()?;
+        }
         drop(f);
-        if path.exists() {
+        if durable && path.exists() {
             std::fs::rename(path, backup(path))?;
         }
         std::fs::rename(&tmp, path)
@@ -75,8 +75,43 @@ fn backup(path: &Path) -> std::path::PathBuf {
     path.with_extension("json.bak")
 }
 
-/// Writes `session.json` on a thread of its own, so the disk (a sync every
-/// few seconds) never holds the player's thread. One session waits at most:
+const CHECKPOINT: Duration = Duration::from_secs(30);
+
+#[derive(PartialEq)]
+struct Structure {
+    revision: u64,
+    current: Option<crate::queue::Entry>,
+    shuffle: bool,
+    repeat: nikgob_view::Repeat,
+    volume: u32,
+    muted: bool,
+    paused: bool,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Schedule {
+    saved: Option<Structure>,
+    dirty: bool,
+    last: Option<Instant>,
+}
+
+impl Schedule {
+    /// None skips snapshot construction entirely. A durable edit also
+    /// starts a fresh checkpoint interval.
+    fn due(&mut self, now: Instant, state: Structure, playing: bool, shutdown: bool) -> Option<bool> {
+        let durable = shutdown || self.dirty || self.saved.as_ref() != Some(&state);
+        if !durable && (!playing || self.last.is_some_and(|at| now.duration_since(at) < CHECKPOINT)) {
+            return None;
+        }
+        self.saved = Some(state);
+        self.dirty = false;
+        self.last = Some(now);
+        Some(durable)
+    }
+}
+
+/// Writes `session.json` on a thread of its own. One session waits at most:
 /// a newer one replaces it, so a stalled disk never piles snapshots up.
 /// [`Self::flush`] (and the drop) waits until the last one is written and
 /// tries it once more on the caller's thread if that write failed.
@@ -84,6 +119,8 @@ fn backup(path: &Path) -> std::path::PathBuf {
 pub(crate) struct Saver {
     /// The last session handed over, and where.
     last: Option<(std::path::PathBuf, Arc<Session>)>,
+    schedule: Schedule,
+    last_durable: bool,
     shared: Arc<SaverShared>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -97,7 +134,7 @@ struct SaverShared {
 #[derive(Default)]
 struct Slot {
     /// The one session waiting to be written.
-    next: Option<(std::path::PathBuf, Arc<Session>)>,
+    next: Option<(std::path::PathBuf, Arc<Session>, bool)>,
     stop: bool,
     /// The last write failed.
     failed: bool,
@@ -110,10 +147,10 @@ impl SaverShared {
 }
 
 /// Serializes and writes `session`; whether it is on disk.
-fn write_session(path: &Path, session: &Session) -> bool {
+fn write_session(path: &Path, session: &Session, durable: bool) -> bool {
     let written = serde_json::to_string_pretty(session)
         .map_err(std::io::Error::other)
-        .and_then(|json| Session::write(path, &json));
+        .and_then(|json| Session::write(path, &json, durable));
     match written {
         Ok(()) => true,
         Err(e) => {
@@ -124,13 +161,19 @@ fn write_session(path: &Path, session: &Session) -> bool {
 }
 
 impl Saver {
+    pub(crate) fn mark_dirty(&mut self) {
+        self.schedule.dirty = true;
+    }
+
     /// Hands `session` over to be written at `path`, unless it is what was
     /// handed over last and written.
-    pub(crate) fn save(&mut self, path: &Path, session: Session) {
+    pub(crate) fn save(&mut self, path: &Path, session: Session, durable: bool) {
         let failed = std::mem::take(&mut self.shared.lock().failed);
-        if !failed && self.last.as_ref().is_some_and(|(p, s)| p == path && **s == session) {
+        let durable = durable || failed;
+        if !failed && (!durable || self.last_durable) && self.last.as_ref().is_some_and(|(p, s)| p == path && **s == session) {
             return;
         }
+        self.last_durable = durable;
         let session = Arc::new(session);
         self.last = Some((path.to_owned(), Arc::clone(&session)));
         if self.thread.is_none() {
@@ -140,12 +183,15 @@ impl Saver {
                 Err(e) => {
                     // No thread: written here, as before.
                     log::warn!("no session writer thread: {e}");
-                    self.shared.lock().failed = !write_session(path, &session);
+                    self.shared.lock().failed = !write_session(path, &session, durable);
                     return;
                 }
             }
         }
-        self.shared.lock().next = Some((path.to_owned(), session));
+        let mut slot = self.shared.lock();
+        // Replacing an unstarted durable save must preserve its sync.
+        let sync = durable || slot.next.as_ref().is_some_and(|n| n.2);
+        slot.next = Some((path.to_owned(), session, sync));
         self.shared.changed.notify_all();
     }
 
@@ -160,7 +206,7 @@ impl Saver {
         }
         let failed = std::mem::take(&mut self.shared.lock().failed);
         if failed && let Some((path, session)) = &self.last {
-            self.shared.lock().failed = !write_session(path, session);
+            self.shared.lock().failed = !write_session(path, session, true);
         }
         self.shared.lock().stop = false;
     }
@@ -170,11 +216,12 @@ impl Saver {
 /// with nothing left.
 fn writer(shared: &SaverShared) {
     loop {
-        let (path, session) = {
+        let (path, session, durable) = {
             let mut slot = shared.lock();
             loop {
                 if let Some(next) = slot.next.take() {
-                    break next;
+                    let (path, session, durable) = next;
+                    break (path, session, durable || slot.failed);
                 }
                 if slot.stop {
                     return;
@@ -182,7 +229,7 @@ fn writer(shared: &SaverShared) {
                 slot = shared.changed.wait(slot).unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         };
-        let ok = write_session(&path, &session);
+        let ok = write_session(&path, &session, durable);
         let mut slot = shared.lock();
         slot.failed = !ok;
         shared.changed.notify_all();
@@ -239,8 +286,24 @@ impl Worker {
     }
 
     /// Writes `session.json` when something in it changed.
-    pub(crate) fn save_session(&mut self) {
-        let Some(path) = self.session_path.clone() else { return };
+    pub(crate) fn save_session(&mut self, shutdown: bool) {
+        if self.session_path.is_none() {
+            return;
+        }
+        let state = Structure {
+            revision: self.queue.revision(),
+            current: self.queue.current(),
+            shuffle: self.queue.shuffle,
+            repeat: self.queue.repeat,
+            volume: self.volume.to_bits(),
+            muted: self.muted,
+            paused: self.status == Status::Paused,
+            stopped: self.status == Status::Stopped,
+        };
+        let playing = self.status == Status::Playing;
+        let Some(durable) = self.session_saved.schedule.due(Instant::now(), state, playing, shutdown) else {
+            return;
+        };
         let radio = self.radio_save();
         let plus = self.plus_save();
         let autoplay_at = self.autoplay_save();
@@ -256,7 +319,9 @@ impl Worker {
             position_ms: if self.queue.current().is_some() { self.position_now().as_millis() as u64 } else { 0 },
         };
         // Serialized and written on the saver's thread.
-        self.session_saved.save(&path, session);
+        if let Some(path) = &self.session_path {
+            self.session_saved.save(path, session, durable);
+        }
     }
 }
 
@@ -264,8 +329,47 @@ impl Worker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_playback_checkpoints_can_skip_sync() {
+        let mut schedule = Schedule::default();
+        let now = Instant::now();
+        let state = |revision, paused| Structure {
+            revision, paused, current: None, shuffle: false, repeat: nikgob_view::Repeat::Off,
+            volume: 0, muted: false, stopped: false,
+        };
+        assert_eq!(schedule.due(now, state(0, false), true, false), Some(true));
+        for second in 1..30 {
+            assert_eq!(schedule.due(now + Duration::from_secs(second), state(0, false), true, false), None);
+        }
+        let at = now + CHECKPOINT;
+        assert_eq!(schedule.due(at, state(0, false), true, false), Some(false));
+        assert_eq!(schedule.due(at, state(0, true), false, false), Some(true));
+        assert_eq!(schedule.due(at + CHECKPOINT, state(0, true), false, false), None);
+        assert_eq!(schedule.due(at + CHECKPOINT, state(1, true), false, false), Some(true));
+        schedule.dirty = true;
+        assert_eq!(schedule.due(at + CHECKPOINT, state(1, true), false, false), Some(true));
+        assert_eq!(schedule.due(at + CHECKPOINT, state(1, true), false, true), Some(true));
+    }
+
     fn session(volume: f32) -> Session {
         Session { volume: Some(volume), ..Session::default() }
+    }
+
+    #[test]
+    fn a_checkpoint_keeps_the_backup_and_a_pause_promotes_it_to_a_durable_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let mut saver = Saver::default();
+        saver.save(&path, session(0.5), true);
+        saver.flush();
+        let advanced = || Session { position_ms: 30_000, ..session(0.5) };
+        saver.save(&path, advanced(), false);
+        saver.flush();
+        assert_eq!(Session::load(&path), advanced());
+        assert!(!backup(&path).exists());
+        saver.save(&path, advanced(), true);
+        saver.flush();
+        assert_eq!(Session::load(&backup(&path)), advanced());
     }
 
     #[test]
@@ -274,7 +378,7 @@ mod tests {
         let path = dir.path().join("session.json");
         assert_eq!(Session::load(&path), Session::default());
         for v in [0.25, 0.5] {
-            Session::write(&path, &serde_json::to_string(&session(v)).unwrap()).unwrap();
+            Session::write(&path, &serde_json::to_string(&session(v)).unwrap(), true).unwrap();
         }
         assert_eq!(Session::load(&path), session(0.5));
         assert_eq!(Session::load(&backup(&path)), session(0.25));
@@ -293,17 +397,17 @@ mod tests {
         let missing = dir.path().join("not-yet");
         let path = missing.join("session.json");
         let mut saver = Saver::default();
-        saver.save(&path, session(0.75));
+        saver.save(&path, session(0.75), true);
         saver.flush();
         assert!(!path.exists());
         std::fs::create_dir_all(&missing).unwrap();
         // Unchanged, but the last write failed: written again.
-        saver.save(&path, session(0.75));
+        saver.save(&path, session(0.75), true);
         saver.flush();
         assert_eq!(Session::load(&path), session(0.75));
         // The newest of several is what stays.
         for v in [0.1, 0.2, 0.3] {
-            saver.save(&path, session(v));
+            saver.save(&path, session(v), true);
         }
         drop(saver);
         assert_eq!(Session::load(&path), session(0.3));
@@ -317,7 +421,7 @@ mod tests {
         let missing = dir.path().join("later");
         let path = missing.join("session.json");
         let mut saver = Saver::default();
-        saver.save(&path, session(0.5));
+        saver.save(&path, session(0.5), true);
         let t = std::time::Instant::now();
         while !saver.shared.lock().failed {
             assert!(t.elapsed() < Duration::from_secs(10), "the write did not fail");

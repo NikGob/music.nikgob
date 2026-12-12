@@ -3,7 +3,9 @@
 //! both ways, the tunnel, and what it reports to the runtime.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -229,8 +231,9 @@ pub(crate) struct Shared {
     /// Each device's room for running tunnelled requests.
     streams: Mutex<HashMap<PublicKey, Arc<Semaphore>>>,
     library: Option<nikgob_library::Library>,
-    /// Cached revision hash of local sync change log, advertised in [`Presence::sync_rev`].
-    sync_rev: Mutex<Option<u64>>,
+    /// Local change-log revision used for the last advertised [`Presence::sync_rev`].
+    heads_at: AtomicU64,
+    refreshing_heads: tokio::sync::Mutex<()>,
     /// This device's pull of the library's files and the pauses asked here.
     replica: replica::ReplicaShared,
     /// What each device holds of the files the replica plan gives it, here
@@ -475,7 +478,8 @@ impl Shared {
             http_in: Mutex::new((0, Vec::new())),
             streams: Mutex::new(HashMap::new()),
             library: ctx.library,
-            sync_rev: Mutex::new(None),
+            heads_at: AtomicU64::new(u64::MAX),
+            refreshing_heads: tokio::sync::Mutex::new(()),
             replica,
             copies: Mutex::new(HashMap::new()),
         })
@@ -586,39 +590,39 @@ impl Shared {
         s.known.get(&id).is_some_and(|a| discovery::is_direct_lan(a.ip(), &s.subnets))
     }
 
-    /// Recomputes this device's compact sync revision off the async worker
-    /// thread and updates `Presence::sync_rev` if it changed.
+    fn heads_dirty(&self) -> bool {
+        self.library.as_ref().is_some_and(|lib| self.heads_at.load(Ordering::Acquire) != lib.change_log_rev())
+    }
+
+    /// The sync loop and the view can notice the same write concurrently.
+    /// Record the revision from before the snapshot, so a racing commit
+    /// leaves the heads dirty for the next refresh.
     pub(crate) async fn refresh_sync_rev(&self) -> bool {
-        let Some(lib) = self.library.clone() else {
+        if !self.heads_dirty() {
             return false;
-        };
+        }
+        let _guard = self.refreshing_heads.lock().await;
+        let Some(lib) = self.library.clone() else { return false };
+        let at = lib.change_log_rev();
+        if self.heads_at.load(Ordering::Acquire) == at {
+            return false;
+        }
         let rev = if lib.sync_blocked().is_some() {
             None
         } else {
-            tokio::task::spawn_blocking(move || lib.sync_heads().ok().map(|h| sync::heads_rev(&h)))
-                .await
-                .ok()
-                .flatten()
+            let Ok(Ok(heads)) = tokio::task::spawn_blocking(move || lib.sync_heads()).await else {
+                return false;
+            };
+            Some(sync::heads_rev(&heads))
         };
-        let changed = {
-            let mut g = self.sync_rev.lock();
-            if *g == rev {
-                false
-            } else {
-                *g = rev;
-                true
+        let changed = self.presence.send_if_modified(|cur| {
+            if cur.sync_rev == rev {
+                return false;
             }
-        };
-        if changed {
-            self.presence.send_if_modified(|cur| {
-                if cur.sync_rev != rev {
-                    cur.sync_rev = rev;
-                    true
-                } else {
-                    false
-                }
-            });
-        }
+            cur.sync_rev = rev;
+            true
+        });
+        self.heads_at.store(at, Ordering::Release);
         changed
     }
 
@@ -945,7 +949,7 @@ impl Shared {
     }
 
     fn announce(&self, node: &Node) {
-        let ips = discovery::lan_addrs();
+        let ips = node.said.lock().clone();
         self.announce_with(node, &ips);
     }
 
@@ -975,10 +979,11 @@ impl Shared {
 
     /// Follows the view: the switch, this device's name, the addresses the
     /// runtime keeps, this device's presence. Whether the mesh is wanted.
-    fn follow_view(&self) -> bool {
+    fn follow_view(&self, stamp: &mut ViewStamp) -> bool {
         let kind = self.state.lock().kind;
         let (enabled, name, known, sync_off, p) = {
             let st = self.rt.state();
+            *stamp = ViewStamp::of(&st);
             let set = clean_name(&st.mesh.name_setting);
             let name = if set.is_empty() { self.default_name.clone() } else { set };
             let known: Vec<(PublicKey, SocketAddr)> = st
@@ -997,7 +1002,6 @@ impl Shared {
         p.transfer = self.replica.transfer();
         p.copy = self.replica.copy();
         p.pause = self.replica.pause_list();
-        p.sync_rev = *self.sync_rev.lock();
         let (renamed, sync_off_changed, port, mesh_addrs) = {
             let mut s = self.state.lock();
             s.known = known.into_iter().collect();
@@ -1022,6 +1026,7 @@ impl Shared {
             self.notify();
         }
         if self.presence.send_if_modified(|cur| {
+            p.sync_rev = cur.sync_rev;
             if presence::differs(cur, &p) {
                 *cur = p;
                 true
@@ -1050,7 +1055,8 @@ impl Shared {
         // mDNS keeps quiet on the virtual adapters (VPNs, virtual machines'
         // and containers' switches).
         if let Some(d) = &mdns {
-            let quiet: Vec<mdns_sd::IfKind> = discovery::quiet_ifaces().into_iter().map(mdns_sd::IfKind::Name).collect();
+            let names = tokio::task::spawn_blocking(discovery::quiet_ifaces).await.unwrap_or_default();
+            let quiet: Vec<mdns_sd::IfKind> = names.into_iter().map(mdns_sd::IfKind::Name).collect();
             if !quiet.is_empty()
                 && let Err(e) = d.disable_interface(quiet)
             {
@@ -1065,7 +1071,7 @@ impl Shared {
         bound_ports.sort_unstable();
         bound_ports.dedup();
         crate::record_bound_ports(bound_ports);
-        let net = discovery::NetSnapshot::capture();
+        let net = network_snapshot().await;
         {
             let mut s = self.state.lock();
             s.running = true;
@@ -1231,7 +1237,7 @@ impl Shared {
 
     pub(crate) async fn command(self: &Arc<Self>, c: Command) {
         match c {
-            Command::MeshCreateInvite { scope } => self.create_invite(scope),
+            Command::MeshCreateInvite { scope } => self.create_invite(scope).await,
             Command::MeshCancelInvite => {
                 self.state.lock().invite = None;
                 self.notify();
@@ -1314,7 +1320,7 @@ impl Shared {
         }
     }
 
-    fn create_invite(&self, scope: MeshScope) {
+    async fn create_invite(&self, scope: MeshScope) {
         let node = self.node.lock().clone();
         let Some(node) = node else {
             self.set_pairing(MeshPairing::Failed(MeshPairingError::MeshOff));
@@ -1324,7 +1330,7 @@ impl Shared {
             self.set_pairing(MeshPairing::Failed(MeshPairingError::InviteNotMade));
             return;
         };
-        let net = discovery::NetSnapshot::capture();
+        let net = network_snapshot().await;
         let made;
         {
             let mut st = self.state.lock();
@@ -1494,7 +1500,7 @@ impl Shared {
     /// instance, a ticket handed over by `nikgobd pair`.
     async fn tick(self: &Arc<Self>) {
         let running = self.state.lock().running;
-        let net = if running { discovery::NetSnapshot::capture() } else { discovery::NetSnapshot::default() };
+        let net = if running { network_snapshot().await } else { discovery::NetSnapshot::default() };
         // The home network's addresses changed (another network, a new
         // lease): announced again.
         let node = self.node.lock().clone();
@@ -2237,6 +2243,65 @@ async fn sleep_opt(at: Option<tokio::time::Instant>) {
     }
 }
 
+async fn network_snapshot() -> discovery::NetSnapshot {
+    tokio::task::spawn_blocking(discovery::NetSnapshot::capture).await.unwrap_or_default()
+}
+
+/// Inputs to follow_view. Keep the playback clock separate so a seek is
+/// advertised promptly while ordinary position notifications stay local.
+#[derive(Default)]
+struct ViewStamp {
+    fields: u64,
+    clock: Option<(i64, i64, f32)>,
+}
+
+impl ViewStamp {
+    fn of(st: &nikgob_view::ViewState) -> Self {
+        let mut h = DefaultHasher::new();
+        let mesh = &st.mesh;
+        (st.network_offline, mesh.enabled, &mesh.name_setting, mesh.ring_holder).hash(&mut h);
+        for n in std::iter::once(&mesh.this).chain(&mesh.nodes) {
+            (&n.id, &n.addr, n.sync.off, n.scope, n.profile, n.profile_updated_ms,
+             n.pins.liked, &n.pins.playlists).hash(&mut h);
+        }
+        mesh.this.transfer.map(|t| (t.done, t.total, t.paused, t.speed)).hash(&mut h);
+        mesh.this.copy.map(|c| (c.done, c.goal)).hash(&mut h);
+        let storage = &st.downloads.storage;
+        (storage.known, storage.music(), storage.disks.first().map(|d| d.free)).hash(&mut h);
+        let p = &st.player;
+        let (track, clock) = if let Some(target) = &st.target {
+            target.node_id.hash(&mut h);
+            let parked = st.parked.as_ref();
+            parked.map(|z| z.position).hash(&mut h);
+            (parked.and_then(|z| z.current.as_ref()), None)
+        } else {
+            (std::mem::discriminant(&p.status), p.rate.to_bits(), p.duration).hash(&mut h);
+            let rate = if p.status == nikgob_view::Status::Playing { p.rate.max(0.0) } else { 0.0 };
+            let clock = (p.status != nikgob_view::Status::Stopped && p.current.is_some())
+                .then(|| (now_ms(), p.position_now().as_millis() as i64, rate));
+            (p.current.as_ref(), clock)
+        };
+        if let Some(t) = track {
+            (t.id, &t.title, &t.artist, t.duration).hash(&mut h);
+            for artist in &t.artists.0 {
+                artist.name.hash(&mut h);
+            }
+        }
+        Self { fields: h.finish(), clock }
+    }
+
+    fn differs(&self, next: &Self) -> bool {
+        self.fields != next.fields || match (self.clock, next.clock) {
+            (Some((at, pos, rate)), Some((now, current, _))) => {
+                let predicted = pos + ((now - at) as f64 * f64::from(rate)) as i64;
+                predicted.abs_diff(current) > presence::JUMP_MS as u64
+            }
+            (None, None) => false,
+            _ => true,
+        }
+    }
+}
+
 /// The mesh's loop: on while the view says so, the commands, the tick.
 pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut stop: oneshot::Receiver<()>) {
     let mut changes = sh.wake.subscribe();
@@ -2250,10 +2315,11 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
     let mut next_tick = tokio::time::Instant::now() + tick_wait;
     let mut last_rev_check: Option<tokio::time::Instant> = None;
     let mut rev_dirty_at: Option<tokio::time::Instant> = None;
+    let mut stamp = ViewStamp::default();
     let mut was_offline = sh.rt.state().network_offline;
     sh.notify();
     loop {
-        let want = sh.follow_view();
+        let want = sh.follow_view(&mut stamp);
         let now_offline = sh.rt.state().network_offline;
         let came_online = was_offline && !now_offline;
         was_offline = now_offline;
@@ -2262,7 +2328,7 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
             match sh.start_node().await {
                 Ok(()) => {
                     retry_at = None;
-                    let _ = sh.follow_view();
+                    let _ = sh.follow_view(&mut stamp);
                 }
                 Err(e) => {
                     log::warn!("mesh: cannot start: {e}");
@@ -2283,13 +2349,24 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
             tick_wait = TICK;
             next_tick = tokio::time::Instant::now() + tick_wait;
         }
+        let running = sh.node.lock().is_some();
         tokio::select! {
             _ = &mut stop => break,
-            r = changes.changed() => {
+            r = async {
+                loop {
+                    changes.changed().await?;
+                    if stamp.differs(&ViewStamp::of(&sh.rt.state()))
+                        || (running && rev_dirty_at.is_none() && sh.heads_dirty())
+                        || retry_at.is_some_and(|at| Instant::now() >= at)
+                    {
+                        return Ok::<(), tokio::sync::watch::error::RecvError>(());
+                    }
+                }
+            } => {
                 if r.is_err() {
                     break;
                 }
-                if sh.library.is_some() && sh.node.lock().is_some() {
+                if running && sh.heads_dirty() {
                     let now = tokio::time::Instant::now();
                     if last_rev_check.is_none_or(|t| now.saturating_duration_since(t) >= SYNC_REV_GAP) {
                         sh.refresh_sync_rev().await;
@@ -2302,7 +2379,7 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
             }
             _ = sleep_opt(rev_dirty_at) => {
                 rev_dirty_at = None;
-                if sh.library.is_some() && sh.node.lock().is_some() {
+                if running && sh.heads_dirty() {
                     sh.refresh_sync_rev().await;
                     last_rev_check = Some(tokio::time::Instant::now());
                 }

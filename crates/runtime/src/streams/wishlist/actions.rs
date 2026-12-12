@@ -132,6 +132,7 @@ impl Worker {
             self.set_item(id, |i| {
                 i.status = WishlistStatus::Dismissed;
                 i.next_try_at = None;
+                i.candidates_json = None;
             });
             dismissed.push(id);
         }
@@ -291,13 +292,23 @@ impl Worker {
                 self.streaming.wish.confirmed_fetch.insert(id);
                 self.wish_fetch(id, c);
             }
-            // A copy asked for by hand that the user keeps: turned down.
+            // A quality upgrade the user keeps: dismissed permanently.
             None if self.upgrade_kept(id) => {}
-            // A source turned the item away: it may give it later.
-            None if self.streaming.wish.turned.get(&id).is_some_and(|t| !t.is_empty()) => {
-                self.wish_later(id);
+            // Non-upgrade «Подтверди» rejected («Поискать позже»): remember all
+            // shown offers so the exact same choices are never re-offered later.
+            None => {
+                for offer in &offers {
+                    self.note_rejected_offer(&item, offer);
+                }
+                self.set_item(id, |i| {
+                    i.candidates_json = None;
+                });
+                if self.streaming.wish.turned.get(&id).is_some_and(|t| !t.is_empty()) {
+                    self.wish_later(id);
+                } else {
+                    self.no_torrent(id, false);
+                }
             }
-            None => self.no_torrent(id, false),
         }
         self.publish_wishlist();
     }

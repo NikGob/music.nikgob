@@ -558,8 +558,9 @@ fn restored(before: &Prefs, now: &Prefs) -> Prefs {
 /// a very narrow window).
 fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
     let s = Theme::get(ui.ctx()).scheme;
-    let width_key = egui::Id::new("settings-mode-w");
-    let toggle_w: f32 = ui.ctx().data(|d| d.get_temp(width_key)).unwrap_or(180.0);
+    let levels = i18n::settings();
+    let modes = [levels.level_simple, levels.level_deep];
+    let toggle_w = super::connected_width(ui, &modes);
     let w = ui.available_width();
     let h = Size::S.height();
     let (line, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
@@ -578,16 +579,7 @@ fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
         Rect::from_min_size(pos2(line.right() - toggle_w, line.center().y - h * 0.5), vec2(toggle_w, h))
     };
     let mut cui = ui.new_child(UiBuilder::new().max_rect(at).id_salt("settings-mode"));
-    let levels = i18n::settings();
-    let modes = [levels.level_simple, levels.level_deep];
-    let (pick, rects) = connected(&mut cui, egui::Id::new("set-mode"), &modes, usize::from(deep), &[]);
-    if let (Some(a), Some(b)) = (rects.first(), rects.last()) {
-        let measured = b.right() - a.left();
-        if (measured - toggle_w).abs() > 0.5 {
-            ui.ctx().data_mut(|d| d.insert_temp(width_key, measured));
-            ui.ctx().request_repaint();
-        }
-    }
+    let (pick, _) = connected(&mut cui, egui::Id::new("set-mode"), &modes, usize::from(deep), &[]);
     pick.map(|n| n == 1)
 }
 
@@ -596,12 +588,8 @@ fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
 fn tabs(ui: &mut Ui, tab: usize) -> Option<usize> {
     let labels = i18n::settings::tabs();
     if crate::is_phone(ui.ctx()) {
-        use egui::containers::scroll_area::{ScrollBarVisibility, ScrollSource};
         let mut picked = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("set-tabs-phone")
-            .scroll_source(ScrollSource::ALL)
-            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        crate::horizontal_scroll(ui, "set-tabs-phone")
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -610,6 +598,7 @@ fn tabs(ui: &mut Ui, tab: usize) -> Option<usize> {
                             picked = Some(i);
                         }
                     }
+                    ui.add_space(8.0);
                 });
             });
         return picked;

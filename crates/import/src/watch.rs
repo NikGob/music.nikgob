@@ -31,7 +31,7 @@ const GIVE_UP: Duration = Duration::from_secs(300);
 
 /// Stops watching when dropped.
 pub struct InboxWatcher {
-    _watcher: notify::RecommendedWatcher,
+    watcher: Option<notify::RecommendedWatcher>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -39,6 +39,8 @@ pub struct InboxWatcher {
 impl Drop for InboxWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        // Disconnect the event sender before joining an idle receiver.
+        drop(self.watcher.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -77,7 +79,7 @@ impl Importer {
             .spawn(move || watch_loop(importer, handle, rx, stop2))
             .map_err(|e| ImportError::Other(e.to_string()))?;
         Ok(InboxWatcher {
-            _watcher: watcher,
+            watcher: Some(watcher),
             stop,
             thread: Some(thread),
         })
@@ -142,7 +144,12 @@ fn watch_loop(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        match rx.recv_timeout(TICK) {
+        let event = if waiting.is_empty() {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(TICK)
+        };
+        match event {
             Ok(Ok(ev)) => {
                 if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any) {
                     for p in ev.paths {

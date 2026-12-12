@@ -2,7 +2,7 @@
 //! icon) and expanded (icon and label in a row), morphing between the two
 //! on a default spatial spring. A FAB / extended FAB sits on top.
 
-use egui::{Align2, Color32, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Id, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 
 use super::{anim, paint, paint::Radii};
 use crate::{
@@ -78,12 +78,8 @@ impl NavRail<'_> {
                     |rt| (rt.fab_fill, rt.fab_stroke, rt.fab_fg),
                 );
                 let w_c = 56.0;
-                let label_galley = ui.painter().layout_no_wrap(
-                    label.to_owned(),
-                    TypeRole::LabelLarge.font_id(),
-                    fab_fg,
-                );
-                let w_e = 16.0 + 24.0 + 8.0 + label_galley.size().x + 16.0;
+                let label_galley = (k > 0.0).then(|| rail_label(ui, label, TypeRole::LabelLarge));
+                let w_e = 16.0 + 24.0 + 8.0 + label_galley.as_ref().map_or(0.0, |g| g.size().x) + 16.0;
                 let w = w_c + (w_e - w_c) * k;
                 // Expanded, its left edge and icon line up with the indicators'.
                 let x = full.left() + 20.0 + (12.0 - 20.0) * k;
@@ -123,7 +119,7 @@ impl NavRail<'_> {
                         Rect::from_min_size(pos2(icon_x, rect.center().y - 12.0), vec2(24.0, 24.0)),
                     );
                 }
-                if paint_fab && k > 0.05 {
+                if paint_fab && k > 0.05 && let Some(label_galley) = label_galley {
                     let painter = ui.painter().with_clip_rect(rect);
                     painter.galley(
                         pos2(rect.left() + 48.0, rect.center().y - label_galley.size().y * 0.5),
@@ -146,11 +142,8 @@ impl NavRail<'_> {
                         pos2(full.left() + COLLAPSED_WIDTH * 0.5, row.top() + 16.0),
                         vec2(56.0, 32.0),
                     );
-                    let label_w = ui
-                        .painter()
-                        .layout_no_wrap(item.label.to_owned(), TypeRole::LabelLarge.font_id(), Color32::WHITE)
-                        .size()
-                        .x;
+                    let expanded = (k > 0.0).then(|| rail_label(ui, item.label, TypeRole::LabelLarge));
+                    let label_w = expanded.as_ref().map_or(0.0, |g| g.size().x);
                     let ind_e = Rect::from_min_size(
                         pos2(full.left() + 12.0, row.top()),
                         vec2(16.0 + 24.0 + 12.0 + label_w + 20.0, 56.0),
@@ -212,23 +205,13 @@ impl NavRail<'_> {
                     }
                     let label_color = if is_sel { sel_label } else { idle_content };
                     if k < 0.95 {
-                        ui.painter().text(
-                            pos2(ind_c.center().x, ind_c.bottom() + 4.0),
-                            Align2::CENTER_TOP,
-                            item.label,
-                            TypeRole::LabelMedium.font_id(),
-                            label_color.gamma_multiply(1.0 - k),
-                        );
+                        let g = rail_label(ui, item.label, TypeRole::LabelMedium);
+                        let at = pos2(ind_c.center().x - g.size().x * 0.5, ind_c.bottom() + 4.0);
+                        ui.painter().galley(at, g, label_color.gamma_multiply(1.0 - k));
                     }
-                    if k > 0.05 {
-                        let painter = ui.painter().with_clip_rect(ind_e);
-                        painter.text(
-                            pos2(ind_e.left() + 16.0 + 24.0 + 12.0, ind_e.center().y),
-                            Align2::LEFT_CENTER,
-                            item.label,
-                            TypeRole::LabelLarge.font_id(),
-                            content.gamma_multiply(k),
-                        );
+                    if k > 0.05 && let Some(g) = expanded {
+                        let at = pos2(ind_e.left() + 52.0, ind_e.center().y - g.size().y * 0.5);
+                        ui.painter().with_clip_rect(ind_e).galley(at, g, content.gamma_multiply(k));
                     }
                     if resp.clicked() {
                         clicked = Some(i);
@@ -255,6 +238,11 @@ impl NavRail<'_> {
     }
 }
 
+fn rail_label(ui: &Ui, text: &str, role: TypeRole) -> std::sync::Arc<egui::Galley> {
+    let job = egui::text::LayoutJob::simple_singleline(text.to_owned(), role.font_id(), Color32::PLACEHOLDER);
+    crate::typography::layout(ui.painter(), job)
+}
+
 fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
     Rect::from_min_max(a.min + (b.min - a.min) * t, a.max + (b.max - a.max) * t)
 }
@@ -265,15 +253,13 @@ pub fn badge(ui: &Ui, left_center: egui::Pos2, n: u32, s: &crate::ColorScheme) {
     let (bg, fg) = crate::glass::surface::palette(&theme)
         .map_or((s.error, s.on_error), |p| (p.accent_fill, p.on_accent_fill));
     let text = if n > 999 { "999+".to_owned() } else { n.to_string() };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text, TypeRole::LabelSmall.font_id(), fg);
+    let galley = rail_label(ui, &text, TypeRole::LabelSmall);
     let w = (galley.size().x + 8.0).max(16.0);
     let rect = Rect::from_min_size(pos2(left_center.x, left_center.y - 8.0), vec2(w, 16.0));
     paint::container(ui.painter(), rect, Radii::all(shape::FULL), bg, Stroke::NONE);
     ui.painter().galley(
         rect.center() - galley.size() * 0.5,
         galley,
-        Color32::PLACEHOLDER,
+        fg,
     );
 }

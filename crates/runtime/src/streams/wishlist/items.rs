@@ -1,4 +1,45 @@
 use super::*;
+use crate::streams::LikeTwins;
+
+impl LikeTwins {
+    fn read(lib: &nikgob_library::Library) -> Self {
+        let mut keys = Self::default();
+        for item in lib.list_wishlist().unwrap_or_default() {
+            if item.scope == WishlistScope::Track && !matches!(item.status, WishlistStatus::Done | WishlistStatus::Failed) {
+                keys.insert(&item);
+            }
+        }
+        keys
+    }
+
+    fn key(item: &WishlistItem) -> ((String, String), nikgob_metadata::text::Variant) {
+        let title = title_key(item.title.as_deref().unwrap_or_default());
+        let artist = artist_key(item.artist.as_deref().unwrap_or_default());
+        ((title.base, artist), title.variant)
+    }
+
+    fn insert(&mut self, item: &WishlistItem) {
+        if let Some(isrc) = &item.isrc {
+            self.isrc.insert(isrc.clone());
+        }
+        let (key, variant) = Self::key(item);
+        if !key.0.is_empty() {
+            let variants = self.songs.entry(key).or_default();
+            if !variants.contains(&variant) {
+                variants.push(variant);
+            }
+        }
+    }
+
+    fn contains(&self, item: &WishlistItem) -> bool {
+        if item.isrc.as_ref().is_some_and(|id| self.isrc.contains(id)) {
+            return true;
+        }
+        let (key, variant) = Self::key(item);
+        self.songs.get(&key).is_some_and(|variants| variants.contains(&variant))
+    }
+}
+
 
 /// A track is downloaded when its row has a local file that is not a
 /// temporary copy saved from a stream: such a copy does not count as
@@ -13,8 +54,19 @@ impl Worker {
         nikgob_library::now_ms()
     }
 
+    pub(crate) fn invalidate_like_twins(&mut self) {
+        self.streaming.like_twins = None;
+    }
+
     pub(super) fn put_item(&mut self, item: &WishlistItem) {
-        let _ = self.log_err(nikgob_core::i18n::LibOp::Wishlist.label_in(self.locale()), self.lib.put_wishlist_item(item));
+        if self.write_item(item) && item.scope == WishlistScope::Track {
+            // A separate command can edit an open wish between import slices.
+            self.invalidate_like_twins();
+        }
+    }
+
+    fn write_item(&mut self, item: &WishlistItem) -> bool {
+        self.log_err(nikgob_core::i18n::LibOp::Wishlist.label_in(self.locale()), self.lib.put_wishlist_item(item)).is_some()
     }
 
     pub(super) fn set_item(&mut self, id: WishlistId, f: impl FnOnce(&mut WishlistItem)) -> Option<WishlistItem> {
@@ -128,6 +180,10 @@ impl Worker {
     /// item when the prefs say so), unless one exists or was dismissed, or
     /// likes do not download («Ничего»). True when an item was made.
     pub(crate) fn wish_for_like(&mut self, track: TrackId, origin: WishlistOrigin) -> bool {
+        self.wish_for_like_in(track, origin, &mut None)
+    }
+
+    fn wish_for_like_in(&mut self, track: TrackId, origin: WishlistOrigin, keys: &mut Option<LikeTwins>) -> bool {
         if !self.state.read().prefs.like_downloads || !self.stream_only(track) {
             return false;
         }
@@ -161,14 +217,24 @@ impl Worker {
         } else {
             WishlistStatus::New
         };
-        if item.scope == WishlistScope::Track && self.open_twin(&item).is_some() {
+        if item.scope == WishlistScope::Track && keys.get_or_insert_with(|| LikeTwins::read(&self.lib)).contains(&item) {
             return false;
         }
         // An import brings hundreds at once: counted, not listed.
         if origin != WishlistOrigin::Import {
             log::info!("wishlist: {} ({:?}, {:?})", item.title.as_deref().unwrap_or("?"), item.scope, origin);
         }
-        self.put_item(&item);
+        if !self.write_item(&item) {
+            return false;
+        }
+        if item.scope == WishlistScope::Track {
+            if let Some(index) = keys {
+                index.insert(&item);
+            }
+            if let Some(pending) = &mut self.streaming.like_twins {
+                pending.insert(&item);
+            }
+        }
         true
     }
 
@@ -178,8 +244,9 @@ impl Worker {
     /// one turn held the loop for seconds).
     pub(crate) fn wish_for_likes(&mut self, tracks: &[TrackId], origin: WishlistOrigin) {
         if tracks.len() <= WISHES_AT_ONCE && self.wishes_later.is_empty() {
+            let mut keys = None;
             for &t in tracks {
-                self.wish_for_like(t, origin);
+                self.wish_for_like_in(t, origin, &mut keys);
             }
             return;
         }
@@ -194,9 +261,10 @@ impl Worker {
     /// wishlist is shown and searched once they are all in.
     pub(crate) fn wishes_later_step(&mut self) {
         let started = std::time::Instant::now();
+        let mut keys = self.streaming.like_twins.take();
         while started.elapsed() < WISHES_SLICE {
             let Some((track, origin)) = self.wishes_later.pop_front() else { break };
-            if self.wish_for_like(track, origin) {
+            if self.wish_for_like_in(track, origin, &mut keys) {
                 self.wishes_made += 1;
             }
         }
@@ -205,6 +273,7 @@ impl Worker {
             self.publish_wishlist();
             self.wish_tick();
         } else {
+            self.streaming.like_twins = keys;
             let _ = self.internal_tx.send(crate::import::Internal::WishesLater);
         }
     }
@@ -349,6 +418,7 @@ impl Worker {
         }
         self.streaming.wish.split_albums.insert(album_wish);
         let mut created = 0usize;
+        let mut twins = LikeTwins::read(&self.lib);
         for track in missing {
             let has_open = self
                 .lib
@@ -363,11 +433,11 @@ impl Worker {
             item.scope = WishlistScope::Track;
             item.origin = origin;
             item.status = WishlistStatus::New;
-            if self.open_twin(&item).is_some() {
-                continue;
+            if !twins.contains(&item) && self.write_item(&item) {
+                twins.insert(&item);
+                self.invalidate_like_twins();
+                created += 1;
             }
-            self.put_item(&item);
-            created += 1;
         }
         if created > 0 {
             log::info!("wishlist: album {album_wish} fell back to {created} track wishes");
@@ -541,6 +611,7 @@ impl Worker {
                     WishlistStatus::New | WishlistStatus::Waiting | WishlistStatus::NoTorrent | WishlistStatus::Confirm
                 )
             {
+                self.invalidate_like_twins();
                 let _ = self.lib.delete_wishlist_item(i.id);
                 let w = &mut self.streaming.wish;
                 w.cands.remove(&i.id);

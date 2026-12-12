@@ -18,6 +18,10 @@ use crate::{
     tokens::{Elevation, shape},
 };
 
+fn focus_rim(painter: &egui::Painter, rect: Rect, color: egui::Color32) {
+    painter.rect_stroke(rect, rect.height() * 0.5, Stroke::new(1.5, color), egui::StrokeKind::Inside);
+}
+
 pub const HEIGHT: f32 = 56.0;
 const RADIUS: f32 = 28.0;
 
@@ -261,12 +265,7 @@ impl SearchBar {
         // Liquid Glass: a subtle focus rim glow around the crystal capsule.
         if crate::glass::liquid(&ctx) && out.edit.has_focus() {
             let rim = s.primary.gamma_multiply(if theme.dark { 0.55 } else { 0.45 });
-            ui.painter().rect_stroke(
-                rect,
-                rect.height() * 0.5,
-                egui::Stroke::new(1.5, rim),
-                egui::StrokeKind::Middle,
-            );
+            focus_rim(ui.painter(), rect, rim);
         }
         SearchBarOutput {
             focused: out.edit.has_focus(),
@@ -547,5 +546,23 @@ impl Search {
             collapsed,
             bar_rect: bar,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liquid_focus_rim_stays_inside_the_bar() {
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(240.0, HEIGHT));
+        let mut out = Context::default().run_ui(egui::RawInput::default(), |ui| {
+            focus_rim(ui.painter(), rect, egui::Color32::WHITE);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Rect(r) if r.rect == rect && r.stroke_kind == egui::StrokeKind::Inside
+        )));
     }
 }

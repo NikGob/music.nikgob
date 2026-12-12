@@ -409,6 +409,7 @@ impl Worker {
         let Some(Tag::Guest { artist, .. }) = run.tags.get(&entry).cloned() else { return };
         log::info!("plus: a guest skipped, no more in this queue");
         run.stopped = true;
+        self.session_saved.mark_dirty();
         if !artist.is_empty() {
             self.recs.plus.away.1.insert(artist);
         }
@@ -426,6 +427,7 @@ impl Worker {
         }
         log::info!("plus: a guest cannot play, no more in this queue");
         run.stopped = true;
+        self.session_saved.mark_dirty();
         let gone = self.plus_unkept(false);
         self.plus_take_out(&gone, false);
         true
@@ -439,6 +441,7 @@ impl Worker {
         for e in order.iter().filter(|e| e.track == track) {
             if let Some(Tag::Guest { kept, .. }) = run.tags.get_mut(&e.id) {
                 *kept = true;
+                self.session_saved.mark_dirty();
             }
         }
     }
@@ -455,6 +458,7 @@ impl Worker {
     /// back); on, they begin with the track playing if the playlist plays.
     pub(crate) fn plus_switched(&mut self, playlist: PlaylistId, on: bool) {
         if self.plus_alive() && self.recs.plus.run.as_ref().is_some_and(|r| r.playlist == playlist) {
+            self.session_saved.mark_dirty();
             if on {
                 if let Some(run) = self.recs.plus.run.as_mut() {
                     run.stopped = false;

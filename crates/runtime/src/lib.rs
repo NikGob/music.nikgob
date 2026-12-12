@@ -323,6 +323,7 @@ struct Worker {
     /// True when a remote next track's gapless handover is deferred until the
     /// playing track is active and past the start window (or near its end).
     deferred_next: bool,
+    playing_duration: Option<Duration>,
     candidates: Vec<nikgob_core::indexer::Candidate>,
     torrents: torrents::Torrents,
     /// Accounts, stream search and pages, likes sync, wishlist, sharing.
@@ -566,9 +567,10 @@ impl Worker {
         let sources_mtime = config.settings_path.as_ref().and_then(|p| {
             std::fs::metadata(nikgob_sources::config::beside(p)).and_then(|m| m.modified()).ok()
         });
-        let res = Resolver::new(config.library.clone(), config.library_dir);
-        let home_build = home_build::HomeBuild::start(&res, config.prefs_path.as_deref());
         let (later_tx, later_rx) = crossbeam_channel::unbounded();
+        let mut res = Resolver::new(config.library.clone(), config.library_dir);
+        res.notify_collages(later_tx.clone());
+        let home_build = home_build::HomeBuild::start(&res, config.prefs_path.as_deref());
         let library_search = library_search::LibrarySearch::start(&res, later_tx.clone());
         let library_load = library_load::LibraryLoad::start(&res, later_tx.clone());
         Self {
@@ -640,6 +642,7 @@ impl Worker {
             sources_reloading: false,
             metadata_http: None,
             deferred_next: false,
+            playing_duration: None,
             candidates: Vec::new(),
             torrents: torrents::Torrents::new(torrent_state, torrent_offline),
             import,
@@ -759,7 +762,12 @@ impl Worker {
                 Some(at) => crossbeam_channel::at(at),
                 None => crossbeam_channel::never(),
             };
+            let mesh_reload = self.mesh.reload_at.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
             select! {
+                recv(mesh_reload) -> _ => {
+                    self.turn.begin(|| "mesh refresh".to_owned());
+                    self.mesh_reload();
+                },
                 recv(rx) -> m => match m {
                     Ok(Msg::Cmd(c)) => {
                         self.turn.begin(|| format!("command {}", head_of(&c)));
@@ -850,7 +858,6 @@ impl Worker {
                     self.expire_toasts();
                     self.maybe_export(false);
                     self.turn.lap("export");
-                    self.save_session();
                     self.save_prefs_due();
                     self.keep_home_due();
                     self.turn.lap("session");
@@ -868,6 +875,7 @@ impl Worker {
                     self.scrobble_retry_due();
                 }
             }
+            self.save_session(false);
             std::mem::take(&mut self.turn).end();
             self.analysis.set_playing(matches!(self.status, Status::Playing | Status::Buffering));
             self.quality.set_playing(matches!(self.status, Status::Playing | Status::Buffering));
@@ -875,7 +883,7 @@ impl Worker {
             self.align_playing(matches!(self.status, Status::Playing | Status::Buffering));
         }
         self.event_writer.flush();
-        self.save_session();
+        self.save_session(true);
         self.flush_prefs_now();
         self.api_flush();
         self.mesh_flush();

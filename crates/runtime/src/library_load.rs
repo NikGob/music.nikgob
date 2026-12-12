@@ -14,8 +14,7 @@
 //!   while a load is on its way asks for a new one
 //!   ([`Worker::library_load_pending`]) instead of patching rows the answer
 //!   would put back.
-//! * **Photos.** An artist photo saved while the cards were made is filled
-//!   in when the answer is shown.
+//! * Artist photos and fallback images are resolved with the cards on the loading thread.
 //!
 //! [`Command::LoadLibrary`]: nikgob_view::Command::LoadLibrary
 
@@ -63,6 +62,8 @@ pub(crate) struct Loaded {
 pub(crate) struct LibraryLoad {
     /// `None`: no thread (it did not start or it stopped): read on the loop.
     jobs: Option<Sender<Job>>,
+    /// Collages completed while a load was building its cards.
+    rendered: std::collections::HashMap<nikgob_core::model::PlaylistId, crate::playlist_cover::Rendered>,
     /// The newest load asked.
     seq: u64,
     /// The newest load shown.
@@ -88,7 +89,7 @@ impl LibraryLoad {
                 None
             }
         };
-        Self { jobs, seq: 0, shown: 0, tracks_asked: 0, downloaded_seq: 0 }
+        Self { jobs, rendered: Default::default(), seq: 0, shown: 0, tracks_asked: 0, downloaded_seq: 0 }
     }
 
     #[cfg(test)]
@@ -139,14 +140,8 @@ pub(crate) fn shelf(
     let strings = activity_in(loc);
     let mut playlists = kept(errors, strings.lib_playlists, lib.list_playlists());
     if only_local {
-        playlists.retain(|p| match p.id {
-            None => true,
-            Some(id) => lib
-                .playlist_entries(id, 0, u32::MAX)
-                .unwrap_or_default()
-                .iter()
-                .any(|e| e.track.has_local),
-        });
+        let local = kept(errors, strings.lib_playlists, lib.playlist_ids_with_local());
+        playlists.retain(|p| p.id.is_none_or(|id| local.contains(&id)));
     }
     let albums = kept(errors, strings.lib_albums, lib.liked_releases(0, 10_000));
     let pinned = playlists.iter().take_while(|p| p.id.is_none()).count();
@@ -266,7 +261,6 @@ impl Worker {
     /// told at once, the pages are read off the loop and shown together
     /// ([`Self::library_loaded`]).
     pub(crate) fn load_library(&mut self) {
-        self.storage_changed();
         self.home_input_changed();
         self.stream_analysis_changed();
         self.recs_library_changed();
@@ -299,6 +293,26 @@ impl Worker {
         self.library_loaded(loaded);
     }
 
+    pub(crate) fn collage_ready(&mut self, done: crate::playlist_cover::Rendered) {
+        if self.library_load_pending() {
+            self.library_load.rendered.insert(done.id, done.clone());
+        }
+        self.publish(|s| {
+            s.cover_files += 1;
+            for card in s.library.playlists.iter_mut().chain(&mut s.search.playlists) {
+                done.apply(card);
+            }
+            if let Some(detail) = &mut s.playlist {
+                done.apply(&mut detail.card);
+            }
+            for shortcut in &mut s.home.shortcuts {
+                if let v::Shortcut::Playlist(card, _) = shortcut {
+                    done.apply(card);
+                }
+            }
+        });
+    }
+
     /// A load is on its way: an edit of the library asks for a new one
     /// rather than patching rows its answer would put back.
     pub(crate) fn library_load_pending(&self) -> bool {
@@ -319,10 +333,14 @@ impl Worker {
         }
         // Rows of «Треки» asked since this load was: they are newer.
         let tracks_fresh = l.tracks_asked == self.library_load.tracks_asked;
-        let Loaded { releases, playlists, liked_albums, mut artists, recent, often, count, tracks, track_sort, .. } = l;
-        // A photo saved while the cards were made.
-        for a in artists.iter_mut().filter(|a| a.image.is_none()) {
-            a.image = self.res.photo(a.id);
+        let Loaded { releases, mut playlists, liked_albums, artists, recent, often, count, tracks, track_sort, .. } = l;
+        if !self.library_load.rendered.is_empty() {
+            for card in &mut playlists {
+                if let Some(done) = self.library_load.rendered.get(&card.id) {
+                    done.apply(card);
+                }
+            }
+            self.library_load.rendered.clear();
         }
         let mut old_releases = Vec::new();
         let mut old_playlists = Vec::new();

@@ -525,65 +525,65 @@ fn release_body(ui: &mut Ui, r: &ReleaseDetail, state: &ViewState, pages: &mut P
     if resp[2 + off].clicked() {
         out.push(Command::Like(LikeTarget::Release(id), !r.liked));
     }
-    // «В плейлист…»: the songs the page shows.
-    let ids: Vec<_> = shown.iter().map(|&i| r.tracks[i].id).collect();
     let more = &resp[3 + off];
-    // The same actions as the album's right-click menu
-    // ([`widgets::release_rows`]), less the buttons left of it; and
-    // what the album opens on, and an album added whole back to the
-    // user's songs.
-    let mut rows = widgets::release_rows(c, true);
-    // «Слушать» of «Весь альбом» already plays it whole.
-    if whole {
-        rows.retain(|x| !matches!(x, widgets::Row::Item(widgets::ReleaseAct::PlayWhole, _)));
-    }
-    if r.added_whole {
-        let at = rows.iter().position(|x| matches!(x, widgets::Row::Item(widgets::ReleaseAct::Playlist, _))).map_or(rows.len(), |p| p + 1);
-        rows.insert(at, widgets::Row::Item(widgets::ReleaseAct::KeepMine, MenuItem::new(i18n::menus().keep_mine).icon(Icon::LibraryMusic)));
-    }
-    #[derive(Clone, Copy)]
-    enum MoreAct {
-        Release(widgets::ReleaseAct),
-        SaveYoutube,
-    }
-    let mut more_rows: Vec<widgets::Row<MoreAct>> = rows.into_iter().map(|r| r.map(&mut MoreAct::Release)).collect();
-    if can_save_yt {
-        let at = more_rows
-            .iter()
-            .position(|x| matches!(x, widgets::Row::Item(MoreAct::Release(widgets::ReleaseAct::Trash), _)))
-            .map(|p| if p > 0 && matches!(more_rows[p - 1], widgets::Row::Divider) { p - 1 } else { p })
-            .unwrap_or(more_rows.len());
-        let needs_div = at > 0
-            && matches!(
-                more_rows[at - 1],
-                widgets::Row::Item(MoreAct::Release(widgets::ReleaseAct::RefreshCover | widgets::ReleaseAct::Share), _)
-            );
-        if needs_div {
-            more_rows.insert(at, widgets::Row::Divider);
-            more_rows.insert(
-                at + 1,
-                widgets::Row::Item(MoreAct::SaveYoutube, MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download)),
-            );
-        } else {
-            more_rows.insert(
-                at,
-                widgets::Row::Item(MoreAct::SaveYoutube, MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download)),
-            );
+    if !crate::components::Menu::attach_idle(more, "rel-more") {
+        // The same actions as the album's right-click menu
+        // ([`widgets::release_rows`]), less the buttons left of it; and
+        // what the album opens on, and an album added whole back to the
+        // user's songs.
+        let mut rows = widgets::release_rows(c, true);
+        // «Слушать» of «Весь альбом» already plays it whole.
+        if whole {
+            rows.retain(|x| !matches!(x, widgets::Row::Item(widgets::ReleaseAct::PlayWhole, _)));
         }
-    }
-    let (menu, acts) = widgets::menu_of("rel-more", more_rows);
-    match menu.attach(more).and_then(|i| acts.get(i).copied()) {
-        Some(MoreAct::SaveYoutube) => out.push(Command::SaveReleaseFromYoutube(id)),
-        Some(MoreAct::Release(widgets::ReleaseAct::Playlist)) => {
-            pages.pending_add = Some(ids.clone());
-            pages.pending_add_anchor = Some(more.rect);
+        if r.added_whole {
+            let at = rows.iter().position(|x| matches!(x, widgets::Row::Item(widgets::ReleaseAct::Playlist, _))).map_or(rows.len(), |p| p + 1);
+            rows.insert(at, widgets::Row::Item(widgets::ReleaseAct::KeepMine, MenuItem::new(i18n::menus().keep_mine).icon(Icon::LibraryMusic)));
         }
-        Some(MoreAct::Release(a)) => {
-            if let Some(r) = widgets::release_apply(ui.ctx(), a, c, out) {
-                nav = Some(r);
+        #[derive(Clone, Copy)]
+        enum MoreAct {
+            Release(widgets::ReleaseAct),
+            SaveYoutube,
+        }
+        let mut more_rows: Vec<widgets::Row<MoreAct>> = rows.into_iter().map(|r| r.map(&mut MoreAct::Release)).collect();
+        if can_save_yt {
+            let at = more_rows
+                .iter()
+                .position(|x| matches!(x, widgets::Row::Item(MoreAct::Release(widgets::ReleaseAct::Trash), _)))
+                .map(|p| if p > 0 && matches!(more_rows[p - 1], widgets::Row::Divider) { p - 1 } else { p })
+                .unwrap_or(more_rows.len());
+            let needs_div = at > 0
+                && matches!(
+                    more_rows[at - 1],
+                    widgets::Row::Item(MoreAct::Release(widgets::ReleaseAct::RefreshCover | widgets::ReleaseAct::Share), _)
+                );
+            if needs_div {
+                more_rows.insert(at, widgets::Row::Divider);
+                more_rows.insert(
+                    at + 1,
+                    widgets::Row::Item(MoreAct::SaveYoutube, MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download)),
+                );
+            } else {
+                more_rows.insert(
+                    at,
+                    widgets::Row::Item(MoreAct::SaveYoutube, MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download)),
+                );
             }
         }
-        None => {}
+        let (menu, acts) = widgets::menu_of("rel-more", more_rows);
+        match menu.attach(more).and_then(|i| acts.get(i).copied()) {
+            Some(MoreAct::SaveYoutube) => out.push(Command::SaveReleaseFromYoutube(id)),
+            Some(MoreAct::Release(widgets::ReleaseAct::Playlist)) => {
+                pages.pending_add = Some(shown.iter().map(|&i| r.tracks[i].id).collect());
+                pages.pending_add_anchor = Some(more.rect);
+            }
+            Some(MoreAct::Release(a)) => {
+                if let Some(r) = widgets::release_apply(ui.ctx(), a, c, out) {
+                    nav = Some(r);
+                }
+            }
+            None => {}
+        }
     }
     ui.add_space(16.0);
     // «Мои треки · 2 │ Весь альбом · 9».

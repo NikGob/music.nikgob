@@ -40,6 +40,14 @@ mod tracklist;
 mod web_login;
 mod wishlist;
 
+/// Open track wishes shared by the slices of one import. A normalized
+/// title can have several distinct recording variants.
+#[derive(Default)]
+struct LikeTwins {
+    isrc: HashSet<String>,
+    songs: HashMap<(String, String), Vec<nikgob_metadata::text::Variant>>,
+}
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -355,6 +363,7 @@ pub(crate) struct Streams {
     /// «Найти песню…»: its searches, the undo of replacements.
     replace: replace::ReplaceState,
     pub(crate) wish: wishlist::WishState,
+    like_twins: Option<LikeTwins>,
     share_seq: u64,
     /// The «Ищу ссылку…» toast of the share that runs, replaced by its end.
     share_toast: Option<u64>,
@@ -420,6 +429,7 @@ impl Streams {
             prefer: prefer::PreferState::default(),
             replace: replace::ReplaceState::default(),
             wish: wishlist::WishState::default(),
+            like_twins: None,
             share_seq: 0,
             share_toast: None,
             open_link_toast: None,

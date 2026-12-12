@@ -3,15 +3,18 @@
 //! thumbnails never download full-size artwork over mobile data.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::load::{Bytes, BytesLoadResult, BytesLoader, BytesPoll, LoadError};
 
 /// Un-decoded bytes kept in memory at once.
-const BUDGET: usize = 48 << 20;
+const BUDGET: usize = 8 << 20;
+const DISK_LIMIT: u64 = 128 << 20;
+const REPAINT_BATCH: Duration = Duration::from_millis(36);
 /// Largest single cover accepted.
 const MAX_BYTES: usize = 4 << 20;
 /// Concurrent cover fetches (gentle on mobile radios).
@@ -51,6 +54,8 @@ struct Inner {
     state: Mutex<State>,
     http: reqwest::Client,
     cache_dir: Option<PathBuf>,
+    // Initialized once by the first blocking worker to scan the directory.
+    disk_size: OnceLock<Mutex<u64>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     offline: Arc<AtomicBool>,
     on_stored: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -104,18 +109,22 @@ impl WebImages {
                 return;
             }
         };
-        let cache_dir = std::fs::create_dir_all(&cache_dir).ok().map(|()| cache_dir);
         let inner = Arc::new(Inner {
             state: Mutex::default(),
             http,
-            cache_dir,
+            cache_dir: Some(cache_dir),
+            disk_size: OnceLock::new(),
             wake,
             offline,
             on_stored,
             repaint_asked: AtomicBool::new(false),
         });
         let me = Arc::clone(&inner);
-        ctx.on_begin_pass("mobile-web-images", Arc::new(move |_| me.repaint_asked.store(false, Ordering::Relaxed)));
+        rt.spawn_blocking(move || {
+            if let Some(dir) = &me.cache_dir {
+                me.disk_bytes(dir);
+            }
+        });
         nikgob_md3e::covers::set_web_sizer(ctx, sized_url);
         ctx.add_bytes_loader(Arc::new(Self { inner, rt: rt.handle().clone() }));
     }
@@ -126,10 +135,24 @@ impl Inner {
         self.offline.load(Ordering::Acquire)
     }
 
-    fn repaint(&self) {
-        if !self.repaint_asked.swap(true, Ordering::Relaxed) {
-            (self.wake)();
+    fn repaint(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        if !self.repaint_asked.swap(true, Ordering::AcqRel) {
+            let me = Arc::clone(self);
+            rt.spawn(async move {
+                tokio::time::sleep(REPAINT_BATCH).await;
+                me.repaint_asked.store(false, Ordering::Release);
+                (me.wake)();
+            });
         }
+    }
+
+    // A fast download may beat the startup worker. Serialize initialization
+    // and writes so cleanup never sees an in-progress temporary file.
+    fn disk_bytes(&self, dir: &Path) -> &Mutex<u64> {
+        self.disk_size.get_or_init(|| {
+            let _ = fs::create_dir_all(dir);
+            Mutex::new(trim_cache(dir, DISK_LIMIT, true))
+        })
     }
 
     fn cache_path(&self, uri: &str) -> Option<PathBuf> {
@@ -207,7 +230,7 @@ impl Inner {
                     let (me2, uri2) = (Arc::clone(&me), uri.clone());
                     rt_handle.spawn_blocking(move || me2.store(&uri2, &bytes, serial));
                 }
-                me.repaint();
+                me.repaint(&rt_handle);
                 me.pump(&rt_handle);
             });
         }
@@ -219,14 +242,29 @@ impl Inner {
     fn store(&self, uri: &str, bytes: &[u8], serial: u64) {
         let Some(path) = self.cache_path(uri) else { return };
         let tmp = path.with_extension(format!("{serial}.tmp"));
-        if std::fs::write(&tmp, bytes).is_ok() {
-            if std::fs::rename(&tmp, &path).is_ok() {
-                if let Some(cb) = &self.on_stored {
-                    cb();
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
+        let Some(dir) = path.parent() else { return };
+        let mut size = self.disk_bytes(dir).lock().unwrap_or_else(PoisonError::into_inner);
+        let old = fs::metadata(&path).map_or(0, |m| m.len());
+        if fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &path)).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        *size = size.saturating_sub(old) + bytes.len() as u64;
+        if *size > DISK_LIMIT {
+            *size = trim_cache(dir, DISK_LIMIT, false);
+        }
+        drop(size);
+        if let Some(cb) = &self.on_stored {
+            cb();
+        }
+    }
+
+    fn remove_cached(&self, uri: &str) {
+        let Some(path) = self.cache_path(uri) else { return };
+        let Some(dir) = path.parent() else { return };
+        let mut size = self.disk_bytes(dir).lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(meta) = fs::metadata(&path) && fs::remove_file(&path).is_ok() {
+            *size = size.saturating_sub(meta.len());
         }
     }
 
@@ -329,12 +367,12 @@ impl BytesLoader for WebImages {
             let uri_owned = uri.to_owned();
             let rt_handle = self.rt.clone();
             self.rt.spawn_blocking(move || {
-                let hit = me.cache_path(&uri_owned).and_then(|p| std::fs::read(p).ok());
+                let hit = me.cache_path(&uri_owned).and_then(|p| read_cover(&p));
                 let queued = {
                     let mut s = lock(&me.state);
                     if !matches!(s.slots.get(&uri_owned), Some(Slot::Reading)) {
                         false
-                    } else if let Some(bytes) = hit.filter(|b| !b.is_empty() && b.len() <= MAX_BYTES) {
+                    } else if let Some(bytes) = hit {
                         me.ready(&mut s, uri_owned, Arc::from(bytes));
                         false
                     } else if me.is_offline() {
@@ -349,7 +387,7 @@ impl BytesLoader for WebImages {
                 if queued {
                     me.pump(&rt_handle);
                 } else {
-                    me.repaint();
+                    me.repaint(&rt_handle);
                 }
             });
         } else {
@@ -386,11 +424,7 @@ impl BytesLoader for WebImages {
             }
             // The disk off the UI thread.
             let (inner, url) = (Arc::clone(&self.inner), url.to_owned());
-            self.rt.spawn_blocking(move || {
-                if let Some(path) = inner.cache_path(&url) {
-                    let _ = std::fs::remove_file(path);
-                }
-            });
+            self.rt.spawn_blocking(move || inner.remove_cached(&url));
             return;
         }
         let mut s = lock(&self.inner.state);
@@ -422,6 +456,52 @@ impl BytesLoader for WebImages {
     fn byte_size(&self) -> usize {
         lock(&self.inner.state).size
     }
+}
+
+fn read_cover(path: &Path) -> Option<Vec<u8>> {
+    let len = fs::metadata(path).ok()?.len();
+    if len == 0 || len > MAX_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    // Access times are unreliable on Windows. Use mtime for recency.
+    if let Ok(file) = fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+    Some(bytes)
+}
+
+fn trim_cache(dir: &Path, limit: u64, startup: bool) -> u64 {
+    let mut files = Vec::new();
+    let mut total = 0;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match path.extension().and_then(|ext| ext.to_str()) {
+            Some("tmp") if startup => {
+                let _ = fs::remove_file(path);
+            }
+            Some("img") => {
+                let Ok(meta) = entry.metadata() else { continue };
+                if meta.is_file() {
+                    total += meta.len();
+                    files.push((meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len(), path));
+                }
+            }
+            _ => {}
+        }
+    }
+    if total > limit {
+        files.sort_unstable();
+        for (_, len, path) in files {
+            if total <= limit * 4 / 5 {
+                break;
+            }
+            if fs::remove_file(path).is_ok() {
+                total -= len;
+            }
+        }
+    }
+    total
 }
 
 /// Returns the disk-cached `.img` path for `url` if any rendered resolution
@@ -534,6 +614,27 @@ fn deezer_sized(url: &str, tier: Option<u32>) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn startup_cleans_temps_and_evicts_least_recently_used_covers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let paths = ["a.img", "b.img", "c.img", "d.img"].map(|name| root.join(name));
+        for (i, path) in paths.iter().enumerate() {
+            fs::write(path, b"abc").expect("write");
+            let file = fs::File::options().write(true).open(path).expect("open");
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + i as u64 * 60)).expect("mtime");
+        }
+        fs::write(root.join("a.1.tmp"), b"partial").expect("tmp");
+        fs::write(root.join("keep.txt"), b"other").expect("other");
+        assert!(read_cover(&paths[0]).is_some());
+        // 12 exceeds 10. Evicting one would still leave 9, above the target of 8.
+        assert_eq!(trim_cache(root, 10, true), 6);
+        assert!(paths[0].exists() && paths[3].exists());
+        assert!(!paths[1].exists() && !paths[2].exists());
+        assert!(!root.join("a.1.tmp").exists());
+        assert!(root.join("keep.txt").exists());
+    }
+
     /// A loader with no disk cache and no network: only what it keeps in
     /// memory is looked at.
     fn loader() -> (WebImages, Arc<Inner>) {
@@ -541,6 +642,7 @@ mod tests {
             state: Mutex::default(),
             http: reqwest::Client::new(),
             cache_dir: None,
+            disk_size: OnceLock::new(),
             wake: Arc::new(|| {}),
             offline: Arc::new(AtomicBool::new(false)),
             on_stored: None,
@@ -649,6 +751,7 @@ mod tests {
             state: Mutex::default(),
             http: reqwest::Client::new(),
             cache_dir: Some(dir.path().to_path_buf()),
+            disk_size: OnceLock::new(),
             wake: Arc::new(|| {}),
             offline: Arc::clone(&offline),
             on_stored: Some(Arc::new(move || {

@@ -938,6 +938,7 @@ impl Worker {
         if self.recs.radio.run.as_ref().is_some_and(|r| r.autoplay) {
             log::info!("autoplay switched off: its radio ends");
             self.recs.radio.run = None;
+            self.session_saved.mark_dirty();
             self.publish_player();
         }
     }
@@ -1104,6 +1105,7 @@ impl Worker {
     pub(super) fn stop_radio(&mut self) {
         self.recs.radio.suspended_autoplay = None;
         if self.recs.radio.run.take().is_some() {
+            self.session_saved.mark_dirty();
             self.publish_player();
         }
     }
@@ -1174,6 +1176,7 @@ impl Worker {
         if let Some(f) = facts {
             log::info!("radio «{}»: its seed is beyond the catalog, by its {} artists", run.title.title_in(v::Locale::Ru), f.artists.len());
             run.state.set_seed_facts(f);
+            self.session_saved.mark_dirty();
         }
         run.want = false;
         run.extending = true;
@@ -1351,6 +1354,7 @@ impl Worker {
             }
         }
         self.radio_repick(0);
+        self.session_saved.mark_dirty();
     }
 
     /// «↻ Другой вайб» was pressed while `entry` played: it gives way to
@@ -1477,6 +1481,7 @@ impl Worker {
         }
         state.add_new(run.pending_new.drain(..));
         run.state = state;
+        self.session_saved.mark_dirty();
         if !alive {
             return;
         }
@@ -1638,6 +1643,7 @@ impl Worker {
             log::info!("autoplay: nothing to go on with");
             self.recs.radio.autoplay_dry = run.queue_gen;
             self.recs.radio.run = None;
+            self.session_saved.mark_dirty();
             self.radio_stops_waiting();
             self.publish_player();
             return;
@@ -1662,6 +1668,7 @@ impl Worker {
         match run.queue_gen {
             None if ids.is_empty() => {
                 self.recs.radio.run = None;
+                self.session_saved.mark_dirty();
                 self.next_origin = None;
                 if self.effective_offline() {
                     self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
@@ -1788,6 +1795,7 @@ impl Worker {
             run.heard.drain(..over);
         }
         run.state.judged(item.clone(), outcome, verdict);
+        self.session_saved.mark_dirty();
         if run.extending {
             run.marks.push(Mark::Ended(item, outcome, verdict));
         }
@@ -2010,6 +2018,7 @@ impl Worker {
         }
         log::info!("wave: its top-ups brought nothing");
         self.recs.radio.run = None;
+        self.session_saved.mark_dirty();
         self.recs.radio.wave_pool = None;
         self.next_origin = None;
         self.toast_nothing_to_play();
@@ -2057,6 +2066,7 @@ impl Worker {
         if !unfamiliar {
             if is_wave(&run.state.seed) {
                 run.state.liked(item.clone(), vector);
+                self.session_saved.mark_dirty();
                 if run.extending {
                     run.marks.push(Mark::Liked(item, vector));
                 }
@@ -2064,6 +2074,7 @@ impl Worker {
             return;
         }
         run.state.liked(item.clone(), vector);
+        self.session_saved.mark_dirty();
         if run.extending {
             run.marks.push(Mark::Liked(item.clone(), vector));
         }
@@ -2109,6 +2120,7 @@ impl Worker {
             run.marks.push(Mark::Removed(item.clone()));
         }
         run.state.removed(item);
+        self.session_saved.mark_dirty();
         log::info!("radio «{}»: a dislike, its tail is picked again", run.title.title_in(v::Locale::Ru));
         if playing && skips {
             run.redo = Some(0);
@@ -2132,6 +2144,7 @@ impl Worker {
             run.marks.push(Mark::Removed(item.clone()));
         }
         run.state.removed(item);
+        self.session_saved.mark_dirty();
         log::info!("radio «{}»: a pick taken out, its tail is picked again", run.title.title_in(v::Locale::Ru));
         self.radio_repick(0);
     }

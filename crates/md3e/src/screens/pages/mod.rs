@@ -1100,18 +1100,7 @@ fn history_page(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut
             widgets::empty_state(ui, Icon::History, empty_title, empty_body, None);
             return None;
         }
-        let tracks: Vec<TrackRow> = state.history.entries.iter().map(|e| e.track.clone()).collect();
-        let ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
-        widgets::track_list(
-            ui,
-            "history-tracks",
-            &tracks,
-            widgets::Lead::Cover,
-            &widgets::PlayFrom::Tracks(ids, nikgob_view::QueueOrigin::Library),
-            state,
-            pages,
-            out,
-        )
+        widgets::history_tracks(ui, state, pages, out)
     })
 }
 
@@ -1134,6 +1123,11 @@ fn settle_scroll(ui: &Ui, pages: &mut PageState, restore: Option<f32>, offset: f
 /// Human size: "412 МБ", "1.1 ГБ".
 pub(super) fn fmt_size(bytes: u64) -> String {
     i18n::pages::fmt_size(bytes)
+}
+
+fn connected_width(ui: &Ui, labels: &[&str]) -> f32 {
+    let buttons: f32 = labels.iter().map(|l| Button::new(*l).size(Size::S).natural_width(ui)).sum();
+    buttons + 2.0 * labels.len().saturating_sub(1) as f32
 }
 
 /// A connected button group (single select) that can disable members and
@@ -1237,8 +1231,8 @@ pub(super) fn connected_shown(
                     ),
                 )
                 .id_salt((id, i));
-            let resp = ui.add(b);
-            rects.push(resp.rect);
+            let (resp, visual) = b.show_with_rect(ui);
+            rects.push(visual);
             if resp.clicked() && i != selected && !off {
                 picked = Some(i);
             }

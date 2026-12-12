@@ -156,25 +156,71 @@ pub fn textured_polygon(points: &[Pos2], rect: Rect, uv: Rect, texture: TextureI
 
 /// A rounded container, optionally outlined.
 pub fn container(painter: &Painter, rect: Rect, radii: Radii, fill: Color32, border: Stroke) {
+    container_snapped(painter, rect, radii, fill, border, true);
+}
+
+/// [`container`] at its exact place, not moved to whole pixels: for what
+/// moves slowly and steadily (a progress bar's played part and handle),
+/// whose edge would otherwise jump a pixel at a time.
+pub fn container_smooth(painter: &Painter, rect: Rect, radii: Radii, fill: Color32, border: Stroke) {
+    container_snapped(painter, rect, radii, fill, border, false);
+}
+
+fn container_snapped(painter: &Painter, rect: Rect, radii: Radii, fill: Color32, border: Stroke, snap: bool) {
     if fill.a() == 0 && border.is_empty() {
         return;
     }
     let clamped = radii.clamped(rect).0;
     if clamped.iter().all(|&r| r <= 255.0 && (r - r.round()).abs() <= 0.25) {
-        painter.add(Shape::Rect(RectShape::new(
-            rect,
-            Radii(clamped).whole_points(),
-            fill,
-            border,
-            StrokeKind::Middle,
-        )));
+        let mut shape = RectShape::new(rect, Radii(clamped).whole_points(), fill, border, StrokeKind::Inside);
+        if !snap {
+            shape = shape.with_round_to_pixels(false);
+        }
+        painter.add(Shape::Rect(shape));
         return;
     }
-    painter.add(Shape::Path(PathShape::convex_polygon(
-        rounded_rect_points(rect, radii),
-        fill,
-        border,
-    )));
+    if border.is_empty() {
+        painter.add(Shape::Path(PathShape::convex_polygon(
+            rounded_rect_points(rect, radii),
+            fill,
+            Stroke::NONE,
+        )));
+    } else {
+        if fill.a() > 0 {
+            painter.add(Shape::Path(PathShape::convex_polygon(
+                rounded_rect_points(rect, radii),
+                fill,
+                Stroke::NONE,
+            )));
+        }
+        let half = border.width * 0.5;
+        let inset = rect.shrink(half);
+        if inset.is_positive() {
+            painter.add(Shape::Path(PathShape::closed_line(
+                rounded_rect_points(inset, radii.shrink(half)),
+                border,
+            )));
+        }
+    }
+}
+
+/// `galley` to draw at `pos`, kept off the pixel grid: egui puts a galley
+/// on a whole pixel, so text that glides slowly (a marquee) steps a pixel
+/// at a time, now moving and now still. The galley goes on the whole pixel
+/// and its rows carry the rest, which egui adds as it is.
+pub fn afloat(painter: &Painter, pos: Pos2, galley: &std::sync::Arc<egui::Galley>) -> (Pos2, std::sync::Arc<egui::Galley>) {
+    let ppp = painter.pixels_per_point();
+    let whole = pos2((pos.x * ppp).round() / ppp, (pos.y * ppp).round() / ppp);
+    let rest = pos - whole;
+    if !rest.x.is_finite() || !rest.y.is_finite() || (rest.x * ppp).abs().max((rest.y * ppp).abs()) < 0.02 {
+        return (whole, galley.clone());
+    }
+    let mut out = (**galley).clone();
+    for placed in &mut out.rows {
+        placed.pos += rest;
+    }
+    out.mesh_bounds = out.mesh_bounds.translate(rest);
+    (whole, std::sync::Arc::new(out))
 }
 
 /// The level's shadow under a container of this shape.
@@ -228,5 +274,38 @@ mod tests {
         out.textures_delta.clear();
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == Color32::RED)));
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p) if p.fill == Color32::BLUE)));
+    }
+
+    #[test]
+    fn outlined_container_keeps_stroke_inside_bounds() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(200.0, 80.0));
+        let stroke = Stroke::new(1.0, Color32::WHITE);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            container(ui.painter(), rect, Radii::all(12.0), Color32::BLACK, stroke);
+            container(ui.painter(), rect, Radii::all(12.4), Color32::BLACK, stroke);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Rect(r) if r.rect == rect && r.stroke == stroke && r.stroke_kind == StrokeKind::Inside
+        )));
+        let stroke_path = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Path(p) if !p.stroke.is_empty() => Some(p),
+                _ => None,
+            })
+            .expect("fractional-radius container emits an inset stroke path");
+        assert!(
+            stroke_path.points.iter().all(|p| {
+                p.x >= rect.left() + 0.49
+                    && p.x <= rect.right() - 0.49
+                    && p.y >= rect.top() + 0.49
+                    && p.y <= rect.bottom() - 0.49
+            }),
+            "fractional-radius stroke path must stay inside rect"
+        );
     }
 }

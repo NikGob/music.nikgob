@@ -97,11 +97,18 @@ impl ButtonRow {
         let mut deltas = vec![0.0; members.len()];
         if let Some(p) = pressed.filter(|&p| p < members.len()) {
             let line = lines.iter().find(|l| l.contains(&p)).expect("member on a line");
-            let grow = widths[p] * EXPAND_RATIO;
-            deltas[p] += grow;
-            let neighbours: Vec<usize> = line.iter().copied().filter(|&j| j + 1 == p || j == p + 1).collect();
-            for &j in &neighbours {
-                deltas[j] -= grow / neighbours.len() as f32;
+            if line.len() > 1 {
+                let left = line.first() != Some(&p);
+                let right = line.last() != Some(&p);
+                let grow = widths[p] * EXPAND_RATIO;
+                let shrink = if left && right { grow * 0.5 } else { grow };
+                deltas[p] = grow;
+                if left {
+                    deltas[p - 1] = -shrink;
+                }
+                if right {
+                    deltas[p + 1] = -shrink;
+                }
             }
         }
 
@@ -115,6 +122,8 @@ impl ButtonRow {
                 ui.spacing_mut().item_spacing.x = gap;
                 for &i in line {
                     let d = anim::f32(ui.ctx(), id.with(("w", i)), deltas[i], motion.fast_spatial);
+                    // A resize can wrap a button while its old spring is still moving.
+                    let d = if line.len() == 1 { 0.0 } else { d };
                     let r = match slots[i].take().expect("member") {
                         Member::Button(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
                         Member::Icon(b) => ui.add(b.width_delta(d).id_salt((self.id, i))),
@@ -147,5 +156,31 @@ impl ButtonRow {
             responses: responses.into_iter().map(|r| r.expect("shown")).collect(),
             picked,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressed_button_alone_on_wrapped_line_stays_within_width() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = ButtonRow::new("wrap", Size::S);
+            let pressed = ui.id().with(row.id).with("pressed");
+            ctx.data_mut(|d| d.insert_temp(pressed, 1_usize));
+            let button = Button::new("Wrapped button");
+            let avail = button.natural_width(ui).ceil();
+            ui.set_width(avail);
+            let result = row.show(ui, vec![Button::new("First").into(), button.into()]);
+            let last = result.responses[1].rect;
+            assert!(last.center().y > result.responses[0].rect.center().y);
+            assert!(last.width() <= avail + 0.01);
+        });
+        out.textures_delta.clear();
     }
 }

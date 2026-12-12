@@ -60,7 +60,11 @@ pub fn show(
 
         // Cover and title: Now Playing; each artist opens their page.
         let current = p.current.as_ref();
-        let info_w = if wide { 230.0 } else { 180.0 };
+        let info_w = if wide {
+            230.0
+        } else {
+            (180.0 - (680.0 - rect.width()).max(0.0) * 0.5).max(80.0)
+        };
         let (info_rect, info) = ui.allocate_exact_size(vec2(info_w, 44.0), Sense::click());
         // Concentric inner cover corner inside the 22 dp squircle pill (inset 8 -> 14 dp).
         let cover_r = glass::concentric(22.0, 8.0, 12.0);
@@ -77,6 +81,7 @@ pub fn show(
         let enter = common::enter_k(ui.ctx(), egui::Id::new("liquid-bar-text"), current.map(|t| t.id));
         let text_rect = text_rect.translate(vec2(0.0, 6.0 * (1.0 - enter)));
         let mut tui = ui.new_child(UiBuilder::new().max_rect(text_rect).layout(Layout::top_down(Align::Min)));
+        tui.set_clip_rect(text_rect.intersect(ui.clip_rect()));
         tui.multiply_opacity(enter.clamp(0.0, 1.0));
         tui.spacing_mut().item_spacing.y = 0.0;
         match current {
@@ -154,18 +159,25 @@ pub fn show(
 
         // What follows the progress: like, the output, the volume, the sleep
         // timer, ⋮.
-        let show_like = roomy && buttons.like;
-        let show_lyrics = wide && PaneTab::Lyrics.on(&state.prefs) && buttons.lyrics;
-        let show_volume = wide;
+        let mut show_like = roomy && buttons.like;
+        let mut show_lyrics = wide && PaneTab::Lyrics.on(&state.prefs) && buttons.lyrics;
+        let mut show_volume = wide;
         let vol_w = 84.0;
         let output_look = super::output::Look { circle: 36.0, pill: 26.0, content: label, accent: (s.primary, s.on_primary), collapsed: true };
-        let output_on = super::output::available(state) && state.target.is_some();
+        // Keep the overflow menu reachable even as animated slots shrink.
+        let room = inner.right() - ui.cursor().left();
+        let output_on = super::output::available(state) && state.target.is_some() && room >= 78.0;
         let output_w = super::output::slot_width(ui, state, "bar-output", output_look, output_on);
         let sleep_w = super::sleep_ui::chip_width(ui, state, "bar-sleep", true);
-        let trailing = 38.0 * (f32::from(u8::from(show_like)) + f32::from(u8::from(show_lyrics)) + 1.0)
-            + if show_volume { 38.0 + vol_w + 8.0 } else { 0.0 }
-            + if output_w > 0.0 { output_w + 4.0 } else { 0.0 }
-            + sleep_w;
+        let output_slot = if output_w > 0.0 { output_w + 4.0 } else { 0.0 };
+        let sleep_slot = if sleep_w > 0.0 { sleep_w + 2.0 } else { 0.0 };
+        let show_output = room >= 38.0 + output_slot;
+        let show_sleep = room >= 38.0 + output_slot + sleep_slot;
+        let volume_slot = 38.0 + vol_w + 2.0 + 8.0;
+        let trailing = 38.0 + output_slot + sleep_slot
+            + if show_like { 38.0 } else { 0.0 }
+            + if show_lyrics { 38.0 } else { 0.0 }
+            + if show_volume { volume_slot } else { 0.0 };
         // Another device plays while nothing plays here: an inner glass pill
         // that brings its music here, smaller as room runs short, gone
         // before the progress line would.
@@ -200,11 +212,19 @@ pub fn show(
             }
         }
         let handoff_w = super::output::handoff_width(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on);
-        let trailing = trailing + if handoff_w > 0.0 { handoff_w + 4.0 } else { 0.0 };
+        let handoff_slot = if handoff_w > 0.0 { handoff_w + 4.0 } else { 0.0 };
+        let mut avail = room - trailing - handoff_slot - 12.0;
+        // Fold secondary controls into ⋮ before sacrificing the seek line.
+        for (shown, width) in [(&mut show_lyrics, 38.0), (&mut show_like, 38.0), (&mut show_volume, volume_slot)] {
+            if avail < 40.0 && *shown {
+                *shown = false;
+                avail += width;
+            }
+        }
+        let show_handoff = avail >= -12.0;
 
         // Progress: its times either side of a hairline, with live elapsed
         // readout while scrubbing.
-        let avail = ui.available_width() - trailing - 12.0;
         let dur = p.duration.unwrap_or_default();
         let speed = p.speed;
         let progress_id = ui.make_persistent_id("bar-progress");
@@ -219,7 +239,7 @@ pub fn show(
             let elapsed = o.held.map_or_else(|| p.position_now(), |v| dur.mul_f32(v));
             let paint_time = |ui: &Ui, slot: Rect, d: Duration| {
                 let text = common::fmt_time(nikgob_view::heard_time(d, speed));
-                let g = ui.painter().layout_job(TypeRole::LabelSmall.style().job(text, quiet));
+                let g = crate::typography::layout(ui.painter(), TypeRole::LabelSmall.style().job(text, quiet));
                 ui.painter().galley(slot.center() - g.size() * 0.5, g, quiet);
             };
             paint_time(ui, elapsed_rect, elapsed);
@@ -244,7 +264,7 @@ pub fn show(
                     egui::Stroke::new(0.75, label.gamma_multiply(0.14)),
                 ));
                 let layer = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, progress_id.with("indicator")));
-                let g = layer.layout_job(TypeRole::LabelSmall.emphasized().job(text, fg_col));
+                let g = crate::typography::layout(&layer, TypeRole::LabelSmall.emphasized().job(text, fg_col));
                 let bsize = g.size() + vec2(16.0, 8.0);
                 let tx = line.left() + line.width() * v.clamp(0.0, 1.0);
                 let bx = tx.clamp(rect.left() + bsize.x * 0.5 + 8.0, rect.right() - bsize.x * 0.5 - 8.0);
@@ -255,7 +275,9 @@ pub fn show(
                 layer.galley(bubble.center() - g.size() * 0.5, g, fg_col);
             }
         }
-        ui.add_space(8.0);
+        if avail > 0.0 {
+            ui.add_space(8.0);
+        }
 
         if show_like {
             let liked = current.is_some_and(|t| t.liked);
@@ -271,8 +293,12 @@ pub fn show(
         {
             result.toggle_pane = Some(PaneTab::Lyrics);
         }
-        super::output::handoff_pill(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on, out);
-        super::output::button(ui, state, "bar-output", output_look, output_on, chrome);
+        if show_handoff {
+            super::output::handoff_pill(ui, "bar-handoff", handoff.as_ref(), handoff_look, handoff_on, out);
+        }
+        if show_output {
+            super::output::button(ui, state, "bar-output", output_look, output_on, chrome);
+        }
         if show_volume {
             let level = chrome.volume_now(&ctx, state);
             if btn(ui, "bar-volume", Icon::volume(level, p.muted), quiet, 20.0, false, tr.volume_tip).clicked() {
@@ -288,13 +314,20 @@ pub fn show(
             }
             ui.add_space(8.0);
         }
-        super::sleep_ui::chip(ui, state, "bar-sleep", glass::inner_fill(&theme, 1.0), label, true, out);
-        let more = btn(ui, "bar-more", Icon::MoreVert, quiet, 20.0, false, nikgob_core::i18n::common().more);
+        if show_sleep {
+            super::sleep_ui::chip(ui, state, "bar-sleep", glass::inner_fill(&theme, 1.0), label, true, out);
+        }
+        let more_rect = Rect::from_center_size(pos2(inner.right() - 18.0, inner.center().y), vec2(36.0, 36.0));
+        let more_id = ui.make_persistent_id("bar-more");
+        let more = liquid::icon_button(
+            ui, more_rect, more_id, Icon::MoreVert, quiet, 20.0, false,
+            nikgob_core::i18n::common().more,
+        );
         let mut top = Vec::new();
         top.extend((!show_like).then_some(Act::Like));
         top.extend((!show_lyrics).then_some(Act::Lyrics));
         top.extend((!show_volume).then_some(Act::Volume));
-        top.extend((super::output::available(state) && !output_on).then_some(Act::Output));
+        top.extend((super::output::available(state) && !(output_on && show_output)).then_some(Act::Output));
         top.push(Act::Visualizer);
         top.push(Act::SleepMenu);
         if let Some(t) = current {

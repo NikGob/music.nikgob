@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use nikgob_core::i18n::activity::fmt_device_forgotten_in;
 use nikgob_core::settings::{MeshPinsRecord, MeshSettings, Settings};
@@ -28,6 +29,9 @@ const SEEN_SAVE_MS: i64 = 60_000;
 /// What the loop keeps of the mesh between turns.
 #[derive(Default)]
 pub(crate) struct MeshKeep {
+    pub(crate) reload_at: Option<Instant>,
+    pending: MeshSyncChanges,
+    pictures: bool,
     /// Passes a command on to the mesh service (set when it starts).
     pub(crate) link: Option<Arc<dyn Fn(Command) + Send + Sync>>,
     settings: MeshSettings,
@@ -704,6 +708,15 @@ impl Worker {
             return;
         }
 
+        self.mesh.pending.merge(changes);
+        self.mesh.reload_at = Some(Instant::now() + Duration::from_millis(400));
+    }
+
+    /// The last page and picture batch share one refresh after a quiet interval.
+    pub(crate) fn mesh_reload(&mut self) {
+        self.mesh.reload_at = None;
+        let changes = std::mem::take(&mut self.mesh.pending);
+        let pictures = std::mem::take(&mut self.mesh.pictures);
         if changes.sound && !self.compute {
             let prefs = self.state.read().prefs.clone();
             self.analysis.load_synced(self.lib.clone(), prefs);
@@ -724,41 +737,35 @@ impl Worker {
             }
         }
 
-        if changes.affects_library() {
+        if pictures {
+            self.publish(|s| s.cover_files += 1);
+        }
+        if changes.affects_library() || changes.visuals || pictures {
             self.res.invalidate();
             self.res.invalidate_photos();
-            // `publish_now_playing` publishes the player too.
             self.publish_now_playing();
+        }
+        if changes.catalog {
+            self.quality.kick();
+            self.storage_changed();
+        }
+        if changes.affects_library() || pictures {
             self.load_library();
             self.load_home();
-            self.refresh_stream_page();
-            self.refresh_open_details_async(true);
-        } else {
-            if changes.visuals {
-                self.res.invalidate();
-                self.res.invalidate_photos();
-                self.publish_now_playing();
+            if changes.affects_library() {
+                self.refresh_stream_page();
             }
-            if changes.history_events > 0 {
-                self.home_input_changed();
-                let plays = changes.history_events.div_ceil(2).max(1);
-                self.recs_played_many(plays);
-            }
+            self.refresh_open_details_async(changes.affects_library());
+        }
+        if !changes.affects_library() && changes.history_events > 0 {
+            self.home_input_changed();
+            self.recs_played_many(changes.history_events.div_ceil(2));
         }
     }
 
-    /// Called when mesh picture sync writes new cover/photo files to disk:
-    /// invalidates cached cover/photo lookups, bumps `cover_files`, and
-    /// refreshes library, home, now-playing, and open detail views off-loop.
     pub(crate) fn on_mesh_pictures_synced(&mut self) {
-        self.res.invalidate();
-        self.res.invalidate_photos();
-        self.publish(|s| s.cover_files += 1);
-        self.publish_now_playing();
-        self.load_library();
-        self.home_input_changed();
-        self.load_home();
-        self.refresh_open_details_async(false);
+        self.mesh.pictures = true;
+        self.apply_mesh_sync_changes(MeshSyncChanges { visuals: true, ..Default::default() });
     }
 
     /// Rebuilds any currently populated detail views on a background thread so
@@ -1331,6 +1338,12 @@ mod tests {
             sync: MeshSyncView { last_ms: Some(4_000), ..MeshSyncView::default() },
             changes: MeshSyncChanges { user_data: true, ..MeshSyncChanges::default() },
         });
+        w.on_mesh_pictures_synced();
+        w.apply_mesh_sync_changes(MeshSyncChanges { catalog: true, ..Default::default() });
+        assert!(w.mesh.reload_at.is_some());
+        assert_eq!(w.library_load.seq(), lib_before);
+        w.mesh_reload();
+        assert!(w.mesh.reload_at.is_none());
         assert_eq!(w.library_load.seq(), lib_before + 1);
         assert_eq!(w.home_build.asked_seq(), home_asked_before + 1);
     }

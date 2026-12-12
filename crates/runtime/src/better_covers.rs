@@ -65,6 +65,8 @@ const START: Duration = Duration::from_secs(30);
 /// Separates the cover a lookup replaced from the url it found.
 const SEP: char = '\u{1f}';
 
+pub(crate) const RELEASE_PREFIX: &str = "cover_better.v4.";
+
 /// What a lookup is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Target {
@@ -74,7 +76,7 @@ pub(crate) enum Target {
 }
 
 impl Target {
-    fn key(self) -> String {
+    pub(crate) fn key(self) -> String {
         match self {
             // `v2`: an album found by its title alone took the art of
             // another artist's («There is a reason (RUS COVER)» got «The
@@ -82,7 +84,7 @@ impl Target {
             // never a single's art for an album of more songs. `v4`: check
             // synced local_picture copies, skip unsynced local covers, and
             // tighten partial non-Single matching.
-            Self::Release(id) => format!("cover_better.v4.{id}"),
+            Self::Release(id) => format!("{RELEASE_PREFIX}{id}"),
             Self::Track(id) => format!("cover_better.track.{id}"),
         }
     }
@@ -92,6 +94,10 @@ impl Target {
 /// (the cover ref of the release; `None` for a clip's).
 pub(crate) fn cached(lib: &Library, target: Target, current: Option<&str>) -> Option<String> {
     let (_, value) = lib.cache_get(&target.key()).ok().flatten()?;
+    cached_url(&value, current)
+}
+
+pub(crate) fn cached_url(value: &str, current: Option<&str>) -> Option<String> {
     let (replaced, url) = value.split_once(SEP)?;
     (!url.is_empty() && replaced == current.unwrap_or("")).then(|| url.to_owned())
 }

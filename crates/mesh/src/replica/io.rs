@@ -165,12 +165,21 @@ pub(crate) fn find_part(dir: &Path, key: &str, hash: &str) -> Option<(Part, Stri
 /// The part is the file `hash`; one that is not is deleted with its note.
 pub(crate) fn verify_part(part: &Path, meta: &Path, hash: &str) -> Result<(), String> {
     let sum = blake3_plain(part).map_err(|e| format!("{}: {e}", part.display()))?;
+    check_digest(part, meta, hash, &sum)
+}
+
+fn check_digest(part: &Path, meta: &Path, hash: &str, sum: &str) -> Result<(), String> {
     if sum != hash {
         let _ = std::fs::remove_file(part);
         let _ = std::fs::remove_file(meta);
         return Err(nikgob_core::i18n::mesh().file_damaged.to_owned());
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) async fn receive_paced(resp: http::Response<Body>, part: &Path, offset: u64, limit: u64, era: u64, ctl: &Ctl, room: &mut Reserve) -> Result<u64, Failed> {
+    receive_hashed(resp, part, offset, limit, era, ctl, room).await.map(|(len, _)| len)
 }
 
 /// Writes `resp`'s body to `part` (after its first `offset` bytes, or over
@@ -180,23 +189,28 @@ pub(crate) fn verify_part(part: &Path, meta: &Path, hash: &str) -> Result<(), St
 /// write would take the part's disk past its reserve, the other pulls'
 /// bytes kept (`room`; [`Failed::NoRoom`]); the part stays. How long the
 /// part is then.
-pub(crate) async fn receive_paced(resp: http::Response<Body>, part: &Path, offset: u64, limit: u64, era: u64, ctl: &Ctl, room: &mut Reserve) -> Result<u64, Failed> {
+async fn receive_hashed(
+    resp: http::Response<Body>, part: &Path, offset: u64, limit: u64, era: u64, ctl: &Ctl, room: &mut Reserve,
+) -> Result<(u64, Option<String>), Failed> {
     let io = |e: std::io::Error| Failed::Bad(format!("{}: {e}", part.display()));
     let disk = part.parent().unwrap_or(part).to_owned();
     let mut file = {
         let p = part.to_owned();
         let f = tokio::task::spawn_blocking(move || open_part(&p, offset)).await.map_err(|e| Failed::Bad(e.to_string()))?.map_err(io)?;
-        tokio::fs::File::from_std(f)
+        tokio::io::BufWriter::with_capacity(256 * 1024, tokio::fs::File::from_std(f))
     };
+    let mut digest = (offset == 0).then(blake3::Hasher::new);
     let mut len = offset;
     // The disk as last looked at: its free bytes less what the other
     // pulls keep (None: not known), and what this one wrote since.
     let mut seen: Option<Option<u64>> = None;
     let mut since_look = 0u64;
+    let mut buffered = 0u64;
     let mut body = resp.into_body().into_data_stream();
     loop {
         if ctl.halted(era) {
             file.flush().await.map_err(io)?;
+            room.wrote(buffered);
             return Err(Failed::Stopped);
         }
         match tokio::time::timeout(STALL, body.next()).await {
@@ -205,39 +219,56 @@ pub(crate) async fn receive_paced(resp: http::Response<Body>, part: &Path, offse
                 len += n;
                 if len > limit {
                     file.flush().await.map_err(io)?;
+                    room.wrote(buffered);
                     return Err(Failed::Bad("the file is larger than expected".to_owned()));
                 }
                 if seen.is_none() || since_look >= ROOM_STEP {
-                    let others = room.others();
-                    seen = Some(nikgob_runtime::free_bytes(&disk).map(|free| free.saturating_sub(others)));
+                    // Account for buffered writes before measuring the disk again.
+                    file.flush().await.map_err(io)?;
+                    room.wrote(buffered);
+                    buffered = 0;
+                    let path = disk.clone();
+                    let free = tokio::task::spawn_blocking(move || nikgob_runtime::free_bytes(&path))
+                        .await.map_err(|e| Failed::Bad(e.to_string()))?;
+                    seen = Some(free.map(|n| n.saturating_sub(room.others())));
                     since_look = 0;
                 }
                 // Each write weighed: what the disk would keep after it.
                 let keeps = seen.flatten().is_some_and(|free| free.saturating_sub(since_look).saturating_sub(n) >= ctl.keep_free);
                 if !keeps {
                     file.flush().await.map_err(io)?;
+                    room.wrote(buffered);
                     return Err(Failed::NoRoom);
                 }
                 file.write_all(&bytes).await.map_err(io)?;
+                if let Some(h) = &mut digest {
+                    h.update(&bytes);
+                }
                 since_look += n;
-                room.wrote(n);
+                // Keep bytes reserved until they leave the write buffer.
+                let pending = file.buffer().len() as u64;
+                room.wrote(buffered + n - pending);
+                buffered = pending;
                 ctl.received.fetch_add(n, Ordering::Relaxed);
                 ctl.pace.take(bytes.len()).await;
             }
             Ok(Some(Err(e))) => {
                 file.flush().await.map_err(io)?;
+                room.wrote(buffered);
                 return Err(Failed::Bad(format!("the transfer broke off: {e}")));
             }
             Ok(None) => break,
             Err(_) => {
                 file.flush().await.map_err(io)?;
+                room.wrote(buffered);
                 return Err(Failed::Bad("the transfer stalled".to_owned()));
             }
         }
     }
     file.flush().await.map_err(io)?;
-    file.sync_all().await.map_err(io)?;
-    Ok(len)
+    room.wrote(buffered);
+    file.get_ref().sync_all().await.map_err(io)?;
+    Ok((len, digest.map(|h| h.finalize().to_hex().to_string())))
 }
 
 pub(super) fn header<'a>(r: &'a http::Response<Body>, name: &str) -> Option<&'a str> {
@@ -382,7 +413,7 @@ pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs,
                 ctl.received.fetch_add(from_byte, Ordering::Relaxed);
                 counted_initial = true;
             }
-            let len = match receive_paced(resp, &part.file, from_byte, limit, era, ctl, room).await {
+            let (len, digest) = match receive_hashed(resp, &part.file, from_byte, limit, era, ctl, room).await {
                 Ok(n) => n,
                 Err(Failed::Stopped) => return fail(Failed::Stopped, failed_peers),
                 Err(Failed::NoRoom) => return fail(Failed::NoRoom, failed_peers),
@@ -399,7 +430,16 @@ pub(super) async fn pull(sh: &Arc<Shared>, lib: &Library, me: &str, dirs: &Dirs,
                 }
             };
             let (p, m, h) = (part.file.clone(), part.note.clone(), hash.clone());
-            match tokio::task::spawn_blocking(move || verify_part(&p, &m, &h)).await {
+            match tokio::task::spawn_blocking(move || match digest {
+                Some(sum) => {
+                    let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                    if !plain_meta(&meta) || meta.len() != len {
+                        return Err(format!("{}: part changed during transfer", p.display()));
+                    }
+                    check_digest(&p, &m, &h, &sum)
+                }
+                None => verify_part(&p, &m, &h),
+            }).await {
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => {
                     last_err = Some(msg);

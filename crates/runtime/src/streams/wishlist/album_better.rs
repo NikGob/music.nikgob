@@ -290,6 +290,7 @@ impl Worker {
             }),
         };
         let Some(item) = item else { return };
+        self.clear_upgrade_dup_miss(&item);
         self.put_item(&item);
         log::info!("upgrade: the user asks for a better copy of {name}: {} of its files can get one (worst {floor})", can.len());
         let wishlist = v::Link::Route(v::Route::Downloads(v::DownloadsTab::Wishlist));
@@ -465,15 +466,20 @@ impl Worker {
     /// turned down (a new click asks again).
     fn album_keep(&mut self, id: WishlistId) {
         let Some(st) = self.streaming.wish.album.staged.remove(&id) else { return };
+        let item = self.lib.get_wishlist_item(id).ok().flatten();
         log::info!("upgrade: the user keeps the files of {}, the copy goes", self.item_title(id));
         self.album_files_go(id, &st.origin);
         self.upgrade_forget(id);
-        self.save_backoff();
         self.set_item(id, |i| {
             i.status = WishlistStatus::Dismissed;
             i.next_try_at = None;
+            i.candidates_json = None;
             i.note = Some(nikgob_core::i18n::status::WishNote::KeptFiles.code().to_owned());
         });
+        if let Some(item) = &item {
+            self.dismiss_album_track_upgrades(item);
+        }
+        self.save_backoff();
         self.wish_line_drop(id);
     }
 

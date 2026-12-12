@@ -2,7 +2,7 @@
 //! read-only connections.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::panic::Location;
 use std::time::{Duration, Instant};
@@ -45,6 +45,8 @@ pub(crate) type KeptEvents = ((i64, i64, u64), Arc<Vec<Event>>);
 
 struct Inner {
     writer: Mutex<Connection>,
+    change_log_rev: AtomicU64,
+    pending_changes: Arc<AtomicU64>,
     /// Where the last write that took the writer was asked from.
     writing: Mutex<Option<&'static Location<'static>>>,
     /// See [`Library::listening_events`].
@@ -63,6 +65,14 @@ struct Inner {
     album_likes_tracks: Arc<AtomicBool>,
     /// The database file (none in memory), for [`Library::backup_to`].
     path: Option<std::path::PathBuf>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if self.path.is_some() {
+            let _ = lock(&self.writer).execute_batch("PRAGMA optimize");
+        }
+    }
 }
 
 struct ReadPool {
@@ -238,6 +248,21 @@ impl Library {
                 add_functions(conn, &album_likes_tracks)?;
             }
         }
+        if writer.execute_batch("PRAGMA optimize(0x10002)").is_err() {
+            let _ = writer.execute_batch("PRAGMA optimize");
+        }
+        // Count local trigger writes, initial backfill and remote merges alike.
+        // The trigger is private to this writer and never travels in backups.
+        let pending_changes = Arc::new(AtomicU64::new(0));
+        let pending = Arc::clone(&pending_changes);
+        writer.create_scalar_function("note_change", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
+            pending.fetch_add(1, Ordering::Relaxed);
+            Ok(0_i64)
+        })?;
+        writer.execute_batch(
+            "CREATE TEMP TRIGGER count_change AFTER INSERT ON main.change_log
+             BEGIN SELECT note_change(); END;"
+        )?;
         let device = match meta_get(&writer, "device_id")? {
             Some(id) => DeviceId(id),
             None => {
@@ -251,6 +276,8 @@ impl Library {
         clock.fetch_max(hlc, Ordering::Relaxed);
         Ok(Self {
             inner: Arc::new(Inner {
+                change_log_rev: AtomicU64::new(pending_changes.swap(0, Ordering::Relaxed)),
+                pending_changes,
                 writer: Mutex::new(writer),
                 writing: Mutex::new(None),
                 listening: Mutex::new(None),
@@ -415,6 +442,15 @@ impl Library {
     /// Runs `f` against a read-only snapshot.
     #[track_caller]
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read_one(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            f(&tx)
+        })
+    }
+
+    /// A single statement already holds its own consistent snapshot.
+    #[track_caller]
+    pub(crate) fn read_one<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         match &self.inner.readers {
             Some(pool) => {
                 let me = Location::caller();
@@ -424,19 +460,31 @@ impl Library {
                 if waited >= SLOW_WAIT {
                     log::warn!("library: the read at {me} waited {} ms for a connection", waited.as_millis());
                 }
-                let conn = pooled.conn.as_ref().expect("checked-out connection");
-                let tx = conn.unchecked_transaction()?;
-                f(&tx)
+                f(pooled.conn.as_ref().expect("checked-out connection"))
             }
-            None => {
-                let conn = lock(&self.inner.writer);
-                let tx = conn.unchecked_transaction()?;
-                f(&tx)
-            }
+            None => f(&lock(&self.inner.writer)),
         }
     }
 
-    /// Runs `f` on the writer connection outside any transaction (`VACUUM`).
+    /// Committed change-log inserts since this handle opened, shared by clones.
+    pub fn change_log_rev(&self) -> u64 {
+        self.inner.change_log_rev.load(Ordering::Acquire)
+    }
+
+    // Only publish after commit, so a reader cannot cache old heads at a new
+    // revision. Reset at the start to discard a failed transaction's count.
+    fn commit_write<T>(&self, conn: &mut Connection, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        self.inner.pending_changes.store(0, Ordering::Relaxed);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        let n = self.inner.pending_changes.load(Ordering::Relaxed);
+        if n != 0 {
+            self.inner.change_log_rev.fetch_add(n, Ordering::Release);
+        }
+        Ok(out)
+    }
+
     /// Like [`Self::write`], but the commit is on the disk when this returns
     /// (`synchronous = FULL` for this one transaction: the WAL is flushed,
     /// and with it every commit before): for a row a file is deleted on
@@ -444,18 +492,14 @@ impl Library {
     pub(crate) fn write_durable<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = lock(&self.inner.writer);
         conn.pragma_update(None, "synchronous", "FULL")?;
-        let out = (|| -> Result<T> {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            Ok(out)
-        })();
+        let out = self.commit_write(&mut conn, f);
         let back = conn.pragma_update(None, "synchronous", "NORMAL");
         let out = out?;
         back?;
         Ok(out)
     }
 
+    /// Runs on the writer connection outside a transaction (VACUUM).
     pub(crate) fn with_writer<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let conn = lock(&self.inner.writer);
         f(&conn)
@@ -483,12 +527,7 @@ impl Library {
         };
         *lock(&self.inner.writing) = Some(me);
         let began = Instant::now();
-        let out = (|| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let out = f(&tx)?;
-            tx.commit()?;
-            Ok(out)
-        })();
+        let out = self.commit_write(&mut conn, f);
         let held = began.elapsed();
         if held >= SLOW_WRITE {
             log::warn!("library: the write at {me} held the writer for {} ms", held.as_millis());
@@ -502,10 +541,7 @@ impl Library {
         let Ok(mut conn) = self.inner.writer.try_lock() else {
             return Ok(None);
         };
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
-        tx.commit()?;
-        Ok(Some(out))
+        self.commit_write(&mut conn, f).map(Some)
     }
 
     /// [`Self::write`] whose transaction is rolled back whatever `f` returns.

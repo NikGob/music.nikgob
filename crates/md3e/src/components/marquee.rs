@@ -375,11 +375,14 @@ pub fn paint_clipped_moving(
         let right_over = (copy_x + full_w - clip_r).max(0.0);
         let lf = fade_width(left_over, clip_w);
         let rf = fade_width(right_over, clip_w);
+        // Off the pixel grid while it glides: whole pixels make it step.
         if lf > 0.5 || rf > 0.5 || left_over > 0.5 || right_over > 0.5 {
             let faded = fade_galley_x(&full, draw_at, color, clip_l, clip_r, lf, rf);
-            clipped.galley(draw_at, faded, color);
+            let (pos, g) = super::paint::afloat(&clipped, draw_at, &faded);
+            clipped.galley(pos, g, color);
         } else {
-            clipped.galley(draw_at, full.clone(), color);
+            let (pos, g) = super::paint::afloat(&clipped, draw_at, &full);
+            clipped.galley(pos, g, color);
         }
     };
     paint_copy(at.x - dx);
@@ -470,6 +473,27 @@ mod tests {
         assert!((rem2 - 1.6).abs() < 1e-6, "rem2={rem2}");
         // No span: no cycle at all.
         assert_eq!(loop_hold_remaining(1.0, 0.0), None);
+    }
+
+    #[test]
+    fn a_gliding_title_keeps_its_place_between_pixels() {
+        // egui puts a galley on a whole pixel; a title 0.37 px further on
+        // must still be drawn 0.37 px further on, not where it was.
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        Theme::default().install(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let g = ui.painter().layout_no_wrap("Title".to_owned(), crate::TypeRole::TitleSmall.font_id(), Color32::WHITE);
+            let at = pos2(10.37, 4.0);
+            let (pos, moved) = crate::components::paint::afloat(ui.painter(), at, &g);
+            assert_eq!(pos, pos2(10.0, 4.0), "the galley sits on a whole pixel");
+            let shift = moved.rows[0].pos.x - g.rows[0].pos.x;
+            assert!((shift - 0.37).abs() < 1e-4, "its rows carry the rest: {shift}");
+            assert!((pos.x + moved.rows[0].pos.x - (at.x + g.rows[0].pos.x)).abs() < 1e-4);
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

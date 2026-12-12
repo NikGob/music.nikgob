@@ -95,8 +95,27 @@ pub(crate) fn upgrade_slots_capped(
 
 /// When an item searched at `now_ms` is searched again (unix ms); `None`:
 /// never.
+#[cfg(test)]
 pub(crate) fn next_search(every: UpgradeEvery, now_ms: i64) -> Option<i64> {
-    every.period().map(|p| now_ms + p.as_millis() as i64)
+    next_search_backed_off(every, 1, now_ms)
+}
+
+/// Exponentially backed-off next search time for an upgrade item after
+/// `attempts` unsuccessful searches/fetches: starts at `every.period()` on the
+/// first miss and doubles on each subsequent miss up to 30 days (`Day`) or
+/// 90 days (`Week` / `Month`), so unfindable or repeatedly failing upgrades
+/// stop resurfacing every few days.
+pub(crate) fn next_search_backed_off(every: UpgradeEvery, attempts: u32, now_ms: i64) -> Option<i64> {
+    let base_ms = every.period()?.as_millis() as i64;
+    const DAY_MS: i64 = 86_400_000;
+    let cap_ms = match every {
+        UpgradeEvery::Day => 30 * DAY_MS,
+        UpgradeEvery::Week | UpgradeEvery::Month => 90 * DAY_MS,
+        UpgradeEvery::Never => return None,
+    };
+    let shift = attempts.saturating_sub(1).min(5);
+    let wait_ms = base_ms.saturating_mul(1i64 << shift).min(cap_ms);
+    Some(now_ms.saturating_add(wait_ms))
 }
 
 /// A file of quality `score` is looked for again under `bar`: it is below
@@ -393,15 +412,40 @@ impl Worker {
             .unwrap_or_default()
     }
 
+    /// True when the user already explicitly dismissed a track-level quality
+    /// upgrade for `track` («Оставить как есть»).
+    fn track_upgrade_dismissed(&self, track: TrackId) -> bool {
+        self.lib
+            .wishlist_for_track(track)
+            .unwrap_or_default()
+            .iter()
+            .any(|i| {
+                i.scope == WishlistScope::Track
+                    && i.origin == WishlistOrigin::Upgrade
+                    && i.status == WishlistStatus::Dismissed
+            })
+    }
+
+    /// True when `track` already has an open or dismissed track-scoped
+    /// wishlist item (matching the exclusion in `Library::upgrade_candidates`).
+    fn track_has_active_or_dismissed_wish(&self, track: TrackId) -> bool {
+        self.lib
+            .wishlist_for_track(track)
+            .unwrap_or_default()
+            .iter()
+            .any(|i| i.scope == WishlistScope::Track && !matches!(i.status, WishlistStatus::Done | WishlistStatus::Failed))
+    }
+
     /// The files the item's track (every track of its album) plays.
     fn upgrade_files(&self, item: &WishlistItem) -> Vec<Source> {
+        let album = item.scope == WishlistScope::Album;
         let tracks = match item.scope {
             WishlistScope::Track => item.track_id.into_iter().collect(),
             WishlistScope::Album => self.album_tracks(item),
         };
         tracks
             .into_iter()
-            .filter(|t| self.upgrade_wants(*t))
+            .filter(|t| self.upgrade_wants(*t) && (!album || !self.track_upgrade_dismissed(*t)))
             .filter_map(|t| self.lib.active_source(t).ok().flatten())
             .filter(|s| s.kind.is_local() && s.available && s.trashed_at.is_none() && s.quality_score > score::SAVED_STREAM)
             .collect()
@@ -531,7 +575,13 @@ impl Worker {
                 break;
             }
             let due = self.lib.upgrades_due(now_ms, 1).unwrap_or_default().into_iter().next();
-            let Some(item) = due.or_else(|| self.upgrade_new(bar)) else { break };
+            // Process freshly queued `New` items first, then try untried
+            // library candidates before recycling older `NoTorrent` retries.
+            let item = match due {
+                Some(i) if i.status == WishlistStatus::New => Some(i),
+                retry => self.upgrade_new(bar).or(retry),
+            };
+            let Some(item) = item else { break };
             // Good enough already (a download meanwhile, a lower bar): nothing
             // to look for.
             let line = self.upgrade_line(&item);
@@ -561,7 +611,7 @@ impl Worker {
 
     /// A new item for the worst file below `bar` that has none: its album's
     /// when more of the album is below it, else its track's.
-    fn upgrade_new(&mut self, bar: UpgradeBar) -> Option<WishlistItem> {
+    pub(super) fn upgrade_new(&mut self, bar: UpgradeBar) -> Option<WishlistItem> {
         let (track, release, quality) = self
             .lib
             .upgrade_candidates(bar.score(), CANDIDATES)
@@ -580,6 +630,7 @@ impl Worker {
                 .iter()
                 .filter(|t| t.has_local && t.quality.is_some_and(|q| below_bar(q, bar)))
                 .filter(|t| self.upgrade_wants(t.id))
+                .filter(|t| !self.track_has_active_or_dismissed_wish(t.id))
                 .filter(|t| {
                     t.quality.is_none_or(|q| q < score::CD_LOSSLESS)
                         || !self.lib.active_source(t.id).ok().flatten().is_some_and(|s| self.nothing_better(&s))
@@ -684,7 +735,18 @@ impl Worker {
             return;
         }
         let now = Self::now();
-        let next = next_search(self.upgrade_prefs().0, now).unwrap_or(now + RETRY_AFTER.as_millis() as i64);
+        let current = self.lib.get_wishlist_item(id).ok().flatten();
+        let attempts = current.as_ref().map_or(0, |i| i.attempts);
+        // A failed or non-improving fetch on a background upgrade backs off
+        // at least one step harder so the same track/album does not resurface
+        // days later.
+        let eff_attempts = if !found_nothing && current.as_ref().is_some_and(|i| i.better_than.is_none()) {
+            attempts.max(2)
+        } else {
+            attempts
+        };
+        let next = next_search_backed_off(self.upgrade_prefs().0, eff_attempts, now)
+            .unwrap_or(now + RETRY_AFTER.as_millis() as i64);
         let mut asked = false;
         self.set_item(id, |i| {
             i.status = WishlistStatus::NoTorrent;
@@ -706,6 +768,41 @@ impl Worker {
         self.publish_wishlist();
     }
 
+    /// When an album upgrade is kept as-is, also dismiss any open/waiting
+    /// track-level upgrades belonging to the same release so individual tracks
+    /// of that album do not pop back into «Подтверди» days later.
+    pub(super) fn dismiss_album_track_upgrades(&mut self, item: &WishlistItem) {
+        if item.scope != WishlistScope::Album {
+            return;
+        }
+        for track in self.album_tracks(item) {
+            for child in self.lib.wishlist_for_track(track).unwrap_or_default() {
+                if child.id == item.id
+                    || child.scope != WishlistScope::Track
+                    || child.origin != WishlistOrigin::Upgrade
+                    || matches!(
+                        child.status,
+                        WishlistStatus::Done
+                            | WishlistStatus::Dismissed
+                            | WishlistStatus::Searching
+                            | WishlistStatus::Downloading
+                    )
+                {
+                    continue;
+                }
+                self.upgrade_forget(child.id);
+                self.streaming.wish.turned.remove(&child.id);
+                self.set_item(child.id, |i| {
+                    i.status = WishlistStatus::Dismissed;
+                    i.next_try_at = None;
+                    i.candidates_json = None;
+                    i.note = Some(super::note_code(nikgob_core::i18n::status::WishNote::KeptFile));
+                });
+                self.wish_line_drop(child.id);
+            }
+        }
+    }
+
     /// «Оставить как есть» on a quality upgrade card (manual or automatic):
     /// dismisses the upgrade so it is not re-offered in the background (a
     /// manual click on «Найти качество лучше…» still searches again).
@@ -717,13 +814,15 @@ impl Worker {
         }
         log::info!("upgrade: the user keeps the file of {}", item.title.as_deref().unwrap_or("?"));
         self.upgrade_forget(id);
-        self.save_backoff();
         self.streaming.wish.turned.remove(&id);
         self.set_item(id, |i| {
             i.status = WishlistStatus::Dismissed;
             i.next_try_at = None;
+            i.candidates_json = None;
             i.note = Some(super::note_code(nikgob_core::i18n::status::WishNote::KeptFile));
         });
+        self.dismiss_album_track_upgrades(&item);
+        self.save_backoff();
         self.wish_line_drop(id);
         self.publish_wishlist();
         true
@@ -832,6 +931,7 @@ impl Worker {
             }
         };
         let Some(item) = item else { return };
+        self.clear_upgrade_dup_miss(&item);
         self.put_item(&item);
         log::info!(
             "upgrade: the user asks for better than {} ({above}) for {}",
@@ -978,11 +1078,41 @@ impl Worker {
         if matches!(item.status, WishlistStatus::Downloading | WishlistStatus::Confirm) {
             self.streaming.wish.confirmed_fetch.remove(&id);
             if let Some(key) = self.streaming.wish.offer_keys.remove(&id) {
-                self.note_failed_offer_key(item, &key);
+                if dup.is_some() {
+                    self.note_rejected_offer_key(item, &key);
+                } else {
+                    self.note_failed_offer_key(item, &key);
+                }
             }
             self.streaming.wish.from.remove(&id);
             self.streaming.wish.turned.remove(&id);
-            let next = self.wish_next_candidate(id);
+            let files = self.upgrade_files(item);
+            let already_lossless = !files.is_empty() && files.iter().all(|s| s.codec.is_lossless());
+            let dup_misses = if dup.is_some() && item.better_than.is_none() && already_lossless {
+                self.note_upgrade_dup_miss(item)
+            } else {
+                0
+            };
+            let no_more_sure = self.streaming.wish.cands.get(&id).is_none_or(|l| l.len() <= 1);
+            let next = if dup_misses >= 2 && no_more_sure {
+                log::info!(
+                    "upgrade: {} downloaded {} non-improving copies over an existing lossless file, retiring background upgrade",
+                    item.title.as_deref().unwrap_or("?"),
+                    dup_misses
+                );
+                self.upgrade_forget(id);
+                self.save_backoff();
+                self.set_item(id, |i| {
+                    i.status = WishlistStatus::Dismissed;
+                    i.next_try_at = None;
+                    i.candidates_json = None;
+                    i.note = Some(super::note_code(nikgob_core::i18n::status::WishNote::NothingBetter));
+                });
+                self.publish_wishlist();
+                Next::NotFound
+            } else {
+                self.wish_next_candidate(id)
+            };
             // The import's own line says what else came of it (left out,
             // failed); a copy that was no better is said here too.
             let Some(dup) = dup else { return };
@@ -1111,6 +1241,22 @@ mod tests {
         assert_eq!(next_search(UpgradeEvery::Never, 1_000), None);
         assert_eq!(v::Prefs::default().upgrade_every, UpgradeEvery::Week, "weekly unless the user says");
         assert!(!v::Prefs::default().upgrade_auto, "a found copy is asked about unless the user says");
+
+        // Exponential backoff grows with attempts and caps at 30d (Day) or 90d (Week/Month).
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 0, 1_000), Some(1_000 + 7 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 1, 1_000), Some(1_000 + 7 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 2, 1_000), Some(1_000 + 14 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 3, 1_000), Some(1_000 + 28 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 4, 1_000), Some(1_000 + 56 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 5, 1_000), Some(1_000 + 90 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Week, 20, 1_000), Some(1_000 + 90 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Day, 1, 1_000), Some(1_000 + DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Day, 3, 1_000), Some(1_000 + 4 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Day, 8, 1_000), Some(1_000 + 30 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Month, 1, 1_000), Some(1_000 + 30 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Month, 2, 1_000), Some(1_000 + 60 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Month, 3, 1_000), Some(1_000 + 90 * DAY));
+        assert_eq!(next_search_backed_off(UpgradeEvery::Never, 3, 1_000), None);
     }
 
     /// «Только lossless» looks again for every lossy file, «MP3 320 и выше»

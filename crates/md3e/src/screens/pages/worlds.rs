@@ -194,6 +194,9 @@ pub fn show(ui: &mut Ui, grid: Grid, state: &ViewState, n: usize, pages: &mut Pa
     }
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), room), Sense::hover());
     let card = Rect::from_min_size(pos2(grid.left, row.top()), vec2(grid.width, (k * h2).max(1.0)));
+    if !ui.is_rect_visible(card) {
+        return None;
+    }
     let full = Rect::from_min_size(card.min, vec2(grid.width, h2));
 
     // Which world is chosen: kept while the page lives, else the playing one,
@@ -342,7 +345,7 @@ fn stage(
         let off = anim::f32(&ctx, Id::new("home-world-strip"), page_x(page, per, base, chosen), theme.motion.default_spatial);
         let mut strip = ui.new_child(UiBuilder::new().max_rect(area).id_salt("home-world-row"));
         // The focus ring and the hover zoom keep a few points round the tiles.
-        strip.set_clip_rect(area.expand2(vec2(0.0, 4.0)).intersect(ui.clip_rect()));
+        strip.set_clip_rect(area.expand2(vec2(4.0, 4.0)).intersect(ui.clip_rect()));
         let mut x = 0.0;
         for (i, w) in worlds.iter().enumerate() {
             let is_chosen = w.key == world.key;
@@ -388,7 +391,7 @@ fn stage(
             paint_drift(ui, rect, world.cover.as_ref().map(|c| c.uri()).as_deref(), fly, 1.0, (0.0, 0.0), 1.0);
         }
         _ => {
-            let (zoom, shift) = drift(&ctx, cover_hover && !theme.reduced_motion, theme.reduced_motion);
+            let (zoom, shift) = drift(ui, cover, cover_hover, theme.reduced_motion);
             paint_sharp(ui, cover, world, corners, zoom, shift);
         }
     }
@@ -506,18 +509,22 @@ fn tile(ui: &mut Ui, rect: Rect, radius: f32, w: &World, s: &ColorScheme, i: usi
 
 /// The slow drift of the stage cover: 1 → 1.06 and a shift of −1.2 % /
 /// −0.8 %, 30 s there and 30 back (ease in and out), stopped while `hold`.
-fn drift(ctx: &Context, hold: bool, reduced: bool) -> (f32, (f32, f32)) {
-    if reduced {
+fn drift(ui: &Ui, cover: Rect, hold: bool, reduced: bool) -> (f32, (f32, f32)) {
+    if reduced || !ui.is_rect_visible(cover) {
         return (1.0, (0.0, 0.0));
     }
+    let ctx = ui.ctx();
+    let paused = hold || !ctx.input(|i| i.focused);
     let now = anim::now(ctx);
     let id = Id::new("home-world-drift");
     let (phase, last) = ctx.data(|d| d.get_temp::<(f64, f64)>(id)).unwrap_or((0.0, now));
     let dt = (now - last).clamp(0.0, 0.25);
-    let phase = if hold { phase } else { phase + dt };
+    let phase = if paused { phase } else { phase + dt };
     ctx.data_mut(|d| d.insert_temp(id, (phase, now)));
     // A tenth of a second is far under a pixel of this drift.
-    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    if !paused {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     let x = (phase % 60.0) / 30.0;
     let tri = if x < 1.0 { x } else { 2.0 - x } as f32;
     let e = 0.5 - 0.5 * (std::f32::consts::PI * tri).cos();
@@ -860,6 +867,32 @@ fn world_card(ui: &mut Ui, rect: Rect, c: &WorldCard, s: &ColorScheme, salt: imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_visible_active_drift_schedules_a_repaint() {
+        for (visible, hold, reduced, focused) in [
+            (false, false, false, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (true, false, false, false),
+            (true, false, false, true),
+        ] {
+            let ctx = Context::default();
+            let input = egui::RawInput { focused, ..Default::default() };
+            // Drain the first frame's repaint before observing drift alone.
+            for _ in 0..3 {
+                ctx.run_ui(input.clone(), |_| {}).textures_delta.clear();
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                let clip = ui.clip_rect();
+                let at = if visible { clip.min } else { clip.max + vec2(10.0, 10.0) };
+                assert!(!ctx.has_requested_repaint());
+                drift(ui, Rect::from_min_size(at, vec2(20.0, 20.0)), hold, reduced);
+                assert_eq!(ctx.has_requested_repaint(), visible && !hold && !reduced && focused);
+            });
+            out.textures_delta.clear();
+        }
+    }
 
     /// The worlds card's ⋮ can play the world next or queue it, and offers
     /// «Убрать из ряда» only while there is another world to show.

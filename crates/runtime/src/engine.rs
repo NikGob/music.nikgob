@@ -48,9 +48,9 @@ impl Engine {
 
     /// Hands `item` over as the next item, unless the engine already holds
     /// exactly that one (the same entry from the same source at the same
-    /// speed and gain). Clearing always goes through.
+    /// speed and gain). The absence of a request also means the slot is clear.
     pub(crate) fn set_next(&mut self, item: Option<PlayRequest>) {
-        if item.is_some() && item == self.next {
+        if item == self.next {
             return;
         }
         self.next = item.clone();
@@ -181,6 +181,17 @@ mod tests {
     }
 
     #[test]
+    fn clearing_an_empty_slot_never_reaches_playback() {
+        let calls = Calls::default();
+        let mut engine = Engine::new(Box::new(calls.clone()));
+        engine.set_next(None);
+        engine.set_next(Some(req(2, "b.flac")));
+        engine.let_go(2);
+        engine.set_next(None);
+        assert_eq!(calls.take(), ["next 2"]);
+    }
+
+    #[test]
     fn the_same_next_item_is_handed_over_once() {
         let calls = Calls::default();
         let mut e = Engine::new(Box::new(calls.clone()));
@@ -200,11 +211,11 @@ mod tests {
         same.gain_db = -4.0;
         e.set_next(Some(same.clone()));
         assert_eq!(calls.take(), Vec::<String>::new());
-        // Cleared, it is handed over again; clearing always reaches it.
+        // Cleared, it is handed over again; only the first clear reaches it.
         e.set_next(None);
         e.set_next(None);
         e.set_next(Some(same.clone()));
-        assert_eq!(calls.take(), ["next none", "next none", "next 3"]);
+        assert_eq!(calls.take(), ["next none", "next 3"]);
         // Other calls go through untouched.
         e.seek(Duration::from_secs(1));
         assert_eq!(calls.take(), ["seek"]);

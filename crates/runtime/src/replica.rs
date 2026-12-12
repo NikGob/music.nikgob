@@ -442,6 +442,7 @@ impl Worker {
             return;
         }
         let n = ids.len();
+        self.storage_changed();
         log::info!("replica: {n} master files moved to the Trash, {stayed} masters stay");
         let text = if stayed > 0 {
             format!("{}: {n}, {}: {stayed}", s.masters_trashed, s.masters_stayed_count)
@@ -479,6 +480,9 @@ impl Worker {
 
     fn replica_undone(&mut self, back: Vec<String>, failed: usize) {
         let n = back.len();
+        if n > 0 {
+            self.storage_changed();
+        }
         self.replica.kept.extend(back);
         self.replica.due = None;
         let s = activity_in(self.locale());

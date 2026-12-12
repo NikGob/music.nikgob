@@ -690,7 +690,15 @@ fn paint(
         )
         .clamp(0.0, 1.0);
         if hover > 0.001 {
-            painter.rect_filled(slot.expand2(vec2(10.0, 6.0 * room)), 14, s.on_surface.gamma_multiply(0.06 * whole * room * hover));
+            // With the text, off the pixel grid: snapped, it would shake
+            // against the line as the lines glide.
+            crate::components::paint::container_smooth(
+                &painter,
+                slot.expand2(vec2(10.0, 6.0 * room)),
+                crate::components::paint::Radii::all(14.0),
+                s.on_surface.gamma_multiply(0.06 * whole * room * hover),
+                egui::Stroke::NONE,
+            );
         }
         let DisplayLine::Line(j) = *item else {
             if let DisplayLine::Interlude { start, end, .. } = *item {

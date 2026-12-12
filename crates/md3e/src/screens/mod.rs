@@ -1415,7 +1415,7 @@ impl Md3eUi {
                 .max_rect(page_ui_rect)
                 .id_salt(("page", self.stack.len())),
         );
-        page_ui.set_clip_rect(page_rect);
+        page_ui.set_clip_rect(page_rect.expand2(vec2(6.0, 0.0)).intersect(content));
         page_ui.multiply_opacity((1.0 - k.abs()).clamp(0.0, 1.0));
         let bar_shown = state.player.current.is_some()
             || !state.queue.next.is_empty()

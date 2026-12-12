@@ -253,7 +253,7 @@ impl Slider {
                         pos2(rect.left(), cy - t * 0.5),
                         pos2(rect.right(), cy + t * 0.5),
                     );
-                    paint::container(
+                    paint::container_smooth(
                         ui.painter(),
                         track_rect,
                         Radii::all(t * 0.5),
@@ -266,7 +266,7 @@ impl Slider {
                             pos2(rect.left(), cy - t * 0.5),
                             pos2((rect.left() + fill_w).min(rect.right()), cy + t * 0.5),
                         );
-                        paint::container(
+                        paint::container_smooth(
                             ui.painter(),
                             fill_rect,
                             Radii::all(t * 0.5),
@@ -283,7 +283,7 @@ impl Slider {
                         let thumb = Rect::from_center_size(pos2(tx, cy), vec2(tw, th));
                         let shadow_a =
                             ((if theme.dark { 52.0 } else { 26.0 }) * hover_k).round() as u8;
-                        paint::container(
+                        paint::container_smooth(
                             ui.painter(),
                             thumb.translate(vec2(0.0, 1.0)),
                             Radii::all(shape::FULL),
@@ -292,7 +292,7 @@ impl Slider {
                         );
                         let rim = Color32::WHITE
                             .gamma_multiply((if theme.dark { 0.45 } else { 0.85 }) * hover_k);
-                        paint::container(
+                        paint::container_smooth(
                             ui.painter(),
                             thumb,
                             Radii::all(shape::FULL),
@@ -362,7 +362,7 @@ impl Slider {
                         pos2(rect.right(), cy + t * 0.5),
                     );
                     if right.width() > 0.5 {
-                        paint::container(
+                        paint::container_smooth(
                             ui.painter(),
                             right,
                             Radii([2.0, t * 0.5, t * 0.5, 2.0]),
@@ -404,7 +404,7 @@ impl Slider {
                                 pos2(rect.left(), cy - thickness * 0.5),
                                 pos2(left_end, cy + thickness * 0.5),
                             );
-                            paint::container(
+                            paint::container_smooth(
                                 ui.painter(),
                                 bar,
                                 Radii([thickness * 0.5, end_r, end_r, thickness * 0.5]),
@@ -420,7 +420,7 @@ impl Slider {
                     let handle =
                         Rect::from_center_size(pos2(x, cy), vec2(handle_w, handle_h));
                     if hover_k > 0.01 {
-                        paint::container(
+                        paint::container_smooth(
                             ui.painter(),
                             handle.expand(3.0),
                             Radii::all(shape::FULL),
@@ -428,14 +428,14 @@ impl Slider {
                             Stroke::NONE,
                         );
                     }
-                    paint::container(
+                    paint::container_smooth(
                         ui.painter(),
                         handle.translate(vec2(0.0, 1.0)),
                         Radii::all(shape::FULL),
                         Color32::from_black_alpha(if theme.dark { 48 } else { 22 }),
                         Stroke::NONE,
                     );
-                    paint::container(
+                    paint::container_smooth(
                         ui.painter(),
                         handle,
                         Radii::all(shape::FULL),
@@ -458,7 +458,7 @@ impl Slider {
                         id.with("indicator"),
                     ));
                     paint::shadow(&layer, bubble, Radii::all(shape::FULL), Elevation::Level2);
-                    paint::container(
+                    paint::container_smooth(
                         &layer,
                         bubble,
                         Radii::all(shape::FULL),
@@ -532,7 +532,7 @@ impl Slider {
                     pos2(rect.right(), cy + t * 0.5),
                 );
                 if right.width() > 0.5 {
-                    paint::container(
+                    paint::container_smooth(
                         ui.painter(),
                         right,
                         Radii([2.0, shape::FULL, shape::FULL, 2.0]),
@@ -574,7 +574,7 @@ impl Slider {
                             pos2(rect.left(), cy - thickness * 0.5),
                             pos2(left_end, cy + thickness * 0.5),
                         );
-                        paint::container(
+                        paint::container_smooth(
                             ui.painter(),
                             bar,
                             Radii([thickness * 0.5, end_r, end_r, thickness * 0.5]),
@@ -589,7 +589,7 @@ impl Slider {
 
                 // Handle bar.
                 let handle = Rect::from_center_size(pos2(x, cy), vec2(handle_w, height));
-                paint::container(
+                paint::container_smooth(
                     ui.painter(),
                     handle,
                     Radii::all(shape::FULL),
@@ -611,7 +611,7 @@ impl Slider {
                         egui::Order::Tooltip,
                         id.with("indicator"),
                     ));
-                    paint::container(
+                    paint::container_smooth(
                         &layer,
                         bubble,
                         Radii::all(shape::FULL),
@@ -722,8 +722,15 @@ fn wave_path(
     } else {
         let cap = Rect::from_min_max(pos2(last.x, last.y - half), pos2(last.x + half, last.y + half));
         let r = end_radius.max(0.0);
-        paint::container(ui.painter(), cap, Radii([0.0, r, r, 0.0]), stroke.color, Stroke::NONE);
+        paint::container_smooth(ui.painter(), cap, Radii([0.0, r, r, 0.0]), stroke.color, Stroke::NONE);
     }
+}
+
+/// A straight piece of a track at its exact place: a line segment would be
+/// moved to whole pixels, and an end that moves with the playback would jump
+/// a pixel at a time.
+fn smooth_segment(painter: &egui::Painter, points: [Pos2; 2], stroke: impl Into<Stroke>) {
+    painter.add(Shape::Path(PathShape::line(points.to_vec(), stroke.into())));
 }
 
 /// The wave's phase (0..TAU) of the slider `id`. It advances while `running`
@@ -785,7 +792,7 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
         );
         let track_start = x + 4.0 + thick * 0.5;
         if track_start < rect.right() - thick * 0.5 {
-            ui.painter().line_segment(
+            smooth_segment(ui.painter(), 
                 [pos2(track_start, cy), pos2(rect.right() - thick * 0.5, cy)],
                 Stroke::new(thick, track),
             );
@@ -818,10 +825,10 @@ pub fn wavy_progress_indeterminate(ui: &mut Ui, width: f32) -> Response {
     let active_col = glass.map_or(s.primary, |st| st.active);
     // The track before the piece and after it, 4 dp away.
     if tail - 4.0 - thick > left {
-        ui.painter().line_segment([pos2(left, cy), pos2(tail - 4.0 - thick, cy)], track);
+        smooth_segment(ui.painter(), [pos2(left, cy), pos2(tail - 4.0 - thick, cy)], track);
     }
     if head + 4.0 + thick < right {
-        ui.painter().line_segment([pos2(head + 4.0 + thick, cy), pos2(right, cy)], track);
+        smooth_segment(ui.painter(), [pos2(head + 4.0 + thick, cy), pos2(right, cy)], track);
     }
     if head > tail {
         let amp = if theme.reduced_motion {
@@ -1121,6 +1128,38 @@ mod tests {
         let late = at(5.05 + 3600.0, true);
         let max_step = 0.1 * 0.6 * TAU;
         assert!(((late - c).rem_euclid(TAU)) <= max_step + 1e-3, "{c} -> {late}");
+    }
+
+    #[test]
+    fn a_flat_progress_bar_is_drawn_at_its_exact_place() {
+        // Whole pixels would make a slowly growing bar tick along a pixel at
+        // a time: every rectangle of the slider keeps its exact place, and the
+        // played part ends where the value says, not at a rounded pixel.
+        let ctx = context();
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 120.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                Slider::new("exact", 0.3337).width(300.0).show(ui);
+            },
+        );
+        let mut rects = Vec::new();
+        for clipped in &out.shapes {
+            if let Shape::Rect(r) = &clipped.shape {
+                rects.push(r.clone());
+            }
+        }
+        out.drop_without_applying_deltas();
+        assert!(!rects.is_empty(), "the slider draws rectangles");
+        assert!(rects.iter().all(|r| r.round_to_pixels == Some(false)), "no rectangle is moved to whole pixels");
+        assert!(
+            rects.iter().any(|r| (r.rect.right() - r.rect.right().round()).abs() > 0.01),
+            "some edge sits between pixels: {:?}",
+            rects.iter().map(|r| r.rect).collect::<Vec<_>>()
+        );
     }
 
     #[test]

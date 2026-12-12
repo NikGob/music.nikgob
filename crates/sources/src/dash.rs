@@ -6,7 +6,10 @@
 //! and writes a plain `.flac` without decoding anything.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
+
+use futures_util::{StreamExt, stream};
 
 use nikgob_core::source::{Progress, SourceError};
 use tokio::io::AsyncWriteExt as _;
@@ -415,12 +418,13 @@ async fn fetch_segment_with_token(
     http: &reqwest::Client,
     url: &str,
     token: Option<&str>,
-    retries_left: &mut u32,
-) -> Result<Vec<u8>, SourceError> {
+    retries_left: &AtomicU32,
+) -> Result<impl std::ops::Deref<Target = [u8]> + use<>, SourceError> {
     match read_bytes(http, url, token).await {
         Ok(b) => Ok(b),
-        Err(e) if *retries_left > 0 && transient_segment(&e) => {
-            *retries_left -= 1;
+        Err(e) if transient_segment(&e)
+            && retries_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() =>
+        {
             tokio::time::sleep(SEGMENT_RETRY_WAIT).await;
             read_bytes(http, url, token).await
         }
@@ -428,28 +432,32 @@ async fn fetch_segment_with_token(
     }
 }
 
-async fn fetch_segment(http: &reqwest::Client, url: &str, retries_left: &mut u32) -> Result<Vec<u8>, SourceError> {
-    fetch_segment_with_token(http, url, None, retries_left).await
-}
-
 /// The `.flac` of `plan` into `dest`, through a `.part` file renamed when
 /// whole.
 pub async fn write_flac(http: &reqwest::Client, plan: &Plan, dest: &Path, progress: &Progress) -> Result<PathBuf, SourceError> {
     let io = |e: std::io::Error| SourceError::Io(e.to_string());
-    let mut retries = MAX_SEGMENT_RETRIES;
-    let init = fetch_segment(http, &plan.init, &mut retries).await?;
+    let retries = AtomicU32::new(MAX_SEGMENT_RETRIES);
+    let init = fetch_segment_with_token(http, &plan.init, None, &retries).await?;
     let header = flac_header(&init)?;
     if let Some(dir) = dest.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(io)?;
     }
     let part = dest.with_extension("flac.part");
-    let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut done = header.len() as u64;
     let result: Result<(), SourceError> = async {
         file.write_all(&header).await.map_err(io)?;
         progress(done, plan.total);
-        for n in 0..plan.count {
-            let segment = fetch_segment(http, &plan.segment(n), &mut retries).await?;
+        let budget = &retries;
+        let mut media = stream::iter(0..plan.count)
+            .map(|n| async move {
+                let url = plan.segment(n);
+                fetch_segment_with_token(http, &url, None, budget).await
+            })
+            .buffered(4);
+        while let Some(segment) = media.next().await {
+            let segment = segment?;
             let payload = frames(&segment)?;
             file.write_all(payload).await.map_err(io)?;
             done += payload.len() as u64;
@@ -485,20 +493,27 @@ pub async fn write_flac_segments(
         return Err(SourceError::Parse("DASH segment list has no media segments".into()));
     }
     let io = |e: std::io::Error| SourceError::Io(e.to_string());
-    let mut retries = MAX_SEGMENT_RETRIES;
-    let init = fetch_segment_with_token(http, init_url, init_tok.as_deref(), &mut retries).await?;
+    let retries = AtomicU32::new(MAX_SEGMENT_RETRIES);
+    let init = fetch_segment_with_token(http, init_url, init_tok.as_deref(), &retries).await?;
     let header = flac_header(&init)?;
     if let Some(dir) = dest.parent() {
         tokio::fs::create_dir_all(dir).await.map_err(io)?;
     }
     let part = dest.with_extension("flac.part");
-    let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut done = header.len() as u64;
     let result: Result<(), SourceError> = async {
         file.write_all(&header).await.map_err(io)?;
         progress(done, total);
-        for (url, tok) in media {
-            let segment = fetch_segment_with_token(http, url, tok.as_deref(), &mut retries).await?;
+        let mut pending = stream::iter(0..media.len())
+            .map(|i| {
+                let (url, tok) = &media[i];
+                fetch_segment_with_token(http, url, tok.as_deref(), &retries)
+            })
+            .buffered(4);
+        while let Some(segment) = pending.next().await {
+            let segment = segment?;
             let payload = frames(&segment)?;
             file.write_all(payload).await.map_err(io)?;
             done += payload.len() as u64;
@@ -533,7 +548,7 @@ pub(crate) fn classify(status: reqwest::StatusCode, body: &str, retry_after: Opt
 }
 
 /// The bytes of `url` (a segment, an MPD), with a bearer token when given.
-pub(crate) async fn read_bytes(http: &reqwest::Client, url: &str, token: Option<&str>) -> Result<Vec<u8>, SourceError> {
+pub(crate) async fn read_bytes(http: &reqwest::Client, url: &str, token: Option<&str>) -> Result<impl std::ops::Deref<Target = [u8]> + AsRef<[u8]> + use<>, SourceError> {
     let mut req = http.get(url).timeout(PAGE_TIMEOUT);
     if let Some(token) = token {
         req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
@@ -550,7 +565,7 @@ pub(crate) async fn read_bytes(http: &reqwest::Client, url: &str, token: Option<
         let body = resp.text().await.unwrap_or_default();
         return Err(classify(status, &body, retry_after));
     }
-    resp.bytes().await.map(|b| b.to_vec()).map_err(unreachable)
+    resp.bytes().await.map_err(unreachable)
 }
 
 #[cfg(test)]

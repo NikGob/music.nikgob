@@ -89,10 +89,10 @@ macro_rules! release_whole_expr {
 /// tracks falls back to its own like row.
 macro_rules! release_liked_expr {
     () => {
-        "(SELECT CASE WHEN NOT album_likes_tracks()
+        "(CASE WHEN NOT album_likes_tracks()
                      THEN EXISTS (SELECT 1 FROM likes l WHERE l.target_kind = 'release'
                                      AND l.target_id = r.id AND l.deleted = 0)
-                     WHEN COUNT(*) = 0
+                 ELSE (SELECT CASE WHEN COUNT(*) = 0
                      THEN EXISTS (SELECT 1 FROM likes l WHERE l.target_kind = 'release'
                                      AND l.target_id = r.id AND l.deleted = 0)
                      ELSE COUNT(*) = SUM(EXISTS (SELECT 1 FROM likes l WHERE l.target_kind = 'track'
@@ -101,8 +101,8 @@ macro_rules! release_liked_expr {
             FROM track t
            WHERE t.release_id = r.id AND t.deleted_at IS NULL AND t.in_library = 1
              AND (t.has_local = 1 OR NOT EXISTS (
-                     SELECT 1 FROM track t2 WHERE t2.release_id = r.id
-                        AND t2.deleted_at IS NULL AND t2.has_local = 1)))"
+                     SELECT 1 FROM track t2 INDEXED BY track_release WHERE t2.release_id = r.id
+                        AND t2.deleted_at IS NULL AND t2.has_local = 1))) END)"
     };
 }
 

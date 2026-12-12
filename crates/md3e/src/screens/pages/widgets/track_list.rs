@@ -105,42 +105,70 @@ pub fn track_list_ext(
     pages: &mut PageState,
     out: &mut Vec<Command>,
 ) -> Option<Route> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let mut nav = None;
     let two_line = lead == Lead::Cover || is_compilation(tracks);
-    let (mut dragging, mut dropped, mut dragging_line) = (None, None, None);
-    let drag_key = ui.id().with(("track-list-drag", id));
-    let pinned = if opts.reorder { ui.ctx().data(|d| d.get_temp::<usize>(drag_key)) } else { None };
-    let every: Vec<ReleaseLine>;
-    let lines = match opts.lines {
-        Some(l) => l,
-        None => {
-            every = (0..tracks.len()).map(ReleaseLine::Track).collect();
-            &every
-        }
-    };
-    let disc_of = |l: &ReleaseLine| match *l {
-        ReleaseLine::Track(i) => tracks[i].disc_no.max(1),
-        ReleaseLine::Hole { disc, .. } => disc.max(1),
-    };
-    // An album on several discs numbers each disc from 1: a "Диск N" line
-    // above each, or the numbers would read as broken.
-    let discs = lead == Lead::Number && lines.iter().any(|l| disc_of(l) != disc_of(&lines[0]));
-    let versions_at = opts.versions_at.filter(|&at| at < lines.len());
-    let wish = WishIndex::of(ui.ctx(), &state.downloads.wishlist);
     let album = match from {
         PlayFrom::Release(r) | PlayFrom::ReleaseAs(r, _) => Some(*r),
         _ => None,
     };
+    render_tracks(
+        ui, id, tracks.len(), |i| &tracks[i], lead, two_line, album, |i| play_from(from, tracks, i),
+        opts, state, pages, out,
+    )
+}
+
+/// Borrow the visible history rows and build the queue only when playback starts.
+pub fn history_tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
+    let entries = &state.history.entries;
+    render_tracks(
+        ui, "history-tracks", entries.len(), |i| &entries[i].track, Lead::Cover, true, None,
+        |i| Command::PlayTracks {
+            tracks: entries.iter().map(|e| e.track.id).collect(),
+            start: entries.iter().position(|e| e.track.id == entries[i].track.id).unwrap_or(i),
+            context: nikgob_view::QueueOrigin::Library,
+        },
+        TrackListOpts::default(), state, pages, out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tracks<'a>(
+    ui: &mut Ui,
+    id: &str,
+    count: usize,
+    track: impl Fn(usize) -> &'a TrackRow,
+    lead: Lead,
+    two_line: bool,
+    album: Option<nikgob_view::ReleaseId>,
+    play: impl Fn(usize) -> Command,
+    opts: TrackListOpts<'_>,
+    state: &ViewState,
+    pages: &mut PageState,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    let s = Theme::get(ui.ctx()).scheme;
+    let mut nav = None;
+    let (mut dragging, mut dropped, mut dragging_line) = (None, None, None);
+    let drag_key = ui.id().with(("track-list-drag", id));
+    let pinned = if opts.reorder { ui.ctx().data(|d| d.get_temp::<usize>(drag_key)) } else { None };
+    let n = opts.lines.map_or(count, |lines| lines.len());
+    let line = |j: usize| opts.lines.map_or(ReleaseLine::Track(j), |lines| lines[j]);
+    let disc_of = |j| match line(j) {
+        ReleaseLine::Track(i) => track(i).disc_no.max(1),
+        ReleaseLine::Hole { disc, .. } => disc.max(1),
+    };
+    // Only multi-disc albums need a heading above each disc.
+    let discs = lead == Lead::Number && (1..n).any(|j| disc_of(j) != disc_of(0));
+    let versions_at = opts.versions_at.filter(|&at| at < n);
+    let wish = WishIndex::of(ui.ctx(), &state.downloads.wishlist);
     let mut row = |ui: &mut Ui, j: usize, nav: &mut Option<Route>| -> Option<Response> {
-        let i = match lines[j] {
+        let i = match line(j) {
             ReleaseLine::Track(i) => i,
             ReleaseLine::Hole { no, .. } => {
                 let album = album.filter(|_| !opts.no_hole_download);
                 return Some(hole_row(ui, id, j, no, album, &wish, state, out));
             }
         };
-        let t = &tracks[i];
+        let t = track(i);
         let o = track_row(ui, id, i, t, lead, two_line, opts, &wish, state, out);
         if let Some(r) = o.link.clone() {
             *nav = Some(r);
@@ -161,7 +189,7 @@ pub fn track_list_ext(
         // Desktop convention: double-click plays; on the playing row it
         // pauses. The ▶ on the cover / number plays with one click.
         if o.response.double_clicked() || o.play_clicked {
-            out.push(if is_cur { Command::TogglePlay } else { play_from(from, tracks, i) });
+            out.push(if is_cur { Command::TogglePlay } else { play(i) });
         }
         let menu_key = Id::new(("pl-track-menu", id, i));
         match opts.playlist {
@@ -196,13 +224,13 @@ pub fn track_list_ext(
     };
     let mut versions_toggle = None;
     let rects: Vec<Rect> = if discs || versions_at.is_some() {
-        let mut rects = Vec::with_capacity(lines.len());
-        for j in 0..lines.len() {
-            let disc = disc_of(&lines[j]);
+        let mut rects = Vec::with_capacity(if opts.reorder { n } else { 0 });
+        for j in 0..n {
+            let disc = disc_of(j);
             let versions_head = versions_at == Some(j);
             let head = if versions_head {
                 Some(i18n::pages().versions_head.to_owned())
-            } else if discs && versions_at.is_none_or(|at| j < at) && (j == 0 || disc_of(&lines[j - 1]) != disc) {
+            } else if discs && versions_at.is_none_or(|at| j < at) && (j == 0 || disc_of(j - 1) != disc) {
                 Some(i18n::pages::fmt_disc(disc))
             } else {
                 None
@@ -227,14 +255,14 @@ pub fn track_list_ext(
                 });
                 ui.add_space(4.0);
             }
-            if let Some(r) = row(ui, j, &mut nav) {
+            if let Some(r) = row(ui, j, &mut nav) && opts.reorder {
                 rects.push(r.rect);
             }
         }
         rects
     } else {
         let row_h = if two_line { crate::components::list::TWO_LINE } else { crate::components::list::ONE_LINE };
-        virtual_rows_pinned(ui, (id, "rows"), lines.len(), row_h, pinned, |ui, j| {
+        virtual_rows_pinned(ui, (id, "rows"), n, row_h, pinned, opts.reorder, |ui, j| {
             row(ui, j, &mut nav);
         })
     };
@@ -252,7 +280,7 @@ pub fn track_list_ext(
     if let Some(pl) = opts.playlist.filter(|_| opts.reorder)
         && let Some(i) = dragging.or(dropped)
     {
-        reorder(ui, pl, tracks, &rects, i, dragging.is_some(), out);
+        reorder(ui, pl, track(i).id, &rects, i, dragging.is_some(), out);
     }
     nav
 }
@@ -609,7 +637,7 @@ fn playlist_track_pick(
 fn reorder(
     ui: &Ui,
     playlist: PlaylistId,
-    tracks: &[TrackRow],
+    track: TrackId,
     rows: &[Rect],
     from: usize,
     live: bool,
@@ -623,7 +651,7 @@ fn reorder(
     };
     // Insertion slot in the original order, then its index after removal.
     let slot = rows.iter().take_while(|r| r.center().y < pointer.y).count();
-    let to = if slot > from { slot - 1 } else { slot }.min(tracks.len().saturating_sub(1));
+    let to = if slot > from { slot - 1 } else { slot }.min(rows.len().saturating_sub(1));
     if live {
         crate::set_control_drag(ctx);
         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -648,7 +676,7 @@ fn reorder(
         }
         ctx.request_repaint();
     } else if to != from {
-        out.push(Command::MoveInPlaylist { playlist, track: tracks[from].id, to });
+        out.push(Command::MoveInPlaylist { playlist, track, to });
     }
 }
 

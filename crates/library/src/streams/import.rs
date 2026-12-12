@@ -500,12 +500,35 @@ impl Library {
     /// A cached value (discography lookups and the like), with the time it
     /// was stored. Not user data: never exported.
     pub fn cache_get(&self, key: &str) -> Result<Option<(UnixMs, String)>> {
-        self.read(|c| {
+        self.read_one(|c| {
             let Some(v) = meta_get(c, &format!("{CACHE_PREFIX}{key}"))? else {
                 return Ok(None);
             };
             Ok(v.split_once('|')
                 .and_then(|(at, value)| Some((at.parse().ok()?, value.to_owned()))))
+        })
+    }
+
+    /// Full cache keys starting with the literal prefix, as passed to cache_get.
+    pub fn cache_prefix(&self, prefix: &str) -> Result<std::collections::HashMap<String, (i64, String)>> {
+        self.read_one(|c| {
+            let mut stmt = c.prepare_cached("SELECT key, value FROM meta WHERE key >= ?1 ORDER BY key")?;
+            let prefix = format!("{CACHE_PREFIX}{prefix}");
+            let mut rows = stmt.query([&prefix])?;
+            let mut out = std::collections::HashMap::new();
+            while let Some(row) = rows.next()? {
+                let key: String = row.get(0)?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                let v: String = row.get(1)?;
+                if let Some((at, value)) = v.split_once('|')
+                    && let Ok(at) = at.parse()
+                {
+                    out.insert(key[CACHE_PREFIX.len()..].to_owned(), (at, value.to_owned()));
+                }
+            }
+            Ok(out)
         })
     }
 

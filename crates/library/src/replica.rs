@@ -674,11 +674,22 @@ impl Library {
     /// What the file at `path` hashed to when it had `size` bytes and was
     /// changed at `mtime_ms`: (size, mtime, hash).
     pub fn file_stamp(&self, path: &str) -> Result<Option<(u64, i64, String)>> {
-        self.read(|c| {
+        self.read_one(|c| {
             Ok(c.query_row("SELECT size_bytes, mtime_ms, file_hash FROM file_stamp WHERE path = ?1", [path], |r| {
                 Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
             })
             .optional()?)
+        })
+    }
+
+    /// Cached stamps by stored path, for a whole replica plan.
+    pub fn file_stamps_all(&self) -> Result<HashMap<String, (u64, i64, String)>> {
+        self.read_one(|c| {
+            let mut stmt = c.prepare_cached("SELECT path, size_bytes, mtime_ms, file_hash FROM file_stamp")?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get(0)?, (r.get::<_, i64>(1)?.max(0) as u64, r.get(2)?, r.get(3)?)))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 

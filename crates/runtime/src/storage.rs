@@ -26,12 +26,16 @@ const BUSY: Duration = Duration::from_secs(30);
 /// again this often anyway.
 const REFRESH: Duration = Duration::from_secs(10 * 60);
 
+type DiskPaths = Vec<(PathBuf, String)>;
+
 /// The worker's side of the count.
 pub(crate) struct Storage {
     /// The library changed since the count (and when it last did).
     changed: Option<Instant>,
     /// The first change not counted yet.
     pending: Option<Instant>,
+    /// Locations used to refresh disk space without walking files again.
+    places: Option<DiskPaths>,
     /// A count is on its way.
     busy: bool,
     /// When the last count was started.
@@ -44,7 +48,7 @@ impl Default for Storage {
     fn default() -> Self {
         // The first count right after the start.
         let at = Instant::now().checked_sub(QUIET).unwrap_or_else(Instant::now);
-        Self { changed: Some(at), pending: Some(at), busy: false, last: None, cleaning: false }
+        Self { places: None, changed: Some(at), pending: Some(at), busy: false, last: None, cleaning: false }
     }
 }
 
@@ -75,6 +79,9 @@ impl Worker {
         if !self.storage.due(now) {
             return;
         }
+        let cached = self.storage.places.take()
+            .filter(|_| self.storage.changed.is_none())
+            .map(|places| (self.state.read().downloads.storage.clone(), places));
         let (library_dir, masters_dir) = {
             let s = self.state.read();
             (s.prefs.library_dir.clone(), s.prefs.masters_dir.clone())
@@ -88,7 +95,12 @@ impl Worker {
         self.storage.pending = None;
         self.storage.last = Some(now);
         let spawned = std::thread::Builder::new().name("nikgob-storage".into()).spawn(move || {
-            let view = count(&lib, &root, &library_dir, &masters_dir);
+            let view = if let Some((mut view, places)) = cached {
+                view.disks = disk_space(&places);
+                Some((view, places))
+            } else {
+                count(&lib, &root, &library_dir, &masters_dir)
+            };
             let _ = later.send(Later::new("the music's size", move |w| w.storage_counted(view)));
         });
         if let Err(e) = spawned {
@@ -97,9 +109,12 @@ impl Worker {
         }
     }
 
-    fn storage_counted(&mut self, view: Option<v::StorageView>) {
+    fn storage_counted(&mut self, view: Option<(v::StorageView, DiskPaths)>) {
         self.storage.busy = false;
-        let Some(mut view) = view else { return };
+        let Some((mut view, places)) = view else {
+            return;
+        };
+        self.storage.places = Some(places);
         view.cleaning_lossless = self.storage.cleaning;
         if self.state.read().downloads.storage == view {
             return;
@@ -158,6 +173,7 @@ impl Worker {
         self.storage.changed = Some(past);
         self.storage.pending = Some(past);
         self.storage_poll();
+        self.res.invalidate();
         self.load_library();
         self.load_home();
         let freed = v::size_in(loc, report.freed_bytes);
@@ -323,7 +339,7 @@ fn run_purge_lossless(
 /// The count: the library's files (`root` resolves their locators), the
 /// originals in `masters_dir`, the disks of `library_dir` and `masters_dir`.
 /// None when the library could not be read.
-fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> Option<v::StorageView> {
+fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> Option<(v::StorageView, DiskPaths)> {
     let started = Instant::now();
     let sizes = match lib.local_file_sizes() {
         Ok(s) => s,
@@ -346,7 +362,8 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
     // Files kept outside the library's folder may be on other disks: their
     // folders, each once.
     places.extend(outside_folders(&sizes.absolute, library_dir, masters_dir));
-    let disks = disks_of(&places);
+    let places = disk_paths(&places);
+    let disks = disk_space(&places);
     log::debug!(
         "storage: {} files ({} looked at), originals {masters} B, lossless {} ({lossless_bytes} B), {} disks, in {:?}",
         library,
@@ -355,7 +372,7 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
         disks.len(),
         started.elapsed()
     );
-    Some(v::StorageView {
+    let view = v::StorageView {
         known: true,
         library,
         masters,
@@ -363,7 +380,8 @@ fn count(lib: &Library, root: &Path, library_dir: &Path, masters_dir: &Path) -> 
         lossless_bytes,
         cleaning_lossless: false,
         disks,
-    })
+    };
+    Some((view, places))
 }
 
 /// Absolute path of a source locator (relative ones are under the library).
@@ -421,21 +439,19 @@ fn outside_folders(absolute: &[String], library_dir: &Path, masters_dir: &Path) 
 
 /// The disks `places` are on, each once (by [`disk_key`]), in the order of
 /// the places and named by the first of each; one free-space call a disk.
-fn disks_of(places: &[PathBuf]) -> Vec<v::DiskSpace> {
-    let mut seen: Vec<String> = Vec::new();
-    let mut disks = Vec::new();
-    for p in places {
-        let Some(at) = existing(p) else { continue };
-        let Some(key) = disk_key(&at) else { continue };
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.push(key);
-        if let Some((free, total)) = space(&at) {
-            disks.push(v::DiskSpace { name: disk_name(p), free, total });
-        }
-    }
-    disks
+fn disk_paths(places: &[PathBuf]) -> DiskPaths {
+    let mut seen = std::collections::HashSet::new();
+    places.iter().filter_map(|p| {
+        let at = existing(p)?;
+        seen.insert(disk_key(&at)?).then(|| (at, disk_name(p)))
+    }).collect()
+}
+
+fn disk_space(places: &[(PathBuf, String)]) -> Vec<v::DiskSpace> {
+    places.iter().filter_map(|(at, name)| {
+        let (free, total) = space(at)?;
+        Some(v::DiskSpace { name: name.clone(), free, total })
+    }).collect()
 }
 
 /// `path` or the nearest folder above it that exists (a folder not made
@@ -538,7 +554,7 @@ mod tests {
         assert!(s.due(now), "the first count at once");
         s.busy = true;
         assert!(!s.due(now), "one at a time");
-        s = Storage { changed: None, pending: None, busy: false, cleaning: false, last: Some(now) };
+        s = Storage { places: None, changed: None, pending: None, busy: false, cleaning: false, last: Some(now) };
         assert!(!s.due(now + Duration::from_secs(60)));
         assert!(s.due(now + REFRESH));
         s.changed = Some(now);
@@ -550,7 +566,7 @@ mod tests {
     #[test]
     fn changes_that_never_go_quiet_are_counted_now_and_then() {
         let now = Instant::now();
-        let mut s = Storage { changed: None, pending: Some(now), busy: false, cleaning: false, last: Some(now) };
+        let mut s = Storage { places: None, changed: None, pending: Some(now), busy: false, cleaning: false, last: Some(now) };
         // A pulled file every few seconds: never quiet for long.
         s.changed = Some(now + BUSY - Duration::from_secs(1));
         assert!(!s.due(now + BUSY - Duration::from_secs(1)));
@@ -577,7 +593,7 @@ mod tests {
             s.size_bytes = size;
             lib.add_source(&s).unwrap();
         }
-        let view = count(&lib, &root, &root, &masters).unwrap();
+        let (view, _) = count(&lib, &root, &root, &masters).unwrap();
         assert!(view.known);
         assert_eq!(view.library, 3_700);
         assert_eq!(view.masters, 5_000);
@@ -586,7 +602,7 @@ mod tests {
         assert_eq!(view.disks.len(), 1, "{:?}", view.disks);
         assert!(view.disks[0].total >= view.disks[0].free && view.disks[0].total > 0);
         // A masters folder not made yet: nothing, and no second disk.
-        let view = count(&lib, &root, &root, &dir.path().join("none")).unwrap();
+        let (view, _) = count(&lib, &root, &root, &dir.path().join("none")).unwrap();
         assert_eq!((view.masters, view.disks.len()), (0, 1));
     }
 
@@ -625,7 +641,7 @@ mod tests {
         // On the same disk as the library: one disk still.
         std::fs::create_dir_all(other.join("x")).unwrap();
         std::fs::create_dir_all(&lib).unwrap();
-        assert_eq!(disks_of(&[lib.clone(), other.join("x")]).len(), 1);
+        assert_eq!(disk_paths(&[lib.clone(), other.join("x")]).len(), 1);
     }
 
     #[test]

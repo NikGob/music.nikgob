@@ -129,6 +129,19 @@ impl Formant {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        for buf in self.input.iter_mut().chain(&mut self.acc) {
+            buf.fill(0.0);
+        }
+        // The FFT scratch and spectra are overwritten in full on each hop.
+        self.gain.fill(1.0);
+        self.level = 1.0;
+        self.fill = 0;
+        self.delay_left = self.n - self.hop;
+        self.in_total = 0;
+        self.out_total = 0;
+    }
+
     /// Feeds interleaved frames; appends whatever is ready to `out`.
     pub(crate) fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
         self.in_total += (input.len() / self.channels) as u64;
@@ -263,6 +276,16 @@ mod tests {
         }
         f.finish(&mut out);
         out
+    }
+
+    #[test]
+    fn reset_discards_the_partial_hop_and_previous_gain() {
+        let mut reused = Formant::new(RATE, 1, 1.2);
+        reused.process(&vowel(1.2, 4300), &mut Vec::new());
+        reused.reset();
+        let input = vowel(1.2, 7000);
+        let fresh = run(&mut Formant::new(RATE, 1, 1.2), &input, 701);
+        assert_eq!(run(&mut reused, &input, 701), fresh);
     }
 
     #[test]

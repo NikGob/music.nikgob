@@ -153,6 +153,19 @@ impl Search {
         }
     }
 
+    fn debounce(&mut self, now: f64, submitted: bool, out: &mut Vec<Command>) {
+        if submitted || self.edited.is_some_and(|t| now - t >= DEBOUNCE) {
+            self.edited = None;
+            let q = self.query.trim();
+            if q != self.sent {
+                q.clone_into(&mut self.sent);
+                if !q.is_empty() {
+                    out.push(Command::Search(q.to_owned()));
+                }
+            }
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
         let mut page = PageOut::default();
         let ctx = ui.ctx().clone();
@@ -161,7 +174,6 @@ impl Search {
         let show_back = !state.prefs.mobile_search_in_bar;
         let bar = Rect::from_min_size(pos2(rect.left() + 16.0, rect.top() + frame.top + 8.0), vec2(rect.width() - 32.0, 56.0));
         let mut bui = ui.new_child(UiBuilder::new().max_rect(bar).id_salt("phone-search-bar"));
-        let before = self.query.clone();
         let o = SearchBar::new("phone-search")
             .placeholder(common().search)
             .back(show_back)
@@ -174,7 +186,7 @@ impl Search {
         if std::mem::take(&mut self.focus) {
             o.response.request_focus();
         }
-        if self.query != before {
+        if o.response.changed() || o.cleared {
             self.edited = Some(now);
             let trimmed = self.query.trim();
             if trimmed.chars().count() >= 2 {
@@ -184,22 +196,16 @@ impl Search {
             }
         }
         let mut record_history = false;
-        let q = self.query.trim().to_owned();
-        let rest = self.edited.is_some_and(|t| now - t >= DEBOUNCE);
-        if (o.submitted || rest) && q != self.sent {
-            self.sent = q.clone();
-            self.edited = None;
-            if !q.is_empty() {
-                out.push(Command::Search(q.clone()));
-            }
-        } else if self.edited.is_some() {
+        self.debounce(now, o.submitted, out);
+        let q = self.query.trim();
+        if self.edited.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
         if o.submitted && !q.is_empty() {
             record_history = true;
             self.history_pending = None;
         } else if let Some((pending, at)) = &self.history_pending {
-            if now - *at >= HISTORY_IDLE && pending == &q {
+            if now - *at >= HISTORY_IDLE && pending == q {
                 record_history = true;
                 self.history_pending = None;
             } else {
@@ -225,14 +231,14 @@ impl Search {
             return page;
         }
         let view = &state.search;
-        let from = source(view, &q);
+        let from = source(view, q);
         if from != Source::Library {
             self.early = None;
         } else if self.early.as_ref().is_none_or(|(rev, _)| *rev != state.revision) {
             self.early = Some((state.revision, library_answer(view)));
         }
         let offline = state.network_offline;
-        let waiting = is_waiting(view, from, &self.sent, &q, offline);
+        let waiting = is_waiting(view, from, &self.sent, q, offline);
         let a = self.early.as_ref().map_or(&view.answer, |(_, early)| early);
         let mut interacted_result = false;
         crate::scroll(&cui, "phone-search-scroll", frame.reset).show(&mut cui, |ui| {
@@ -250,7 +256,7 @@ impl Search {
                 }
                 return;
             }
-            let picks: Vec<nikgob_view::SearchPick> = a.tracks.iter().map(SearchTrack::pick).collect();
+            let picks = || a.tracks.iter().map(SearchTrack::pick).collect();
             if let Some(top) = &a.top {
                 parts::section_head(ui, mobile().section_top_result);
                 match top {
@@ -286,7 +292,7 @@ impl Search {
                         let look = Look::list_with_peer(t, state, has_mesh_peer);
                         let o = rows::track(ui, r, Id::new(("search-track", i)), t, look, state);
                         if o.tap {
-                            out.push(Command::PlaySearch { tracks: picks.clone(), start: i, context: QueueOrigin::Search { service: None } });
+                            out.push(Command::PlaySearch { tracks: picks(), start: i, context: QueueOrigin::Search { service: None } });
                             interacted_result = true;
                         }
                         if o.play_next {
@@ -303,7 +309,7 @@ impl Search {
                             None => t.artist.clone(),
                         };
                         if rows::simple(ui, r, Id::new(("search-stream", i)), t.cover_url.as_deref(), &t.title, &sub) {
-                            out.push(Command::PlaySearch { tracks: picks.clone(), start: i, context: QueueOrigin::Search { service: None } });
+                            out.push(Command::PlaySearch { tracks: picks(), start: i, context: QueueOrigin::Search { service: None } });
                             interacted_result = true;
                         }
                     }
@@ -383,7 +389,7 @@ impl Search {
             ui.add_space(24.0 + frame.bottom_pad);
         });
         if (record_history || interacted_result)
-            && let Some(next) = push_history(&state.prefs.search_history, &q)
+            && let Some(next) = push_history(&state.prefs.search_history, q)
         {
             out.push(Command::SetPref(PrefPatch::SearchHistory(next)));
             self.history_pending = None;
@@ -523,6 +529,18 @@ fn artist_face(a: &SearchArtist) -> (Option<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_to_the_sent_query_stops_debouncing() {
+        let mut search = Search { query: " music ".into(), sent: "music".into(), edited: Some(0.0), ..Default::default() };
+        let mut out = Vec::new();
+        search.debounce(DEBOUNCE, false, &mut out);
+        assert!(search.edited.is_none());
+        search.edited = Some(1.0);
+        search.debounce(1.0, true, &mut out);
+        assert!(search.edited.is_none());
+        assert!(out.is_empty());
+    }
 
     #[test]
     fn the_library_answers_until_the_merged_answer_comes() {

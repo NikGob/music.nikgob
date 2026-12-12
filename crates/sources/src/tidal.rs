@@ -62,10 +62,8 @@ pub struct Tidal {
     uptime: Vec<String>,
     /// The user's list is in use: the uptime list does not replace it.
     follow_uptime: AtomicBool,
-    /// `set_instances` asked for a fresh uptime read.
-    stale: AtomicBool,
     /// When the uptime list was last read.
-    checked: tokio::sync::Mutex<Option<Instant>>,
+    checked: Mutex<Option<Instant>>,
     /// When the user's own instances were last probed.
     probed: tokio::sync::Mutex<Option<Instant>>,
     http: reqwest::Client,
@@ -91,8 +89,7 @@ impl Tidal {
             pace: Pace::new(every),
             uptime: UPTIME.iter().map(|u| (*u).to_owned()).collect(),
             follow_uptime: AtomicBool::new(!own),
-            stale: AtomicBool::new(false),
-            checked: tokio::sync::Mutex::new(None),
+            checked: Mutex::new(None),
             probed: tokio::sync::Mutex::new(None),
             http: client(),
         }
@@ -100,13 +97,13 @@ impl Tidal {
 
     /// The list `sources.toml` names now. An instance that stays keeps its pause.
     pub fn set_instances(&self, urls: &[String], own: bool) {
+        let mut checked = self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *checked = None;
         self.instances.apply(urls, DEFAULT_INSTANCES, own);
         self.files.apply(urls, DEFAULT_INSTANCES, own);
         self.follow_uptime.store(!own, Ordering::Relaxed);
         if own {
             self.no_files.store(false, Ordering::Relaxed);
-        } else {
-            self.stale.store(true, Ordering::Relaxed);
         }
     }
 
@@ -119,21 +116,23 @@ impl Tidal {
     /// [`UPTIME_EVERY`]; the lists stay as they were when it cannot be read.
     /// The user's own list is not replaced.
     async fn refresh(&self) {
-        if !self.follow_uptime.load(Ordering::Relaxed) {
-            return;
+        let started = Instant::now();
+        {
+            let mut checked = self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !self.follow_uptime.load(Ordering::Relaxed) || checked.is_some_and(|t| t.elapsed() < UPTIME_EVERY) {
+                return;
+            }
+            *checked = Some(started);
         }
-        let mut checked = self.checked.lock().await;
-        if self.stale.swap(false, Ordering::Relaxed) {
-            *checked = None;
-        }
-        if checked.is_some_and(|t| t.elapsed() < UPTIME_EVERY) {
-            return;
-        }
-        *checked = Some(Instant::now());
         for url in &self.uptime {
             match get_json::<Value>(&self.http, url).await {
                 Ok(v) => {
                     let (search, files) = uptime_lists(&v, DEFAULT_INSTANCES);
+                    // A reload during the request supersedes this answer.
+                    let checked = self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if *checked != Some(started) {
+                        return;
+                    }
                     let before = (self.instances.urls(), self.files.urls(), self.no_files.load(Ordering::Relaxed));
                     self.instances.replace(&search);
                     if let Some(files) = &files {
@@ -141,6 +140,7 @@ impl Tidal {
                     }
                     self.no_files.store(files.is_none(), Ordering::Relaxed);
                     let after = (self.instances.urls(), self.files.urls(), files.is_none());
+                    drop(checked);
                     if before != after {
                         match files {
                             Some(_) => log::info!("tidal: searching in {:?}, files from {:?}", after.0, after.1),

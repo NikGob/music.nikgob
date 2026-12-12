@@ -26,6 +26,7 @@ const LOW: f32 = 0.62;
 const HIGH: f32 = 0.92;
 const HANDLE_H: f32 = 28.0;
 const HEAD_H: f32 = 60.0;
+const HEAD_BUTTON: f32 = 48.0;
 /// Edge zone (dp) inside the queue list where dragging triggers gentle auto-scroll.
 const AUTO_SCROLL_ZONE: f32 = 48.0;
 /// Max edge auto-scroll speed (dp/s).
@@ -340,7 +341,7 @@ impl QueueSheet {
                 && rect.contains(origin)
             {
                 let in_header = origin.y < head.bottom();
-                let on_head_buttons = in_header && origin.y >= strip.bottom() && origin.x >= head.right() - 140.0;
+                let on_head_buttons = in_header && origin.y >= strip.bottom() && origin.x >= head.right() - 3.0 * HEAD_BUTTON;
                 let on_reorder_handle = !in_header && origin.x >= rect.right() - 54.0;
                 if !on_head_buttons && !on_reorder_handle && (in_header || can_expand || self.scroll_y <= 1.0) {
                     self.sheet_drag = Some(SheetDrag {
@@ -439,7 +440,7 @@ impl QueueSheet {
             } else {
                 text::tracks_in(loc, total_count)
             };
-            let btn_w = 44.0;
+            let btn_w = HEAD_BUTTON;
             let btn_y = head.center().y - btn_w * 0.5;
             let clear = Rect::from_min_size(pos2(head.right() - btn_w, btn_y), vec2(btn_w, btn_w));
             let save = clear.translate(vec2(-btn_w, 0.0));
@@ -530,39 +531,24 @@ impl QueueSheet {
         let s = theme.scheme;
         let spring = theme.motion.default_spatial;
 
-        let mut items: Vec<QueueItem<'_>> = Vec::with_capacity(
-            state.queue.prev.len() + usize::from(state.queue.current.is_some()) + state.queue.next.len(),
-        );
-        // The whole queue in its played order — the history, the current
-        // track, then what is to come — so tracks the playhead passed
-        // stay on the sheet: a drag that pulls the current track down can
-        // pass them, and any row moves cleanly across the whole queue.
-        for e in &state.queue.prev {
-            items.push(QueueItem {
-                entry: Some(e.entry),
-                key: e.entry,
-                track: &e.track,
-                is_current: false,
-            });
-        }
-        if let Some(t) = &state.queue.current {
-            items.push(QueueItem {
-                entry: state.queue.current_entry,
-                key: state.queue.current_entry.unwrap_or(0),
-                track: t,
-                is_current: true,
-            });
-        }
-        for e in &state.queue.next {
-            items.push(QueueItem {
-                entry: Some(e.entry),
-                key: e.entry,
-                track: &e.track,
-                is_current: false,
-            });
-        }
-
-        let n = items.len();
+        // Index the three queue sections directly, including when a drag
+        // carries the current track across the history boundary.
+        let queue = &state.queue;
+        let current = queue.prev.len();
+        let upcoming = current + usize::from(queue.current.is_some());
+        let n = upcoming + queue.next.len();
+        let item = |i: usize| {
+            if i == current && let Some(track) = queue.current.as_ref() {
+                return QueueItem {
+                    entry: queue.current_entry,
+                    key: queue.current_entry.unwrap_or(0),
+                    track,
+                    is_current: true,
+                };
+            }
+            let e = if i < current { &queue.prev[i] } else { &queue.next[i - upcoming] };
+            QueueItem { entry: Some(e.entry), key: e.entry, track: &e.track, is_current: false }
+        };
         let width = ui.available_width();
         let (area, _) = ui.allocate_exact_size(vec2(width, n as f32 * ROW_H), Sense::hover());
         if n == 0 {
@@ -575,11 +561,12 @@ impl QueueSheet {
         // Detect queue order updates (including after drop) and launch FLIP
         // settle springs from each row's last painted y so rows glide smoothly
         // into their new slots without a jump or double-bounce.
-        let order: Vec<u64> = items.iter().map(|it| it.key).collect();
-        if !self.last_order.is_empty() && order != self.last_order {
+        let keys = || (0..n).map(|i| item(i).key);
+        let changed = self.last_order.len() != n || keys().ne(self.last_order.iter().copied());
+        if changed && !self.last_order.is_empty() {
             self.pending_drop = None;
             if self.reorder.is_none() {
-                for (i, it) in items.iter().enumerate() {
+                for (i, it) in (0..n).map(item).enumerate() {
                     let new_y = i as f32 * ROW_H;
                     if let Some(&old_y) = self.prev_y.get(&it.key) {
                         let delta = old_y - new_y;
@@ -594,7 +581,10 @@ impl QueueSheet {
                 }
             }
         }
-        self.last_order = order;
+        if changed {
+            self.last_order.clear();
+            self.last_order.extend(keys());
+        }
 
         // Expire stale pending drop if runtime did not change the order.
         if let Some(pd) = self.pending_drop
@@ -605,9 +595,9 @@ impl QueueSheet {
 
         // Keep active reorder index aligned with its entry id.
         if let Some(r) = self.reorder.as_mut() {
-            if let Some(pos) = items.iter().position(|it| it.entry == Some(r.entry)) {
+            if let Some(pos) = (0..n).find(|&i| item(i).entry == Some(r.entry)) {
                 r.from = pos;
-                r.is_current = items[pos].is_current;
+                r.is_current = item(pos).is_current;
             } else {
                 self.reorder = None;
             }
@@ -662,6 +652,7 @@ impl QueueSheet {
         let mut dropped = false;
         let mut any_animating = false;
         let can_reorder = n > 1;
+        let has_mesh_peer = rows::has_mesh_peer(state);
         // The dragged row floats wherever the pointer carries it, clamped
         // into the sheet's list: it may or may not be among the rows in
         // sight (edge auto-scroll can scroll it far out of the viewport),
@@ -670,7 +661,7 @@ impl QueueSheet {
         let lifted = self.reorder.filter(|r| r.from < n).map(|r| r.from);
 
         for i in first..last {
-            let it = &items[i];
+            let it = item(i);
             if lifted == Some(i) {
                 continue;
             }
@@ -733,7 +724,7 @@ impl QueueSheet {
                 swipe_remove: !it.is_current,
                 more: false,
                 handle,
-                ..Look::list(it.track, state)
+                ..Look::list_with_peer(it.track, state, has_mesh_peer)
             };
             let o = rows::track(&mut cui, r, row_id, it.track, look, state);
             if !suppress_clicks {
@@ -769,7 +760,7 @@ impl QueueSheet {
         // The lifted row, painted last so it floats cleanly above all
         // siblings — always, whether or not it is among the rows in sight.
         if let (Some(i), Some(r)) = (lifted, self.reorder) {
-            let it = &items[i];
+            let it = item(i);
             let min_top = area.top();
             let max_top = (area.bottom() - ROW_H).max(min_top);
             let top_y = (r.y - r.grab_offset_y - ROW_H * 0.5).clamp(min_top, max_top);
@@ -789,7 +780,7 @@ impl QueueSheet {
             );
             let row_id = Id::new(("phone-queue-row", it.key));
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("phone-queue-row", it.key)));
-            let look = Look { swipe_next: false, swipe_remove: false, more: false, handle: true, ..Look::list(it.track, state) };
+            let look = Look { swipe_next: false, swipe_remove: false, more: false, handle: true, ..Look::list_with_peer(it.track, state, has_mesh_peer) };
             let o = rows::track(&mut cui, rect, row_id, it.track, look, state);
             if let Some(h) = o.handle {
                 if h.dragged() || h.drag_stopped() {
@@ -822,7 +813,7 @@ impl QueueSheet {
         if dropped && let Some(r) = self.reorder.take() {
             let j = target_for(r);
             if j != r.from
-                && let Some(anchor) = items.get(j).and_then(|it| it.entry)
+                && let Some(anchor) = item(j).entry
             {
                 let after = j > r.from;
                 out.push(Command::MoveInQueue { entry: r.entry, anchor, after });

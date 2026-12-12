@@ -55,12 +55,14 @@ const SOURCE_BUDGET: Duration = Duration::from_secs(20);
 /// The linked releases asked, at most.
 const MAX_LINKED: usize = 4;
 
+pub(crate) const PREFIX: &str = "cover_hd.v4.";
+
 pub(crate) fn key(id: ReleaseId) -> String {
     // `v2`: found with the album's artist (see [`Want::artists`]); `v3`:
     // never a single's art for an album of more songs (see [`Want::takes`]);
     // `v4`: check synced local_picture copies, skip unsynced local covers,
     // and include the artist in streaming searches.
-    format!("cover_hd.v4.{id}")
+    format!("{PREFIX}{id}")
 }
 
 /// The larger cover found for `id`, if one was.
@@ -923,6 +925,7 @@ impl Worker {
     /// A larger cover was found for `id`: the worlds on screen take it.
     pub(crate) fn hd_cover_found(&mut self, id: ReleaseId) {
         let Some(url) = cached(&self.lib, id) else { return };
+        self.res.invalidate_hd();
         let cover = nikgob_view::Cover::web(url);
         // Kept for a home page on its way too.
         let on_home = cover.clone();

@@ -137,8 +137,8 @@ fn paint_checkbox(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, mixed: bo
     if outline.a() > 0 {
         paint::container(
             painter,
-            boxr.shrink(outline_w * 0.5),
-            radii.shrink(outline_w * 0.5),
+            boxr,
+            radii,
             Color32::TRANSPARENT,
             Stroke::new(outline_w, outline),
         );

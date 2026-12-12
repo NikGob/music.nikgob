@@ -939,7 +939,7 @@ const SEG_PAD: f32 = 8.0;
 /// sizes its members to their labels' natural width (+ 32 dp of padding
 /// each), which runs three Russian options past the card's right edge on a
 /// 360 dp phone.
-fn segmented_bar(ui: &mut Ui, salt: &str, rect: Rect, options: &[&str], selected: usize) -> Option<usize> {
+pub(crate) fn segmented_bar(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, rect: Rect, options: &[&str], selected: usize) -> Option<usize> {
     let n = options.len();
     if n == 0 || rect.width() < 1.0 {
         return None;
@@ -1082,7 +1082,7 @@ fn lead_stepper_card(
         (plus_r, "+", can_plus, 1, "plus"),
     ] {
         let bid = id.with(tag);
-        let hit = Rect::from_center_size(rect.center(), vec2(44.0, 44.0));
+        let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
         let resp = ui.interact(hit, bid, if enabled { Sense::click() } else { Sense::hover() });
         let a = if enabled { 1.0 } else { 0.38 };
         let radii = Radii::all(BTN * 0.5);

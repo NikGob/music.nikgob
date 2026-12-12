@@ -490,7 +490,12 @@ pub fn show(
         let stroke = |c| egui::Stroke::new(3.0, c);
         ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke(line_inactive));
         if f > 0.0 {
-            ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x0 + (x1 - x0) * f, y)], stroke(line_active));
+            // A path, not a line segment: those go to whole pixels, and the
+            // end would tick along instead of gliding.
+            ui.painter().add(egui::Shape::Path(egui::epaint::PathShape::line(
+                vec![egui::pos2(x0, y), egui::pos2(x0 + (x1 - x0) * f, y)],
+                stroke(line_active),
+            )));
         }
         common::progress_frames(ui.ctx(), p, x1 - x0);
     }

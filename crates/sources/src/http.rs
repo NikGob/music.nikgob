@@ -452,7 +452,8 @@ pub async fn save(mut resp: Response, dest: &Path, progress: &Progress) -> Resul
         "{}.part",
         dest.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
     ));
-    let mut file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let file = tokio::fs::File::create(&part).await.map_err(io)?;
+    let mut file = tokio::io::BufWriter::with_capacity(256 * 1024, file);
     let mut done = 0u64;
     let result: Result<(), SourceError> = async {
         while let Some(chunk) = resp.chunk().await.map_err(unreachable)? {

@@ -46,7 +46,7 @@ pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
     let artists_all = lib
         .artists(0, 20_000, Sort::asc(ArtistSortKey::Name))
         .unwrap_or_default();
-    let v2 = crate::home_v2::build_with_catalog(lib, visit, &releases, &artists_all);
+    let (v2, liked) = crate::home_v2::build_with_catalog(lib, visit, &releases, &artists_all);
     let by_id: HashMap<ReleaseId, &ReleaseRow> =
         releases.iter().map(|r| (r.release.id, r)).collect();
     let stats = lib.all_track_stats().unwrap_or_default();
@@ -106,9 +106,7 @@ pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
         .collect();
     // A song on two albums is in the pool once (its stats are the
     // standing copy's already).
-    let spares = lib.recording_spares().unwrap_or_default();
-    for id in lib.liked_track_ids().unwrap_or_default() {
-        let id = spares.get(&id).copied().unwrap_or(id);
+    for id in liked {
         pool.push((2.0 + stat.get(&id).map_or(0.0, |s| s.completes as f32 * 0.5), id));
     }
     pool.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -195,10 +193,11 @@ pub fn build_with(lib: &Library, visit: &crate::home_v2::Visit) -> Home {
 
 /// The library has no song and nothing was ever played, as the library
 /// counts them: the rows built from it leave out partial albums and small
-/// libraries, so their being empty does not say this. A count that fails
+/// libraries, so their being empty does not say this. A read that fails
 /// says «not empty» (Главная never claims there is no music by mistake).
 pub fn library_empty(lib: &Library) -> bool {
-    lib.count_tracks(nikgob_library::TrackFilter::All).is_ok_and(|n| n == 0) && lib.count_events().is_ok_and(|n| n == 0)
+    lib.tracks(0, 1, Sort::asc(nikgob_library::TrackSortKey::Title)).is_ok_and(|rows| rows.is_empty())
+        && lib.recent_events(1).is_ok_and(|events| events.is_empty())
 }
 
 /// «Недавно добавлено»: the latest albums of `releases` (newest first)

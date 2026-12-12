@@ -249,7 +249,9 @@ fn queue_row(ui: &mut Ui, e: &QueueEntry, played: bool, state: &ViewState, chrom
         }
         let mut menu_open = false;
         let ctx = ui.ctx().clone();
-        if let Some(m) = &more {
+        if let Some(m) = &more
+            && !Menu::attach_idle(m, ("q-menu", entry))
+        {
             let (menu, acts) = super::pages::widgets::menu_of(("q-menu", entry), queue_menu_rows(&ctx, e, state));
             if let Some(act) = menu.align_right(true).attach(m).and_then(|i| acts.get(i).copied()) {
                 queue_apply(&ctx, act, e, state, chrome, m.rect, out);

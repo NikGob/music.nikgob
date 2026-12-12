@@ -28,6 +28,8 @@ pub struct Queue {
     /// Bumped whenever the whole queue is replaced ([`Self::set`],
     /// [`Self::restore`]): a radio knows its queue is gone.
     generation: u64,
+    /// Edits within a generation, including reorders that preserve the cursor.
+    revision: u64,
     /// The kind of the list the queue holds (an album, a playlist, a mix),
     /// none for a radio, a search, the library's own lists: the shuffle
     /// button pressed while it plays sets the rule of that kind.
@@ -90,6 +92,7 @@ impl Queue {
         self.origin = s.origin.clone().unwrap_or_else(|| QueueOrigin::from_legacy(s.context.as_deref()));
         self.kind = s.kind;
         self.next_kind = None;
+        self.revision += 1;
         self.generation += 1;
     }
 
@@ -109,8 +112,13 @@ impl Queue {
         self.generation
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Updates the queue origin label in place without advancing [`Self::generation`].
     pub fn set_origin(&mut self, origin: QueueOrigin) {
+        self.revision += 1;
         self.origin = origin;
     }
 
@@ -120,6 +128,7 @@ impl Queue {
     }
 
     fn entry(&mut self, track: TrackId) -> Entry {
+        self.revision += 1;
         self.next_id += 1;
         Entry {
             id: self.next_id,
@@ -156,6 +165,7 @@ impl Queue {
         self.original = items.clone();
         self.items = items;
         self.origin = origin;
+        self.revision += 1;
         self.generation += 1;
         self.kind = self.next_kind.take();
         self.pos = (!self.items.is_empty()).then(|| start.min(self.items.len() - 1));
@@ -209,6 +219,7 @@ impl Queue {
                 any = true;
             }
         }
+        self.revision += u64::from(any);
         any
     }
 
@@ -253,16 +264,15 @@ impl Queue {
 
     /// The `n` entries at most that come after the current one, for what is
     /// done ahead of them: the next one, then the ones after it (with repeat
-    /// all on past the end from the first one, each once and never the
-    /// current one again). With repeat one these are the
-    /// ones «Дальше» goes to, not the current one again. None while nothing
-    /// is current.
+    /// on, past the end from the first one, each once and never the current
+    /// one again). With repeat one these are the ones «Дальше» goes to, not
+    /// the current one again. None while nothing is current.
     pub fn ahead(&self, n: usize) -> Vec<Entry> {
         if self.pos.is_none() {
             return Vec::new();
         }
         let mut out: Vec<Entry> = self.upcoming().iter().take(n).copied().collect();
-        if self.repeat == Repeat::All {
+        if self.repeat != Repeat::Off {
             out.extend(self.history().iter().take(n - out.len()).copied());
         }
         out
@@ -292,11 +302,14 @@ impl Queue {
         self.current()
     }
 
+    /// The user pressed "previous": with repeat on (the queue or one track)
+    /// the first entry goes back to the last, as "next" goes from the last
+    /// to the first; with repeat off it stays on the first.
     pub fn previous(&mut self) -> Option<Entry> {
         let p = self.pos?;
         if p > 0 {
             self.pos = Some(p - 1);
-        } else if self.repeat == Repeat::All && !self.items.is_empty() {
+        } else if self.repeat != Repeat::Off && !self.items.is_empty() {
             self.pos = Some(self.items.len() - 1);
         }
         self.current()
@@ -374,6 +387,7 @@ impl Queue {
         if Some(i) == self.pos {
             return false;
         }
+        self.revision += 1;
         self.items.remove(i);
         self.original.retain(|e| e.id != entry);
         if let Some(p) = self.pos
@@ -399,6 +413,7 @@ impl Queue {
         if !self.items.iter().any(|e| e.id == anchor) {
             return false;
         }
+        self.revision += 1;
         let e = self.items.remove(i);
         let j = self.items.iter().position(|e| e.id == anchor).unwrap_or(self.items.len());
         self.items.insert(if after { j + 1 } else { j }, e);
@@ -423,6 +438,7 @@ impl Queue {
 
     /// Drops everything except the current item.
     pub fn clear_upcoming(&mut self) {
+        self.revision += 1;
         match self.current() {
             Some(c) => {
                 self.items = vec![c];
@@ -470,6 +486,7 @@ impl Queue {
         if on == self.shuffle {
             return;
         }
+        self.revision += 1;
         self.shuffle = on;
         if on {
             self.shuffle_all_but_current();
@@ -530,6 +547,25 @@ mod tests {
         assert_eq!(q.advance_auto().map(|e| e.track), Some(t[0]));
         // Pressing next skips even with repeat one.
         assert_eq!(q.skip_forward().map(|e| e.track), Some(t[1]));
+    }
+
+    /// Next and previous go round the queue's ends with either repeat on,
+    /// and stop at them with repeat off.
+    #[test]
+    fn next_and_previous_go_round_with_repeat_on() {
+        let t = ids(3);
+        let mut q = Queue::default();
+        for repeat in [Repeat::All, Repeat::One] {
+            q.repeat = repeat;
+            q.set(&t, 2, QueueOrigin::None);
+            assert_eq!(q.skip_forward().map(|e| e.track), Some(t[0]), "{repeat:?}: the last goes to the first");
+            assert_eq!(q.previous().map(|e| e.track), Some(t[2]), "{repeat:?}: the first goes back to the last");
+        }
+        q.repeat = Repeat::Off;
+        q.set(&t, 2, QueueOrigin::None);
+        assert_eq!(q.skip_forward(), None, "off: the end is the end");
+        q.set(&t, 0, QueueOrigin::None);
+        assert_eq!(q.previous().map(|e| e.track), Some(t[0]), "off: the first stays");
     }
 
     /// What is done ahead looks at the entries that really come next: with

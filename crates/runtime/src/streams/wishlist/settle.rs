@@ -663,7 +663,13 @@ impl Worker {
         let loc = self.locale();
         let youtube = self.service(Service::Youtube).is_some();
         let can_search = self.can_download();
-        let mut done_album_files: HashMap<ReleaseId, (usize, usize)> = HashMap::new();
+        let done_rids: Vec<_> = items.iter()
+            .filter(|(i, ..)| i.scope == WishlistScope::Album && i.status == WishlistStatus::Done)
+            .filter_map(|(i, ..)| i.release_id.filter(|r| meta.releases.contains_key(r)))
+            .collect();
+        let done_album_files = self.lib.release_local_file_counts(&done_rids).unwrap_or_default();
+        let mut album_index = HashMap::new();
+        let mut artist_index = HashMap::new();
         let mut cover_cache: HashMap<ReleaseId, Option<v::Cover>> = HashMap::new();
         let mut rows = Vec::with_capacity(items.len());
         let mut by_album: Vec<v::WishlistGroup> = Vec::new();
@@ -692,40 +698,34 @@ impl Worker {
             let waiting = u32::from(item.status == WishlistStatus::Waiting);
             if item.status != WishlistStatus::Dismissed {
                 if let Some((rid, (r_title, r_artist, _))) = release {
-                    match by_album.iter_mut().find(|g| g.release == Some(rid)) {
-                        Some(g) => {
-                            g.items.push(item.id);
-                            g.waiting += waiting;
-                        }
-                        None => by_album.push(v::WishlistGroup {
+                    let at = *album_index.entry(rid).or_insert_with(|| {
+                        by_album.push(v::WishlistGroup {
                             title: r_title.clone(),
                             subtitle: r_artist.clone(),
                             release: Some(rid),
                             artist: artist_id,
-                            items: vec![item.id],
-                            waiting,
-                        }),
-                    }
+                            items: Vec::new(),
+                            waiting: 0,
+                        });
+                        by_album.len() - 1
+                    });
+                    by_album[at].items.push(item.id);
+                    by_album[at].waiting += waiting;
                 }
                 if let Some(a) = artist_id {
-                    match by_artist.iter_mut().find(|g| g.artist == Some(a)) {
-                        Some(g) => {
-                            g.items.push(item.id);
-                            g.waiting += waiting;
-                        }
-                        None => by_artist.push(v::WishlistGroup {
-                            title: meta
-                                .artists
-                                .get(&a)
-                                .cloned()
-                                .unwrap_or_else(|| artist.clone()),
+                    let at = *artist_index.entry(a).or_insert_with(|| {
+                        by_artist.push(v::WishlistGroup {
+                            title: meta.artists.get(&a).cloned().unwrap_or_else(|| artist.clone()),
                             subtitle: String::new(),
                             release: None,
                             artist: Some(a),
-                            items: vec![item.id],
-                            waiting,
-                        }),
-                    }
+                            items: Vec::new(),
+                            waiting: 0,
+                        });
+                        by_artist.len() - 1
+                    });
+                    by_artist[at].items.push(item.id);
+                    by_artist[at].waiting += waiting;
                 }
             }
             let files_wait = item.status == WishlistStatus::Confirm && self.files_wait(item.id);
@@ -751,9 +751,7 @@ impl Worker {
             let missing = match (item.scope, item.status) {
                 (WishlistScope::Album, WishlistStatus::Done) => {
                     let (have, all) = if let Some(rid) = item.release_id.filter(|r| meta.releases.contains_key(r)) {
-                        *done_album_files
-                            .entry(rid)
-                            .or_insert_with(|| nikgob_import::release_files(&self.lib, rid).unwrap_or_default())
+                        done_album_files.get(&rid).copied().unwrap_or_default()
                     } else {
                         self.album_files(item)
                     };

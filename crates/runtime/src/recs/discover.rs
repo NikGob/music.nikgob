@@ -339,6 +339,7 @@ fn ranked(
 /// service's own suggestion.
 fn sources_of(finds: &[(Seed, Vec<StreamTrack>)]) -> Vec<(String, Source)> {
     let mut out: Vec<(String, Source)> = Vec::new();
+    let mut seen = HashSet::new();
     for (seed, tracks) in finds {
         for t in tracks {
             let source = match seed {
@@ -347,7 +348,7 @@ fn sources_of(finds: &[(Seed, Vec<StreamTrack>)]) -> Vec<(String, Source)> {
                 _ => Source::Similar,
             };
             let key = stream_song_key(t);
-            if !out.iter().any(|(k, _)| *k == key) {
+            if seen.insert(key.clone()) {
                 out.push((key, source));
             }
         }
@@ -402,20 +403,17 @@ fn by_shares(steps: Vec<Step>, shares: &std::collections::BTreeMap<Source, f32>)
 /// (a find's profile when its preview is not analysed).
 fn graph_seed_finds(snap: &super::Snapshot) -> (Vec<(Seed, Vec<StreamTrack>)>, Vec<(TrackId, usize)>) {
     let mut by_seed: Vec<(TrackId, Vec<StreamTrack>)> = Vec::new();
+    let mut positions = HashMap::new();
     for f in snap.graph_new.iter().take(GRAPH_DISCOVER) {
         let mut near = f.near.clone();
         near.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let mut from: Vec<TrackId> = Vec::new();
-        for (t, _) in near {
-            if from.len() < GRAPH_SEEDS && !from.contains(&t) {
-                from.push(t);
-            }
-        }
-        for t in from {
-            match by_seed.iter_mut().find(|s| s.0 == t) {
-                Some(s) => s.1.push(f.track.clone()),
-                None => by_seed.push((t, vec![f.track.clone()])),
-            }
+        let mut seen = HashSet::new();
+        for t in near.into_iter().map(|(t, _)| t).filter(|t| seen.insert(*t)).take(GRAPH_SEEDS) {
+            let at = *positions.entry(t).or_insert_with(|| {
+                by_seed.push((t, Vec::new()));
+                by_seed.len() - 1
+            });
+            by_seed[at].1.push(f.track.clone());
         }
     }
     let profiles = by_seed.iter().filter_map(|(t, _)| Some((*t, snap.model.profile_at(snap.model.position(*t)?)?))).collect();

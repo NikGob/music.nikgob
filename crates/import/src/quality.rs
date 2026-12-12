@@ -18,7 +18,7 @@ use nikgob_core::model::{Codec, Source, SourceKind, TrackId, UnixMs};
 use nikgob_core::quality::{Mp3Target, QualityCheck, SoundOrigin, Verdict};
 use nikgob_library::{Conversion, Library};
 
-use crate::decode::{PcmSpec, decode_file};
+use crate::decode::{Feed, PcmSpec, Take, decode_file, decode_file_windows};
 use crate::error::{ImportError, Result};
 use crate::fsutil;
 use crate::sanitize::{long_path, unique_path};
@@ -75,7 +75,60 @@ pub enum CheckError {
     Undecodable(String),
 }
 
-/// Decodes the whole file into the spectrum check. `stop` aborts the decode.
+/// Seek to the same full windows the streaming collector would consume.
+/// Discard the whole attempt on a short read or inconsistent format.
+fn windowed_spectrum(
+    path: &Path,
+    info: &tags::FileInfo,
+    stop: &AtomicBool,
+    pace: &mut dyn FnMut(),
+) -> Option<(SpectrumCollector, PcmSpec)> {
+    use crate::spectrum::{MIN_WINDOWS, WINDOW};
+
+    // A lossy decoder can retain predictor state across window boundaries.
+    if !info.codec.is_lossless() {
+        return None;
+    }
+    let rate = info.sample_rate.filter(|&r| r > 0)?;
+    let channels = usize::from(info.channels.filter(|&ch| ch > 0)?);
+    let hint = info.duration.as_secs_f64();
+    if hint <= 0.0 || stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut collector = None;
+    let mut expected = 0;
+    let mut received = 0;
+    let mut valid = true;
+    let mut plan = |duration: Option<f64>| {
+        let Some(duration) = duration else { return Vec::new() };
+        // Use the hint for the stride exactly as in streaming mode, but
+        // let the decoder's precise duration decide which windows fit.
+        let grid = SpectrumCollector::spans(rate, hint, duration);
+        if grid.len() < MIN_WINDOWS || (duration - hint).abs() > 0.1 {
+            return Vec::new();
+        }
+        expected = grid.len() * WINDOW;
+        grid
+    };
+    let spec = decode_file_windows(path, &mut plan, &mut |feed| {
+        pace();
+        if stop.load(Ordering::Relaxed) {
+            return Take::Stop;
+        }
+        if let Feed::Audio { span, pcm, spec } = feed {
+            if spec.sample_rate != rate || spec.channels != channels || span != received / WINDOW {
+                valid = false;
+                return Take::Stop;
+            }
+            received += pcm.len() / channels;
+            collector.get_or_insert_with(|| SpectrumCollector::new(rate, channels, hint)).push_span(pcm);
+        }
+        Take::More
+    }).ok()?;
+    (valid && received == expected).then_some((collector?, spec))
+}
+
+/// Checks the file's spectrum. `stop` aborts the decode.
 pub fn check_file(path: &Path, stop: &AtomicBool) -> std::result::Result<QualityCheck, CheckError> {
     check_file_paced(path, stop, &mut || {})
 }
@@ -83,8 +136,20 @@ pub fn check_file(path: &Path, stop: &AtomicBool) -> std::result::Result<Quality
 /// [`check_file`] with `pace` called between the decoded chunks (it may
 /// block: a background pass rests there).
 pub fn check_file_paced(path: &Path, stop: &AtomicBool, pace: &mut dyn FnMut()) -> std::result::Result<QualityCheck, CheckError> {
+    if stop.load(Ordering::Relaxed) {
+        return Err(CheckError::Stopped);
+    }
     let stamp = file_stamp(path).ok_or_else(|| CheckError::Unavailable(format!("{}: not found", path.display())))?;
-    let hint = tags::probe_info(path).map(|i| i.duration).unwrap_or_default();
+    let info = tags::probe_info(path).ok();
+    let fast = info.as_ref().and_then(|i| windowed_spectrum(path, i, stop, pace));
+    if stop.load(Ordering::Relaxed) {
+        return Err(CheckError::Stopped);
+    }
+    if let Some((collector, spec)) = fast {
+        let (report, levels) = collector.finish_with_levels();
+        return Ok(check_of(&report, levels, spec.sample_rate, None, Some(stamp)));
+    }
+    let hint = info.map(|i| i.duration).unwrap_or_default();
     let mut collector: Option<SpectrumCollector> = None;
     let mut sink = |chunk: &[f32], spec: PcmSpec| -> ControlFlow<()> {
         pace();
@@ -359,6 +424,33 @@ mod tests {
     use nikgob_core::model::{ArtistCredit, Track};
 
     use super::*;
+
+    #[test]
+    fn sought_windows_match_streaming_and_honor_cancellation() {
+        use crate::encode::testwav::{sine, write_flac, write_wav};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("windows.wav");
+        let path = dir.path().join("windows.flac");
+        let rate = 44_100;
+        let samples = sine(997.0, rate, 10.0, 0.5, 1);
+        write_wav(&wav, &samples, rate, 1);
+        write_flac(&path, &samples, rate, 1);
+        let stop = AtomicBool::new(false);
+        for file in [&wav, &path] {
+            let info = tags::probe_info(file).unwrap();
+            let (fast, _) = windowed_spectrum(file, &info, &stop, &mut || {}).unwrap();
+            let mut full = SpectrumCollector::new(rate, 1, info.duration.as_secs_f64());
+            decode_file(file, &mut |pcm, _| {
+                full.push(pcm);
+                ControlFlow::Continue(())
+            }).unwrap();
+            assert_eq!(fast.windows(), 4);
+            assert_eq!(fast.levels_db(), full.levels_db());
+        }
+        let res = check_file_paced(&path, &stop, &mut || stop.store(true, Ordering::Relaxed));
+        assert!(matches!(res, Err(CheckError::Stopped)));
+    }
 
     fn check(made_from: Option<Codec>) -> QualityCheck {
         QualityCheck {

@@ -5,13 +5,15 @@
 //! balanced full-pill Play + Shuffle actions with compact circular utility
 //! buttons, and flat single-tap 64 dp track rows.
 
+use std::borrow::Borrow;
+use std::collections::HashMap;
 use std::time::Duration;
 
 use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_core::i18n::{self, common, detail as i18n_detail, menus, mobile, pages as i18n_pages, streams_ui};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{AssistChip, Button, ConnectedGroup, Menu, MenuItem, Style, anim};
+use nikgob_md3e::components::{AssistChip, Button, Menu, MenuItem, Style, anim};
 use nikgob_md3e::screens::phone;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_shapes::MaterialShape;
@@ -278,11 +280,11 @@ pub(crate) const LIKE_RED: Color32 = Color32::from_rgb(0xE8, 0x45, 0x45);
 fn util_row(ui: &mut Ui, id: Id, btns: &[UtilBtn]) -> Vec<egui::Response> {
     let s = Theme::get(ui.ctx()).scheme;
     let width = ui.available_width();
-    let (r, _) = ui.allocate_exact_size(vec2(width, UTIL_D), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, 48.0), Sense::hover());
     let x0 = r.left() + util_origin(width, btns.len());
     let mut out = Vec::with_capacity(btns.len());
     for (i, b) in btns.iter().enumerate() {
-        let rect = Rect::from_min_size(pos2(x0 + i as f32 * (UTIL_D + UTIL_GAP), r.top()), vec2(UTIL_D, UTIL_D));
+        let rect = Rect::from_min_size(pos2(x0 + i as f32 * (UTIL_D + UTIL_GAP), r.center().y - UTIL_D * 0.5), vec2(UTIL_D, UTIL_D));
         let (fill, ink) = if b.icon == Icon::Favorite && b.active {
             (LIKE_RED.gamma_multiply(0.20), LIKE_RED)
         } else if b.active {
@@ -299,7 +301,8 @@ fn util_row(ui: &mut Ui, id: Id, btns: &[UtilBtn]) -> Vec<egui::Response> {
 #[allow(clippy::too_many_arguments)]
 fn circle(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, filled: bool, fill: Color32, ink: Color32, icon_size: f32, enabled: bool) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let resp = ui.interact(rect, id, sense);
+    let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let resp = ui.interact(hit, id, sense);
     let a = if enabled { 1.0 } else { 0.38 };
     let radii = Radii::all(rect.height() * 0.5);
     paint::container(ui.painter(), rect, radii, fill.gamma_multiply(a), Stroke::NONE);
@@ -412,6 +415,9 @@ fn album_lines(
             rows::disc_header(ui, disc);
         }
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows::ROW_H), Sense::hover());
+        if !ui.is_rect_visible(r) {
+            continue;
+        }
         match *line {
             ReleaseLine::Track(i) => {
                 let t = &d.tracks[i];
@@ -544,7 +550,9 @@ fn stream_track_list(
                 rows::disc_header(ui, disc);
             }
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows::ROW_H), Sense::hover());
-            draw_row(ui, i, r);
+            if ui.is_rect_visible(r) {
+                draw_row(ui, i, r);
+            }
         }
     }
 }
@@ -563,17 +571,14 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
         let whole = d.partial && phone::visit_whole(ui.ctx(), id).unwrap_or(d.open_whole);
         let mine = d.partial && !whole;
         let (lines, _) = if mine { (d.mine_lines(), None) } else { d.all_lines() };
-        let shown: Vec<usize> = lines
-            .iter()
-            .filter_map(|l| match *l {
-                ReleaseLine::Track(i) => Some(i),
-                ReleaseLine::Hole { .. } => None,
-            })
-            .collect();
+        let shown = || lines.iter().filter_map(|line| match *line {
+            ReleaseLine::Track(i) => Some(&d.tracks[i]),
+            ReleaseLine::Hole { .. } => None,
+        });
         let n = lines.len() as u32;
-        let local = shown.iter().filter(|&&i| d.tracks[i].is_downloaded() && !d.tracks[i].temporary).count() as u32;
+        let local = shown().filter(|t| t.is_downloaded() && !t.temporary).count() as u32;
         let lacking = n.saturating_sub(local);
-        let length: Duration = if mine { shown.iter().filter_map(|&i| d.tracks[i].duration).sum() } else { d.total_duration };
+        let length: Duration = if mine { shown().filter_map(|t| t.duration).sum() } else { d.total_duration };
         let missing = lacking > 0 && !(d.partial && whole);
 
         let uri = c.cover.as_ref().map(Cover::uri);
@@ -626,7 +631,7 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
             inner.nav = Some(Route::Artist(a));
         }
 
-        let enabled = !shown.is_empty();
+        let enabled = shown().next().is_some();
         let (play, shuffle) = play_shuffle_row(ui, Id::new(("album-ps", id)), enabled);
         if play {
             out.push(album_play_as(d, whole, None, false));
@@ -653,7 +658,7 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
             Some(util_btns.len() - 1)
         } else if local > 0 {
             // Fully downloaded album: show clear checked downloaded indicator.
-            util_btns.push(UtilBtn::new(Icon::DownloadDone).active(true));
+            util_btns.push(UtilBtn::new(Icon::DownloadDone).active(true).enabled(false));
             None
         } else {
             None
@@ -687,47 +692,49 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
             out.push(Command::AddWholeAlbum { id, on: true });
         }
 
-        let has_unlocal = shown.iter().any(|&i| !d.tracks[i].is_downloaded());
-        let can_save_yt = missing && has_unlocal && phone::youtube_available(state);
+        if !Menu::attach_idle(&resp[more_idx], ("album-menu", id)) {
+            let has_unlocal = shown().any(|t| !t.is_downloaded());
+            let can_save_yt = missing && has_unlocal && phone::youtube_available(state);
 
-        #[derive(Clone, Copy)]
-        enum AlbumMenu {
-            Next,
-            Queue,
-            Radio,
-            SaveYoutube,
-            AddWhole,
-            KeepMine,
-        }
-        let mut menu = Menu::new(("album-menu", id)).align_center(true);
-        let mut acts = Vec::new();
-        menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
-        acts.push(AlbumMenu::Next);
-        menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
-        acts.push(AlbumMenu::Queue);
-        menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
-        acts.push(AlbumMenu::Radio);
-        if can_save_yt {
-            menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
-            acts.push(AlbumMenu::SaveYoutube);
-        }
-        if d.partial {
-            menu = menu.item(MenuItem::new(menus().add_album).icon(Icon::LibraryMusic));
-            acts.push(AlbumMenu::AddWhole);
-        } else if d.added_whole {
-            menu = menu.item(MenuItem::new(menus().keep_mine).icon(Icon::LibraryMusic));
-            acts.push(AlbumMenu::KeepMine);
-        }
-        if let Some(pick) = menu.attach(&resp[more_idx])
-            && let Some(act) = acts.get(pick).copied()
-        {
-            match act {
-                AlbumMenu::Next => out.push(Command::PlayReleaseNext(id)),
-                AlbumMenu::Queue => out.push(Command::EnqueueRelease(id)),
-                AlbumMenu::Radio => out.push(Command::StartRadio { seed: RadioSeed::Album(id) }),
-                AlbumMenu::SaveYoutube => out.push(Command::SaveReleaseFromYoutube(id)),
-                AlbumMenu::AddWhole => out.push(Command::AddWholeAlbum { id, on: true }),
-                AlbumMenu::KeepMine => out.push(Command::AddWholeAlbum { id, on: false }),
+            #[derive(Clone, Copy)]
+            enum AlbumMenu {
+                Next,
+                Queue,
+                Radio,
+                SaveYoutube,
+                AddWhole,
+                KeepMine,
+            }
+            let mut menu = Menu::new(("album-menu", id)).align_center(true);
+            let mut acts = Vec::new();
+            menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
+            acts.push(AlbumMenu::Next);
+            menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
+            acts.push(AlbumMenu::Queue);
+            menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
+            acts.push(AlbumMenu::Radio);
+            if can_save_yt {
+                menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+                acts.push(AlbumMenu::SaveYoutube);
+            }
+            if d.partial {
+                menu = menu.item(MenuItem::new(menus().add_album).icon(Icon::LibraryMusic));
+                acts.push(AlbumMenu::AddWhole);
+            } else if d.added_whole {
+                menu = menu.item(MenuItem::new(menus().keep_mine).icon(Icon::LibraryMusic));
+                acts.push(AlbumMenu::KeepMine);
+            }
+            if let Some(pick) = menu.attach(&resp[more_idx])
+                && let Some(act) = acts.get(pick).copied()
+            {
+                match act {
+                    AlbumMenu::Next => out.push(Command::PlayReleaseNext(id)),
+                    AlbumMenu::Queue => out.push(Command::EnqueueRelease(id)),
+                    AlbumMenu::Radio => out.push(Command::StartRadio { seed: RadioSeed::Album(id) }),
+                    AlbumMenu::SaveYoutube => out.push(Command::SaveReleaseFromYoutube(id)),
+                    AlbumMenu::AddWhole => out.push(Command::AddWholeAlbum { id, on: true }),
+                    AlbumMenu::KeepMine => out.push(Command::AddWholeAlbum { id, on: false }),
+                }
             }
         }
 
@@ -735,12 +742,11 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
             let all_count = d.all_lines().0.len();
             let labels = [i18n_detail::fmt_my_tracks(d.mine_lines().len()), i18n_detail::fmt_whole_album(all_count)];
             let refs = [labels[0].as_str(), labels[1].as_str()];
-            ui.horizontal(|ui| {
-                ui.add_space(16.0);
-                if let Some(i) = ConnectedGroup::new(("phone-rel-view", id), &refs).show(ui, usize::from(whole)) {
-                    phone::show_whole(ui.ctx(), id, i == 1);
-                }
-            });
+            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+            let bar = row.shrink2(vec2(12.0, 0.0));
+            if let Some(i) = crate::settings::segmented_bar(ui, ("phone-rel-view", id), bar, &refs, usize::from(whole)) {
+                phone::show_whole(ui.ctx(), id, i == 1);
+            }
             ui.add_space(10.0);
         }
 
@@ -772,7 +778,7 @@ pub fn toggle_pin(pins: &MeshPins, id: PlaylistId) -> MeshPins {
 
 /// What a pick of the playlist's ⋮ menu asks for, as commands.
 ///
-/// The rows are: 0 «Следующим», 1 «В очередь», 2 «Радио по плейлисту», 3
+/// The rows are: 0 «Следующим», 1 «В очередь», 2 «Радио по плейлисту», 3 «Поделиться», 4
 /// «Докачать недостающие» (only when tracks are missing), then «Скачать на
 /// телефон». A frame in which the menu is closed (`None`) asks for nothing:
 /// matching on `Some(i)` is what keeps an idle fully-downloaded playlist
@@ -785,7 +791,7 @@ fn playlist_menu_commands(
     has_missing: bool,
     can_toggle_pin: bool,
     id: PlaylistId,
-    missing_ids: &[TrackId],
+    missing_ids: impl FnOnce() -> Vec<TrackId>,
     node_id: &str,
     pins: &MeshPins,
 ) -> Vec<Command> {
@@ -796,7 +802,7 @@ fn playlist_menu_commands(
         1 if !empty => vec![Command::EnqueuePlaylist(id)],
         2 if !empty => vec![Command::StartRadio { seed: RadioSeed::Playlist(id) }],
         3 if !empty => vec![Command::Share(nikgob_view::ShareTarget::Playlist(id))],
-        i if has_missing && i == 4 => vec![Command::DownloadTracks(missing_ids.to_vec())],
+        i if has_missing && i == 4 => vec![Command::DownloadTracks(missing_ids())],
         i if i == idx_pin && can_toggle_pin => vec![Command::MeshSetPins {
             node_id: node_id.to_owned(),
             pins: toggle_pin(pins, id),
@@ -819,20 +825,23 @@ fn playlist_missing_action(
     tracks: &[nikgob_view::TrackRow],
     wishlist: &[nikgob_view::WishlistRow],
 ) -> Option<MissingAction> {
+    // A track-specific row takes precedence over a whole-release request.
+    // Preserve the first matching status when duplicate requests exist.
+    let mut by_track = HashMap::new();
+    let mut by_release = HashMap::new();
+    for w in wishlist {
+        if let Some(id) = w.track {
+            by_track.entry(id).or_insert(w.status);
+        } else if let Some(id) = w.release {
+            by_release.entry(id).or_insert(w.status);
+        }
+    }
     let mut missing_total = 0usize;
     let mut unqueued = 0usize;
     let mut confirm = 0usize;
     for t in tracks.iter().filter(|t| !t.is_downloaded() || t.temporary) {
         missing_total += 1;
-        let status = wishlist
-            .iter()
-            .find(|w| w.track == Some(t.id))
-            .or_else(|| {
-                t.release_id.and_then(|rel| {
-                    wishlist.iter().find(|w| w.track.is_none() && w.release == Some(rel))
-                })
-            })
-            .map(|w| w.status);
+        let status = by_track.get(&t.id).or_else(|| t.release_id.and_then(|id| by_release.get(&id))).copied();
         match status {
             Some(WishlistStatus::Confirm) => confirm += 1,
             Some(
@@ -881,8 +890,9 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         };
         let empty = d.tracks.is_empty();
         let local_count = d.tracks.iter().filter(|t| t.is_downloaded() && !t.temporary).count();
-        let missing_ids: Vec<TrackId> = d.tracks.iter().filter(|t| !t.is_downloaded() || t.temporary).map(|t| t.id).collect();
-        let all_downloaded = !empty && missing_ids.is_empty();
+        let missing_ids = || d.tracks.iter().filter(|t| !t.is_downloaded() || t.temporary).map(|t| t.id).collect();
+        let has_missing = local_count < d.tracks.len();
+        let all_downloaded = !empty && !has_missing;
         let pins = &state.mesh.this.pins;
         let favorites_profile = matches!(state.mesh.this.profile, nikgob_view::MeshProfile::Favorites { .. });
         let auto_kept = state.mesh.paired && matches!(state.mesh.this.profile, nikgob_view::MeshProfile::Full | nikgob_view::MeshProfile::Library);
@@ -933,14 +943,14 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         // When the playlist has tracks without local files, inspect wishlist state
         // so the user clearly sees whether missing tracks can be queued, need
         // confirmation, or are already waiting in «Хочу скачать».
-        if let Some(action) = playlist_missing_action(&d.tracks, &state.downloads.wishlist.items) {
+        if has_missing && let Some(action) = playlist_missing_action(&d.tracks, &state.downloads.wishlist.items) {
             ui.add_space(10.0);
-            let dl_h = 40.0;
+            let dl_h = 48.0;
             let (dl_row, _) = ui.allocate_exact_size(vec2(width, dl_h), Sense::hover());
             let dl_rect = Rect::from_min_size(pos2(dl_row.left() + 16.0, dl_row.top()), vec2((width - 32.0).max(120.0), dl_h));
             match action {
                 MissingAction::Download(n) => {
-                    let label = if local_count > 0 || n < missing_ids.len() {
+                    let label = if local_count > 0 || n < d.tracks.len() - local_count {
                         format!("{} ({n})", mobile().download_missing)
                     } else {
                         // Nothing of it is on the phone: «Скачать все (12)», not the
@@ -948,7 +958,7 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
                         format!("{} ({n})", mobile().download_all)
                     };
                     if pill_button(ui, dl_rect, Id::new(("pl-dl-missing", id)), Icon::Download, &label, s.surface_container_high, s.primary, true) {
-                        out.push(Command::DownloadTracks(missing_ids.clone()));
+                        out.push(Command::DownloadTracks(missing_ids()));
                     }
                 }
                 MissingAction::Confirm(n) => {
@@ -985,47 +995,48 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         }
         ui.add_space(12.0);
 
-        let can_toggle_pin = state.mesh.paired && favorites_profile;
-        let has_missing = !missing_ids.is_empty();
-        let mut menu = Menu::new(("pl-menu", id))
-            .align_right(true)
-            .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!empty))
-            .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!empty))
-            .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(!empty))
-            .item(MenuItem::new(menus().share).icon(Icon::Share).enabled(!empty));
-        // «Докачать недостающие» sits at index 4, and the pin row after it.
-        if has_missing {
-            menu = menu.item(MenuItem::new(mobile().download_missing).icon(Icon::Download));
+        if !Menu::attach_idle(&more_resp, ("pl-menu", id)) {
+            let can_toggle_pin = state.mesh.paired && favorites_profile;
+            let mut menu = Menu::new(("pl-menu", id))
+                .align_right(true)
+                .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!empty))
+                .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!empty))
+                .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(!empty))
+                .item(MenuItem::new(menus().share).icon(Icon::Share).enabled(!empty));
+            // «Докачать недостающие» sits at index 4, and the pin row after it.
+            if has_missing {
+                menu = menu.item(MenuItem::new(mobile().download_missing).icon(Icon::Download));
+            }
+            if state.mesh.paired || all_downloaded {
+                let m = mobile();
+                let pin_label = match (downloaded_state, can_toggle_pin) {
+                    (true, true) => m.pin_remove,
+                    (false, true) => m.pin_download,
+                    (true, false) => m.pin_downloaded,
+                    (false, false) => m.pin_not_downloaded,
+                };
+                menu = menu.item(
+                    MenuItem::new(pin_label)
+                        .icon(if downloaded_state { Icon::DownloadDone } else { Icon::Download })
+                        .enabled(can_toggle_pin),
+                );
+            }
+            // A closed menu reports no pick. (The old arm read `x if x ==
+            // idx_dl_missing`, true on every idle frame of a fully-downloaded
+            // playlist — `None == None` — and sent `DownloadTracks` 60 times a
+            // second.)
+            let pick = menu.attach(&more_resp);
+            out.extend(playlist_menu_commands(
+                pick,
+                empty,
+                has_missing,
+                can_toggle_pin,
+                id,
+                missing_ids,
+                &state.mesh.this.id,
+                pins,
+            ));
         }
-        if state.mesh.paired || all_downloaded {
-            let m = mobile();
-            let pin_label = match (downloaded_state, can_toggle_pin) {
-                (true, true) => m.pin_remove,
-                (false, true) => m.pin_download,
-                (true, false) => m.pin_downloaded,
-                (false, false) => m.pin_not_downloaded,
-            };
-            menu = menu.item(
-                MenuItem::new(pin_label)
-                    .icon(if downloaded_state { Icon::DownloadDone } else { Icon::Download })
-                    .enabled(can_toggle_pin),
-            );
-        }
-        // A closed menu reports no pick. (The old arm read `x if x ==
-        // idx_dl_missing`, true on every idle frame of a fully-downloaded
-        // playlist — `None == None` — and sent `DownloadTracks` 60 times a
-        // second.)
-        let pick = menu.attach(&more_resp);
-        out.extend(playlist_menu_commands(
-            pick,
-            empty,
-            has_missing,
-            can_toggle_pin,
-            id,
-            &missing_ids,
-            &state.mesh.this.id,
-            pins,
-        ));
 
         let here = Route::Playlist(id);
         track_list(ui, "pl-tracks", &d.tracks, false, &here, state, |i| Command::PlayPlaylist { id, start: Some(d.tracks[i].id), shuffle: false }, out, &mut inner);
@@ -1127,18 +1138,19 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
     bar
 }
 
-fn stream_album_grid(ui: &mut Ui, id: &str, albums: &[StreamAlbumCard], inner: &mut PageOut) {
+fn stream_album_grid(ui: &mut Ui, id: &str, albums: &[impl Borrow<StreamAlbumCard>], inner: &mut PageOut) {
     parts::grid2_prefetch(
         ui,
         id,
         albums.len(),
         |ctx, i, sz| {
-            if let Some(u) = &albums[i].cover_url {
+            let a: &StreamAlbumCard = albums[i].borrow();
+            if let Some(u) = &a.cover_url {
                 nikgob_md3e::covers::prefetch(ctx, u, sz);
             }
         },
         |ui, i, r| {
-            let a = &albums[i];
+            let a: &StreamAlbumCard = albums[i].borrow();
             let mut sub_parts = Vec::new();
             if let Some(y) = a.year {
                 sub_parts.push(y.to_string());
@@ -1287,36 +1299,38 @@ fn stream_album_body(
             out.push(Command::DownloadStreamAlbum(id.clone()));
         }
     }
-    let remotes: Vec<RemoteId> = v.tracks.iter().map(|t| t.remote.clone()).collect();
-    let has_unlocal = v.tracks.iter().any(|t| !t.has_local);
-    let can_save_yt = enabled && has_unlocal && phone::youtube_available(state);
-    #[derive(Clone, Copy)]
-    enum StAlbumMenu {
-        Next,
-        Queue,
-        Radio,
-        SaveYoutube,
-    }
-    let mut menu = Menu::new(("st-album-menu", id)).align_center(true);
-    let mut acts = Vec::new();
-    menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
-    acts.push(StAlbumMenu::Next);
-    menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
-    acts.push(StAlbumMenu::Queue);
-    menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
-    acts.push(StAlbumMenu::Radio);
-    if can_save_yt {
-        menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
-        acts.push(StAlbumMenu::SaveYoutube);
-    }
-    if let Some(pick) = menu.attach(&resp[2])
-        && let Some(act) = acts.get(pick).copied()
-    {
-        match act {
-            StAlbumMenu::Next => out.push(Command::PlayStreamNext(remotes)),
-            StAlbumMenu::Queue => out.push(Command::EnqueueStream(remotes)),
-            StAlbumMenu::Radio => out.push(Command::StartRadio { seed: RadioSeed::StreamAlbum(id.clone()) }),
-            StAlbumMenu::SaveYoutube => out.push(Command::SaveStreamFromYoutube(remotes)),
+    if !Menu::attach_idle(&resp[2], ("st-album-menu", id)) {
+        let remotes = || v.tracks.iter().map(|t| t.remote.clone()).collect();
+        let has_unlocal = v.tracks.iter().any(|t| !t.has_local);
+        let can_save_yt = enabled && has_unlocal && phone::youtube_available(state);
+        #[derive(Clone, Copy)]
+        enum StAlbumMenu {
+            Next,
+            Queue,
+            Radio,
+            SaveYoutube,
+        }
+        let mut menu = Menu::new(("st-album-menu", id)).align_center(true);
+        let mut acts = Vec::new();
+        menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled));
+        acts.push(StAlbumMenu::Next);
+        menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled));
+        acts.push(StAlbumMenu::Queue);
+        menu = menu.item(MenuItem::new(menus().radio_by_album).icon(Icon::Radio).enabled(enabled));
+        acts.push(StAlbumMenu::Radio);
+        if can_save_yt {
+            menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+            acts.push(StAlbumMenu::SaveYoutube);
+        }
+        if let Some(pick) = menu.attach(&resp[2])
+            && let Some(act) = acts.get(pick).copied()
+        {
+            match act {
+                StAlbumMenu::Next => out.push(Command::PlayStreamNext(remotes())),
+                StAlbumMenu::Queue => out.push(Command::EnqueueStream(remotes())),
+                StAlbumMenu::Radio => out.push(Command::StartRadio { seed: RadioSeed::StreamAlbum(id.clone()) }),
+                StAlbumMenu::SaveYoutube => out.push(Command::SaveStreamFromYoutube(remotes())),
+            }
         }
     }
 
@@ -1383,19 +1397,21 @@ fn stream_playlist_body(
             None => out.push(Command::FollowStreamPlaylist(id.clone())),
         }
     }
-    let remotes: Vec<RemoteId> = v.tracks.iter().map(|t| t.remote.clone()).collect();
-    let menu = Menu::new(("st-pl-menu", id))
-        .align_center(true)
-        .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled))
-        .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled))
-        .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(enabled))
-        .item(MenuItem::new(menus().share).icon(Icon::Share));
-    match menu.attach(&resp[1]) {
-        Some(0) => out.push(Command::PlayStreamNext(remotes)),
-        Some(1) => out.push(Command::EnqueueStream(remotes)),
-        Some(2) => out.push(Command::StartRadio { seed: RadioSeed::StreamPlaylist(id.clone()) }),
-        Some(3) => out.push(Command::Share(nikgob_view::ShareTarget::StreamPlaylist(id.clone()))),
-        _ => {}
+    if !Menu::attach_idle(&resp[1], ("st-pl-menu", id)) {
+        let remotes = || v.tracks.iter().map(|t| t.remote.clone()).collect();
+        let menu = Menu::new(("st-pl-menu", id))
+            .align_center(true)
+            .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(enabled))
+            .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(enabled))
+            .item(MenuItem::new(menus().radio_by_playlist).icon(Icon::Radio).enabled(enabled))
+            .item(MenuItem::new(menus().share).icon(Icon::Share));
+        match menu.attach(&resp[1]) {
+            Some(0) => out.push(Command::PlayStreamNext(remotes())),
+            Some(1) => out.push(Command::EnqueueStream(remotes())),
+            Some(2) => out.push(Command::StartRadio { seed: RadioSeed::StreamPlaylist(id.clone()) }),
+            Some(3) => out.push(Command::Share(nikgob_view::ShareTarget::StreamPlaylist(id.clone()))),
+            _ => {}
+        }
     }
 
     stream_track_list(
@@ -1468,8 +1484,8 @@ fn stream_artist_body(
         }
     }
 
-    let (albums, singles): (Vec<StreamAlbumCard>, Vec<StreamAlbumCard>) =
-        v.albums.iter().cloned().partition(|a| matches!(a.release_type, ReleaseType::Album | ReleaseType::Compilation));
+    let (albums, singles): (Vec<&StreamAlbumCard>, Vec<&StreamAlbumCard>) =
+        v.albums.iter().partition(|a| matches!(a.release_type, ReleaseType::Album | ReleaseType::Compilation));
     for (label, list, salt) in [(mobile().chip_albums, albums, "st-ar-alb"), (mobile().singles_eps, singles, "st-ar-sng")] {
         if list.is_empty() {
             continue;
@@ -1542,35 +1558,36 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
         if play {
             out.push(Command::PlayMix { id: l.id() });
         }
-        let ids: Vec<TrackId> = l.tracks.iter().map(|t| t.id).collect();
-        let origin = l.origin();
-        if shuffle && !ids.is_empty() {
-            let mut shuffled = ids.clone();
+        let ids = || l.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
+        if shuffle && !l.tracks.is_empty() {
+            let mut shuffled = ids();
             // Deterministic lightweight rotation/shuffle seeded by frame time.
             let seed = (ui.ctx().input(|i| i.time) * 1000.0) as u64;
             for i in (1..shuffled.len()).rev() {
                 let j = ((seed.wrapping_mul(6364136223846793005).wrapping_add(i as u64)) as usize) % (i + 1);
                 shuffled.swap(i, j);
             }
-            out.push(Command::PlayTracks { tracks: shuffled, start: 0, context: origin.clone() });
+            out.push(Command::PlayTracks { tracks: shuffled, start: 0, context: l.origin() });
         }
         let resp = util_row(ui, Id::new(("mix-util", key)), &[UtilBtn::new(Icon::Refresh), UtilBtn::new(Icon::MoreVert)]);
         if resp[0].clicked() {
             out.push(Command::RefreshMix { id: l.id() });
         }
-        let menu = Menu::new(("mix-menu", key))
-            .align_center(true)
-            .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!ids.is_empty()))
-            .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!ids.is_empty()))
-            .item(MenuItem::new(mobile().save_queue_title).icon(Icon::LibraryMusic).enabled(!ids.is_empty()));
-        match menu.attach(&resp[1]) {
-            Some(0) => out.push(Command::PlayNext(ids.clone())),
-            Some(1) => out.push(Command::Enqueue(ids.clone())),
-            Some(2) => out.push(Command::SaveTracksAsPlaylist {
-                name: origin.save_name().unwrap_or_else(|| l.title.clone()),
-                tracks: ids.clone(),
-            }),
-            _ => {}
+        if !Menu::attach_idle(&resp[1], ("mix-menu", key)) {
+            let menu = Menu::new(("mix-menu", key))
+                .align_center(true)
+                .item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic).enabled(!l.tracks.is_empty()))
+                .item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd).enabled(!l.tracks.is_empty()))
+                .item(MenuItem::new(mobile().save_queue_title).icon(Icon::LibraryMusic).enabled(!l.tracks.is_empty()));
+            match menu.attach(&resp[1]) {
+                Some(0) => out.push(Command::PlayNext(ids())),
+                Some(1) => out.push(Command::Enqueue(ids())),
+                Some(2) => out.push(Command::SaveTracksAsPlaylist {
+                    name: l.origin().save_name().unwrap_or_else(|| l.title.clone()),
+                    tracks: ids(),
+                }),
+                _ => {}
+            }
         }
 
         let here = Route::Mix { key, world: world.map(str::to_owned) };
@@ -1582,7 +1599,7 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
                 false,
                 &here,
                 state,
-                |i| Command::PlayTracks { tracks: ids.clone(), start: i, context: origin.clone() },
+                |i| Command::PlayTracks { tracks: ids(), start: i, context: l.origin() },
                 out,
                 &mut inner,
             );
@@ -1598,7 +1615,7 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
                 |i| Command::PlayStreamTracks {
                     tracks: new_rows.iter().map(|r| r.remote.clone()).collect(),
                     start: i,
-                    context: origin.clone(),
+                    context: l.origin(),
                 },
                 out,
                 &mut inner,
@@ -1634,11 +1651,11 @@ mod tests {
     fn a_fully_downloaded_playlist_sends_nothing_while_its_menu_is_closed() {
         let id = PlaylistId(Uuid::from_u128(9));
         let pins = MeshPins::default();
-        let sent = playlist_menu_commands(None, false, false, true, id, &[], "node", &pins);
+        let sent = playlist_menu_commands(None, false, false, true, id, Vec::new, "node", &pins);
         assert!(sent.is_empty(), "{sent:?}");
         assert!(!sent.iter().any(|c| matches!(c, Command::DownloadTracks(_))));
         // Index 4 is the pin row when nothing is missing: never a download.
-        let sent = playlist_menu_commands(Some(4), false, false, true, id, &[], "node", &pins);
+        let sent = playlist_menu_commands(Some(4), false, false, true, id, Vec::new, "node", &pins);
         assert!(!sent.iter().any(|c| matches!(c, Command::DownloadTracks(_))), "{sent:?}");
     }
 
@@ -1650,7 +1667,7 @@ mod tests {
         let pins = MeshPins::default();
         let missing = [TrackId(Uuid::from_u128(1)), TrackId(Uuid::from_u128(2))];
         let pick = |i: usize, empty: bool, has_missing: bool, can_pin: bool, miss: &[TrackId]| {
-            playlist_menu_commands(Some(i), empty, has_missing, can_pin, id, miss, "node", &pins)
+            playlist_menu_commands(Some(i), empty, has_missing, can_pin, id, || miss.to_vec(), "node", &pins)
         };
         assert_eq!(pick(0, false, true, true, &missing), vec![Command::PlayPlaylistNext(id)]);
         assert_eq!(pick(1, false, true, true, &missing), vec![Command::EnqueuePlaylist(id)]);
@@ -1745,5 +1762,15 @@ mod tests {
             ),
             Some(MissingAction::InWishlist(2)),
         );
+
+        let release = ReleaseId(Uuid::from_u128(4));
+        let mut track = t2;
+        track.release_id = Some(release);
+        let mut album = mk_wish(track.id, WishlistStatus::Waiting);
+        album.track = None;
+        album.release = Some(release);
+        let specific = mk_wish(track.id, WishlistStatus::Confirm);
+        let duplicate = mk_wish(track.id, WishlistStatus::New);
+        assert_eq!(playlist_missing_action(&[track], &[album, specific, duplicate]), Some(MissingAction::Confirm(1)));
     }
 }

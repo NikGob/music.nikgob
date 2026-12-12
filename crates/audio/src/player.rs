@@ -713,10 +713,16 @@ impl Control {
         // Nothing plays yet: do not keep the device calling back.
         self.idle_pause_at = Some(Instant::now() + IDLE_PAUSE_DELAY);
         loop {
-            let timeout = if self.device_paused {
-                Duration::from_millis(250)
-            } else {
+            let timeout = if !self.device_paused {
                 Duration::from_millis(15)
+            } else if self.sh.decoder_idle.load(Ordering::Acquire)
+                && self.sh.inflight.load(Ordering::Acquire) == 0
+                && !self.has_current()
+            {
+                // Commands wake rx directly. Only device maintenance is due.
+                Duration::from_secs(3).saturating_sub(self.last_maintain.elapsed())
+            } else {
+                Duration::from_millis(250)
             };
             match self.rx.recv_timeout(timeout) {
                 Ok(cmd) => self.handle(cmd),

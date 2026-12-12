@@ -297,11 +297,10 @@ impl<'a> TextField<'a> {
             } else {
                 common::fade(tf.fill, 0.5)
             };
-            let inset = rect.shrink(stroke_w * 0.5);
             paint::container(
                 &painter,
-                inset,
-                radii.shrink(stroke_w * 0.5),
+                rect,
+                radii,
                 fill,
                 Stroke::new(stroke_w, outline),
             );
@@ -340,11 +339,10 @@ impl<'a> TextField<'a> {
                 Stroke::new(stroke_w, outline),
             );
         } else {
-            let inset = rect.shrink(stroke_w * 0.5);
             paint::container(
                 &painter,
-                inset,
-                radii.shrink(stroke_w * 0.5),
+                rect,
+                radii,
                 Color32::TRANSPARENT,
                 Stroke::new(stroke_w, outline),
             );

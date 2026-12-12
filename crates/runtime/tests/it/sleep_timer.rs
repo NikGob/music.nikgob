@@ -174,10 +174,15 @@ fn until_the_album_ends_the_last_entry_stops_it() {
     wait_for("the timer to show", || rig.rt.state().player.sleep.is_some());
     // The first track ends as usual: the second takes over.
     let Some(Some(second)) = rig.last_next() else { panic!("no preload") };
+    let after_first = rig.calls().len();
     rig.rt.playback_sender().send(PlaybackEvent::TrackChanged { from: Some(first), to: second }).unwrap();
     wait_for("the second track", || rig.title().as_deref() == Some("t1"));
     assert_ne!(first, second);
-    wait_for("no preload after the last", || rig.last_next() == Some(None));
+    assert!(
+        !rig.calls()[after_first..].iter().any(|c| matches!(c, Call::Next(Some(_)))),
+        "no preload after the last: {:?}",
+        &rig.calls()[after_first..]
+    );
     assert!(rig.rt.state().player.sleep.is_some());
     rig.rt.playback_sender().send(PlaybackEvent::Ended { id: second }).unwrap();
     wait_for("the timer to end", || rig.rt.state().player.sleep.is_none());

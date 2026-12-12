@@ -22,7 +22,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, params};
 
 use crate::catalog::{
-    ARTIST_ROW_SELECT, RELEASE_ROW_SELECT, TRACK_ROW_SELECT, artist_row, release_row, track_row,
+    ARTIST_ROW_SELECT, RELEASE_ROW_SELECT_ALL, TRACK_ROW_SELECT, artist_row, release_row, track_row,
 };
 use crate::db::Library;
 use crate::error::Result;
@@ -205,7 +205,7 @@ fn lat_to_cyr(s: &str) -> String {
     out
 }
 
-fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+fn damerau_levenshtein(d: &mut Vec<usize>, a: &[char], b: &[char]) -> usize {
     let (n, m) = (a.len(), b.len());
     if n == 0 {
         return m;
@@ -213,28 +213,29 @@ fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
     if m == 0 {
         return n;
     }
-    let mut d = vec![vec![0usize; m + 1]; n + 1];
-    for (i, row) in d.iter_mut().enumerate() {
+    let width = m + 1;
+    d.resize(width * (n + 1), 0);
+    for (i, row) in d.chunks_exact_mut(width).enumerate() {
         row[0] = i;
     }
-    for j in 0..=m {
-        d[0][j] = j;
+    for (j, cell) in d[..width].iter_mut().enumerate() {
+        *cell = j;
     }
     for i in 1..=n {
         for j in 1..=m {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut best = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            let mut best = (d[(i - 1) * width + j] + 1).min(d[i * width + (j - 1)] + 1).min(d[(i - 1) * width + (j - 1)] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
-                best = best.min(d[i - 2][j - 2] + 1);
+                best = best.min(d[(i - 2) * width + (j - 2)] + 1);
             }
-            d[i][j] = best;
+            d[i * width + j] = best;
         }
     }
-    d[n][m]
+    d[n * width + m]
 }
 
 /// Scores how well a single query term matches any word in `words`.
-fn match_term(q: &[char], words: &[Vec<char>]) -> u32 {
+fn match_term(scratch: &mut Vec<usize>, q: &[char], words: &[Vec<char>]) -> u32 {
     let q_len = q.len();
     let max_dist = if q_len >= 8 { 2 } else if q_len >= 4 { 1 } else { 0 };
     let mut best = 0u32;
@@ -250,7 +251,7 @@ fn match_term(q: &[char], words: &[Vec<char>]) -> u32 {
         // require the same leading character so distinct short words
         // (e.g. «иога» vs «йога») do not falsely collide.
         if max_dist > 0 && w.len().abs_diff(q_len) <= max_dist && (q_len >= 5 || w.first() == q.first()) {
-            let d = damerau_levenshtein(q, w);
+            let d = damerau_levenshtein(scratch, q, w);
             if d <= max_dist {
                 best = best.max(if d == 1 { 72 } else { 52 });
                 continue;
@@ -261,7 +262,7 @@ fn match_term(q: &[char], words: &[Vec<char>]) -> u32 {
             continue;
         }
         if q_len >= 5 && w.len() > q_len {
-            let d = damerau_levenshtein(q, &w[..q_len]).min(damerau_levenshtein(q, &w[..(q_len + 1).min(w.len())]));
+            let d = damerau_levenshtein(scratch, q, &w[..q_len]).min(damerau_levenshtein(scratch, q, &w[..(q_len + 1).min(w.len())]));
             if d <= 1 {
                 best = best.max(48);
             }
@@ -273,7 +274,7 @@ fn match_term(q: &[char], words: &[Vec<char>]) -> u32 {
             if joined.as_slice() == q {
                 return 75;
             }
-            if joined.len().abs_diff(q_len) <= 1 && damerau_levenshtein(q, &joined) <= 1 {
+            if joined.len().abs_diff(q_len) <= 1 && damerau_levenshtein(scratch, q, &joined) <= 1 {
                 best = best.max(58);
             }
         }
@@ -283,7 +284,7 @@ fn match_term(q: &[char], words: &[Vec<char>]) -> u32 {
 
 /// Scores how well `haystack` matches all `terms` (substring, prefix, or typo).
 /// Returns `None` if any term fails to match.
-fn fuzzy_score(haystack: &str, terms: &[Vec<char>]) -> Option<u32> {
+fn fuzzy_score(scratch: &mut Vec<usize>, haystack: &str, terms: &[Vec<char>]) -> Option<u32> {
     let folded = fold(haystack);
     let words: Vec<Vec<char>> = folded
         .split(|c: char| !c.is_alphanumeric())
@@ -296,7 +297,7 @@ fn fuzzy_score(haystack: &str, terms: &[Vec<char>]) -> Option<u32> {
     let mut total = 0u32;
     let mut matched_all = true;
     for q in terms {
-        let best = match_term(q, &words);
+        let best = match_term(scratch, q, &words);
         if best == 0 {
             matched_all = false;
             break;
@@ -309,7 +310,7 @@ fn fuzzy_score(haystack: &str, terms: &[Vec<char>]) -> Option<u32> {
     if terms.len() >= 2 {
         let joined: Vec<char> = terms.iter().flat_map(|t| t.iter().copied()).collect();
         if joined.len() >= 5 {
-            let sc = match_term(&joined, &words);
+            let sc = match_term(scratch, &joined, &words);
             if sc > 0 {
                 return Some(sc.saturating_sub(10));
             }
@@ -324,40 +325,40 @@ fn compact_bonus(text: &str, terms_len: usize) -> u32 {
 }
 
 /// Field-weighted fuzzy score for a track: title matches outweigh artist and album.
-fn fuzzy_track_score(title: &str, artist: &str, album: &str, terms: &[Vec<char>]) -> Option<u32> {
-    let mut best = fuzzy_score(title, terms).map(|s| s * 3 + compact_bonus(title, terms.len()));
-    if let Some(s) = fuzzy_score(artist, terms) {
+fn fuzzy_track_score(scratch: &mut Vec<usize>, title: &str, artist: &str, album: &str, terms: &[Vec<char>]) -> Option<u32> {
+    let mut best = fuzzy_score(scratch, title, terms).map(|s| s * 3 + compact_bonus(title, terms.len()));
+    if let Some(s) = fuzzy_score(scratch, artist, terms) {
         best = best.max(Some(s * 2));
     }
-    if !album.is_empty() && let Some(s) = fuzzy_score(album, terms) {
+    if !album.is_empty() && let Some(s) = fuzzy_score(scratch, album, terms) {
         best = best.max(Some(s));
     }
     if terms.len() >= 2 {
         let hay = format!("{title} {artist} {album}");
-        if let Some(s) = fuzzy_score(&hay, terms) {
+        if let Some(s) = fuzzy_score(scratch, &hay, terms) {
             best = best.max(Some(s * 2 + 20));
         }
     }
     best
 }
 
-fn fuzzy_release_score(title: &str, artist: &str, terms: &[Vec<char>]) -> Option<u32> {
-    let mut best = fuzzy_score(title, terms).map(|s| s * 3 + compact_bonus(title, terms.len()));
-    if let Some(s) = fuzzy_score(artist, terms) {
+fn fuzzy_release_score(scratch: &mut Vec<usize>, title: &str, artist: &str, terms: &[Vec<char>]) -> Option<u32> {
+    let mut best = fuzzy_score(scratch, title, terms).map(|s| s * 3 + compact_bonus(title, terms.len()));
+    if let Some(s) = fuzzy_score(scratch, artist, terms) {
         best = best.max(Some(s * 2));
     }
     if terms.len() >= 2 {
         let hay = format!("{title} {artist}");
-        if let Some(s) = fuzzy_score(&hay, terms) {
+        if let Some(s) = fuzzy_score(scratch, &hay, terms) {
             best = best.max(Some(s * 2 + 20));
         }
     }
     best
 }
 
-fn fuzzy_artist_score(name: &str, sort_name: &str, terms: &[Vec<char>]) -> Option<u32> {
-    let mut best = fuzzy_score(name, terms).map(|s| s * 3 + compact_bonus(name, terms.len()));
-    if !sort_name.is_empty() && let Some(s) = fuzzy_score(sort_name, terms) {
+fn fuzzy_artist_score(scratch: &mut Vec<usize>, name: &str, sort_name: &str, terms: &[Vec<char>]) -> Option<u32> {
+    let mut best = fuzzy_score(scratch, name, terms).map(|s| s * 3 + compact_bonus(name, terms.len()));
+    if !sort_name.is_empty() && let Some(s) = fuzzy_score(scratch, sort_name, terms) {
         best = best.max(Some(s * 2));
     }
     best
@@ -390,9 +391,14 @@ fn search_fts_masked(
     };
     let releases = if want_releases {
         let mut stmt = c.prepare_cached(&format!(
-            "{RELEASE_ROW_SELECT} JOIN release_fts ON release_fts.rowid = r.seq
-              WHERE release_fts MATCH ?1
-              ORDER BY bm25(release_fts, 8.0, 4.0), r.seq LIMIT ?2"
+            "WITH hits AS MATERIALIZED (
+                 SELECT rv.seq, bm25(release_fts, 8.0, 4.0) AS score
+                   FROM release_fts JOIN release rv ON rv.seq = release_fts.rowid
+                  WHERE release_fts MATCH ?1 AND {visible}
+                  ORDER BY score, rv.seq LIMIT ?2
+             )
+             {RELEASE_ROW_SELECT_ALL} JOIN hits ON hits.seq = r.seq ORDER BY hits.score, r.seq",
+            visible = crate::catalog::RELEASE_VISIBLE
         ))?;
         let rows = stmt.query_map(params![expr, limit], release_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -479,99 +485,85 @@ fn merge_results_masked(
     }
 }
 
+/// Keep scan order on tied scores. The JSON array joins the winning integer
+/// primary keys back to their full rows in rank order, in the same snapshot.
+fn fuzzy_rows<T>(
+    c: &Connection,
+    scan: &str,
+    select: &str,
+    seq: &str,
+    limit: usize,
+    mut score: impl FnMut(&str, &str, &str) -> Option<u32>,
+    hydrate: fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut stmt = c.prepare_cached(scan)?;
+    let mut rows = stmt.query([FUZZY_SCAN_CAP])?;
+    let mut scored = Vec::new();
+    while let Some(row) = rows.next()? {
+        let a: String = row.get(1)?;
+        let b: String = row.get(2)?;
+        let d: String = row.get(3)?;
+        if let Some(points) = score(&a, &b, &d) {
+            scored.push((std::cmp::Reverse(points), row.get::<_, i64>(0)?));
+        }
+    }
+    scored.sort_by_key(|x| x.0);
+    let ids: Vec<_> = scored.into_iter().take(limit).map(|x| x.1).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = c.prepare_cached(&format!(
+        "{select} JOIN json_each(?1) winners ON {seq} = winners.value ORDER BY winners.key"
+    ))?;
+    let list = serde_json::to_string(&ids).expect("integer sequence numbers");
+    stmt.query_map([list], hydrate)?.collect()
+}
+
 fn fuzzy_fill(c: &Connection, variant_terms: &[Vec<Vec<char>>], dst: &mut SearchResults, limit: usize) -> rusqlite::Result<()> {
-    let best_of = |score_fn: &dyn Fn(&[Vec<char>]) -> Option<u32>| -> Option<u32> {
-        variant_terms
-            .iter()
-            .enumerate()
-            .filter_map(|(i, terms)| score_fn(terms).map(|s| s.saturating_sub(if i == 0 { 0 } else { 15 })))
+    let mut scratch = Vec::new();
+    let best_of = |score: &mut dyn FnMut(&[Vec<char>]) -> Option<u32>| {
+        variant_terms.iter().enumerate()
+            .filter_map(|(i, terms)| score(terms).map(|s| s.saturating_sub(if i == 0 { 0 } else { 15 })))
             .max()
     };
-
     if dst.tracks.is_empty() {
-        let seen: HashSet<_> = dst.tracks.iter().map(|t| t.id).collect();
-        let mut stmt = c.prepare_cached(&format!(
-            "{TRACK_ROW_SELECT}
+        dst.tracks = fuzzy_rows(c,
+            "SELECT t.seq, t.title, t.artist_display, coalesce(r.title, '')
+               FROM track t LEFT JOIN release r ON r.id = t.release_id
               WHERE t.deleted_at IS NULL AND t.in_library = 1
                 AND t.id NOT IN (SELECT track_id FROM recording_spare)
-              ORDER BY t.has_local DESC, t.seq LIMIT ?1"
-        ))?;
-        let mut scored: Vec<(u32, crate::TrackRow)> = Vec::new();
-        for row in stmt.query_map([FUZZY_SCAN_CAP], track_row)? {
-            let row = row?;
-            if seen.contains(&row.id) {
-                continue;
-            }
-            let album = row.album.as_deref().unwrap_or("");
-            if let Some(sc) = best_of(&|terms| fuzzy_track_score(&row.title, &row.artist, album, terms)) {
-                scored.push((sc, row));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, row) in scored.into_iter().take(limit.saturating_sub(dst.tracks.len())) {
-            dst.tracks.push(row);
-        }
+              ORDER BY t.has_local DESC, t.seq LIMIT ?1",
+            TRACK_ROW_SELECT, "t.seq", limit,
+            |title, artist, album| best_of(&mut |terms| fuzzy_track_score(&mut scratch, title, artist, album, terms)),
+            track_row,
+        )?;
     }
-
     if dst.releases.is_empty() {
-        let seen: HashSet<_> = dst.releases.iter().map(|r| r.release.id).collect();
-        let mut stmt = c.prepare_cached(&format!("{RELEASE_ROW_SELECT} ORDER BY r.seq LIMIT ?1"))?;
-        let mut scored: Vec<(u32, crate::ReleaseRow)> = Vec::new();
-        for row in stmt.query_map([FUZZY_SCAN_CAP], release_row)? {
-            let row = row?;
-            if seen.contains(&row.release.id) {
-                continue;
-            }
-            let artist = row.release.artist_credit.display();
-            if let Some(sc) = best_of(&|terms| fuzzy_release_score(&row.release.title, &artist, terms)) {
-                scored.push((sc, row));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, row) in scored.into_iter().take(limit.saturating_sub(dst.releases.len())) {
-            dst.releases.push(row);
-        }
+        dst.releases = fuzzy_rows(c,
+            &format!("SELECT rv.seq, rv.title, rv.artist_display, '' FROM release rv WHERE {} ORDER BY rv.seq LIMIT ?1",
+                     crate::catalog::RELEASE_VISIBLE),
+            RELEASE_ROW_SELECT_ALL, "r.seq", limit,
+            |title, artist, _| best_of(&mut |terms| fuzzy_release_score(&mut scratch, title, artist, terms)),
+            release_row,
+        )?;
     }
-
     if dst.artists.is_empty() {
-        let seen: HashSet<_> = dst.artists.iter().map(|a| a.artist.id).collect();
-        let mut stmt = c.prepare_cached(&format!("{ARTIST_ROW_SELECT} ORDER BY a.seq LIMIT ?1"))?;
-        let mut scored: Vec<(u32, crate::ArtistRow)> = Vec::new();
-        for row in stmt.query_map([FUZZY_SCAN_CAP], artist_row)? {
-            let row = row?;
-            if seen.contains(&row.artist.id) {
-                continue;
-            }
-            if let Some(sc) = best_of(&|terms| fuzzy_artist_score(&row.artist.name, &row.artist.sort_name, terms)) {
-                scored.push((sc, row));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, row) in scored.into_iter().take(limit.saturating_sub(dst.artists.len())) {
-            dst.artists.push(row);
-        }
+        dst.artists = fuzzy_rows(c,
+            &format!("SELECT av.seq, av.name, av.sort_name, '' FROM artist av WHERE {} ORDER BY av.seq LIMIT ?1",
+                     crate::catalog::ARTIST_VISIBLE),
+            ARTIST_ROW_SELECT, "a.seq", limit,
+            |name, sort, _| best_of(&mut |terms| fuzzy_artist_score(&mut scratch, name, sort, terms)),
+            artist_row,
+        )?;
     }
-
-    // Only fuzzy-scan playlists when primary music categories found nothing.
     if dst.playlists.is_empty() && dst.tracks.is_empty() && dst.releases.is_empty() && dst.artists.is_empty() {
-        let seen: HashSet<_> = dst.playlists.iter().map(|p| p.id).collect();
-        let mut stmt = c.prepare_cached(&format!("{PLAYLIST_SUMMARY_SELECT} WHERE p.deleted = 0 ORDER BY p.seq LIMIT ?1"))?;
-        let mut scored: Vec<(u32, crate::PlaylistSummary)> = Vec::new();
-        for row in stmt.query_map([FUZZY_SCAN_CAP], playlist_summary)? {
-            let row = row?;
-            if seen.contains(&row.id) {
-                continue;
-            }
-            if let Some(sc) = best_of(&|terms| fuzzy_score(&row.name, terms)) {
-                scored.push((sc, row));
-            }
-        }
-        scored.sort_by(|a, b| b.0.cmp(&a.0));
-        for (_, row) in scored.into_iter().take(limit.saturating_sub(dst.playlists.len())) {
-            dst.playlists.push(row);
-        }
+        dst.playlists = fuzzy_rows(c,
+            "SELECT seq, name, '', '' FROM playlist WHERE deleted = 0 ORDER BY seq LIMIT ?1",
+            PLAYLIST_SUMMARY_SELECT, "p.seq", limit,
+            |name, _, _| best_of(&mut |terms| fuzzy_score(&mut scratch, name, terms)),
+            playlist_summary,
+        )?;
     }
-
     Ok(())
 }
 
@@ -641,11 +633,12 @@ impl Library {
                   ORDER BY t.has_local DESC, t.seq LIMIT ?1",
             )?;
             let mut count = 0u32;
+            let scratch = &mut Vec::new();
             for row in stmt.query_map([FUZZY_SCAN_CAP], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
             })? {
                 let (title, artist, album) = row?;
-                if term_sets.iter().any(|terms| fuzzy_track_score(&title, &artist, &album, terms).is_some()) {
+                if term_sets.iter().any(|terms| fuzzy_track_score(scratch, &title, &artist, &album, terms).is_some()) {
                     count = count.saturating_add(1);
                 }
             }
@@ -751,13 +744,13 @@ mod tests {
     #[test]
     fn fuzzy_score_matches_typos_and_substrings() {
         let typo: Vec<Vec<char>> = query_terms("radiehead").into_iter().map(|t| t.chars().collect()).collect();
-        assert!(fuzzy_score("Radiohead - Creep", &typo).is_some());
+        assert!(fuzzy_score(&mut Vec::new(), "Radiohead - Creep", &typo).is_some());
 
         let ru_typo: Vec<Vec<char>> = query_terms("виктр цой").into_iter().map(|t| t.chars().collect()).collect();
-        assert!(fuzzy_score("Виктор Цой", &ru_typo).is_some());
+        assert!(fuzzy_score(&mut Vec::new(), "Виктор Цой", &ru_typo).is_some());
 
         let infix: Vec<Vec<char>> = query_terms("floyd").into_iter().map(|t| t.chars().collect()).collect();
-        assert!(fuzzy_score("PinkFloyd", &infix).is_some());
+        assert!(fuzzy_score(&mut Vec::new(), "PinkFloyd", &infix).is_some());
     }
 
     #[test]

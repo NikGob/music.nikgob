@@ -188,17 +188,19 @@ struct Column {
     bottom: Rect,
 }
 
+const META_H: f32 = 2.0 * 48.0;
+
 fn player_column(screen: Rect, inset_top: f32, inset_bottom: f32) -> Column {
     let pad = 24.0;
     let col = Rect::from_min_max(
         pos2(screen.left() + pad, screen.top() + inset_top + 6.0),
         pos2(screen.right() - pad, screen.bottom() - inset_bottom - 16.0),
     );
-    let header = Rect::from_min_size(col.min, vec2(col.width(), 44.0));
+    let header = Rect::from_min_size(col.min, vec2(col.width(), 48.0));
     // Measure how much extra height a tall (20:9) screen has beyond a full-width
     // square cover and distribute a modest portion across the lower gaps so there
     // is never an awkward empty void under the cover.
-    let base_non_stage = 44.0 + 12.0 + 18.0 + 54.0 + 12.0 + seek_block_h() + SEEK_GAP + TRANSPORT_H + 22.0 + 40.0;
+    let base_non_stage = header.height() + 12.0 + 18.0 + META_H + 12.0 + seek_block_h() + SEEK_GAP + TRANSPORT_H + 22.0 + 40.0;
     let extra = (col.height() - base_non_stage - col.width()).max(0.0);
     let transport_gap = 22.0 + (extra * 0.14).min(12.0);
     let seek_gap = SEEK_GAP + (extra * 0.10).min(10.0);
@@ -213,7 +215,7 @@ fn player_column(screen: Rect, inset_top: f32, inset_bottom: f32) -> Column {
         pos2(col.right(), transport.top() - seek_gap),
     );
     let meta = Rect::from_min_max(
-        pos2(col.left(), progress.top() - meta_gap - 54.0),
+        pos2(col.left(), progress.top() - meta_gap - META_H),
         pos2(col.right(), progress.top() - meta_gap),
     );
     let stage = Rect::from_min_max(pos2(col.left(), header.bottom() + 12.0), pos2(col.right(), meta.top() - 18.0));
@@ -263,7 +265,7 @@ fn full_layout(area: Rect, inset_top: f32, inset_bottom: f32, lyr: f32, fs: f32)
     let side = stage.width().min(stage.height()).max(48.0);
     let stride = side + 28.0;
     let big = Rect::from_center_size(stage.center(), vec2(side, side));
-    let lyr_meta_h = 52.0;
+    let lyr_meta_h = META_H;
     let lyr_meta = Rect::from_min_max(
         pos2(col.left(), progress.top() - 18.0 - lyr_meta_h),
         pos2(col.right(), progress.top() - 18.0),
@@ -767,7 +769,7 @@ impl Player {
         if backdrop_alpha <= 0.005 {
             return o;
         }
-        let Some(t) = state.player.current.clone() else {
+        let Some(t) = state.player.current.as_ref() else {
             self.close(now, state);
             return o;
         };
@@ -793,7 +795,10 @@ impl Player {
             bui.set_clip_rect(screen);
             bui.multiply_opacity(backdrop_alpha);
             bui.painter().rect_filled(screen, 0.0, s.surface);
-            phone::ambient(&bui, screen, state, env.bass);
+            // The ambient painter schedules continuous frames during playback.
+            if !theme.reduced_motion {
+                phone::ambient(&bui, screen, state, env.bass);
+            }
             if kc > 0.15 {
                 bui.interact(screen, id.with("bg"), Sense::click());
             }
@@ -813,11 +818,11 @@ impl Player {
         if hdr_alpha > 0.01 {
             let mut hui = ui.new_child(UiBuilder::new().max_rect(header).id_salt("phone-np-hdr-fade"));
             hui.multiply_opacity(hdr_alpha);
-            let close = Rect::from_center_size(pos2(header.left() + 18.0, header.center().y), vec2(36.0, 36.0));
+            let close = Rect::from_center_size(pos2(header.left() + 24.0, header.center().y), vec2(36.0, 36.0));
             if circle_button(&mut hui, close, id.with("close"), Icon::ExpandMore, false) && !dragging_axis {
                 self.close(now, state);
             }
-            let where_rect = Rect::from_center_size(pos2(header.right() - 18.0, header.center().y), vec2(36.0, 36.0));
+            let where_rect = Rect::from_center_size(pos2(header.right() - 24.0, header.center().y), vec2(36.0, 36.0));
             let where_icon = state.target.as_ref().map_or(Icon::SpeakerGroup, |t| phone::device_icon(t.kind));
             if circle_button(&mut hui, where_rect, id.with("where"), where_icon, state.target.is_some()) && !dragging_axis {
                 o.output = true;
@@ -826,7 +831,8 @@ impl Player {
             let lw = header.width() - 2.0 * 48.0;
             let g = text::line(&hui, line, TypeRole::LabelLarge.style(), s.on_surface_variant, lw);
             let gr = Rect::from_center_size(header.center(), g.size());
-            let link = hui.interact(gr.expand2(vec2(8.0, 12.0)), id.with("context"), Sense::click());
+            let hit = Rect::from_center_size(header.center(), vec2((gr.width() + 16.0).clamp(48.0, lw.max(48.0)), 48.0));
+            let link = hui.interact(hit, id.with("context"), Sense::click());
             hui.painter().galley(gr.min, g, s.on_surface_variant);
             if !dragging_axis && link.clicked()
                 && let Some(r) = p.context_page.clone()
@@ -899,7 +905,7 @@ impl Player {
                 }
             }
         }
-        self.paint_cover(&ui, cover, lyr, state, status, env.bass);
+        let spinning = self.paint_cover(&ui, cover, lyr, state, status, env.bass);
         if lyr > 0.5 {
             let cover_tap = ui.interact(cover.expand(4.0), id.with("lyr-cover-tap"), Sense::click());
             if !dragging_axis && cover_tap.clicked() {
@@ -922,9 +928,10 @@ impl Player {
         let title_style = if in_lyrics { TypeRole::TitleMedium.emphasized() } else { np_title() };
         let sub_style = if in_lyrics { TypeRole::BodyMedium.style() } else { TypeRole::TitleMedium.style() };
         let tw = (meta_rect.width() - right_w - 10.0).max(24.0);
-        let line_gap = if in_lyrics { 2.0 } else { 4.0 };
-        let ty = meta_rect.center().y - (title_style.line_height + line_gap + sub_style.line_height) * 0.5;
-        let tw_drawn = nikgob_md3e::components::marquee::paint_moving(
+        let tr = Rect::from_min_size(meta_rect.min, vec2(tw, 48.0));
+        let ar = tr.translate(vec2(0.0, 48.0));
+        let ty = tr.center().y - title_style.line_height * 0.5;
+        nikgob_md3e::components::marquee::paint_moving(
             &ui,
             pos2(meta_rect.left(), ty),
             id.with(("title", in_lyrics)),
@@ -934,7 +941,6 @@ impl Player {
             tw,
             playing,
         );
-        let tr = Rect::from_min_size(pos2(meta_rect.left(), ty), vec2(tw_drawn.max(24.0), title_style.line_height));
         let album_link = ui.interact(tr, id.with("album"), Sense::click());
         if !dragging_axis && album_link.clicked()
             && let Some(r) = t.release_id
@@ -943,8 +949,8 @@ impl Player {
             self.close(now, state);
         }
         let quiet = s.on_surface.gamma_multiply(0.72);
-        let ay = ty + title_style.line_height + line_gap;
-        let aw_drawn = nikgob_md3e::components::marquee::paint_moving(
+        let ay = ar.center().y - sub_style.line_height * 0.5;
+        nikgob_md3e::components::marquee::paint_moving(
             &ui,
             pos2(meta_rect.left(), ay),
             id.with(("artist", in_lyrics)),
@@ -954,7 +960,6 @@ impl Player {
             tw,
             playing,
         );
-        let ar = Rect::from_min_size(pos2(meta_rect.left(), ay), vec2(aw_drawn.max(24.0), sub_style.line_height));
         let artist_link = ui.interact(ar, id.with("artist"), Sense::click());
         if !dragging_axis && artist_link.clicked()
             && let Some(a) = t.artist_id()
@@ -996,7 +1001,8 @@ impl Player {
         let f = p.fraction_now();
         let seek = Rect::from_min_size(progress.min, vec2(progress.width(), SEEK_HANDLE));
         let mut sui = ui.new_child(UiBuilder::new().max_rect(seek).id_salt("phone-np-seek"));
-        let so = Slider::new("phone-np-seek", f).width(progress.width()).wavy(playing && state.prefs.progress_wave).show(&mut sui);
+        let wave = playing && !theme.reduced_motion && state.prefs.progress_wave;
+        let so = Slider::new("phone-np-seek", f).width(progress.width()).wavy(wave).show(&mut sui);
         let dur = p.duration.unwrap_or_default();
         if let Some(v) = so.committed
             && !dur.is_zero()
@@ -1073,12 +1079,11 @@ impl Player {
                 o.menu = true;
             }
         }
-        if status == Status::Playing {
-            if state.prefs.cover_spin && !theme.reduced_motion && lyr < 0.5 {
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
-            }
+        if playing {
+            // Marquees schedule their own frames, including the stationary holds.
+            let ambient = !theme.reduced_motion && state.prefs.ambient != nikgob_view::Ambient::Off;
+            let ms = if ambient || spinning || wave { 33 } else { 250 };
+            ctx.request_repaint_after(std::time::Duration::from_millis(ms));
         }
         o
     }
@@ -1129,7 +1134,8 @@ impl Player {
     /// The playing cover in its outline; turning and swelling with the bass
     /// as the settings ask. Only the outline turns while the artwork stays
     /// upright, and a pause smoothly aligns the rounded square upright.
-    fn paint_cover(&self, ui: &Ui, rect: Rect, lyr: f32, state: &ViewState, status: Status, bass: f32) {
+    /// Returns whether a visible outline is rotating.
+    fn paint_cover(&self, ui: &Ui, rect: Rect, lyr: f32, state: &ViewState, status: Status, bass: f32) -> bool {
         let ctx = ui.ctx();
         let theme = Theme::get(ctx);
         let prefs = &state.prefs;
@@ -1139,7 +1145,7 @@ impl Player {
         let uri = current.and_then(|t| t.cover.as_ref()).map(|c| c.uri());
         if lyr > 0.5 {
             phone::paint_cover(ui, rect, uri.as_deref(), 10.0);
-            return;
+            return false;
         }
         let shape = phone::cover_shape(ctx, prefs.cover_shape, &prefs.random_shapes, current);
         // Keep Buffering on the active shape so track switches never dip morph
@@ -1151,17 +1157,18 @@ impl Player {
         let period = if prefs.cover_spin && !theme.reduced_motion { (prefs.cover_spin_s * 0.55).max(1.0) } else { 0.0 };
         let spin = phone::cover_turn(ui, Id::new("phone-np-spin"), playing, bass, period, prefs.cover_ccw);
         let angle = phone::cover_angle(ui, Id::new("phone-np-lobes"), shape, spin, morph, toward);
-        let swell = if prefs.cover_pulse && playing { 1.0 + prefs.cover_pulse_strength * 0.25 * bass } else { 1.0 };
+        let swell = if prefs.cover_pulse && playing && !theme.reduced_motion { 1.0 + prefs.cover_pulse_strength * 0.25 * bass } else { 1.0 };
         let shaped = Rect::from_center_size(rect.center(), rect.size() * swell);
         if shape.is_none() {
             phone::paint_cover(ui, shaped, uri.as_deref(), 28.0);
-            return;
+            return false;
         }
         let outline = match swap {
             Some((from, to, t)) => phone::Outline::swap(from, to, t, shaped, angle),
             None => phone::Outline::new(shape, morph, shaped, angle),
         };
         outline.paint(ui, uri.as_deref());
+        playing && period > 0.0
     }
 }
 
@@ -1315,7 +1322,7 @@ fn bottom_circle_button(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> bool {
 fn circle_button(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, on: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let resp = ui.interact(rect.expand(4.0), id, Sense::click());
+    let resp = ui.interact(Rect::from_center_size(rect.center(), vec2(48.0, 48.0)), id, Sense::click());
     let radii = Radii::all(rect.width() * 0.5);
     let (fill, ink) = if on { (s.primary, s.on_primary) } else { (s.surface_container_highest, s.on_surface) };
     paint::container(ui.painter(), rect, radii, fill, Stroke::NONE);
@@ -1741,6 +1748,8 @@ mod tests {
             let c = player_column(screen, top, bot);
             let times_y = c.progress.top() + SEEK_HANDLE + SEEK_AIR;
             let times_bottom = times_y + seek_time();
+            assert_eq!(c.header.height(), 48.0);
+            assert_eq!(c.meta.height(), 96.0);
             assert_eq!(c.progress.height(), seek_block_h());
             assert_eq!(c.progress.width(), c.col.width(), "both ends of the track share the clearance");
             assert_eq!(times_y - c.progress.top(), SEEK_HANDLE + SEEK_AIR);

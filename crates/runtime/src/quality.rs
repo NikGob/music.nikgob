@@ -65,7 +65,7 @@ pub(crate) enum Msg {
 }
 
 /// What the settings allow, set by the worker.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Settings {
     /// «Проверять «фейковый» FLAC».
     pub check: bool,
@@ -303,16 +303,20 @@ impl Shared {
         }
         // A heavy job: never beside the sound analysis or the lyrics pass.
         let mut pacer = Pacer::heavy(&self.stop, "quality check");
-        // Not tried again in this run (could not be opened).
+        // Retry unavailable files on the next kick or integrity pass.
         let mut skip = HashSet::new();
         while !self.stopped() {
-            self.wake.lock().kicked = false;
-            let worked = self.settings.lock().check && self.pass(&mut skip, &mut pacer);
+            if std::mem::take(&mut self.wake.lock().kicked) {
+                skip.clear();
+            }
+            let enabled = self.settings.lock().check;
+            let worked = enabled && self.pass(&mut skip, &mut pacer);
             if worked {
                 // A pass's decoding: what it left goes back.
                 crate::release_thread_memory();
             } else {
                 self.pause(self.idle);
+                skip.clear();
             }
         }
         drop(alive);
@@ -490,13 +494,13 @@ impl QualityJob {
         }
     }
 
-    /// New settings; turning the check on wakes it up.
+    /// Revisit files when the active check settings change.
     pub(crate) fn configure(&mut self, settings: Settings) {
-        let on = settings.check && !self.settings.check;
+        let wake = settings.check && settings != self.settings;
         self.settings = settings.clone();
         if let Some(s) = &self.shared {
             *s.settings.lock() = settings;
-            if on {
+            if wake {
                 s.wake.lock().kicked = true;
                 s.cond.notify_all();
             }
@@ -751,7 +755,10 @@ impl Worker {
     pub(crate) fn start_quality(&mut self) {
         let root = self.res.root().to_owned();
         let settings = self.quality_settings();
-        let (start, idle) = (self.streaming.schedule.analysis_start, self.streaming.schedule.analysis_idle);
+        // Imports and file changes wake the job explicitly. This fallback
+        // catches edits made outside the player with no notification.
+        let start = self.streaming.schedule.analysis_start;
+        let idle = Duration::from_secs(6 * 60 * 60);
         self.quality.start(self.lib.clone(), root, settings, start, idle);
         self.publish_fake_offers();
     }
@@ -768,6 +775,7 @@ impl Worker {
         let s = activity_in(loc);
         match m {
             Msg::Restored { done, failed } => {
+                self.quality.kick();
                 self.quality.busy = false;
                 match (done, failed) {
                     (0, 0) => self.toast_info(s.nothing_to_restore, None),

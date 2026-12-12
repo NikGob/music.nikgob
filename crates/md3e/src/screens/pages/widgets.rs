@@ -131,15 +131,15 @@ pub fn section_header_with(ui: &mut Ui, title: &str, action: Option<(&str, Icon)
 
 /// A horizontally scrolling row of cards.
 pub fn card_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
-    egui::ScrollArea::horizontal()
-        .id_salt(id)
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = CARD_GAP;
-                add(ui);
-            });
+    crate::horizontal_scroll(ui, id).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = CARD_GAP;
+            add(ui);
+            ui.add_space(8.0);
         });
+        ui.add_space(6.0);
+    });
 }
 
 /// `text` in `role` and `color`, wrapped to `width` in at most `rows` rows
@@ -165,7 +165,7 @@ pub fn virtual_rows(
     row_h: f32,
     draw: impl FnMut(&mut Ui, usize),
 ) -> Vec<Rect> {
-    virtual_rows_pinned(ui, id, n, row_h, None, draw)
+    virtual_rows_pinned(ui, id, n, row_h, None, true, draw)
 }
 
 /// [`virtual_rows`] that also keeps `pinned` mounted at its true rect when
@@ -177,6 +177,7 @@ pub(super) fn virtual_rows_pinned(
     n: usize,
     row_h: f32,
     pinned: Option<usize>,
+    collect_rects: bool,
     mut draw: impl FnMut(&mut Ui, usize),
 ) -> Vec<Rect> {
     if n == 0 {
@@ -204,7 +205,7 @@ pub(super) fn virtual_rows_pinned(
         let mut child = ui.new_child(UiBuilder::new().max_rect(rect_of(i)).id_salt(base.with(i)));
         draw(&mut child, i);
     }
-    (0..n).map(rect_of).collect()
+    if collect_rects { (0..n).map(rect_of).collect() } else { Vec::new() }
 }
 
 /// An artist's avatar where only the name and the picture are at hand (a

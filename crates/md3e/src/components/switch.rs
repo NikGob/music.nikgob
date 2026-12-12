@@ -205,7 +205,7 @@ fn paint_switch(ui: &Ui, id: Id, rect: Rect, r: &Response, on: bool, icon: bool,
     if border.a() > 0 && border_w > 0.0 {
         paint::container(
             painter,
-            rect.shrink(border_w * 0.5),
+            rect,
             radii,
             Color32::TRANSPARENT,
             Stroke::new(border_w, border),

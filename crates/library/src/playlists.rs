@@ -8,6 +8,8 @@
 //!   on another device is never overwritten by an unrelated entry edit.
 //! * Likes are an LWW-element-set keyed by `(kind, id)`.
 
+use std::collections::{HashMap, HashSet};
+
 use nikgob_core::model::{
     DeviceId, EntryId, LikeTarget, Playlist, PlaylistEntry, PlaylistId, ReleaseId, TrackId, UnixMs,
 };
@@ -199,18 +201,6 @@ fn insert_entry(
     now: UnixMs,
     device: &DeviceId,
 ) -> Result<PlaylistEntry> {
-    insert_new_entry(conn, playlist, track, index, now, device).map(|(e, _)| e)
-}
-
-/// [`insert_entry`], and whether the entry is new.
-fn insert_new_entry(
-    conn: &Connection,
-    playlist: PlaylistId,
-    track: TrackId,
-    index: usize,
-    now: UnixMs,
-    device: &DeviceId,
-) -> Result<(PlaylistEntry, bool)> {
     live_playlist(conn, playlist)?;
     let pid = playlist.to_string();
     // A track lives in a playlist at most once: re-adding returns the existing entry.
@@ -225,9 +215,22 @@ fn insert_new_entry(
         )
         .optional()?;
     if let Some(entry) = existing {
-        return Ok((entry, false));
+        return Ok(entry);
     }
     let position = position_for(conn, &pid, None, index, now, device)?;
+    let entry = store_entry(conn, playlist, track, position, now, device)?;
+    refresh_in_library(conn, &track.to_string())?;
+    Ok(entry)
+}
+
+fn store_entry(
+    conn: &Connection,
+    playlist: PlaylistId,
+    track: TrackId,
+    position: String,
+    now: UnixMs,
+    device: &DeviceId,
+) -> Result<PlaylistEntry> {
     let entry = PlaylistEntry {
         id: EntryId::new(),
         playlist_id: playlist,
@@ -238,21 +241,74 @@ fn insert_new_entry(
         updated_by: device.clone(),
         deleted: false,
     };
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO playlist_entry(id, playlist_id, track_id, position, added_at, updated_at,
                                     updated_by, deleted)
          VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, 0)",
+    )?.execute(
         params![
             entry.id.to_string(),
-            pid,
+            playlist.to_string(),
             track.to_string(),
             entry.position,
             now,
             device.as_str()
         ],
     )?;
-    refresh_in_library(conn, &track.to_string())?;
-    Ok((entry, true))
+    Ok(entry)
+}
+
+/// One entry per distinct input track, plus the number newly appended.
+fn append_batch(
+    conn: &Connection,
+    playlist: PlaylistId,
+    tracks: &[TrackId],
+    now: UnixMs,
+    device: &DeviceId,
+) -> Result<(HashMap<TrackId, PlaylistEntry>, usize)> {
+    let mut entries = HashMap::new();
+    if tracks.is_empty() {
+        return Ok((entries, 0));
+    }
+    live_playlist(conn, playlist)?;
+    let pid = playlist.to_string();
+    let mut seen = HashSet::new();
+    let distinct: Vec<_> = tracks.iter().copied().filter(|&t| seen.insert(t)).collect();
+    let list = serde_json::to_string(&distinct.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {ENTRY_COLS} FROM playlist_entry
+          WHERE playlist_id = ?1 AND deleted = 0 AND track_id IN (SELECT value FROM json_each(?2))"
+    ))?;
+    for entry in stmt.query_map(params![pid, list], entry_from_row)? {
+        let entry = entry?;
+        entries.entry(entry.track_id).or_insert(entry);
+    }
+    let missing: Vec<_> = distinct.into_iter().filter(|t| !entries.contains_key(t)).collect();
+    let added = missing.len();
+    if added > 0 {
+        let tail = || conn.query_row(
+            "SELECT position FROM playlist_entry WHERE playlist_id = ?1 AND deleted = 0
+              ORDER BY position DESC, id DESC LIMIT 1",
+            [&pid], |r| r.get::<_, String>(0),
+        ).optional();
+        let keys = match n_keys_between(tail()?.as_deref(), None, added) {
+            Ok(keys) => keys,
+            Err(_) => {
+                rebalance(conn, &pid, now, device)?;
+                n_keys_between(tail()?.as_deref(), None, added)?
+            }
+        };
+        for (&track, key) in missing.iter().zip(keys) {
+            entries.insert(track, store_entry(conn, playlist, track, key, now, device)?);
+        }
+        // A live playlist entry alone makes its track a library track.
+        // Refresh only the new entries, regardless of the playlist's size.
+        let ids = serde_json::to_string(&missing.iter().map(ToString::to_string).collect::<Vec<_>>())?;
+        conn.prepare_cached(
+            "UPDATE track SET in_library = 1 WHERE in_library = 0 AND id IN (SELECT value FROM json_each(?1))"
+        )?.execute([ids])?;
+    }
+    Ok((entries, added))
 }
 
 impl Library {
@@ -440,10 +496,8 @@ impl Library {
         let device = self.device_id();
         let now = self.tick();
         self.write(|tx| {
-            tracks
-                .iter()
-                .map(|t| insert_entry(tx, playlist, *t, usize::MAX, now, &device))
-                .collect()
+            let (entries, _) = append_batch(tx, playlist, tracks, now, &device)?;
+            Ok(tracks.iter().map(|t| entries[t].clone()).collect())
         })
     }
 
@@ -453,19 +507,23 @@ impl Library {
         let device = self.device_id();
         let now = self.tick();
         self.write(|tx| {
-            let (mut added, mut already) = (0, 0);
-            let mut seen = std::collections::HashSet::new();
-            for t in tracks {
-                if !seen.insert(*t) {
-                    continue;
-                }
-                if insert_new_entry(tx, playlist, *t, usize::MAX, now, &device)?.1 {
-                    added += 1;
-                } else {
-                    already += 1;
-                }
-            }
-            Ok((added, already))
+            let (entries, added) = append_batch(tx, playlist, tracks, now, &device)?;
+            Ok((added, entries.len() - added))
+        })
+    }
+
+    /// Live user playlists containing at least one available local file.
+    pub fn playlist_ids_with_local(&self) -> Result<HashSet<PlaylistId>> {
+        self.read_one(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT DISTINCT p.id FROM playlist p
+                   JOIN playlist_entry e ON e.playlist_id = p.id AND e.deleted = 0
+                   JOIN track t ON t.id = e.track_id AND t.deleted_at IS NULL
+                   JOIN source s ON s.track_id = t.id
+                  WHERE p.deleted = 0 AND s.kind = 'local_file' AND s.trashed_at IS NULL AND s.available = 1"
+            )?;
+            let rows = stmt.query_map([], |r| get_id(r, 0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 

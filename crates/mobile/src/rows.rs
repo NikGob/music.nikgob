@@ -251,8 +251,11 @@ pub fn simple(ui: &mut Ui, rect: Rect, id: Id, uri: Option<&str>, title: &str, s
 
 /// A disc divider above tracks of disc 1, 2, … on multi-disc albums.
 pub fn disc_header(ui: &mut Ui, disc: u32) {
-    let s = Theme::get(ui.ctx()).scheme;
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let s = Theme::get(ui.ctx()).scheme;
     let style = TypeRole::LabelLarge.emphasized();
     let label = nikgob_core::i18n::pages::fmt_disc(disc);
     text::paint_line(

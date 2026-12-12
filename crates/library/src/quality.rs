@@ -148,7 +148,7 @@ impl Library {
 
     /// The last check of a source, if any.
     pub fn quality_check(&self, source: SourceId) -> Result<Option<QualityCheck>> {
-        self.read(|c| {
+        self.read_one(|c| {
             Ok(c.prepare_cached(&format!("SELECT {CHECK_COLS} FROM source_quality WHERE source_id = ?1"))?
                 .query_row([source.to_string()], check_from_row)
                 .optional()?)

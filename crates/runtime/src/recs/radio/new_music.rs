@@ -282,6 +282,7 @@ impl Worker {
             run.pending_new.extend(new.iter().cloned());
         }
         run.state.add_new(new);
+        self.session_saved.mark_dirty();
         self.radio_prune();
     }
 

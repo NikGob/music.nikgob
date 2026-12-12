@@ -72,7 +72,7 @@ const COLS: &str = "release_id, title, artist, disc_no, track_no, duration_ms, i
 
 /// A live track of the album is the song (in the library, or with a file):
 /// the row does not count. Alias `u`.
-const OUTWEIGHED: &str = "EXISTS (SELECT 1 FROM track o WHERE o.release_id = u.release_id AND o.title_key = u.title_key
+pub(crate) const OUTWEIGHED: &str = "EXISTS (SELECT 1 FROM track o WHERE o.release_id = u.release_id AND o.title_key = u.title_key
                                   AND o.deleted_at IS NULL AND (o.in_library = 1 OR o.has_local = 1))";
 
 fn unwanted_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Unwanted> {
@@ -172,7 +172,7 @@ impl Library {
     /// a song the user deleted from that album. A search for a better copy
     /// skips such a track.
     pub fn is_track_unwanted(&self, track: TrackId) -> Result<bool> {
-        self.read(|c| {
+        self.read_one(|c| {
             Ok(c.query_row(
                 "SELECT t.deleted_at IS NOT NULL
                         OR (t.in_library = 0 AND t.has_local = 0 AND EXISTS (

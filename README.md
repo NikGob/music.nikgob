@@ -9,7 +9,7 @@
 Made by **[NikGob](https://github.com/NikGob)**
 
 [![Русский](https://img.shields.io/badge/README-Русский-2b6cb0?style=for-the-badge)](README.ru.md)
-[![Version](https://img.shields.io/badge/version-0.1.5-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.1.7-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,7 +21,7 @@ Made by **[NikGob](https://github.com/NikGob)**
 ---
 
 > [!WARNING]
-> **Early Release (`v0.1.5`) — Raw & Needs Real-World Testing**
+> **Early Release (`v0.1.7`) — Raw & Needs Real-World Testing**
 >
 > `music.nikgob` is a personal daily-driver player opened up for public testing. Expect rough edges:
 > - **Spotify & SoundCloud** work, but have seen **very limited real-world testing** across different account tiers, regional restrictions, rate limits, and multi-device handoffs.
@@ -83,12 +83,12 @@ Simple & Detailed presets, <code>Ctrl+Z</code> undo, and a live preview stage sh
 ## Install & Build
 
 ### Prebuilt Binaries
-Grab the latest `v0.1.5` release from [**GitHub Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.1.5.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
-- **Linux (`x86_64`)**: `music.nikgob-0.1.5-linux-x86_64.tar.gz` and Arch `music.nikgob-0.1.5-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: `music.nikgob-0.1.5-nixos-x86_64.tar.gz` (or build directly from `flake.nix`).
-- **Linux `aarch64` (Raspberry Pi 4/5 / Server)**: `nikgobd-0.1.5-linux-aarch64.tar.gz` — headless player daemon with `systemd --user` unit.
-- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.1.5-android-arm64.apk` — sideload it (allow installs from unknown sources).
+Grab the latest `v0.1.7` release from [**GitHub Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.1.7.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.1.7-android-arm64.apk` — sideload it (allow installs from unknown sources).
+- **Linux (`x86_64`)**: `music.nikgob-0.1.5-linux-x86_64.tar.gz` and Arch `music.nikgob-0.1.5-1-x86_64.pkg.tar.zst` (in `v0.1.5`).
+- **NixOS (`x86_64`)**: `music.nikgob-0.1.5-nixos-x86_64.tar.gz` (in `v0.1.5`, or build directly from `flake.nix`).
+- **Linux `aarch64` (Raspberry Pi 4/5 / Server)**: `nikgobd-0.1.5-linux-aarch64.tar.gz` — headless player daemon with `systemd --user` unit (in `v0.1.5`).
 
 ### Build from Source
 
@@ -107,10 +107,10 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Release packaging scripts:**
 ```powershell
-# Windows standalone .exe -> releases\music.nikgob-0.1.5.exe
+# Windows standalone .exe -> releases\music.nikgob-0.1.7.exe
 .\scripts\release.ps1
 
-# Windows build with developer & demo tools -> releases\music.nikgob-0.1.5-dev.exe
+# Windows build with developer & demo tools -> releases\music.nikgob-0.1.7-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash

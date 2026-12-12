@@ -67,8 +67,8 @@ pub struct TrackMenu {
     here: Option<Route>,
     from_player: bool,
     picker: bool,
-    /// «Новый плейлист»: the dialog is up, with what is typed.
-    naming: bool,
+    /// Only the track ID must survive while the new-playlist dialog is up.
+    naming: Option<nikgob_view::TrackId>,
     name: String,
     /// The grouped items, made once each time it opens.
     entries: Option<Vec<Vec<MenuEntry>>>,
@@ -85,7 +85,7 @@ impl Default for TrackMenu {
             here: None,
             from_player: false,
             picker: false,
-            naming: false,
+            naming: None,
             name: String::new(),
             entries: None,
         }
@@ -130,7 +130,7 @@ impl TrackMenu {
     }
 
     pub fn is_open(&self) -> bool {
-        self.open || self.naming
+        self.open || self.naming.is_some()
     }
 
     /// The open menu turns into the list of playlists (screenshot runs).
@@ -143,7 +143,7 @@ impl TrackMenu {
     pub fn close(&mut self) {
         self.open = false;
         self.drag = None;
-        self.naming = false;
+        self.naming = None;
     }
 
     /// Cancels any active sheet drag so the track menu settles cleanly.
@@ -159,7 +159,7 @@ impl TrackMenu {
     /// Draws the sheet; returns a page an item leads to.
     pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
         let mut nav = None;
-        if self.naming {
+        if let Some(track_id) = self.naming {
             let mut open = true;
             let m = mobile();
             let c = common();
@@ -168,16 +168,20 @@ impl TrackMenu {
                 .buttons(m.create, c.cancel)
                 .validate(|t| t.trim().is_empty().then(|| m.enter_name.to_owned()))
                 .show(ctx, &mut open, &mut self.name);
-            if matches!(r, Some(TextInputResult::Confirmed))
-                && let Some(t) = &self.track
-            {
-                out.push(Command::SaveTracksAsPlaylist { name: self.name.trim().to_owned(), tracks: vec![t.id] });
+            if matches!(r, Some(TextInputResult::Confirmed)) {
+                out.push(Command::SaveTracksAsPlaylist { name: self.name.trim().to_owned(), tracks: vec![track_id] });
             }
             if r.is_some() || !open {
-                self.naming = false;
+                self.naming = None;
             }
         }
         let now = anim::now(ctx);
+        if !self.open && self.height.settled(now) && self.height.value(now) <= 0.004 {
+            self.track = None;
+            self.here = None;
+            self.entries = None;
+            return None;
+        }
         let theme = Theme::get(ctx);
         let s = theme.scheme;
         let spring = theme.motion.default_spatial;
@@ -228,8 +232,12 @@ impl TrackMenu {
                 g
             }
         };
-        let playlists: Vec<(nikgob_view::PlaylistId, String)> =
-            state.library.playlists.iter().filter(|p| !p.pinned && p.id != LIKED_PLAYLIST).map(|p| (p.id, p.name.clone())).collect();
+        let eligible = || state.library.playlists.iter().filter(|p| !p.pinned && p.id != LIKED_PLAYLIST);
+        let playlists: Vec<_> = if self.picker {
+            eligible().map(|p| (p.id, p.name.as_str())).collect()
+        } else {
+            Vec::new()
+        };
         let screen = ctx.content_rect();
         let (rows, group_gaps) = if self.picker {
             (playlists.len() + 2, 0.0)
@@ -250,9 +258,6 @@ impl TrackMenu {
         if !self.height.settled(now) || self.drag.is_some() {
             ctx.request_repaint();
         }
-        if !self.open && k <= 0.004 && self.height.settled(now) {
-            return None;
-        }
         let h = screen.height() * k;
         let rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), pos2(screen.right(), screen.bottom() + 40.0));
         let shown = (k / LOW).clamp(0.0, 1.0);
@@ -260,7 +265,7 @@ impl TrackMenu {
         let mut act: Option<Act> = None;
         let scrim_id = Id::new("phone-track-menu-scrim");
         let sheet_id = Id::new("phone-track-menu");
-        if !self.naming {
+        if self.naming.is_none() {
             ctx.move_to_top(egui::LayerId::new(Order::Foreground, scrim_id));
             ctx.move_to_top(egui::LayerId::new(Order::Foreground, sheet_id));
         }
@@ -411,7 +416,7 @@ impl TrackMenu {
                 // The picker's list is its own height: fit its rows now,
                 // or the sheet keeps the shorter menu height and clips
                 // the playlists until some later frame.
-                let rows = playlists.len() + 2;
+                let rows = eligible().count() + 2;
                 let want = HANDLE_H + HEADER_H + 12.0 + rows as f32 * (ITEM_H + JOIN) + 28.0;
                 let picker_k = (want / screen.height().max(1.0)).clamp(LOW, HIGH);
                 self.height.go(picker_k, spring, now);
@@ -433,7 +438,7 @@ impl TrackMenu {
             }
             Some(Act::NewPlaylist) => {
                 self.name.clear();
-                self.naming = true;
+                self.naming = Some(track.id);
                 self.open = false;
                 self.height.go(0.0, spring, now);
             }
@@ -515,7 +520,7 @@ fn body(
     ui: &mut Ui,
     track: &TrackRow,
     groups: &[Vec<MenuEntry>],
-    playlists: &[(nikgob_view::PlaylistId, String)],
+    playlists: &[(nikgob_view::PlaylistId, &str)],
     picker: bool,
     from_player: bool,
     scroll_drag: bool,
@@ -553,16 +558,16 @@ fn body(
     let mut y = head.bottom();
     if picker {
         let m = mobile();
-        let mut items: Vec<(Icon, String, Act)> = vec![(Icon::Favorite, nav().liked.to_owned(), Act::Into(LIKED_PLAYLIST))];
-        items.extend(playlists.iter().map(|(id, name)| (Icon::QueueMusic, name.clone(), Act::Into(*id))));
-        items.push((Icon::Add, m.new_playlist.to_owned(), Act::NewPlaylist));
+        let items = std::iter::once((Icon::Favorite, nav().liked, Act::Into(LIKED_PLAYLIST)))
+            .chain(playlists.iter().map(|&(id, name)| (Icon::QueueMusic, name, Act::Into(id))))
+            .chain(std::iter::once((Icon::Add, m.new_playlist, Act::NewPlaylist)));
         let list = Rect::from_min_max(pos2(full.left(), y), full.max);
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
-        let n = items.len();
+        let n = playlists.len() + 2;
         let so = crate::scroll_drag(&lui, "phone-menu-picker", false, scroll_drag).show(&mut lui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for (i, (icon, label, a)) in items.into_iter().enumerate() {
-                if item(ui, ("picker", i), i, n, icon, &label) {
+            for (i, (icon, label, a)) in items.enumerate() {
+                if item(ui, ("picker", i), i, n, icon, label) {
                     act = Some(a);
                 }
             }
@@ -708,16 +713,8 @@ mod tests {
         assert_eq!(item_radii(0, 1).0, [GROUP_END; 4]);
     }
 
-    #[test]
-    fn the_picker_fits_its_playlists() {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        nikgob_md3e::typography::install_fonts(&mut fonts);
-        ctx.set_fonts(fonts);
-        nikgob_md3e::icons::install(&ctx);
-        Theme::default().install(&ctx);
-
-        let track = TrackRow {
+    fn sample_track() -> TrackRow {
+        TrackRow {
             id: nikgob_view::TrackId::new(),
             title: "Song".into(),
             artist: "Artist".into(),
@@ -735,7 +732,31 @@ mod tests {
             clip: false,
             in_library: true,
             temporary: false,
-        };
+        }
+    }
+
+    #[test]
+    fn settled_closed_menu_releases_its_contents() {
+        let mut menu = TrackMenu::default();
+        menu.open(sample_track(), Route::Home);
+        menu.entries = Some(vec![vec![]]);
+        menu.close();
+        let mut out = Vec::new();
+        assert!(menu.show(&Context::default(), &mut PhonePages::new(), &ViewState::default(), &mut out).is_none());
+        assert!(menu.track.is_none() && menu.entries.is_none());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_picker_fits_its_playlists() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let track = sample_track();
         let mut state = ViewState::default();
         for i in 0..24 {
             state.library.playlists.push(nikgob_view::PlaylistCard {

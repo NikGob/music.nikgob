@@ -9,20 +9,44 @@ fn absolute(locator: &str, library: &Path) -> PathBuf {
     if p.is_absolute() { p.to_owned() } else { library.join(p) }
 }
 
-/// The library folder's and the masters folder's real paths (those there).
-fn real_roots(dirs: &Dirs) -> Vec<PathBuf> {
-    [&dirs.library, &dirs.masters].into_iter().filter_map(|d| std::fs::canonicalize(d).ok()).collect()
+type Stamps = HashMap<String, (u64, i64, String)>;
+
+/// Resolve each album directory once per pass. Links at the leaf still
+/// require a full resolution, as do junctions and other reparse points.
+struct Files {
+    roots: Vec<PathBuf>,
+    parents: HashMap<PathBuf, PathBuf>,
+    stamps: Stamps,
 }
 
-/// A file here as it is now: its real path (links resolved) inside one of
-/// `roots`, a plain file; nothing else.
-fn real_file(path: &Path, roots: &[PathBuf]) -> Option<(PathBuf, Metadata)> {
-    let real = std::fs::canonicalize(path).ok()?;
-    if !roots.iter().any(|r| real.starts_with(r)) {
-        return None;
+impl Files {
+    fn new(lib: &Library, roots: &[&Path]) -> nikgob_library::Result<Self> {
+        let mut parents = HashMap::new();
+        for &dir in roots {
+            if let Ok(real) = std::fs::canonicalize(dir) {
+                parents.insert(dir.to_owned(), real);
+            }
+        }
+        let roots = parents.values().cloned().collect();
+        Ok(Self { roots, parents, stamps: lib.file_stamps_all()? })
     }
-    let m = std::fs::metadata(&real).ok().filter(Metadata::is_file)?;
-    Some((real, m))
+
+    fn real_file(&mut self, path: &Path) -> Option<(PathBuf, Metadata)> {
+        let parent = path.parent()?;
+        if !self.parents.contains_key(parent) {
+            self.parents.insert(parent.to_owned(), std::fs::canonicalize(parent).ok()?);
+        }
+        let candidate = self.parents.get(parent)?.join(path.file_name()?);
+        let m = std::fs::symlink_metadata(&candidate).ok()?;
+        let (real, m) = if plain_meta(&m) {
+            (candidate, m)
+        } else {
+            let real = std::fs::canonicalize(&candidate).ok()?;
+            let m = std::fs::symlink_metadata(&real).ok().filter(plain_meta)?;
+            (real, m)
+        };
+        self.roots.iter().any(|r| real.starts_with(r)).then_some((real, m))
+    }
 }
 
 /// When a file was changed, in unix ms.
@@ -65,24 +89,25 @@ enum Hashed {
 /// What the file at `real` (`m` its metadata) hashes to: what it hashed to
 /// while its size and change time are the same, else read again when
 /// `rehash` lets it (and noted for the next time).
-fn hash_here(lib: &Library, real: &Path, m: &Metadata, rehash: &mut Rehash) -> Hashed {
+fn hash_here(lib: &Library, real: &Path, m: &Metadata, rehash: &mut Rehash, stamps: &mut Stamps) -> Hashed {
     let key = real.to_string_lossy();
     let mtime = mtime_ms(m);
     if let Some(t) = mtime
-        && let Ok(Some((size, at, hash))) = lib.file_stamp(&key)
-        && size == m.len()
-        && at == t
+        && let Some((size, at, hash)) = stamps.get(key.as_ref())
+        && *size == m.len()
+        && *at == t
     {
-        return Hashed::Known(hash);
+        return Hashed::Known(hash.clone());
     }
     if !rehash.take(m.len()) {
         return Hashed::Later;
     }
     let Ok(hash) = blake3_plain(real) else { return Hashed::Unreadable };
-    if let Some(t) = mtime
-        && let Err(e) = lib.put_file_stamp(&key, m.len(), t, &hash)
-    {
-        log::debug!("replica: the hash of {} not noted: {e}", real.display());
+    if let Some(t) = mtime {
+        if let Err(e) = lib.put_file_stamp(&key, m.len(), t, &hash) {
+            log::debug!("replica: the hash of {} not noted: {e}", real.display());
+        }
+        stamps.insert(key.into_owned(), (m.len(), t, hash.clone()));
     }
     Hashed::Known(hash)
 }
@@ -105,14 +130,19 @@ pub(super) fn stamp(lib: &Library, path: &Path, hash: &str) {
 /// with a file here not read yet (`rehash` ran out), with its bytes: they
 /// wait for the next plan.
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 pub(crate) fn held_on_disk(lib: &Library, dirs: &Dirs, rehash: &mut Rehash) -> nikgob_library::Result<(HashMap<TrackId, Vec<HeldFile>>, HashMap<TrackId, u64>)> {
-    let roots = real_roots(dirs);
+    held_on_disk_in(lib, dirs, rehash, &mut Files::new(lib, &[&dirs.library, &dirs.masters])?)
+}
+
+#[allow(clippy::type_complexity)]
+fn held_on_disk_in(lib: &Library, dirs: &Dirs, rehash: &mut Rehash, files: &mut Files) -> nikgob_library::Result<(HashMap<TrackId, Vec<HeldFile>>, HashMap<TrackId, u64>)> {
     let mut held: HashMap<TrackId, Vec<HeldFile>> = HashMap::new();
     let mut pending: HashMap<TrackId, u64> = HashMap::new();
     for mut f in lib.replica_held_files()? {
-        let Some((real, m)) = real_file(&absolute(&f.locator, &dirs.library), &roots) else { continue };
+        let Some((real, m)) = files.real_file(&absolute(&f.locator, &dirs.library)) else { continue };
         f.size = m.len();
-        match hash_here(lib, &real, &m, rehash) {
+        match hash_here(lib, &real, &m, rehash, &mut files.stamps) {
             // A file whose source names another hash is not that file
             // any more.
             Hashed::Known(h) if f.file_hash.as_deref().is_none_or(|want| want == h) => {
@@ -136,12 +166,12 @@ fn is_hash(s: &str) -> bool {
 
 /// One file of master `hash` at `path`: held when it is that very file
 /// inside `roots`, waiting when it was not read yet.
-fn check_master(lib: &Library, path: &Path, roots: &[PathBuf], hash: &str, rehash: &mut Rehash, held: &mut HashSet<String>, pending: &mut HashSet<String>) {
+fn check_master(lib: &Library, path: &Path, files: &mut Files, hash: &str, rehash: &mut Rehash, held: &mut HashSet<String>, pending: &mut HashSet<String>) {
     if held.contains(hash) {
         return;
     }
-    let Some((real, m)) = real_file(path, roots) else { return };
-    match hash_here(lib, &real, &m, rehash) {
+    let Some((real, m)) = files.real_file(path) else { return };
+    match hash_here(lib, &real, &m, rehash, &mut files.stamps) {
         Hashed::Known(h) if h == hash => {
             held.insert(hash.to_owned());
         }
@@ -157,13 +187,20 @@ fn check_master(lib: &Library, path: &Path, roots: &[PathBuf], hash: &str, rehas
 /// name, and the plain files kept flat (`{hash}.<ext>` right in the
 /// masters folder, a disc image's too). And those with a file here not
 /// read yet: they wait for the next plan.
+#[cfg(test)]
 pub(crate) fn masters_on_disk(lib: &Library, masters: &Path, rehash: &mut Rehash) -> nikgob_library::Result<(HashSet<String>, HashSet<String>)> {
+    masters_on_disk_in(lib, masters, rehash, &mut Files::new(lib, &[masters])?)
+}
+
+fn masters_on_disk_in(lib: &Library, masters: &Path, rehash: &mut Rehash, files: &mut Files) -> nikgob_library::Result<(HashSet<String>, HashSet<String>)> {
     let (mut held, mut pending) = (HashSet::new(), HashSet::new());
-    let Ok(root) = std::fs::canonicalize(masters) else { return Ok((held, pending)) };
-    let roots = [root.clone()];
+    let Some(root) = files.parents.get(masters).cloned() else { return Ok((held, pending)) };
+    // This final pass accepts only files inside the masters folder.
+    files.roots = vec![root.clone()];
+    files.parents.insert(root.clone(), root.clone());
     for (h, p) in lib.master_paths()? {
         if let Some(p) = p {
-            check_master(lib, Path::new(&p), &roots, &h, rehash, &mut held, &mut pending);
+            check_master(lib, Path::new(&p), files, &h, rehash, &mut held, &mut pending);
         }
     }
     if let Ok(rd) = std::fs::read_dir(&root) {
@@ -175,7 +212,7 @@ pub(crate) fn masters_on_disk(lib: &Library, masters: &Path, rehash: &mut Rehash
             if let Some(stem) = p.file_stem().map(|s| s.to_string_lossy().into_owned())
                 && is_hash(&stem)
             {
-                check_master(lib, &p, &roots, &stem, rehash, &mut held, &mut pending);
+                check_master(lib, &p, files, &stem, rehash, &mut held, &mut pending);
             }
         }
     }
@@ -191,6 +228,7 @@ struct Ground {
     keep: Keep,
     held: HashMap<TrackId, Vec<HeldFile>>,
     pending: HashMap<TrackId, u64>,
+    masters: Option<(HashSet<String>, HashSet<String>)>,
 }
 
 fn ground(lib: &Library, a: &Assigned, peers: &[String], dirs: &Dirs) -> nikgob_library::Result<Option<Ground>> {
@@ -199,8 +237,14 @@ fn ground(lib: &Library, a: &Assigned, peers: &[String], dirs: &Dirs) -> nikgob_
         MeshProfile::Favorites { cap_bytes } => Keep::Ordered { order: lib.replica_order(a.liked, &a.playlists)?, cap: cap_bytes },
         MeshProfile::SoundOnly => return Ok(None),
     };
-    let (held, pending) = held_on_disk(lib, dirs, &mut Rehash::new())?;
-    Ok(Some(Ground { offers: lib.replica_offers(peers)?, keep, held, pending }))
+    let mut files = Files::new(lib, &[&dirs.library, &dirs.masters])?;
+    let (held, pending) = held_on_disk_in(lib, dirs, &mut Rehash::new(), &mut files)?;
+    let masters = if a.profile == MeshProfile::Full && !dirs.opus_only {
+        Some(masters_on_disk_in(lib, &dirs.masters, &mut Rehash::new(), &mut files)?)
+    } else {
+        None
+    };
+    Ok(Some(Ground { offers: lib.replica_offers(peers)?, keep, held, pending, masters }))
 }
 
 /// The best files of «Избранное»'s tracks whose size no device told and
@@ -388,7 +432,7 @@ pub(crate) fn copy_stats(lib: &Library, target: &str, profile: MeshProfile, peer
 
 /// A new plan: what `a` wants and this device lacks.
 pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Assigned, peers: &[String], st: &mut Puller, ctl: &Ctl) {
-    let ground = {
+    let mut ground = {
         let (l, a, p, d) = (lib.clone(), a.clone(), peers.to_vec(), dirs.clone());
         match blocking(move || ground(&l, &a, &p, &d)).await {
             Ok(g) => g,
@@ -399,6 +443,7 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
             }
         }
     };
+    let masters = ground.as_mut().and_then(|g| g.masters.take());
     let (songs, songs_seen) = match ground {
         None => (Vec::new(), None),
         Some(mut g) => {
@@ -444,7 +489,7 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
     // from said what it has (None while one has not: the numbers stay as
     // they were). Never pull lossless masters when Opus-only mode is enabled.
     let mut masters_seen = Some((0u64, 0u64));
-    if a.profile == MeshProfile::Full && !dirs.opus_only {
+    if let Some((held, pending)) = masters {
         for peer in peers {
             let fresh = st.masters.get(peer).is_some_and(|(at, _)| at.elapsed() < MASTERS_AGAIN);
             if fresh {
@@ -459,17 +504,6 @@ pub(super) async fn replan(sh: &Arc<Shared>, lib: &Library, dirs: &Dirs, a: &Ass
         }
         st.masters.retain(|p, _| peers.contains(p));
         // Held, or a file here not read yet (it waits): not pulled.
-        let (held, pending) = {
-            let (l, m) = (lib.clone(), dirs.masters.clone());
-            match blocking(move || masters_on_disk(&l, &m, &mut Rehash::new())).await {
-                Ok((held, pending)) => (held, pending),
-                Err(e) => {
-                    log::warn!("replica: the masters here not read: {e}");
-                    st.planned_at = Some(Instant::now());
-                    return;
-                }
-            }
-        };
         let skip: HashSet<String> = held.iter().chain(pending.iter()).cloned().collect();
         masters_seen = masters_plan(&st.masters, peers, &held);
         jobs.extend(plan_masters(&st.masters, &skip).into_iter().map(|(item, from)| Job::Master { item, from }));

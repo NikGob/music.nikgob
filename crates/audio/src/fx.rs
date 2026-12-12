@@ -102,6 +102,20 @@ impl Chain {
         })
     }
 
+    pub(crate) fn reset(&mut self) {
+        for (_, states) in self.low.iter_mut().chain(&mut self.high) {
+            states.fill(State::default());
+        }
+        if let Some(tank) = &mut self.reverb {
+            tank.cut.fill(0.0);
+            tank.damp.fill(0.0);
+            for delay in tank.pre.iter_mut().chain(tank.diffuse.iter_mut().flatten()).chain(&mut tank.lines) {
+                delay.buf.fill(0.0);
+                delay.pos = 0;
+            }
+        }
+    }
+
     /// Processes interleaved frames in place.
     pub(crate) fn process(&mut self, buf: &mut [f32]) {
         let ch = self.channels;
@@ -347,6 +361,18 @@ mod tests {
                 (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    fn reset_leaves_no_tone_or_reverb_tail() {
+        let mut chain = Chain::new(&slowed_with_echo(), RATE, 2).unwrap();
+        chain.process(&mut noise(20_000, 42));
+        chain.reset();
+        let mut silence = vec![0.0; 20_000];
+        let mut fresh = silence.clone();
+        Chain::new(&slowed_with_echo(), RATE, 2).unwrap().process(&mut fresh);
+        chain.process(&mut silence);
+        assert_eq!(silence, fresh);
     }
 
     #[test]

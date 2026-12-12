@@ -172,9 +172,8 @@ pub fn search_results(
             .layout(Layout::left_to_right(Align::Center))
             .id_salt("search-chips"),
     );
-    egui::ScrollArea::horizontal()
-        .id_salt("search-chips-scroll")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+    hui.set_clip_rect(header_inner.expand2(vec2(0.0, 4.0)).intersect(ui.clip_rect()));
+    crate::horizontal_scroll(&hui, "search-chips-scroll")
         .show(&mut hui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -201,6 +200,7 @@ pub fn search_results(
                         f = chip;
                     }
                 }
+                ui.add_space(8.0);
             });
         });
 
@@ -214,7 +214,7 @@ pub fn search_results(
         )
     };
     let mut bui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("search-body"));
-    bui.set_clip_rect(body.intersect(ui.clip_rect()));
+    bui.set_clip_rect(body.expand2(vec2(6.0, 0.0)).intersect(ui.clip_rect()));
     let mut nav = None;
     let mut area = egui::ScrollArea::vertical().id_salt(("search-scroll", f as u8)).auto_shrink([false, false]);
     if !crate::is_phone(&ctx) {

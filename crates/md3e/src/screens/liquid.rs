@@ -125,7 +125,8 @@ pub fn thin_slider(ui: &mut Ui, rect: Rect, id: Id, value: f32, fill: Color32, t
     painter.rect_filled(line, h * 0.5, track);
     let x = line.left() + line.width() * shown;
     if shown > 0.0 {
-        painter.rect_filled(Rect::from_min_max(line.min, pos2(x.max(line.left() + h), line.max.y)), h * 0.5, fill);
+        // At its exact place: whole pixels would make the end tick along.
+        paint::container_smooth(painter, Rect::from_min_max(line.min, pos2(x.max(line.left() + h), line.max.y)), Radii::all(h * 0.5), fill, egui::Stroke::NONE);
     }
     if scale > 0.01 {
         // Hover: 10x10 pearl circle. Drag: smoothly morphs to 18x12 crystal lozenge.
@@ -144,14 +145,14 @@ pub fn thin_slider(ui: &mut Ui, rect: Rect, id: Id, value: f32, fill: Color32, t
         } else {
             Color32::BLACK.gamma_multiply((0.12 + 0.04 * dk) * scale)
         };
-        paint::container(painter, thumb, Radii::all(tr), Color32::WHITE.gamma_multiply(body_a), egui::Stroke::new(0.75, border));
+        paint::container_smooth(painter, thumb, Radii::all(tr), Color32::WHITE.gamma_multiply(body_a), egui::Stroke::new(0.75, border));
         if thumb.width() > tr * 1.4 + 2.0 {
             let rim_a = if theme.dark { 0.72 } else { 0.95 } * scale * (0.45 + 0.55 * dk);
             let inset = tr * 0.65;
-            painter.line_segment(
-                [pos2(thumb.left() + inset, thumb.top() + 0.75), pos2(thumb.right() - inset, thumb.top() + 0.75)],
+            painter.add(egui::Shape::Path(egui::epaint::PathShape::line(
+                vec![pos2(thumb.left() + inset, thumb.top() + 0.75), pos2(thumb.right() - inset, thumb.top() + 0.75)],
                 egui::Stroke::new(1.0, Color32::WHITE.gamma_multiply(rim_a)),
-            );
+            )));
         }
     }
     Thin { held, committed }

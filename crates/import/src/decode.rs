@@ -401,7 +401,9 @@ impl<'p> Opened<'p> {
                     .map(|t| t.as_secs_f64())
                     .filter(|t| t.is_finite() && *t >= 0.0)
                     .unwrap_or(secs);
-                self.pos = (landed * f64::from(self.rate)) as u64;
+                // Container timestamps may be a fraction of a nanosecond
+                // short of a frame boundary after conversion to seconds.
+                self.pos = (landed * f64::from(self.rate)).round() as u64;
                 match &mut self.dec {
                     Dec::Sym(d) => d.reset(),
                     Dec::Opus { decoder, skip, .. } => {

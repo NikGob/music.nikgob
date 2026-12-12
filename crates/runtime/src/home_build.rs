@@ -195,6 +195,7 @@ pub(crate) struct HomeBuild {
     pub(crate) done: Receiver<Done>,
     /// The builder's thread did not start: pages are built on the loop.
     here: Option<Resolver>,
+    here_feed: crate::home_feed::Cache,
     /// The last job asked for and the last one whose page came.
     asked: u64,
     came: u64,
@@ -235,6 +236,7 @@ impl HomeBuild {
             jobs,
             done,
             here,
+            here_feed: Default::default(),
             asked: 0,
             came: 0,
             generation: 0,
@@ -267,6 +269,7 @@ impl HomeBuild {
 /// The builder's loop: the jobs that wait are one build (newest wins).
 fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
     crate::quiet::lower_priority();
+    let mut feed_cache = crate::home_feed::Cache::default();
     while let Ok(first) = inbox.recv() {
         let mut job = None;
         let mut feed = None;
@@ -288,7 +291,7 @@ fn run(inbox: &Receiver<ToBuilder>, out: &Sender<Done>, mut res: Resolver) {
         if let Some(fj) = feed {
             let fj = *fj;
             let key = (fj.local_only, fj.loc);
-            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_feed(&mut res, fj))).unwrap_or_else(|_| {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build_feed(&mut feed_cache, &mut res, fj))).unwrap_or_else(|_| {
                 log::error!("home: endless feed batch build failed");
                 Done {
                     seq: 0,
@@ -330,12 +333,11 @@ fn take_msg(m: ToBuilder, job: &mut Option<Box<Job>>, feed: &mut Option<Box<Feed
     }
 }
 
-fn build_feed(res: &mut Resolver, job: FeedJob) -> Done {
+fn build_feed(cache: &mut crate::home_feed::Cache, res: &mut Resolver, job: FeedJob) -> Done {
     let started = Instant::now();
-    let lib = res.library().clone();
     let existing: std::collections::HashSet<String> = job.existing_ids.into_iter().collect();
     let (shelves, has_more) = crate::home_feed::build_batch(
-        &lib,
+        cache,
         res,
         job.seed,
         job.local_only,
@@ -595,7 +597,7 @@ impl Worker {
             self.publish(|s| s.home.feed_loading = false);
             return;
         };
-        let done = build_feed(&mut res, fj);
+        let done = build_feed(&mut self.home_build.here_feed, &mut res, fj);
         self.home_build.here = Some(res);
         self.home_built(done);
     }

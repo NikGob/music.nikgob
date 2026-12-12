@@ -416,8 +416,17 @@ const MISS_KEY: &str = "wish_torrent_miss.v1";
 /// improve the track» (per track/album and offer): skipped on future searches
 /// until its cooldown expires so broken offers never loop back into «Подтверди».
 const FAILED_OFFER_KEY: &str = "wish_offer_failed.v1";
-const FAILED_OFFER_TTL_MS: i64 = 14 * 86_400_000;
-const SOULSEEK_PEER_FAIL_TTL_MS: i64 = 7 * 86_400_000;
+const FAILED_OFFER_TTL_MS: i64 = 60 * 86_400_000;
+const SOULSEEK_PEER_FAIL_TTL_MS: i64 = 30 * 86_400_000;
+/// `cache` key prefix of «this specific offer was explicitly rejected by the
+/// user in «Подтверди» or downloaded a copy that did not improve the file»:
+/// skipped on future background searches so the exact same offer never
+/// bounces back into «Подтверди».
+const REJECTED_OFFER_KEY: &str = "wish_offer_rejected.v1";
+/// `cache` key prefix counting consecutive non-improving upgrade downloads
+/// over an already-lossless file (e.g. a master with a natural spectral
+/// cutoff repeatedly flagged as `FLAC из lossy`).
+const UPGRADE_DUP_COUNT_KEY: &str = "wish_upgrade_dups.v1";
 
 /// `cache` key: the track items waiting in «Подтверди» with torrents shown
 /// unlooked (before [`Probe`]) were searched for again.

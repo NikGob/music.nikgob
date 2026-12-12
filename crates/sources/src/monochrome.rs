@@ -8,7 +8,7 @@
 //! so a truncated or transient transfer is retried once cleanly.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,7 @@ pub struct Monochrome {
     instances: Instances,
     http: reqwest::Client,
     stream_http: reqwest::Client,
-    checked: tokio::sync::Mutex<Option<Instant>>,
+    checked: Mutex<Option<Instant>>,
 }
 
 fn stream_client() -> reqwest::Client {
@@ -63,20 +63,17 @@ impl Monochrome {
             instances: Instances::with_own(urls, DEFAULT_INSTANCES, own, every),
             http: client(),
             stream_http: stream_client(),
-            checked: tokio::sync::Mutex::new(None),
+            checked: Mutex::new(None),
         }
     }
 
     pub fn set_instances(&self, urls: &[String], own: bool) {
         self.instances.apply(urls, DEFAULT_INSTANCES, own);
-        *self.checked.blocking_lock() = None;
+        *self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     pub fn set_instances_async(&self, urls: &[String], own: bool) {
-        self.instances.apply(urls, DEFAULT_INSTANCES, own);
-        if let Ok(mut g) = self.checked.try_lock() {
-            *g = None;
-        }
+        self.set_instances(urls, own);
     }
 
     pub fn instances_now(&self) -> (Vec<String>, bool) {
@@ -84,7 +81,7 @@ impl Monochrome {
     }
 
     async fn health(&self) -> Result<(), SourceError> {
-        let fresh = self.checked.lock().await.is_none_or(|t| t.elapsed() >= HEALTH_EVERY);
+        let fresh = self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none_or(|t| t.elapsed() >= HEALTH_EVERY);
         if !fresh {
             if self.instances.is_empty() {
                 return Err(SourceError::NotConfigured);
@@ -109,7 +106,7 @@ impl Monochrome {
             })
             .await;
         if r.is_ok() {
-            *self.checked.lock().await = Some(Instant::now());
+            *self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
         }
         r.map(|_| ())
     }

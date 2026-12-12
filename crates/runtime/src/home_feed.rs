@@ -70,22 +70,48 @@ impl Recipe {
     }
 }
 
-/// Builds the next batch of up to `batch` non-empty shelves not already present
-/// in `existing_ids`, returning `(new_shelves, has_more)`.
-pub(crate) fn build_batch(
-    lib: &Library,
-    res: &mut Resolver,
+/// One catalog snapshot per builder, replaced on the first request with
+/// different inputs. Only the requested shelves are converted to view rows.
+#[derive(Default)]
+pub(crate) struct Cache {
+    plan: Option<Plan>,
+    next: usize,
+    shown: HashSet<String>,
+    #[cfg(test)]
+    builds: usize,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Key {
     seed: u64,
     local_only: bool,
     loc: Locale,
-    existing_ids: &HashSet<String>,
-    batch: usize,
-) -> (Vec<v::HomeShelf>, bool) {
-    if existing_ids.len() >= MAX_SHELVES || batch == 0 {
-        return (Vec::new(), false);
-    }
+    revision: u64,
+}
 
-    let now = now_ms();
+struct Plan {
+    key: Key,
+    recipes: Vec<Recipe>,
+    albums: Vec<ReleaseRow>,
+    albums_by_id: HashMap<ReleaseId, usize>,
+    rec_tracks: Vec<RecTrack>,
+    track_by_id: HashMap<TrackId, usize>,
+    stats: HashMap<TrackId, TrackStats>,
+    liked_times: Vec<(TrackId, i64)>,
+    liked: HashSet<TrackId>,
+    facts: HashMap<TrackId, TrackFactsRow>,
+    imported_releases: HashSet<ReleaseId>,
+    artist_plays: HashMap<ArtistId, u32>,
+    artist_tracks: HashMap<ArtistId, Vec<TrackId>>,
+    artists_all: Vec<ArtistRow>,
+    ranked_artists: Vec<usize>,
+    artist_albums: HashMap<ArtistId, Vec<usize>>,
+    album_order: Vec<usize>,
+    track_order: Vec<usize>,
+}
+
+fn plan(lib: &Library, key: Key) -> Plan {
+    let Key { seed, local_only, .. } = key;
     // «Не рекомендовать»: a disliked track, and everything of an artist not
     // recommended, is out of every shelf, as it is out of every pick.
     let marks = lib.rec_dislikes().unwrap_or_default();
@@ -120,12 +146,7 @@ pub(crate) fn build_batch(
         .map(|(i, t)| (t.id, i))
         .collect();
 
-    if albums.is_empty() && rec_tracks.is_empty() {
-        return (Vec::new(), false);
-    }
-
-    let stats_list = lib.all_track_stats().unwrap_or_default();
-    let stats: HashMap<TrackId, TrackStats> = stats_list.iter().copied().collect();
+    let stats: HashMap<TrackId, TrackStats> = lib.all_track_stats().unwrap_or_default().into_iter().collect();
     let liked_times = lib.liked_track_times().unwrap_or_default();
     let liked: HashSet<TrackId> = liked_times.iter().map(|(id, _)| *id).collect();
     let facts: HashMap<TrackId, TrackFactsRow> = lib
@@ -162,11 +183,11 @@ pub(crate) fn build_batch(
     }
 
     // Rank artists by engagement (plays + likes) then library size.
-    let mut ranked_artists: Vec<&ArtistRow> = artists_all
-        .iter()
-        .filter(|a| !a.artist.name.trim().eq_ignore_ascii_case("various artists"))
+    let mut ranked_artists: Vec<usize> = (0..artists_all.len())
+        .filter(|&i| !artists_all[i].artist.name.trim().eq_ignore_ascii_case("various artists"))
         .collect();
-    ranked_artists.sort_by(|a, b| {
+    ranked_artists.sort_by(|&a, &b| {
+        let (a, b) = (&artists_all[a], &artists_all[b]);
         let pa = artist_plays.get(&a.artist.id).copied().unwrap_or(0);
         let pb = artist_plays.get(&b.artist.id).copied().unwrap_or(0);
         pb.cmp(&pa)
@@ -188,7 +209,8 @@ pub(crate) fn build_batch(
     ];
 
     let mut artist_spotlights: Vec<Recipe> = Vec::new();
-    for a in ranked_artists.iter().take(14) {
+    for &i in ranked_artists.iter().take(14) {
+        let a = &artists_all[i];
         let id = a.artist.id;
         let has_tracks = artist_tracks.get(&id).is_some_and(|v| v.len() >= 4);
         let has_albums = artist_albums.get(&id).is_some_and(|v| v.len() >= 3);
@@ -269,18 +291,56 @@ pub(crate) fn build_batch(
     let mut track_order: Vec<usize> = (0..rec_tracks.len()).collect();
     Rng::derive(seed, 0x7472_6b77).shuffle(&mut track_order);
 
-    let hr = home_recs_in(loc);
-    let mut out: Vec<v::HomeShelf> = Vec::with_capacity(batch);
-    let mut remaining_potential = false;
+    Plan {
+        key, recipes, albums, albums_by_id, rec_tracks, track_by_id, stats, liked_times, liked, facts,
+        imported_releases, artist_plays, artist_tracks, artists_all, ranked_artists, artist_albums,
+        album_order, track_order,
+    }
+}
 
-    for recipe in &recipes {
+pub(crate) fn build_batch(
+    cache: &mut Cache,
+    res: &mut Resolver,
+    seed: u64,
+    local_only: bool,
+    loc: Locale,
+    existing_ids: &HashSet<String>,
+    batch: usize,
+) -> (Vec<v::HomeShelf>, bool) {
+    if existing_ids.len() >= MAX_SHELVES || batch == 0 {
+        return (Vec::new(), false);
+    }
+    let lib = res.library().clone();
+    let key = Key { seed, local_only, loc, revision: lib.change_log_rev() };
+    if cache.plan.as_ref().is_some_and(|p| p.key != key) {
+        cache.plan = None;
+    }
+    if cache.plan.is_none() || &cache.shown != existing_ids {
+        // The UI can discard an in-flight batch or reset its feed.
+        cache.next = 0;
+        cache.shown.clone_from(existing_ids);
+    }
+    let Plan {
+        recipes, albums, albums_by_id, rec_tracks, track_by_id, stats, liked_times, liked, facts,
+        imported_releases, artist_plays, artist_tracks, artists_all, ranked_artists, artist_albums,
+        album_order, track_order, ..
+    } = &*cache.plan.get_or_insert_with(|| {
+        #[cfg(test)]
+        { cache.builds += 1; }
+        plan(&lib, key)
+    });
+    let hr = home_recs_in(loc);
+    let now = now_ms();
+    let limit = batch.min(MAX_SHELVES - existing_ids.len());
+    let mut out = Vec::with_capacity(limit);
+    for recipe in &recipes[cache.next..] {
+        if out.len() == limit {
+            break;
+        }
+        cache.next += 1;
         let id = recipe.id();
         if existing_ids.contains(&id) {
             continue;
-        }
-        if out.len() >= batch {
-            remaining_potential = existing_ids.len() + out.len() < MAX_SHELVES;
-            break;
         }
 
         let shelf = match recipe {
@@ -301,7 +361,8 @@ pub(crate) fn build_batch(
             Recipe::TopArtists => {
                 let cards: Vec<v::ArtistCard> = ranked_artists
                     .iter()
-                    .map(|a| {
+                    .map(|&i| {
+                        let a = &artists_all[i];
                         let mut card = res.artist(a);
                         if card.track_count == 0 {
                             card.track_count = artist_tracks.get(&a.artist.id).map_or(0, |v| v.len() as u32);
@@ -340,12 +401,12 @@ pub(crate) fn build_batch(
                 cand.sort_by(|a, b| b.0.total_cmp(&a.0));
                 let ids: Vec<TrackId> = take_diverse_tracks(
                     cand.into_iter().map(|(_, id)| id),
-                    &rec_tracks,
-                    &track_by_id,
+                    rec_tracks,
+                    track_by_id,
                     TRACKS_PER_SHELF,
                     2,
                 );
-                resolve_tracks_shelf(lib, res, loc, id, hr.feed_forgotten_tracks.to_owned(), ids)
+                resolve_tracks_shelf(&lib, res, loc, id, hr.feed_forgotten_tracks.to_owned(), ids)
             }
             Recipe::ContinueAlbums => {
                 let mut seen = HashSet::new();
@@ -387,16 +448,16 @@ pub(crate) fn build_batch(
                         .into_iter()
                         .map(|(tid, _)| tid)
                         .filter(|tid| track_by_id.contains_key(tid)),
-                    &rec_tracks,
-                    &track_by_id,
+                    rec_tracks,
+                    track_by_id,
                     TRACKS_PER_SHELF,
                     2,
                 );
-                resolve_tracks_shelf(lib, res, loc, id, hr.feed_fresh_likes.to_owned(), ids)
+                resolve_tracks_shelf(&lib, res, loc, id, hr.feed_fresh_likes.to_owned(), ids)
             }
             Recipe::ForgottenAlbums => {
                 let mut last_rel: HashMap<ReleaseId, i64> = HashMap::new();
-                for (tid, st) in &stats {
+                for (tid, st) in stats {
                     if let (Some(lp), Some(&idx)) = (st.last_played, track_by_id.get(tid))
                         && let Some(rid) = rec_tracks[idx].release
                     {
@@ -424,7 +485,7 @@ pub(crate) fn build_batch(
             }
             Recipe::DeepCuts => {
                 let top_artist_set: HashSet<ArtistId> =
-                    ranked_artists.iter().take(18).map(|a| a.artist.id).collect();
+                    ranked_artists.iter().take(18).map(|&i| artists_all[i].artist.id).collect();
                 let mut deep: Vec<TrackId> = rec_tracks
                     .iter()
                     .filter(|t| {
@@ -435,8 +496,8 @@ pub(crate) fn build_batch(
                     .map(|t| t.id)
                     .collect();
                 Rng::derive(seed, 0x6465_6570).shuffle(&mut deep);
-                let ids = take_diverse_tracks(deep, &rec_tracks, &track_by_id, TRACKS_PER_SHELF, 2);
-                resolve_tracks_shelf(lib, res, loc, id, hr.feed_deep_cuts.to_owned(), ids)
+                let ids = take_diverse_tracks(deep, rec_tracks, track_by_id, TRACKS_PER_SHELF, 2);
+                resolve_tracks_shelf(&lib, res, loc, id, hr.feed_deep_cuts.to_owned(), ids)
             }
             Recipe::ArtistTracks { id: aid, name } => {
                 let mut list = artist_tracks.get(aid).cloned().unwrap_or_default();
@@ -447,8 +508,8 @@ pub(crate) fn build_batch(
                     };
                     score(b).cmp(&score(a))
                 });
-                let ids = take_diverse_tracks(list, &rec_tracks, &track_by_id, TRACKS_PER_SHELF, TRACKS_PER_SHELF);
-                resolve_tracks_shelf(lib, res, loc, id, fmt_feed_artist_tracks_in(loc, name), ids)
+                let ids = take_diverse_tracks(list, rec_tracks, track_by_id, TRACKS_PER_SHELF, TRACKS_PER_SHELF);
+                resolve_tracks_shelf(&lib, res, loc, id, fmt_feed_artist_tracks_in(loc, name), ids)
             }
             Recipe::ArtistAlbums { id: aid, name } => {
                 let cards: Vec<v::ReleaseCard> = artist_albums
@@ -560,8 +621,8 @@ pub(crate) fn build_batch(
                     .map(|t| t.id)
                     .collect();
                 Rng::derive(seed, 0x7368_6f72).shuffle(&mut short);
-                let ids = take_diverse_tracks(short, &rec_tracks, &track_by_id, TRACKS_PER_SHELF, 2);
-                resolve_tracks_shelf(lib, res, loc, id, hr.feed_short_tracks.to_owned(), ids)
+                let ids = take_diverse_tracks(short, rec_tracks, track_by_id, TRACKS_PER_SHELF, 2);
+                resolve_tracks_shelf(&lib, res, loc, id, hr.feed_short_tracks.to_owned(), ids)
             }
             Recipe::LongTracks => {
                 let mut long: Vec<TrackId> = rec_tracks
@@ -575,8 +636,8 @@ pub(crate) fn build_batch(
                     .map(|t| t.id)
                     .collect();
                 Rng::derive(seed, 0x6c6f_6e67).shuffle(&mut long);
-                let ids = take_diverse_tracks(long, &rec_tracks, &track_by_id, TRACKS_PER_SHELF, 2);
-                resolve_tracks_shelf(lib, res, loc, id, hr.feed_long_tracks.to_owned(), ids)
+                let ids = take_diverse_tracks(long, rec_tracks, track_by_id, TRACKS_PER_SHELF, 2);
+                resolve_tracks_shelf(&lib, res, loc, id, hr.feed_long_tracks.to_owned(), ids)
             }
             Recipe::ExploreAlbums(wave) => {
                 let start = wave * ALBUMS_PER_SHELF;
@@ -605,22 +666,23 @@ pub(crate) fn build_batch(
                     .skip(window.start)
                     .take(window.len())
                     .map(|&ti| rec_tracks[ti].id);
-                let ids = take_diverse_tracks(slice, &rec_tracks, &track_by_id, TRACKS_PER_SHELF, 2);
+                let ids = take_diverse_tracks(slice, rec_tracks, track_by_id, TRACKS_PER_SHELF, 2);
                 let title = if *wave == 0 {
                     hr.feed_explore_tracks.to_owned()
                 } else {
                     format!("{} · {}", hr.feed_explore_tracks, wave + 1)
                 };
-                resolve_tracks_shelf(lib, res, loc, id, title, ids)
+                resolve_tracks_shelf(&lib, res, loc, id, title, ids)
             }
         };
 
         if let Some(s) = shelf {
+            cache.shown.insert(s.id.clone());
             out.push(s);
         }
     }
 
-    (out, remaining_potential)
+    (out, cache.next < recipes.len() && cache.shown.len() < MAX_SHELVES)
 }
 
 /// The window of explore wave `wave` in the seeded order of all tracks:
@@ -668,10 +730,11 @@ fn resolve_tracks_shelf(
     title: String,
     ids: Vec<TrackId>,
 ) -> Option<v::HomeShelf> {
+    let found = lib.get_track_rows(&ids).unwrap_or_default();
     let rows: Vec<v::TrackRow> = ids
-        .into_iter()
-        .filter_map(|tid| lib.get_track_row(tid).ok().flatten())
-        .map(|row| res.track_in(&row, loc))
+        .iter()
+        .filter_map(|tid| found.get(tid))
+        .map(|row| res.track_in(row, loc))
         .collect();
     (rows.len() >= 4).then(|| v::HomeShelf {
         id,
@@ -714,17 +777,40 @@ mod tests {
         }
 
         let mut seen = HashSet::new();
-        let (batch1, more1) = build_batch(&lib, &mut res, 42, true, Locale::Ru, &seen, FEED_BATCH);
+        let mut cache = Cache::default();
+        let (batch1, more1) = build_batch(&mut cache, &mut res, 42, true, Locale::Ru, &seen, FEED_BATCH);
         assert!(!batch1.is_empty(), "first batch should produce curated shelves");
         for s in &batch1 {
             assert!(seen.insert(s.id.clone()), "shelf ids must be unique");
         }
         if more1 {
-            let (batch2, _) = build_batch(&lib, &mut res, 42, true, Locale::Ru, &seen, FEED_BATCH);
+            let (batch2, _) = build_batch(&mut cache, &mut res, 42, true, Locale::Ru, &seen, FEED_BATCH);
             for s in &batch2 {
                 assert!(seen.insert(s.id.clone()), "second batch must not repeat first batch");
             }
         }
+    }
+
+    #[test]
+    fn recipe_cache_tracks_each_input_across_batches() {
+        let (lib, dir, _, _) = feed_library(&["One", "Two", "Three", "Four"], 6);
+        let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
+        let mut cache = Cache::default();
+        let mut seen = HashSet::new();
+        for (seed, local, locale, builds) in [
+            (1, true, Locale::Ru, 1),
+            (1, true, Locale::Ru, 1),
+            (2, true, Locale::Ru, 2),
+            (2, false, Locale::Ru, 3),
+            (2, false, Locale::En, 4),
+        ] {
+            let (rows, _) = build_batch(&mut cache, &mut res, seed, local, locale, &seen, 1);
+            assert_eq!(cache.builds, builds);
+            seen.extend(rows.into_iter().map(|s| s.id));
+        }
+        lib.create_playlist("Revision").unwrap();
+        build_batch(&mut cache, &mut res, 2, false, Locale::En, &seen, 1);
+        assert_eq!(cache.builds, 5);
     }
 
     /// A library of `artists` by `tracks_each` local songs each, one album
@@ -762,11 +848,12 @@ mod tests {
     }
 
     /// Every shelf of the feed for `seed`, batch after batch.
-    fn all_shelves(lib: &Library, res: &mut Resolver, seed: u64) -> Vec<v::HomeShelf> {
+    fn all_shelves(res: &mut Resolver, seed: u64) -> Vec<v::HomeShelf> {
         let mut seen = HashSet::new();
         let mut out = Vec::new();
+        let mut cache = Cache::default();
         for _ in 0..40 {
-            let (batch, more) = build_batch(lib, res, seed, true, Locale::Ru, &seen, FEED_BATCH);
+            let (batch, more) = build_batch(&mut cache, res, seed, true, Locale::Ru, &seen, FEED_BATCH);
             let empty = batch.is_empty();
             for s in batch {
                 seen.insert(s.id.clone());
@@ -798,7 +885,7 @@ mod tests {
         assert!(lib.is_rec_disliked("track", &disliked.to_string()).unwrap());
         assert!(lib.is_rec_disliked("artist", &banned.to_string()).unwrap());
 
-        let shelves = all_shelves(&lib, &mut res, 42);
+        let shelves = all_shelves(&mut res, 42);
         assert!(!shelves.is_empty());
         for shelf in &shelves {
             match &shelf.kind {
@@ -842,7 +929,7 @@ mod tests {
         // End to end: 6 artists × 20 songs give several explore waves.
         let (lib, dir, _, _) = feed_library(&["A1", "A2", "A3", "A4", "A5", "A6"], 20);
         let mut res = Resolver::new(lib.clone(), dir.path().to_path_buf());
-        let shelves = all_shelves(&lib, &mut res, 7);
+        let shelves = all_shelves(&mut res, 7);
         let mut seen: HashSet<TrackId> = HashSet::new();
         let mut waves = 0;
         for shelf in &shelves {

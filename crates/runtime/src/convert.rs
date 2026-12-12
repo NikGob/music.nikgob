@@ -1,7 +1,7 @@
 //! Library rows → view rows: resolves cover paths, palette seeds and the
 //! quality label. Caches per-release cover lookups.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,12 +21,20 @@ fn web_image(images: &[String]) -> Option<v::Cover> {
     images.iter().find(|i| nikgob_library::is_web_ref(i)).map(|i| v::Cover::web(i.clone()))
 }
 
+type CoverCache = HashMap<String, (i64, String)>;
+
 pub struct Resolver {
+    collages: playlist_cover::Collages,
+    releases_can_get_better: Option<HashSet<ReleaseId>>,
+    better: Option<CoverCache>,
+    hd: Option<CoverCache>,
+    hd_seen: u64,
+    copies: Option<HashMap<String, PathBuf>>,
     lib: Library,
     root: PathBuf,
     covers: HashMap<ReleaseId, Option<v::Cover>>,
     /// Palette seeds of every release, read in one query on the first cover
-    /// miss and dropped with `covers`.
+    /// miss and dropped with `covers`. Some is exhaustive, including missing rows.
     seeds: Option<HashMap<ReleaseId, u32>>,
     /// Artist photos on disk, and whether the user chose each; loaded on
     /// first use.
@@ -50,6 +58,7 @@ pub struct Resolver {
 /// See [`Resolver::stale`].
 #[derive(Default)]
 struct Stale {
+    hd: AtomicU64,
     covers: AtomicU64,
     photos: AtomicU64,
 }
@@ -186,10 +195,16 @@ fn read_facts(path: &Path) -> FileFacts {
 impl Resolver {
     pub fn new(lib: Library, root: PathBuf) -> Self {
         Self {
+            collages: playlist_cover::Collages::default(),
             lib,
             root,
             covers: HashMap::new(),
             seeds: None,
+            releases_can_get_better: None,
+            better: None,
+            hd: None,
+            hd_seen: 0,
+            copies: None,
             photos: None,
             names: None,
             artist_covers: None,
@@ -203,10 +218,16 @@ impl Resolver {
     /// builder): an invalidation of either drops the caches of both.
     pub(crate) fn fork(&self) -> Self {
         Self {
+            collages: self.collages.clone(),
             lib: self.lib.clone(),
             root: self.root.clone(),
             covers: HashMap::new(),
             seeds: None,
+            releases_can_get_better: None,
+            better: None,
+            hd: None,
+            hd_seen: 0,
+            copies: None,
             photos: None,
             names: None,
             artist_covers: None,
@@ -214,6 +235,10 @@ impl Resolver {
             seen: self.stale_now(),
             facts: self.facts.clone(),
         }
+    }
+
+    pub(crate) fn notify_collages(&mut self, later: crossbeam_channel::Sender<crate::Later>) {
+        self.collages.notify(later);
     }
 
     /// The library this resolver reads.
@@ -236,6 +261,10 @@ impl Resolver {
         if now.0 != self.seen.0 {
             self.covers.clear();
             self.seeds = None;
+            self.releases_can_get_better = None;
+            self.better = None;
+            self.hd = None;
+            self.copies = None;
             self.artist_covers = None;
         }
         if now.1 != self.seen.1 {
@@ -261,65 +290,61 @@ impl Resolver {
         }
     }
 
+    pub(crate) fn invalidate_hd(&self) {
+        self.stale.hd.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn hd_url(&mut self, id: ReleaseId) -> Option<String> {
+        self.sync();
+        let now = self.stale.hd.load(Ordering::Acquire);
+        if now != self.hd_seen {
+            self.hd = None;
+            self.hd_seen = now;
+        }
+        let cache = self.hd.get_or_insert_with(|| self.lib.cache_prefix(crate::hd_covers::PREFIX).unwrap_or_default());
+        let (_, url) = cache.get(&crate::hd_covers::key(id))?;
+        (!url.is_empty()).then(|| url.clone())
+    }
+
+    fn local_cover(&mut self, id: ReleaseId, reference: &str) -> Option<PathBuf> {
+        let path = self.path(reference);
+        if path.exists() {
+            return Some(path);
+        }
+        let copies = self.copies.get_or_insert_with(|| self.lib.local_pictures("release").unwrap_or_default());
+        copies.get(&id.to_string()).filter(|p| p.exists()).cloned()
+    }
+
     fn cover_for(&mut self, release: Option<ReleaseId>, cover_ref: Option<&str>) -> Option<v::Cover> {
         let id = release?;
         self.sync();
         if let Some(c) = self.covers.get(&id) {
             return c.clone();
         }
-        let cover_ref = cover_ref.map(str::to_owned).or_else(|| {
-            self.lib
-                .get_release(id)
-                .ok()
-                .flatten()
-                .and_then(|r| r.cover_ref)
+        let cache = self.better.get_or_insert_with(|| {
+            self.lib.cache_prefix(crate::better_covers::RELEASE_PREFIX).unwrap_or_default()
         });
-        let better = crate::better_covers::cached(&self.lib, crate::better_covers::Target::Release(id), cover_ref.as_deref());
+        let better = cache.get(&crate::better_covers::Target::Release(id).key())
+            .and_then(|(_, value)| crate::better_covers::cached_url(value, cover_ref));
         let cover = match cover_ref {
             None => better.map(v::Cover::web),
             // A stream album's cover (or real art found for a poor thumbnail) until a file brings one.
-            Some(r) if nikgob_library::is_web_ref(&r) => Some(v::Cover::web(better.unwrap_or(r))),
+            Some(r) if nikgob_library::is_web_ref(r) => Some(v::Cover::web(better.unwrap_or_else(|| r.to_owned()))),
             Some(r) => {
-                let mut path = self.path(&r);
-                // A cover whose file is not on this device: the copy taken from
-                // another one by its hash, if there is one.
-                if !path.exists()
-                    && let Ok(Some(copy)) = self.lib.local_picture("release", &id.to_string())
-                {
-                    path = copy;
-                }
-                if !path.exists() {
-                    // Fall back to a cached web cover URL while the local file is absent.
-                    better
-                        .or_else(|| crate::hd_covers::cached(&self.lib, id))
-                        .map(v::Cover::web)
-                } else if let Some(url) = better
-                    && crate::better_covers::poor(Some(&r), image::image_dimensions(&path).ok())
-                {
-                    // Real art found for a genuinely poor local/synced cover (a
-                    // clip's frame or a tiny file); a good file on disk wins.
-                    Some(v::Cover::web(url))
+                if let Some(path) = self.local_cover(id, r) {
+                    if let Some(url) = better
+                        && crate::better_covers::poor(Some(r), image::image_dimensions(&path).ok())
+                    {
+                        Some(v::Cover::web(url))
+                    } else {
+                        let ambient = [path.with_extension("ambient.png"), path.with_file_name("ambient.png")]
+                            .into_iter()
+                            .find(|a| a.exists());
+                        let seeds = self.seeds.get_or_insert_with(|| self.lib.palette_seeds().unwrap_or_default());
+                        Some(v::Cover { ambient, path, seed: seeds.get(&id).copied() })
+                    }
                 } else {
-                    // A cover of the app's covers folder has its texture by its own
-                    // name; an album folder's, `ambient.png`.
-                    let ambient = [path.with_extension("ambient.png"), path.with_file_name("ambient.png")]
-                        .into_iter()
-                        .find(|a| a.exists())
-                        .unwrap_or_else(|| path.with_file_name("ambient.png"));
-                    let seeds = self
-                        .seeds
-                        .get_or_insert_with(|| self.lib.palette_seeds().unwrap_or_default());
-                    // One stored after the seeds were read is looked up on its own.
-                    let seed = seeds.get(&id).copied().or_else(|| {
-                        let seed = self.lib.get_palette(id).ok().flatten().map(|p| p.seed_argb)?;
-                        seeds.insert(id, seed);
-                        Some(seed)
-                    });
-                    Some(v::Cover {
-                        ambient: ambient.exists().then_some(ambient),
-                        path,
-                        seed,
-                    })
+                    better.or_else(|| self.hd_url(id)).map(v::Cover::web)
                 }
             }
         };
@@ -339,14 +364,14 @@ impl Resolver {
             let copies = self.lib.local_pictures("artist").unwrap_or_default();
             let map = stored
                 .into_iter()
-                .map(|(id, p)| {
+                .filter_map(|(id, p)| {
                     let path = self.path(&p);
-                    match copies.get(&id.to_string()) {
-                        Some(copy) if !path.exists() => (id, copy.clone()),
-                        _ => (id, path),
+                    if path.exists() {
+                        return Some((id, path));
                     }
+                    let copy = copies.get(&id.to_string()).filter(|p| p.exists())?;
+                    Some((id, copy.clone()))
                 })
-                .filter(|(_, p)| p.exists())
                 .map(|(id, path)| (id, (v::Cover { path, seed: None, ambient: None }, locked.contains(&id))))
                 .collect();
             self.photos = Some(map);
@@ -409,14 +434,21 @@ impl Resolver {
 
     /// The cover of a release (its file, or a service's https url).
     pub fn release_cover(&mut self, id: ReleaseId) -> Option<v::Cover> {
-        self.cover_for(Some(id), None)
+        self.sync();
+        if let Some(c) = self.covers.get(&id) {
+            return c.clone();
+        }
+        // Only callers with an id alone need a lookup. A row with a NULL
+        // cover reference already tells us the album has no cover.
+        let reference = self.lib.get_release(id).ok().flatten().and_then(|r| r.cover_ref);
+        self.cover_for(Some(id), reference.as_deref())
     }
 
     /// A world with its stage cover (and the larger one, if one was found).
     pub fn world(&mut self, w: &v::World) -> v::World {
         v::World {
             cover: w.release.and_then(|r| self.release_cover(r)),
-            cover_hd: w.release.and_then(|r| crate::hd_covers::cached(&self.lib, r)).map(v::Cover::web),
+            cover_hd: w.release.and_then(|r| self.hd_url(r)).map(v::Cover::web),
             ..w.clone()
         }
     }
@@ -527,7 +559,9 @@ impl Resolver {
             total_tracks: total,
             liked,
             added_at: r.added_at,
-            better: local > 0 && self.lib.release_can_get_better(r.id).unwrap_or(false),
+            better: local > 0 && self.releases_can_get_better
+                .get_or_insert_with(|| self.lib.releases_can_get_better().unwrap_or_default())
+                .contains(&r.id),
             mine: None,
             mine_local: local,
             whole: false,
@@ -601,17 +635,13 @@ impl Resolver {
                     if nikgob_library::is_web_ref(c) {
                         return Some(v::Cover::web(c.clone()));
                     }
-                    let mut path = self.path(c);
-                    if !path.exists()
-                        && let Ok(Some(copy)) = self.lib.local_picture("playlist", &id.to_string())
-                    {
-                        path = copy;
-                    }
-                    path.exists().then_some(v::Cover {
-                        path,
-                        seed: None,
-                        ambient: None,
-                    })
+                    let path = self.path(c);
+                    let path = if path.exists() {
+                        path
+                    } else {
+                        self.lib.local_picture("playlist", &id.to_string()).ok().flatten().filter(|p| p.exists())?
+                    };
+                    Some(v::Cover { path, seed: None, ambient: None })
                 });
                 (c, Vec::new())
             }
@@ -638,6 +668,7 @@ impl Resolver {
     /// mosaic of distinct covers or the most common album cover, a gradient
     /// only when no album has a cover.
     fn auto_cover(&mut self, id: PlaylistId, mode: v::PlaylistCoverMode) -> (Option<v::Cover>, Vec<v::Cover>) {
+        self.sync();
         let all = self.lib.playlist_cover_refs(id).unwrap_or_default();
         // Resolve local covers, falling back to mesh-synced local picture cache
         // (same as `cover_for`), checked once per album.
@@ -648,15 +679,7 @@ impl Resolver {
             .filter_map(|(r, c)| {
                 let p = resolved_local
                     .entry(*r)
-                    .or_insert_with(|| {
-                        let mut p = self.path(c);
-                        if !p.exists()
-                            && let Ok(Some(copy)) = self.lib.local_picture("release", &r.to_string())
-                        {
-                            p = copy;
-                        }
-                        p.exists().then_some(p)
-                    })
+                    .or_insert_with(|| self.local_cover(*r, c))
                     .clone()?;
                 Some((*r, p))
             })
@@ -688,17 +711,24 @@ impl Resolver {
             if distinct.len() >= min_tiles { distinct } else { Vec::new() }
         };
         match playlist_cover::pick(&refs, mode) {
-            playlist_cover::Pick::Collage(files) => (playlist_cover::collage(&self.root, &files).map(plain), Vec::new()),
+            playlist_cover::Pick::Collage(files) => {
+                if let Some(path) = self.collages.get(&self.root, id, &files) {
+                    (Some(plain(path)), Vec::new())
+                } else {
+                    let tiles: Vec<_> = files.into_iter().map(plain).collect();
+                    (tiles.first().cloned(), tiles)
+                }
+            }
             playlist_cover::Pick::Single(r) => {
                 let tiles = live_mosaic();
-                (self.cover_for(Some(r), None), tiles)
+                (self.release_cover(r), tiles)
             }
             // No local covers (e.g. streaming playlist): show live mosaic when
             // enough distinct web covers exist, with single cover as fallback.
             playlist_cover::Pick::Placeholder => {
                 let tiles = live_mosaic();
                 let single = match playlist_cover::pick(&web, v::PlaylistCoverMode::Custom) {
-                    playlist_cover::Pick::Single(r) => self.cover_for(Some(r), None),
+                    playlist_cover::Pick::Single(r) => self.release_cover(r),
                     _ => playlist_cover::placeholder(&self.root, &id.to_string()).map(plain),
                 };
                 (single, tiles)

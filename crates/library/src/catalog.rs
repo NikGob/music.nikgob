@@ -1,5 +1,7 @@
 //! Artists, releases, tracks and sources.
 
+use std::collections::{HashMap, HashSet};
+
 use nikgob_core::model::{
     Artist, ArtistCredit, ArtistId, Codec, Release, ReleaseId, Source, SourceId, SourceOrigin,
     Track, TrackId, UnixMs,
@@ -1071,13 +1073,11 @@ impl Library {
     }
 
     pub fn active_source(&self, track: TrackId) -> Result<Option<Source>> {
-        self.read(|c| {
-            Ok(c.query_row(
-                &format!("SELECT {SOURCE_COLS} FROM source WHERE track_id = ?1 AND is_active = 1"),
-                [track.to_string()],
-                source_from_row,
-            )
-            .optional()?)
+        self.read_one(|c| {
+            let mut stmt = c.prepare_cached(&format!(
+                "SELECT {SOURCE_COLS} FROM source WHERE track_id = ?1 AND is_active = 1"
+            ))?;
+            Ok(stmt.query_row([track.to_string()], source_from_row).optional()?)
         })
     }
 
@@ -1123,11 +1123,11 @@ impl Library {
     // ---- point lookups
 
     pub fn get_track(&self, id: TrackId) -> Result<Option<Track>> {
-        self.read(|c| track_by_id(c, id))
+        self.read_one(|c| track_by_id(c, id))
     }
 
     pub fn get_track_row(&self, id: TrackId) -> Result<Option<TrackRow>> {
-        self.read(|c| {
+        self.read_one(|c| {
             Ok(c.prepare_cached(concat!(
                 "SELECT ", track_row_cols!(), " ", track_row_from!(), " WHERE t.id = ?1"
             ))?
@@ -1203,11 +1203,11 @@ impl Library {
     }
 
     pub fn get_release(&self, id: ReleaseId) -> Result<Option<Release>> {
-        self.read(|c| release_by_id(c, id))
+        self.read_one(|c| release_by_id(c, id))
     }
 
     pub fn get_artist(&self, id: ArtistId) -> Result<Option<Artist>> {
-        self.read(|c| artist_by_id(c, id))
+        self.read_one(|c| artist_by_id(c, id))
     }
 
     /// Artists of `ids` in one query, by id (a missing id has none).
@@ -1289,6 +1289,45 @@ impl Library {
         self.tracks_of_release_where(release, concat!("AND ", page_row!()))
     }
 
+    /// (Downloaded non-temporary tracks, total including holes) for each
+    /// requested album, matching [`Self::release_listing`]. Missing ids get (0, 0).
+    pub fn release_local_file_counts(&self, releases: &[ReleaseId]) -> Result<HashMap<ReleaseId, (usize, usize)>> {
+        let mut counts: HashMap<_, _> = releases.iter().map(|&id| (id, (0, 0))).collect();
+        if counts.is_empty() {
+            return Ok(counts);
+        }
+        let list = serde_json::to_string(&counts.keys().map(ToString::to_string).collect::<Vec<_>>())?;
+        self.read_one(|c| {
+            // A deleted place only reduces the declared count once, and
+            // only if no page row occupies it and no live song outweighs it.
+            let sql = format!(concat!(
+                "SELECT r.id, count(t.id) FILTER (WHERE
+                    (t.has_local = 1 AND (t.active_quality IS NULL OR t.active_quality > 295)) OR ",
+                recording_local_expr!(),
+                "), max(count(t.id), coalesce(r.total_tracks, 0) - (
+                    SELECT count(*) FROM (
+                        SELECT DISTINCT max(u.disc_no, 1), u.track_no FROM unwanted u
+                         WHERE u.release_id = r.id AND u.track_no BETWEEN 1 AND r.total_tracks
+                           AND NOT {outweighed}
+                           AND NOT EXISTS (
+                               SELECT 1 FROM track t WHERE t.release_id = r.id
+                                 AND max(t.disc_no, 1) = max(u.disc_no, 1) AND t.track_no = u.track_no
+                                 AND ", page_row!(), ")
+                    )))
+                   FROM release r LEFT JOIN track t ON t.release_id = r.id AND ", page_row!(), "
+                  WHERE r.id IN (SELECT value FROM json_each(?1)) GROUP BY r.id"
+            ), outweighed = crate::unwanted::OUTWEIGHED);
+            let mut stmt = c.prepare_cached(&sql)?;
+            let mut rows = stmt.query([list])?;
+            while let Some(row) = rows.next()? {
+                let have = row.get::<_, i64>(1)?.max(0) as usize;
+                let all = row.get::<_, i64>(2)?.max(0) as usize;
+                counts.insert(get_id(row, 0)?, (have, all));
+            }
+            Ok(counts)
+        })
+    }
+
     /// The page of an album: its rows
     /// ([`Self::tracks_of_release_all`]) and a hole for every place it
     /// counts that no row has, in order, with the counts every view of the
@@ -1301,71 +1340,69 @@ impl Library {
     /// were left out by hand ([`crate::selection`]); its progress counts
     /// them as the album's card does.
     pub fn release_listing(&self, release: ReleaseId) -> Result<Option<ReleaseListing>> {
-        let Some(r) = self.get_release(release)? else { return Ok(None) };
-        let rows = self.tracks_of_release_all(release)?;
-        let rid = release.to_string();
-        let unwanted = self.read(|c| crate::unwanted::unwanted_places_in(c, &rid))?;
-        type Mine = (Vec<(TrackId, bool, bool)>, bool, Option<String>);
-        let (marks, whole, view): Mine = self.read(|c| {
+        self.read(|c| {
+            let Some(r) = release_by_id(c, release)? else { return Ok(None) };
+            let rid = release.to_string();
+            let unwanted = crate::unwanted::unwanted_places_in(c, &rid)?;
             let mut stmt = c.prepare_cached(concat!(
-                "SELECT t.id, t.in_library, ",
-                excluded_expr!(),
-                " FROM track t WHERE t.release_id = ?1 AND ",
-                page_row!()
+                "SELECT ", track_row_cols!(), ", ", excluded_expr!(), " ", track_row_from!(),
+                " WHERE t.release_id = ?1 AND ", page_row!(),
+                " ORDER BY max(t.disc_no, 1), t.track_no = 0, t.track_no, t.seq"
             ))?;
-            let marks = stmt
-                .query_map([&rid], |row| Ok((get_id(row, 0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let whole: bool = c.query_row(
-                concat!("SELECT ", release_whole_expr!(), " FROM release r WHERE r.id = ?1"),
-                [&rid],
-                |row| row.get(0),
-            )?;
-            let view: Option<String> = c
-                .query_row(
-                    "SELECT view FROM release_selection WHERE release_id = ?1 AND deleted = 0",
-                    [&rid],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok((marks, whole, view))
-        })?;
-        let wanted = marks.iter().filter(|m| m.1 && !m.2).map(|m| m.0).collect();
-        let excluded = marks.iter().filter(|m| m.2).map(|m| m.0).collect();
-        let view = match view.as_deref() {
-            Some("all") => Some(true),
-            Some("mine") => Some(false),
-            _ => None,
-        };
-        // The rows with a reason of their own to be the user's, and the
-        // ones chosen by hand (`streams::OWN_EXPR`, `PICKED_EXPR`).
-        let (own, picked, versions) = self.read(|c| {
-            let ids = |expr: &str| -> Result<std::collections::HashSet<TrackId>> {
-                let mut stmt = c.prepare_cached(&format!(
-                    "SELECT track.id FROM track WHERE track.release_id = ?1 AND track.deleted_at IS NULL AND {expr}"
-                ))?;
-                let rows = stmt.query_map([&rid], |row| get_id(row, 0))?;
-                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut rows = Vec::new();
+            let mut wanted = HashSet::new();
+            let mut excluded = HashSet::new();
+            let mut page = stmt.query([&rid])?;
+            while let Some(row) = page.next()? {
+                let t = track_row(row)?;
+                if row.get::<_, bool>(19)? {
+                    excluded.insert(t.id);
+                } else if t.in_library {
+                    wanted.insert(t.id);
+                }
+                rows.push(t);
+            }
+            let (whole, view, versions): (bool, Option<String>, Option<String>) = c.prepare_cached(
+                "SELECT coalesce(s.mode = 'whole', 0) OR (
+                         coalesce(s.mode <> 'mine', 1) AND EXISTS (
+                            SELECT 1 FROM likes WHERE target_kind = 'release' AND target_id = ?1 AND deleted = 0)),
+                        s.view, s.versions
+                   FROM release r LEFT JOIN release_selection s ON s.release_id = r.id AND s.deleted = 0
+                  WHERE r.id = ?1"
+            )?.query_row([&rid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            let view = match view.as_deref() {
+                Some("all") => Some(true),
+                Some("mine") => Some(false),
+                _ => None,
             };
-            let versions: Option<String> = c
-                .query_row(
-                    "SELECT versions FROM release_selection WHERE release_id = ?1 AND deleted = 0",
-                    [&rid],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            // These sets also cover hidden twins, so scan all live tracks.
+            let mut reasons = c.prepare_cached(&format!(
+                "SELECT track.id, {}, {} FROM track
+                  WHERE track.release_id = ?1 AND track.deleted_at IS NULL",
+                crate::streams::OWN_EXPR, crate::streams::PICKED_EXPR,
+            ))?;
+            let mut reasons = reasons.query([&rid])?;
+            let (mut own, mut picked) = (HashSet::new(), HashSet::new());
+            while let Some(row) = reasons.next()? {
+                let id: TrackId = get_id(row, 0)?;
+                if row.get::<_, bool>(1)? {
+                    own.insert(id);
+                }
+                if row.get::<_, bool>(2)? {
+                    picked.insert(id);
+                }
+            }
             let versions = match versions.as_deref() {
                 Some("on") => Some(true),
                 Some("off") => Some(false),
                 _ => None,
             };
-            Ok((ids(crate::streams::OWN_EXPR)?, ids(crate::streams::PICKED_EXPR)?, versions))
-        })?;
-        Ok(Some(
-            ReleaseListing::new(rows, r.total_tracks, &unwanted)
-                .with_choices(wanted, excluded, whole, view)
-                .with_own(own, picked, versions),
-        ))
+            Ok(Some(
+                ReleaseListing::new(rows, r.total_tracks, &unwanted)
+                    .with_choices(wanted, excluded, whole, view)
+                    .with_own(own, picked, versions),
+            ))
+        })
     }
 
     fn tracks_of_release_impl(&self, release: ReleaseId, deleted: bool) -> Result<Vec<TrackRow>> {
@@ -1515,7 +1552,7 @@ impl Library {
 
     /// One page of releases with their "N of total locally" counters.
     pub fn releases(&self, offset: u32, limit: u32, sort: ReleaseSort) -> Result<Vec<ReleaseRow>> {
-        self.releases_impl(offset, limit, sort, RELEASE_ROW_SELECT)
+        self.releases_impl(offset, limit, sort, RELEASE_VISIBLE)
     }
 
     /// [`Self::releases`] including releases of deleted tracks only (the
@@ -1526,7 +1563,7 @@ impl Library {
         limit: u32,
         sort: ReleaseSort,
     ) -> Result<Vec<ReleaseRow>> {
-        self.releases_impl(offset, limit, sort, RELEASE_ROW_SELECT_ALL)
+        self.releases_impl(offset, limit, sort, "1")
     }
 
     fn releases_impl(
@@ -1534,7 +1571,7 @@ impl Library {
         offset: u32,
         limit: u32,
         sort: ReleaseSort,
-        select: &str,
+        visible: &str,
     ) -> Result<Vec<ReleaseRow>> {
         let d = if sort.desc { "DESC" } else { "ASC" };
         // Unknown years always sort last, whatever the direction.
@@ -1548,8 +1585,17 @@ impl Library {
             ReleaseSortKey::Title => format!("r.title_key {d}, r.seq {d}"),
             ReleaseSortKey::Added => format!("r.added_at {d}, r.seq {d}"),
         };
-        self.read(|c| {
-            let mut stmt = c.prepare_cached(&format!("{select} ORDER BY {order} LIMIT ?1 OFFSET ?2"))?;
+        // Apply pagination before the aggregate, even when the sort needs
+        // a temporary B-tree. Only the integer keys need materializing.
+        self.read_one(|c| {
+            let sql = format!(
+                "WITH page AS MATERIALIZED (
+                     SELECT r.seq FROM (SELECT * FROM release rv WHERE {visible}) r
+                      ORDER BY {order} LIMIT ?1 OFFSET ?2
+                 )
+                 {RELEASE_ROW_SELECT_ALL} JOIN page ON page.seq = r.seq ORDER BY {order}"
+            );
+            let mut stmt = c.prepare_cached(&sql)?;
             let rows = stmt.query_map(params![limit, offset], release_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -1557,7 +1603,7 @@ impl Library {
 
     /// One release as [`Self::releases`] lists it (`None`: not listed).
     pub fn get_release_row(&self, id: ReleaseId) -> Result<Option<ReleaseRow>> {
-        self.read(|c| {
+        self.read_one(|c| {
             let mut stmt = c.prepare_cached(&format!("{RELEASE_ROW_SELECT} WHERE r.id = ?1"))?;
             Ok(stmt.query_row([id.to_string()], release_row).optional()?)
         })
@@ -1673,43 +1719,40 @@ macro_rules! release_row_cols {
                                               AND (o.title_key = u.title_key
                                                    OR (o.disc_no = u.disc_no AND o.track_no = u.track_no)))), 0) END,
                     r.added_at,
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id
-                                                    AND ((t.has_local = 1 AND coalesce(t.active_quality, 0) > 295)
-                                                         OR ",
-            recording_local_expr!(),
-            ")
-                                                    AND t.deleted_at IS NULL AND t.in_library = 1),
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.deleted_at IS NULL AND t.in_library = 1),
-                    ",
+                    stats.value ->> 0, stats.value ->> 1, ",
             release_liked_expr!(),
-            ",
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND ",
-            page_row!(),
-            "),
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.in_library = 1 AND NOT ",
-            excluded_expr!(),
-            " AND ",
-            page_row!(),
-            "),
-                    (SELECT COUNT(*) FROM track t WHERE t.release_id = r.id AND t.in_library = 1
-                        AND ((t.has_local = 1 AND coalesce(t.active_quality, 0) > 295)
-                             OR ",
-            recording_local_expr!(),
-            ")
-                        AND NOT ",
-            excluded_expr!(),
-            " AND ",
-            page_row!(),
-            "),
-                    ",
+            ", stats.value ->> 2, stats.value ->> 3, stats.value ->> 4, ",
             release_whole_expr!(),
             ",
                     (SELECT s.view FROM release_selection s WHERE s.release_id = r.id AND s.deleted = 0),
-                    EXISTS (SELECT 1 FROM track t WHERE t.release_id = r.id AND ",
-            excluded_expr!(),
-            " AND ",
-            page_row!(),
-            ")"
+                    stats.value ->> 5"
+        )
+    };
+}
+
+// SQLite has no lateral aggregate join. Expand one six-counter tuple per
+// selected album, keeping point lookups indexed by release_id. LIMIT keeps
+// SQLite from flattening the inner query and repeating the recording lookup.
+// Every live in-library track passes page_row! (only outside streams can hide).
+macro_rules! release_stats {
+    () => {
+        concat!(
+            " JOIN json_each((
+                SELECT json_array(json_array(
+                    count(*) FILTER (WHERE local), count(*) FILTER (WHERE mine), count(*),
+                    count(*) FILTER (WHERE mine AND NOT excluded),
+                    count(*) FILTER (WHERE local AND NOT excluded),
+                    count(*) FILTER (WHERE excluded) > 0))
+                FROM (
+                    SELECT t.in_library = 1 AS mine, ", excluded_expr!(), " AS excluded,
+                           CASE WHEN t.in_library = 1 THEN
+                               (t.has_local = 1 AND coalesce(t.active_quality, 0) > 295) OR ",
+            recording_local_expr!(),
+            "              ELSE 0 END AS local
+                      FROM track t WHERE t.release_id = r.id AND ", page_row!(), "
+                     LIMIT -1
+                )
+            )) stats"
         )
     };
 }
@@ -1720,11 +1763,12 @@ pub(crate) const RELEASE_ROW_SELECT: &str = concat!(
     release_row_cols!(),
     " FROM (SELECT * FROM release rv WHERE ",
     release_visible!(),
-    ") r"
+    ") r",
+    release_stats!()
 );
 
-/// Every release, those of deleted tracks included (the importer's matching).
-const RELEASE_ROW_SELECT_ALL: &str = concat!(release_row_cols!(), " FROM release r");
+/// Every release, for use with a prefiltered list of sequence numbers.
+pub(crate) const RELEASE_ROW_SELECT_ALL: &str = concat!(release_row_cols!(), " FROM release r", release_stats!());
 
 /// How many columns [`release_row`] reads: a query that adds its own puts
 /// them after.

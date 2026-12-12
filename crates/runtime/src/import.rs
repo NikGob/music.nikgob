@@ -775,6 +775,7 @@ impl Worker {
     /// The wished download `item` came: its line goes (the import's own
     /// line says what came).
     pub(crate) fn wish_line_drop(&mut self, item: WishlistId) {
+        self.invalidate_like_twins();
         let kind = wish_kind(item);
         let Some(svc) = &mut self.import else { return };
         let Some(old) = svc.wish_lines.remove(&kind) else { return };
@@ -907,18 +908,22 @@ impl Worker {
                 if let Some(w) = wishlist {
                     self.wish_settle(w);
                 }
+                self.quality.kick();
                 self.reload_after_import();
                 self.publish_downloads();
             }
             m @ (Internal::TagSuggestions(..) | Internal::Retagged(..)) => self.tag_result(m),
             Internal::ApiRetagged { done, failed } => self.api_retagged(&done, failed),
             Internal::Relabeled(track, r) => {
+                self.quality.kick();
                 if let Err(e) = r {
                     log::warn!("relabelling {track}: {e}");
                 }
                 self.reload_after_import();
             }
             Internal::Placed(track, r) => {
+                self.storage_changed();
+                self.quality.kick();
                 if let Err(e) = r {
                     log::warn!("the file of {track} stays as it was: {e}");
                 }
@@ -1002,6 +1007,7 @@ impl Worker {
                             svc.apply_reconfigure();
                         }
                         self.publish(|s| s.prefs.masters_dir = new_dir.clone());
+                        self.storage_changed();
                         self.save_prefs();
                         self.publish_downloads();
                         if report.audio_moved > 0 {
@@ -1041,6 +1047,7 @@ impl Worker {
         // The wishlist hears about every file that landed (or failed).
         match &ev {
             ImportEvent::Imported { track_id, path, .. } => {
+                self.storage_changed();
                 self.lyrics_imported(*track_id, path);
                 self.wish_file_came(*track_id, path);
                 self.wish_imported(*track_id, path);
@@ -1198,6 +1205,7 @@ impl Worker {
                 return;
             }
             ImportEvent::MasterRegistered(m) => {
+                self.storage_changed();
                 log::info!("master registered: {} ({} bytes)", m.file_hash, m.size_bytes);
             }
         }
@@ -1244,6 +1252,7 @@ impl Worker {
 
     /// New tracks: drop cached covers, reload what is on screen.
     pub(crate) fn reload_after_import(&mut self) {
+        self.storage_changed();
         if let Some(svc) = &mut self.import {
             svc.dirty = false;
             svc.last_reload = Instant::now();
@@ -1537,6 +1546,7 @@ impl Worker {
     }
 
     fn after_delete(&mut self) {
+        self.quality.kick();
         self.reload_after_import();
         self.load_trash();
     }

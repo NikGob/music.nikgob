@@ -2,7 +2,7 @@
 //! square, corners that morph on press, toggles that change shape and colour.
 
 use egui::{
-    Color32, Id, Rect, Response, Sense, Stroke, Ui, Vec2, Widget, pos2, text::LayoutJob, vec2,
+    Color32, Id, Rect, Response, Sense, Stroke, Ui, Vec2, Widget, pos2, vec2,
 };
 
 use super::{anim, paint, paint::Radii};
@@ -492,30 +492,34 @@ impl Button {
         self
     }
 
-    fn job(&self, color: Color32) -> LayoutJob {
+    fn label_galley(&self, ui: &Ui) -> std::sync::Arc<egui::Galley> {
         let role = self.size.label();
         let style = if self.emphasized {
             role.emphasized()
         } else {
             role.style()
         };
-        style.job(self.label.clone(), color)
+        crate::typography::layout(ui.painter(), style.job(self.label.clone(), Color32::PLACEHOLDER))
     }
 
     /// Natural width without group adjustments.
     pub(crate) fn natural_width(&self, ui: &Ui) -> f32 {
-        let galley = ui.painter().layout_job(self.job(Color32::WHITE));
-        let mut w = galley.size().x + 2.0 * self.size.side_padding();
+        let galley = self.label_galley(ui);
+        self.width_for_label(galley.size().x)
+    }
+
+    fn width_for_label(&self, label_width: f32) -> f32 {
+        let mut w = label_width + 2.0 * self.size.side_padding();
         if self.icon.is_some() {
             w += self.size.button_icon() + self.size.gap();
         }
         w.max(self.min_width).max(self.size.height())
     }
-}
 
-impl Widget for Button {
-    fn ui(self, ui: &mut Ui) -> Response {
-        let natural = self.natural_width(ui);
+    /// Returns both the minimum-size hit target and the painted bounds.
+    pub(crate) fn show_with_rect(self, ui: &mut Ui) -> (Response, Rect) {
+        let galley = self.label_galley(ui);
+        let natural = self.width_for_label(galley.size().x);
         let size = vec2(natural + self.width_delta, self.size.height());
         // The id before the allocation: afterwards `next_auto_id` is the
         // next widget's, whose rect would replace this button's hit area.
@@ -547,7 +551,6 @@ impl Widget for Button {
                     colors: self.colors,
                 },
             );
-            let galley = ui.painter().layout_job(self.job(content));
             let icon_w = if self.icon.is_some() {
                 self.size.button_icon() + self.size.gap()
             } else {
@@ -574,7 +577,13 @@ impl Widget for Button {
                 &label,
             )
         });
-        response
+        (response, visual)
+    }
+}
+
+impl Widget for Button {
+    fn ui(self, ui: &mut Ui) -> Response {
+        self.show_with_rect(ui).0
     }
 }
 
