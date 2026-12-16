@@ -447,9 +447,9 @@ impl MediaCard {
         let radii = Radii::all(card_radius);
         // While the menu of its ⋮ is open (below the card, so the pointer
         // leaves it) the card stays as under the pointer and keeps its ⋮.
-        let phone = crate::is_phone(&ctx);
+        let suppress = crate::suppress_hover(&ctx);
         let more_open = self.menu_button && ctx.data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
-        let hover = (!phone && (response.contains_pointer() || common::focused(&response))) || more_open;
+        let hover = (!suppress && (response.contains_pointer() || common::focused(&response))) || more_open;
         // Playful feedback: the picture leans in under the pointer and the
         // whole card squishes on press, both on springs.
         let squish = anim::f32(

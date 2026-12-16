@@ -51,8 +51,8 @@ android {
         // API 26+ guarantees native AAudio (cpal ndk backend) and notification channels.
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.1.7"
+        versionCode = 4
+        versionName = "0.1.8"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -63,10 +63,23 @@ android {
         prefab = true
     }
 
+    signingConfigs {
+        val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+        if (ksPath != null && File(ksPath).exists()) {
+            create("release") {
+                storeFile = File(ksPath)
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

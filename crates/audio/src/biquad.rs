@@ -38,6 +38,7 @@ impl Coefs {
     }
 
     /// A bell of `gain_db` around `freq` with quality `q`.
+    #[cfg(test)]
     pub(crate) fn peaking(rate: f64, freq: f64, q: f64, gain_db: f64) -> Self {
         let (cos, sin) = angle(rate, freq);
         Self::peaking_at(cos, sin / (2.0 * q), gain_db)
@@ -93,6 +94,7 @@ impl Coefs {
     }
 
     /// Gain at `freq`, as a power ratio.
+    #[cfg(test)]
     pub(crate) fn power_at(&self, rate: f64, freq: f64) -> f64 {
         self.power_on(&point(rate, freq))
     }

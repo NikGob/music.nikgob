@@ -28,6 +28,9 @@ pub(crate) struct Completing {
 impl Worker {
     /// [`Self::complete_playing`] for the next two tracks of the queue.
     pub(crate) fn complete_next(&mut self) {
+        if !self.background_enrichment() {
+            return;
+        }
         let next: Vec<TrackId> = self.queue.ahead(2).iter().map(|e| e.track).collect();
         for t in next {
             self.complete_playing(t);

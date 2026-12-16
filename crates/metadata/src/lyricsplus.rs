@@ -68,13 +68,24 @@ impl LyricsPlus {
     fn candidate_indices(&self, now: Instant) -> Vec<usize> {
         let mut map = self.cooldowns.lock().unwrap_or_else(PoisonError::into_inner);
         map.retain(|_, until| *until > now);
-        let ready: Vec<usize> = (0..self.bases.len())
-            .filter(|i| !map.contains_key(i))
-            .collect();
-        if ready.is_empty() {
-            (0..self.bases.len()).collect()
-        } else {
-            ready
+        (0..self.bases.len()).filter(|i| !map.contains_key(i)).collect()
+    }
+
+    /// Save only host names and remaining durations. A reordered mirror list
+    /// must never inherit another host's cooldown.
+    pub fn host_pauses(&self) -> Vec<(String, Duration)> {
+        let map = self.cooldowns.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        map.iter().filter_map(|(&idx, until)| {
+            let left = until.checked_duration_since(now)?;
+            Some((self.bases.get(idx)?.host_str()?.to_owned(), left))
+        }).collect()
+    }
+
+    pub fn hold_host(&self, host: &str, left: Duration) {
+        if let Some(idx) = self.bases.iter().position(|base| base.host_str() == Some(host)) {
+            let until = Instant::now() + left.min(HOST_COOLDOWN);
+            self.cooldowns.lock().unwrap_or_else(PoisonError::into_inner).insert(idx, until);
         }
     }
 
@@ -143,6 +154,9 @@ impl LyricsPlus {
         }
         let now = Instant::now();
         let order = self.candidate_indices(now);
+        if order.is_empty() {
+            return Err(MetadataError::Network("all LyricsPlus hosts are cooling down".into()));
+        }
         let mut primary_err: Option<MetadataError> = None;
         for (pos, &idx) in order.iter().enumerate() {
             let base = &self.bases[idx];
@@ -600,6 +614,15 @@ mod tests {
                 base_delay: Duration::from_millis(1),
                 max_delay: Duration::from_millis(1),
             })
+    }
+
+    #[tokio::test]
+    async fn all_mirrors_cooling_down_make_no_request() {
+        let server = wiremock::MockServer::start().await;
+        let client = LyricsPlus::with_base_url(test_http(), &server.uri()).unwrap();
+        client.mark_host_down(0, Instant::now());
+        assert!(client.find("artist", "title", None, None).await.is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
     }
 
     #[test]

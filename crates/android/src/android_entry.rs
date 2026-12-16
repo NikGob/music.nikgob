@@ -1,14 +1,13 @@
 //! Android `GameActivity` entry point, JNI shims to `NativeBridge.kt`,
-//! in-app YouTube Music Google sign-in bridge, and lifecycle coordination.
+//! streaming sign-in bridges, and lifecycle coordination.
 
 #![allow(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
 
 use android_activity::AndroidApp;
 use jni::objects::{Global, JByteArray, JClass, JObject, JString, JValue};
@@ -40,20 +39,8 @@ static IME_EVENTS: Mutex<Vec<eframe::egui::Event>> = Mutex::new(Vec::new());
 /// boots: `0` = unknown, `1` = offline, `2` = online.
 static NETWORK_ONLINE: AtomicU8 = AtomicU8::new(0);
 
-/// Pending YouTube Music WebView login completion slot.
-struct LoginWait {
-    result: Mutex<Option<Result<String, WebLoginError>>>,
-    cv: Condvar,
-}
-
-static YT_LOGIN: OnceLock<LoginWait> = OnceLock::new();
-
-fn yt_login_wait() -> &'static LoginWait {
-    YT_LOGIN.get_or_init(|| LoginWait {
-        result: Mutex::new(None),
-        cv: Condvar::new(),
-    })
-}
+static YT_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
+static SC_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
 
 fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
     if let Some(existing) = JVM.get() {
@@ -114,14 +101,49 @@ fn call_bool(method: &jni::strings::JNIStr, value: bool) {
     }
 }
 
-fn call_void(method: &jni::strings::JNIStr) {
-    let Some(jvm) = JVM.get() else { return };
+fn call_void(method: &jni::strings::JNIStr) -> bool {
+    let Some(jvm) = JVM.get() else { return false };
     if let Err(e) = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         let _ = env.call_static_method(&jvm.bridge_class, method, jni_sig!(() -> void), &[])?;
         Ok(())
     }) {
         log::error!("android-jni: call_void({method:?}) failed: {e}");
+        return false;
     }
+    true
+}
+
+fn call_long(method: &jni::strings::JNIStr, value: jlong) -> bool {
+    let Some(jvm) = JVM.get() else { return false };
+    if let Err(e) = jvm.vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let _ = env.call_static_method(
+            &jvm.bridge_class,
+            method,
+            jni_sig!((v: jlong) -> void),
+            &[JValue::Long(value)],
+        )?;
+        Ok(())
+    }) {
+        log::error!("android-jni: call_long({method:?}, {value}) failed: {e}");
+        return false;
+    }
+    true
+}
+
+fn open_spotify_url(url: &str) -> bool {
+    let Some(jvm) = JVM.get() else { return false };
+    jvm.vm
+        .attach_current_thread(|env| -> jni::errors::Result<bool> {
+            let url = env.new_string(url)?;
+            env.call_static_method(
+                &jvm.bridge_class,
+                jni_str!("openUrl"),
+                jni_sig!((url: JString) -> jboolean),
+                &[JValue::Object(&url)],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
 }
 
 pub(crate) fn notify_first_frame_drawn() {
@@ -223,39 +245,28 @@ fn android_keycode_to_egui(key_code: i32) -> Option<eframe::egui::Key> {
     }
 }
 
-struct AndroidYoutubeLogin;
+struct AndroidWebLogin {
+    wait: &'static protocol::LoginWait,
+    open: &'static jni::strings::JNIStr,
+    close: &'static jni::strings::JNIStr,
+    clear: &'static jni::strings::JNIStr,
+}
 
-impl WebLogin for AndroidYoutubeLogin {
+impl WebLogin for AndroidWebLogin {
     fn sign_in(&self, cancel: &AtomicBool, _loc: Locale) -> Result<String, WebLoginError> {
-        let wait = yt_login_wait();
-        {
-            let mut g = wait.result.lock().unwrap_or_else(PoisonError::into_inner);
-            *g = None;
+        let Some(attempt_id) = self.wait.begin(cancel) else {
+            return Err(WebLoginError::Cancelled);
+        };
+        if !call_long(self.open, attempt_id) {
+            return Err(WebLoginError::NoWebView);
         }
-        call_void(jni_str!("openYoutubeLogin"));
-        let deadline = Instant::now() + Duration::from_secs(10 * 60);
-        let mut g = wait.result.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(res) = g.take() {
-                return res;
-            }
-            if cancel.load(Ordering::Relaxed) {
-                call_void(jni_str!("closeYoutubeLogin"));
-                return Err(WebLoginError::Cancelled);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                call_void(jni_str!("closeYoutubeLogin"));
-                return Err(WebLoginError::TimedOut);
-            }
-            let step = (deadline - now).min(Duration::from_millis(250));
-            let (next, _) = wait.cv.wait_timeout(g, step).unwrap_or_else(PoisonError::into_inner);
-            g = next;
-        }
+        self.wait.wait(attempt_id, cancel, Duration::from_secs(10 * 60), |id| {
+            call_long(self.close, id);
+        })
     }
 
     fn forget(&self) {
-        call_void(jni_str!("clearYoutubeCookies"));
+        call_void(self.clear);
     }
 }
 
@@ -284,6 +295,16 @@ impl PlatformHooks for AndroidHooks {
 
     fn on_copy_text(&mut self, _ctx: &eframe::egui::Context, text: &str) {
         call_string(jni_str!("copyToClipboard"), text);
+    }
+
+    fn on_install_update(&mut self, req: &nikgob_mobile::host::InstallUpdateRequest) {
+        let path = req
+            .file_path
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let payload = format!("{path}\n{}", req.fallback_url);
+        call_string(jni_str!("installUpdate"), &payload);
     }
 }
 
@@ -351,13 +372,31 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
 
     let data_dir = app
         .internal_data_path()
-        .unwrap_or_else(|| PathBuf::from("/data/local/tmp/nikgob"));
+        .ok_or_else(|| "Android private data directory unavailable".to_owned())?;
     crate::logcat::set_crash_log_dir(&data_dir);
     let mut cfg = PhoneConfig::new(data_dir);
     cfg.device_name = query_device_model();
+    cfg.spotify_browser = Some(open_spotify_url);
     cfg.network_offline = NETWORK_ONLINE.load(Ordering::Acquire) == 1;
     let host = Arc::new(PhoneHost::start(cfg)?);
-    host.set_web_login(Service::Youtube, Arc::new(AndroidYoutubeLogin));
+    host.set_web_login(
+        Service::Youtube,
+        Arc::new(AndroidWebLogin {
+            wait: &YT_LOGIN,
+            open: jni_str!("openYoutubeLogin"),
+            close: jni_str!("closeYoutubeLogin"),
+            clear: jni_str!("clearYoutubeCookies"),
+        }),
+    );
+    host.set_web_login(
+        Service::Soundcloud,
+        Arc::new(AndroidWebLogin {
+            wait: &SC_LOGIN,
+            open: jni_str!("openSoundCloudLogin"),
+            close: jni_str!("closeSoundCloudLogin"),
+            clear: jni_str!("clearSoundCloudCookies"),
+        }),
+    );
     host.set_notice_sink(Some(Arc::new(|notice| {
         if let Some(json) = protocol::encode_media_notice(notice) {
             call_string(jni_str!("onMediaNotice"), &json);
@@ -449,6 +488,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onWifiNetwork(
 pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onYoutubeLoginResult(
     mut unowned_env: EnvUnowned<'_>,
     _class: JClass<'_>,
+    attempt_id: jlong,
     status: jint,
     cookies: JString<'_>,
 ) {
@@ -457,18 +497,25 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onYoutubeLoginResult(
             Ok(Some(cookies.try_to_string(env)?))
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
-    let outcome = match status {
-        protocol::LOGIN_OK => match raw.as_deref().and_then(protocol::cookie_header_to_netscape) {
-            Some(netscape) => Ok(netscape),
-            None => Err(WebLoginError::NoCookies),
-        },
-        protocol::LOGIN_CLOSED => Err(WebLoginError::Closed),
-        protocol::LOGIN_REFUSED => Err(WebLoginError::Refused),
-        _ => Err(WebLoginError::NoWebView),
-    };
-    let wait = yt_login_wait();
-    *wait.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(outcome);
-    wait.cv.notify_all();
+    YT_LOGIN.finish(attempt_id, status, raw.as_deref().and_then(protocol::cookie_header_to_netscape));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onSoundCloudLoginResult(
+    mut unowned_env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+    attempt_id: jlong,
+    status: jint,
+    cookie: JString<'_>,
+) {
+    let raw: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> { Ok(Some(cookie.try_to_string(env)?)) })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    SC_LOGIN.finish(
+        attempt_id,
+        status,
+        raw.filter(|v| v.starts_with("oauth_token=") && v.len() > "oauth_token=".len()),
+    );
 }
 
 #[unsafe(no_mangle)]

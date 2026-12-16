@@ -2381,7 +2381,6 @@ dependencies = [
 [[package]]
 name = "epaint"
 version = "0.36.1"
-source = "git+https://github.com/crmne/egui?rev=ba6790fe7cf46e58e8d27ce1524cbfdee745e938#ba6790fe7cf46e58e8d27ce1524cbfdee745e938"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -5736,7 +5735,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nikgob"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "directories",
@@ -5790,7 +5789,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-align"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "hound",
  "log",
@@ -5811,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-android"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "android-activity",
  "eframe",
@@ -5827,7 +5826,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-api"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "blake3",
@@ -5856,7 +5855,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-audio"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -5875,8 +5874,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "nikgob-cloud-backup"
+version = "0.1.8"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "futures-util",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "url",
+ "wiremock",
+]
+
+[[package]]
 name = "nikgob-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "directories",
@@ -5893,7 +5914,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-deezer"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5906,7 +5927,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-import"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5940,7 +5961,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-indexer-prowlarr"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5954,7 +5975,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-library"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5967,7 +5988,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mcp"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "env_logger",
  "log",
@@ -5980,7 +6001,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-md3e"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "egui",
  "egui_extras",
@@ -6001,7 +6022,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mesh"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "blake3",
@@ -6033,7 +6054,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-metadata"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "log",
  "nikgob-core",
@@ -6050,7 +6071,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mobile"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "directories",
  "eframe",
@@ -6071,6 +6092,8 @@ dependencies = [
  "nikgob-recs",
  "nikgob-runtime",
  "nikgob-shapes",
+ "nikgob-soundcloud",
+ "nikgob-spotify",
  "nikgob-view",
  "nikgob-youtube",
  "reqwest 0.13.5",
@@ -6083,11 +6106,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-motion"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "nikgob-playback"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -6101,7 +6124,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-recs"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "bliss-audio",
  "nikgob-core",
@@ -6116,7 +6139,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-runtime"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "crossbeam-channel",
  "fastrand",
@@ -6128,6 +6151,7 @@ dependencies = [
  "librqbit",
  "log",
  "nikgob-align",
+ "nikgob-cloud-backup",
  "nikgob-core",
  "nikgob-import",
  "nikgob-indexer-prowlarr",
@@ -6139,9 +6163,11 @@ dependencies = [
  "nikgob-torrent",
  "nikgob-view",
  "parking_lot",
+ "reqwest 0.13.5",
  "rustix 1.1.5",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thread-priority",
  "tokio",
@@ -6152,7 +6178,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sc-widget"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "log",
  "nikgob-audio",
@@ -6161,14 +6187,14 @@ dependencies = [
 
 [[package]]
 name = "nikgob-shapes"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "nikgob-soloist"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "cpal",
  "flate2",
@@ -6193,7 +6219,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soulseek"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "axum",
  "env_logger",
@@ -6220,7 +6246,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soundcloud"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "fastrand",
  "keyring-core",
@@ -6229,6 +6255,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "windows-native-keyring-store",
  "wiremock",
@@ -6237,7 +6264,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sources"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6259,7 +6286,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-spotify"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "base64 0.22.1",
  "keyring-core",
@@ -6275,9 +6302,11 @@ dependencies = [
  "rand 0.9.5",
  "reqwest 0.13.5",
  "rustls 0.23.46",
+ "rustls-native-certs 0.8.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
@@ -6288,7 +6317,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-torrent"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "librqbit",
  "librqbit-utp",
@@ -6303,7 +6332,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-view"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nikgob-core",
  "serde",
@@ -6312,7 +6341,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-youtube"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "env_logger",
  "fastrand",
@@ -6332,7 +6361,7 @@ dependencies = [
 
 [[package]]
 name = "nikgobd"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "directories",
  "env_logger",

@@ -753,8 +753,9 @@ pub enum Command {
     /// answered with [`Command::ReplicaRechecked`].
     ReplicaRecheck { card: u64, hashes: Vec<String>, need: u32, leaving: Vec<String> },
     /// From the mesh: the masters of `card` that still have `need` verified
-    /// copies (`ok`), and why none could be checked (`failed`).
-    ReplicaRechecked { card: u64, ok: Vec<String>, failed: Option<String> },
+    /// copies (`ok`), per-hash verified mesh peer counts (`counts`) for mixed
+    /// mesh + cloud verification, and why none could be checked (`failed`).
+    ReplicaRechecked { card: u64, ok: Vec<String>, counts: Vec<(String, u32)>, failed: Option<String> },
     /// «Отменить» of masters moved to the Trash: they go back.
     ReplicaUndoTrash { ids: Vec<i64> },
     /// From the mesh: what the devices hold of this computer's masters
@@ -766,4 +767,30 @@ pub enum Command {
     /// Deletes local lossless masters on this device and/or converts local
     /// lossless track files to Opus (never touches remote peers' files).
     PurgeLossless { masters: bool, convert_tracks: bool },
+
+    // GitHub Releases auto-updater
+    /// Checks GitHub Releases for a newer version (`manual`: bypasses ETag cache and toasts result).
+    CheckForUpdates { manual: bool },
+    /// Downloads (or opens external release page for) the currently offered update.
+    StartUpdateDownload,
+    /// Applies a downloaded update (Windows self-replace / Android APK installer / release page).
+    InstallReadyUpdate,
+    /// Hides the update prompt for this session or permanently skips that version.
+    DismissUpdate { skip_version: bool },
+
+    // Cloud backup of lossless FLAC masters (Google Drive / rclone)
+    CloudBackupSetEnabled(bool),
+    CloudBackupSetProvider(CloudProvider),
+    CloudBackupGDriveSignIn {
+        client_id: String,
+        /// `None` keeps existing saved secret; `Some("")` clears it.
+        client_secret: Option<String>,
+    },
+    CloudBackupGDriveCancelSignIn,
+    CloudBackupGDriveDisconnect,
+    CloudBackupSetRcloneRemote(String),
+    CloudBackupSetUploadLimit(u32),
+    CloudBackupSyncNow,
+    CloudBackupCancel,
+    CloudBackupRestore { hash: String },
 }

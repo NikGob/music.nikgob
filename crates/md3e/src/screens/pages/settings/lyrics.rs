@@ -112,11 +112,19 @@ fn look(ui: &mut Ui, p: &mut Prefs) {
 
     sub(ui, st.g_song_pause);
     menu(ui, Id::LyricsGap, p);
-    // The waves are the wavy rings'; crest count adapts automatically to the
-    // ring's size and chosen wave height.
+    // The waves are the wavy rings'; crest count adapts automatically by
+    // default, or stays fixed at the user's chosen number when adaptive is off.
     let wavy = matches!(p.lyrics_gap_style, 1 | 3);
     child(ui, false, |ui| {
         dimmed(ui, !wavy, |ui| {
+            switch(ui, Id::LyricsGapWavesAuto, &mut p.lyrics_gap_waves_auto);
+            let auto_waves = p.lyrics_gap_waves_auto;
+            child(ui, wavy && auto_waves, |ui| {
+                if let Some(v) = rows::slider(ui, Id::LyricsGapWaves, p.lyrics_gap_waves, Num::new(3.0, 16.0, 1.0, 0, "")) {
+                    p.lyrics_gap_waves = v.round();
+                    p.lyrics_gap_waves_auto = false;
+                }
+            });
             if let Some(v) = rows::slider(ui, Id::LyricsGapHeight, p.lyrics_gap_height, Num::pct(0.5, 2.0, 0.05)) {
                 p.lyrics_gap_height = v;
             }

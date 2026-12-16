@@ -299,17 +299,25 @@ impl Worker {
         let since = self.sharing.slsk_polled.map(|t| t.elapsed());
         // One look at a time, unless it was for a client gone since or hangs.
         let out = self.sharing.slsk_polling == Some(generation) && since.is_some_and(|d| d < SLSK_POLL_TIMEOUT);
-        let due = live || since.is_none_or(|d| d >= SLSK_IDLE_POLL);
+        let remote = matches!(slsk, Soulseek::Remote(_));
+        if remote && (!self.background_ready() || (!live && self.state.read().prefs.low_bandwidth)) {
+            return;
+        }
+        let due = if live && remote {
+            let seconds = if self.state.read().prefs.low_bandwidth { 15 } else { 3 };
+            since.is_none_or(|d| d >= Duration::from_secs(seconds))
+        } else {
+            live || since.is_none_or(|d| d >= SLSK_IDLE_POLL)
+        };
         if out || !due {
             return;
         }
         self.sharing.slsk_polling = Some(generation);
         self.sharing.slsk_polled = Some(Instant::now());
-        let remote = matches!(slsk, Soulseek::Remote(_));
         let tx = self.internal_tx.clone();
         let sent = self.soulseek.spawn(async move {
             let status = slsk.status().await.ok();
-            let (uploads, down_bps) = if live {
+            let (uploads, down_bps) = if live && status.is_some() {
                 let uploads = slsk.uploads().await.ok();
                 let down = slsk.downloads().await.ok().map(|d| {
                     d.iter()

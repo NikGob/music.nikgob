@@ -319,23 +319,44 @@ fn shaders_refract_inward_clamped_and_sea_glass_is_matte() {
     let liq_src = liquid_shader::surface();
     let edge_src = shaders::edge();
 
-    // Both glass shaders bend inward and clamp inside u_rect (never outward).
-    assert!(sea_src.contains("frag - nrm * bend"));
-    assert!(sea_src.contains("clamp("));
-    assert!(!sea_src.contains("frag + nrm * bend"));
-    assert!(liq_src.contains("frag - nrm * bend"));
-    assert!(liq_src.contains("clamp("));
-    assert!(!liq_src.contains("frag + nrm * bend"));
+    // Both glass shaders bend inward and clamp inside u_rect (never outward),
+    // with the shared non-folding profile.
+    for src in [&sea_src, &liq_src] {
+        assert!(src.contains("frag - nrm * bend"));
+        assert!(!src.contains("frag + nrm * bend"));
+        assert!(src.contains("lens_profile(t, band)"));
+        assert!(!src.contains("sqrt(max(1.0 - (1.0 - edge)"), "the dome profile folds the image");
+        // Every uniform the callback sets is declared.
+        for u in [
+            "u_blur", "u_sharp", "u_screen", "u_clamp", "u_rect", "u_radii", "u_smooth", "u_fill", "u_optics", "u_light", "u_tone",
+            "u_pointer", "u_shadow", "u_scale", "u_extra", "u_tint",
+        ] {
+            assert!(src.contains(&format!(" {u};")), "{u}");
+        }
+    }
 
-    // Sea Glass keeps uniform frosted blur to the rim with zero satin chrome rim or caustic bloom.
+    // Exact sRGB, not a 2.2 power, wherever luminance is reasoned about.
+    for src in [&sea_src, &liq_src, &edge_src] {
+        assert!(src.contains("0.04045") && src.contains("0.0031308"));
+        assert!(!src.contains("vec3(2.2)"));
+    }
+
+    // The contrast guard comes last, after every light the glass adds.
+    let after = |src: &str, guard: &str, light: &str| src.find(guard).unwrap() > src.rfind(light).unwrap();
+    assert!(after(&liq_src, "legible(col, u_tone.yz)", "crisp_rim"));
+    assert!(after(&liq_src, "legible(col, u_tone.yz)", "glow"));
+    assert!(after(&sea_src, "legible(col, u_tone.yz)", "grain(frag)"));
+    assert!(after(&sea_src, "legible(col, u_tone.yz)", "glow"));
+
+    // Sea Glass keeps uniform frosted blur to the rim with no chrome rim, no
+    // caustic bloom and no sine hash.
     assert!(sea_src.contains("float mix_blur = u_optics.w * mat;"));
-    assert!(!sea_src.contains("1.0 - 0.30 * edge * edge"));
     assert!(!sea_src.contains("satin_rim"));
     assert!(!sea_src.contains("caustic_col"));
+    assert!(!sea_src.contains("43758.5453"));
 
-    // Liquid Glass keeps moderated bezel blur floor; edge shader supports u_cap.
+    // Liquid Glass keeps a moderated bezel blur floor; the edge shader its cap.
     assert!(liq_src.contains("1.0 - 0.22 * edge * edge"));
-    assert!(!liq_src.contains("1.0 - 0.82 * edge * edge"));
     assert!(edge_src.contains("uniform float u_cap;"));
 
     // Sea Glass optics stay matte with zero dispersion/counter glare.
@@ -348,6 +369,253 @@ fn shaders_refract_inward_clamped_and_sea_glass_is_matte() {
         assert!(p.specular <= 0.15, "dark={dark} specular={}", p.specular);
         assert!(p.refraction <= 2.0, "dark={dark} refraction={}", p.refraction);
     }
+}
+
+#[test]
+fn the_lens_never_folds_the_backdrop() {
+    // Capsules from a small icon button to a sidebar, at 100 %–200 %.
+    for style in [GlassStyle::Liquid, GlassStyle::Sea] {
+        for dark in [false, true] {
+            for v in GlassVariant::ALL {
+                for large in [false, true] {
+                    let t = Theme::new(ColorScheme::baseline(dark), dark).with_glass(Some(GlassLook::new(style, v, false)));
+                    let p = Params::new(&t, v, large, label_variant(&t), t.scheme.primary_container, true);
+                    let magnify = if style == GlassStyle::Liquid { p.extra[1] * 0.05 } else { 0.0 };
+                    for size in [32.0_f32, 36.0, 40.0, 58.0, 64.0, 120.0] {
+                        for k in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+                            let half = size * 0.5 * k;
+                            let lens = p.lens_px(k, half);
+                            let tag = format!("{style:?} dark={dark} {v:?} large={large} {size}pt x{k}");
+                            assert!(lens.bend <= lens.band * optics::MAX_BEND + 1e-4, "{tag}: {lens:?}");
+                            assert!(lens.fringe <= lens.bend * 0.1 + 1e-5, "{tag}: {lens:?}");
+                            for channel in [-1.0_f32, 0.0, 1.0] {
+                                let mut prev = optics::sample_depth(1.0, half, lens, magnify, channel);
+                                let mut t_px = 1.25;
+                                while t_px <= half {
+                                    let next = optics::sample_depth(t_px, half, lens, magnify, channel);
+                                    assert!(next > prev, "{tag} channel {channel}: folds at {t_px}px ({prev} -> {next})");
+                                    prev = next;
+                                    t_px += 0.25;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn liquid_glass_still_visibly_refracts() {
+    for dark in [false, true] {
+        let t = liquid(dark, GlassVariant::Regular);
+        let p = Params::new(&t, GlassVariant::Regular, false, label_variant(&t), t.scheme.primary_container, true);
+        // A 36 pt button and a 58 pt player at 100 %: a few pixels of bend, a
+        // sub-pixel fringe.
+        for size in [36.0_f32, 58.0] {
+            let lens = p.lens_px(1.0, size * 0.5);
+            assert!(lens.bend >= 3.0, "{size}: {lens:?}");
+            assert!(lens.fringe > 0.1 && lens.fringe < 1.0, "{size}: {lens:?}");
+        }
+        // The lens is a rim effect: nothing bends past the band.
+        assert_eq!(optics::lens_profile(14.0, 14.0), 0.0);
+        assert_eq!(optics::lens_profile(0.0, 14.0), 1.0);
+    }
+}
+
+#[test]
+fn the_guard_keeps_labels_legible_over_any_backdrop() {
+    let backdrops: [[f32; 3]; 12] = [
+        [1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [0.5, 0.5, 0.5],
+        [0.22, 0.22, 0.22],
+        [0.75, 0.75, 0.75],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0, 0.92, 0.23],
+        [0.0, 0.9, 1.0],
+        [1.0, 0.0, 1.0],
+        [0.98, 0.18, 0.28],
+    ];
+    for style in [GlassStyle::Sea, GlassStyle::Liquid] {
+        for dark in [false, true] {
+            for v in GlassVariant::ALL {
+                let t = Theme::new(ColorScheme::baseline(dark), dark).with_glass(Some(GlassLook::new(style, v, false)));
+                let quiet = label_variant(&t);
+                let range = legible_range(quiet, optics::LEGIBLE);
+                for bg in backdrops {
+                    let [r, g, b] = optics::legible(bg, range).map(|c| (c * 255.0).round() as u8);
+                    let guarded = Color32::from_rgb(r, g, b);
+                    let tag = format!("{style:?} dark={dark} {v:?} over {bg:?} -> {guarded:?}");
+                    assert!(contrast_ratio(quiet, guarded) >= 4.45, "{tag}: {}", contrast_ratio(quiet, guarded));
+                    assert!(contrast_ratio(label(&t), guarded) >= 4.45, "{tag}: label");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn srgb_transfer_round_trips() {
+    for i in 0..=255u8 {
+        let v = f32::from(i) / 255.0;
+        assert!((optics::to_gamma(optics::to_linear(v)) - v).abs() < 1e-4, "{i}");
+    }
+    // The 2.2 power the shaders used to have differs where it matters.
+    let g = 0.216_f32;
+    assert!((optics::to_linear(g) - g.powf(2.2)).abs() > 1e-3);
+}
+
+#[test]
+fn tinted_secondary_labels_are_opaque() {
+    for style in [GlassStyle::Sea, GlassStyle::Liquid] {
+        for dark in [false, true] {
+            let t = Theme::new(ColorScheme::baseline(dark), dark).with_glass(Some(GlassLook::new(style, GlassVariant::Tinted, false)));
+            let c = label_variant(&t);
+            assert_eq!(c.a(), 255, "{style:?} dark={dark}");
+            assert!(contrast_ratio(c, t.scheme.primary_container) >= 4.5);
+        }
+    }
+}
+
+#[test]
+fn the_accent_on_glass_keeps_three_to_one() {
+    for style in [GlassStyle::Sea, GlassStyle::Liquid] {
+        for dark in [false, true] {
+            for v in GlassVariant::ALL {
+                let t = Theme::new(ColorScheme::baseline(dark), dark).with_glass(Some(GlassLook::new(style, v, false)));
+                let (floor, ceiling) = legible_range(label_variant(&t), optics::LEGIBLE);
+                let worst = if ceiling < 1.0 { ceiling } else { floor };
+                let grey = Color32::from_gray((optics::to_gamma(worst) * 255.0).round() as u8);
+                let a = accent(&t);
+                assert!(contrast_ratio(a, grey) >= 2.95, "{style:?} dark={dark} {v:?}: {a:?} on {grey:?}");
+                if style == GlassStyle::Liquid {
+                    // Still Liquid Glass's red.
+                    assert!(a.r() > a.g() && a.r() > a.b(), "{a:?}");
+                }
+            }
+        }
+    }
+    // Material keeps its primary.
+    let m = Theme::new(ColorScheme::baseline(false), false);
+    assert_eq!(accent(&m), m.scheme.primary);
+}
+
+#[test]
+fn materialization_and_opacity_do_not_compound() {
+    assert_eq!(optics::formed(0.0), 0.0);
+    assert_eq!(optics::formed(0.35), 1.0);
+    assert_eq!(optics::formed(1.0), 1.0);
+    let mut prev = 0.0;
+    for i in 1..=20 {
+        let f = optics::formed(i as f32 / 20.0);
+        assert!(f >= prev);
+        prev = f;
+    }
+    // Halfway through, a surface is already all there: a caller fading it
+    // with the same factor does not get the square.
+    assert_eq!(optics::formed(0.5), 1.0);
+}
+
+#[test]
+fn the_fallback_covers_the_worst_content_behind_it() {
+    for style in [GlassStyle::Sea, GlassStyle::Liquid] {
+        for dark in [false, true] {
+            for v in GlassVariant::ALL {
+                for large in [false, true] {
+                    let t = Theme::new(ColorScheme::baseline(dark), dark).with_glass(Some(GlassLook::new(style, v, false)));
+                    let quiet = label_variant(&t);
+                    let p = Params::new(&t, v, large, quiet, t.scheme.primary_container, true);
+                    let tag = format!("{style:?} dark={dark} {v:?} large={large}");
+                    let Some(need) = optics::covering_alpha(p.body, p.lum) else {
+                        assert_eq!(v, GlassVariant::Tinted, "{tag}: the body itself is out of range");
+                        continue;
+                    };
+                    let a = fallback::body_alpha(&p, p.body, false);
+                    assert!(a >= need && a < 1.0, "{tag}: {a} < {need}");
+                    assert_eq!(fallback::body_alpha(&p, p.body, true), 1.0);
+                    let worst = if p.lum.1 < 1.0 { Color32::WHITE } else { Color32::BLACK };
+                    let seen = crate::lerp_color(worst, p.body, a);
+                    assert!(contrast_ratio(quiet, seen) >= 4.45, "{tag}: {}", contrast_ratio(quiet, seen));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_fallback_squircle_is_the_shaders_outline() {
+    // The shaders' `sd`, on the CPU (y down or up does not matter: it is
+    // symmetric).
+    fn sd(p: egui::Vec2, half: egui::Vec2, r: f32, smooth: f32) -> f32 {
+        let lim = half.x.min(half.y);
+        let rr = (r.min(lim) * (1.0 + 0.32 * smooth)).min(lim);
+        let n = 2.0 + 1.6 * smooth;
+        let q = vec2(p.x.abs() - half.x + rr, p.y.abs() - half.y + rr);
+        let m = vec2(q.x.max(0.0), q.y.max(0.0));
+        let corner = if m.x + m.y > 1e-5 { (m.x.powf(n) + m.y.powf(n)).powf(1.0 / n) } else { 0.0 };
+        q.x.max(q.y).min(0.0) + corner - rr
+    }
+    for (size, r) in [(vec2(300.0, 64.0), 22.0), (vec2(240.0, 320.0), 32.0), (vec2(80.0, 80.0), 40.0)] {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), size);
+        let shape = optics::Shape { rect, radii: Radii::all(r), smooth: 1.0 };
+        let pts = fallback::outline_points(&shape);
+        assert!(pts.len() > 16);
+        for p in &pts {
+            let d = sd(*p - rect.center(), size * 0.5, r, 1.0);
+            assert!(d.abs() < 0.02, "{size:?} r={r}: {p:?} is {d} off");
+        }
+    }
+}
+
+#[test]
+fn the_pyramid_levels_nest_exactly() {
+    for screen in [[1u32, 1u32], [1001, 777], [1920, 1080], [2561, 1441], [3840, 2160]] {
+        let base = gpu::base_size(screen);
+        let ext = gpu::extent(base);
+        for a in 0..2 {
+            assert!(ext[a] >= screen[a] && ext[a] < screen[a] + 16, "{screen:?} -> {ext:?}");
+        }
+        for i in 0..4 {
+            let [w, h] = gpu::level_size(base, i);
+            assert_eq!([w << (i + 1), h << (i + 1)], [ext[0] as i32, ext[1] as i32], "{screen:?} level {i}");
+        }
+    }
+}
+
+#[test]
+fn a_clipped_surface_only_captures_what_shows() {
+    let screen = [1000, 500];
+    let rect = Rect::from_min_max(pos2(0.0, 100.0), pos2(800.0, 160.0));
+    let everything = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 500.0));
+    let full = Px::capture(rect, everything, 20.0, 1.0, screen);
+    assert_eq!(full, Px::of(rect, 20.0, 1.0, screen));
+    // Only its left eighth shows: the capture ends the reach past that.
+    let left = Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 500.0));
+    let part = Px::capture(rect, left, 20.0, 1.0, screen);
+    assert_eq!(part.x1, 120);
+    assert_eq!((part.y0, part.y1), (full.y0, full.y1));
+    // Nothing shows: nothing to capture.
+    let away = Rect::from_min_max(pos2(0.0, 300.0), pos2(1000.0, 500.0));
+    assert!(Px::capture(rect, away, 20.0, 1.0, screen).is_empty());
+    // A fractional scale captures the reach in pixels, not points.
+    let small = Rect::from_min_max(pos2(0.0, 100.0), pos2(500.0, 160.0));
+    let r = Px::capture(small, everything, 30.0, 1.5, screen);
+    assert_eq!(r.x1, ((500.0_f32 + 20.0) * 1.5).ceil() as i32);
+}
+
+#[test]
+fn the_capture_reaches_as_far_as_the_blur_at_small_scales() {
+    let t = liquid(true, GlassVariant::Regular);
+    let p = Params::new(&t, GlassVariant::Regular, false, label_variant(&t), t.scheme.primary_container, true);
+    // A tiny settings preview (0.5 px per point) still blurs with the
+    // clamped-up kernel; the capture must cover it.
+    let kernel_px = 4.0 * f32::from(1u8 << p.blur_levels) * p.blur_offset * 0.75;
+    assert!(p.reach_px(0.5) >= kernel_px);
+    assert!(p.reach_px(2.0) > p.reach_px(1.0));
 }
 
 #[test]

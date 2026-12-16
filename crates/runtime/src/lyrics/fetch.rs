@@ -141,13 +141,31 @@ pub(crate) fn lookup_row(mut row: TrackRow) -> TrackRow {
 pub(super) async fn ask_source(meta: Metadata, lib: Library, row: TrackRow, source: LyricsSource) -> Result<Option<Text>, MetadataError> {
     let row = lookup_row(row);
     let pauses = meta.lyrics_pauses.clone();
+    if sitting_out(&meta, source) {
+        return Err(MetadataError::Network("lyrics source paused".into()));
+    }
+    let mirrors = (source == LyricsSource::LyricsPlus).then(|| meta.lyricsplus.clone());
     let got = if source == LyricsSource::Lrclib {
         crate::enrich::fetch_and_store(&meta.lrclib, &lib, &row).await
             .map(|st| Text::from_lrc(st.synced.as_deref(), st.plain.as_deref()))
     } else {
         fetch_online(meta, lib.clone(), row, source).await
     };
+    if let Some(client) = mirrors {
+        keep_mirrors(&client, &lib);
+    }
     let verdict = nikgob_metadata::Verdict::of(&got);
+    keep_pause(&pauses, &lib, source, verdict, got.as_ref().err());
+    got
+}
+
+fn keep_pause(
+    pauses: &nikgob_metadata::Pauses,
+    lib: &Library,
+    source: LyricsSource,
+    verdict: nikgob_metadata::Verdict,
+    error: Option<&MetadataError>,
+) {
     let key = pause_key(source);
     if let Some(pause) = pauses.note(source.key(), verdict, std::time::Instant::now()) {
         let now = now_ms();
@@ -155,13 +173,50 @@ pub(super) async fn ask_source(meta: Metadata, lib: Library, row: TrackRow, sour
         if let Err(e) = lib.cache_put(&key, now, &until.to_string()) {
             log::debug!("lyrics ({}): keeping the pause: {e}", source.key());
         }
-        if let Err(e) = &got {
+        let _ = lib.cache_drop(&strike_key(source));
+        if let Some(e) = error {
             log::warn!("lyrics ({}): {e}; not asked for {} min", source.key(), pause.as_secs() / 60);
         }
-    } else if verdict == nikgob_metadata::Verdict::Answered && lib.cache_get(&key).ok().flatten().is_some() {
-        let _ = lib.cache_drop(&key);
+    } else if pauses.paused_for(source.key(), std::time::Instant::now()).is_none() {
+        let strikes = strike_key(source);
+        if verdict == nikgob_metadata::Verdict::Refused {
+            let _ = lib.cache_put(&strikes, now_ms(), &pauses.strikes(source.key()).to_string());
+        } else if verdict == nikgob_metadata::Verdict::Answered {
+            for k in [&key, &strikes] {
+                if lib.cache_get(k).ok().flatten().is_some() {
+                    let _ = lib.cache_drop(k);
+                }
+            }
+        }
     }
-    got
+}
+
+fn strike_key(source: LyricsSource) -> String {
+    format!("lyrics_strikes.{}", source.key())
+}
+
+const MIRROR_KEY: &str = "lyrics_mirrors.v1";
+
+fn keep_mirrors(client: &nikgob_metadata::LyricsPlus, lib: &Library) {
+    let now = now_ms();
+    let mut hosts: Vec<_> = client.host_pauses().into_iter()
+        .map(|(host, left)| (host, now + left.as_millis() as i64))
+        .collect();
+    if hosts.is_empty() {
+        return;
+    }
+    hosts.sort_unstable();
+    // Keep absolute deadlines so revisiting a healthy mirror never extends them.
+    if let Ok(Some((_, value))) = lib.cache_get(MIRROR_KEY)
+        && let Ok(old) = serde_json::from_str::<Vec<(String, i64)>>(&value)
+        && old.len() == hosts.len()
+        && old.iter().zip(&hosts).all(|((a, x), (b, y))| a == b && x.abs_diff(*y) < 1000)
+    {
+        return;
+    }
+    if let Ok(value) = serde_json::to_string(&hosts) {
+        let _ = lib.cache_put(MIRROR_KEY, now, &value);
+    }
 }
 
 /// Where a source's pause is kept, so it outlasts the app.
@@ -173,12 +228,28 @@ fn pause_key(source: LyricsSource) -> String {
 /// ([`ask_source`] keeps them).
 pub(crate) fn restore_pauses(meta: &Metadata, lib: &Library) {
     let now = now_ms();
+    if let Ok(Some((_, value))) = lib.cache_get(MIRROR_KEY)
+        && let Ok(hosts) = serde_json::from_str::<Vec<(String, i64)>>(&value)
+    {
+        for (host, until) in hosts {
+            if until > now {
+                meta.lyricsplus.hold_host(&host, Duration::from_millis((until - now) as u64));
+            }
+        }
+    }
     for source in LyricsSource::ALL {
+        if let Ok(Some((at, count))) = lib.cache_get(&strike_key(source))
+            && (0..86_400_000).contains(&now.saturating_sub(at))
+            && let Ok(count) = count.parse::<u32>()
+        {
+            meta.lyrics_pauses.restore_strikes(source.key(), count);
+        }
         let Ok(Some((_, until))) = lib.cache_get(&pause_key(source)) else { continue };
-        let Some(left) = until.parse::<i64>().ok().and_then(|u| u64::try_from(u - now).ok()).filter(|l| *l > 0) else {
+        let Some(left) = until.parse::<i64>().ok().and_then(|u| u64::try_from(u.saturating_sub(now)).ok()).filter(|l| *l > 0) else {
             continue;
         };
-        meta.lyrics_pauses.hold(source.key(), std::time::Instant::now() + Duration::from_millis(left));
+        let left = Duration::from_millis(left).min(nikgob_metadata::pause::LONGEST_PAUSE);
+        meta.lyrics_pauses.hold(source.key(), std::time::Instant::now() + left);
     }
 }
 
@@ -367,4 +438,42 @@ pub(crate) fn embed_text(path: &Path, text: &str) -> nikgob_import::Result<()> {
         nikgob_import::tags::write_lyrics(path, text)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use nikgob_metadata::{MetadataConfig, Verdict};
+
+    #[test]
+    fn refusals_and_mirror_cooldowns_survive_reopening_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.sqlite");
+        let clients = || Metadata::new(&MetadataConfig::new("tests@example.invalid")).unwrap();
+        {
+            let lib = Library::open(&db).unwrap();
+            let meta = clients();
+            let source = LyricsSource::BetterLyrics;
+            keep_pause(&meta.lyrics_pauses, &lib, source, Verdict::NeedsKey, None);
+            keep_pause(&meta.lyrics_pauses, &lib, source, Verdict::Answered, None);
+            for _ in 0..nikgob_metadata::pause::STRIKES {
+                keep_pause(&meta.lyrics_pauses, &lib, LyricsSource::LrcRed, Verdict::Refused, None);
+            }
+            keep_pause(&meta.lyrics_pauses, &lib, LyricsSource::Lrclib, Verdict::Refused, None);
+            meta.lyricsplus.hold_host("lyricsplus.atomix.one", Duration::from_secs(300));
+            keep_mirrors(&meta.lyricsplus, &lib);
+            lib.cache_put(&pause_key(LyricsSource::Genius), 1, "2").unwrap();
+        }
+        let lib = Library::open(&db).unwrap();
+        let meta = clients();
+        restore_pauses(&meta, &lib);
+        assert!(sitting_out(&meta, LyricsSource::BetterLyrics));
+        assert!(sitting_out(&meta, LyricsSource::LrcRed));
+        assert!(!sitting_out(&meta, LyricsSource::Genius));
+        for _ in 1..nikgob_metadata::pause::STRIKES {
+            keep_pause(&meta.lyrics_pauses, &lib, LyricsSource::Lrclib, Verdict::Refused, None);
+        }
+        assert!(sitting_out(&meta, LyricsSource::Lrclib));
+        assert_eq!(meta.lyricsplus.host_pauses().len(), 1);
+    }
 }

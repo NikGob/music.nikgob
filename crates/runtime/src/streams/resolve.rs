@@ -966,6 +966,9 @@ impl Worker {
     /// asked in the background (ISRC first), and the hit joins the same
     /// track. This play goes on; the next one is from Spotify.
     pub(crate) fn spotify_copy_for(&mut self, e: Entry, kind: SourceKind) {
+        if !self.background_enrichment() {
+            return;
+        }
         // Asked already for this play, or a Spotify lookup failed just now
         // (see `prefer`).
         if kind != SourceKind::Youtube || self.prefer_asking(e.track) || self.streaming.prefer.held() {
@@ -982,7 +985,7 @@ impl Worker {
     /// answered), whatever the gapless setting; none while YouTube Music
     /// asked to wait.
     pub(crate) fn resolve_ahead(&mut self) {
-        if self.effective_offline() {
+        if !self.background_sync() {
             return;
         }
         // Clips the app queued: their songs first (see `clips::QueueClips`).

@@ -801,7 +801,7 @@ fn folder_card(ui: &mut Ui, prefs: &Prefs, pages: &mut PageState, out: &mut Vec<
     });
 }
 
-/// Step 4: the four looks of «Вид текста», live; a click picks the preset
+/// Step 4: the looks of «Вид текста», live; a click picks the preset
 /// (the same patch as Настройки → «Тексты»).
 fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
@@ -810,9 +810,9 @@ fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>)
     let names = Area::Lyrics.names();
     let current = Area::Lyrics.current(&state.prefs);
     let label_h = TypeRole::LabelLarge.style().line_height + 8.0;
-    // Four in a row on a wide page, two on a narrow one.
+    // Three in a row on a wide page (balanced 3x2 for six looks), two on a narrow one.
     let w = ui.available_width();
-    let per = if w >= 640.0 { 4 } else { 2 };
+    let per = if w >= 640.0 { 3 } else { 2 };
     let card_w = ((w - 16.0 * (per - 1) as f32) / per as f32).min(208.0);
     let card_h = (card_w * 0.62).round();
     let rects = slide.part(ui, 1, |ui| grid(ui, names.len(), card_w, card_w, card_h + label_h, 16.0));

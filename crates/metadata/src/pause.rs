@@ -7,7 +7,7 @@
 //! outlasted the retries) pause the source for [`FIRST_PAUSE`], doubling
 //! with each pause in a row up to [`LONGEST_PAUSE`]; 401 (a key is needed)
 //! pauses it for [`LONGEST_PAUSE`] at once. After a pause one more refusal
-//! starts the next one. Any answer (a text or a clean miss) ends it all.
+//! starts the next one. An answer after the pause resets the count.
 //! A network failure or a timeout says nothing about the source: it neither
 //! counts nor clears. Clones share one state.
 
@@ -77,15 +77,36 @@ impl Pauses {
     pub fn hold(&self, source: &'static str, until: Instant) {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let p = map.entry(source).or_default();
+        if p.until.is_some_and(|current| current >= until) {
+            return;
+        }
         p.times = p.times.max(1);
         p.strikes = STRIKES - 1;
         p.until = Some(until);
+    }
+
+    /// Consecutive refusals before the first hold. Persist these too so
+    /// restarting between attempts cannot reset the threshold.
+    pub fn strikes(&self, source: &'static str) -> u32 {
+        let map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(source).map_or(0, |p| p.strikes)
+    }
+
+    pub fn restore_strikes(&self, source: &'static str, strikes: u32) {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let p = map.entry(source).or_default();
+        p.strikes = p.strikes.max(strikes.min(STRIKES - 1));
     }
 
     /// Notes what `source` answered at `now`; the pause this starts, if it
     /// starts one.
     pub fn note(&self, source: &'static str, verdict: Verdict, now: Instant) -> Option<Duration> {
         let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // An older request may still be in flight when a sibling sees a
+        // refusal. Its answer cannot shorten a live ban.
+        if verdict != Verdict::NeedsKey && map.get(source).and_then(|p| p.until).is_some_and(|until| until > now) {
+            return None;
+        }
         match verdict {
             Verdict::Unknown => None,
             Verdict::Answered => {
@@ -165,7 +186,10 @@ mod tests {
             assert!(p.note("lyricsplus", Verdict::Refused, t).unwrap() <= LONGEST_PAUSE);
         }
         assert_eq!(p.paused_for("lyricsplus", t), Some(LONGEST_PAUSE));
-        // An answer ends it all.
+        // A stale answer cannot undo a live pause. The next probe can.
+        p.note("lyricsplus", Verdict::Answered, t);
+        assert_eq!(p.paused_for("lyricsplus", t), Some(LONGEST_PAUSE));
+        t += LONGEST_PAUSE;
         p.note("lyricsplus", Verdict::Answered, t);
         assert_eq!(p.paused_for("lyricsplus", t), None);
         assert_eq!(p.note("lyricsplus", Verdict::Refused, t), None);
@@ -193,6 +217,9 @@ mod tests {
         assert_eq!(p.paused_for("betterlyrics", t1), None);
         assert_eq!(p.note("betterlyrics", Verdict::Refused, t1), Some(FIRST_PAUSE * 2));
         p.note("betterlyrics", Verdict::Answered, t1);
-        assert_eq!(p.paused_for("betterlyrics", t1), None);
+        assert_eq!(p.paused_for("betterlyrics", t1), Some(FIRST_PAUSE * 2));
+        let t2 = t1 + FIRST_PAUSE * 2;
+        p.note("betterlyrics", Verdict::Answered, t2);
+        assert_eq!(p.note("betterlyrics", Verdict::Refused, t2), None);
     }
 }

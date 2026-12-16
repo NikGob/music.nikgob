@@ -56,11 +56,10 @@ pub(super) struct Timing {
 /// never back. It waits only where the singing does, at the end of a run,
 /// with the run lit whole and the next one not begun.
 ///
-/// What it keeps time by is the look's unit: by syllables the timed
-/// pieces, each crossed evenly; by letters those with the ends of their
-/// letters as the letters' weights guess them (a held vowel draws out); by
-/// words each written word, crossed evenly from its first sound to its
-/// last.
+/// What it keeps time by is the look's unit: by syllables and by letters
+/// the timed pieces with vowel-weighted letter marks inside them (so a held
+/// syllable glides past its consonants and lingers on its vowel); by words
+/// each written word, crossed evenly from its first sound to its last.
 pub(super) struct Front {
     pub(super) runs: Vec<Run>,
     /// Run index for each glyph (spaces have none).
@@ -109,8 +108,10 @@ impl Front {
                 pieces.push(Piece { start, end, from: xs[k].0, to: xs[k].1, marks: marks.len()..marks.len() });
                 filling = Some(o);
             } else if let Some(piece) = pieces.last_mut() {
-                // By letters: where each letter ends inside its piece.
-                if look.by == By::Letters
+                // Inside a syllable (by syllables or by letters): mark each
+                // letter's vowel-weighted boundary so a held syllable lingers
+                // on its vowel instead of dragging across its consonants.
+                if !look.words()
                     && let Some((at, _)) = times[k]
                 {
                     marks.push((xs[k].0, at));
@@ -209,9 +210,10 @@ impl Timing {
     }
 
     pub(super) fn build(l: &LyricLine, g: &Galley, look: Look, edge: f32, ease: Ease) -> Option<Self> {
-        // By letters a letter's part of its syllable's time goes by its
-        // weight; else evenly by its advance.
-        let even = look.by != By::Letters;
+        // By words each word crosses evenly by advance; by syllables and by
+        // letters each piece's letters share its time with held duration
+        // flowing onto the vowel nucleus.
+        let even = look.words();
         if l.words.is_empty() {
             return None;
         }
@@ -236,7 +238,7 @@ impl Timing {
         let mut glyphs = Vec::new();
         let mut xs = Vec::new();
         let mut seen = vec![false; syllables.len()];
-        let mut weights = vec![0.0f32; syllables.len()];
+        let mut syllable_chars: Vec<Vec<char>> = vec![Vec::new(); syllables.len()];
         for (k, gl) in g.rows.iter().flat_map(|r| &r.row.glyphs).enumerate() {
             let syllable = if gl.chr.is_whitespace() { None } else { letters.next() };
             if let Some(i) = syllable {
@@ -247,18 +249,30 @@ impl Timing {
                 }
                 syllables[i].to = x + gl.advance_width;
                 syllables[i].glyphs.1 = k + 1;
-                weights[i] += letter_weight(gl.chr);
+                syllable_chars[i].push(gl.chr);
             }
             glyphs.push(syllable);
             xs.push((x, x + gl.advance_width));
             x += gl.advance_width;
         }
-        // Each letter's own part of its syllable's time: vowels, which
-        // carry a held sound, take more of it than consonants (evenly by
-        // its advance, `even`).
-        let mut done = vec![0.0f32; syllables.len()];
-        let times: Vec<Option<(f32, f32)>> = g.rows.iter().flat_map(|r| &r.row.glyphs).zip(&glyphs).zip(&xs)
-            .map(|((gl, syllable), &(x0, x1))| {
+        // Each letter's own part of its syllable's time: vowels carry sustained
+        // holds while consonants stay crisp and bounded (evenly by advance
+        // under `even`).
+        let mut per_syllable: Vec<Vec<f32>> = if even {
+            Vec::new()
+        } else {
+            syllables
+                .iter()
+                .zip(&syllable_chars)
+                .map(|(s, chars)| syllable_letter_durations(chars, (s.end - s.start).max(0.0)))
+                .collect()
+        };
+        let mut pos_in_syllable = vec![0usize; syllables.len()];
+        let mut elapsed = vec![0.0f32; syllables.len()];
+        let times: Vec<Option<(f32, f32)>> = glyphs
+            .iter()
+            .zip(&xs)
+            .map(|(syllable, &(x0, x1))| {
                 let i = (*syllable)?;
                 let s = &syllables[i];
                 if even {
@@ -266,13 +280,15 @@ impl Timing {
                     // The last letter ends exactly with its syllable.
                     return Some((at(x0), if x1 >= s.to - 1e-3 { s.end } else { at(x1) }));
                 }
-                let per = (s.end - s.start) / weights[i].max(f32::EPSILON);
-                let w = letter_weight(gl.chr);
-                let at = s.start + per * done[i];
-                done[i] += w;
+                let idx = pos_in_syllable[i];
+                pos_in_syllable[i] += 1;
+                let durs = &mut per_syllable[i];
+                let dt = durs.get(idx).copied().unwrap_or(0.0);
+                let at = (s.start + elapsed[i]).min(s.end);
+                elapsed[i] += dt;
                 // The last letter ends exactly with its syllable.
-                let to = if done[i] >= weights[i] - 1e-4 { s.end } else { (s.start + per * done[i]).min(s.end) };
-                Some((at.min(s.end), to))
+                let to = if idx + 1 >= durs.len() { s.end } else { (s.start + elapsed[i]).min(s.end) };
+                Some((at, to))
             })
             .collect();
         let glyph_units = written_units(g.rows.iter().flat_map(|r| &r.row.glyphs).map(|gl| gl.chr));
@@ -334,15 +350,26 @@ impl Timing {
     }
 }
 
+const VOWELS: &str = "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœāăąēĕėęěīĭįıōŏőūŭůűųаеёиоуыэюяіїєўαεηιουωάέήίόύώϊϋ";
+
+/// Asymptotic duration cap (seconds) for a single consonant unit inside a
+/// sustained syllable: quick syllables flow proportionally, while long held
+/// notes spend their extra duration on the vowel nucleus.
+const CONSONANT_HOLD_CAP: f32 = 0.095;
+
+fn lower_char(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
 /// How much of its syllable's (or word's) time a letter takes: vowels,
 /// which carry a held sound, more than consonants; signs and marks little.
 /// Letters that are syllables already (kana, hangul, hanzi) share evenly.
+#[cfg(test)]
 pub(super) fn letter_weight(c: char) -> f32 {
-    const VOWELS: &str = "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœāăąēĕėęěīĭįıōŏőūŭůűųаеёиоуыэюяіїєўαεηιουωάέήίόύώϊϋ";
     if !c.is_alphanumeric() {
         return 0.25;
     }
-    let lower = c.to_lowercase().next().unwrap_or(c);
+    let lower = lower_char(c);
     if VOWELS.contains(lower) {
         2.5
     } else if matches!(lower, 'ь' | 'ъ') {
@@ -350,6 +377,78 @@ pub(super) fn letter_weight(c: char) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Which characters in a syllable act as the sung vowel nucleus: excludes
+/// prevocalic Latin `y` («you», «yes») and silent trailing English `e`
+/// («love», «time») whenever an earlier vowel carries the syllable.
+fn held_vowel_mask(chars: &[char]) -> Vec<bool> {
+    let lowers: Vec<char> = chars.iter().map(|&c| lower_char(c)).collect();
+    let mut vowels: Vec<bool> = lowers.iter().map(|&c| VOWELS.contains(c)).collect();
+    // Prevocalic Latin 'y' («you», «yes») is a consonant glide, not a held vowel.
+    for i in 0..lowers.len() {
+        if lowers[i] == 'y' && lowers.get(i + 1).is_some_and(|&n| VOWELS.contains(n) && n != 'y') {
+            vowels[i] = false;
+        }
+    }
+    // Silent trailing ASCII 'e' after a consonant when an earlier vowel exists
+    // in the same piece («love», «time», «shine»).
+    if let Some(last_alpha) = lowers.iter().rposition(|c| c.is_alphabetic())
+        && lowers[last_alpha] == 'e'
+        && last_alpha > 0
+        && lowers[last_alpha - 1].is_alphabetic()
+        && !vowels[last_alpha - 1]
+        && vowels[..last_alpha].iter().any(|&v| v)
+    {
+        vowels[last_alpha] = false;
+    }
+    vowels
+}
+
+/// Distributes `dur` seconds across `chars` of one timed syllable/piece:
+/// quick syllables share time by [`letter_weight`], while on long sustained
+/// syllables each consonant smoothly saturates toward [`CONSONANT_HOLD_CAP`]
+/// so the sustained hold flows onto the vowel(s).
+pub(super) fn syllable_letter_durations(chars: &[char], dur: f32) -> Vec<f32> {
+    let n = chars.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if dur <= 0.0 {
+        return vec![0.0; n];
+    }
+    let vowels = held_vowel_mask(chars);
+    let mut base = Vec::with_capacity(n);
+    let (mut w_vowel, mut w_non) = (0.0f32, 0.0f32);
+    for (&c, &is_v) in chars.iter().zip(&vowels) {
+        let w = if is_v {
+            2.5
+        } else if !c.is_alphanumeric() || matches!(lower_char(c), 'ь' | 'ъ') {
+            0.25
+        } else {
+            1.0
+        };
+        if is_v {
+            w_vowel += w;
+        } else {
+            w_non += w;
+        }
+        base.push(w);
+    }
+    let total_w = (w_vowel + w_non).max(f32::EPSILON);
+    if w_vowel <= 0.0 || w_non <= 0.0 {
+        return base.into_iter().map(|w| dur * w / total_w).collect();
+    }
+    let t_lin = dur / total_w;
+    let ratio = t_lin / CONSONANT_HOLD_CAP;
+    let r2 = ratio * ratio;
+    let t_non_unit = t_lin / (1.0 + r2 * r2).sqrt().sqrt();
+    let non_total = (t_non_unit * w_non).min(dur);
+    let t_vowel_unit = (dur - non_total).max(0.0) / w_vowel;
+    base.into_iter()
+        .zip(&vowels)
+        .map(|(w, &is_v)| w * if is_v { t_vowel_unit } else { t_non_unit })
+        .collect()
 }
 
 /// The written unit of each char (whitespace has none): words, and the
@@ -448,6 +547,32 @@ pub(super) fn focus_pulse(p: f32, start: f32, end: f32, rise: f32, window: f32) 
     let end = end.max(start + FOCUS_HOLD) + 0.5 * window;
     let down = ((p - end) / FOCUS_FALL).clamp(0.0, 1.0);
     light_over(p - start, rise, window) * (1.0 - down * down * (3.0 - 2.0 * down))
+}
+
+/// A run of pieces closer together than [`FOCUS_HOLD`] is a quick one:
+/// each piece goes back as the next one starts to light, over at least
+/// this long, so two never stand out in full together.
+pub(super) const FOCUS_QUICK_FALL: f32 = 0.1;
+/// In a quick run a piece stands out for at least this long, so a piece
+/// sung in a blink still shows.
+pub(super) const FOCUS_QUICK_LIT: f32 = 0.05;
+/// A next piece this close to one's start is sung with it, not after it.
+pub(super) const FOCUS_TOGETHER: f32 = 0.01;
+
+/// [`focus_pulse`] for a piece the next one of its line starts after at
+/// `next`. In a quick run (the next one starting before [`FOCUS_HOLD`] is
+/// over) the piece stands out until the next one starts to light (for
+/// [`FOCUS_QUICK_LIT`] at least) and goes back as quickly as the run goes
+/// on, never quicker than [`FOCUS_QUICK_FALL`]: the light passes from one
+/// to the next instead of a row of them staying lit. A piece with room
+/// after it is lit as [`focus_pulse`] lights it.
+pub(super) fn focus_pulse_before(p: f32, start: f32, end: f32, next: Option<f32>, rise: f32, window: f32) -> f32 {
+    let Some(next) = next.filter(|&n| n > start + FOCUS_TOGETHER && n < start + FOCUS_HOLD) else {
+        return focus_pulse(p, start, end, rise, window);
+    };
+    let hold = (next - ONSET_LEAD).max(start + FOCUS_QUICK_LIT);
+    let fall = (next - start).clamp(FOCUS_QUICK_FALL, FOCUS_FALL);
+    light_over(p - start, rise, window) * (1.0 - smoothstep((p - hold) / fall))
 }
 
 /// The averaging window at full «Плавность», in seconds: two or three sung
@@ -624,7 +749,10 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
     };
     let n = timing.glyphs.len();
     let mut inks = Vec::with_capacity(n);
-    let mut glows = Vec::with_capacity(n);
+    let mut glows = if prefs.lyrics_glow { Vec::with_capacity(n) } else { Vec::new() };
+    // «Высота прыжка», within its row's range whatever was stored.
+    let jump = wave_jump(prefs);
+    let mut words = WordJumps::default();
     // The run of the last glyph that had one, and where its front is: a
     // glyph with no run of its own (a space, a letter past the timed text)
     // goes with the run before it.
@@ -642,7 +770,7 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
         // Focus has no fill: the line is bright as a whole and the piece
         // being sung a little brighter, only while it is sung.
         let on = onset.map(|at| match piece_end(timing, k, look).filter(|_| style == Style::Focus) {
-            Some(end) => FOCUS_LINE + (1.0 - FOCUS_LINE) * focus_pulse(p, at, end, rise, window),
+            Some(end) => FOCUS_LINE + (1.0 - FOCUS_LINE) * focus_pulse_before(p, at, end, piece_next(timing, k, look), rise, window),
             None => light_over(p - at, rise, window),
         });
         // Karaoke and Focus keep one baseline: sung and unsung words never
@@ -659,10 +787,14 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
                 // The jump's speed scales its smoothing window too; with
                 // no window it still eases off the line ([`JUMP_EASE`]).
                 let spread = (window / pace.jump).max(JUMP_EASE);
-                // By syllables the whole written word goes up with them.
+                // The piece's own jump: its height by letters and words,
+                // its pop by syllables too.
+                let own = jump_over(p - at, pace.jump, spread);
+                // By syllables the whole written word goes up with them
+                // (worked out once for all its letters).
                 let (height, t) = match glyph.filter(|_| look.by == By::Syllables) {
-                    Some(s) => timing.word_jump(s, p, pace.jump, spread),
-                    None => (jump_over(p - at, pace.jump, spread), p - at),
+                    Some(s) => words.get(timing, s, p, pace.jump, spread),
+                    None => (own, p - at),
                 };
                 // Up while it is sung, then down to where sung text rests:
                 // the crest goes along the line with the voice, and a held
@@ -672,10 +804,10 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
                 let sinks = wave_end(timing, k, look).map_or(f32::INFINITY, |end| end + WAVE_STAY);
                 let sunk = land(p - sinks, pace.jump);
                 crest = (1.0 - sunk).clamp(0.0, 1.0);
-                let lift = height * (1.0 - (1.0 - WAVE_REST) * sunk) * RISE * size * prefs.lyrics_wave_jump.max(0.0) * hold;
+                let lift = height * (1.0 - (1.0 - WAVE_REST) * sunk) * RISE * size * jump * hold;
                 // The piece's own pop over the top swells it a little.
-                let pop = (jump_over(p - at, pace.jump, spread) - 1.0).max(0.0);
-                grow = (JUMP_SWELL * pop).min(SWELL_MAX) * crest * hold * prefs.lyrics_wave_jump.clamp(0.0, 1.0);
+                let pop = (own - 1.0).max(0.0);
+                grow = (JUMP_SWELL * pop).min(SWELL_MAX) * crest * hold * jump.min(1.0);
                 // At rest on whole pixels, so a raised word is as crisp as
                 // the rest; in motion to the fraction, so it never steps.
                 // It eases between the two, so it never steps onto or off
@@ -715,17 +847,20 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
             None => Ink::solid(lit, lift),
         };
         inks.push(Ink { grow, ..ink });
-        let strength = focus * (0.1 + 0.06 * swell);
-        let glow_ink = |strength: f32| glow_color.gamma_multiply(strength.clamp(0.0, 1.0));
-        let glow_of = match (on, style) {
-            // The wave's light is strongest on its crest.
-            (Some(on), Style::Wave) => Ink::solid(glow_ink(strength * on * (WAVE_GLOW_REST + (WAVE_GLOW_CREST - WAVE_GLOW_REST) * crest)), lift),
-            (Some(on), _) => Ink::solid(glow_ink(strength * on), lift),
-            (None, Style::Karaoke) => swept(Color32::TRANSPARENT, glow_ink(strength)),
-            (None, Style::Focus) if !look.words() => Ink::solid(glow_ink(strength), lift),
-            _ => Ink::solid(Color32::TRANSPARENT, lift),
-        };
-        glows.push(Ink { grow, ..glow_of });
+        if prefs.lyrics_glow {
+            // Total normalized glow budget spread evenly across all 8 symmetric taps.
+            let strength = (focus * (0.18 + 0.10 * swell)).clamp(0.0, 0.28);
+            let glow_ink = |s: f32| glow_color.gamma_multiply(s.clamp(0.0, 0.28));
+            let glow_of = match (on, style) {
+                // The wave's light is strongest on its crest.
+                (Some(on), Style::Wave) => Ink::solid(glow_ink(strength * on * (WAVE_GLOW_REST + (WAVE_GLOW_CREST - WAVE_GLOW_REST) * crest)), lift),
+                (Some(on), _) => Ink::solid(glow_ink(strength * on), lift),
+                (None, Style::Karaoke) => swept(Color32::TRANSPARENT, glow_ink(strength)),
+                (None, Style::Focus) if !look.words() => Ink::solid(glow_ink(strength), lift),
+                _ => Ink::solid(Color32::TRANSPARENT, lift),
+            };
+            glows.push(Ink { grow, ..glow_of });
+        }
     }
     // Every glyph is drawn once, whole, in its own place and colour: no clip
     // edge between pieces, so no seam, cut overhang or second copy shows.
@@ -737,9 +872,8 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
     };
     if prefs.lyrics_glow && glows.iter().any(|i| i.lit.a() > 0) {
         let g = inked(g, |k| glows[k]);
-        for offset in GLOW {
-            put(line.min + offset, g.clone(), glow_color);
-        }
+        let radius = GLOW_RADIUS_PX / ppp.max(0.5);
+        put(line.min, glow_galley(&g, None, radius), glow_color);
     }
     put(line.min, inked(g, |k| inks[k]), lit);
 }
@@ -751,6 +885,54 @@ pub(super) fn piece_end(timing: &Timing, k: usize, look: Look) -> Option<f32> {
         timing.glyph_units.get(k).copied().flatten().map(|u| timing.units[u].end)
     } else {
         timing.glyphs.get(k).copied().flatten().map(|s| timing.syllables[s].end)
+    }
+}
+
+/// When the piece after the one glyph `k` lights with under `look` starts
+/// (its next written unit by words, else its next syllable); `None` for
+/// the last of its line.
+pub(super) fn piece_next(timing: &Timing, k: usize, look: Look) -> Option<f32> {
+    if look.words() {
+        let u = timing.glyph_units.get(k).copied().flatten()?;
+        timing.units.get(u + 1).map(|n| n.start)
+    } else {
+        let s = timing.glyphs.get(k).copied().flatten()?;
+        timing.syllables.get(s + 1).map(|n| n.start)
+    }
+}
+
+/// The highest «Высота прыжка» the setting has.
+pub(super) const WAVE_JUMP_MAX: f32 = 2.0;
+
+/// «Высота прыжка» as drawn: within `0..=`[`WAVE_JUMP_MAX`] whatever the
+/// prefs file says, nothing for one that is not a finite number.
+pub(super) fn wave_jump(prefs: &Prefs) -> f32 {
+    let v = prefs.lyrics_wave_jump;
+    if v.is_finite() { v.clamp(0.0, WAVE_JUMP_MAX) } else { 0.0 }
+}
+
+/// The jumps of a line's written words by syllables within one frame:
+/// each worked out once ([`Timing::word_jump`]) for all its letters, which
+/// come one after another.
+#[derive(Default)]
+pub(super) struct WordJumps {
+    last: Option<(usize, (f32, f32))>,
+}
+
+impl WordJumps {
+    /// [`Timing::word_jump`] for syllable `s`, from the last one when `s`
+    /// is in the same word (`p`, `speed` and `window` are the frame's, the
+    /// same for every letter).
+    pub(super) fn get(&mut self, timing: &Timing, s: usize, p: f32, speed: f32, window: f32) -> (f32, f32) {
+        let w = timing.syllables[s].word;
+        if let Some((was, jump)) = self.last
+            && was == w
+        {
+            return jump;
+        }
+        let jump = timing.word_jump(s, p, speed, window);
+        self.last = Some((w, jump));
+        jump
     }
 }
 
@@ -805,18 +987,78 @@ pub(super) fn land(t: f32, speed: f32) -> f32 {
     1.0 + spring.solve(-1.0, 0.0, t).0
 }
 
-/// Where the glow's copies of a line go.
-pub(super) const GLOW: [egui::Vec2; 3] = [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0)];
+/// Physical-pixel radius of the symmetric lyric glow halo.
+const GLOW_RADIUS_PX: f32 = 0.95;
 
-/// A soft light around the whole line `g`: copies of it in `color` at
-/// `strength`, a pixel to either side and above.
+/// Symmetric 8-direction normalized glow kernel (3x3 binomial outer ring:
+/// cardinals carry 2/12 each, diagonals carry 1/12 each, sum = 1.0).
+pub(super) const GLOW_TAPS: [(egui::Vec2, f32); 8] = {
+    let d = std::f32::consts::FRAC_1_SQRT_2;
+    [
+        (vec2(1.0, 0.0), 2.0 / 12.0),
+        (vec2(-1.0, 0.0), 2.0 / 12.0),
+        (vec2(0.0, 1.0), 2.0 / 12.0),
+        (vec2(0.0, -1.0), 2.0 / 12.0),
+        (vec2(d, d), 1.0 / 12.0),
+        (vec2(-d, d), 1.0 / 12.0),
+        (vec2(d, -d), 1.0 / 12.0),
+        (vec2(-d, -d), 1.0 / 12.0),
+    ]
+};
+
+/// Combines all 8 symmetric weighted glow copies of `g` into a single galley
+/// mesh so the glow composites once with identical subpixel offsets on every
+/// axis and zero directional bias.
+pub(super) fn glow_galley(g: &Galley, color: Option<Color32>, radius: f32) -> Arc<Galley> {
+    let mut out = g.clone();
+    let (mut vertices_all, mut indices_all) = (0usize, 0usize);
+    for placed in &mut out.rows {
+        let mut row = (*placed.row).clone();
+        let src = &row.visuals.mesh;
+        let base_verts = &src.vertices;
+        let base_indices = &src.indices;
+        let mut mesh = egui::epaint::Mesh::with_texture(src.texture_id);
+        mesh.vertices.reserve(base_verts.len() * GLOW_TAPS.len());
+        mesh.indices.reserve(base_indices.len() * GLOW_TAPS.len());
+        for (dir, weight) in GLOW_TAPS {
+            let offset = dir * radius;
+            let base = mesh.vertices.len() as u32;
+            for v in base_verts {
+                let c = color.unwrap_or(v.color).gamma_multiply(weight);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: v.pos + offset,
+                    uv: v.uv,
+                    color: c,
+                });
+            }
+            mesh.indices.extend(base_indices.iter().map(|&idx| base + idx));
+        }
+        row.visuals.glyph_index_start = 0;
+        row.visuals.glyph_vertex_range = 0..mesh.vertices.len();
+        row.visuals.mesh_bounds = row.visuals.mesh_bounds.expand(radius);
+        vertices_all += mesh.vertices.len();
+        indices_all += mesh.indices.len();
+        row.visuals.mesh = mesh;
+        placed.row = Arc::new(row);
+    }
+    out.mesh_bounds = out.mesh_bounds.expand(radius);
+    out.num_vertices = vertices_all;
+    out.num_indices = indices_all;
+    Arc::new(out)
+}
+
+/// A soft symmetric light around the whole line `g` in `color` at `strength`,
+/// spread evenly across all 8 directions in a single physical-pixel halo mesh.
 pub(super) fn glow(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, color: Color32, strength: f32, fade: Option<Fade>) {
     if strength <= 0.001 {
         return;
     }
-    for offset in GLOW {
-        fade_galley(painter, line.min + offset, g, color.gamma_multiply(strength), fade);
-    }
+    let ppp = super::super::stage::ppp(painter.ctx()).max(0.5);
+    let total = (strength * 1.8).clamp(0.0, 0.26);
+    let halo = glow_galley(g, Some(color.gamma_multiply(total)), GLOW_RADIUS_PX / ppp);
+    let (pos, halo) = afloat(painter, line.min, &halo);
+    let halo = through(&halo, pos, None, fade).unwrap_or(halo);
+    painter.galley(pos, halo, color);
 }
 
 /// The small line under a lyric line: its translation, else romanization.

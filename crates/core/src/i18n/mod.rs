@@ -66,6 +66,7 @@ pub mod spotify_auth;
 pub mod stats;
 pub mod status;
 pub mod streams_ui;
+pub mod update;
 pub mod view;
 
 pub use common::{CommonStrings, common, common_in, fmt_total, fmt_total_in, hours_minutes, hours_minutes_in, tracks_count, tracks_count_in};
@@ -81,6 +82,7 @@ pub use status::{StatusStrings, status, status_in};
 pub use stats::{StatsStrings, stats, stats_in};
 pub use export_import::{ExportImportStrings, export_import, export_import_in};
 pub use streams_ui::{StreamsUiStrings, streams_ui, streams_ui_in};
+pub use update::{UpdateStrings, update, update_in};
 pub use mesh::{MeshStrings, mesh, mesh_in};
 pub use screens::{ScreensStrings, screens, screens_in};
 pub use view::{ViewStrings, view, view_in};

@@ -277,13 +277,17 @@ impl Worker {
             .flatten()
             .and_then(|(at, json)| Some((at, serde_json::from_str::<Cached>(&json).ok()?)))
             .filter(|(at, c)| now - at < if c.partial { PARTIAL_TTL_MS } else { TTL_MS });
+        let cache_only = self.effective_offline() || (!retry && !self.background_enrichment());
         let stale = cached.as_ref().is_some_and(|(at, _)| now - at >= REFRESH_MS);
         if let Some((_, c)) = &cached
-            && !stale
-            && !retry
+            && (cache_only || (!stale && !retry))
         {
             let view = self.discography_view(artist, &c.albums, c.error.clone());
             self.publish_discography(artist, view);
+            return;
+        }
+        if cache_only {
+            self.publish_discography(artist, v::DiscographyView::default());
             return;
         }
         if !self.streaming.disco.loading.insert(artist) {

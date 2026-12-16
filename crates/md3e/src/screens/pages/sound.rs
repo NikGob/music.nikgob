@@ -387,7 +387,7 @@ fn wheel_notches(ui: &Ui) -> i32 {
     if turned == 0.0 {
         return 0;
     }
-    ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    crate::scroll_wheel::claim_all(ctx);
     // A touchpad's small moves add up to a notch over frames.
     let id = key().with("wheel");
     let kept = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0) + turned;

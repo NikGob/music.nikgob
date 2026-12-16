@@ -12,12 +12,16 @@
 //!    so the sharp half-resolution copy stays for the clear glass;
 //! 3. the surface shader reads both: lens, fringe, tone, light, shadow.
 //!
-//! Every level covers the whole window at its scale and is reused by every
-//! surface in turn (each pass only fills its region and clamps its taps to
-//! what the level below filled), so nothing is allocated per frame; the
-//! pyramid is made again only when the window changes size. No readback,
-//! no `glFinish`. GL objects are kept per context, as the ambient clouds
-//! keep their program.
+//! Every level covers the same window extent at its scale (the first is
+//! half the window rounded up to 8 texels, each next one exactly half of
+//! it, so a window pixel lands on the same spot in all of them at any size
+//! and any scale factor) and is reused by every surface in turn (each pass
+//! only fills its region and clamps its taps to what the level below
+//! filled), so nothing is allocated per frame; the pyramid is made again
+//! only when the window outgrows or shrinks out of its 16-pixel steps. No
+//! readback, no `glFinish`. GL objects are kept per context, as the ambient
+//! clouds keep their program. Surfaces that are invisible or clipped away
+//! cost nothing; one only captures as much as its clip lets show.
 
 use std::sync::{
     Arc, Mutex, PoisonError, Weak,
@@ -30,7 +34,7 @@ use egui_glow::glow::{self, HasContext as _};
 use super::{
     GlassStyle, Touch,
     liquid_shader,
-    optics::{Params, SHADOW_BLUR, SHADOW_Y, Shape},
+    optics::{Params, SHADOW_BLUR, SHADOW_Y, Shape, kernel_scale},
     sea_shader, shaders,
 };
 
@@ -76,11 +80,16 @@ pub fn usable(ctx: &Context) -> bool {
     }
 }
 
-fn settle(ok: bool) {
+/// Records whether a callback worked. The first failure asks for another
+/// frame at once: the surfaces of this one were lost, the next draws them
+/// frosted.
+fn settle(ctx: &Context, ok: bool) {
     RAN.store(true, Ordering::Relaxed);
     if !ok {
-        log::warn!("glass: the GPU path failed, drawing frosted glass instead");
-        STATE.store(NO, Ordering::Relaxed);
+        if STATE.swap(NO, Ordering::Relaxed) != NO {
+            log::warn!("glass: the GPU path failed, drawing frosted glass instead");
+            ctx.request_repaint();
+        }
     } else if STATE.load(Ordering::Relaxed) == UNKNOWN {
         STATE.store(YES, Ordering::Relaxed);
     }
@@ -195,12 +204,32 @@ struct Level {
 /// Levels at 1/2, 1/4, 1/8 and 1/16 of the window, and the blurred result
 /// at 1/2.
 struct Pyramid {
-    screen: [u32; 2],
+    /// The first level's size ([`base_size`]).
+    base: [i32; 2],
     levels: Vec<Level>,
     blurred: Level,
 }
 
 const LEVELS: usize = 4;
+
+/// The pyramid's first level for a window of `screen` pixels: half of it,
+/// rounded up to a multiple of 8 texels, so every level below halves it
+/// exactly and they all cover the same [`extent`].
+pub(super) fn base_size(screen: [u32; 2]) -> [i32; 2] {
+    let f = |v: u32| (v.max(1).div_ceil(16) * 8) as i32;
+    [f(screen[0]), f(screen[1])]
+}
+
+/// The level `i`'s size in texels.
+pub(super) fn level_size(base: [i32; 2], i: usize) -> [i32; 2] {
+    [(base[0] >> i).max(1), (base[1] >> i).max(1)]
+}
+
+/// The window pixels every level covers (a little past the window's own
+/// right and top edges, never read there).
+pub(super) fn extent(base: [i32; 2]) -> [u32; 2] {
+    [base[0] as u32 * 2, base[1] as u32 * 2]
+}
 
 unsafe fn level(gl: &glow::Context, w: i32, h: i32) -> Option<Level> {
     unsafe {
@@ -243,11 +272,10 @@ unsafe fn free(gl: &glow::Context, l: &Level) {
     }
 }
 
-unsafe fn pyramid(gl: &glow::Context, screen: [u32; 2]) -> Option<Pyramid> {
-    let size = |div: u32| ((screen[0].div_ceil(div)).max(1) as i32, (screen[1].div_ceil(div)).max(1) as i32);
+unsafe fn pyramid(gl: &glow::Context, base: [i32; 2]) -> Option<Pyramid> {
     let mut levels = Vec::with_capacity(LEVELS);
     for i in 0..LEVELS {
-        let (w, h) = size(2 << i);
+        let [w, h] = level_size(base, i);
         match unsafe { level(gl, w, h) } {
             Some(l) => levels.push(l),
             None => {
@@ -258,14 +286,13 @@ unsafe fn pyramid(gl: &glow::Context, screen: [u32; 2]) -> Option<Pyramid> {
             }
         }
     }
-    let (w, h) = size(2);
-    let Some(blurred) = (unsafe { level(gl, w, h) }) else {
+    let Some(blurred) = (unsafe { level(gl, base[0], base[1]) }) else {
         for l in &levels {
             unsafe { free(gl, l) };
         }
         return None;
     };
-    Some(Pyramid { screen, levels, blurred })
+    Some(Pyramid { base, levels, blurred })
 }
 
 /// Everything the glass keeps in one GL context.
@@ -274,7 +301,9 @@ struct Gl {
     up: Prog,
     sea_surface: Prog,
     liquid_surface: Prog,
-    edge: Prog,
+    /// The scroll edge's program: optional, a driver that refuses it still
+    /// gets the glass (the edges are then left out).
+    edge: Option<Prog>,
     /// An empty vertex array for the passes (their vertices come from
     /// `gl_VertexID`), so none of egui's attribute arrays is read.
     vao: Option<glow::VertexArray>,
@@ -284,13 +313,24 @@ struct Gl {
 impl Gl {
     unsafe fn new(gl: &glow::Context) -> Option<Self> {
         unsafe {
-            let down = compile(gl, "down", &shaders::down(), &KAWASE_U)?;
-            let up = compile(gl, "up", &shaders::up(), &KAWASE_U)?;
-            let sea_surface = compile(gl, "sea_surface", &sea_shader::surface(), &SURFACE_U)?;
-            let liquid_surface = compile(gl, "liquid_surface", &liquid_shader::surface(), &SURFACE_U)?;
-            let edge = compile(gl, "edge", &shaders::edge(), &EDGE_U)?;
-            let vao = gl.create_vertex_array().ok();
-            Some(Self { down, up, sea_surface, liquid_surface, edge, vao, pyramid: None })
+            let down = compile(gl, "down", &shaders::down(), &KAWASE_U);
+            let up = compile(gl, "up", &shaders::up(), &KAWASE_U);
+            let sea = compile(gl, "sea_surface", &sea_shader::surface(), &SURFACE_U);
+            let liquid = compile(gl, "liquid_surface", &liquid_shader::surface(), &SURFACE_U);
+            let edge = compile(gl, "edge", &shaders::edge(), &EDGE_U);
+            match (down, up, sea, liquid) {
+                (Some(down), Some(up), Some(sea_surface), Some(liquid_surface)) => {
+                    let vao = gl.create_vertex_array().ok();
+                    Some(Self { down, up, sea_surface, liquid_surface, edge, vao, pyramid: None })
+                }
+                (down, up, sea, liquid) => {
+                    // Nothing made so far stays behind in the context.
+                    for p in [down, up, sea, liquid, edge].into_iter().flatten() {
+                        gl.delete_program(p.program);
+                    }
+                    None
+                }
+            }
         }
     }
 }
@@ -299,7 +339,8 @@ impl Gl {
 /// resize); false when it cannot be made. Always restores `fb` so callers
 /// that return early never leave an offscreen pyramid FBO bound.
 unsafe fn ensure_pyramid(gl: &glow::Context, fb: Option<glow::Framebuffer>, slot: &mut Option<Pyramid>, screen: [u32; 2]) -> bool {
-    if slot.as_ref().is_some_and(|p| p.screen != screen)
+    let base = base_size(screen);
+    if slot.as_ref().is_some_and(|p| p.base != base)
         && let Some(p) = slot.take()
     {
         for l in p.levels.iter().chain(std::iter::once(&p.blurred)) {
@@ -307,7 +348,7 @@ unsafe fn ensure_pyramid(gl: &glow::Context, fb: Option<glow::Framebuffer>, slot
         }
     }
     if slot.is_none() {
-        *slot = unsafe { pyramid(gl, screen) };
+        *slot = unsafe { pyramid(gl, base) };
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, fb);
             gl.bind_texture(glow::TEXTURE_2D, None);
@@ -350,8 +391,27 @@ pub(super) struct Px {
 }
 
 impl Px {
-    fn is_empty(self) -> bool {
+    pub(super) fn is_empty(self) -> bool {
         self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    /// What both regions cover.
+    pub(super) fn intersect(self, o: Self) -> Self {
+        Self { x0: self.x0.max(o.x0), y0: self.y0.max(o.y0), x1: self.x1.min(o.x1), y1: self.y1.min(o.y1) }
+    }
+
+    /// The region of window pixels whose surface at `rect` shows through
+    /// `clip` (points, window space), grown by the `reach_px` the lens and
+    /// the blur read around what shows: a surface clipped to a sliver only
+    /// captures and blurs around that sliver.
+    pub(super) fn capture(rect: Rect, clip: Rect, reach_px: f32, ppp: f32, screen: [u32; 2]) -> Self {
+        let ppp = ppp.max(1e-3);
+        let around = Self::of(rect, reach_px / ppp, ppp, screen);
+        let seen = rect.intersect(clip);
+        if !seen.is_positive() {
+            return Self { x0: 0, y0: 0, x1: 0, y1: 0 };
+        }
+        around.intersect(Self::of(seen, reach_px / ppp, ppp, screen))
     }
 
     /// The region of the window `rect` (points, y down) covers, grown by
@@ -365,8 +425,9 @@ impl Px {
         Self { x0: x0.clamp(0, w), y0: (h - bottom).clamp(0, h), x1: x1.clamp(0, w), y1: (h - top).clamp(0, h) }
     }
 
-    /// The same region in a level of `w` × `h` texels covering a window of
-    /// `screen` pixels, grown by a texel on every side for the taps.
+    /// The same region in a level of `w` × `h` texels covering `screen`
+    /// window pixels (the pyramid's [`extent`]), grown by a texel on every
+    /// side for the taps.
     pub(super) fn scaled(self, screen: [u32; 2], w: i32, h: i32) -> Self {
         let sx = w as f32 / screen[0].max(1) as f32;
         let sy = h as f32 / screen[1].max(1) as f32;
@@ -392,8 +453,9 @@ impl Px {
 
 /// Copies and blurs the window's `region` (of framebuffer `fb`) into the
 /// pyramid. Returns the uv rect of the filled region in the
-/// half-resolution textures; `None` when there is nothing to fill or the
-/// pyramid cannot be made (then `Gl::pyramid` is `None`).
+/// half-resolution textures and the window extent they cover; `None` when
+/// there is nothing to fill or the pyramid cannot be made (then
+/// `Gl::pyramid` is `None`).
 #[allow(clippy::too_many_arguments)]
 unsafe fn blur(
     gl: &glow::Context,
@@ -403,7 +465,7 @@ unsafe fn blur(
     region: Px,
     levels: usize,
     offset: f32,
-) -> Option<[f32; 4]> {
+) -> Option<([f32; 4], [u32; 2])> {
     let levels = levels.clamp(1, LEVELS - 1);
     if !unsafe { ensure_pyramid(gl, fb, &mut state.pyramid, screen) } {
         return None;
@@ -411,7 +473,12 @@ unsafe fn blur(
     let (down, up, vao) = (&state.down, &state.up, state.vao);
     let pyramid = state.pyramid.as_ref()?;
     let l = &pyramid.levels;
-    let regions: Vec<Px> = l.iter().map(|lv| region.scaled(screen, lv.w, lv.h)).collect();
+    let ext = extent(pyramid.base);
+    let mut regions: [Px; LEVELS] = std::array::from_fn(|i| region.scaled(ext, l[i].w, l[i].h));
+    // The first level is copied 2:1 from the window, exactly: texel `x`
+    // gets window pixels `2x` and `2x + 1`. Past the window's last whole
+    // pair there is nothing to copy (the taps clamp to what was).
+    regions[0] = regions[0].intersect(Px { x0: 0, y0: 0, x1: screen[0] as i32 / 2, y1: screen[1] as i32 / 2 });
     if regions[0].is_empty() {
         return None;
     }
@@ -421,16 +488,15 @@ unsafe fn blur(
         if let Some(v) = vao {
             gl.bind_vertex_array(Some(v));
         }
-        // 1. The copy, scaled to half resolution on the way.
+        // 1. The copy, halved on the way (a linear 2:1 blit is a box filter).
         let r0 = regions[0];
-        let to_screen = |v: i32, lv: i32, s: u32| ((v as f32 * s as f32 / lv as f32).round() as i32).clamp(0, s as i32);
         gl.bind_framebuffer(glow::READ_FRAMEBUFFER, fb);
         gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(l[0].fbo));
         gl.blit_framebuffer(
-            to_screen(r0.x0, l[0].w, screen[0]),
-            to_screen(r0.y0, l[0].h, screen[1]),
-            to_screen(r0.x1, l[0].w, screen[0]),
-            to_screen(r0.y1, l[0].h, screen[1]),
+            r0.x0 * 2,
+            r0.y0 * 2,
+            r0.x1 * 2,
+            r0.y1 * 2,
             r0.x0,
             r0.y0,
             r0.x1,
@@ -462,7 +528,7 @@ unsafe fn blur(
         }
         let b = &pyramid.blurred;
         pass(up, &l[1], regions[1], b, regions[0]);
-        Some(r0.uv(l[0].w, l[0].h))
+        Some((r0.uv(l[0].w, l[0].h), ext))
     }
 }
 
@@ -509,12 +575,13 @@ fn pad() -> f32 {
 }
 
 /// The surface's callback.
-pub fn surface(shape: Shape, params: Params, touch: Touch, materialize: f32, opacity: f32) -> egui::Shape {
+pub fn surface(ctx: &Context, shape: Shape, params: Params, touch: Touch, materialize: f32, opacity: f32) -> egui::Shape {
     let outer = shape.rect.expand(pad());
+    let ctx = ctx.clone();
     let callback = egui_glow::CallbackFn::new(move |info, p| {
         let fb = p.intermediate_fbo();
         let ok = with_gl(p.gl(), |gl, state| unsafe { draw_surface(gl, state, fb, &info, outer, shape, &params, touch, materialize, opacity) });
-        settle(ok);
+        settle(&ctx, ok);
     });
     egui::Shape::Callback(egui::PaintCallback { rect: outer, callback: Arc::new(callback) })
 }
@@ -532,6 +599,10 @@ unsafe fn draw_surface(
     materialize: f32,
     opacity: f32,
 ) -> bool {
+    // Invisible: no capture, no blur, nothing drawn.
+    if opacity <= 0.002 || materialize <= 0.0 {
+        return true;
+    }
     let ppp = info.pixels_per_point;
     let screen = info.screen_size_px;
     // The layer's transform (Now Playing scales its layer): where the
@@ -540,12 +611,13 @@ unsafe fn draw_surface(
     let to_window = |p: egui::Pos2| info.viewport.min + (p - outer.min) * s;
     let rect = Rect::from_min_max(to_window(shape.rect.min), to_window(shape.rect.max));
     let k = ppp * s;
-    let region = Px::of(rect, params.reach() * s, ppp, screen);
+    // A surface just outside the clip may still cast its shadow into it.
+    let region = Px::capture(rect, info.clip_rect.expand(pad() * s), params.reach_px(k), ppp, screen);
     if region.is_empty() {
         return true;
     }
-    let blur_offset = params.blur_offset * k.clamp(0.75, 2.5);
-    let Some(clamp) = (unsafe { blur(gl, state, fb, screen, region, usize::from(params.blur_levels), blur_offset) }) else {
+    let blur_offset = params.blur_offset * kernel_scale(k);
+    let Some((clamp, ext)) = (unsafe { blur(gl, state, fb, screen, region, usize::from(params.blur_levels), blur_offset) }) else {
         // Off the window: nothing to draw, nothing wrong.
         return state.pyramid.is_some();
     };
@@ -555,8 +627,7 @@ unsafe fn draw_surface(
     let (cx, cy) = (center.x, screen[1] as f32 - center.y);
     let lim = half.x.min(half.y);
     let r = shape.radii.0.map(|r| (r * k).min(lim));
-    let band = (params.edge_band * k).min(lim * 0.9);
-    let refraction = (params.refraction * k).min(lim * 0.8);
+    let lens = params.lens_px(k, lim);
     let pointer = touch.pointer.map_or([-1.0e6, -1.0e6], |at| {
         let w = to_window(at) * ppp;
         [w.x, screen[1] as f32 - w.y]
@@ -574,14 +645,14 @@ unsafe fn draw_surface(
         bind_backdrop(gl, pyramid);
         gl.uniform_1_i32(prog.u(S_BLUR), 0);
         gl.uniform_1_i32(prog.u(S_SHARP), 1);
-        gl.uniform_2_f32(prog.u(S_SCREEN), screen[0] as f32, screen[1] as f32);
+        gl.uniform_2_f32(prog.u(S_SCREEN), ext[0] as f32, ext[1] as f32);
         gl.uniform_4_f32(prog.u(S_CLAMP), clamp[0], clamp[1], clamp[2], clamp[3]);
         gl.uniform_4_f32(prog.u(S_RECT), cx, cy, half.x, half.y);
         gl.uniform_4_f32(prog.u(S_RADII), r[0], r[1], r[2], r[3]);
         gl.uniform_1_f32(prog.u(S_SMOOTH), shape.smooth);
         let f = params.fill;
         gl.uniform_4_f32(prog.u(S_FILL), f[0], f[1], f[2], f[3]);
-        gl.uniform_4_f32(prog.u(S_OPTICS), band, refraction, params.dispersion * k, params.blur_mix);
+        gl.uniform_4_f32(prog.u(S_OPTICS), lens.band, lens.bend, lens.fringe, params.blur_mix);
         gl.uniform_4_f32(prog.u(S_LIGHT), params.specular, params.counter, params.rim_dark, params.depth);
         gl.uniform_4_f32(prog.u(S_TONE), params.saturation, params.lum.0, params.lum.1, params.dim_bright);
         gl.uniform_4_f32(prog.u(S_POINTER), pointer[0], pointer[1], touch.hover, touch.press);
@@ -611,12 +682,13 @@ pub fn edge_with_cap(
     top_cap_px: f32,
 ) {
     let surface = surface.to_normalized_gamma_f32();
+    let ctx = painter.ctx().clone();
     let callback = egui_glow::CallbackFn::new(move |info, p| {
         let fb = p.intermediate_fbo();
         let ok = with_gl(p.gl(), |gl, state| unsafe {
             draw_edge(gl, state, fb, &info, band, top, surface, amount, opacity, top_cap_px)
         });
-        settle(ok);
+        settle(&ctx, ok);
     });
     painter.add(egui::PaintCallback { rect: band, callback: Arc::new(callback) });
 }
@@ -637,21 +709,27 @@ unsafe fn draw_edge(
     opacity: f32,
     top_cap_px: f32,
 ) -> bool {
+    // No edge program on this driver: the glass goes on without edges.
+    if state.edge.is_none() || opacity <= 0.001 {
+        return true;
+    }
     let ppp = info.pixels_per_point;
     let screen = info.screen_size_px;
     let s = info.viewport.width() / band.width().max(1e-3);
     let k = ppp * s;
     let rect = info.viewport;
-    let region = Px::of(rect, 24.0 * s, ppp, screen);
+    // Two levels of the unit kernel: 4 · 2² · kernel, as a surface's reach.
+    let reach_px = 16.0 * kernel_scale(k) + 8.0 * k;
+    let region = Px::capture(rect, info.clip_rect, reach_px, ppp, screen);
     if region.is_empty() {
         return true;
     }
-    let Some(clamp) = (unsafe { blur(gl, state, fb, screen, region, EDGE_LEVELS, k.clamp(0.75, 2.5)) }) else {
+    let Some((clamp, ext)) = (unsafe { blur(gl, state, fb, screen, region, EDGE_LEVELS, kernel_scale(k)) }) else {
         return state.pyramid.is_some();
     };
     let Some(pyramid) = state.pyramid.as_ref() else { return false };
+    let Some(prog) = state.edge.as_ref() else { return true };
     let h = screen[1] as f32;
-    let prog = &state.edge;
     unsafe {
         back_to_window(gl, fb, info);
         gl.use_program(Some(prog.program));
@@ -661,7 +739,7 @@ unsafe fn draw_edge(
         bind_backdrop(gl, pyramid);
         gl.uniform_1_i32(prog.u(E_BLUR), 0);
         gl.uniform_1_i32(prog.u(E_SHARP), 1);
-        gl.uniform_2_f32(prog.u(E_SCREEN), screen[0] as f32, h);
+        gl.uniform_2_f32(prog.u(E_SCREEN), ext[0] as f32, ext[1] as f32);
         gl.uniform_4_f32(prog.u(E_CLAMP), clamp[0], clamp[1], clamp[2], clamp[3]);
         gl.uniform_4_f32(prog.u(E_BAND), rect.min.x * ppp, h - rect.max.y * ppp, rect.max.x * ppp, h - rect.min.y * ppp);
         gl.uniform_1_f32(prog.u(E_DIR), if top { 1.0 } else { -1.0 });

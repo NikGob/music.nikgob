@@ -26,6 +26,11 @@ use crate::db::Library;
 use crate::error::Result;
 use crate::util::{get_id, now_ms};
 
+/// Whether `node_id` identifies a verified cloud backup target (`cloud:gdrive`, `cloud:rclone`).
+pub fn is_cloud_node(node_id: &str) -> bool {
+    node_id.starts_with("cloud:")
+}
+
 /// A file of a track another device has (its `node_file` row): what a
 /// device keeping that track may pull.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -620,6 +625,21 @@ impl Library {
         })
     }
 
+    /// All file hashes for which `node` currently holds a verified replica row.
+    pub fn node_replica_hashes(&self, node: &str) -> Result<HashSet<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare_cached("SELECT file_hash FROM replica WHERE node_id = ?1 AND verified_at IS NOT NULL")?;
+            let rows = stmt.query_map([node], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<rusqlite::Result<HashSet<_>>>()?)
+        })
+    }
+
+    /// Drops every replica row recorded for `node` (used when disconnecting or
+    /// switching a cloud backup account/remote so stale receipts never count).
+    pub fn clear_node_replicas(&self, node: &str) -> Result<usize> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM replica WHERE node_id = ?1", [node])?))
+    }
+
     /// What device `node` said of the files `asked`: those it holds
     /// (`held`, verified when) noted, its rows of the others dropped.
     /// Whether the devices holding a verified copy of any file changed
@@ -652,15 +672,16 @@ impl Library {
         })
     }
 
-    /// The trusted devices holding a verified copy of `hash` now: owner
-    /// devices of the node table, none of `leaving`. Read right before a
-    /// master goes.
+    /// The trusted holders with a verified copy of `hash` now: owner devices
+    /// of the node table plus active verified cloud targets (`cloud:*`), none
+    /// of `leaving`. Read right before a master goes.
     pub fn verified_holders(&self, hash: &str, leaving: &[String]) -> Result<Vec<String>> {
         let leaving = serde_json::to_string(leaving).unwrap_or_else(|_| "[]".into());
         self.read(|c| {
             let mut stmt = c.prepare_cached(
-                "SELECT r.node_id FROM replica r JOIN node n ON n.id = r.node_id
-                  WHERE r.file_hash = ?1 AND r.verified_at IS NOT NULL AND n.scope = 'owner'
+                "SELECT r.node_id FROM replica r LEFT JOIN node n ON n.id = r.node_id
+                  WHERE r.file_hash = ?1 AND r.verified_at IS NOT NULL
+                    AND (n.scope = 'owner' OR r.node_id LIKE 'cloud:%')
                     AND r.node_id NOT IN (SELECT value FROM json_each(?2))
                   ORDER BY r.node_id",
             )?;
@@ -722,8 +743,9 @@ impl Library {
             let mut holders: HashMap<String, Vec<String>> = HashMap::new();
             {
                 let mut stmt = c.prepare(
-                    "SELECT r.file_hash, r.node_id FROM replica r JOIN node n ON n.id = r.node_id
-                      WHERE r.verified_at IS NOT NULL AND n.scope = 'owner'
+                    "SELECT r.file_hash, r.node_id FROM replica r LEFT JOIN node n ON n.id = r.node_id
+                      WHERE r.verified_at IS NOT NULL
+                        AND (n.scope = 'owner' OR r.node_id LIKE 'cloud:%')
                         AND r.node_id NOT IN (SELECT value FROM json_each(?1))
                         AND EXISTS (SELECT 1 FROM master m WHERE m.file_hash = r.file_hash AND lower(m.codec) = 'flac')
                       ORDER BY r.file_hash, r.node_id",
@@ -1142,5 +1164,40 @@ mod tests {
         // Normal mode still wants FLAC for both t0 and t1.
         let plan_full = plan_tracks_for(&Keep::All, vec![flac0, opus0, flac1], &held, &HashMap::new(), false);
         assert_eq!(plan_full.len(), 2);
+    }
+
+    #[test]
+    fn mixed_owner_device_and_verified_cloud_copies_count_safely() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = track(&lib, "A", 1);
+        master(&lib, a.id, "h_mix", "flac", Some("/m/a.flac"));
+        lib.put_nodes(&[crate::NodeRow {
+            id: "pi".into(),
+            name: "Raspberry Pi".into(),
+            kind: "pi".into(),
+            scope: "owner".into(),
+            profile: "full".into(),
+            ..crate::NodeRow::default()
+        }])
+        .unwrap();
+        lib.note_replica("h_mix", "pi", Some(100)).unwrap();
+        lib.note_replica("h_mix", "cloud:gdrive", Some(200)).unwrap();
+        // Unverified cloud row (verified_at NULL) must never count.
+        lib.write(|tx| {
+            tx.execute("INSERT INTO replica(file_hash, node_id, verified_at) VALUES ('h_mix', 'cloud:rclone', NULL)", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(lib.verified_holders("h_mix", &[]).unwrap(), ["cloud:gdrive", "pi"]);
+        assert_eq!(lib.masters_to_let_go(2, &[]).unwrap().len(), 1);
+        // When cloud:gdrive is inactive (in leaving), only pi counts.
+        assert!(lib.masters_to_let_go(2, &["cloud:gdrive".into()]).unwrap().is_empty());
+        assert_eq!(lib.verified_holders("h_mix", &["cloud:gdrive".into()]).unwrap(), ["pi"]);
+        // Clearing cloud replicas drops only cloud:gdrive, preserving pi.
+        assert_eq!(lib.node_replica_hashes("cloud:gdrive").unwrap().len(), 1);
+        assert_eq!(lib.clear_node_replicas("cloud:gdrive").unwrap(), 1);
+        assert!(lib.node_replica_hashes("cloud:gdrive").unwrap().is_empty());
+        assert_eq!(lib.verified_holders("h_mix", &[]).unwrap(), ["pi"]);
     }
 }

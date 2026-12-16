@@ -9,7 +9,7 @@
 Автор — **[NikGob](https://github.com/NikGob)**
 
 [![English](https://img.shields.io/badge/README-English-2b6cb0?style=for-the-badge)](README.md)
-[![Version](https://img.shields.io/badge/version-0.1.7-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.1.8-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,7 +21,7 @@
 ---
 
 > [!WARNING]
-> **Ранняя версия (`v0.1.7`) — продукт сырой и требует обкатки**
+> **Ранняя версия (`v0.1.8`) — продукт сырой и требует обкатки**
 >
 > Это плеер, который делался для себя и теперь открыт для тестирования. Сейчас в нём много мест, требующих тестирования и доводки:
 > - **Spotify и SoundCloud** работают, но **очень мало тестировались вживую** на разных типах подписок, региональных ограничениях, лимитах запросов и переключении между устройствами.
@@ -83,12 +83,13 @@
 ## Установка и сборка
 
 ### Готовые сборки
-Скачать актуальную версию `v0.1.7` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.1.7.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
-- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.1.7-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
-- **Linux (`x86_64`)**: архив `music.nikgob-0.1.5-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.1.5-1-x86_64.pkg.tar.zst` (в `v0.1.5`).
-- **NixOS (`x86_64`)**: `music.nikgob-0.1.5-nixos-x86_64.tar.gz` (в `v0.1.5`, либо сборка напрямую из `flake.nix`).
-- **Linux `aarch64` (Raspberry Pi 4/5 / сервер)**: `nikgobd-0.1.5-linux-aarch64.tar.gz` — консольный демон плеера без окна с юнитом `systemd --user` (в `v0.1.5`).
+Скачать актуальную версию `v0.1.8` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.1.8.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.1.8-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
+- **Linux (`x86_64`)**: архив `music.nikgob-0.1.8-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.1.8-1-x86_64.pkg.tar.zst`.
+- **NixOS (`x86_64`)**: `music.nikgob-0.1.8-nixos-x86_64.tar.gz` (либо сборка напрямую из `flake.nix`).
+- **Linux `aarch64` (Raspberry Pi 4/5 / сервер)**: `nikgobd-0.1.8-linux-aarch64.tar.gz` — консольный демон плеера без окна с юнитом `systemd --user`.
+- **LG webOS TV**: `music.nikgob-0.1.8-webos.ipk` — лёгкий клиент для домашней сети.
 
 ### Сборка из исходников
 
@@ -107,10 +108,10 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Скрипты упаковки релизов:**
 ```powershell
-# Чистый релизный .exe -> releases\music.nikgob-0.1.7.exe
+# Чистый релизный .exe -> releases\music.nikgob-0.1.8.exe
 .\scripts\release.ps1
 
-# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.1.7-dev.exe
+# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.1.8-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash
@@ -166,8 +167,7 @@ cargo run --features dev -p nikgob -- --demo-profile
   - Вынос оставшихся синхронных операций (запись истории, холодный старт альбомов) полностью из цикла рантайма и буферизация длинных потоков на диск.
   - Полевые замеры расхода оперативной памяти на больших коллекциях (50 000+ треков) и оптимизация пиков фонового анализа.
 - **Загрузки, торренты и метаданные (`crates/torrent`, `crates/soulseek`, `crates/metadata`, `crates/import`)**
-  - Автоматический перезапуск сессии `librqbit` при падении диспетчера uTP (`error accepting uTP: dispatcher dead`).
-  - Сохранение пауз отказавших источников текстов между перезапусками и поддержка переноса папки именованных FLAC-мастеров.
+  - Сохранение пауз отказавших источников текстов между перезапусками и поддержка ключа API для BetterLyrics.
   - Полевые тесты собственного клиента `nikgob-soulseek` в живой сети Soulseek и зеркал источников.
 - **Рекомендации и «Моя волна» (`crates/recs`, `crates/runtime/src/recs`)**
   - Прокачка «Моей волны» и «Миксов дня»: добор новинок при пустом фильтре, свежие релизы в волне, сглаживание ротации исполнителей и частичное ежедневное обновление миксов с большей долей новой музыки.

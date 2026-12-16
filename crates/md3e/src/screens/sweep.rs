@@ -278,6 +278,8 @@ fn spec(id: SettingId) -> Spec {
         S::LyricsLead => Spec::Slider(|p| &mut p.lyrics_lead, -0.5, 0.5, 0.05),
         S::LyricsCascade => Spec::Switch(|p| &mut p.lyrics_cascade),
         S::LyricsGlow => Spec::Switch(|p| &mut p.lyrics_glow),
+        S::LyricsGapWavesAuto => Spec::Switch(|p| &mut p.lyrics_gap_waves_auto),
+        S::LyricsGapWaves => Spec::Slider(|p| &mut p.lyrics_gap_waves, 3.0, 16.0, 1.0),
         S::LyricsGapHeight => Spec::Slider(|p| &mut p.lyrics_gap_height, 0.5, 2.0, 0.05),
         S::LyricsGapSize => Spec::Slider(|p| &mut p.lyrics_gap_size, 0.8, 1.5, 0.05),
         S::LyricsCountdown => Spec::Switch(|p| &mut p.lyrics_countdown),
@@ -289,6 +291,10 @@ fn spec(id: SettingId) -> Spec {
         S::PaneLyrics => Spec::Switch(|p| &mut p.pane_lyrics),
         S::PaneInfo => Spec::Switch(|p| &mut p.pane_info),
         S::ReducedMotion => Spec::Switch(|p| &mut p.reduced_motion),
+        S::SmoothScroll => Spec::Switch(|p| &mut p.smooth_scroll),
+        S::ScrollSmoothness => Spec::Slider(|p| &mut p.scroll_smoothness, 0.0, 1.0, 0.05),
+        S::ScrollSpeed => Spec::Slider(|p| &mut p.scroll_speed, 0.5, 2.0, 0.05),
+        S::ScrollFlick => Spec::Switch(|p| &mut p.scroll_flick),
         S::ReduceTransparency => Spec::Switch(|p| &mut p.reduce_transparency),
         S::Tooltips => Spec::Switch(|p| &mut p.tooltips),
         S::FpsLimit => Spec::Count(|p| &mut p.fps_limit, 30.0, 144.0, 1.0),
@@ -400,6 +406,16 @@ fn spec(id: SettingId) -> Spec {
         S::MeshEnabled => Spec::Fixed(Kind::Switch, "kept in settings.toml; the sweep never starts the mesh"),
         S::MeshDevices => Spec::Fixed(List, "devices are paired by hand only"),
         S::MeshNearby => Spec::Fixed(List, "shown only while an unpaired device is on the network"),
+        S::LowBandwidth => Spec::Switch(|p| &mut p.low_bandwidth),
+        S::NetBgRecs => Spec::Switch(|p| &mut p.net_bg_recs),
+        S::NetBgEnrichment => Spec::Switch(|p| &mut p.net_bg_enrichment),
+        S::NetBgUpgrades => Spec::Switch(|p| &mut p.net_bg_upgrades),
+        S::NetBgPreviews => Spec::Switch(|p| &mut p.net_bg_previews),
+        S::AppUpdates => Spec::Fixed(Kind::Action, "checks GitHub Releases; never triggered by the sweep"),
+        S::CloudBackupEnabled => Spec::Fixed(Kind::Switch, "kept in settings.toml; the sweep never starts cloud uploads"),
+        S::CloudBackupProvider => Spec::Fixed(Segments, "kept in settings.toml; the sweep never switches cloud backend"),
+        S::CloudBackupAccount => Spec::Fixed(Kind::Action, "kept in settings.toml; browser OAuth and rclone stay manual"),
+        S::CloudBackupLimit => Spec::Fixed(Field, "kept in settings.toml; typed in, never set by the sweep"),
     }
 }
 
@@ -624,10 +640,16 @@ pub fn enable(id: SettingId, p: &mut Prefs) {
         S::WaveJump | S::JumpSpeed => p.lyrics_style = 2,
         S::LyricsLift => p.lyrics_style = 0,
         S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade => p.lyrics_soft_edges = true,
-        S::LyricsGapHeight => {
+        S::LyricsGapWavesAuto | S::LyricsGapHeight => {
             if !matches!(p.lyrics_gap_style, 1 | 3) {
                 p.lyrics_gap_style = 1;
             }
+        }
+        S::LyricsGapWaves => {
+            if !matches!(p.lyrics_gap_style, 1 | 3) {
+                p.lyrics_gap_style = 1;
+            }
+            p.lyrics_gap_waves_auto = false;
         }
         S::AutostartHidden => p.autostart = true,
         S::TapWait => {
@@ -677,7 +699,7 @@ pub fn screens(id: SettingId) -> Vec<Screen> {
         S::Preset(Area::Lyrics) | S::LyricsStyle | S::LyricsUnit | S::WaveFallback | S::WaveJump | S::JumpSpeed | S::LyricsLift
         | S::LightSpeed | S::LyricsSmooth | S::LyricsDim | S::LyricsScale | S::LyricsLead | S::LyricsGlow | S::LyricsCascade | S::LyricsSoftEdges
         | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade => vec![NpLyrics],
-        S::LyricsGap | S::LyricsGapHeight | S::LyricsGapSize => vec![NpLyricsGap],
+        S::LyricsGap | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize => vec![NpLyricsGap],
         S::LyricsCountdown => vec![NpLyricsCountdown],
         S::RailCompact => vec![Home, Library],
         S::UiScale => vec![Home, Np],
@@ -725,6 +747,8 @@ pub fn animated(id: SettingId) -> bool {
             | S::LyricsSmooth
             | S::LyricsCascade
             | S::LyricsGap
+            | S::LyricsGapWavesAuto
+            | S::LyricsGapWaves
             | S::LyricsGapHeight
             | S::LyricsCountdown
             | S::ReducedMotion
@@ -879,7 +903,7 @@ mod tests {
             | S::RadioSource | S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth
             | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade
             | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftDepth | S::LyricsSoftStrength | S::LyricsSoftFade | S::LyricsGap
-            | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn
+            | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn
             | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsWordsPlaying | S::LyricsLinesAuto | S::LyricsStreams
             | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsModels | S::Language | S::Theme | S::Scheme | S::Contrast
             | S::DesignStyle | S::GlassVariant | S::ReduceTransparency | S::CoverShape
@@ -889,6 +913,7 @@ mod tests {
             | S::NpVolumeHold | S::CoverClickPause | S::DblClickShape | S::TapWait | S::NpMotion | S::MixesProfiles
             | S::MixesEverything | S::MixesMoods | S::MixesOnRepeat | S::BackgroundCards | S::ProfileNames
             | S::HiddenMixes | S::AlbumDate | S::LikedAlbumsPlace | S::RailCompact | S::ReducedMotion | S::Tooltips
+            | S::SmoothScroll | S::ScrollSmoothness | S::ScrollSpeed | S::ScrollFlick
             | S::PaneLyrics | S::PaneInfo | S::TrackMenu | S::SpotifyEnabled | S::Spotify | S::SpotifyPersonal | S::SpotifyPlayback
             | S::SpotifySoloist | S::ImportSpotify | S::YouTubeEnabled | S::YouTube | S::YouTubeCookies | S::ImportYouTube
             | S::SoundCloudEnabled | S::SoundCloud | S::SoundCloudToken | S::ImportSoundCloud | S::DeezerEnabled | S::PushLikes
@@ -903,7 +928,10 @@ mod tests {
             | S::ProtocolNikgob | S::ProtocolSpotify | S::BackgroundCountsLess | S::ProfilesSplit | S::GraphServices
             | S::GraphOpenData | S::GraphPersonal | S::LibraryAsTaste | S::DislikeInRecs | S::DemoProfile | S::FirstRun | S::CoverSpinSpeed
             | S::CoverPulseStrength | S::HomeSections | S::Preset(_) | S::ApiEnabled | S::ApiAccess | S::ApiPort
-            | S::ApiTokens | S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters | S::LyricsKeepMisfits => pos(id),
+            | S::ApiTokens | S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters
+            | S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews | S::AppUpdates
+            | S::CloudBackupEnabled | S::CloudBackupProvider | S::CloudBackupAccount | S::CloudBackupLimit
+            | S::LyricsKeepMisfits => pos(id),
         }
     }
 
@@ -1001,6 +1029,23 @@ mod tests {
                 assert!(ALL.contains(&r.id), "{:?}", r.id);
                 assert!(!r.label.is_empty() && !r.group.is_empty(), "{:?}", r.id);
             }
+        }
+    }
+
+    /// «Вид текста» offers every look by its name, «Фокус» and «Волна»
+    /// too, and each one set reads back as itself.
+    #[test]
+    fn every_lyrics_look_is_swept() {
+        let id = SettingId::Preset(Area::Lyrics);
+        let base = Prefs::first_start();
+        let vals = values(id, &base);
+        assert_eq!(vals.len(), Area::Lyrics.names().len());
+        assert!(vals.len() >= 6, "{vals:?}");
+        for (i, v) in vals.iter().enumerate() {
+            assert_eq!(v.label, Area::Lyrics.names()[i]);
+            let mut p = base.clone();
+            assert!(apply(id, i, &mut p), "{i}");
+            assert_eq!(shown(id, &p), Some(i), "{i}");
         }
     }
 }

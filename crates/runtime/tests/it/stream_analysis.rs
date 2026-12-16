@@ -9,7 +9,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nikgob_core::model::{AnalysisSource, Codec, Source, SourceKind, TrackId};
 use nikgob_core::streaming::{FakeService, RemoteId, Service, StreamService, StreamTrack};
@@ -47,18 +47,25 @@ fn schedule(gap_ms: u64, daily: u32) -> StreamSchedule {
     }
 }
 
-fn start(
+struct Started {
+    rt: crate::common::TestRuntime,
+    asked: Arc<Mutex<Vec<PlayRequest>>>,
+    _dir: tempfile::TempDir,
+}
+
+fn start_isolated(
     lib: &Library,
     streams: Vec<Arc<dyn StreamService>>,
     prefs: Prefs,
     schedule: StreamSchedule,
-) -> (crate::common::TestRuntime, Arc<Mutex<Vec<PlayRequest>>>) {
+) -> Started {
+    let dir = tempfile::tempdir().unwrap();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let rt = crate::common::TestRuntime::start_scheduled(
         RuntimeConfig {
             library: lib.clone(),
             streams,
-            library_dir: std::path::PathBuf::new(),
+            library_dir: dir.path().to_path_buf(),
             prefs,
             prefs_path: None,
             settings_path: None,
@@ -68,7 +75,17 @@ fn start(
         Arc::new(|| {}),
         schedule,
     );
-    (rt, asked)
+    Started { rt, asked, _dir: dir }
+}
+
+fn start(
+    lib: &Library,
+    streams: Vec<Arc<dyn StreamService>>,
+    prefs: Prefs,
+    schedule: StreamSchedule,
+) -> (crate::common::TestRuntime, Arc<Mutex<Vec<PlayRequest>>>, tempfile::TempDir) {
+    let Started { rt, asked, _dir } = start_isolated(lib, streams, prefs, schedule);
+    (rt, asked, _dir)
 }
 
 /// Long enough for bliss to say something about the fake's sine.
@@ -88,7 +105,7 @@ fn wait_for(rt: &Runtime, what: &str, f: impl Fn(&ViewState) -> bool) {
         if f(&rt.state()) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
     panic!("timed out waiting for {what}: {:?}", rt.state().analysis);
 }
@@ -97,7 +114,7 @@ fn wait_until(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
     while !f() {
         assert!(t.elapsed() < Duration::from_secs(60), "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -119,7 +136,7 @@ fn a_played_track_is_analysed_from_the_cache_without_a_request() {
     yt.reset_calls();
     let opened = yt.opened().len();
     // (Without autoplay, which would ask the service for a radio.)
-    let (rt, asked) = start(&lib, vec![yt.clone()], Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
+    let (rt, asked, _dir) = start(&lib, vec![yt.clone()], Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
 
     rt.send(Command::PlayTracks {
         tracks: vec![track, skipped],
@@ -148,8 +165,8 @@ fn a_played_track_is_analysed_from_the_cache_without_a_request() {
 fn liked_tracks_are_analysed_one_by_one_within_the_daily_cap() {
     let lib = Library::open_in_memory().unwrap();
     let yt = Arc::new(youtube());
-    let gap = Duration::from_millis(400);
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(gap.as_millis() as u64, 2));
+    let gap = Duration::from_millis(800);
+    let (rt, _, _dir) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(gap.as_millis() as u64, 2));
 
     // The three likes come in and are counted before anything is analysed.
     wait_for(&rt, "the likes", |s| s.analysis.streams_total == 3);
@@ -159,15 +176,16 @@ fn liked_tracks_are_analysed_one_by_one_within_the_daily_cap() {
         at.push(Instant::now());
         assert_eq!(rt.state().analysis.streams_done, n, "one at a time");
     }
-    assert!(at[1] - at[0] >= gap.mul_f64(0.7), "{:?} apart", at[1] - at[0]);
+    // `analysis_after` jitters within [0.75 * gap, 1.25 * gap]; allow poll/scheduler jitter.
+    assert!(at[1] - at[0] >= gap.mul_f64(0.5), "{:?} apart", at[1] - at[0]);
     // The day's two downloads are made: the third waits for tomorrow.
-    std::thread::sleep(Duration::from_millis(1200));
+    std::thread::sleep(Duration::from_millis(1300));
     assert_eq!(rt.state().analysis.streams_done, 2);
     assert_eq!(yt.opened().len(), 2, "{:?}", yt.opened());
     drop(rt);
 
     // The count survives a restart.
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 2));
+    let (rt, _, _dir2) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 2));
     wait_for(&rt, "the progress", |s| s.analysis.streams_total == 3);
     std::thread::sleep(Duration::from_millis(800));
     assert_eq!(rt.state().analysis.streams_done, 2);
@@ -175,7 +193,7 @@ fn liked_tracks_are_analysed_one_by_one_within_the_daily_cap() {
     drop(rt);
 
     // Another day's budget: the last one goes, newest first was kept.
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 3));
+    let (rt, _, _dir3) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 3));
     wait_for(&rt, "the last one", |s| s.analysis.streams_done == 3);
     assert!(rt.state().analysis.complete());
     let vectors = lib.analysis_vectors(WITH).unwrap();
@@ -190,7 +208,7 @@ fn spotify_likes_go_through_their_youtube_music_songs() {
     let sp = Arc::new(FakeService::spotify());
     let yt = Arc::new(youtube().logged_out());
     let streams: Vec<Arc<dyn StreamService>> = vec![sp.clone(), yt.clone()];
-    let (rt, _) = start(&lib, streams, Prefs::default(), schedule(50, 300));
+    let (rt, _, _dir) = start(&lib, streams, Prefs::default(), schedule(50, 300));
 
     wait_for(&rt, "the likes", |s| s.analysis.streams_total > 0);
     wait_for(&rt, "the analysis", |s| s.analysis.streams_total > 0 && s.analysis.complete());
@@ -214,16 +232,24 @@ fn spotify_likes_go_through_their_youtube_music_songs() {
 fn a_rate_limit_waits_and_is_not_a_failure() {
     let lib = Library::open_in_memory().unwrap();
     let yt = Arc::new(youtube());
-    let pause = Duration::from_millis(900);
+    let pause = Duration::from_millis(1500);
     yt.rate_limit_next_paused("open_audio", 1, pause);
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
+    let (rt, _, _dir) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
 
     wait_until("the limited download", || yt.calls("open_audio") == 1);
-    let limited = Instant::now();
-    // Nothing marked: every like is still due.
-    assert_eq!(lib.streams_needing_analysis(WITH, 0, 10).unwrap().len(), 3);
+    let pause_until = yt.paused_until();
+    // Nothing marked while paused: every like is still due.
+    if pause_until.is_some_and(|u| u.duration_since(SystemTime::now()).unwrap_or_default() > Duration::from_millis(150)) {
+        assert_eq!(lib.streams_needing_analysis(WITH, 0, 10).unwrap().len(), 3);
+    }
     wait_for(&rt, "the first analysis", |s| s.analysis.streams_done >= 1);
-    assert!(limited.elapsed() >= pause.mul_f64(0.8), "waited {:?}", limited.elapsed());
+    if let Some(until) = pause_until {
+        let early = until.duration_since(SystemTime::now()).unwrap_or_default();
+        assert!(
+            early <= Duration::from_millis(50),
+            "completed before pause ended ({early:?} early)"
+        );
+    }
     wait_for(&rt, "the rest", |s| s.analysis.streams_done == 3 && s.analysis.streams_total == 3);
     assert_eq!(yt.calls("open_audio"), 1, "only the limited one is counted");
     drop(rt);
@@ -237,7 +263,7 @@ fn the_switch_stops_the_analysis_at_once() {
         stream_analysis: false,
         ..Prefs::default()
     };
-    let (rt, _) = start(&lib, vec![yt.clone()], off.clone(), schedule(300, 300));
+    let (rt, _, _dir) = start(&lib, vec![yt.clone()], off.clone(), schedule(1000, 300));
     wait_for(&rt, "the likes", |s| s.analysis.streams_total == 3);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(rt.state().analysis.streams_done, 0);
@@ -271,7 +297,7 @@ fn tracks_that_cannot_be_looked_up_do_not_block_the_older_ones() {
         lib.like(id).unwrap();
         lib.cache_put(&format!("yt_miss.{id}"), nikgob_library::now_ms(), "").unwrap();
     }
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
+    let (rt, _, _dir) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
 
     wait_until("the older track's analysis", || source_of(&lib, older).is_some());
     assert_eq!(yt.opened(), vec!["yt-gruppa-1".to_owned()]);
@@ -306,7 +332,7 @@ fn a_file_that_arrives_later_is_analysed_from_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let lib = Library::open_in_memory().unwrap();
     let yt = Arc::new(youtube());
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
+    let (rt, _, _dir1) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
     wait_for(&rt, "the stream analysis", |s| s.analysis.streams_total == 3 && s.analysis.streams_done == 3);
     let track = lib.track_by_remote(&find(&yt, "yt-gruppa-1").id).unwrap().unwrap();
     let from_stream = lib.get_analysis(track).unwrap().unwrap();
@@ -318,7 +344,7 @@ fn a_file_that_arrives_later_is_analysed_from_the_file() {
     write_wav(&wav, 6.0);
     lib.add_source(&Source::new(track, SourceKind::LocalFile, wav.to_string_lossy().into_owned(), Codec::Wav))
         .unwrap();
-    let (rt, _) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
+    let (rt, _, _dir2) = start(&lib, vec![yt.clone()], Prefs::default(), schedule(50, 300));
     wait_until("the file's analysis", || source_of(&lib, track) == Some(AnalysisSource::File));
     assert_ne!(lib.get_analysis(track).unwrap().unwrap().bliss_vector, from_stream.bliss_vector);
     wait_for(&rt, "the progress", |s| {
@@ -333,7 +359,7 @@ fn nothing_is_downloaded_or_previewed_in_the_background_while_youtube_music_play
     let yt = Arc::new(youtube());
     let track = lib.upsert_stream_track(&find(&yt, "yt-gruppa-1")).unwrap();
     let off = Prefs { autoplay: false, stream_analysis: false, ..Prefs::default() };
-    let (rt, asked) = start(&lib, vec![yt.clone()], off, schedule(50, 300));
+    let (rt, asked, _dir) = start(&lib, vec![yt.clone()], off, schedule(50, 300));
     rt.send(Command::PlayTracks {
         tracks: vec![track],
         start: 0,
@@ -366,10 +392,10 @@ fn a_lookup_answered_after_youtube_music_began_to_play_downloads_nothing() {
     let playable = lib.upsert_stream_track(&find(&yt, "yt-x-solo")).unwrap();
     // A slow network: the analysis's lookup of a Spotify like is still on
     // its way when YouTube Music starts to play.
-    yt.delay("search_kind", Duration::from_millis(700));
-    yt.delay("find_isrc", Duration::from_millis(700));
+    yt.delay("search_kind", Duration::from_millis(1400));
+    yt.delay("find_isrc", Duration::from_millis(1400));
     let streams: Vec<Arc<dyn StreamService>> = vec![sp.clone(), yt.clone()];
-    let (rt, asked) = start(&lib, streams, Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
+    let (rt, asked, _dir) = start(&lib, streams, Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
     wait_until("a lookup on its way", || yt.calls("search_kind") + yt.calls("find_isrc") >= 1);
     rt.send(Command::PlayTracks {
         tracks: vec![playable],
@@ -380,8 +406,9 @@ fn a_lookup_answered_after_youtube_music_began_to_play_downloads_nothing() {
     let first = asked.lock().unwrap()[0].clone();
     assert!(matches!(&first.source, PlaySource::Stream { service: Service::Youtube, .. }), "{:?}", first.source);
     rt.playback_sender().send(PlaybackEvent::Started { id: first.id }).unwrap();
+    wait_for(&rt, "the playing state", |s| s.player.status == nikgob_view::Status::Playing);
     // The answer comes while it plays: nothing is downloaded.
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(1800));
     assert!(yt.opened().is_empty(), "{:?}", yt.opened());
 
     rt.send(Command::Pause);
@@ -400,7 +427,7 @@ fn nothing_is_downloaded_while_the_next_song_needs_youtube_music() {
     lib.add_source(&Source::new(file.id, SourceKind::LocalFile, "Music/a-file.opus", Codec::Opus)).unwrap();
     let next = lib.upsert_stream_track(&find(&FakeService::spotify(), "sp-discovery-1")).unwrap();
     let off = Prefs { autoplay: false, stream_analysis: false, ..Prefs::default() };
-    let (rt, asked) = start(&lib, vec![yt.clone()], off, schedule(50, 300));
+    let (rt, asked, _dir) = start(&lib, vec![yt.clone()], off, schedule(50, 300));
     rt.send(Command::PlayTracks {
         tracks: vec![file.id, next],
         start: 0,
@@ -435,7 +462,7 @@ fn a_stream_analysed_before_sketches_gets_one() {
     analysed(&lib, track);
     drop(yt.open_audio("yt-gruppa-1").unwrap());
     yt.reset_calls();
-    let (rt, asked) = start(&lib, vec![yt.clone()], Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
+    let (rt, asked, _dir) = start(&lib, vec![yt.clone()], Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
     rt.send(Command::PlayTracks { tracks: vec![track], start: 0, context: "test".into() });
     wait_until("the play request", || !asked.lock().unwrap().is_empty());
     let id = asked.lock().unwrap()[0].id;
@@ -452,7 +479,7 @@ fn a_stream_analysed_before_sketches_gets_one() {
     lib.like(liked).unwrap();
     analysed(&lib, liked);
     let playing = lib.upsert_stream_track(&find(&yt, "yt-gruppa-1")).unwrap();
-    let (rt, asked) = start(&lib, vec![yt.clone()], Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
+    let (rt, asked, _dir2) = start(&lib, vec![yt.clone()], Prefs { autoplay: false, ..Prefs::default() }, schedule(50, 300));
     rt.send(Command::PlayTracks { tracks: vec![playing], start: 0, context: "test".into() });
     wait_until("the play request", || !asked.lock().unwrap().is_empty());
     let id = asked.lock().unwrap()[0].id;

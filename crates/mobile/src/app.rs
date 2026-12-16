@@ -28,6 +28,8 @@ pub trait PlatformHooks {
     fn on_copy_text(&mut self, ctx: &egui::Context, text: &str) {
         ctx.copy_text(text.to_owned());
     }
+    /// Installs a verified downloaded update package or opens its fallback release URL.
+    fn on_install_update(&mut self, _req: &nikgob_view::InstallUpdateRequest) {}
 }
 
 /// Default no-op hooks for hosts that need no custom OS integration.
@@ -43,6 +45,7 @@ pub struct MobileApp<H: PlatformHooks = NoopHooks> {
     hooks: H,
     commands: Vec<Command>,
     copied_id: u64,
+    install_update_id: u64,
     last_keyboard: Option<bool>,
     last_light_bar: Option<bool>,
     last_keep_screen: Option<bool>,
@@ -60,6 +63,7 @@ impl<H: PlatformHooks> MobileApp<H> {
             hooks,
             commands: Vec::new(),
             copied_id: 0,
+            install_update_id: 0,
             last_keyboard: None,
             last_light_bar: None,
             last_keep_screen: None,
@@ -163,7 +167,7 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
             desktop_mouse: false,
         };
 
-        let (frame_out, clip_text) = {
+        let (frame_out, clip_text, install_req) = {
             let state = self.host.runtime.state();
             if !ev.foreground {
                 self.ui.cancel_gestures(&ctx, &state);
@@ -174,7 +178,12 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
                 .as_ref()
                 .filter(|c| c.id != self.copied_id)
                 .map(|c| (c.id, c.text.clone()));
-            (out, clip)
+            let install = state
+                .install_update
+                .as_ref()
+                .filter(|r| r.id != self.install_update_id)
+                .cloned();
+            (out, clip, install)
         };
 
         self.clear = nikgob_md3e::Theme::get(&ctx)
@@ -188,6 +197,10 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
         if let Some((id, text)) = clip_text {
             self.copied_id = id;
             self.hooks.on_copy_text(&ctx, &text);
+        }
+        if let Some(req) = install_req {
+            self.install_update_id = req.id;
+            self.hooks.on_install_update(&req);
         }
         self.sync_hooks(frame_out);
     }

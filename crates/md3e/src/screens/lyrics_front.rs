@@ -24,9 +24,9 @@ pub(super) const BRIDGE: f32 = 0.3;
 const LATE: f32 = 0.14;
 /// A place inside a piece (the end of a letter) has no time of its own, only
 /// a guess by the letters' weights: at full «Плавность» it may be passed
-/// this share of the piece's length (of its first second) sooner or later
-/// than the guess, never outside the piece's own times.
-const GUESS: f32 = 0.3;
+/// this share of the piece's length (up to 0.7 s) sooner or later than the
+/// guess, never outside the piece's own times.
+const GUESS: f32 = 0.20;
 /// The seconds the front's way is averaged over, at no «Плавность» and at
 /// full: a few frames, so its speed never steps, to a calm glide. Not
 /// longer: the front is this much late at most, and a run's first letter
@@ -141,10 +141,13 @@ pub(super) fn runs(pieces: &[Piece], marks: &[(f32, f32)], edge: f32, ease: Ease
             if i > first && (p.from > pieces[i - 1].to + 0.25 || p.start > pieces[i - 1].end + 1e-3) {
                 gates.push(Gate { x: f64::from(p.from), a: start, b: start + late });
             }
-            let guess = f64::from(ease.guess) * (end - start).min(1.0);
+            let guess = f64::from(ease.guess) * (end - start).min(0.7);
             for &(x, t) in marks.get(p.marks.clone()).unwrap_or(&[]) {
                 let t = f64::from(t).clamp(start, end);
-                gates.push(Gate { x: f64::from(x), a: (t - guess).max(start), b: t + guess + late });
+                // Keep every internal gate monotonic with piece start/end
+                // bounds without double-stacking `late` on top of `guess`.
+                let b = (t + guess).max(start + late).min(end + late);
+                gates.push(Gate { x: f64::from(x), a: (t - guess).max(start), b });
             }
             gates.push(Gate { x: f64::from(p.to), a: end, b: end + late });
         }

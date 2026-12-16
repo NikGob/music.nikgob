@@ -84,7 +84,7 @@ impl Worker {
             self.toast_err(msg, None);
             return;
         };
-        if !matches!(self.streaming.web_state.get(&service), Some(super::web_login::WebState::Running(_))) {
+        if !matches!(self.streaming.web_state.get(&service), Some(super::web_login::WebState::Running { .. })) {
             self.streaming.web_state.remove(&service);
         }
         // YouTube Music: the app's Google sign-in window, then its cookies.

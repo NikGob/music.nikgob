@@ -1,0 +1,335 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build & publish (e.g. v0.1.8)'
+        required: true
+        type: string
+      draft:
+        description: 'Create release as draft'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  resolve-meta:
+    name: Resolve version & tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      draft: ${{ steps.meta.outputs.draft }}
+      ref: ${{ steps.meta.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ -z "${INPUT_TAG:-}" ]; then
+              echo "::error::workflow_dispatch requires an existing release tag input (e.g. v0.1.8)"
+              exit 1
+            fi
+            tag="$INPUT_TAG"
+            if ! target_sha="$(git rev-parse --verify "refs/tags/$tag^{commit}" 2>/dev/null)"; then
+              echo "::error::Git tag '$tag' does not exist; create and push the signed release tag first"
+              exit 1
+            fi
+            draft="${INPUT_DRAFT}"
+          else
+            tag="${GITHUB_REF_NAME}"
+            target_sha="${GITHUB_SHA}"
+            draft="false"
+          fi
+          version="$(git show "$target_sha:Cargo.toml" | sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}')"
+          if [ -z "$version" ]; then
+            echo "::error::Could not parse workspace version from Cargo.toml at $target_sha"
+            exit 1
+          fi
+          expected_tag="v$version"
+          if [ "$tag" != "$expected_tag" ]; then
+            echo "::error::Git tag ($tag) does not match Cargo.toml version ($expected_tag) at $target_sha"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "draft=$draft" >> "$GITHUB_OUTPUT"
+          echo "ref=$target_sha" >> "$GITHUB_OUTPUT"
+
+  windows-x86_64:
+    name: Windows x86_64
+    needs: resolve-meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-win-x64
+
+      - name: Build Windows portable executable
+        shell: pwsh
+        run: .\scripts\release.ps1 -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: releases/music.nikgob-*.exe
+
+  linux-x86_64:
+    name: Linux x86_64 & Arch package
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git curl base-devel pkgconf gtk3 webkit2gtk-4.1 alsa-lib openssl \
+            wayland libxkbcommon libglvnd libx11 libxcursor libxi libxrandr \
+            rustup
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - name: Setup Rust toolchain
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+
+      - name: Build Linux tarball and Arch package
+        run: |
+          useradd -m builder
+          chown -R builder:builder .
+          su - builder -c "cd '$PWD' && CARGO_BUILD_JOBS=4 ./scripts/release-linux.sh"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: |
+            releases/music.nikgob-*-linux-x86_64.tar.gz
+            releases/music.nikgob-*-x86_64.pkg.tar.zst
+
+  linux-aarch64-daemon:
+    name: Linux aarch64 headless daemon (Raspberry Pi)
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - name: Install cross-compilation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl libarchive-tools xz-utils llvm
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-unknown-linux-gnu
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-arm64
+
+      - name: Build nikgobd aarch64 tarball
+        run: CARGO_BUILD_JOBS=4 ./scripts/release-linux-arm64.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-arm64
+          path: releases/nikgobd-*-linux-aarch64.tar.gz
+
+  nixos-x86_64:
+    name: NixOS x86_64 closure
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - uses: DeterminateSystems/nix-installer-action@main
+
+      - uses: DeterminateSystems/magic-nix-cache-action@main
+
+      - id: cachix-check
+        shell: bash
+        env:
+          CACHIX_NAME: ${{ secrets.CACHIX_NAME }}
+          CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+        run: |
+          if [ -n "${CACHIX_NAME:-}" ] && [ -n "${CACHIX_AUTH_TOKEN:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Optional Cachix binary cache
+        if: steps.cachix-check.outputs.enabled == 'true'
+        uses: cachix/cachix-action@v15
+        with:
+          name: ${{ secrets.CACHIX_NAME }}
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+
+      - name: Build NixOS closure archive
+        run: ./scripts/release-nixos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-nixos
+          path: releases/music.nikgob-*-nixos-x86_64.tar.gz
+
+  android-arm64:
+    name: Android arm64 APK
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK & NDK 27
+        run: |
+          yes | sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-arm64
+
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "::warning::Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are not configured. Skipping Android APK to avoid publishing an ephemerally-signed debug APK; other platform binaries will still publish."
+            exit 0
+          fi
+          mkdir -p releases
+          trap 'rm -f /tmp/release.keystore' EXIT
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
+          export ANDROID_KEYSTORE_PATH=/tmp/release.keystore
+          (cd android && chmod +x ./gradlew && ./gradlew assembleRelease -PrustRelease --no-daemon)
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          cp "$apk" "releases/music.nikgob-${{ needs.resolve-meta.outputs.version }}-android-arm64.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: releases/music.nikgob-*-android-arm64.apk
+          if-no-files-found: ignore
+
+  tv-webos-ipk:
+    name: LG webOS TV IPK
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Test & package webOS IPK
+        working-directory: tv-webos
+        run: |
+          npm test
+          npm run pack
+          mkdir -p ../releases
+          cp dist/*.ipk "../releases/music.nikgob-${{ needs.resolve-meta.outputs.version }}-webos.ipk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-webos
+          path: releases/music.nikgob-*-webos.ipk
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve-meta, windows-x86_64, linux-x86_64, linux-aarch64-daemon, nixos-x86_64, android-arm64, tv-webos-ipk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-meta.outputs.tag }}
+          name: music.nikgob ${{ needs.resolve-meta.outputs.version }}
+          draft: ${{ needs.resolve-meta.outputs.draft == 'true' }}
+          generate_release_notes: true
+          files: dist/*

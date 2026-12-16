@@ -129,12 +129,30 @@ pub fn tone(theme: &Theme) -> Color32 {
 /// In light Liquid Glass we use a richer graphite grey (`#424245`) rather than
 /// `#6E6E73` so secondary captions keep WCAG AA contrast over translucent
 /// crystal glass without forcing the backdrop luminance floor up to opaque white.
+/// On tinted glass it is an opaque blend towards the tint (a translucent
+/// label would composite to less contrast than the glass's range keeps).
 pub fn label_variant(theme: &Theme) -> Color32 {
     match theme.glass.map(|g| g.variant) {
-        Some(GlassVariant::Tinted) => theme.scheme.on_primary_container.gamma_multiply(0.82),
+        Some(GlassVariant::Tinted) => {
+            let s = &theme.scheme;
+            sea::ensure_contrast(crate::lerp_color(s.on_primary_container, s.primary_container, 0.18), s.primary_container, optics::LEGIBLE)
+        }
         _ if !theme.dark && theme.glass.is_some_and(GlassLook::liquid) => Color32::from_rgb(0x42, 0x42, 0x45),
         _ => theme.scheme.on_surface_variant,
     }
+}
+
+/// The accent of small active marks on the theme's glass (an icon that is
+/// on, the chosen row's glyph): the palette's accent stroke, deepened or
+/// lifted until it keeps 3:1 (WCAG's non-text contrast) against the glass
+/// at the far edge of the range the glass keeps its labels in. Material's
+/// primary outside glass themes.
+pub fn accent(theme: &Theme) -> Color32 {
+    let Some(pal) = surface::palette(theme) else { return theme.scheme.primary };
+    let (floor, ceiling) = legible_range(label_variant(theme), optics::LEGIBLE);
+    let worst = if ceiling < 1.0 { ceiling } else { floor };
+    let grey = Color32::from_gray((optics::to_gamma(worst) * 255.0).round() as u8);
+    sea::ensure_contrast(pal.accent_stroke, grey, 3.0)
 }
 
 /// A tonal fill for a control inside a glass surface (an active capsule, a
@@ -342,11 +360,8 @@ impl Glass {
             v => v,
         };
         // The labels the range must keep legible: the secondary ones, the
-        // dimmer of the two.
-        let content = self.content.unwrap_or_else(|| match variant {
-            GlassVariant::Tinted => theme.scheme.on_primary_container,
-            _ => label_variant(&theme),
-        });
+        // dimmer of the two (on tinted glass too).
+        let content = self.content.unwrap_or_else(|| label_variant(&theme));
         let tint = self.tint.unwrap_or(theme.scheme.primary_container);
         let mut params = optics::Params::new(&theme, variant, large, content, tint, self.shadow);
         if self.thin {
@@ -354,7 +369,7 @@ impl Glass {
         }
         let shape = optics::Shape { rect, radii, smooth: self.smooth };
         if !look.reduce_transparency && gpu::usable(ctx) {
-            out.push(gpu::surface(shape, params, self.touch, self.materialize, opacity));
+            out.push(gpu::surface(ctx, shape, params, self.touch, self.materialize, opacity));
         } else {
             fallback::surface(&mut out, theme.dark, shape, &params, look.reduce_transparency, self.touch, self.materialize);
         }

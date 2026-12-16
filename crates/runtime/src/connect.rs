@@ -689,7 +689,7 @@ impl Worker {
             self.pause();
         }
         self.connect_target(node.clone(), name.clone(), kind, RemoteHow::Transferred);
-        if let Some(previous) = loaded.previous.filter(|prev| !prev.paused && prev.index.is_some()) {
+        if let Some(previous) = loaded.previous.filter(|prev| prev.index.is_some()) {
             self.connect.undo = Some(Undo { sess: self.connect.sess, node, previous, until: Instant::now() + UNDO_FOR, before: from });
             let undo = self.undo_action(Command::OutputUndoTransfer);
             self.connect_toast_long(ToastKind::Info, format!("{} {name}", activity_in(self.locale()).queue_moved), Some(undo));
@@ -1171,6 +1171,9 @@ impl Worker {
     /// The files of the next tracks fetched ahead (either from Connect's
     /// source device or from online owner peers in the mesh).
     pub(crate) fn connect_prefetch(&mut self) {
+        if self.state.read().prefs.low_bandwidth {
+            return;
+        }
         if self.connect.pull_from.is_none() && self.mesh.online_owners().is_empty() {
             return;
         }

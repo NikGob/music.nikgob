@@ -260,6 +260,10 @@ pub fn search_results(
         .state
         .offset
         .y;
+    let prev_scrolled = ctx.data(|d| d.get_temp::<f32>(Id::new(SCROLL_KEY))).unwrap_or(scrolled);
+    if !crate::is_phone(&ctx) {
+        crate::report_scroll_delta(&ctx, scrolled - prev_scrolled);
+    }
     ctx.data_mut(|d| d.insert_temp(Id::new(SCROLL_KEY), scrolled));
     set_filter(&ctx, f);
     // The services asked follow the chip (the runtime searches again).
@@ -744,7 +748,7 @@ fn all_page(
         queue.push(t);
     }
     queue.extend(a.tracks.iter());
-    let picks: Vec<SearchPick> = queue.iter().map(|t| t.pick()).collect();
+    let picks: std::sync::Arc<[SearchPick]> = queue.iter().map(|t| t.pick()).collect();
     // The header of Now Playing says where, never the typed query.
     let context = nikgob_view::QueueOrigin::Search { service: None };
     let offset = usize::from(matches!(a.top, Some(TopResult::Track(_))));
@@ -871,7 +875,7 @@ fn track_rows(
     a: &SearchAnswer,
     range: std::ops::Range<usize>,
     offset: usize,
-    picks: &[SearchPick],
+    picks: &std::sync::Arc<[SearchPick]>,
     context: &nikgob_view::QueueOrigin,
     state: &ViewState,
     pages: &mut PageState,
@@ -883,12 +887,12 @@ fn track_rows(
         let id = format!("sa-track-{i}");
         nav = match &a.tracks[i] {
             SearchTrack::Library(t) => {
-                let from = PlayFrom::Search { picks: picks.to_vec(), at, context: context.clone() };
+                let from = PlayFrom::Search { picks: std::sync::Arc::clone(picks), at, context: context.clone() };
                 let opts = widgets::TrackListOpts { mark_local: true, ..Default::default() };
                 widgets::track_list_ext(ui, &id, std::slice::from_ref(t), Lead::Cover, &from, opts, state, pages, out)
             }
             SearchTrack::Stream(t) => {
-                let from = streams::StreamFrom::Search { picks: picks.to_vec(), at, context: context.clone() };
+                let from = streams::StreamFrom::Search { picks: std::sync::Arc::clone(picks), at, context: context.clone() };
                 streams::track_rows(ui, &id, std::slice::from_ref(t), false, &from, state, pages, out)
             }
         }
@@ -1238,7 +1242,7 @@ pub fn search_preview(
                                 }
                                 queue.extend(a.tracks.iter());
                             }
-                            let picks: Vec<SearchPick> = queue.iter().map(|t| t.pick()).collect();
+                            let picks: std::sync::Arc<[SearchPick]> = queue.iter().map(|t| t.pick()).collect();
                             let context = nikgob_view::QueueOrigin::Search { service: None };
 
                             let has_top_entity = fresh_answer && matches!(a.top, Some(TopResult::Artist(_) | TopResult::Album(_)));
@@ -1273,7 +1277,7 @@ pub fn search_preview(
                                 for (idx, tr) in queue.iter().take(4).enumerate() {
                                     if preview_track_row(ui, idx, tr) {
                                         out.push(Command::PlaySearch {
-                                            tracks: picks.clone(),
+                                            tracks: picks.to_vec(),
                                             start: idx,
                                             context: context.clone(),
                                         });

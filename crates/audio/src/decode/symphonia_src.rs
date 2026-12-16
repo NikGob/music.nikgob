@@ -138,7 +138,14 @@ impl Read for SharedBytes {
 
 impl Seek for SharedBytes {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.with(|s| s.seek(pos))
+        self.with(|s| s.seek(pos)).inspect_err(|e| {
+            if e.kind() == std::io::ErrorKind::WouldBlock
+                && let Some(slot) = &self.2
+            {
+                slot.note_given_way();
+            }
+            self.1.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_with(|| e.to_string());
+        })
     }
 }
 

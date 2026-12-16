@@ -1,0 +1,191 @@
+name: CI
+
+on:
+  push:
+    branches: [master, dev]
+  pull_request:
+    branches: [master, dev]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  privacy-guard:
+    name: Public branch privacy guard
+    if: github.ref == 'refs/heads/master' || github.base_ref == 'master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure private files are absent from master
+        shell: bash
+        run: |
+          set -euo pipefail
+          for forbidden in docs AGENTS.md .claude _task READING; do
+            if [ -e "$forbidden" ]; then
+              echo "::error::Forbidden private path present on master: $forbidden"
+              exit 1
+            fi
+          done
+          if ! grep -qx '/docs/' .gitignore; then
+            echo "::error::/docs/ must be listed in .gitignore on master"
+            exit 1
+          fi
+
+  version-alignment:
+    name: Version alignment guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify workspace and Android version alignment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' Cargo.toml)"
+          android_ver="$(sed -n 's/^[[:space:]]*versionName *= *"\([^"]*\)".*/\1/p' android/app/build.gradle.kts | head -n1)"
+          if [ "$cargo_ver" != "$android_ver" ]; then
+            echo "::error::Version mismatch: Cargo.toml=$cargo_ver vs android/app/build.gradle.kts=$android_ver"
+            exit 1
+          fi
+          echo "Aligned version: $cargo_ver"
+
+  rust-linux:
+    name: Rust check & unit tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio & GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libssl-dev libwayland-dev libxkbcommon-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-ci
+
+      - name: Workspace check (desktop + daemon + libraries)
+        run: cargo check --workspace --exclude nikgob-android --all-targets
+
+      - name: Clippy on core crates
+        run: cargo clippy -p nikgob-core -p nikgob-view -p nikgob-library -p nikgob-audio -p nikgob-recs --all-targets
+
+      - name: Run core & view unit tests
+        run: |
+          cargo test -p nikgob-core -p nikgob-view -p nikgob-motion -p nikgob-shapes -p nikgob-cloud-backup --lib -- --test-threads=2
+          cargo test -p nikgob-library -p nikgob-audio -p nikgob-recs --lib -- --test-threads=2
+
+  rust-windows:
+    name: Rust check & tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-ci
+
+      - name: Check desktop player and runtime
+        run: cargo check -p nikgob -p nikgob-runtime -p nikgob-md3e -p nikgob-mobile --tests
+
+      - name: Run bounded runtime & UI tests
+        run: |
+          cargo test -p nikgob-view -p nikgob-md3e -p nikgob-mobile --lib -- --test-threads=2
+          cargo test -p nikgob-runtime --lib -- --test-threads=2
+
+  android-check:
+    name: Android native & Kotlin check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27
+        run: |
+          yes | sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ci
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Check nikgob-android for arm64-v8a
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang_inc="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -path '*/lib/clang/*/include/stdbool.h' -print -quit | xargs -r dirname)"
+          if [ -n "${clang_inc:-}" ]; then
+            export C_INCLUDE_PATH="$clang_inc"
+          fi
+          cargo ndk -P 26 -t arm64-v8a check -p nikgob-android
+
+      - name: Compile Kotlin shell
+        working-directory: android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew compileDebugKotlin --no-daemon
+
+  share-services:
+    name: Share API & Web checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Check & test share-api
+        working-directory: share-api
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          npm test --if-present
+
+      - name: Check & test share-web
+        working-directory: share-web
+        run: |
+          npm ci
+          npm run check
+          npm test --if-present
+
+      - name: Test LG webOS TV client
+        working-directory: tv-webos
+        run: npm test
+
+      - name: Test Meta Quest 3 WebXR client
+        working-directory: vr-quest
+        run: npm test

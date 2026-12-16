@@ -29,7 +29,7 @@
 //!   (Development Mode gives no entries of those), artists and track
 //!   details without any Web API quota.
 //!
-//! Grants and the credential live in Windows Credential Manager; a small
+//! Grants live in the platform keyring or private credential files. A small
 //! state file (`state.json`, no secrets) in [`SpotifyConfig::data_dir`]
 //! remembers which exist, the profile and the personal Client ID, so the
 //! account shows at once on startup without a browser or a request. A
@@ -40,7 +40,7 @@
 //!
 //! Spotify refuses librespot's audio keys to many Premium accounts lately
 //! (librespot #1649). Once the user sets up Spotify Soloist (crate
-//! `nikgob-soloist`, turned on by [`Spotify::with_soloist`]; its key is one
+//! `nikgob-soloist`, turned on by `Spotify::with_soloist`; its key is one
 //! more slot of the credential store), the app's engine plays Spotify
 //! tracks through it, the account counts as having sound and the refused
 //! keys no longer send its tracks to YouTube Music. Without it everything
@@ -60,6 +60,7 @@ mod cache;
 mod convert;
 mod credentials;
 mod session;
+#[cfg(all(feature = "soloist", not(target_os = "android")))]
 mod soloist;
 
 use std::collections::{HashMap, HashSet};
@@ -71,10 +72,12 @@ use std::time::{Duration, Instant};
 use librespot_core::authentication::Credentials;
 use nikgob_core::streaming::{
     Account, AudioStream, BoxFuture, EntityKind, LikedHead, LoginInput, LoginPrompt, Played, SearchKind, Service,
-    SoloistAction, SoloistStatus, StreamAlbum, StreamArtist, StreamError, StreamPlaylist, StreamSearch,
+    StreamAlbum, StreamArtist, StreamError, StreamPlaylist, StreamSearch,
     StreamService, StreamTrack, SuggestedArtist, SuggestedTrack, SuggestionFeed, SuggestionKind, Suggestions,
     premium_required_in, rank_weight,
 };
+#[cfg(all(feature = "soloist", not(target_os = "android")))]
+use nikgob_core::streaming::{SoloistAction, SoloistStatus};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 
@@ -122,6 +125,8 @@ pub struct SpotifyConfig {
     /// login replaces it and is remembered.
     pub personal_client_id: Option<String>,
     pub user_agent: String,
+    /// Restore credentials without probing the profile or connecting audio.
+    pub lazy_start: bool,
 }
 
 impl SpotifyConfig {
@@ -129,6 +134,7 @@ impl SpotifyConfig {
         Self {
             data_dir: data_dir.into(),
             personal_client_id: None,
+            lazy_start: false,
             user_agent: concat!("nikgob-music/", env!("CARGO_PKG_VERSION")).into(),
         }
     }
@@ -291,16 +297,17 @@ pub struct Spotify {
     /// When connecting the session for reads last failed.
     connect_failed: Mutex<Option<Instant>>,
     /// Spotify Soloist, once the app turns it on ([`Spotify::with_soloist`]).
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     soloist: OnceLock<Arc<nikgob_soloist::Soloist>>,
 }
 
-/// The system browser; in tests a stub that only logs (a test reads the
+/// The system browser; in tests a stub (a test reads the
 /// sign-in URL from the account's prompt and answers the redirect itself),
 /// unless the live tests run by hand.
 fn default_opener() -> auth::Opener {
     #[cfg(test)]
     if !auth::live_tests() {
-        return Arc::new(|url: &str| log::debug!("test: not opening {url}"));
+        return Arc::new(|_| true);
     }
     Arc::new(auth::open_browser)
 }
@@ -430,6 +437,7 @@ impl Spotify {
             recent: Default::default(),
             opener: Mutex::new(default_opener()),
             connect_failed: Mutex::new(None),
+            #[cfg(all(feature = "soloist", not(target_os = "android")))]
             soloist: OnceLock::new(),
         });
         let me = spotify.me.clone();
@@ -441,7 +449,7 @@ impl Spotify {
         let me = spotify.clone();
         spotify
             .rt
-            .spawn(async move { me.restore(config.personal_client_id).await });
+            .spawn(async move { me.restore(config.personal_client_id, config.lazy_start).await });
         spotify
     }
 
@@ -459,6 +467,7 @@ impl Spotify {
 
     /// Lets Spotify Soloist (kept in `dir`) play this account's tracks once
     /// the user sets it up; see `nikgob-soloist`.
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     pub fn with_soloist(self: Arc<Self>, dir: PathBuf) -> Arc<Self> {
         let agent = concat!("nikgob-music/", env!("CARGO_PKG_VERSION")).to_owned();
         let _ = self.soloist.set(soloist::start(self.store.clone(), dir, agent, self.rt.clone()));
@@ -466,13 +475,20 @@ impl Spotify {
     }
 
     /// The Soloist tracks play through (the app's engine asks it).
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     pub fn soloist_handle(&self) -> Option<Arc<nikgob_soloist::Soloist>> {
         self.soloist.get().cloned()
     }
 
     /// Soloist is paired and running: Spotify's sound comes from it.
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     fn soloist_ready(&self) -> bool {
         self.soloist.get().is_some_and(|s| s.ready())
+    }
+
+    #[cfg(any(not(feature = "soloist"), target_os = "android"))]
+    fn soloist_ready(&self) -> bool {
+        false
     }
 
     fn arc(&self) -> Option<Arc<Self>> {
@@ -506,7 +522,7 @@ impl Spotify {
 
     // ---- restore ---------------------------------------------------------
 
-    async fn restore(self: Arc<Self>, configured_client: Option<String>) {
+    async fn restore(self: Arc<Self>, configured_client: Option<String>, lazy_start: bool) {
         let epoch = self.epoch();
         let generation = self.sessions.generation();
         let mut saved = self.store.load_state().await;
@@ -514,6 +530,7 @@ impl Spotify {
             saved.personal_client_id = configured_client;
         }
         let mut kept = Vec::new();
+        let mut web = None;
         let mut playback = None;
         for slot in saved.slots.clone() {
             if slot == Slot::Shared {
@@ -525,9 +542,7 @@ impl Spotify {
             }
             match self.store.load(slot).await {
                 Ok(Some(Secret::Web(token))) => {
-                    if epoch == self.epoch() {
-                        self.web.install(token);
-                    }
+                    web = Some(token);
                     kept.push(slot);
                 }
                 Ok(Some(Secret::Playback(c))) => {
@@ -552,8 +567,7 @@ impl Spotify {
         {
             log::warn!("spotify: the saved playback login may be another account than the library's");
         }
-        self.apply_probes(&saved);
-        let has_web = self.web.has_grant();
+        let has_web = web.is_some();
         // The name and plan were read lately: no `GET /me` on this start.
         let profile_fresh = saved.profile.is_some()
             && saved
@@ -561,6 +575,13 @@ impl Spotify {
                 .is_some_and(|at| now_secs().saturating_sub(at) < PROFILE_TTL.as_secs());
         {
             let mut st = lock(&self.state);
+            if epoch != self.epoch() || !st.restoring {
+                return;
+            }
+            if let Some(token) = web {
+                self.web.install(token);
+                self.apply_probes(&saved);
+            }
             saved.slots = kept;
             st.saved = saved;
             st.playback = playback;
@@ -569,6 +590,12 @@ impl Spotify {
         }
         if !has_web {
             // Not connected: nothing is asked, not even the session.
+            return;
+        }
+        if lazy_start {
+            if lock(&self.state).premium() == Some(false) {
+                self.premium_required();
+            }
             return;
         }
         if !profile_fresh {
@@ -589,14 +616,7 @@ impl Spotify {
                     }
                 }
             }
-            (Some(c), Some(true)) => {
-                // Premium with the playback login: the session is connected
-                // ahead, so the first play (and the ISRCs of album pages,
-                // read over it without Web API quota) do not wait for it.
-                if let Err(e) = self.sessions.get(c.to_librespot(), generation).await {
-                    log::info!("spotify: session not connected ahead: {e}");
-                }
-            }
+            // A known Premium account connects when playback or a lookup needs it.
             _ => {}
         }
     }
@@ -683,6 +703,7 @@ impl Spotify {
             let _ = cancel.send(true);
         }
         self.clear_caches();
+        #[cfg(all(feature = "soloist", not(target_os = "android")))]
         if let Some(s) = self.soloist.get() {
             s.forget_key();
         }
@@ -703,9 +724,16 @@ impl Spotify {
     fn token_event(&self, event: TokenEvent) {
         let slot = Slot::Personal;
         match event {
-            TokenEvent::Refreshed(token) => {
-                let store = self.store.clone();
-                let generation = store.generation(slot);
+            TokenEvent::Refreshed { token, generation: grant_gen } => {
+                let (store, generation) = {
+                    let _st = lock(&self.state);
+                    if self.web.generation() != grant_gen
+                        || self.web.client_id().as_deref() != Some(token.client_id.as_str())
+                    {
+                        return;
+                    }
+                    (self.store.clone(), self.store.generation(slot))
+                };
                 self.rt.spawn(async move {
                     if let Err(e) = store.save(slot, generation, Secret::Web(token)).await {
                         log::warn!("spotify: cannot save the refreshed {slot:?} grant: {e}");
@@ -720,9 +748,12 @@ impl Spotify {
                 st.saved.probes.push((id, p));
                 self.persist(&st);
             }
-            TokenEvent::Rejected => {
-                self.store.clear(slot);
+            TokenEvent::Rejected { generation: cleared_gen } => {
                 let mut st = lock(&self.state);
+                if self.web.generation() != cleared_gen {
+                    return;
+                }
+                self.store.clear(slot);
                 st.saved.slots.retain(|s| *s != slot);
                 st.failure = Some(Failure::SessionExpired);
                 self.persist(&st);
@@ -745,6 +776,7 @@ impl Spotify {
         // The runtime shows this text in its toast: in the UI's language,
         // as [`Spotify::account`] words the stored failure.
         let result = match &e {
+            AuthError::RateLimited(retry_after) => StreamError::RateLimited { retry_after: *retry_after },
             AuthError::Cancelled | AuthError::Rejected { .. } => StreamError::NotLoggedIn,
             _ => StreamError::Network(e.text_in(nikgob_core::i18n::locale())),
         };
@@ -783,7 +815,9 @@ impl Spotify {
         }
         let guard = PromptGuard(self, flow.url.clone());
         let open = lock(&self.opener).clone();
-        open(&flow.url);
+        if !open(&flow.url) {
+            return Err(self.fail(AuthError::BrowserUnavailable));
+        }
         let code = auth::wait_for_code(listener, &flow.state, cancelled)
             .await
             .map_err(|e| self.fail(e))?;
@@ -809,6 +843,9 @@ impl Spotify {
         let me = match probe.me().await {
             Ok(me) => me,
             Err(e) if e.is_premium_refusal() => return Err(self.premium_login_failed(epoch)),
+            Err(api::ApiError::RateLimited { retry_after }) => {
+                return Err(self.fail(AuthError::RateLimited(retry_after)));
+            }
             Err(e) => {
                 return Err(self.fail_login(Failure::AccountUnconfirmed(e.to_string())));
             }
@@ -821,10 +858,14 @@ impl Spotify {
         }
         let known = self.user_id();
         let slot = Slot::Personal;
-        let generation = self.store.generation(slot);
-        self.web.install(token.clone());
-        {
+        let generation = {
             let mut st = lock(&self.state);
+            if epoch != self.epoch() {
+                return Err(StreamError::NotLoggedIn);
+            }
+            let generation = self.store.rotate(slot);
+            self.web.install(token.clone());
+            st.restoring = false;
             st.add_slot(slot);
             st.saved.personal_client_id = Some(grant.client_id.clone());
             let product = me.product.clone().or_else(|| {
@@ -854,7 +895,8 @@ impl Spotify {
             st.saved.profile_at = Some(now_secs());
             st.failure = None;
             self.persist(&st);
-        }
+            generation
+        };
         if let Err(e) = self.store.save(slot, generation, Secret::Web(token)).await {
             log::warn!("spotify: the {slot:?} grant works but is not remembered: {e}");
         }
@@ -906,16 +948,20 @@ impl Spotify {
             username: session.username(),
             auth_data: session.auth_data(),
         };
-        let generation = self.store.generation(Slot::Playback);
-        {
+        let generation = {
             let mut st = lock(&self.state);
+            if epoch != self.epoch() {
+                return Err(StreamError::NotLoggedIn);
+            }
+            let generation = self.store.rotate(Slot::Playback);
             st.playback = Some(credential.clone());
             st.add_slot(Slot::Playback);
             st.saved.playback_username = Some(credential.username.clone());
             st.saved.session_premium = None;
             st.failure = None;
             self.persist(&st);
-        }
+            generation
+        };
         if let Err(e) = self
             .store
             .save(Slot::Playback, generation, Secret::Playback(credential))
@@ -1907,6 +1953,8 @@ impl StreamService for Spotify {
         let kept = id.clone();
         Ok(Box::new(
             audio::SpotifyStream::new(Box::new(move |stop| {
+                let me = Arc::clone(&me);
+                let id = id.clone();
                 audio::block_on_runtime(&handle, stop, async move { me.open_track(id).await })
             }))
             .keep_in(kept, recent),
@@ -1943,6 +1991,7 @@ impl StreamService for Spotify {
         Box::pin(async { Err(StreamError::Unsupported) })
     }
 
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     fn soloist(&self) -> Option<SoloistStatus> {
         let s = self.soloist.get()?;
         let mut status = s.status();
@@ -1956,12 +2005,14 @@ impl StreamService for Spotify {
         Some(status)
     }
 
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     fn soloist_act(&self, action: SoloistAction) {
         if let Some(s) = self.soloist.get() {
             s.act(action);
         }
     }
 
+    #[cfg(all(feature = "soloist", not(target_os = "android")))]
     fn set_soloist_wanted(&self, on: bool) {
         if let Some(s) = self.soloist.get() {
             s.set_wanted(on);

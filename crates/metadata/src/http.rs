@@ -321,7 +321,31 @@ pub struct Http {
     user_agent: Arc<str>,
     retry: RetryPolicy,
     limiters: Arc<Limiters>,
+    background: Arc<tokio::sync::Semaphore>,
+    failures: Arc<Mutex<Failures>>,
     has_contact: bool,
+}
+
+/// Shared by a metadata client's background passes. A healthy response
+/// ends the penalty. A foreground lookup never waits for this budget.
+#[derive(Debug, Default)]
+struct Failures {
+    consecutive: u32,
+    until: Option<Instant>,
+}
+
+impl Failures {
+    fn record(&mut self, failed: bool, now: Instant) {
+        if !failed {
+            *self = Self::default();
+            return;
+        }
+        self.consecutive = self.consecutive.saturating_add(1);
+        if self.consecutive >= 2 {
+            let seconds = 2_u64 << (self.consecutive - 2).min(5);
+            self.until = Some(now + Duration::from_secs(seconds));
+        }
+    }
 }
 
 fn client_builder(user_agent: &str) -> reqwest::ClientBuilder {
@@ -349,6 +373,8 @@ impl Http {
             user_agent: user_agent.into(),
             retry: RetryPolicy::default(),
             limiters: Arc::new(Limiters::new(&RateLimits::default())),
+            background: Arc::new(tokio::sync::Semaphore::new(2)),
+            failures: Arc::default(),
             has_contact: config.has_contact(),
         })
     }
@@ -382,16 +408,39 @@ impl Http {
     /// attempt and retrying on 429/503 and connection failures.
     pub(crate) async fn send(&self, service: Service, req: RequestBuilder) -> Result<Response> {
         let limiter = self.limiters.get(service);
-        let max = self.retry.max_attempts.max(1);
+        let background = current_lane() == Lane::Background;
+        let max = if background { 1 } else { self.retry.max_attempts.max(1) };
         let mut attempt = 0;
         loop {
             attempt += 1;
+            let permit = if background {
+                let permit = Arc::clone(&self.background).acquire_owned().await.expect("open metadata budget");
+                let until = self.failures.lock().unwrap_or_else(|e| e.into_inner()).until;
+                if let Some(at) = until {
+                    sleep_until(at).await;
+                }
+                Some(permit)
+            } else {
+                None
+            };
             limiter.acquire().await;
             let this = req
                 .try_clone()
                 .ok_or_else(|| MetadataError::InvalidArgument("request is not cloneable".into()))?;
-            match this.send().await {
-                Ok(resp) => {
+            let result = this.send().await;
+            if background {
+                let failed = match &result {
+                    Ok(r) => r.status().is_server_error() || r.status() == StatusCode::TOO_MANY_REQUESTS,
+                    Err(_) => true,
+                };
+                self.failures.lock().unwrap_or_else(|e| e.into_inner()).record(failed, Instant::now());
+            }
+            match result {
+                Ok(mut resp) => {
+                    // Hold the slot while streaming the response body too.
+                    if let Some(permit) = permit {
+                        resp.extensions_mut().insert(Arc::new(permit));
+                    }
                     let status = resp.status();
                     if status != StatusCode::TOO_MANY_REQUESTS
                         && status != StatusCode::SERVICE_UNAVAILABLE
@@ -961,6 +1010,23 @@ mod tests {
             http.limiters.get(Service::MusicBrainz).interval(),
             l.musicbrainz
         );
+    }
+
+    #[test]
+    fn background_failure_delay_grows_caps_and_resets() {
+        let now = Instant::now();
+        let mut f = Failures::default();
+        f.record(true, now);
+        assert!(f.until.is_none());
+        f.record(true, now);
+        assert_eq!(f.until, Some(now + Duration::from_secs(2)));
+        for _ in 0..10 {
+            f.record(true, now);
+        }
+        assert_eq!(f.until, Some(now + Duration::from_secs(64)));
+        f.record(false, now);
+        assert!(f.until.is_none());
+        assert_eq!(f.consecutive, 0);
     }
 
     #[test]

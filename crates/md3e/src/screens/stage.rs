@@ -1208,12 +1208,13 @@ impl StageUi {
         if scene == Scene::Home {
             if let Some(p) = ctx.pointer_hover_pos()
                 && req.rect.contains(p)
+                && ctx.layer_id_at(p).is_none_or(|l| l.order <= egui::Order::Background)
             {
                 let dy = ctx.input(|i| i.smooth_scroll_delta.y);
                 if dy != 0.0 {
                     self.home_scroll -= dy / scale.max(0.01);
                     self.home_wheel_at = now;
-                    ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+                    crate::scroll_wheel::consume_y(&ctx);
                 }
             }
             let touring = req.fit_home && room > 0.0 && !app.reduced_motion && now - self.home_wheel_at > TOUR_WAIT;

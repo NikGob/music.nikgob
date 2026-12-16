@@ -224,7 +224,7 @@ impl Worker {
     /// time.
     pub(crate) fn suggest_tick(&mut self) {
         // Not while offline or while a game is in front (the tick goes on when it is over).
-        if self.effective_offline() || crate::quiet::busy() {
+        if !self.background_recs() || crate::quiet::busy() {
             return;
         }
         self.suggest_load();
@@ -275,7 +275,7 @@ impl Worker {
 
     /// Sends the next request of the pass when everything allows it.
     fn suggest_step(&mut self) {
-        if self.effective_offline() {
+        if !self.background_recs() {
             return;
         }
         let st = &self.recs.suggest;

@@ -663,7 +663,7 @@ impl Worker {
     /// next request when it is time.
     pub(crate) fn discover_tick(&mut self) {
         // Not while offline or while a game is in front (the tick goes on when it is over).
-        if self.effective_offline() || crate::quiet::busy() {
+        if !self.background_recs() || crate::quiet::busy() {
             return;
         }
         self.discover_load();
@@ -869,7 +869,7 @@ impl Worker {
 
     /// Sends the next request of the pass when everything allows it.
     fn discover_step(&mut self) {
-        if self.effective_offline() {
+        if !self.background_recs() {
             return;
         }
         let d = &self.recs.discover;

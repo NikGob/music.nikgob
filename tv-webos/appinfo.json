@@ -1,0 +1,13 @@
+{
+  "id": "dev.nikgob.music.tv",
+  "version": "1.0.0",
+  "vendor": "NikGob",
+  "type": "web",
+  "main": "index.html",
+  "title": "music.nikgob",
+  "icon": "assets/icon.png",
+  "largeIcon": "assets/large.png",
+  "bgColor": "#101017",
+  "resolution": "1920x1080",
+  "disableBackHistoryAPI": true
+}

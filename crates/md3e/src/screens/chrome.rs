@@ -642,31 +642,32 @@ impl Chrome {
     /// The wheel over the 🔊 button, its popover, the floating player or
     /// Now Playing changes the volume by whole percents: 1 % a notch when
     /// turned slowly, up to 5 % when spun fast. Runs first in the frame so
-    /// the page underneath does not scroll too.
-    pub fn wheel(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
+    /// the page underneath does not scroll too. Returns true when a volume
+    /// zone owns the pointer and absorbed the wheel.
+    pub fn wheel(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) -> bool {
         let zones = std::mem::take(&mut self.vol.next_zones);
         let blocks = std::mem::take(&mut self.vol.next_blocks);
         self.vol.zones = zones;
         self.vol.blocks = blocks;
-        let Some(p) = ctx.pointer_hover_pos() else { return };
+        let Some(p) = ctx.pointer_hover_pos() else { return false };
         // A dialog over Now Playing (the lyrics window, any other) scrolls
         // its own content: the wheel is its, not the volume's. Beside the
         // window, over its scrim, the wheel is the volume's as without it.
         if ctx.layer_id_at(p).is_some_and(|l| l.order >= egui::Order::Tooltip && !crate::components::ModalWindow::scrim_at(ctx, l, p))
             && self.vol.popover.is_none_or(|r| !r.contains(p))
         {
-            return;
+            return false;
         }
         let on_button = self.vol.button.is_some_and(|b| b.contains(p))
             || self.vol.popover.is_some_and(|r| r.contains(p));
         let zone = if on_button {
             None
         } else if self.vol.blocks.iter().any(|b| b.contains(p)) {
-            return;
+            return false;
         } else {
             match self.vol.zones.iter().rev().find(|(r, _)| r.contains(p)) {
                 Some(&(_, z)) => Some(z),
-                None => return,
+                None => return false,
             }
         };
         // Raw wheel events, not the smoothed scroll: whatever the platform's
@@ -682,9 +683,9 @@ impl Chrome {
             })
         });
         // The page underneath must not scroll while the pointer is here.
-        ctx.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+        crate::scroll_wheel::claim_all(ctx);
         if notches == 0.0 && points == 0.0 {
-            return;
+            return true;
         }
         let now = anim::now(ctx);
         let percent = if notches != 0.0 {
@@ -706,10 +707,11 @@ impl Chrome {
             self.vol.flash_at = Some(Rect::from_center_size(p, vec2(8.0, 8.0)));
         }
         if whole == 0.0 {
-            return;
+            return true;
         }
         let current = (self.volume_now(ctx, state) * 100.0).round();
         self.send_volume(ctx, state, (current + whole) / 100.0, out);
+        true
     }
 
     fn volume_ui(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {

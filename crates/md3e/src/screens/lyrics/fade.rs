@@ -136,6 +136,73 @@ pub(super) const BLUR_TAPS: [egui::Vec2; 8] = [
 /// full (at the very edge); the rest stays on the glyph.
 pub(super) const BLUR_SPREAD: f32 = 0.75;
 
+/// How many lines from the current one a line stays sharp: the current
+/// line and its neighbours are read, never softened.
+pub(super) const FAR_FROM: f32 = 1.0;
+/// How many lines from the current one the distant softening is whole.
+pub(super) const FAR_FULL: f32 = 4.0;
+/// The distant lines' reach at its whole, in text sizes: gentle optical
+/// softness so lines further off stay readable without harsh halos.
+pub(super) const FAR_BLUR: f32 = 0.044;
+/// «Размытие у края» from which the distant softening is whole (the first
+/// start's); below it, less, and none at nothing.
+pub(super) const FAR_STRENGTH: f32 = 0.25;
+/// How much of a glyph's opacity goes to its copies at the whole distant
+/// softening (the glyph keeps the rest): gentler than at the edge.
+pub(super) const FAR_SPREAD: f32 = 0.30;
+/// The directions of a softened distant glyph's copies: eight isotropic taps
+/// so curved strokes soften evenly instead of stamping a directional `+`.
+pub(super) const FAR_TAPS: [egui::Vec2; 8] = BLUR_TAPS;
+
+/// How a whole line is softened for being far from the current one: how
+/// far (px) its glyphs' copies spread and how much of their opacity goes
+/// to them. The same at every height of the line, apart from the edges'
+/// blur ([`Fade::blur_at`]), which stays as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Haze {
+    pub(super) reach: f32,
+    pub(super) spread: f32,
+}
+
+impl Haze {
+    pub(super) const NONE: Self = Haze { reach: 0.0, spread: 0.0 };
+
+    /// A line `away` lines from the current one (eased between whole lines
+    /// as the current one changes, so it never steps), `clear` (0..1) of the
+    /// way back to sharp (the line in focus, under the pointer, or the text
+    /// being read through by hand), for text `size` px big at «Размытие у
+    /// края» `strength`. Sharp up to [`FAR_FROM`] lines, rising on an
+    /// S-curve to its whole at [`FAR_FULL`] and no further.
+    pub(super) fn far(away: f32, clear: f32, size: f32, strength: f32) -> Self {
+        let depth = smoothstep((away.abs() - FAR_FROM) / (FAR_FULL - FAR_FROM));
+        let open = 1.0 - clear.clamp(0.0, 1.0);
+        let by = (strength / FAR_STRENGTH).clamp(0.0, 1.0);
+        let t = depth * open * by;
+        let reach = FAR_BLUR * size.max(0.0) * t;
+        if !(t > 0.0 && reach.is_finite() && reach >= BLUR_MIN) {
+            return Self::NONE;
+        }
+        Haze { reach, spread: FAR_SPREAD * t }
+    }
+
+    pub(super) fn on(self) -> bool {
+        self.reach >= BLUR_MIN
+    }
+}
+
+/// How far (px) a line `away` lines from the current one is softened
+/// ([`Haze::far`]).
+#[cfg(test)]
+pub(super) fn distance_blur(away: f32, clear: f32, size: f32, strength: f32) -> f32 {
+    Haze::far(away, clear, size, strength).reach
+}
+
+/// [`faded_with`] with no haze: the edges alone.
+#[cfg(test)]
+pub(super) fn faded(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: Fade) -> Arc<Galley> {
+    faded_with(g, pos, color, fade, Haze::NONE)
+}
+
 /// `g` at `pos` with each glyph vertex in `color` (its own colour when
 /// `None`), thinned by `fade` at its height on screen. The glyphs are the
 /// galley's own, so the text is as sharp as ever; a row near the edge also
@@ -147,9 +214,15 @@ pub(super) const BLUR_SPREAD: f32 = 0.75;
 /// it in a straight line between vertices, so without a vertex on the edge
 /// a glyph reaching past it would be cut by the clip at what its inside
 /// vertex blends to there, not at nothing.
-pub(super) fn faded(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: Fade) -> Arc<Galley> {
+///
+/// A line far from the current one is softened whole by `haze` too: one
+/// set of copies per glyph, spread by the edge's blur or the haze,
+/// whichever reaches further there; the edge's eight where the edge blurs
+/// the row, else the haze's four. The glyphs keep the font's own texture.
+pub(super) fn faded_with(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: Fade, haze: Haze) -> Arc<Galley> {
     let mut out = g.clone();
     let mut reach_all = 0.0_f32;
+    let (mut vertices_all, mut indices_all) = (0, 0);
     for placed in &mut out.rows {
         let top = pos.y + placed.pos.y;
         let mut row = (*placed.row).clone();
@@ -159,10 +232,13 @@ pub(super) fn faded(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: F
         let whole = glyphs.start == 0 && glyphs.end == row.visuals.mesh.vertices.len();
         let mesh = &mut row.visuals.mesh;
         let Some(vertices) = mesh.vertices.get(glyphs.clone()) else {
+            vertices_all += mesh.vertices.len();
+            indices_all += mesh.indices.len();
             placed.row = Arc::new(row);
             continue;
         };
-        let reach = vertices.iter().map(|v| fade.blur_at(top + v.pos.y)).fold(0.0, f32::max);
+        let edge = vertices.iter().map(|v| fade.blur_at(top + v.pos.y)).fold(0.0, f32::max);
+        let reach = edge.max(haze.reach);
         // Each glyph vertex in its colour, the copies of a blurred row
         // after them in theirs; the opacity of the fade comes last, where
         // each vertex finally lies.
@@ -173,7 +249,11 @@ pub(super) fn faded(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: F
         let before = mesh.vertices.len();
         if blurred {
             reach_all = reach_all.max(reach);
-            blur_copies(mesh, glyphs.clone(), top, fade);
+            if edge >= BLUR_MIN {
+                blur_copies_with(mesh, glyphs.clone(), top, fade, haze);
+            } else {
+                haze_copies(mesh, glyphs.clone(), haze);
+            }
         }
         let (mut thin, mut copies) = (glyphs.clone(), before..mesh.vertices.len());
         let (lo, hi) = (fade.top - top, fade.bottom - top);
@@ -192,18 +272,49 @@ pub(super) fn faded(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: F
         if blurred {
             row.visuals.mesh_bounds = row.visuals.mesh_bounds.expand(reach);
         }
+        vertices_all += row.visuals.mesh.vertices.len();
+        indices_all += row.visuals.mesh.indices.len();
         placed.row = Arc::new(row);
     }
     if reach_all > 0.0 {
         out.mesh_bounds = out.mesh_bounds.expand(reach_all);
     }
+    // The totals the painter reserves by, for the rows as they are now.
+    out.num_vertices = vertices_all;
+    out.num_indices = indices_all;
     Arc::new(out)
 }
 
 /// Copies of the glyph quads of `mesh` (its vertices `glyphs`, a row at
 /// `top` on screen) spread around them by [`Fade::blur_at`], appended to
 /// it; the glyphs' opacity is shared between each and its copies.
-pub(super) fn blur_copies(mesh: &mut egui::epaint::Mesh, glyphs: std::ops::Range<usize>, top: f32, fade: Fade) {
+/// Where the line is softened by `haze` as well, each vertex's copies
+/// spread as far, and take as much of its opacity, as the edge's blur or
+/// the haze, whichever is more there.
+pub(super) fn blur_copies_with(mesh: &mut egui::epaint::Mesh, glyphs: std::ops::Range<usize>, top: f32, fade: Fade, haze: Haze) {
+    let reach = |y: f32| fade.blur_at(y).max(haze.reach);
+    let spread = |y: f32| (BLUR_SPREAD * (fade.blur_at(y) / fade.blur.max(1e-3)).clamp(0.0, 1.0)).max(haze.spread);
+    spread_copies(mesh, glyphs, top, &BLUR_TAPS, reach, spread);
+}
+
+/// The copies of a row softened by `haze` alone (no edge blur near it):
+/// four, each the same reach and share at every height.
+pub(super) fn haze_copies(mesh: &mut egui::epaint::Mesh, glyphs: std::ops::Range<usize>, haze: Haze) {
+    spread_copies(mesh, glyphs, 0.0, &FAR_TAPS, |_| haze.reach, |_| haze.spread);
+}
+
+/// Copies of the glyph quads of `mesh` (its vertices `glyphs`, a row at
+/// `top` on screen) moved by `reach` px at their height along each of
+/// `taps`, appended to it; `share_of` each glyph's opacity goes to its
+/// copies, shared evenly, and the rest stays on the glyph.
+fn spread_copies(
+    mesh: &mut egui::epaint::Mesh,
+    glyphs: std::ops::Range<usize>,
+    top: f32,
+    taps: &[egui::Vec2],
+    reach: impl Fn(f32) -> f32,
+    share_of: impl Fn(f32) -> f32,
+) {
     let tris: Vec<u32> = mesh
         .indices
         .chunks_exact(3)
@@ -214,20 +325,20 @@ pub(super) fn blur_copies(mesh: &mut egui::epaint::Mesh, glyphs: std::ops::Range
     let base: Vec<egui::epaint::Vertex> = mesh.vertices[glyphs.clone()].to_vec();
     // The glyph's own share of its opacity and each copy's.
     let share = |y: f32| {
-        let spread = BLUR_SPREAD * (fade.blur_at(y) / fade.blur.max(1e-3)).clamp(0.0, 1.0);
-        (1.0 - spread, spread / BLUR_TAPS.len() as f32)
+        let spread = share_of(y).clamp(0.0, 1.0);
+        (1.0 - spread, spread / taps.len().max(1) as f32)
     };
     for v in &mut mesh.vertices[glyphs.clone()] {
         v.color = v.color.gamma_multiply(share(top + v.pos.y).0);
     }
-    mesh.vertices.reserve(base.len() * BLUR_TAPS.len());
-    mesh.indices.reserve(tris.len() * BLUR_TAPS.len());
-    for dir in BLUR_TAPS {
+    mesh.vertices.reserve(base.len() * taps.len());
+    mesh.indices.reserve(tris.len() * taps.len());
+    for &dir in taps {
         let first = mesh.vertices.len() as u32;
         for v in &base {
             let y = top + v.pos.y;
             let mut c = *v;
-            c.pos += dir * fade.blur_at(y);
+            c.pos += dir * reach(y);
             c.color = v.color.gamma_multiply(share(y).1);
             mesh.vertices.push(c);
         }
@@ -302,17 +413,31 @@ pub(super) fn cut_at_edges(mesh: &mut egui::epaint::Mesh, lo: f32, hi: f32) {
 /// [`faded`] when `g` at `pos` reaches into one of `fade`'s bands; `None`
 /// when it lies clear of them (or there is no fade) and is drawn as it is.
 pub(super) fn through(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: Option<Fade>) -> Option<Arc<Galley>> {
+    through_with(g, pos, color, fade, Haze::NONE)
+}
+
+/// [`through`] with the line softened by `haze` too: a line with a haze
+/// to draw goes through [`faded_with`] in the clear middle as well. The
+/// haze needs the soft edges: with them off (`fade` `None`) the line is
+/// drawn as it is.
+pub(super) fn through_with(g: &Galley, pos: egui::Pos2, color: Option<Color32>, fade: Option<Fade>, haze: Haze) -> Option<Arc<Galley>> {
     let ink = g.mesh_bounds.translate(pos.to_vec2());
-    fade.filter(|f| !f.clear(ink.top(), ink.bottom())).map(|f| faded(g, pos, color, f))
+    fade.filter(|f| haze.on() || !f.clear(ink.top(), ink.bottom())).map(|f| faded_with(g, pos, color, f, haze))
 }
 
 /// `g` at `pos` in `color`, thinned towards the view's edges by `fade`.
 pub(super) fn fade_galley(painter: &egui::Painter, pos: egui::Pos2, g: &Arc<Galley>, color: Color32, fade: Option<Fade>) {
+    fade_galley_with(painter, pos, g, color, fade, Haze::NONE);
+}
+
+/// [`fade_galley`] with the whole line softened by `haze` (a line far
+/// from the current one, [`Haze::far`]).
+pub(super) fn fade_galley_with(painter: &egui::Painter, pos: egui::Pos2, g: &Arc<Galley>, color: Color32, fade: Option<Fade>, haze: Haze) {
     if color.a() == 0 {
         return;
     }
     let (pos, g) = afloat(painter, pos, g);
-    match through(&g, pos, Some(color), fade) {
+    match through_with(&g, pos, Some(color), fade, haze) {
         Some(g) => {
             painter.galley(pos, g, color);
         }
@@ -322,24 +447,23 @@ pub(super) fn fade_galley(painter: &egui::Painter, pos: egui::Pos2, g: &Arc<Gall
     }
 }
 
-/// `g` to be drawn at the height of `pos` exactly, between whole pixels
-/// too: the renderer puts a text's origin on whole pixels, so a line that
-/// moves steps from one to the next (seen as a shake while it slows to its
-/// place, and as lines trembling against each other when each moves on its
-/// own). Returns the origin on whole pixels and the galley with its rows
-/// moved by the rest; what rests on whole pixels is drawn as it is, as
-/// sharp as ever. Across, the origin is left to the renderer.
+/// `g` to be drawn at `pos` exactly, between whole pixels too: the renderer
+/// puts a text's origin on whole pixels, so a line that moves steps from one
+/// to the next (seen as a shake while it slows to its place, or during
+/// center-aligned / duet focus growth). Returns the origin on whole pixels
+/// and the galley with its rows moved by the fractional remainder; what rests
+/// on whole pixels is drawn as it is, as sharp as ever.
 pub(super) fn afloat(painter: &egui::Painter, pos: egui::Pos2, g: &Arc<Galley>) -> (egui::Pos2, Arc<Galley>) {
     let ppp = painter.pixels_per_point();
-    let whole = pos2(pos.x, (pos.y * ppp).round() / ppp);
-    let rest = pos.y - whole.y;
-    if !rest.is_finite() || (rest * ppp).abs() < 0.02 {
+    let whole = pos2((pos.x * ppp).round() / ppp, (pos.y * ppp).round() / ppp);
+    let rest = pos - whole;
+    if !rest.x.is_finite() || !rest.y.is_finite() || (rest.x * ppp).abs().max((rest.y * ppp).abs()) < 0.02 {
         return (whole, g.clone());
     }
     let mut out = (**g).clone();
     for placed in &mut out.rows {
-        placed.pos.y += rest;
+        placed.pos += rest;
     }
-    out.mesh_bounds = out.mesh_bounds.translate(vec2(0.0, rest));
+    out.mesh_bounds = out.mesh_bounds.translate(rest);
     (whole, Arc::new(out))
 }

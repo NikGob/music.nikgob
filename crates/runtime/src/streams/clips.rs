@@ -104,10 +104,17 @@ impl Worker {
         };
         self.streaming.likes.entry(service).or_default().pulling = true;
         log::debug!("{service}: asking for the songs of {} new liked clips", videos.len());
+        let state = self.state.clone();
         self.streaming.spawn(async move {
             let mut songs = Songs::new();
             let mut misses = Vec::new();
             for v in &videos {
+                {
+                    let s = state.read();
+                    if !Self::sync_allowed(&s) || !s.prefs.allow_bg_enrichment() {
+                        break;
+                    }
+                }
                 match svc.song_for_video(v).await {
                     Ok(Some(s)) if s.id != v.id => {
                         songs.insert(v.id.id.clone(), s);
@@ -191,6 +198,9 @@ impl Worker {
     /// From the tick (the app in use): the next clip of the repair, when
     /// its turn has come.
     pub(crate) fn clips_tick(&mut self) {
+        if !self.background_enrichment() {
+            return;
+        }
         if std::mem::take(&mut self.streaming.clips.dirty) {
             self.after_like_change(crate::Held::Tracks(None), Vec::new());
         }

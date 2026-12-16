@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 authors = ["NikGob <https://github.com/NikGob>"]
 edition = "2024"
 rust-version = "1.98"
@@ -194,7 +194,6 @@ egui-winit = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d
 egui_extras = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 egui_glow = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 emath = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
-epaint = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "ba6790fe7cf46e58e8d27ce1524cbfdee745e938" }
 # winit (crmne/winit ed7caa9) patched to exit on Android MainEvent::Destroy and allow recreation (vendor/winit/README.nikgob.md).
 winit = { path = "vendor/winit" }
@@ -211,3 +210,7 @@ librqbit = { path = "vendor/librqbit" }
 librqbit-dht = { path = "vendor/librqbit-dht" }
 # librqbit-tracker-comms 9.0.1 patched with UDP/HTTP tracker backoff, 300s min interval, and single EVENT_COMPLETED (vendor/librqbit-tracker-comms/README.nikgob.md).
 librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
+
+# epaint 0.36.1 (crmne/egui ba6790f) patched for 0.05 px glyph curve flattening and atlas generation tracking (vendor/epaint/README.nikgob.md).
+[patch."https://github.com/crmne/egui"]
+epaint = { path = "vendor/epaint" }

@@ -8,8 +8,9 @@
 //! «Карта сети». A middle click on the button opens «Карта сети».
 //!
 //! A click on a free device moves what plays here there (a transfer); on a
-//! device that plays its own music it only makes this window its remote
-//! (an attach), and ⇄ in its row moves this queue over it. While this
+//! device with music of its own, playing or paused, it only makes this
+//! window its remote (an attach: its queue is kept), and ⇄ in its row moves
+//! this queue over it on purpose. While this
 //! computer plays nothing, a device that plays has a button that brings its
 //! music here instead, and the player offers the same as a small pill
 //! ([`handoff_candidate`]) until it is dismissed.
@@ -350,8 +351,9 @@ struct Place {
     selected: bool,
     /// Out of reach: shown, not chosen.
     enabled: bool,
-    /// It plays its own music (a click attaches).
-    plays: bool,
+    /// It has music of its own, playing or paused (a click attaches: its
+    /// queue is never written over by a click, only by ⇄).
+    session: bool,
     /// ⇄ in its row.
     swap: bool,
     /// Its music can come here (this computer plays nothing): the row's
@@ -385,7 +387,7 @@ fn places(state: &ViewState) -> Vec<Place> {
         second,
         selected: target.is_none(),
         enabled: true,
-        plays: false,
+        session: false,
         swap: attached,
         pull: false,
     }];
@@ -394,8 +396,8 @@ fn places(state: &ViewState) -> Vec<Place> {
     nodes.sort_by_key(|n| !n.online);
     for n in nodes {
         let is_target = target.is_some_and(|t| t.node_id == n.id);
-        let plays = peer_plays(n);
-        let pull = plays && idle_here;
+        let session = peer_session(n);
+        let pull = peer_plays(n) && idle_here;
         let second = n.playing.as_ref().filter(|_| n.online).map(|p| Second::Playing { line: track_line(&p.artists.join(", "), &p.title), paused: p.paused });
         out.push(Place {
             node: Some(n.id.clone()),
@@ -406,10 +408,10 @@ fn places(state: &ViewState) -> Vec<Place> {
             second,
             selected: is_target,
             enabled: n.online || is_target,
-            plays,
+            session,
             // Over what the window drives already only when it came there
             // by an attach (this queue is not there).
-            swap: plays && (!is_target || attached) && !pull,
+            swap: session && (!is_target || attached) && !pull,
             pull,
         });
     }
@@ -417,13 +419,14 @@ fn places(state: &ViewState) -> Vec<Place> {
 }
 
 /// A click on a place's row (`None`: nothing to send). This computer while
-/// another device plays: [`back_here`]. A device: attach to one that plays
-/// its own music, else move what plays here there.
+/// another device plays: [`back_here`]. A device: attach to one with music
+/// of its own (paused too: a transfer there would write its queue over
+/// with no undo), else move what plays here there.
 fn row_choice(p: &Place, state: &ViewState) -> Option<Command> {
     match &p.node {
         None => back_here(state),
         Some(_) if !p.enabled || p.selected => None,
-        Some(id) if p.plays => Some(Command::OutputAttach { node_id: id.clone() }),
+        Some(id) if p.session => Some(Command::OutputAttach { node_id: id.clone() }),
         Some(id) => Some(Command::OutputTransfer { node_id: Some(id.clone()) }),
     }
 }
@@ -450,6 +453,12 @@ fn plays_here(state: &ViewState) -> bool {
 /// A paired device in reach that plays its own music now.
 fn peer_plays(n: &MeshNodeView) -> bool {
     n.online && n.playing.as_ref().is_some_and(|p| !p.paused)
+}
+
+/// A paired device in reach with music of its own, playing or paused: a
+/// click drives it as it is; only ⇄ moves this queue over it.
+pub(crate) fn peer_session(n: &MeshNodeView) -> bool {
+    n.online && n.playing.is_some()
 }
 
 /// A device whose music can be picked up here ([`handoff_candidate`]).
@@ -1271,13 +1280,13 @@ mod tests {
         assert!(p[0].selected && !p[1].selected);
         assert_eq!(p[0].second, Some(Second::Device("Наушники".into())));
         assert_eq!(p[1].second, Some(Second::Playing { line: "Кино — Фонари".into(), paused: false }));
-        assert!(p[1].plays && p[1].pull && !p[1].swap, "nothing plays here: its music can come here");
-        assert!(!p[2].plays && !p[2].swap && !p[2].pull);
+        assert!(p[1].session && p[1].pull && !p[1].swap, "nothing plays here: its music can come here");
+        assert!(!p[2].session && !p[2].swap && !p[2].pull);
         assert!(!p[3].enabled, "out of reach");
         assert!(!p[0].swap && !p[0].pull);
         state.player.status = Status::Playing;
         let p = places(&state);
-        assert!(p[1].plays && p[1].swap && !p[1].pull, "this computer plays: ⇄ moves its queue there");
+        assert!(p[1].session && p[1].swap && !p[1].pull, "this computer plays: ⇄ moves its queue there");
     }
 
     /// While the window drives a device: that device is chosen, this
@@ -1299,21 +1308,26 @@ mod tests {
         assert!(attached[1].swap && attached[0].swap);
     }
 
-    /// A free device takes what plays here; one playing its own music is
-    /// only driven from here; this computer brings the music back after a
-    /// transfer, or after an attach goes back to its own queue; ⇄ moves.
+    /// A free device takes what plays here; one with music of its own,
+    /// playing or paused, is only driven by a click (its queue is written
+    /// over by ⇄ alone); this computer brings the music back after a
+    /// transfer, or after an attach goes back to its own queue.
     #[test]
     fn clicks_choose_transfer_or_attach() {
         let mut state = ViewState::default();
-        state.mesh.nodes = vec![node("pi", true, Some(false)), node("tv", true, Some(true)), node("phone", false, None)];
+        state.mesh.nodes = vec![node("pi", true, Some(false)), node("tv", true, Some(true)), node("box", true, None), node("phone", false, None)];
         let p = places(&state);
         assert_eq!(row_choice(&p[0], &state), None);
         assert_eq!(row_choice(&p[1], &state), Some(Command::OutputAttach { node_id: "pi".into() }));
-        assert_eq!(row_choice(&p[2], &state), Some(Command::OutputTransfer { node_id: Some("tv".into()) }), "paused is free");
-        assert_eq!(row_choice(&p[3], &state), None, "out of reach");
+        assert_eq!(row_choice(&p[2], &state), Some(Command::OutputAttach { node_id: "tv".into() }), "a paused queue is kept");
+        assert!(p[2].swap && !p[2].pull, "a paused device: ⇄ writes it over on purpose");
+        assert_eq!(row_choice(&p[3], &state), Some(Command::OutputTransfer { node_id: Some("box".into()) }), "nothing there: the music goes");
+        assert!(!p[3].swap && !p[3].pull);
+        assert_eq!(row_choice(&p[4], &state), None, "out of reach");
         assert_eq!(pull_choice(&p[1]), Some(Command::OutputPull { node_id: "pi".into() }));
         assert_eq!(pull_choice(&p[2]), None, "a paused device has no pull");
         assert_eq!(swap_choice(&p[1]), Command::OutputTransfer { node_id: Some("pi".into()) });
+        assert_eq!(swap_choice(&p[2]), Command::OutputTransfer { node_id: Some("tv".into()) });
 
         state.target = Some(target("pi", RemoteHow::Transferred));
         let moved = places(&state);

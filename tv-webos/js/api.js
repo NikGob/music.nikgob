@@ -1,0 +1,159 @@
+(function (root) {
+  'use strict';
+  const enc = encodeURIComponent;
+  const kinds = ['track', 'album', 'artist', 'playlist'];
+  class ApiError extends Error {
+    constructor(code, status = 0, message = code) {
+      super(message);
+      this.code = code;
+      this.status = status;
+    }
+  }
+
+  function origin(input) {
+    const raw = input.trim();
+    if (!raw || /[\\?#@\s]/.test(raw)) throw new ApiError('address');
+    let url;
+    try {
+      url = new URL(/:\/\//.test(raw) ? raw : 'http://' + raw);
+    } catch (_) { throw new ApiError('address'); }
+    if (!/^https?:$/.test(url.protocol) || url.pathname !== '/') throw new ApiError('address');
+    if (!/:\d+\/?$/.test(raw)) url.port = '47210';
+    return url.origin;
+  }
+
+  function stateOf(data) {
+    const s = data && (data.state || data);
+    if (!s || !['playing', 'paused', 'stopped', 'buffering'].includes(s.status) ||
+        !Number.isFinite(s.position_ms) || !Number.isFinite(s.rate)) throw new ApiError('invalid');
+    return s;
+  }
+
+  function list(value) {
+    if (!Array.isArray(value)) throw new ApiError('invalid');
+    return value;
+  }
+
+  class Api {
+    constructor(host, secret, request = fetch) {
+      this.base = origin(host);
+      this.token = secret.trim();
+      if (!this.token || /\s/.test(this.token)) throw new ApiError('unauthorized');
+      this.request = (url, options) => request(url, options);
+      this.rights = [];
+    }
+
+    async json(path, body) {
+      const headers = { Authorization: 'Bearer ' + this.token };
+      const controller = new AbortController();
+      const options = { headers, signal: controller.signal, credentials: 'omit',
+        redirect: 'error', cache: 'no-store', referrerPolicy: 'same-origin' };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        options.method = 'POST';
+        options.body = JSON.stringify(body);
+      }
+      const timer = setTimeout(() => controller.abort(), 9000);
+      try {
+        const response = await this.request(this.base + '/v1/' + path, options);
+        const data = await response.json().catch(() => null);
+        if (!response.ok) throw new ApiError(data && data.error || 'http', response.status, data && data.message);
+        if (!data) throw new ApiError('invalid');
+        return data;
+      } catch (e) {
+        if (e instanceof ApiError) throw e;
+        throw new ApiError(controller.signal.aborted ? 'timeout' : 'network');
+      } finally { clearTimeout(timer); }
+    }
+
+    async connect(remote) {
+      this.rights = [];
+      const info = await this.json('token');
+      if (info.actor !== 'guest' || !Array.isArray(info.rights) || info.rights.includes('library'))
+        throw new ApiError('guestOnly');
+      if (!info.rights.includes('read') || !info.rights.includes(remote ? 'player' : 'media'))
+        throw new ApiError(remote ? 'needPlayer' : 'needMedia');
+      const state = stateOf(await this.json('state'));
+      this.rights = info.rights;
+      return state;
+    }
+
+    tokenUrl(path) {
+      return this.base + '/v1/' + path + '?token=' + enc(this.token);
+    }
+    audio(id) {
+      if (!this.rights.includes('media')) throw new ApiError('needMedia');
+      return this.tokenUrl('media/tracks/' + enc(id) + '/audio');
+    }
+    cover(item) {
+      // Only accept relative album paths. A service cover may redirect.
+      const m = /^\/v1\/media\/albums\/([a-zA-Z0-9_-]+)\/cover$/.exec(item.cover);
+      return m && this.rights.includes('media') ? this.tokenUrl('media/albums/' + m[1] + '/cover') : '';
+    }
+    playlists() { return this.json('playlists').then(list); }
+    track(id) { return this.json('tracks/' + enc(id)); }
+    lyrics(id) { return this.json('tracks/' + enc(id) + '/lyrics'); }
+    queue() { return this.json('queue'); }
+    async playEntry(entry) {
+      if (!this.rights.includes('queue')) throw new ApiError('needPlayer');
+      if (!Number.isSafeInteger(entry) || entry < 0) throw new ApiError('invalid');
+      return stateOf(await this.json('queue/' + entry + '/play', {}));
+    }
+
+    async search(query, kind, offset = 0, limit = 6) {
+      if (!query.trim() || !kinds.includes(kind) || offset < 0 || offset >= 250)
+        throw new ApiError('bad_request');
+      limit = Math.min(limit, 50, 250 - offset);
+      const data = await this.json('search?q=' + enc(query.trim()) + '&kind=' + kind +
+        '&offset=' + offset + '&limit=' + limit);
+      const items = list(data[kind + 's']);
+      const end = offset + items.length;
+      return { items, more: end < 250 && items.length === limit && (kind !== 'track' || end < data.track_total) };
+    }
+
+    async detail(kind, id, offset = 0, limit = 6) {
+      if (!['album', 'artist', 'playlist'].includes(kind)) throw new ApiError('bad_request');
+      const path = kind + 's/' + enc(id);
+      const d = await this.json(kind === 'album' ? path : path + '?offset=' + offset + '&limit=' + limit);
+      const tracks = list(d.tracks);
+      const total = kind === 'playlist' ? d.playlist.track_count : kind === 'artist' ? d.tracks_total : tracks.length;
+      const items = kind === 'album' ? tracks.slice(offset, offset + limit) : tracks;
+      return { items, more: offset + items.length < total, total };
+    }
+
+    async command(action, body = {}) {
+      if (!this.rights.includes('player')) throw new ApiError('needPlayer');
+      if (!['play', 'resume', 'pause', 'toggle', 'seek', 'previous', 'next'].includes(action))
+        throw new ApiError('bad_request');
+      return stateOf(await this.json('player/' + action, body));
+    }
+
+    subscribe(onState, onOffline) {
+      let source, timer, closed = false, delay = 1000;
+      const retry = () => {
+        source.close();
+        if (closed) return;
+        onOffline();
+        timer = setTimeout(open, delay);
+        delay = Math.min(30000, delay * 2);
+      };
+      const open = () => {
+        if (closed) return;
+        source = new EventSource(this.tokenUrl('events'));
+        source.addEventListener('state', e => {
+          if (closed) return;
+          let state;
+          try { state = stateOf(JSON.parse(e.data)); } catch (_) { return; }
+          delay = 1000;
+          onState(state);
+        });
+        source.onerror = retry;
+      };
+      open();
+      return () => { closed = true; clearTimeout(timer); source.close(); };
+    }
+  }
+  const api = { Api, ApiError, stateOf, origin };
+  if (typeof module !== 'undefined') module.exports = api;
+  else root.TVApi = api;
+})(globalThis);

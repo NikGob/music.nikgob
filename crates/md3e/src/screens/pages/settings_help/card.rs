@@ -652,7 +652,16 @@ impl Layout {
         let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("settings-help-measure")));
         let choices = row.id.choices_in(loc);
         let kind = if matches!(body, Body::All | Body::Table) || !samples { None } else { row.id.preview() };
-        let width = if body == Body::Table { TABLE_W } else { CARD_W };
+        let width = match (body, row.id) {
+            (Body::Table, SettingId::Preset(area)) => {
+                let cols = area.names().len();
+                let want = if cols > 4 { 150.0 + cols as f32 * 64.0 } else { TABLE_W };
+                let max_w = (ctx.content_rect().width() - 2.0 * PAD - 32.0).max(TABLE_W);
+                want.min(max_w).max(TABLE_W)
+            }
+            (Body::Table, _) => TABLE_W,
+            _ => CARD_W,
+        };
         let (title, help) = match body {
             Body::Option(i) => (format!("{} · {}", row.label, choices[i].label), choices[i].help.to_owned()),
             _ if row.id.beta() => (row.label.clone(), settings_misc_in(loc).beta_card.to_owned() + row.id.help_in(loc)),

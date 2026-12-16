@@ -177,7 +177,16 @@ impl Worker {
         self.recs_prefs_changed();
         self.radio_source_changed();
         self.preload_next();
-        self.discord_update();
+        self.discord_sync_prefs();
+        self.align_settings();
+        self.sound_neural_prefs();
+        self.resume_online_torrents();
+        self.update_import_network();
+        let previews = {
+            let s = self.state.read();
+            s.prefs.stream_analysis && s.prefs.allow_bg_previews()
+        };
+        self.stream_analysis_pref(previews && !self.effective_offline());
         if !self.effective_offline() {
             self.start_enrich();
         }
@@ -234,6 +243,9 @@ impl Worker {
             self.storage_changed();
             self.quality.kick();
         }
+        if old.allow_bg_enrichment() != p.allow_bg_enrichment() {
+            self.update_import_network();
+        }
         self.import_prefs(&p);
         if let Some(dir) = wanted_masters {
             self.move_masters_dir(dir);
@@ -255,7 +267,10 @@ impl Worker {
         {
             self.embed_lyrics(track);
         }
-        if old.gapless != p.gapless {
+        if old.low_bandwidth && !p.low_bandwidth {
+            self.resume_online_torrents();
+        }
+        if old.gapless != p.gapless || old.low_bandwidth != p.low_bandwidth {
             self.preload_next();
         }
         if old.output_device != p.output_device {
@@ -292,7 +307,7 @@ impl Worker {
         if old.album_mode != p.album_mode {
             self.load_home();
         }
-        if old.auto_download_limit != p.auto_download_limit {
+        if old.auto_download_limit != p.auto_download_limit || old.allow_bg_upgrades() != p.allow_bg_upgrades() {
             self.wish_tick();
         }
         // A source turned on: what was not found is searched for again once
@@ -316,10 +331,13 @@ impl Worker {
         if old.stream_cache_mb != p.stream_cache_mb {
             self.apply_stream_cache();
         }
-        if old.stream_analysis != p.stream_analysis {
-            self.stream_analysis_pref(p.stream_analysis);
+        if old.allow_bg_enrichment() != p.allow_bg_enrichment() && p.allow_bg_enrichment() {
+            self.start_enrich();
         }
-        if (old.sound_neural, old.sound_device) != (p.sound_neural, p.sound_device) {
+        if old.stream_analysis != p.stream_analysis || old.allow_bg_previews() != p.allow_bg_previews() {
+            self.stream_analysis_pref(p.stream_analysis && p.allow_bg_previews() && !self.effective_offline());
+        }
+        if (old.sound_neural, old.sound_device, old.allow_bg_previews()) != (p.sound_neural, p.sound_device, p.allow_bg_previews()) {
             self.sound_neural_prefs();
         }
         if old.mixes_downloaded_only != p.mixes_downloaded_only && old.offline_mode == p.offline_mode {
@@ -365,7 +383,7 @@ impl Worker {
         if !old.autoplay && p.autoplay {
             self.publish_player();
         }
-        if old.discord_rpc != p.discord_rpc {
+        if old.discord_rpc != p.discord_rpc || old.low_bandwidth != p.low_bandwidth {
             self.discord_sync_prefs();
         }
         if lang_changed {

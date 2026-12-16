@@ -129,9 +129,26 @@ pub fn section_header_with(ui: &mut Ui, title: &str, action: Option<(&str, Icon)
     clicked
 }
 
-/// A horizontally scrolling row of cards.
+fn paint_side_fade(painter: &egui::Painter, rect: Rect, bg: Color32, left_to_right: bool) {
+    let mut mesh = egui::Mesh::default();
+    let (l_col, r_col) = if left_to_right {
+        (bg, Color32::TRANSPARENT)
+    } else {
+        (Color32::TRANSPARENT, bg)
+    };
+    mesh.colored_vertex(rect.left_top(), l_col);
+    mesh.colored_vertex(rect.right_top(), r_col);
+    mesh.colored_vertex(rect.right_bottom(), r_col);
+    mesh.colored_vertex(rect.left_bottom(), l_col);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+/// A horizontally scrolling row of cards, with subtle edge fades and hover
+/// chevron scroll buttons on desktop when overflowing.
 pub fn card_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
-    crate::horizontal_scroll(ui, id).show(ui, |ui| {
+    let out = crate::horizontal_scroll(ui, id).show(ui, |ui| {
         ui.add_space(4.0);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = CARD_GAP;
@@ -140,6 +157,60 @@ pub fn card_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
         });
         ui.add_space(6.0);
     });
+    let ctx = ui.ctx().clone();
+    let view = out.inner_rect;
+    let max_x = (out.content_size.x - view.width()).max(0.0);
+    if crate::is_phone(&ctx) || max_x <= 1.0 || !(view.width() > 64.0) || !(view.height() > 1.0) || !ui.is_rect_visible(view) {
+        return;
+    }
+    let off_x = out.state.offset.x;
+    let can_left = off_x > 1.0;
+    let can_right = off_x < max_x - 1.0;
+    let theme = Theme::get(&ctx);
+    let fade_w = 22.0_f32.min(view.width() * 0.15);
+    let painter = ui.painter().with_clip_rect(view.intersect(ui.clip_rect()));
+    if can_left {
+        let r = Rect::from_min_max(view.min, pos2(view.left() + fade_w, view.bottom()));
+        paint_side_fade(&painter, r, theme.scheme.surface.gamma_multiply(0.92), true);
+    }
+    if can_right {
+        let r = Rect::from_min_max(pos2(view.right() - fade_w, view.top()), view.max);
+        paint_side_fade(&painter, r, theme.scheme.surface.gamma_multiply(0.92), false);
+    }
+
+    let d = Size::S.height();
+    if view.height() < d {
+        return;
+    }
+    let hovered = !crate::suppress_hover(&ctx) && ui.rect_contains_pointer(view);
+    let row_id = ui.id().with(("card-row-arrows", id));
+    let show_left = anim::fraction(&ctx, row_id.with("l"), f32::from(u8::from(hovered && can_left)), theme.motion.fast_effects).clamp(0.0, 1.0);
+    let show_right = anim::fraction(&ctx, row_id.with("r"), f32::from(u8::from(hovered && can_right)), theme.motion.fast_effects).clamp(0.0, 1.0);
+    let min_cy = d * 0.5 + 4.0;
+    let max_cy = view.height() - d * 0.5 - 4.0;
+    let cy = if max_cy >= min_cy {
+        view.top() + (view.height() * 0.42).clamp(min_cy, max_cy)
+    } else {
+        view.center().y
+    };
+    let step = (view.width() * 0.72).max(CARD_W + CARD_GAP);
+
+    if show_left > 0.01 {
+        let btn_rect = Rect::from_center_size(pos2(view.left() + 8.0 + d * 0.5, cy), vec2(d, d));
+        let mut bui = ui.new_child(UiBuilder::new().max_rect(btn_rect).id_salt(row_id.with("btn-l")));
+        bui.multiply_opacity(show_left);
+        if bui.add(IconButton::new(Icon::ChevronLeft).size(Size::S).style(Style::Tonal).id_salt(row_id.with("ib-l"))).clicked() {
+            crate::scroll_wheel::impulse_x(&ctx, step);
+        }
+    }
+    if show_right > 0.01 {
+        let btn_rect = Rect::from_center_size(pos2(view.right() - 8.0 - d * 0.5, cy), vec2(d, d));
+        let mut bui = ui.new_child(UiBuilder::new().max_rect(btn_rect).id_salt(row_id.with("btn-r")));
+        bui.multiply_opacity(show_right);
+        if bui.add(IconButton::new(Icon::ChevronRight).size(Size::S).style(Style::Tonal).id_salt(row_id.with("ib-r"))).clicked() {
+            crate::scroll_wheel::impulse_x(&ctx, -step);
+        }
+    }
 }
 
 /// `text` in `role` and `color`, wrapped to `width` in at most `rows` rows

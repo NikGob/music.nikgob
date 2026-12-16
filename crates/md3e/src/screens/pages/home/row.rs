@@ -506,17 +506,21 @@ pub fn show(ui: &mut Ui, grid: Grid, row: Row<'_>, mut card: impl FnMut(&mut Ui,
     let hovered = row.live && !occluded && ui.rect_contains_pointer(view);
     if row.live && max > 0.0 {
         if hovered {
-            let turn = ctx.input_mut(|i| {
+            let (turn, shift) = ctx.input_mut(|i| {
                 let turn = Turn::of(&i.events);
-                // The sideways scroll is the row's, all of it (egui hands
-                // a notch out over a few frames); the page keeps the
-                // plain wheel.
+                let shift = i.modifiers.shift;
+                // The sideways scroll is the row's, all of it (the page keeps
+                // the plain wheel).
                 i.smooth_scroll_delta.x = 0.0;
-                if i.modifiers.shift {
+                if shift {
                     i.smooth_scroll_delta.y = 0.0;
                 }
-                turn
+                (turn, shift)
             });
+            crate::scroll_wheel::claim_x(&ctx);
+            if shift {
+                crate::scroll_wheel::claim_y(&ctx);
+            }
             if turn.cards != 0.0 {
                 state.end_turn();
                 state.step(turn.cards as i64, pitch, max);
@@ -616,7 +620,7 @@ pub fn show(ui: &mut Ui, grid: Grid, row: Row<'_>, mut card: impl FnMut(&mut Ui,
         let d = Size::S.height();
         let y = row.top + row.arrows_at - d / 2.0;
         let button = |icon: Icon, tip: &'static str, salt: &'static str| IconButton::new(icon).size(Size::S).style(Style::Tonal).tooltip(tip).id_salt(id.with(salt));
-        let on = hovered && !state.dragging() && !crate::is_phone(&ctx);
+        let on = hovered && !state.dragging() && !crate::suppress_hover(&ctx);
         let back = Rect::from_min_size(pos2(view.left() + ARROW_INSET, y), Vec2::splat(d));
         let clicked = arrow(ui, id.with("back"), on && state.can_back(), back, button(Icon::ChevronLeft, nikgob_core::i18n::common().back, "home-row-back"));
         if clicked.is_some_and(|r| r.clicked()) {

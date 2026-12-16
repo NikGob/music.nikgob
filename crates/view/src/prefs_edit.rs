@@ -69,6 +69,34 @@ impl Prefs {
 mod tests {
     use crate::{PrefPatch, Prefs};
 
+    #[test]
+    fn data_saver_preserves_individual_choices_and_old_defaults() {
+        let mut p: Prefs = serde_json::from_str("{}").unwrap();
+        let allowed = |p: &Prefs| [
+            p.allow_bg_recs(), p.allow_bg_enrichment(), p.allow_bg_upgrades(), p.allow_bg_previews(),
+        ];
+        assert!(!p.is_low_bandwidth());
+        assert_eq!(allowed(&p), [true; 4]);
+        for (i, patch) in [
+            PrefPatch::NetBgRecs(false),
+            PrefPatch::NetBgEnrichment(false),
+            PrefPatch::NetBgUpgrades(false),
+            PrefPatch::NetBgPreviews(false),
+        ].into_iter().enumerate() {
+            let mut edited = p.clone();
+            patch.apply(&mut edited);
+            let mut expected = [true; 4];
+            expected[i] = false;
+            assert_eq!(allowed(&edited), expected);
+        }
+        PrefPatch::NetBgPreviews(false).apply(&mut p);
+        PrefPatch::LowBandwidth(true).apply(&mut p);
+        let mut restored: Prefs = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        assert_eq!(allowed(&restored), [false; 4]);
+        PrefPatch::LowBandwidth(false).apply(&mut restored);
+        assert_eq!(allowed(&restored), [true, true, true, false]);
+    }
+
     /// The page changed one row on a copy from before the size was set
     /// (the runtime had not got that far when the page drew): the size the
     /// user set stays, and the row's change is made. Sending the whole copy

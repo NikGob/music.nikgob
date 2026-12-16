@@ -518,6 +518,9 @@ impl Worker {
     /// the items whose next search came, then new ones, the worst files
     /// first. With «Никогда», the items that wait go.
     pub(crate) fn upgrade_tick(&mut self) {
+        if !self.background_upgrades() {
+            return;
+        }
         let (every, bar, _) = self.upgrade_prefs();
         if every.period().is_none() {
             self.upgrades_off();
@@ -593,7 +596,7 @@ impl Worker {
                 backoff_dirty = true;
                 continue;
             }
-            let (started, touched) = self.wish_search_item_batch(item, false);
+            let (started, touched) = self.wish_search_item_batch(item, false, false);
             dirty |= touched;
             if started {
                 self.streaming.wish.upgrade_runs.push(now_ms);

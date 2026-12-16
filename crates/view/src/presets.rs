@@ -24,17 +24,21 @@ pub static CUSTOM: &str = view_in(Locale::Ru).preset_custom;
 /// The presets' names per area and locale, from the i18n table.
 static RECS_RU: [&str; 3] = [view_in(Locale::Ru).preset_recs_0, view_in(Locale::Ru).preset_recs_1, view_in(Locale::Ru).preset_recs_2];
 static RECS_EN: [&str; 3] = [view_in(Locale::En).preset_recs_0, view_in(Locale::En).preset_recs_1, view_in(Locale::En).preset_recs_2];
-static LYRICS_RU: [&str; 4] = [
+static LYRICS_RU: [&str; 6] = [
     view_in(Locale::Ru).preset_lyrics_0,
     view_in(Locale::Ru).preset_lyrics_1,
     view_in(Locale::Ru).preset_lyrics_2,
     view_in(Locale::Ru).preset_lyrics_3,
+    view_in(Locale::Ru).preset_lyrics_4,
+    view_in(Locale::Ru).preset_lyrics_5,
 ];
-static LYRICS_EN: [&str; 4] = [
+static LYRICS_EN: [&str; 6] = [
     view_in(Locale::En).preset_lyrics_0,
     view_in(Locale::En).preset_lyrics_1,
     view_in(Locale::En).preset_lyrics_2,
     view_in(Locale::En).preset_lyrics_3,
+    view_in(Locale::En).preset_lyrics_4,
+    view_in(Locale::En).preset_lyrics_5,
 ];
 static TRACK_RU: [&str; 3] = [view_in(Locale::Ru).preset_track_0, view_in(Locale::Ru).preset_track_1, view_in(Locale::Ru).preset_track_2];
 static TRACK_EN: [&str; 3] = [view_in(Locale::En).preset_track_0, view_in(Locale::En).preset_track_1, view_in(Locale::En).preset_track_2];
@@ -220,7 +224,7 @@ struct LyricsRow {
     soft_edges: bool,
 }
 
-const LYRICS: [LyricsRow; 4] = [
+const LYRICS: [LyricsRow; 6] = [
     // «Караоке»: the sung part fills syllable by syllable behind a soft
     // front a letter or so wide and floats up a little; the other lines
     // dimmed, the edges of the text soft. Calm, the default.
@@ -273,6 +277,35 @@ const LYRICS: [LyricsRow; 4] = [
         glow: false,
         cascade: false,
         soft_edges: false,
+    },
+    // «Фокус»: the line being sung stands forward in an even light and
+    // the word being sung flares on it and lets go before the next one
+    // comes, so a quick run of words never lights up all at once; the
+    // other lines step back and soften with their distance.
+    LyricsRow {
+        style: 1,
+        unit: crate::LYRICS_BY_WORDS,
+        light: Some((0.65, 0.25)),
+        jump: None,
+        lift: None,
+        dim: 0.75,
+        glow: true,
+        cascade: true,
+        soft_edges: true,
+    },
+    // «Волна»: the letters go up one after another on a low, slightly
+    // quicker and smoother jump than «Прыжок», a ripple running along
+    // the line rather than words bouncing.
+    LyricsRow {
+        style: 2,
+        unit: crate::LYRICS_BY_LETTERS,
+        light: Some((0.65, 0.45)),
+        jump: Some((0.6, 1.15)),
+        lift: None,
+        dim: 0.65,
+        glow: true,
+        cascade: true,
+        soft_edges: true,
     },
 ];
 
@@ -910,6 +943,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// «Фокус» and «Волна» come after the four looks there were, so a
+    /// chosen look keeps its place; both locales name the same six.
+    #[test]
+    fn the_lyrics_looks_keep_their_places_in_both_locales() {
+        let (ru, en) = (Area::Lyrics.names_in(Locale::Ru), Area::Lyrics.names_in(Locale::En));
+        assert_eq!(ru.len(), LYRICS.len());
+        assert_eq!(en.len(), LYRICS.len());
+        assert_eq!(ru, ["Караоке", "Спокойно", "Прыжок", "Чётко", "Фокус", "Волна"]);
+        assert_eq!(en, ["Karaoke", "Calm", "Bounce", "Crisp", "Focus", "Wave"]);
+        for n in 0..LYRICS.len() {
+            assert!(!Area::Lyrics.values(n).is_empty(), "{n}");
+        }
+        assert!(Area::Lyrics.values(LYRICS.len()).is_empty());
+    }
+
+    /// «Фокус» is the timed Focus (a word at a time, its light and
+    /// smoothness its own), not «Спокойно» again; «Волна» is a lower,
+    /// quicker wave by letters, not «Прыжок» again. Every value is inside
+    /// what its row allows.
+    #[test]
+    fn focus_and_wave_are_looks_of_their_own() {
+        let (calm, bounce, focus, wave) = (&LYRICS[1], &LYRICS[2], &LYRICS[4], &LYRICS[5]);
+        assert_eq!((focus.style, calm.style), (1, 1));
+        assert_eq!(focus.unit, crate::LYRICS_BY_WORDS);
+        assert!(focus.light.is_some() && calm.light.is_none());
+        assert!(focus.jump.is_none() && focus.lift.is_none());
+        assert_eq!((wave.style, bounce.style), (2, 2));
+        assert_eq!(wave.unit, crate::LYRICS_BY_LETTERS);
+        assert_ne!(wave.unit, bounce.unit);
+        let ((height, speed), (b_height, b_speed)) = (wave.jump.unwrap(), bounce.jump.unwrap());
+        assert!(height < b_height && speed > b_speed, "lower and quicker than «Прыжок»");
+        assert!(wave.lift.is_none());
+        for (n, r) in LYRICS.iter().enumerate() {
+            assert!(r.style <= 2 && r.unit <= crate::LYRICS_BY_WORDS, "{n}");
+            assert!((0.0..=1.0).contains(&r.dim), "{n}");
+            if let Some((light, smooth)) = r.light {
+                assert!((0.0..=1.0).contains(&light) && (0.0..=1.0).contains(&smooth), "{n}");
+            }
+            if let Some((height, speed)) = r.jump {
+                assert!((0.0..=2.0).contains(&height) && (0.5..=2.0).contains(&speed), "{n}");
+            }
+            if let Some(lift) = r.lift {
+                assert!((0.0..=1.0).contains(&lift), "{n}");
+            }
+        }
+        // Each is found as itself and as no other.
+        for n in [4, 5] {
+            let p = Area::Lyrics.with(&Prefs::first_start(), n);
+            assert_eq!(Area::Lyrics.current(&p), Some(n));
+            assert_eq!(Area::Lyrics.current(&Area::Lyrics.with(&p, 0)), Some(0));
+        }
+    }
+
+    /// A look changes its own rows only: the size, the lead, the return,
+    /// the soft edges' depth and blur stay; «Фокус» over «Волна» leaves the
+    /// wave's jump as it was (it is not Focus's), so «Волна» again finds it.
+    #[test]
+    fn a_lyrics_look_leaves_the_other_rows() {
+        let base = Prefs {
+            lyrics_scale: 1.2,
+            lyrics_lead: 0.2,
+            lyrics_return_s: 2.5,
+            lyrics_soft_strength: 0.7,
+            lyrics_soft_depth: 0.3,
+            lyrics_soft_fade: 0.4,
+            ..Prefs::first_start()
+        };
+        for n in 0..LYRICS.len() {
+            let p = Area::Lyrics.with(&base, n);
+            assert_eq!(
+                (p.lyrics_scale, p.lyrics_lead, p.lyrics_return_s, p.lyrics_soft_strength, p.lyrics_soft_depth, p.lyrics_soft_fade),
+                (1.2, 0.2, 2.5, 0.7, 0.3, 0.4),
+                "{n}"
+            );
+        }
+        let wave = Area::Lyrics.with(&base, 5);
+        let focus = Area::Lyrics.with(&wave, 4);
+        assert_eq!((focus.lyrics_wave_jump, focus.lyrics_jump_speed), (wave.lyrics_wave_jump, wave.lyrics_jump_speed));
+        assert_eq!(Area::Lyrics.current(&focus), Some(4));
+        assert_eq!(Area::Lyrics.current(&Area::Lyrics.with(&focus, 5)), Some(5));
+    }
+
+    /// «Свои» survives going through the new looks one after another.
+    #[test]
+    fn custom_survives_the_new_lyrics_looks() {
+        let mut p = Prefs { lyrics_dim: 0.33, lyrics_wave_jump: 1.7, lyrics_style: 2, ..Prefs::first_start() };
+        assert_eq!(Area::Lyrics.current(&p), None);
+        let mine = Area::Lyrics.snapshot(&p);
+        for n in [4, 5, 1, 4, 0, 5] {
+            Area::Lyrics.apply(&mut p, n);
+            assert_eq!(Area::Lyrics.current(&p), Some(n));
+            assert!(Area::Lyrics.custom_shown(&p));
+        }
+        let back = Area::Lyrics.custom(&p).expect("kept for «Свои»");
+        assert_eq!(Area::Lyrics.snapshot(&back), mine);
+        assert_eq!(Area::Lyrics.current(&back), None);
     }
 
     #[test]

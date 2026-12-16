@@ -26,6 +26,7 @@ pub mod icons;
 #[cfg(target_os = "android")]
 mod no_rfd;
 pub mod prof;
+pub mod scroll_wheel;
 pub mod shot;
 pub mod theme;
 pub mod tokens;
@@ -68,11 +69,62 @@ pub fn set_touch_mode(ctx: &egui::Context, touch: bool) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("md3e-touch-mode"), touch));
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ScrollHoverState {
+    suppressed_until: f64,
+    anchor: Option<egui::Pos2>,
+}
+
+impl Default for ScrollHoverState {
+    fn default() -> Self {
+        Self { suppressed_until: f64::NEG_INFINITY, anchor: None }
+    }
+}
+
+/// Updates desktop scroll-active hover suppression once per frame so cards,
+/// rows, and tooltips do not strobe under a stationary cursor while scrolling.
+/// Releases immediately once the user moves the pointer `>= 3.5 dp` after scroll
+/// settles, or after a brief `140 ms` cooldown.
+pub fn update_scroll_hover(ctx: &egui::Context) {
+    if is_phone(ctx) {
+        return;
+    }
+    let (now, pos, scroll_delta) = ctx.input(|i| (i.time, i.pointer.hover_pos(), i.smooth_scroll_delta));
+    let active = scroll_wheel::is_gliding(ctx)
+        || scroll_speed_dp_s(ctx) > 20.0
+        || scroll_delta.length_sq() > 1.0;
+    let key = egui::Id::new("md3e-scroll-hover");
+    ctx.data_mut(|d| {
+        let st = d.get_temp_mut_or_default::<ScrollHoverState>(key);
+        if active {
+            st.suppressed_until = now + 0.14;
+            st.anchor = pos;
+        } else if now < st.suppressed_until {
+            if let (Some(a), Some(p)) = (st.anchor, pos)
+                && a.distance(p) >= 3.5
+            {
+                st.suppressed_until = f64::NEG_INFINITY;
+                st.anchor = None;
+            }
+        }
+    });
+}
+
+/// Returns true while active desktop scrolling (or its brief settle cooldown)
+/// is suppressing noisy content hover highlights.
+pub fn is_scroll_hover_suppressed(ctx: &egui::Context) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<ScrollHoverState>(egui::Id::new("md3e-scroll-hover")))
+        .is_some_and(|st| now < st.suppressed_until)
+}
+
 /// Returns true when pointer-hover effects and hover-only animations should be
-/// suppressed (touch screens; false for desktop mouse even in a narrow window).
+/// suppressed (touch screens, or actively scrolling on desktop).
 pub fn suppress_hover(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp::<bool>(egui::Id::new("md3e-touch-mode")))
-        .unwrap_or_else(|| is_phone(ctx))
+    let touch = ctx
+        .data(|d| d.get_temp::<bool>(egui::Id::new("md3e-touch-mode")))
+        .unwrap_or_else(|| is_phone(ctx));
+    touch || is_scroll_hover_suppressed(ctx)
 }
 
 /// Marks whether a horizontal shelf or swipe gesture owns the active touch drag,
@@ -276,6 +328,21 @@ fn locked_scroll_area(
     }
 
     let phone_fling = is_phone(ctx);
+    // On desktop, `update_drag_axis` is not driven by touch swipes, so running
+    // the touch axis-lock state machine on horizontal shelves would keep
+    // `DragAxis::Undecided` and pin horizontal shelves to `st.anchor` on press.
+    if !phone_fling && !vertical {
+        let source = if allow_drag { ScrollSource::ALL } else { ScrollSource::MOUSE_WHEEL };
+        let mut area = egui::ScrollArea::horizontal()
+            .auto_shrink([false, true])
+            .id_salt(id)
+            .scroll_source(source)
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden);
+        if reset {
+            area = area.horizontal_scroll_offset(0.0);
+        }
+        return area;
+    }
     let fling_key = scroll_id.with("phone-fling");
     let mut pf: PhoneFling = if phone_fling && !reset {
         ctx.data(|d| d.get_temp(fling_key)).unwrap_or_default()

@@ -274,7 +274,7 @@ impl Worker {
                 tracks_asked: self.library_load.tracks_asked,
                 release_sort: s.library.release_sort,
                 track_sort: s.library.track_sort,
-                only_local: self.offline || s.network_offline || s.prefs.library_only_downloaded,
+                only_local: self.offline || s.network_offline || s.prefs.offline_mode || s.prefs.library_only_downloaded,
                 locale: s.prefs.resolved_locale(),
             }
         };

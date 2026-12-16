@@ -174,6 +174,15 @@ impl Pacer {
     pub fn resync(&mut self) {
         self.anim = None;
     }
+
+    /// Expected frame duration (seconds) for the display's known refresh rate,
+    /// used to keep egui's post-idle `predicted_dt` accurate on 120/144/240 Hz
+    /// monitors instead of falling back to 1/60 s.
+    pub fn predicted_dt(&self) -> Option<f32> {
+        self.hz
+            .filter(|hz| (20.0..=1000.0).contains(hz))
+            .map(|hz| (1.0 / hz) as f32)
+    }
 }
 
 /// The refresh rate of the window's monitor (X11 and Wayland report it

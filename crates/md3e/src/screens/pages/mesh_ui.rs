@@ -153,6 +153,19 @@ pub(crate) struct Look {
     pub playing: bool,
 }
 
+/// This device's name: the one set in Settings, else its own, else
+/// «Этот компьютер».
+pub(crate) fn this_name(m: &MeshView) -> &str {
+    let set = m.name_setting.trim();
+    if !set.is_empty() {
+        set
+    } else if !m.this.name.is_empty() {
+        m.this.name.as_str()
+    } else {
+        nikgob_core::i18n::mesh().this_computer
+    }
+}
+
 pub(crate) fn node_look(n: &MeshNodeView) -> Look {
     Look { online: n.online, playing: n.online && n.playing.as_ref().is_some_and(|p| !p.paused) }
 }
@@ -399,9 +412,8 @@ pub(crate) fn wave_between(ui: &Ui, a: Pos2, b: Pos2, amp: f32, wavelength: f32,
             a + dir * t + normal * (amp * edge * (k * t - phase).sin())
         })
         .collect();
-    ui.painter().add(egui::Shape::line(pts, stroke));
-    ui.painter().circle_filled(a, stroke.width * 0.5, stroke.color);
-    ui.painter().circle_filled(b, stroke.width * 0.5, stroke.color);
+    let feather = 1.0 / ui.painter().pixels_per_point().max(0.5);
+    ui.painter().add(crate::components::paint::ribbon(&pts, stroke.width, false, stroke.color, feather));
 }
 
 /// The profile chip of a device with its menu; «Избранное…» opens its

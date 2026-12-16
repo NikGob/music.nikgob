@@ -1,7 +1,7 @@
 //! The user's SoundCloud sign-in: the `oauth_token` cookie of
 //! `.soundcloud.com`, sent as `Authorization: OAuth <token>`, and where it
 //! is kept (the platform credential store: Windows Credential Manager, the
-//! Secret Service on Linux; never settings.toml or a log).
+//! Secret Service on Linux, private files on Android).
 //!
 //! The token comes from the app's sign-in window (a Netscape cookies.txt)
 //! or is pasted: cookies.txt, a `Cookie:` header, `OAuth <token>` or the
@@ -16,6 +16,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+#[cfg(any(windows, target_os = "linux"))]
 const SERVICE: &str = "nikgob-music";
 /// The cookie that holds the token.
 pub const COOKIE: &str = "oauth_token";
@@ -31,8 +32,11 @@ pub fn parse(text: &str) -> Option<String> {
     for line in text.lines() {
         let line = line.trim_start_matches("#HttpOnly_");
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() == 7 && f[5].trim() == COOKIE && f[0].to_ascii_lowercase().contains("soundcloud.com") {
-            return clean(f[6]);
+        if f.len() == 7 && f[5].trim() == COOKIE {
+            let domain = f[0].to_ascii_lowercase();
+            if domain == "soundcloud.com" || domain.ends_with(".soundcloud.com") {
+                return clean(f[6]);
+            }
         }
     }
     // `Cookie: a=b; oauth_token=…` or a bare `a=b; …` list.
@@ -79,6 +83,7 @@ trait Backend: Send {
 
 /// What kind of native failure, for the log (provider texts may hold the
 /// secret, so they are never logged).
+#[cfg(any(windows, target_os = "linux"))]
 fn log_native(op: &str, e: &keyring_core::Error) {
     use keyring_core::Error as E;
     let kind = match e {
@@ -94,15 +99,15 @@ fn log_native(op: &str, e: &keyring_core::Error) {
     log::warn!("soundcloud: credential store {op} failed: {kind}");
 }
 
-/// Restricted-permissions file store used as a fallback on headless Linux
-/// when the D-Bus Secret Service is unavailable.
-#[cfg(any(target_os = "linux", test))]
+/// App-private storage on platforms without a keyring, and the Linux
+/// fallback when the D-Bus Secret Service is unavailable.
+#[cfg(any(not(windows), test))]
 #[derive(Clone)]
 struct FileFallback {
     dir: PathBuf,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(not(windows), test))]
 impl FileFallback {
     fn new(dir: PathBuf) -> Self {
         Self { dir }
@@ -113,15 +118,24 @@ impl FileFallback {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
             .collect();
-        self.dir.join(format!("{safe}.token"))
+        #[cfg(target_os = "linux")]
+        return self.dir.join(format!("{safe}.token"));
+        #[cfg(not(target_os = "linux"))]
+        self.dir.join(format!("{safe}.json"))
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(not(windows), test))]
 impl Backend for FileFallback {
     fn read(&mut self, key: &str) -> Result<Option<String>, ()> {
         match std::fs::read_to_string(self.path(key)) {
-            Ok(s) => Ok(Some(s)),
+            Ok(s) => {
+                #[cfg(target_os = "linux")]
+                let token = clean(&s);
+                #[cfg(not(target_os = "linux"))]
+                let token = serde_json::from_str::<String>(&s).ok().and_then(|v| clean(&v));
+                Ok(token)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => {
                 log::warn!("soundcloud: fallback token read failed: {e}");
@@ -158,6 +172,8 @@ impl Backend for FileFallback {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        #[cfg(not(target_os = "linux"))]
+        let secret = serde_json::to_string(secret).map_err(|_| ())?;
         if let Err(e) = file.write_all(secret.as_bytes()).and_then(|()| file.sync_all()) {
             drop(file);
             let _ = std::fs::remove_file(&tmp);
@@ -178,6 +194,7 @@ impl Backend for FileFallback {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 struct Native {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
     #[cfg(target_os = "linux")]
@@ -186,6 +203,7 @@ struct Native {
     fallback_noted: bool,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl Native {
     fn new(_dir: PathBuf) -> Self {
         Self {
@@ -212,9 +230,6 @@ impl Native {
             #[cfg(target_os = "linux")]
             let store =
                 zbus_secret_service_keyring_store::Store::new().map(|s| s as Arc<keyring_core::api::CredentialStore>);
-            #[cfg(not(any(windows, target_os = "linux")))]
-            let store: keyring_core::Result<Arc<keyring_core::api::CredentialStore>> =
-                Err(keyring_core::Error::NoDefaultStore);
             match store {
                 Ok(s) => self.store = Some(s),
                 Err(e) => {
@@ -231,8 +246,6 @@ impl Native {
         let label = format!("music.nikgob {key}");
         #[cfg(target_os = "linux")]
         let modifiers = std::collections::HashMap::from([("label", label.as_str())]);
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let modifiers: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         self.store
             .as_ref()
             .ok_or(())?
@@ -241,6 +254,7 @@ impl Native {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl Backend for Native {
     fn read(&mut self, key: &str) -> Result<Option<String>, ()> {
         match self.entry(key) {
@@ -348,7 +362,11 @@ pub struct Store {
 impl Store {
     /// The platform's store, for the app data in `dir`.
     pub fn native(dir: &Path) -> Self {
-        Self::with_backend(dir, Box::new(Native::new(dir.to_path_buf())))
+        #[cfg(any(windows, target_os = "linux"))]
+        let backend = Native::new(dir.to_path_buf());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let backend = FileFallback::new(dir.to_path_buf());
+        Self::with_backend(dir, Box::new(backend))
     }
 
     /// Secrets kept in memory only.
@@ -424,6 +442,11 @@ mod tests {
         assert_eq!(parse(""), None);
         assert_eq!(parse("a=1; b=2"), None);
         assert_eq!(parse("two words"), None);
+        assert_eq!(parse("not_oauth_token=value"), None);
+        assert_eq!(parse("oauth_token=; other=x"), None);
+        assert_eq!(parse("oauth_token=abc\r\nInjected: secret"), None);
+        assert_eq!(parse(&jar.replace(".soundcloud.com", ".soundcloud.com.example")), None);
+        assert_eq!(parse(&jar.replace(".soundcloud.com", ".notsoundcloud.com")), None);
     }
 
     #[test]
@@ -444,26 +467,26 @@ mod tests {
 
     #[tokio::test]
     async fn file_fallback_round_trip_and_clear() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "nikgob-sc-token-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let s = Store::with_backend(&dir, Box::new(FileFallback::new(dir.clone())));
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("soundcloud");
+        let open = || Store::with_backend(&dir, Box::new(FileFallback::new(dir.clone())));
+        let s = open();
         assert_eq!(s.load().await, None);
         s.save("2-99-100-xyz");
+        assert_eq!(s.load().await.as_deref(), Some("2-99-100-xyz"));
+        drop(s);
+        let s = open();
         assert_eq!(s.load().await.as_deref(), Some("2-99-100-xyz"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
             let file = FileFallback::new(dir.clone()).path(&s.key);
             let mode = std::fs::metadata(file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
         s.clear();
         assert_eq!(s.load().await, None);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(open().load().await, None);
     }
 }

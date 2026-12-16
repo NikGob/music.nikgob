@@ -326,7 +326,8 @@ impl Read for Blocks {
 /// never share a cursor.
 struct TempFile {
     file: std::fs::File,
-    /// Its name while it had one (for the log and the tests).
+    /// Its name while it had one (for the tests).
+    #[cfg(test)]
     path: std::path::PathBuf,
 }
 
@@ -348,7 +349,11 @@ impl TempFile {
         #[cfg(unix)]
         std::fs::remove_file(&path)?;
         log::debug!("youtube: {len} bytes stream kept in {}", path.display());
-        Ok(Self { file, path })
+        Ok(Self {
+            file,
+            #[cfg(test)]
+            path,
+        })
     }
 
     fn write_at(&self, mut at: u64, mut bytes: &[u8]) -> io::Result<()> {

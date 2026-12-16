@@ -35,6 +35,7 @@ mod sweep;
 mod sysmotion;
 mod titlebar;
 mod ui_priority;
+mod updater;
 mod scwidget;
 mod khpage;
 mod web_images;
@@ -289,6 +290,8 @@ struct Core {
     geometry: geometry::Keeper,
     /// The last [`nikgob_view::ClipboardRequest`] copied.
     copied: u64,
+    /// The last [`nikgob_view::InstallUpdateRequest`] handled.
+    update_applied: u64,
     /// The window state the runtime last heard (visible, focused).
     window: Option<(bool, bool)>,
     /// The «Запускать вместе с Windows» switch, put into the system.
@@ -497,6 +500,11 @@ impl eframe::App for Window {
             None => self.core.pacer.anim_time(wall),
         };
         raw_input.time = Some(time);
+        if synthetic.is_none()
+            && let Some(dt) = self.core.pacer.predicted_dt()
+        {
+            raw_input.predicted_dt = dt;
+        }
         // egui makes the font atlas as wide as the largest texture the GPU
         // takes (16384) and lets it grow as tall before starting over: up to
         // a gigabyte in memory, and on the GPU again. Nothing here needs
@@ -619,6 +627,11 @@ impl eframe::App for Window {
         let in_shot = false;
         let is_fullscreen = ui.ctx().input(|i| i.viewport().fullscreen == Some(true));
         let compact = !in_shot && !is_fullscreen && ui.max_rect().width() < 540.0;
+        if compact {
+            nikgob_md3e::scroll_wheel::disable(ui.ctx());
+        } else {
+            nikgob_md3e::scroll_wheel::configure(ui.ctx());
+        }
         let levels = nikgob_md3e::prof::scope("levels");
         let mut mobile_bass = 0.0_f32;
         if compact {
@@ -680,6 +693,12 @@ impl eframe::App for Window {
             if let Some(c) = state.clipboard.as_ref().filter(|c| c.id != core.copied) {
                 core.copied = c.id;
                 ui.ctx().copy_text(c.text.clone());
+            }
+            if let Some(req) = state.install_update.as_ref().filter(|r| r.id != core.update_applied) {
+                core.update_applied = req.id;
+                if matches!(updater::apply(req), updater::ApplyOutcome::QuitToApply) {
+                    core.quit = true;
+                }
             }
             #[cfg(feature = "dev")]
             if let Some(s) = core.shot.as_mut() {
@@ -1260,6 +1279,7 @@ fn main() -> eframe::Result {
         started: Instant::now(),
         // Screenshot runs get their own size and leave the real one alone.
         copied: 0,
+        update_applied: 0,
         window: None,
         autostart: autostart::Keeper::new(autostart_system),
         proto_nikgob: links::Keeper::new("nikgob", proto_nikgob_sys),

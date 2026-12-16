@@ -102,13 +102,13 @@ fn play_button(playing: bool, size: Size, tip: &str, salt: impl egui::AsId) -> I
 /// The press squish, the state layer and the hover of `resp`.
 fn feedback(ui: &Ui, id: Id, resp: &Response, depth: f32) -> (f32, f32, bool) {
     let theme = Theme::get(ui.ctx());
-    let phone = crate::is_phone(ui.ctx());
+    let suppress = crate::suppress_hover(ui.ctx());
     let pressed = resp.is_pointer_button_down_on();
     let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { depth } else { 1.0 }, theme.motion.fast_spatial);
-    let hover = !phone && (resp.contains_pointer() || resp.has_focus());
+    let hover = !suppress && (resp.contains_pointer() || resp.has_focus());
     let target = if pressed {
         state::PRESSED
-    } else if !phone && resp.has_focus() {
+    } else if !suppress && resp.has_focus() {
         state::FOCUS
     } else if hover {
         state::HOVER
@@ -542,7 +542,7 @@ pub fn mix(
     let spin = turn_while(ui.ctx(), id, playing && status == Status::Playing, ui.is_rect_visible(cell));
     scaled(ui, art.center(), squish, |ui| {
         paint::container(ui.painter(), art, Radii::all(r), tile, egui::Stroke::NONE);
-        paint_mix_artwork(ui, art, layout, cut, &covers, tile, accent, echo, &s, zoom, hover_k, spin);
+        paint_mix_artwork(ui, art, r, layout, cut, &covers, tile, accent, echo, &s, zoom, hover_k, spin);
         paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
         if tile_rim.width > 0.0 && tile_rim.color.a() > 0 {
             paint::container(ui.painter(), art, Radii::all(r), Color32::TRANSPARENT, tile_rim);
@@ -908,6 +908,7 @@ fn mix_badge_geometry(layout: MixLayout) -> ((f32, f32, f32), (f32, f32, f32)) {
 fn paint_mix_artwork(
     ui: &mut Ui,
     art: Rect,
+    corner_radius: f32,
     layout: MixLayout,
     cut: nikgob_shapes::MaterialShape,
     covers: &[String],
@@ -924,9 +925,10 @@ fn paint_mix_artwork(
     let h = art.height();
     let fan = 3.5 * hover_k;
 
-    // Expressive tonal backdrop glows tailored to each layout's balance.
+    // Expressive tonal backdrop glows tailored to each layout's balance,
+    // clipped geometrically to the tile's rounded outline so glows never
+    // bleed into square corners.
     {
-        let clipped = ui.painter().with_clip_rect(art.intersect(ui.clip_rect()));
         let rad = w * 0.62;
         let (p1, p2) = match layout {
             MixLayout::LeftPair => ((0.14, 0.16), (0.88, 0.88)),
@@ -936,8 +938,9 @@ fn paint_mix_artwork(
             MixLayout::Cascade => ((0.50, 0.14), (0.50, 0.90)),
             MixLayout::BottomPills => ((0.20, 0.86), (0.82, 0.20)),
         };
-        clipped.circle_filled(pos2(art.left() + w * p1.0, art.top() + h * p1.1), rad, accent.gamma_multiply(0.24));
-        clipped.circle_filled(pos2(art.left() + w * p2.0, art.top() + h * p2.1), rad * 0.85, echo.gamma_multiply(0.22));
+        let clip = paint::rounded_rect_points(art, Radii::all(corner_radius));
+        paint::circle_in_clip(ui.painter(), &clip, pos2(art.left() + w * p1.0, art.top() + h * p1.1), rad, accent.gamma_multiply(0.24));
+        paint::circle_in_clip(ui.painter(), &clip, pos2(art.left() + w * p2.0, art.top() + h * p2.1), rad * 0.85, echo.gamma_multiply(0.22));
     }
 
     let placeholder_bg = crate::lerp_color(s.surface_container_high, s.secondary_container, 0.35);
@@ -1996,6 +1999,66 @@ mod tests {
                     "{layout:?}: badge ({x:.2}, {y:.2}, r={r:.2}) clips outside tile"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mix_artwork_glows_stay_strictly_inside_rounded_corners() {
+        let ctx = egui::Context::default();
+        let art = Rect::from_min_size(pos2(12.0, 12.0), vec2(180.0, 180.0));
+        let corner_r = shape::LARGE;
+        let scheme = Theme::get(&ctx).scheme;
+        for layout in MixLayout::ALL {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_mix_artwork(
+                    ui,
+                    art,
+                    corner_r,
+                    layout,
+                    nikgob_shapes::MaterialShape::Cookie9Sided,
+                    &[],
+                    scheme.secondary_container,
+                    scheme.primary,
+                    scheme.tertiary,
+                    &scheme,
+                    1.0,
+                    0.0,
+                    0.0,
+                );
+            });
+            out.textures_delta.clear();
+            let corners = [
+                (art.left() + corner_r, art.top() + corner_r),
+                (art.right() - corner_r, art.top() + corner_r),
+                (art.right() - corner_r, art.bottom() - corner_r),
+                (art.left() + corner_r, art.bottom() - corner_r),
+            ];
+            let mut glow_paths = 0usize;
+            for shape in &out.shapes {
+                if let egui::Shape::Path(p) = &shape.shape {
+                    glow_paths += 1;
+                    for &pt in &p.points {
+                        assert!(
+                            pt.x >= art.left() - 1e-3 && pt.x <= art.right() + 1e-3
+                                && pt.y >= art.top() - 1e-3 && pt.y <= art.bottom() + 1e-3,
+                            "{layout:?}: point {pt:?} outside tile {art:?}"
+                        );
+                        for (idx, &(cx, cy)) in corners.iter().enumerate() {
+                            let in_quad = match idx {
+                                0 => pt.x < cx && pt.y < cy,
+                                1 => pt.x > cx && pt.y < cy,
+                                2 => pt.x > cx && pt.y > cy,
+                                _ => pt.x < cx && pt.y > cy,
+                            };
+                            if in_quad {
+                                let d = (pt.x - cx).hypot(pt.y - cy);
+                                assert!(d <= corner_r + 0.1, "{layout:?}: glow point {pt:?} bleeds into square corner (dist {d} > {corner_r})");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(glow_paths >= 2, "{layout:?}: expected both clipped glow polygons");
         }
     }
 }

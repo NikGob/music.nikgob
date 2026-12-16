@@ -126,6 +126,7 @@ pub(crate) async fn recheck(sh: Arc<Shared>, card: u64, hashes: Vec<String>, nee
     }
     let counts = confirmed(&answers, &hashes);
     let ok: Vec<String> = hashes.iter().filter(|h| counts.get(h.as_str()).copied().unwrap_or(0) >= need as usize).cloned().collect();
+    let count_list: Vec<(String, u32)> = counts.into_iter().map(|(h, c)| (h, c as u32)).collect();
     let failed = if !ok.is_empty() {
         None
     } else if peers.is_empty() {
@@ -133,7 +134,7 @@ pub(crate) async fn recheck(sh: Arc<Shared>, card: u64, hashes: Vec<String>, nee
     } else {
         failure
     };
-    sh.rt.send(Command::ReplicaRechecked { card, ok, failed });
+    sh.rt.send(Command::ReplicaRechecked { card, ok, counts: count_list, failed });
 }
 
 // ------------------------------------------------ what the cards show

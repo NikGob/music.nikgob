@@ -786,7 +786,7 @@ impl Worker {
     /// Every tick: the next requests of the lanes that ran dry, the next
     /// request of each lane when it is time.
     pub(crate) fn graph_tick(&mut self) {
-        if self.effective_offline() {
+        if !self.background_recs() {
             return;
         }
         let prefs = self.state.read().prefs.clone();
@@ -869,7 +869,7 @@ impl Worker {
             l.queue = plan.into();
         }
         let prefs = self.state.read().prefs.clone();
-        let off = self.effective_offline() || !prefs.graph_use || !(prefs.graph_services || prefs.graph_open_data);
+        let off = !self.background_recs() || !prefs.graph_use || !(prefs.graph_services || prefs.graph_open_data);
         let meta = self.graph_metadata();
         let g = &self.recs.graph;
         if g.running && g.lanes.iter().all(|l| l.queue.is_empty() && !l.busy) {
@@ -916,7 +916,7 @@ impl Worker {
     /// Sends the next request of every lane that may ask now.
     fn graph_step(&mut self, meta: Option<&Metadata>) {
         // Not while offline or while a game is in front (the tick goes on after it).
-        if self.effective_offline() || self.streaming.search.active() || self.streams_idle() || crate::quiet::busy() {
+        if !self.background_recs() || self.streaming.search.active() || self.streams_idle() || crate::quiet::busy() {
             return;
         }
         if !std::mem::replace(&mut self.recs.graph.warmed, true) {
@@ -928,6 +928,9 @@ impl Worker {
             return;
         }
         for lane in Lane::ALL {
+            if self.recs.graph.lanes.iter().filter(|l| l.busy).count() >= 2 {
+                break;
+            }
             self.graph_lane_step(lane, meta);
         }
     }
@@ -964,7 +967,7 @@ impl Worker {
             g.lane(lane).busy = true;
             let meta = meta.cloned();
             self.streaming.spawn_internal(async move {
-                let result = ask(svc, meta, next.clone()).await;
+                let result = nikgob_metadata::in_background(ask(svc, meta, next.clone())).await;
                 Internal::Recs(Msg::Graph(GraphMsg::Answered { ask: next, result }))
             });
             return;
@@ -1023,6 +1026,11 @@ impl Worker {
             Err(Failed::Other(e)) => {
                 log::info!("graph: {ask:?}: {e}");
                 self.graph_keep(&ask, "error", None, &[], &[]);
+                let l = self.recs.graph.lane(lane);
+                l.limited = l.limited.saturating_add(1);
+                let wait = backoff(None, unknown, cap, l.limited);
+                self.graph_wait(lane, wait + crate::streams::wake_jitter());
+                return;
             }
             Ok(answer) => self.graph_answer(ask, answer),
         }

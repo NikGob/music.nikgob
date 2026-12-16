@@ -11,6 +11,8 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
+import java.io.File
 import java.net.Inet4Address
 import java.net.Inet6Address
 import android.os.Build
@@ -35,6 +37,7 @@ import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -254,6 +257,12 @@ class MainActivity : GameActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // librespot uses rustls-native-certs. Its Unix discovery misses Android's CA store.
+        runCatching {
+            val roots = listOf("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
+                .firstOrNull { File(it).canRead() }
+            if (roots != null) android.system.Os.setenv("SSL_CERT_DIR", roots, false)
+        }
         // Push initial connectivity before super.onCreate() spawns android_main
         // so PhoneConfig.network_offline sees the OS state on cold offline launch.
         syncConnectivityState(force = true)
@@ -695,5 +704,29 @@ class MainActivity : GameActivity() {
     fun applyCopyToClipboard(text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         cm.setPrimaryClip(ClipData.newPlainText("music.nikgob", text))
+    }
+
+    fun applyInstallUpdate(path: String, fallbackUrl: String) {
+        if (path.isNotEmpty()) {
+            val apk = File(path)
+            if (apk.isFile) {
+                try {
+                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        if (fallbackUrl.startsWith("https://") || fallbackUrl.startsWith("http://")) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)))
+            } catch (_: Throwable) {
+            }
+        }
     }
 }

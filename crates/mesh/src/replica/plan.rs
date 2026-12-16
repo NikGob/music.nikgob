@@ -354,6 +354,7 @@ pub(super) fn masters_bytes(masters: &[(String, u64)], verified: &HashSet<String
 /// offer (`keep`: all of them) and, of those bytes, the files it holds —
 /// `held` its checked files, a better quality satisfying as
 /// [`plan_tracks`] has it. None: «Избранное»'s cap is another measure.
+#[cfg(test)]
 pub(super) fn songs_progress(keep: &Keep, offers: &[Offer], held: &HashMap<TrackId, Vec<HeldFile>>) -> Option<(u64, u64)> {
     songs_progress_for(keep, offers, held, false)
 }

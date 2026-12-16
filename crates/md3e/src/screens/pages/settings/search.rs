@@ -592,8 +592,8 @@ fn synonyms(id: SettingId) -> &'static str {
             "рекомендации вкусы профиль граф похожие слушатели recs taste profile graph similar"
         }
         S::ListShuffle(_) | S::ShuffleRadio => "перемешать шафл случайно порядок shuffle random",
-        S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade | S::LyricsGap | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsKeepMisfits | S::LyricsWordsPlaying | S::LyricsWordsAll | S::LyricsLinesAuto | S::LyricsStreams | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsSeparate | S::LyricsDeep | S::LyricsGpu | S::LyricsModelsAuto | S::LyricsModels | S::LyricsUi => {
-            "текст караоке субтитры синхронизация lrc ttml whisper genius lyrics karaoke subtitles sync"
+        S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade | S::LyricsGap | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsKeepMisfits | S::LyricsWordsPlaying | S::LyricsWordsAll | S::LyricsLinesAuto | S::LyricsStreams | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsSeparate | S::LyricsDeep | S::LyricsGpu | S::LyricsModelsAuto | S::LyricsModels | S::LyricsUi => {
+            "текст караоке субтитры синхронизация гребни волна проигрыш lrc ttml whisper genius lyrics karaoke subtitles sync crests adaptive"
         }
         S::Language => "язык русский английский перевод locale language russian english ui",
         S::Theme | S::Contrast | S::Scheme => "тема темная светлая палитра акцент theme color palette accent material",
@@ -615,6 +615,9 @@ fn synonyms(id: SettingId) -> &'static str {
         }
         S::ReducedMotion | S::NpMotion | S::Tooltips | S::FpsLimit => {
             "анимация плавность фпс кадры подсказки производительность motion animation fps performance tooltips"
+        }
+        S::SmoothScroll | S::ScrollSmoothness | S::ScrollSpeed | S::ScrollFlick => {
+            "прокрутка скролл колесо листалка плавность инерция скольжение scroll smooth wheel inertia glide speed flick"
         }
         S::SpotifyEnabled | S::Spotify | S::SpotifyPersonal | S::SpotifyPlayback | S::SpotifySoloist | S::ImportSpotify => {
             "спотифай spotify аккаунт вход импорт стриминг soloist"
@@ -644,6 +647,15 @@ fn synonyms(id: SettingId) -> &'static str {
         }
         S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters => {
             "меш сеть устройства телефон android pi синхронизация передача mesh devices sync lan"
+        }
+        S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews => {
+            "трафик экономия интернет сеть фон медленный data saver bandwidth network background traffic"
+        }
+        S::AppUpdates => {
+            "обновление релиз версия github проверить update release version check"
+        }
+        S::CloudBackupEnabled | S::CloudBackupProvider | S::CloudBackupAccount | S::CloudBackupLimit => {
+            "облако бэкап резервная копия flac google диск drive rclone cloud backup masters"
         }
         S::ApiEnabled | S::ApiAccess | S::ApiPort | S::ApiTokens => {
             "апи порт токен сервер mcp rest api port token local"

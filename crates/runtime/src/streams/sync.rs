@@ -72,6 +72,7 @@ pub(crate) enum SyncMsg {
         stale: bool,
         result: Result<Option<String>, StreamError>,
     },
+    Deferred(PlaylistId),
     Fetched {
         playlist: PlaylistId,
         result: Result<StreamPlaylist, StreamError>,
@@ -368,6 +369,9 @@ impl Worker {
 
     fn apply_sync_plan(&mut self, planned: Vec<(Service, Vec<Due>)>) {
         self.streaming.sync.planning = false;
+        if !self.background_sync() {
+            return;
+        }
         for (service, due) in planned {
             if due.is_empty() {
                 continue;
@@ -385,8 +389,16 @@ impl Worker {
                 continue;
             }
             self.streaming.sync.checking.insert(service);
+            let slots = self.streaming.sync_slots.clone();
+            let state = self.state.clone();
             self.streaming.spawn(async move {
-                let result = svc.my_playlists().await;
+                let _slot = slots.acquire().await.expect("open playlist budget");
+                let ready = Self::sync_allowed(&state.read());
+                let result = if ready {
+                    svc.my_playlists().await
+                } else {
+                    Err(StreamError::Unavailable)
+                };
                 Msg::Sync(SyncMsg::Listed { service, result, due })
             });
         }
@@ -394,6 +406,10 @@ impl Worker {
 
     /// Fetches a linked playlist and merges it (see the module docs).
     pub(crate) fn sync_playlist(&mut self, playlist: PlaylistId) {
+        let requested = self.streaming.sync.announce.contains(&playlist);
+        if self.effective_offline() || (!requested && !self.background_sync()) {
+            return;
+        }
         let Some(link) = self.lib.playlist_remote(playlist).ok().flatten() else { return };
         if link.sync_mode == PlaylistSyncMode::Once {
             return;
@@ -407,7 +423,17 @@ impl Worker {
         // A sync reads the service, never its cached copy (that recorded
         // an old version and fetched again on every check).
         svc.forget(EntityKind::Playlist, &id);
+        let slots = self.streaming.sync_slots.clone();
+        let state = self.state.clone();
         self.streaming.spawn(async move {
+            let _slot = slots.acquire().await.expect("open playlist budget");
+            let ready = {
+                let s = state.read();
+                Self::sync_allowed(&s) || (requested && !s.prefs.offline_mode && !s.network_offline)
+            };
+            if !ready {
+                return Msg::Sync(SyncMsg::Deferred(playlist));
+            }
             let result = svc.playlist(&id).await;
             Msg::Sync(SyncMsg::Fetched { playlist, result })
         });
@@ -438,6 +464,9 @@ impl Worker {
         match m {
             SyncMsg::Listed { service, result, due } => {
                 self.streaming.sync.checking.remove(&service);
+                if !self.background_sync() {
+                    return;
+                }
                 if let Err(StreamError::RateLimited { retry_after }) = &result {
                     // Nothing is fetched under the limit: the whole check
                     // runs again when the pause ends.
@@ -494,8 +523,20 @@ impl Worker {
                     }
                 }
             },
+            SyncMsg::Deferred(playlist) => {
+                self.streaming.sync.fetching.remove(&playlist);
+                if self.streaming.sync.announce.contains(&playlist) && !self.effective_offline() {
+                    self.sync_playlist(playlist);
+                }
+                self.publish_playlist_sync(playlist);
+            }
             SyncMsg::Fetched { playlist, result } => {
                 self.streaming.sync.fetching.remove(&playlist);
+                let requested = self.streaming.sync.announce.contains(&playlist);
+                if self.effective_offline() || (!requested && !self.background_sync()) {
+                    self.publish_playlist_sync(playlist);
+                    return;
+                }
                 match result {
                     Ok(p) => {
                         self.streaming.learn(&p.tracks);
@@ -605,14 +646,25 @@ impl Worker {
 
     /// Asks a playlist's version alone (one tiny request).
     fn check_version(&mut self, d: Due) {
+        if !self.background_sync() {
+            return;
+        }
         if d.dirty {
             self.sync_playlist(d.playlist);
             return;
         }
         let Some(svc) = self.service(d.remote.service) else { return };
         let (playlist, known, stale, id) = (d.playlist, d.version, d.stale, d.remote.id);
+        let slots = self.streaming.sync_slots.clone();
+        let state = self.state.clone();
         self.streaming.spawn(async move {
-            let result = svc.playlist_version(&id).await;
+            let _slot = slots.acquire().await.expect("open playlist budget");
+            let ready = Self::sync_allowed(&state.read());
+            let result = if ready {
+                svc.playlist_version(&id).await
+            } else {
+                Err(StreamError::Unavailable)
+            };
             Msg::Sync(SyncMsg::Version {
                 playlist,
                 known,
@@ -750,6 +802,10 @@ impl Worker {
                 }
             }
             None if mode == PlaylistSyncMode::TwoWay => {
+                if self.effective_offline() {
+                    self.toast_err(nikgob_core::i18n::mobile_in(loc).offline_banner, None);
+                    return;
+                }
                 let Some(service) = self.service_for_new_remote(playlist) else {
                     self.toast_err(nikgob_core::i18n::errors_in(self.locale()).link_playlist_sign_in, None);
                     return;

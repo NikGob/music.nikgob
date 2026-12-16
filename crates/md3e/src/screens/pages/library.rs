@@ -1145,15 +1145,32 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
     let first = (((clip.top() - body_top) / ROW_H).floor().max(0.0)) as usize;
     let last = ((((clip.bottom() - body_top) / ROW_H).ceil().max(0.0)) as usize).min(total);
 
-    // Ask for the window if it is not loaded.
+    // Prefetch the track window before reaching its boundary so fast scrolling
+    // stays free of skeletons.
     let have = offset..offset + rows.len();
-    if hits.is_none() && first < last && (first < have.start || last > have.end) && pages.track_window != (first, last) {
+    let need_prev = have.start > 0 && first < have.start + 25;
+    let need_next = have.end < total && last + 40 > have.end;
+    if hits.is_none() && first < last && (first < have.start || last > have.end || need_prev || need_next) && pages.track_window != (first, last) {
         pages.track_window = (first, last);
-        let offset = first.saturating_sub(50);
-        out.push(Command::LoadTracks { offset, limit: (last - offset) + 150, sort: lib.track_sort });
+        let req_off = first.saturating_sub(60);
+        out.push(Command::LoadTracks { offset: req_off, limit: (last - req_off) + 180, sort: lib.track_sort });
+    }
+    // Warm off-thread cover decodes one screen ahead & just behind the viewport.
+    for prefetch_i in last..last.saturating_add(16).min(total) {
+        if let Some(t) = prefetch_i.checked_sub(offset).and_then(|j| rows.get(j))
+            && let Some(uri) = t.cover.as_ref().map(|c| c.uri())
+        {
+            crate::covers::prefetch(ui.ctx(), &uri, vec2(COVER_W, COVER_W));
+        }
+    }
+    for prefetch_i in first.saturating_sub(8)..first {
+        if let Some(t) = prefetch_i.checked_sub(offset).and_then(|j| rows.get(j))
+            && let Some(uri) = t.cover.as_ref().map(|c| c.uri())
+        {
+            crate::covers::prefetch(ui.ctx(), &uri, vec2(COVER_W, COVER_W));
+        }
     }
 
-    let ids: Vec<_> = rows.iter().map(|t| t.id).collect();
     let current = state.player.current.as_ref().map(|t| t.id);
     let playing = state.player.status == nikgob_view::Status::Playing;
     for i in first..last.max(first) {
@@ -1168,7 +1185,7 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
         // The pointer on an artist link is on the row too (last frame's answer).
         let link_hover_key = id.with("link-hover");
         let link_hover = ui.ctx().data(|d| d.get_temp::<bool>(link_hover_key)).unwrap_or(false);
-        let hovered = resp.hovered() || cell.hovered() || link_hover;
+        let hovered = !crate::suppress_hover(ui.ctx()) && (resp.hovered() || cell.hovered() || link_hover);
         let track = i.checked_sub(offset).and_then(|j| rows.get(j));
         let is_cur = track.is_some_and(|t| current == Some(t.id));
         let (fg, variant, layer_color) = if let Some(rt) = rt {
@@ -1335,7 +1352,7 @@ fn tracks(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<C
                 Command::TogglePlay
             } else {
                 Command::PlayTracks {
-                    tracks: ids.clone(),
+                    tracks: rows.iter().map(|t| t.id).collect(),
                     start: i - offset,
                     context: nikgob_view::QueueOrigin::Library,
                 }

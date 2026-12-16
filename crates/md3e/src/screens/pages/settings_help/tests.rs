@@ -62,7 +62,7 @@
         }
         for id in [
             S::LyricsSmooth, S::LightSpeed, S::WaveJump, S::JumpSpeed, S::LyricsLift, S::LyricsDim, S::LyricsSoftDepth,
-            S::LyricsSoftStrength, S::LyricsSoftFade, S::LyricsGapHeight, S::LyricsGapSize, S::LyricsReturn, S::WaveFallback,
+            S::LyricsSoftStrength, S::LyricsSoftFade, S::LyricsGapWavesAuto, S::LyricsGapWaves, S::LyricsGapHeight, S::LyricsGapSize, S::LyricsReturn, S::WaveFallback,
             S::LyricsModels, S::CoverDir, S::CoverSpinSpeed, S::CoverPulseStrength, S::RingStyle,
             S::AmbientStrength, S::BgCount, S::NpVolumeHold, S::TapWait, S::ToastTime, S::StreamCache,
             S::SeedRatio, S::FpsLimit,
@@ -74,6 +74,8 @@
             (S::RingStyle, S::Ring),
             (S::AutostartHidden, S::Autostart),
             (S::LyricsSoftDepth, S::LyricsSoftEdges),
+            (S::LyricsGapWavesAuto, S::LyricsGap),
+            (S::LyricsGapWaves, S::LyricsGapWavesAuto),
             (S::LyricsGapSize, S::LyricsGap),
             (S::LyricsStreamKeep, S::LyricsStreams),
             (S::KeepTimbre, S::TrackSpeed),
@@ -279,6 +281,10 @@
         let karaoke = Prefs { lyrics_style: 0, lyrics_gap_style: 0, ..p.clone() };
         assert_eq!(S::JumpSpeed.staged(&karaoke).lyrics_style, 2);
         assert_eq!(S::LyricsGapHeight.staged(&karaoke).lyrics_gap_style, 1);
+        assert_eq!(S::LyricsGapWavesAuto.staged(&karaoke).lyrics_gap_style, 1);
+        let staged_waves = S::LyricsGapWaves.staged(&karaoke);
+        assert_eq!(staged_waves.lyrics_gap_style, 1);
+        assert!(!staged_waves.lyrics_gap_waves_auto);
         assert_eq!(S::LyricsDim.staged(&karaoke), karaoke, "a row the look has is shown as it is");
         assert_eq!(S::Preset(v::presets::Area::Track).parts().len(), 4);
         assert!(S::Theme.parts().is_empty(), "the whole screen: nothing outlined");

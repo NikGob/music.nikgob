@@ -87,8 +87,48 @@ pub struct GlassPalette {
     pub hairline_strong: Color32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaletteCacheKey {
+    style: GlassStyle,
+    variant: GlassVariant,
+    reduce_transparency: bool,
+    dark: bool,
+    primary: Color32,
+    surface: Color32,
+    surface_container: Color32,
+    surface_container_high: Color32,
+    on_surface: Color32,
+}
+
+thread_local! {
+    static PALETTE_CACHE: std::cell::Cell<Option<(PaletteCacheKey, GlassPalette)>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn palette(theme: &Theme) -> Option<GlassPalette> {
     let look = theme.glass?;
+    let s = &theme.scheme;
+    let key = PaletteCacheKey {
+        style: look.style,
+        variant: look.variant,
+        reduce_transparency: look.reduce_transparency,
+        dark: theme.dark,
+        primary: s.primary,
+        surface: s.surface,
+        surface_container: s.surface_container,
+        surface_container_high: s.surface_container_high,
+        on_surface: s.on_surface,
+    };
+    if let Some((cached_key, cached)) = PALETTE_CACHE.with(std::cell::Cell::get)
+        && cached_key == key
+    {
+        return Some(cached);
+    }
+    let computed = compute_palette(theme, look);
+    PALETTE_CACHE.with(|c| c.set(Some((key, computed))));
+    Some(computed)
+}
+
+fn compute_palette(theme: &Theme, look: GlassLook) -> GlassPalette {
     let s = &theme.scheme;
     let dark = theme.dark;
     let boost = if look.reduce_transparency { 0.03 } else { 0.0 };
@@ -114,7 +154,7 @@ pub fn palette(theme: &Theme) -> Option<GlassPalette> {
             4.6,
         );
         let edge_base = if dark { Color32::WHITE } else { Color32::BLACK };
-        return Some(GlassPalette {
+        return GlassPalette {
             mist_bg,
             accent_fill,
             on_accent_fill,
@@ -124,7 +164,7 @@ pub fn palette(theme: &Theme) -> Option<GlassPalette> {
             hairline: edge_base.gamma_multiply(0.07 + boost),
             hairline_hover: edge_base.gamma_multiply(0.13 + boost),
             hairline_strong: edge_base.gamma_multiply((if dark { 0.18 } else { 0.16 }) + boost),
-        });
+        };
     }
 
     // Sea Glass: coastal mineral palette derived softly from `theme.scheme`.
@@ -182,7 +222,7 @@ pub fn palette(theme: &Theme) -> Option<GlassPalette> {
         4.6,
     );
     let edge_base = if dark { sea::INK_DARK_MIST } else { sea::INK_LIGHT_MIST };
-    Some(GlassPalette {
+    GlassPalette {
         mist_bg,
         accent_fill,
         on_accent_fill,
@@ -192,7 +232,7 @@ pub fn palette(theme: &Theme) -> Option<GlassPalette> {
         hairline: edge_base.gamma_multiply((if dark { 0.075 } else { 0.08 }) + boost),
         hairline_hover: edge_base.gamma_multiply((if dark { 0.13 } else { 0.14 }) + boost),
         hairline_strong: edge_base.gamma_multiply((if dark { 0.16 } else { 0.17 }) + boost),
-    })
+    }
 }
 
 fn sea_card_base(theme: &Theme, look: GlassLook) -> Color32 {
@@ -1194,7 +1234,10 @@ pub fn paint_canvas_mist(painter: &Painter, full: Rect, theme: &Theme) {
     let s = &theme.scheme;
     let (w, h) = (full.width(), full.height());
     let span = w.max(h);
-    let (a_primary, a_tertiary) = if theme.dark { (0.07, 0.055) } else { (0.06, 0.05) };
+    // Enough low-frequency colour for the frosted rail and bars to have
+    // something to diffuse (a flat page makes any glass read as a grey
+    // panel), still calm: the containers are the tempered mineral ones.
+    let (a_primary, a_tertiary) = if theme.dark { (0.10, 0.08) } else { (0.085, 0.07) };
     let tl = pos2(full.left() + w * 0.18, full.top() + h * 0.16);
     let br = pos2(full.left() + w * 0.82, full.top() + h * 0.84);
     painter.add(Shape::mesh(radial_mist_mesh(tl, span * 0.62, s.primary_container, a_primary)));

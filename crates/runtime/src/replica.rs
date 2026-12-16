@@ -87,9 +87,19 @@ impl nikgob_import::trash::MoveGate for Gate {
 
 /// What an accepted card is doing.
 enum Busy {
-    /// Its masters' copies are being read again on the devices, with the
-    /// state of things it was asked in.
-    Rechecking { card: u64, items: Vec<Offered>, since: Instant, era: u64 },
+    /// Its masters' copies are being read again on mesh devices and/or active cloud target,
+    /// with the state of things it was asked in.
+    Rechecking {
+        card: u64,
+        items: Vec<Offered>,
+        since: Instant,
+        era: u64,
+        mesh_pending: bool,
+        cloud_pending: bool,
+        mesh_counts: HashMap<String, u32>,
+        cloud_ok: HashSet<String>,
+        failed: Option<String>,
+    },
     /// The ones that may go are being moved to the Trash.
     Moving,
 }
@@ -168,7 +178,18 @@ pub(crate) fn offer_list(lib: &Library, need: u32, leaving: &[String], masters_d
             .first()
             .and_then(|t| lib.get_track_row(*t).ok().flatten())
             .map_or_else(|| activity_in(loc).untitled.to_owned(), |r| if r.artist.trim().is_empty() { r.title } else { format!("{} — {}", r.title, r.artist) });
-        let on: Vec<String> = g.holders.iter().map(|h| names.get(h).cloned().unwrap_or_else(|| h.chars().take(8).collect())).collect();
+        let on: Vec<String> = g
+            .holders
+            .iter()
+            .map(|h| match h.as_str() {
+                "cloud:gdrive" => match loc {
+                    Locale::Ru => "Google Диск".to_owned(),
+                    Locale::En => "Google Drive".to_owned(),
+                },
+                "cloud:rclone" => "rclone".to_owned(),
+                _ => names.get(h).cloned().unwrap_or_else(|| h.chars().take(8).collect()),
+            })
+            .collect();
         for path in files {
             let shown = path.strip_prefix(masters_dir).unwrap_or(&path).display().to_string();
             out.push(Offered {
@@ -189,9 +210,18 @@ impl Worker {
         self.replica.due = None;
     }
 
-    /// The choice and the trusted devices staying, as they are now.
+    /// Devices being forgotten plus any inactive/disconnected cloud targets.
+    fn replica_leaving(&self) -> Vec<String> {
+        let mut leaving = self.mesh.leaving();
+        leaving.extend(self.cloud_inactive_nodes());
+        leaving.sort();
+        leaving.dedup();
+        leaving
+    }
+
+    /// The choice and the trusted devices + active cloud target staying, as they are now.
     fn replica_watch_now(&self) -> Watch {
-        let leaving = self.mesh.leaving();
+        let leaving = self.replica_leaving();
         let st = self.state.read();
         let mut devices: Vec<String> = st
             .mesh
@@ -200,6 +230,9 @@ impl Worker {
             .filter(|n| n.scope == nikgob_view::MeshScope::Owner && !leaving.contains(&n.id))
             .map(|n| n.id.clone())
             .collect();
+        if let Some(cloud_node) = self.cloud_active_node() {
+            devices.push(cloud_node.to_owned());
+        }
         devices.sort();
         Watch { need: st.mesh.keep_masters.copies(), devices }
     }
@@ -215,7 +248,7 @@ impl Worker {
         }
         let first = self.replica.watch.is_none();
         {
-            let leaving = self.mesh.leaving();
+            let leaving = self.replica_leaving();
             let mut g = self.replica.gate.lock();
             g.need = now.need;
             g.leaving = leaving;
@@ -257,7 +290,7 @@ impl Worker {
         let Some(svc) = &self.import else { return };
         let masters_dir = svc.config().masters_dir();
         let (lib, later) = (self.lib.clone(), self.later_tx.clone());
-        let (leaving, kept) = (self.mesh.leaving(), self.replica.kept.clone());
+        let (leaving, kept) = (self.replica_leaving(), self.replica.kept.clone());
         let loc = self.locale();
         self.replica.planning = true;
         let spawned = std::thread::Builder::new().name("nikgob-masters-plan".into()).spawn(move || {
@@ -342,31 +375,95 @@ impl Worker {
             self.replica_publish();
             return;
         };
-        let Some(link) = self.mesh.link.clone() else {
+        let link = self.mesh.link.clone();
+        let has_cloud = self.cloud_active_node().is_some();
+        if link.is_none() && !has_cloud {
             self.replica.card = None;
             self.replica.due = None;
             self.replica_publish();
             self.toast_err(stay_text(self.locale(), activity_in(self.locale()).mesh_off), None);
             return;
-        };
+        }
         self.replica_follow();
         let era = self.replica.gate.lock().era;
         self.replica.card = None;
-        self.replica.busy = Some(Busy::Rechecking { card, items, since: Instant::now(), era });
+        let mesh_pending = link.is_some();
+        let cloud_pending = has_cloud;
+        self.replica.busy = Some(Busy::Rechecking {
+            card,
+            items,
+            since: Instant::now(),
+            era,
+            mesh_pending,
+            cloud_pending,
+            mesh_counts: HashMap::new(),
+            cloud_ok: HashSet::new(),
+            failed: None,
+        });
         self.replica_publish();
-        let leaving = self.mesh.leaving();
+        let leaving = self.replica_leaving();
         log::info!("replica: {} masters may go; their copies are read again first", hashes.len());
-        link(Command::ReplicaRecheck { card, hashes, need, leaving });
+        if let Some(link) = link {
+            link(Command::ReplicaRecheck { card, hashes: hashes.clone(), need, leaving });
+        }
+        if has_cloud {
+            self.cloud_verify_for_release(hashes, move |w, verified, failed| {
+                w.replica_cloud_rechecked(card, verified, failed);
+            });
+        }
     }
 
-    /// The devices' second look: the files of the masters that still have
-    /// enough verified copies go to the Trash (exactly those of the card),
-    /// each looked at again right before it moves; the others stay. Void
-    /// when the trusted devices or the choice changed since it was asked.
-    pub(crate) fn replica_rechecked(&mut self, card: u64, ok: Vec<String>, failed: Option<String>) {
+    /// Receives the mesh leg of a live recheck and finishes once any cloud leg completes too.
+    pub(crate) fn replica_rechecked(&mut self, card: u64, ok: Vec<String>, counts: Vec<(String, u32)>, failed: Option<String>) {
         self.replica_follow();
-        let (items, era) = match &self.replica.busy {
-            Some(Busy::Rechecking { card: c, items, era, .. }) if *c == card => (items.clone(), *era),
+        let ready = match &mut self.replica.busy {
+            Some(Busy::Rechecking { card: c, mesh_pending, cloud_pending, mesh_counts, failed: f, .. }) if *c == card => {
+                *mesh_pending = false;
+                if counts.is_empty() {
+                    for h in ok {
+                        mesh_counts.insert(h, 1);
+                    }
+                } else {
+                    for (h, n) in counts {
+                        mesh_counts.insert(h, n);
+                    }
+                }
+                if f.is_none() {
+                    *f = failed;
+                }
+                !*cloud_pending
+            }
+            _ => return,
+        };
+        if ready {
+            self.replica_finish_recheck(card);
+        }
+    }
+
+    fn replica_cloud_rechecked(&mut self, card: u64, verified: HashSet<String>, failed: Option<String>) {
+        self.replica_follow();
+        let ready = match &mut self.replica.busy {
+            Some(Busy::Rechecking { card: c, mesh_pending, cloud_pending, cloud_ok, failed: f, .. }) if *c == card => {
+                *cloud_pending = false;
+                *cloud_ok = verified;
+                if f.is_none() {
+                    *f = failed;
+                }
+                !*mesh_pending
+            }
+            _ => return,
+        };
+        if ready {
+            self.replica_finish_recheck(card);
+        }
+    }
+
+    /// Combines mesh + cloud live re-verification counts and moves verified masters to Trash.
+    fn replica_finish_recheck(&mut self, card: u64) {
+        let (items, era, mesh_counts, cloud_ok, failed) = match &self.replica.busy {
+            Some(Busy::Rechecking { card: c, items, era, mesh_counts, cloud_ok, failed, .. }) if *c == card => {
+                (items.clone(), *era, mesh_counts.clone(), cloud_ok.clone(), failed.clone())
+            }
             _ => return,
         };
         let Some(need) = self.state.read().mesh.keep_masters.copies() else {
@@ -380,7 +477,15 @@ impl Worker {
             return;
         }
         let asked: HashSet<String> = items.iter().map(|o| o.hash.clone()).collect();
-        let mut ok: Vec<String> = ok.into_iter().filter(|h| asked.contains(h)).collect();
+        let mut ok: Vec<String> = asked
+            .iter()
+            .filter(|h| {
+                let mesh_n = mesh_counts.get(h.as_str()).copied().unwrap_or(0);
+                let cloud_n = u32::from(cloud_ok.contains(h.as_str()));
+                mesh_n.saturating_add(cloud_n) >= need
+            })
+            .cloned()
+            .collect();
         ok.sort();
         ok.dedup();
         let stayed = asked.len() - ok.len();

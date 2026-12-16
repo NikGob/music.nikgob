@@ -307,6 +307,16 @@ impl Worker {
         if let Some(svc) = &self.import {
             crate::inbox_torrents::give_back_leftovers(&svc.config().inbox_dir);
         }
+        self.resume_online_torrents();
+        // Reconcile any wishlist items left in `Downloading` whose download
+        // rows are already terminal (`Done`/`Failed`) from a previous run.
+        let _ = self.reconcile_orphaned_downloading();
+    }
+
+    pub(crate) fn resume_online_torrents(&mut self) {
+        if self.effective_offline() || self.state.read().prefs.low_bandwidth {
+            return;
+        }
         let unfinished = self
             .lib
             .list_downloads()
@@ -316,9 +326,6 @@ impl Worker {
         if unfinished {
             self.start_torrents();
         }
-        // Reconcile any wishlist items left in `Downloading` whose download
-        // rows are already terminal (`Done`/`Failed`) from a previous run.
-        let _ = self.reconcile_orphaned_downloading();
     }
 
     fn start_torrents(&mut self) {

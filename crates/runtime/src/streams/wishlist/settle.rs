@@ -413,7 +413,10 @@ impl Worker {
     /// The track's file was found holding another song and went to the
     /// Trash («В файле другая песня»): it is looked for again.
     pub(crate) fn wish_again(&mut self, track: TrackId) {
-        self.wish_track_now(track);
+        if !self.background_upgrades() {
+            return;
+        }
+        self.wish_track_now(track, false);
         self.publish_wishlist();
         self.wish_tick();
     }

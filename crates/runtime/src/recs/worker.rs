@@ -238,7 +238,7 @@ impl Worker {
         if !r.building && rested && (r.due.is_some_and(|d| now >= d) || stale) {
             self.recs_build();
         }
-        if !self.effective_offline() {
+        if self.background_recs() {
             let downloaded_only = self.state.read().prefs.mixes_downloaded_only;
             if !downloaded_only {
                 self.discover_tick();

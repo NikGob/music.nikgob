@@ -37,6 +37,52 @@ pub struct Settings {
     pub soulseek: SoulseekSettings,
     pub api: ApiSettings,
     pub mesh: MeshSettings,
+    pub cloud: CloudBackupSettings,
+}
+
+/// Active cloud backup provider for FLAC masters (`[cloud]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CloudProvider {
+    #[default]
+    GDrive,
+    Rclone,
+}
+
+/// Cloud backup configuration for lossless FLAC masters (`[cloud]` in `settings.toml`).
+/// OAuth secrets and refresh tokens live only here — never in `prefs.json` or logs.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudBackupSettings {
+    /// Automatically sync verified FLAC masters to the configured cloud target.
+    pub enabled: bool,
+    /// Selected cloud backend (`gdrive` or `rclone`).
+    pub provider: CloudProvider,
+    /// Google Cloud Desktop OAuth Client ID.
+    pub gdrive_client_id: Option<String>,
+    /// Optional Google Cloud Desktop OAuth Client Secret.
+    pub gdrive_client_secret: Option<String>,
+    /// Google Drive offline refresh token (rotated automatically when Google issues a new one).
+    pub gdrive_refresh_token: Option<String>,
+    /// Configured `rclone` remote and folder prefix, e.g. `gdrive:music-masters`.
+    pub rclone_remote: String,
+    /// Upload bandwidth limit in decimal kbps (`0` = unlimited).
+    pub upload_kbps: u32,
+}
+
+impl fmt::Debug for CloudBackupSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |v: &Option<String>| v.as_ref().map(|_| "<redacted>");
+        f.debug_struct("CloudBackupSettings")
+            .field("enabled", &self.enabled)
+            .field("provider", &self.provider)
+            .field("gdrive_client_id", &self.gdrive_client_id)
+            .field("gdrive_client_secret", &redact(&self.gdrive_client_secret))
+            .field("gdrive_refresh_token", &redact(&self.gdrive_refresh_token))
+            .field("rclone_remote", &self.rclone_remote)
+            .field("upload_kbps", &self.upload_kbps)
+            .finish()
+    }
 }
 
 /// The owner's devices (`[mesh]`): on unless switched off; this device's

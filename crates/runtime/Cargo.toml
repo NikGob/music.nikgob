@@ -13,6 +13,7 @@ publish.workspace = true
 [dependencies]
 nikgob-core.workspace = true
 nikgob-view.workspace = true
+nikgob-cloud-backup = { path = "../cloud-backup" }
 nikgob-library = { path = "../library" }
 nikgob-import = { path = "../import" }
 nikgob-metadata = { path = "../metadata" }
@@ -33,6 +34,8 @@ jiff = "0.2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 log.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"] }
+sha2 = "0.10"
 thread-priority = "3"
 # mimalloc's collect of a worker's own heap after a burst (heap.rs).
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }

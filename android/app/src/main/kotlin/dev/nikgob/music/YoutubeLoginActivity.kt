@@ -26,18 +26,25 @@ import androidx.core.view.WindowInsetsCompat
 class YoutubeLoginActivity : AppCompatActivity() {
 
     companion object {
+        const val EXTRA_ATTEMPT_ID = "dev.nikgob.music.EXTRA_ATTEMPT_ID"
         private const val START_URL =
             "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
     }
 
     private var webView: WebView? = null
+    private var attemptId: Long = 0L
     private var delivered = false
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         super.onCreate(savedInstanceState)
-        NativeBridge.attachLoginActivity(this)
+        attemptId = intent.getLongExtra(EXTRA_ATTEMPT_ID, 0L)
+        if (!NativeBridge.attachLoginActivity(attemptId, this)) {
+            delivered = true
+            finish()
+            return
+        }
 
         val density = resources.displayMetrics.density
         val dp = { v: Int -> (v * density).toInt() }
@@ -142,15 +149,15 @@ class YoutubeLoginActivity : AppCompatActivity() {
     private fun deliver(status: Int, cookies: String) {
         if (delivered) return
         delivered = true
-        NativeBridge.onYoutubeLoginResult(status, cookies)
+        NativeBridge.onYoutubeLoginResult(attemptId, status, cookies)
         finish()
     }
 
     override fun onDestroy() {
-        NativeBridge.attachLoginActivity(null)
-        if (!delivered) {
+        NativeBridge.detachLoginActivity(attemptId, this)
+        if (!delivered && attemptId > 0L) {
             delivered = true
-            NativeBridge.onYoutubeLoginResult(NativeBridge.LOGIN_CLOSED, "")
+            NativeBridge.onYoutubeLoginResult(attemptId, NativeBridge.LOGIN_CLOSED, "")
         }
         webView?.destroy()
         webView = null

@@ -165,6 +165,16 @@ impl Sessions {
         if self.generation() != generation {
             return Err(Error::cancelled("signed out before connecting"));
         }
+        // librespot unwraps its HTTPS connector. If Android hides its CA
+        // directory, fail this session and leave Web API and fallback available.
+        #[cfg(target_os = "android")]
+        {
+            let mut roots = rustls::RootCertStore::empty();
+            let certs = rustls_native_certs::load_native_certs().certs;
+            if !certs.into_iter().any(|cert| roots.add(cert).is_ok()) {
+                return Err(Error::unavailable("Android certificate store unavailable"));
+            }
+        }
         let config = SessionConfig {
             device_id: self.device_id.clone(),
             tmp_dir: self.tmp_dir.clone(),

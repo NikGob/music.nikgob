@@ -308,6 +308,9 @@ impl Worker {
     /// Asks the services for the whole tracklist of a library album that
     /// lacks it (see the module docs).
     pub(crate) fn complete_tracklist(&mut self, release: ReleaseId) {
+        if self.effective_offline() {
+            return;
+        }
         let Some(r) = self.lib.get_release(release).ok().flatten() else { return };
         let rows = self.lib.tracks_of_release_all(release).unwrap_or_default();
         let known = rows.len() as u32;
@@ -525,6 +528,9 @@ impl Worker {
     /// the first one [`EVERY`] after the start (the start has enough to ask).
     /// The albums to ask are looked for off the loop ([`pass_candidates`]).
     pub(crate) fn tracklist_tick(&mut self) {
+        if !self.background_enrichment() {
+            return;
+        }
         let t = &mut self.streaming.tracklist;
         let last = *t.last.get_or_insert_with(Instant::now);
         if !t.asking.is_empty() || last.elapsed() < EVERY {

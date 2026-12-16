@@ -541,6 +541,7 @@ fn put_flat(part: &Path, root: &Path, hash: &str, ext: &str, size: u64, room: Ro
 /// (`me`) own source; its format from the device that had it; what it
 /// hashes to noted for the plans. When it cannot be registered it goes
 /// back to its part (kept for the next try).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place_song(lib: &Library, library: &Path, me: &str, want: &Want, part: &Path, hash: &str, ext: &str, size: u64, room: Room) -> Result<PathBuf, Failed> {
     place_song_with_mode(lib, library, me, want, part, hash, ext, size, room, false, 160)

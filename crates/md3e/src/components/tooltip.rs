@@ -24,7 +24,7 @@ fn enabled(ctx: &egui::Context) -> bool {
 /// Shows a plain tooltip when `response` is hovered. Returns the response so
 /// calls chain: `tooltip(ui.add(button), "Next", Some("Ctrl+→"))`.
 pub fn tooltip(response: Response, text: &str, shortcut: Option<&str>) -> Response {
-    if !enabled(&response.ctx) {
+    if !enabled(&response.ctx) || crate::suppress_hover(&response.ctx) {
         return response;
     }
     let s = Theme::get(&response.ctx).scheme;

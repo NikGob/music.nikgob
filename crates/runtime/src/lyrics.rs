@@ -600,6 +600,16 @@ impl TrackLyrics {
         })
     }
 
+    /// Reuse a local text, otherwise ask only the cached LRCLIB client.
+    /// A reduced miss must not prevent a full search after leaving data saver.
+    fn limit_online(&mut self, requested: bool) {
+        let cached = !self.texts.is_empty();
+        self.pending.retain(|s| (requested || !cached) && *s == LyricsSource::Lrclib);
+        if !cached {
+            self.failed = true;
+        }
+    }
+
     /// Better Lyrics runs whenever neither primary source found a text (a
     /// primary failure or pause must not drop the fallback). Genius (plain
     /// texts) comes last, and only when no text with timing that fits the
@@ -1030,7 +1040,7 @@ impl Worker {
             self.cache_lyrics(track, tl.clone());
         }
         if !offline {
-            self.start_lyrics_lookups(track);
+            self.start_lyrics_lookups(track, false);
         }
         let view = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).unwrap_or(&tl).view(track);
         self.publish(|s| s.lyrics = view);
@@ -1040,14 +1050,14 @@ impl Worker {
 
     /// After a check: when no text with timing fits, Genius is asked too.
     pub(crate) fn start_lyrics_lookups_again(&mut self, track: TrackId) {
-        if self.effective_offline() {
+        if self.effective_offline() || self.state.read().prefs.low_bandwidth {
             return;
         }
         let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else { return };
         if tl.genius_wanted() && tl.pending.insert(LyricsSource::Genius) {
             tl.failed_sources.remove(&LyricsSource::Genius);
             tl.paused_sources.remove(&LyricsSource::Genius);
-            self.start_lyrics_lookups(track);
+            self.start_lyrics_lookups(track, false);
             if let Some(view) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).map(|tl| tl.view(track)) {
                 self.publish(|s| {
                     if s.lyrics.track == Some(track) {
@@ -1070,7 +1080,7 @@ impl Worker {
         }
         let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
         tl.search_again();
-        self.start_lyrics_lookups(track);
+        self.start_lyrics_lookups(track, true);
         let Some(view) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).map(|tl| tl.view(track)) else { return };
         self.publish(|s| {
             if s.lyrics.track == Some(track) {
@@ -1086,7 +1096,7 @@ impl Worker {
         }
     }
 
-    fn start_lyrics_lookups(&mut self, track: TrackId) {
+    fn start_lyrics_lookups(&mut self, track: TrackId, requested: bool) {
         if self.effective_offline() {
             if let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) {
                 tl.pending.clear();
@@ -1102,6 +1112,9 @@ impl Worker {
         let Some(svc) = self.import.as_mut() else { return };
         let Some(meta) = svc.metadata() else { return };
         let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
+        if self.state.read().prefs.low_bandwidth {
+            tl.limit_online(requested);
+        }
         let sources = next_asked(tl, &meta);
         for source in sources {
             // Already on its way: its answer asks for the next ones.
@@ -1175,7 +1188,14 @@ impl Worker {
                 tl.mark_failed(source);
             }
         }
-        self.start_lyrics_lookups(track);
+        // A skip may have made the fallback requests obsolete while the
+        // first pair was in flight. A later visit can resume from disk.
+        if self.state.read().lyrics.track == Some(track) || self.queue.current().is_some_and(|e| e.track == track) {
+            self.start_lyrics_lookups(track, false);
+        } else if !tl.pending.is_empty() {
+            tl.pending.clear();
+            tl.failed = true;
+        }
         let view = self.import.as_ref().unwrap().lyrics_cache[&track].view(track);
         note_memory(&self.import.as_ref().unwrap().lyrics_cache);
         self.embed_lyrics(track);
@@ -1272,6 +1292,21 @@ impl Worker {
 #[cfg(test)]
 mod fallback_cache_tests {
     use super::*;
+
+    #[test]
+    fn data_saver_uses_cached_text_or_lrclib_alone() {
+        let mut tl = TrackLyrics::default();
+        tl.genius = true;
+        tl.search_again();
+        tl.limit_online(false);
+        assert_eq!(tl.next_lookups(), [LyricsSource::Lrclib]);
+        tl.insert(LyricsSource::File, Text::from_plain("A saved lyric"));
+        tl.limit_online(false);
+        assert!(tl.next_lookups().is_empty());
+        tl.search_again();
+        tl.limit_online(true);
+        assert_eq!(tl.next_lookups(), [LyricsSource::Lrclib]);
+    }
 
     #[test]
     fn lyricsplus_failure_still_allows_better_lyrics_fallback() {

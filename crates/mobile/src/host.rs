@@ -19,6 +19,7 @@ use crate::bridge::{MediaNotice, NoticeTracker, RuntimeDispatch, SystemBridge};
 pub use nikgob_mesh::{rebind_sockets, set_socket_binder};
 pub use nikgob_runtime::{WebLogin, WebLoginError};
 pub use nikgob_core::streaming::Service;
+pub use nikgob_view::InstallUpdateRequest;
 
 /// Callback invoked whenever the OS media session (notification / lock screen /
 /// Bluetooth AVRCP) should be updated. Runs on a dedicated background thread
@@ -51,7 +52,9 @@ pub struct PhoneConfig {
     pub network_offline: bool,
     /// Run without opening an audio output device (headless / screenshot runs).
     pub no_audio: bool,
-    /// Override streaming services (None = real YouTube Music + Deezer).
+    /// Launch Spotify PKCE in the platform browser. Returns false if unavailable.
+    pub spotify_browser: Option<fn(&str) -> bool>,
+    /// Override streaming services (None = all four real services).
     pub streams: Option<Vec<Arc<dyn StreamService>>>,
     /// Optional one-shot hook to populate an empty library before startup.
     pub seed_library: Option<LibrarySeed>,
@@ -68,6 +71,7 @@ impl PhoneConfig {
             offline: false,
             network_offline: false,
             no_audio: false,
+            spotify_browser: None,
             streams: None,
             seed_library: None,
         }
@@ -165,7 +169,7 @@ pub struct PhoneHost {
     pub window: Arc<Mutex<Option<egui::Context>>>,
     pub covers_cache_dir: PathBuf,
     offline: Arc<AtomicBool>,
-    pending_yt_warmup: Mutex<Option<Arc<nikgob_youtube::Youtube>>>,
+    covers_offline: Arc<AtomicBool>,
     api: Mutex<Option<nikgob_api::ApiHandle>>,
     mesh: Mutex<Option<nikgob_mesh::MeshHandle>>,
     notice: Arc<NoticeSignal>,
@@ -194,6 +198,7 @@ impl PhoneHost {
             nikgob_core::settings::Settings::default()
         });
         let mut prefs = read_prefs(&paths.prefs);
+        prefs.spotify_personal_app = settings.streaming.spotify_client_id.is_some();
         prefs.library_dir = paths.music.clone();
         if prefs.inbox_dir.as_os_str().is_empty() {
             prefs.inbox_dir = paths.data.join("Inbox");
@@ -203,10 +208,13 @@ impl PhoneHost {
         }
         prefs.output_devices = nikgob_audio::output_device_names().unwrap_or_default();
 
-        let (streams, pending_yt_warmup) = match cfg.streams {
-            Some(s) => (s, None),
-            None => real_streams_with(&paths.data, !(cfg.offline || cfg.network_offline || prefs.offline_mode)),
-        };
+        let streams = cfg.streams.unwrap_or_else(|| {
+            real_streams_with(
+                &paths.data,
+                settings.streaming.spotify_client_id.clone(),
+                cfg.spotify_browser,
+            )
+        });
         let (backend, links): (Box<dyn Playback>, _) = if cfg.no_audio {
             (Box::new(NullPlayback), None)
         } else {
@@ -318,8 +326,14 @@ impl PhoneHost {
             None
         };
 
-        let offline = Arc::new(AtomicBool::new(cfg.offline));
-        let notice_thread = spawn_notice_watcher(runtime.handle(), Arc::clone(&notice), paths.covers_cache.clone());
+        let offline = Arc::new(AtomicBool::new(cfg.network_offline));
+        let covers_offline = Arc::new(AtomicBool::new({
+            let s = runtime.state();
+            cfg.offline || s.network_offline || s.prefs.offline_mode || !s.prefs.allow_bg_enrichment()
+        }));
+        let notice_thread = spawn_notice_watcher(
+            runtime.handle(), Arc::clone(&notice), paths.covers_cache.clone(), Arc::clone(&covers_offline), cfg.offline,
+        );
 
         Ok(Self {
             runtime,
@@ -329,7 +343,7 @@ impl PhoneHost {
             window,
             covers_cache_dir: paths.covers_cache,
             offline,
-            pending_yt_warmup: Mutex::new(pending_yt_warmup),
+            covers_offline,
             api: Mutex::new(api),
             mesh: Mutex::new(mesh),
             notice,
@@ -355,7 +369,7 @@ impl PhoneHost {
                     c.request_repaint();
                 }
             }),
-            Arc::clone(&self.offline),
+            Arc::clone(&self.covers_offline),
             Some(Arc::new(move || n.bump())),
         );
         nikgob_md3e::Theme::new(nikgob_md3e::ColorScheme::baseline(true), true).install(ctx);
@@ -373,14 +387,10 @@ impl PhoneHost {
     /// notice publisher when connectivity returns.
     pub fn set_network_online(&self, online: bool) {
         let was_offline = self.offline.swap(!online, Ordering::AcqRel);
-        self.runtime.send(Command::SetNetworkOnline(online));
-        let user_offline = self.runtime.state().prefs.offline_mode;
-        if online
-            && !user_offline
-            && let Some(yt) = self.pending_yt_warmup.lock().unwrap_or_else(PoisonError::into_inner).take()
-        {
-            yt.warm_up();
+        if !online {
+            self.covers_offline.store(true, Ordering::Release);
         }
+        self.runtime.send(Command::SetNetworkOnline(online));
         if was_offline && online {
             if let Some(c) = self.window.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
                 c.request_repaint();
@@ -467,6 +477,8 @@ fn spawn_notice_watcher(
     handle: RuntimeHandle,
     signal: Arc<NoticeSignal>,
     covers_cache_dir: PathBuf,
+    covers_offline: Arc<AtomicBool>,
+    disabled: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("mobile-media-notice".into())
@@ -486,6 +498,11 @@ fn spawn_notice_watcher(
                     let force = std::mem::take(&mut g.force);
                     (g.sink.clone(), force)
                 };
+                {
+                    let s = handle.state();
+                    let blocked = disabled || s.network_offline || s.prefs.offline_mode || !s.prefs.allow_bg_enrichment();
+                    covers_offline.store(blocked, Ordering::Release);
+                }
                 let Some(sink) = sink else { continue };
                 if force {
                     tracker.invalidate();
@@ -571,24 +588,22 @@ fn import_setup(
     }
 }
 
-/// Real streaming services for the phone: YouTube Music (its own sign-in) and
-/// the Deezer catalogue.
+/// Real streaming services for the phone, without desktop capture players.
 pub fn real_streams(data: &Path) -> Vec<Arc<dyn StreamService>> {
-    real_streams_with(data, true).0
+    real_streams_with(data, None, None)
 }
 
-fn real_streams_with(data: &Path, warm_up: bool) -> (Vec<Arc<dyn StreamService>>, Option<Arc<nikgob_youtube::Youtube>>) {
+fn real_streams_with(
+    data: &Path,
+    spotify_client_id: Option<String>,
+    spotify_browser: Option<fn(&str) -> bool>,
+) -> Vec<Arc<dyn StreamService>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut out: Vec<Arc<dyn StreamService>> = Vec::new();
-    let mut pending_yt = None;
     let cache = data.join("cache").join("streams");
     match nikgob_youtube::Youtube::new(nikgob_youtube::YoutubeConfig::new(data.join("youtube"))) {
         Ok(yt) => {
             let yt = yt.with_audio_cache(cache.join("youtube"));
-            if warm_up {
-                yt.warm_up();
-            } else {
-                pending_yt = Some(Arc::clone(&yt));
-            }
             out.push(yt);
         }
         Err(e) => log::error!("YouTube Music did not start: {e}"),
@@ -597,12 +612,107 @@ fn real_streams_with(data: &Path, warm_up: bool) -> (Vec<Arc<dyn StreamService>>
         Ok(dz) => out.push(dz),
         Err(e) => log::error!("Deezer did not start: {e}"),
     }
-    (out, pending_yt)
+    let mut config = nikgob_spotify::SpotifyConfig::new(data.join("spotify"));
+    config.personal_client_id = spotify_client_id;
+    config.lazy_start = true;
+    let spotify = nikgob_spotify::Spotify::new(config).with_audio_cache(cache.join("spotify"));
+    if let Some(open) = spotify_browser {
+        spotify.set_browser_opener(Arc::new(open));
+    }
+    out.push(spotify);
+    let config = nikgob_soundcloud::SoundcloudConfig::new(data.join("soundcloud"));
+    match nikgob_soundcloud::Soundcloud::new_lazy(config) {
+        Ok(sc) => out.push(sc),
+        Err(e) => log::error!("SoundCloud did not start: {e}"),
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::cover_texture_budget_for_ram;
+    use super::*;
+    use nikgob_core::streaming::{FakeService, LoginInput};
+    use std::time::Duration;
+
+    #[test]
+    fn phone_streams_include_all_services_without_warming_youtube() {
+        let dir = tempfile::tempdir().unwrap();
+        let services = real_streams_with(dir.path(), None, Some(|_| false));
+        assert_eq!(services.len(), Service::ALL.len());
+        for service in Service::ALL {
+            assert!(services.iter().any(|s| s.service() == *service));
+        }
+    }
+
+    #[derive(Default)]
+    struct CookieWindow {
+        opened: AtomicBool,
+        cleared: AtomicBool,
+    }
+
+    impl WebLogin for CookieWindow {
+        fn sign_in(&self, _: &AtomicBool, _: nikgob_core::i18n::Locale) -> Result<String, WebLoginError> {
+            self.opened.store(true, Ordering::SeqCst);
+            Ok("oauth_token=example".into())
+        }
+
+        fn forget(&self) {
+            self.cleared.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn wait_for(host: &PhoneHost, what: &str, ready: impl Fn(&ViewState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let done = { ready(&host.runtime.state()) };
+            if done {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn phone_routes_spotify_without_audio_to_youtube_and_forgets_the_soundcloud_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Prefs { like_downloads: false, ..Prefs::default() };
+        std::fs::write(dir.path().join("prefs.json"), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        let mut cfg = PhoneConfig::new(dir.path().to_owned());
+        cfg.no_audio = true;
+        cfg.enable_mesh = false;
+        cfg.enable_api = false;
+        cfg.offline = true; // No external metadata or cover downloads.
+        let spotify = FakeService::spotify().premium_without_audio();
+        for id in spotify.liked_ids() {
+            spotify.set_liked_remotely(&id, false);
+        }
+        let song = spotify.tracks().into_iter().find(|t| t.id.id == "sp-gruppa-1").unwrap();
+        let sc = FakeService::new(Service::Soundcloud).logged_out();
+        for id in sc.liked_ids() {
+            sc.set_liked_remotely(&id, false);
+        }
+        cfg.streams = Some(vec![Arc::new(spotify), Arc::new(FakeService::youtube().logged_out()), Arc::new(sc)]);
+        let host = PhoneHost::start(cfg).unwrap();
+        let window = Arc::new(CookieWindow::default());
+        host.set_web_login(Service::Soundcloud, window.clone());
+        let track = host.library.upsert_stream_track(&song).unwrap();
+        host.runtime.send(Command::PlayTracks { tracks: vec![track], start: 0, context: "test".into() });
+        wait_for(&host, "YouTube fallback", |s| s.player.audio_service == Some(Service::Youtube));
+        host.runtime.send(Command::StreamLogin { service: Service::Spotify, input: LoginInput::Playback });
+        wait_for(&host, "Spotify audio", |s| s.account(Service::Spotify).is_some_and(|a| a.audio));
+        host.runtime.send(Command::StreamLogin { service: Service::Soundcloud, input: LoginInput::Browser });
+        wait_for(&host, "SoundCloud sign-in", |s| {
+            s.account(Service::Soundcloud).is_some_and(|a| a.account.is_logged_in() && !a.busy)
+        });
+        assert!(window.opened.load(Ordering::SeqCst));
+        host.runtime.send(Command::StreamLogout(Service::Soundcloud));
+        wait_for(&host, "SoundCloud sign-out", |s| {
+            window.cleared.load(Ordering::SeqCst)
+                && s.account(Service::Soundcloud).is_some_and(|a| !a.account.is_logged_in())
+        });
+        host.shutdown();
+    }
 
     #[test]
     fn cover_texture_budget_scales_with_device_ram() {

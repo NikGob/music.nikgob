@@ -265,7 +265,7 @@ fn queue_row(ui: &mut Ui, e: &QueueEntry, played: bool, state: &ViewState, chrom
                 queue_apply(&ctx, act, e, state, chrome, at, out);
             }
         }
-        let now = o.response.contains_pointer() || menu_open;
+        let now = (!crate::suppress_hover(&ctx) && o.response.contains_pointer()) || menu_open;
         if now != show_actions {
             ui.ctx().data_mut(|d| d.insert_temp(key, now));
             ui.ctx().request_repaint();
@@ -597,7 +597,11 @@ pub(super) fn queue(ui: &mut Ui, state: &ViewState, chrome: &mut Chrome, out: &m
         anchor = queue_list(&mut list, state, chrome, out, &mut lm, jump, &mut head);
         ui.advance_cursor_after_rect(list.min_rect().translate(egui::vec2(0.0, -shift)));
     });
+    let prev_scroll = mo.scroll;
     mo.scroll = output.state.offset.y;
+    if !jump && !crate::is_phone(&ctx) {
+        crate::report_scroll_delta(&ctx, mo.scroll - prev_scroll);
+    }
     mo.view_h = output.inner_rect.height();
     mo.head = head;
     mo.anchor = anchor.map(|a| a - lm.clip.top());
@@ -932,6 +936,15 @@ fn queue_list(
         Some(from) => {
             crate::set_control_drag(ui.ctx());
             let to = pointer.map_or(from, |p| target_at(p.y - grab_offset_y));
+            if let Some(p) = pointer {
+                let dt = ui.ctx().input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+                let step = 520.0 * dt;
+                if p.y < lm.clip.top() + 48.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, step));
+                } else if p.y > lm.clip.bottom() - 48.0 {
+                    ui.scroll_with_delta(egui::vec2(0.0, -step));
+                }
+            }
             ui.ctx().data_mut(|d| {
                 d.insert_temp(drag_key, DesktopDrag { entry: rows[from].0, from, to, grab_offset_y });
             });

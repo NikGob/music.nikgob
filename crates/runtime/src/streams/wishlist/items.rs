@@ -306,7 +306,12 @@ impl Worker {
     // ------------------------------------------------------------- download without a like
 
     /// An item that waits, found nothing, was dismissed, or is backed off starts again now.
-    fn start_again(&mut self, item: &WishlistItem) -> Wished {
+    fn start_again(&mut self, item: &WishlistItem, manual: bool) -> Wished {
+        if manual && matches!(item.status, WishlistStatus::Waiting | WishlistStatus::NoTorrent | WishlistStatus::Failed
+            | WishlistStatus::Dismissed | WishlistStatus::New)
+        {
+            self.streaming.wish.requested.insert(item.id);
+        }
         match item.status {
             WishlistStatus::Waiting
             | WishlistStatus::NoTorrent
@@ -347,14 +352,14 @@ impl Worker {
     /// track item is made for it. An item of its whole album on its way
     /// brings it already; one that waits is not woken for it (it would
     /// fetch the whole album, more than the one song asked for).
-    pub(super) fn wish_track_now(&mut self, track: TrackId) -> Wished {
+    pub(super) fn wish_track_now(&mut self, track: TrackId, manual: bool) -> Wished {
         let has_file = self.lib.get_track_row(track).ok().flatten().is_some_and(|r| has_real_file(&r));
         if has_file || self.have_recording(track) {
             return Wished::Nothing;
         }
         let existing = self.lib.wishlist_for_track(track).unwrap_or_default();
         if let Some(i) = existing.iter().find(|i| i.status != WishlistStatus::Done) {
-            return self.start_again(i);
+            return self.start_again(i, manual);
         }
         let release = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id);
         if let Some(r) = release
@@ -367,7 +372,7 @@ impl Worker {
             })
         {
             let backed_off = album_item.status == WishlistStatus::New
-                && (album_item.next_try_at.is_some()
+                && (!self.background_upgrades() || album_item.next_try_at.is_some()
                     || self.streaming.wish.later.contains_key(&album_item.id)
                     || self.streaming.wish.retry_only.contains_key(&album_item.id));
             // Only suppress a manual per-track download while the album wish is
@@ -382,7 +387,10 @@ impl Worker {
         item.origin = WishlistOrigin::Manual;
         item.status = WishlistStatus::New;
         if let Some(twin) = self.open_twin(&item) {
-            return self.start_again(&twin);
+            return self.start_again(&twin, manual);
+        }
+        if manual {
+            self.streaming.wish.requested.insert(item.id);
         }
         self.put_item(&item);
         Wished::Started
@@ -399,7 +407,7 @@ impl Worker {
         origin: WishlistOrigin,
     ) -> bool {
         const MAX_SPLIT_TRACKS: usize = 40;
-        if origin == WishlistOrigin::Upgrade
+        if !self.background_upgrades() || origin == WishlistOrigin::Upgrade
             || self.streaming.wish.split_albums.contains(&album_wish)
             || !self.can_download()
         {
@@ -467,12 +475,13 @@ impl Worker {
             .iter()
             .find(|i| i.scope == WishlistScope::Album && i.status != WishlistStatus::Done)
         {
-            return self.start_again(i);
+            return self.start_again(i, true);
         }
         let Some(mut item) = self.item_for(None, Some(release)) else { return Wished::Nothing };
         item.scope = WishlistScope::Album;
         item.origin = WishlistOrigin::Manual;
         item.status = WishlistStatus::New;
+        self.streaming.wish.requested.insert(item.id);
         self.put_item(&item);
         let _ = self.lib.link_recordings_for_release(release);
         Wished::Started
@@ -539,7 +548,7 @@ impl Worker {
         let (mut started, mut already) = (0, 0);
         let mut first = None;
         for &t in tracks {
-            match self.wish_track_now(t) {
+            match self.wish_track_now(t, true) {
                 Wished::Started => {
                     started += 1;
                     if first.is_none() {

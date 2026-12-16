@@ -134,18 +134,22 @@ pub(super) fn sample(
         })
         .collect::<Vec<_>>();
     let line = LyricLine { text: words.iter().map(|w| w.text.as_str()).collect(), words, ..Default::default() };
-    let rest = 1.0 - (1.0 - 0.42) * prefs.lyrics_dim.clamp(0.0, 1.0);
-    let dim = s.on_surface.gamma_multiply(rest);
+    // At rest as in the view ([`rest_brightness`]): the line sung before a
+    // little brighter than the one to come, both further back under Focus.
+    let rest_at = |away: f32| 1.0 - (1.0 - rest_brightness(look.style, away)) * prefs.lyrics_dim.clamp(0.0, 1.0);
+    let rest = rest_at(0.0);
     let lit = s.on_surface;
     let g = fixed_layout(painter, &line.text, big);
     // On whole pixels, as a line at rest in the view is.
     let ppp = painter.pixels_per_point();
     let top = ((rect.center().y - g.size().y * 0.5 + big * 0.1) * ppp).round() / ppp;
     let cur = Rect::from_min_size(pos2(rect.left() + pad, top), g.size());
-    for (t, y) in [(text.above, cur.top() - gap), (text.below, cur.bottom() + gap)] {
+    // The neighbours of the sung line: sharp, as in the view (only lines
+    // further off soften).
+    for (t, y, away) in [(text.above, cur.top() - gap, -1.0), (text.below, cur.bottom() + gap, 1.0)] {
         let sg = fixed_layout(painter, t, small);
         let top = if y < cur.top() { y - sg.size().y } else { y };
-        painter.galley_with_override_text_color(pos2(cur.left(), top), sg, dim);
+        painter.galley_with_override_text_color(pos2(cur.left(), top), sg, s.on_surface.gamma_multiply(rest_at(away)));
     }
     let base = s.on_surface.gamma_multiply(rest.min(UNSUNG));
     if let Some(timing) = timing_of(ctx, &line, &g, look, Pace::of(prefs), big) {
@@ -175,7 +179,7 @@ pub(crate) fn gap_preview(ui: &Ui, rect: Rect, prefs: &Prefs) {
     // then the countdown when it is on.
     let pos = Duration::from_secs_f64(anim::now(ui.ctx()).rem_euclid(7.6));
     let bass = super::super::pages::settings_help::beat(anim::now(ui.ctx()) as f32) * 0.5;
-    waiting(&painter, line, k, Duration::ZERO, Duration::from_secs(7), pos, ring_in(pos.as_secs_f32()), true, bass, 1.0, prefs);
+    waiting(&painter, line, k, k, Duration::ZERO, Duration::from_secs(7), pos, ring_in(pos.as_secs_f32()), true, bass, 1.0, prefs);
 }
 
 /// The countdown in context for its setting's card: a sung line, the wait
@@ -206,7 +210,7 @@ pub(crate) fn countdown_preview(ui: &Ui, rect: Rect, prefs: &Prefs) {
     let line = Rect::from_min_size(pos2(rect.left() + PAD, top + prev.size().y + 4.0), vec2(56.0 * k, row_h));
     let bass = super::super::pages::settings_help::beat(anim::now(ui.ctx()) as f32) * 0.5;
     let pos = Duration::from_secs_f32(t);
-    waiting(&painter, line, k, Duration::ZERO, Duration::from_secs_f32(GAP), pos, ring_in(t), true, bass, 1.0, prefs);
+    waiting(&painter, line, k, k, Duration::ZERO, Duration::from_secs_f32(GAP), pos, ring_in(t), true, bass, 1.0, prefs);
     // The next line: dim while waiting, sung once the wait is over.
     let on = ((t - GAP) / 0.18).clamp(0.0, 1.0);
     let color = crate::lerp_color(dim, s.on_surface, on);
@@ -240,7 +244,11 @@ pub(crate) fn edges_preview(ui: &Ui, rect: Rect, prefs: &Prefs) {
     // Over what is seen of the card, as in the view.
     let seen = painter.clip_rect();
     let seen = if seen.is_positive() { seen } else { rect };
-    let fade = prefs.lyrics_soft_edges.then(|| Fade::of(seen, Soft::of(prefs).text(pitch, size)));
+    let soft = Soft::of(prefs).text(pitch, size);
+    let fade = prefs.lyrics_soft_edges.then(|| Fade::of(seen, soft));
+    // The lines further from the one in the middle are a little out of
+    // focus, as in the view ([`Haze::far`]).
+    let far_soft = fade.is_some() && !Theme::get(ui.ctx()).reduced_motion;
     for k in -4i64..=5 {
         let g = fixed_layout(&painter, texts[(n + k).rem_euclid(texts.len() as i64) as usize], size);
         let top = whole(rect.center().y - g.size().y * 0.5) + (k as f32 + 1.0 - ease) * pitch;
@@ -251,7 +259,10 @@ pub(crate) fn edges_preview(ui: &Ui, rect: Rect, prefs: &Prefs) {
             ((top + g.size().y - rect.top()) / band).min((rect.bottom() - top) / band).clamp(0.0, 1.0)
         };
         let rest = if k == 0 { 1.0 } else { 0.45 };
-        fade_galley(&painter, pos2(rect.left() + 12.0, top), &g, s.on_surface.gamma_multiply(rest * alpha), fade);
+        // How far it is from the middle, in lines, eased with the roll.
+        let away = k as f32 + 1.0 - ease;
+        let haze = if far_soft { Haze::far(away, 0.0, size, soft.strength) } else { Haze::NONE };
+        fade_galley_with(&painter, pos2(rect.left() + 12.0, top), &g, s.on_surface.gamma_multiply(rest * alpha), fade, haze);
     }
 }
 

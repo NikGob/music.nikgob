@@ -10,9 +10,12 @@ homepage.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["soloist"]
+soloist = ["dep:nikgob-soloist"]
+
 [dependencies]
 nikgob-core.workspace = true
-nikgob-soloist = { path = "../soloist" }
 log.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form", "query", "http2"] }
 serde = { version = "1", features = ["derive"] }
@@ -35,7 +38,15 @@ protobuf = "3"
 # librespot's hyper-rustls enables ring next to reqwest's aws-lc-rs, so a
 # process default provider has to be picked (see `install_crypto_provider`).
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 keyring-core = "1"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+nikgob-soloist = { path = "../soloist", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+rustls-native-certs = "0.8.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1", default-features = false }
@@ -46,6 +57,7 @@ windows-native-keyring-store = { version = "1.1", default-features = false }
 zbus-secret-service-keyring-store = { version = "1", default-features = false, features = ["crypto-rust"] }
 
 [dev-dependencies]
+tempfile = "3"
 nikgob-audio = { path = "../audio" }
 tokio = { version = "1", features = ["macros", "rt", "test-util"] }
 wiremock = "0.6"

@@ -222,8 +222,10 @@ struct LyricsFling {
 }
 
 /// Centers each individual row of a multi-row galley horizontally within its
-/// overall width so wrapped lines stay balanced when center-aligned.
-fn center_galley_rows(g: &Arc<Galley>) -> Arc<Galley> {
+/// overall width so wrapped lines stay balanced when center-aligned. When
+/// `snap_ppp` is `Some(ppp)` (line at rest), per-row offsets snap to whole
+/// physical pixels so resting glyphs stay razor-sharp.
+fn center_galley_rows(g: &Arc<Galley>, snap_ppp: Option<f32>) -> Arc<Galley> {
     if g.rows.len() <= 1 {
         return g.clone();
     }
@@ -231,7 +233,10 @@ fn center_galley_rows(g: &Arc<Galley>) -> Arc<Galley> {
     let mut out = (**g).clone();
     let mut bounds = Rect::NOTHING;
     for placed in &mut out.rows {
-        let dx = ((w - placed.row.size.x) * 0.5).max(0.0);
+        let mut dx = ((w - placed.row.size.x) * 0.5).max(0.0);
+        if let Some(ppp) = snap_ppp {
+            dx = (dx * ppp).round() / ppp;
+        }
         if dx > 0.01 {
             placed.pos.x += dx;
         }
@@ -350,7 +355,7 @@ fn paint(
         .collect();
     // Mega mode: a song of short lines would hug the column's left edge
     // and leave most of it empty, so the block moves towards the middle.
-    let block = if mega {
+    let (block, block_resting) = if mega {
         let widest = lines
             .iter()
             .enumerate()
@@ -366,11 +371,13 @@ fn paint(
         }
         // Its overshoot is kept, so it settles instead of stopping dead
         // at the full width.
-        anim::f32(&ctx, widest_id, widest, BLOCK).clamp(0.0, wrap * 1.1)
+        let b = anim::f32(&ctx, widest_id, widest, BLOCK).clamp(0.0, wrap * 1.1);
+        (b, (b - widest).abs() < 0.05)
     } else {
-        wrap
+        (wrap, true)
     };
-    let left = rect.left() + 12.0 + (wrap - block) * 0.5;
+    let left_raw = rect.left() + 12.0 + (wrap - block) * 0.5;
+    let left = if block_resting { to_px(left_raw) } else { left_raw };
     // The control on the lyrics' bottom edge lines up with the text.
     ctx.data_mut(|d| d.insert_temp(id.with("text-left"), left));
     let wrap = block;
@@ -492,13 +499,21 @@ fn paint(
             0.0
         }
     };
+    let mut wheel_hovered = false;
+    let mut raw_line_dy = 0.0_f32;
     if stage.live && resp.hovered() {
-        let wheel_dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        wheel_hovered = true;
+        // Take unsmoothed mouse-wheel notches directly into our own `HAND`
+        // spring so lyrics never double-smooth, while keeping touchpad `Point`
+        // deltas from `smooth_scroll_delta.y`.
+        raw_line_dy = crate::scroll_wheel::take_y_for_spring(&ctx);
+        let smooth_dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        let wheel_dy = raw_line_dy + smooth_dy;
         if wheel_dy.abs() > 0.01 {
             fling.coast = 0.0;
+            crate::report_scroll_delta(&ctx, wheel_dy);
         }
         dy += wheel_dy;
-        ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
     }
     // Scrolling stops at the text's ends: the first line (or wait) with
     // room or the last one at the anchor, never into empty space.
@@ -515,6 +530,15 @@ fn paint(
     );
     let manual_on = manual.on(now);
     let applied = manual.offset - prev_manual.offset;
+    if wheel_hovered {
+        if applied.abs() > 0.01 || manual_on || mega || crate::is_phone(&ctx) {
+            ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+        } else if raw_line_dy.abs() > 0.01 {
+            // Clamped at top/bottom edge on non-mega desktop page: pass the
+            // unconsumed wheel notch out to the enclosing page scroll area.
+            crate::scroll_wheel::impulse_y(&ctx, raw_line_dy);
+        }
+    }
     if coasting && applied.abs() < 0.05 {
         fling.coast = 0.0;
     }
@@ -575,11 +599,13 @@ fn paint(
     }
     ctx.data_mut(|d| d.insert_temp(frame_id, frame));
 
-    // A scroll by hand follows smoothly without per-tick pixel quantization
-    // (afloat handles sub-pixel placement in motion and crisp resting pixels);
-    // auto-follow targets whole pixels so lines rest sharply.
+    // While actively scrolling by hand, track sub-pixel without quantization
+    // (afloat keeps motion smooth); once settled (even during the manual hold
+    // period) target whole physical pixels so lyrics rest razor-sharp.
+    let manual_moving = dragged || coasting || dy.abs() > 1e-4;
+    let snap_scroll = !manual_on || !manual_moving;
     let together = if !state.prefs.lyrics_cascade {
-        let target = if manual_on { scroll } else { rect.top() - to_px(rect.top() - scroll) };
+        let target = if snap_scroll { rect.top() - to_px(rect.top() - scroll) } else { scroll };
         anim::f32(&ctx, id.with("scroll"), target, if manual_on { HAND } else { FOLLOW })
     } else { scroll };
 
@@ -591,7 +617,7 @@ fn paint(
             let far = (i as i32 - ci as i32).unsigned_abs().min(8) as f32;
             if state.prefs.lyrics_cascade {
                 let raw_y = rect.top() + tops[i] - scroll;
-                let target_y = if manual_on { raw_y } else { to_px(raw_y) };
+                let target_y = if snap_scroll { to_px(raw_y) } else { raw_y };
                 if manual_on && (raw_y + slots[i].0 < rect.top() - margin || raw_y > rect.bottom() + margin) {
                     anim::snap_f32(&ctx, id.with(("y", slot_of[i])), target_y);
                     target_y
@@ -625,6 +651,18 @@ fn paint(
                 .collect();
             hit_target(&hits, p.y, gap * 0.5)
         })
+    };
+    // Lines further from the current one are a little out of focus
+    // ([`Haze::far`]), by how far they are as eased: with the soft edges,
+    // unless motion is reduced. Reading through the text by hand clears
+    // them all, quickly, and they soften again once it is back.
+    let far_soft = fade.is_some() && !theme.reduced_motion;
+    let reading = manual_on || manual.shift(now).abs() > 0.5;
+    let inspect = if far_soft {
+        let spring = if reading { nikgob_motion::tokens::DEFAULT_EFFECTS } else { nikgob_motion::tokens::SLOW_EFFECTS };
+        anim::fraction(&ctx, id.with("inspect"), if reading { 1.0 } else { 0.0 }, spring).clamp(0.0, 1.0)
+    } else {
+        0.0
     };
     let target = if crate::suppress_hover(&ctx) { None } else { item_at(resp.hover_pos()) };
     // A tap on a touch screen ends with the pointer gone, so nothing is
@@ -702,7 +740,8 @@ fn paint(
         }
         let DisplayLine::Line(j) = *item else {
             if let DisplayLine::Interlude { start, end, .. } = *item {
-                let k = sizes.big / PANE.big * state.prefs.lyrics_gap_size.clamp(0.8, 1.5) * room;
+                let steady_k = sizes.big / PANE.big * state.prefs.lyrics_gap_size.clamp(0.8, 1.5);
+                let k = steady_k * room;
                 let line = Rect::from_min_size(pos2(side(56.0 * k), y), vec2(56.0 * k, slot_h * room));
                 if is_cur {
                     stage.part(&ctx, Part::LyricsPause, line);
@@ -724,7 +763,7 @@ fn paint(
                     if theme.reduced_motion { WAIT_RING.without_bounce() } else { WAIT_RING },
                 )
                 .max(0.0);
-                waiting(&clipped, line, k, start, end, pos, appear, playing, bass, whole, &state.prefs);
+                waiting(&clipped, line, k, steady_k, start, end, pos, appear, playing, bass, whole, &state.prefs);
             }
             continue;
         };
@@ -741,13 +780,15 @@ fn paint(
         } else {
             moving_layout_between(small, big, rest_sizes, focus)
         };
-        let g = if center_align { center_galley_rows(&g) } else { g };
+        let line_resting = block_resting && (focus <= 0.0 || focus >= 1.0);
+        let g = if center_align { center_galley_rows(&g, line_resting.then_some(ppp)) } else { g };
         // In the middle of its slot: on whole pixels at either resting
         // size and evenly from one to the other, so the line is sharp where
         // it rests and never steps on its way there.
         let inset = |g: &Galley| to_px((slot_h - g.size().y) * 0.5);
         let inset = inset(small) + (inset(big) - inset(small)) * focus;
-        let line = Rect::from_min_size(pos2(side(g.size().x), y + inset), g.size());
+        let line_x = if line_resting { to_px(side(g.size().x)) } else { side(g.size().x) };
+        let line = Rect::from_min_size(pos2(line_x, y + inset), g.size());
         if is_cur && !l.background {
             stage.part(&ctx, Part::LyricsLine, line);
         }
@@ -769,12 +810,15 @@ fn paint(
 
         if let Some(t) = sub(l) {
             let sg = sub_layout(j, t);
-            let sg = if center_align { center_galley_rows(&sg) } else { sg };
+            let sg = if center_align { center_galley_rows(&sg, block_resting.then_some(ppp)) } else { sg };
             let c = crate::lerp_color(dim, lit, focus * 0.6).gamma_multiply(0.8);
-            fade_galley(&painter, pos2(side(sg.size().x), y + to_px(slot_h + 4.0)), &sg, c, fade);
+            let sx = if block_resting { to_px(side(sg.size().x)) } else { side(sg.size().x) };
+            fade_galley(&painter, pos2(sx, y + to_px(slot_h + 4.0)), &sg, c, fade);
         }
         if !is_cur && focus < 0.01 {
-            fade_galley(&painter, line.min, &g, dim, fade);
+            // The line under the pointer is read: sharp again.
+            let haze = if far_soft { Haze::far(aways[i], hover.max(inspect).max(focus), size, soft.strength) } else { Haze::NONE };
+            fade_galley_with(&painter, line.min, &g, dim, fade, haze);
             continue;
         }
         // Where the line is sung up to: the position while it is current;
@@ -859,9 +903,10 @@ fn paint(
         });
         ctx.request_repaint();
     }
-    // On phone, show a floating "Sync" pill while manually scrolled away so
-    // the listener can jump straight back to the active sung line.
-    if stage.live && crate::is_phone(&ctx) && manual_on && manual.offset.abs() > 24.0 {
+    // Show a floating "Sync" pill while manually scrolled away so the listener
+    // can jump straight back to the active sung line on both phone and desktop.
+    let sync_threshold = if crate::is_phone(&ctx) { 24.0 } else { 96.0 };
+    if stage.live && manual_on && manual.offset.abs() > sync_threshold {
         let label = match nikgob_core::i18n::locale() {
             nikgob_core::i18n::Locale::Ru => "Синхр.",
             nikgob_core::i18n::Locale::En => "Sync",

@@ -30,7 +30,7 @@ pub const ALL: &[SettingId] = {
         // Тексты.
         Preset(Area::Lyrics), LyricsStyle, LyricsUnit, LyricsSmooth, LightSpeed, WaveJump, JumpSpeed, LyricsLift, LyricsScale, LyricsLead,
         LyricsDim, LyricsCascade,
-        LyricsGlow, LyricsSoftEdges, LyricsSoftDepth, LyricsSoftStrength, LyricsSoftFade, LyricsGap, LyricsGapHeight,
+        LyricsGlow, LyricsSoftEdges, LyricsSoftDepth, LyricsSoftStrength, LyricsSoftFade, LyricsGap, LyricsGapWavesAuto, LyricsGapWaves, LyricsGapHeight,
         LyricsGapSize, LyricsCountdown, WaveFallback, LyricsReturn, LyricsGenius, SaveLyrics, LyricsCheck, LyricsKeepMisfits, LyricsWordsPlaying,
         LyricsLinesAuto, LyricsStreams, LyricsStreamKeep, LyricsRecognize, LyricsModels,
         // Вид.
@@ -41,6 +41,7 @@ pub const ALL: &[SettingId] = {
         PlayerButton(B::Like), PlayerButton(B::AddToPlaylist), PlayerButton(B::Queue), PlayerButton(B::Lyrics), PlayerButton(B::Sound),
         HomeSections, MixesProfiles, MixesEverything, MixesMoods, MixesOnRepeat, BackgroundCards, ProfileNames, HiddenMixes, AlbumDate,
         LikedAlbumsPlace, UiScale, RailCompact, NavRoot, ReducedMotion, Tooltips, TrackMenu, PaneLyrics, PaneInfo,
+        SmoothScroll, ScrollSmoothness, ScrollSpeed, ScrollFlick,
         // Сервисы.
         SpotifyEnabled, Spotify, SpotifyPersonal, SpotifyPlayback, SpotifySoloist, ImportSpotify, YouTubeEnabled, YouTube,
         YouTubeCookies, ImportYouTube, SoundCloudEnabled, SoundCloud, SoundCloudToken, ImportSoundCloud, DeezerEnabled,
@@ -54,7 +55,7 @@ pub const ALL: &[SettingId] = {
         LikeDownload, UpgradeBar, UpgradeEvery, OpusBitrate, UpgradeAuto, YoutubeFallback, FakeFlac, FakeRestore, Soulseek, SoulseekShare, Prowlarr,
         Preset(Area::Seeding), NoSeed, SeedLimit, SeedDays, SeedRatio, DownloadLimit, UploadLimit, SoulseekUpload,
         // Межсеть.
-        MeshDevices, MeshNearby, MeshKeepMasters, MeshEnabled, ApiEnabled, ApiAccess, ApiPort, ApiTokens,
+        MeshEnabled, MeshDevices, MeshNearby, MeshKeepMasters, CloudBackupEnabled, CloudBackupProvider, CloudBackupAccount, CloudBackupLimit, LowBandwidth, NetBgRecs, NetBgEnrichment, NetBgUpgrades, NetBgPreviews, AppUpdates, ApiEnabled, ApiAccess, ApiPort, ApiTokens,
         // Система.
         UserName, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify, Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
         LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData,
@@ -164,7 +165,7 @@ impl SettingId {
             | SoundNeural | SoundDevice | MixCardsWave => TAB_MUSIC,
             LyricsStyle | LyricsUnit | LyricsSmooth | LightSpeed | WaveJump | JumpSpeed | LyricsLift | LyricsScale | LyricsLead
             | LyricsDim | LyricsCascade | LyricsGlow | LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade | LyricsGap
-            | LyricsGapHeight | LyricsGapSize | LyricsCountdown | WaveFallback | LyricsReturn | LyricsGenius
+            | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown | WaveFallback | LyricsReturn | LyricsGenius
             | SaveLyrics | LyricsCheck | LyricsWordsPlaying | LyricsLinesAuto | LyricsStreams | LyricsStreamKeep | LyricsRecognize
             | LyricsModels | LyricsKeepMisfits => TAB_LYRICS,
             Language | Theme | Scheme | Contrast | DesignStyle | GlassVariant | ReduceTransparency | CoverShape | ShapeRange | ShapePick
@@ -174,6 +175,7 @@ impl SettingId {
             | BgSpeed | BgReact | BgColors | BgHue | ProgressWave | ShowBitrate | NpVolume | NpVolumeHold | CoverClickPause | DblClickShape
             | TapWait | NpMotion | MixesProfiles | MixesEverything | MixesMoods | MixesOnRepeat | BackgroundCards | ProfileNames
             | HiddenMixes | AlbumDate | LikedAlbumsPlace | UiScale | RailCompact | ReducedMotion | Tooltips
+            | SmoothScroll | ScrollSmoothness | ScrollSpeed | ScrollFlick
             | PaneLyrics | PaneInfo | TrackMenu | PlayerButton(_) | NavRoot => TAB_LOOK,
             SpotifyEnabled | Spotify | SpotifyPersonal | SpotifyPlayback | SpotifySoloist | ImportSpotify | YouTubeEnabled
             | YouTube | YouTubeCookies | ImportYouTube | SoundCloudEnabled | SoundCloud | SoundCloudToken | ImportSoundCloud
@@ -183,7 +185,9 @@ impl SettingId {
             DownloadSource(_) | LikeDownload | UpgradeBar | UpgradeEvery | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
             | Soulseek | SoulseekShare | Prowlarr | NoSeed | SeedLimit | SeedDays | SeedRatio | DownloadLimit | UploadLimit
             | SoulseekUpload => TAB_DOWNLOADS,
-            ApiEnabled | ApiAccess | ApiPort | ApiTokens | MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters => TAB_NET,
+            ApiEnabled | ApiAccess | ApiPort | ApiTokens | MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters
+            | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit
+            | LowBandwidth | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews | AppUpdates => TAB_NET,
             UserName | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate
             | LyricsDeep | LyricsWordsAll | ToastTime | DownloadToasts | LibraryDir | MastersDir | Inbox | Trash | ExportData
             // «Для разработчика».
@@ -217,7 +221,7 @@ impl SettingId {
             // Вид: the theme, each part of the track screen and which kind.
             | Language | Theme | Scheme | Contrast | DesignStyle | GlassVariant | ReduceTransparency | CoverShape | ShapeRange | ShapePick | CoverSpin | CoverPulse | Ring
             | Ambient | BgShapes | ProgressWave | NpVolume | HomeSections | HiddenMixes | AlbumDate | LikedAlbumsPlace
-            | UiScale | RailCompact | ReducedMotion
+            | UiScale | RailCompact | ReducedMotion | SmoothScroll | ScrollSmoothness
             // Сервисы: the accounts, their sound and their playlists.
             | SpotifyEnabled | Spotify | SpotifyPlayback | ImportSpotify | YouTubeEnabled | YouTube | ImportYouTube
             | SoundCloudEnabled | SoundCloud | ImportSoundCloud | DeezerEnabled | DiscordRpc | ScrobbleListenbrainz
@@ -228,7 +232,7 @@ impl SettingId {
             | UserName | Autostart | AutostartHidden | DownloadToasts | LibraryDir | Inbox | Trash | Preset(_)
             // Межсеть: this device, the devices, the API's switch and the
             // tokens (a token is what every client needs).
-            | ApiEnabled | ApiTokens | MeshDevices | MeshNearby => Level::Simple,
+            | ApiEnabled | ApiTokens | MeshDevices | MeshNearby | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | LowBandwidth | AppUpdates => Level::Simple,
             LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId | LastfmKey | ListenbrainzToken
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
             | DislikeInRecs | DemoProfile | FirstRun => Level::Dev,
@@ -239,12 +243,12 @@ impl SettingId {
             | AlbumOpens | AlbumVersions
             // How strong, how fast, how long.
             | LyricsSmooth | LightSpeed | WaveJump | JumpSpeed | LyricsLift | LyricsDim | LyricsSoftDepth | LyricsSoftStrength
-            | LyricsSoftFade | LyricsGapHeight | LyricsGapSize | LyricsReturn | CoverDir | CoverSpinSpeed
+            | LyricsSoftFade | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsReturn | CoverDir | CoverSpinSpeed
             | CoverPulseStrength | RingStyle | AmbientStrength | BgCount | BgSize
             | BgOpacity | BgSpeed | BgReact | BgColors | BgHue | NpVolumeHold | TapWait | ToastTime
             // Rare cases, gestures, parts of the window and of Главная.
             | WaveFallback | LyricsCheck | LyricsKeepMisfits | LyricsStreamKeep | LyricsRecognize | CoverPauseMorph | CoverClickPause
-            | ShowBitrate
+            | ShowBitrate | ScrollSpeed | ScrollFlick
             | DblClickShape | NpMotion | MixesProfiles | MixesEverything | MixesMoods | MixesOnRepeat | BackgroundCards
             | ProfileNames | Tooltips | PaneLyrics | PaneInfo | TrackMenu | AlbumLike | SingleLike
             | PlayerButton(_) | NavRoot
@@ -254,7 +258,8 @@ impl SettingId {
             | SoulseekShare | NoSeed | SeedLimit | SeedDays | SeedRatio | DownloadLimit | UploadLimit | SoulseekUpload
             | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate | LyricsDeep | LyricsWordsAll
             | ProtocolNikgob | ProtocolSpotify
-            | MastersDir | ExportData | ApiAccess | ApiPort | MeshEnabled | MeshKeepMasters => Level::Deep,
+            | MastersDir | ExportData | ApiAccess | ApiPort | MeshEnabled | MeshKeepMasters | CloudBackupLimit
+            | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews => Level::Deep,
         }
     }
 
@@ -328,6 +333,8 @@ impl SettingId {
             LyricsGlow => l.lyrics_glow,
             LyricsLift => l.lyrics_lift,
             LyricsGap => l.lyrics_gap,
+            LyricsGapWavesAuto => l.lyrics_gap_waves_auto,
+            LyricsGapWaves => l.lyrics_gap_waves,
             LyricsGapHeight => l.lyrics_gap_height,
             LyricsCountdown => l.lyrics_countdown,
             LyricsUnit => l.lyrics_unit,
@@ -351,6 +358,10 @@ impl SettingId {
             NavRoot => l.nav_root,
             NpMotion => l.np_motion,
             ReducedMotion => l.reduced_motion,
+            SmoothScroll => l.smooth_scroll,
+            ScrollSmoothness => l.scroll_smoothness,
+            ScrollSpeed => l.scroll_speed,
+            ScrollFlick => l.scroll_flick,
             Tooltips => l.tooltips,
             FpsLimit => l.fps_limit,
             Autostart => if cfg!(windows) { l.autostart_windows } else { l.autostart_system },
@@ -493,6 +504,16 @@ impl SettingId {
             MeshDevices => l.mesh_devices,
             MeshNearby => l.mesh_nearby,
             MeshKeepMasters => l.mesh_keep_masters,
+            LowBandwidth => l.low_bandwidth,
+            NetBgRecs => l.net_bg_recs,
+            NetBgEnrichment => l.net_bg_enrichment,
+            NetBgUpgrades => l.net_bg_upgrades,
+            NetBgPreviews => l.net_bg_previews,
+            AppUpdates => l.app_updates,
+            CloudBackupEnabled => l.cloud_backup_enabled,
+            CloudBackupProvider => l.cloud_backup_provider,
+            CloudBackupAccount => l.cloud_backup_account,
+            CloudBackupLimit => l.cloud_backup_limit,
         }
     }
 
@@ -568,6 +589,8 @@ impl SettingId {
             LyricsGlow => h.lyrics_glow,
             LyricsLift => h.lyrics_lift,
             LyricsGap => h.lyrics_gap,
+            LyricsGapWavesAuto => h.lyrics_gap_waves_auto,
+            LyricsGapWaves => h.lyrics_gap_waves,
             LyricsGapHeight => h.lyrics_gap_height,
             LyricsGapSize => h.lyrics_gap_size,
             LyricsCountdown => h.lyrics_countdown,
@@ -592,6 +615,10 @@ impl SettingId {
             NavRoot => h.nav_root,
             NpMotion => h.np_motion,
             ReducedMotion => h.reduced_motion,
+            SmoothScroll => h.smooth_scroll,
+            ScrollSmoothness => h.scroll_smoothness,
+            ScrollSpeed => h.scroll_speed,
+            ScrollFlick => h.scroll_flick,
             Tooltips => h.tooltips,
             FpsLimit => h.fps_limit,
             Autostart => if cfg!(windows) { h.autostart_windows } else { h.autostart_system },
@@ -663,6 +690,16 @@ impl SettingId {
             MeshDevices => h.mesh_devices,
             MeshKeepMasters => h.mesh_keep_masters,
             MeshNearby => h.mesh_nearby,
+            LowBandwidth => h.low_bandwidth,
+            NetBgRecs => h.net_bg_recs,
+            NetBgEnrichment => h.net_bg_enrichment,
+            NetBgUpgrades => h.net_bg_upgrades,
+            NetBgPreviews => h.net_bg_previews,
+            AppUpdates => h.app_updates,
+            CloudBackupEnabled => h.cloud_backup_enabled,
+            CloudBackupProvider => h.cloud_backup_provider,
+            CloudBackupAccount => h.cloud_backup_account,
+            CloudBackupLimit => h.cloud_backup_limit,
             Spotify => h.spotify,
             SpotifyEnabled => h.spotify_enabled,
             SpotifyPlayback => h.spotify_playback,
@@ -1066,7 +1103,7 @@ impl SettingId {
             LyricsStyle | WaveFallback | WaveJump | JumpSpeed | LightSpeed | LyricsSmooth | LyricsDim | LyricsScale | LyricsGlow | LyricsUnit
             | LyricsLift => Preview::Lyrics,
             LyricsSoftEdges | LyricsSoftStrength | LyricsSoftDepth | LyricsSoftFade => Preview::Edges,
-            LyricsGap | LyricsGapHeight | LyricsGapSize => Preview::Gap,
+            LyricsGap | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize => Preview::Gap,
             LyricsCountdown => Preview::Countdown,
             NpMotion => Preview::Motion,
             NpVolume | NpVolumeHold => Preview::Volume,

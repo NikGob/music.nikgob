@@ -1,6 +1,7 @@
 package dev.nikgob.music
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -41,6 +42,13 @@ object NativeBridge {
     private var activityRef: WeakReference<MainActivity> = WeakReference(null)
     @Volatile
     private var loginRef: WeakReference<YoutubeLoginActivity> = WeakReference(null)
+    private var youtubeLatestAttempt: Long = 0L
+    private var youtubeActiveAttempt: Long = 0L
+    private var youtubeAttachedAttempt: Long = 0L
+    private var soundCloudLogin = WeakReference<SoundCloudLoginActivity>(null)
+    private var soundCloudLatestAttempt: Long = 0L
+    private var soundCloudActiveAttempt: Long = 0L
+    private var soundCloudAttachedAttempt: Long = 0L
     @Volatile
     private var serviceRef: WeakReference<MediaPlaybackService> = WeakReference(null)
     @Volatile
@@ -62,8 +70,20 @@ object NativeBridge {
 
     fun hasActivity(): Boolean = activityRef.get() != null
 
-    fun attachLoginActivity(activity: YoutubeLoginActivity?) {
+    fun attachLoginActivity(attemptId: Long, activity: YoutubeLoginActivity): Boolean {
+        if (attemptId <= 0L || youtubeActiveAttempt != attemptId) {
+            return false
+        }
         loginRef = WeakReference(activity)
+        youtubeAttachedAttempt = attemptId
+        return true
+    }
+
+    fun detachLoginActivity(attemptId: Long, activity: YoutubeLoginActivity) {
+        if (youtubeAttachedAttempt == attemptId && loginRef.get() === activity) {
+            loginRef = WeakReference(null)
+            youtubeAttachedAttempt = 0L
+        }
     }
 
     fun hasService(): Boolean = serviceRef.get() != null
@@ -79,7 +99,8 @@ object NativeBridge {
     // --- Kotlin -> Rust ---
     @JvmStatic external fun shutdownHost()
     @JvmStatic external fun onWifiNetwork(networkHandle: Long, tailscaleActive: Boolean)
-    @JvmStatic external fun onYoutubeLoginResult(status: Int, cookies: String)
+    @JvmStatic external fun onSoundCloudLoginResult(attemptId: Long, status: Int, cookie: String)
+    @JvmStatic external fun onYoutubeLoginResult(attemptId: Long, status: Int, cookies: String)
     @JvmStatic external fun onMediaAction(code: Int)
     @JvmStatic external fun onSeekTo(positionMs: Long)
     @JvmStatic external fun onAudioFocus(code: Int)
@@ -201,20 +222,117 @@ object NativeBridge {
     }
 
     @JvmStatic
-    fun openYoutubeLogin() {
+    fun installUpdate(payload: String) {
+        val parts = payload.split('\n', limit = 2)
+        val path = parts.getOrElse(0) { "" }.trim()
+        val fallbackUrl = parts.getOrElse(1) { "" }.trim()
+        mainHandler.post { activityRef.get()?.applyInstallUpdate(path, fallbackUrl) }
+    }
+
+    // Called on the sign-in worker after Rust has bound the loopback listener.
+    @JvmStatic
+    fun openUrl(url: String): Boolean {
+        val act = activityRef.get() ?: return false
+        val uri = Uri.parse(url)
+        if (uri.scheme != "https" || uri.host != "accounts.spotify.com" || uri.path != "/authorize") return false
+        return runCatching {
+            act.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun attachSoundCloudLogin(attemptId: Long, activity: SoundCloudLoginActivity): Boolean {
+        if (attemptId <= 0L || soundCloudActiveAttempt != attemptId) {
+            return false
+        }
+        soundCloudLogin = WeakReference(activity)
+        soundCloudAttachedAttempt = attemptId
+        return true
+    }
+
+    fun detachSoundCloudLogin(attemptId: Long, activity: SoundCloudLoginActivity) {
+        if (soundCloudAttachedAttempt == attemptId && soundCloudLogin.get() === activity) {
+            soundCloudLogin = WeakReference(null)
+            soundCloudAttachedAttempt = 0L
+        }
+    }
+
+    fun shouldClearSoundCloudCookies(attemptId: Long): Boolean =
+        soundCloudActiveAttempt == 0L || soundCloudActiveAttempt == attemptId
+
+    @JvmStatic
+    fun openSoundCloudLogin(attemptId: Long) {
         mainHandler.post {
-            val act = activityRef.get()
-            if (act == null) {
-                onYoutubeLoginResult(LOGIN_ERROR, "")
-                return@post
+            if (attemptId <= 0L || attemptId < soundCloudLatestAttempt) return@post
+            soundCloudLatestAttempt = attemptId
+            soundCloudActiveAttempt = attemptId
+            if (soundCloudAttachedAttempt != attemptId) {
+                soundCloudLogin.get()?.finish()
             }
-            act.startActivity(Intent(act, YoutubeLoginActivity::class.java))
+            try {
+                val act = checkNotNull(activityRef.get())
+                val intent = Intent(act, SoundCloudLoginActivity::class.java)
+                    .putExtra(SoundCloudLoginActivity.EXTRA_ATTEMPT_ID, attemptId)
+                act.startActivity(intent)
+            } catch (_: RuntimeException) {
+                if (soundCloudActiveAttempt == attemptId) {
+                    soundCloudActiveAttempt = 0L
+                }
+                onSoundCloudLoginResult(attemptId, LOGIN_ERROR, "")
+            }
         }
     }
 
     @JvmStatic
-    fun closeYoutubeLogin() {
-        mainHandler.post { loginRef.get()?.finish() }
+    fun closeSoundCloudLogin(attemptId: Long) {
+        mainHandler.post {
+            if (soundCloudActiveAttempt == attemptId) {
+                soundCloudActiveAttempt = 0L
+            }
+            if (soundCloudAttachedAttempt == attemptId) {
+                soundCloudLogin.get()?.finish()
+            }
+        }
+    }
+
+    @JvmStatic
+    fun clearSoundCloudCookies() {
+        mainHandler.post { runCatching { SoundCloudLoginActivity.clearCookies() } }
+    }
+
+    @JvmStatic
+    fun openYoutubeLogin(attemptId: Long) {
+        mainHandler.post {
+            if (attemptId <= 0L || attemptId < youtubeLatestAttempt) return@post
+            youtubeLatestAttempt = attemptId
+            youtubeActiveAttempt = attemptId
+            if (youtubeAttachedAttempt != attemptId) {
+                loginRef.get()?.finish()
+            }
+            try {
+                val act = checkNotNull(activityRef.get())
+                val intent = Intent(act, YoutubeLoginActivity::class.java)
+                    .putExtra(YoutubeLoginActivity.EXTRA_ATTEMPT_ID, attemptId)
+                act.startActivity(intent)
+            } catch (_: RuntimeException) {
+                if (youtubeActiveAttempt == attemptId) {
+                    youtubeActiveAttempt = 0L
+                }
+                onYoutubeLoginResult(attemptId, LOGIN_ERROR, "")
+            }
+        }
+    }
+
+    @JvmStatic
+    fun closeYoutubeLogin(attemptId: Long) {
+        mainHandler.post {
+            if (youtubeActiveAttempt == attemptId) {
+                youtubeActiveAttempt = 0L
+            }
+            if (youtubeAttachedAttempt == attemptId) {
+                loginRef.get()?.finish()
+            }
+        }
     }
 
     @JvmStatic

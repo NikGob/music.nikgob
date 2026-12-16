@@ -1,0 +1,76 @@
+//! Compile-time checked RU/EN strings for the GitHub Releases auto-updater.
+
+pub struct UpdateStrings {
+    pub title: &'static str,
+    pub available_short: &'static str,
+    pub checking: &'static str,
+    pub up_to_date: &'static str,
+    pub download_btn: &'static str,
+    pub open_release_btn: &'static str,
+    pub downloading: &'static str,
+    pub ready_title: &'static str,
+    pub install_restart_btn: &'static str,
+    pub install_apk_btn: &'static str,
+    pub later_btn: &'static str,
+    pub skip_btn: &'static str,
+    pub whats_new_btn: &'static str,
+    pub hide_notes_btn: &'static str,
+    pub retry_btn: &'static str,
+    pub check_now_btn: &'static str,
+    pub failed_prefix: &'static str,
+    pub dev_build_notice: &'static str,
+    pub applying_toast: &'static str,
+    pub offline: &'static str,
+}
+
+const RU: UpdateStrings = UpdateStrings {
+    title: "Доступно обновление",
+    available_short: "Новая версия",
+    checking: "Проверяю обновления…",
+    up_to_date: "Установлена последняя версия",
+    download_btn: "Обновить",
+    open_release_btn: "Открыть релиз",
+    downloading: "Скачиваю обновление…",
+    ready_title: "Обновление готово",
+    install_restart_btn: "Установить и перезапустить",
+    install_apk_btn: "Установить APK",
+    later_btn: "Позже",
+    skip_btn: "Пропустить",
+    whats_new_btn: "Что нового",
+    hide_notes_btn: "Скрыть",
+    retry_btn: "Повторить",
+    check_now_btn: "Проверить обновления",
+    failed_prefix: "Ошибка обновления",
+    dev_build_notice: "Режим разработки: открыта страница релиза",
+    applying_toast: "Применяю обновление…",
+    offline: "Нет подключения к сети",
+};
+
+const EN: UpdateStrings = UpdateStrings {
+    title: "Update available",
+    available_short: "New version",
+    checking: "Checking for updates…",
+    up_to_date: "You are on the latest version",
+    download_btn: "Update",
+    open_release_btn: "Open release",
+    downloading: "Downloading update…",
+    ready_title: "Update ready",
+    install_restart_btn: "Restart & update",
+    install_apk_btn: "Install APK",
+    later_btn: "Later",
+    skip_btn: "Skip",
+    whats_new_btn: "What's new",
+    hide_notes_btn: "Hide",
+    retry_btn: "Retry",
+    check_now_btn: "Check for updates",
+    failed_prefix: "Update failed",
+    dev_build_notice: "Dev build: opened the release page",
+    applying_toast: "Applying update…",
+    offline: "Offline mode is enabled",
+};
+
+locale_table!(
+    update_in -> UpdateStrings,
+    update,
+    { Ru => RU, En => EN }
+);

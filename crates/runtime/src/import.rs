@@ -306,6 +306,7 @@ pub(crate) struct ImportService {
     pub(crate) embed_later: HashSet<TrackId>,
     /// New settings, applied once nothing is importing.
     reconfigure: Option<ImportConfig>,
+    import_online: bool,
     next_move_id: u64,
 }
 
@@ -314,6 +315,7 @@ impl ImportService {
         setup: ImportSetup,
         library: nikgob_library::Library,
         internal: Sender<Internal>,
+        import_online: bool,
     ) -> Option<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -346,7 +348,8 @@ impl ImportService {
             Ok(n) => log::info!("merged {n} split releases"),
             Err(e) => log::warn!("merging split releases: {e}"),
         }
-        let importer = Importer::new(setup.config, library.clone(), metadata.clone());
+        let clients = if import_online { metadata.clone() } else { None };
+        let importer = Importer::new(setup.config, library.clone(), clients);
         // Once: albums a torrent brought in pieces (each file under a
         // stranger) go back together, files moved with them.
         match importer.repair_torrent_identities(true) {
@@ -399,6 +402,7 @@ impl ImportService {
             lyrics_order: VecDeque::new(),
             embed_later: HashSet::new(),
             reconfigure: None,
+            import_online,
             next_move_id: 0,
         };
         svc.attach();
@@ -535,7 +539,8 @@ impl ImportService {
         let Some(cfg) = self.reconfigure.take() else { return };
         self.watcher = None;
         let lib = self.importer.library().clone();
-        self.importer = Importer::new(cfg, lib, self.metadata.clone());
+        let clients = if self.import_online { self.metadata.clone() } else { None };
+        self.importer = Importer::new(cfg, lib, clients);
         self.attach();
         log::info!("importer reconfigured");
     }
@@ -1592,6 +1597,16 @@ impl Worker {
         };
         if let Some(dir) = move_to {
             self.move_masters_dir(dir);
+        }
+    }
+
+    pub(crate) fn update_import_network(&mut self) {
+        let online = !self.effective_offline() && self.state.read().prefs.allow_bg_enrichment();
+        let Some(svc) = &mut self.import else { return };
+        if svc.import_online != online {
+            svc.import_online = online;
+            svc.reconfigure = Some(svc.reconfigure.take().unwrap_or_else(|| svc.config().clone()));
+            svc.apply_reconfigure();
         }
     }
 

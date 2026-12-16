@@ -157,6 +157,9 @@ impl Worker {
                 Err(_) => continue,
                 _ => {}
             }
+            if !self.background_enrichment() {
+                continue;
+            }
             let Some(t) = self.streaming.known.get(&RemoteId::new(Service::Youtube, video)).cloned() else {
                 let c = &mut self.stream_covers;
                 if !c.unknown.contains(&url) {
@@ -188,7 +191,7 @@ impl Worker {
 
     /// Asks the next waiting thumbnail, unless one is on its way.
     fn real_covers_next(&mut self) {
-        if self.effective_offline() {
+        if !self.background_enrichment() {
             return;
         }
         let c = &self.stream_covers;
@@ -202,13 +205,13 @@ impl Worker {
             [Service::Deezer, Service::Youtube].into_iter().filter_map(|k| self.service(k)).collect();
         let want = stream_want(&t);
         self.stream_covers.busy = true;
-        self.streaming.spawn_internal(async move {
+        self.streaming.spawn_internal(nikgob_metadata::in_background(async move {
             let result = match tokio::time::timeout(LOOKUP_TIMEOUT, better_covers::find(Some(&meta), &services, &want)).await {
                 Ok(r) => r,
                 Err(_) => Err("a lookup took too long".into()),
             };
             Internal::StreamCover(Found { url, video, result })
-        });
+        }));
     }
 
     /// A lookup answered: kept (a miss too), shown, the next one asked.

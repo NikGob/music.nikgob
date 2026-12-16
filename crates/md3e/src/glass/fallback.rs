@@ -1,10 +1,16 @@
 //! Frosted glass without a GPU pass: a translucent body in the glass's tone
 //! with soft diffusion (matte whisper hairline for Sea Glass, directional
-//! Fresnel rim for Liquid Glass) and shadow. Under «Снизить прозрачность» the
-//! body is opaque. Nothing behind it is sampled, so it never blurs; its tone
-//! keeps the labels on it legible because it covers nearly all of what is under.
+//! Fresnel rim for Liquid Glass) and shadow, in the shaders' own outline.
+//! Under «Снизить прозрачность» the body is opaque. Nothing behind it is
+//! sampled, so it never blurs; it covers what is under just enough that
+//! even white or black content there keeps the composite in the range its
+//! labels stay legible in (the range the shaders keep), and a little more
+//! for the denser variants.
 
-use std::sync::Arc;
+use std::{
+    f32::consts::{FRAC_PI_2, PI},
+    sync::Arc,
+};
 
 use egui::{
     Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke,
@@ -14,15 +20,63 @@ use egui::{
 
 use super::{
     GlassStyle, Touch,
-    optics::{Params, SHADOW_BLUR, SHADOW_Y, Shape as Outline},
+    optics::{Params, SHADOW_BLUR, SHADOW_Y, Shape as Outline, covering_alpha, formed},
     sea,
 };
 use crate::components::paint::rounded_rect_points;
 
-/// The body's opacity: high enough that the content under it cannot pull
-/// the labels below their contrast.
-fn body_alpha(params: &Params, opaque: bool) -> f32 {
-    if opaque { 1.0 } else { (0.80 + params.fill[3] * 0.18).min(0.96) }
+/// The body's opacity when its tone runs from `top` to `params.body`: the
+/// variant's own frost (clear airier, tinted and large surfaces denser),
+/// never less than what keeps the labels legible over the worst content,
+/// and never quite opaque unless asked to be.
+pub(super) fn body_alpha(params: &Params, top: Color32, opaque: bool) -> f32 {
+    if opaque {
+        return 1.0;
+    }
+    let frost = (0.72 + 0.30 * params.fill[3]).clamp(0.74, 0.94);
+    let need = |c: Color32| covering_alpha(c, params.lum).unwrap_or(0.97);
+    frost.max(need(params.body)).max(need(top)).min(0.97)
+}
+
+/// The outline the shaders draw: circular corners, or with `smooth` the
+/// continuous-curvature ones (a superellipse of exponent 3.6 on a radius
+/// 1.32 times larger, as `sd` in the shaders), in the order and direction
+/// of [`rounded_rect_points`].
+pub(super) fn outline_points(shape: &Outline) -> Vec<Pos2> {
+    if shape.smooth <= 0.0 {
+        return rounded_rect_points(shape.rect, shape.radii);
+    }
+    let rect = shape.rect;
+    let smooth = shape.smooth.min(1.0);
+    let lim = (rect.width().min(rect.height()) * 0.5).max(0.0);
+    let n = 2.0 + 1.6 * smooth;
+    let r = shape.radii.0.map(|r| (r.min(lim) * (1.0 + 0.32 * smooth)).clamp(0.0, lim));
+    let corners = [
+        (egui::pos2(rect.left() + r[0], rect.top() + r[0]), r[0], PI),
+        (egui::pos2(rect.right() - r[1], rect.top() + r[1]), r[1], 1.5 * PI),
+        (egui::pos2(rect.right() - r[2], rect.bottom() - r[2]), r[2], 0.0),
+        (egui::pos2(rect.left() + r[3], rect.bottom() - r[3]), r[3], FRAC_PI_2),
+    ];
+    let mut pts = Vec::with_capacity(96);
+    for (c, radius, start) in corners {
+        if radius < 0.25 {
+            pts.push(c);
+            continue;
+        }
+        let segs = ((radius * FRAC_PI_2) / 2.0).ceil().clamp(4.0, 28.0) as usize;
+        for i in 0..=segs {
+            let (s, co) = (start + FRAC_PI_2 * i as f32 / segs as f32).sin_cos();
+            // |x|^n + |y|^n = 1.
+            let x = co.signum() * co.abs().powf(2.0 / n);
+            let y = s.signum() * s.abs().powf(2.0 / n);
+            pts.push(c + radius * vec2(x, y));
+        }
+    }
+    pts.dedup_by(|a, b| a.distance_sq(*b) < 1e-4);
+    if pts.len() > 1 && pts[0].distance_sq(pts[pts.len() - 1]) < 1e-4 {
+        pts.pop();
+    }
+    pts
 }
 
 /// A convex outline filled with a colour that depends on the point.
@@ -47,8 +101,7 @@ pub(super) fn surface(out: &mut Vec<Shape>, dark: bool, shape: Outline, params: 
     let rect = shape.rect;
     let k = materialize.clamp(0.0, 1.0);
     let is_sea = params.style == GlassStyle::Sea;
-    // The squircle's corners start their bend earlier; a slightly larger
-    // circle is the nearest polygon.
+    // The shadow's rounded rect approximates the squircle's larger corners.
     let radii = if shape.smooth > 0.0 { crate::components::paint::Radii(shape.radii.0.map(|r| r * 1.12)).clamped(rect) } else { shape.radii };
     if params.shadow_alpha > 0.0 {
         let shadow = egui::epaint::Shadow {
@@ -60,8 +113,7 @@ pub(super) fn surface(out: &mut Vec<Shape>, dark: bool, shape: Outline, params: 
         let r = radii.0.map(|r| r.round().clamp(0.0, 255.0) as u8);
         out.push(shadow.as_shape(rect, egui::CornerRadius { nw: r[0], ne: r[1], se: r[2], sw: r[3] }).into());
     }
-    let points = rounded_rect_points(rect, radii);
-    let alpha = body_alpha(params, opaque) * k;
+    let points = outline_points(&shape);
     let body = params.body;
     let lift = if is_sea {
         if dark { 0.03 } else { 0.05 }
@@ -71,6 +123,9 @@ pub(super) fn surface(out: &mut Vec<Shape>, dark: bool, shape: Outline, params: 
         0.14
     };
     let top = crate::lerp_color(body, Color32::WHITE, lift);
+    // Solid early, as the shaders' coverage; the rim and the shadow form with
+    // the rest of the materialization.
+    let alpha = body_alpha(params, top, opaque) * formed(k);
     let (y0, h) = (rect.top(), rect.height().max(1.0));
     out.push(Shape::mesh(gradient_polygon(&points, |p| {
         let t = ((p.y - y0) / h).clamp(0.0, 1.0);

@@ -1,7 +1,7 @@
 //! «Где играть» as a sheet: this phone, then the owner's devices (those in
-//! reach first). A device that plays its own music is taken over as a
-//! remote by a tap; one that is free gets what plays here; ⇄ beside one
-//! that plays moves the queue over it. This phone, while another device
+//! reach first). A device with music of its own, playing or paused, is
+//! taken over as a remote by a tap (its queue is kept); one that is free
+//! gets what plays here; ⇄ beside one with music moves the queue over it. This phone, while another device
 //! plays, brings the music back here after a transfer, or lets the remote
 //! go after an attach. While this phone plays nothing, the button beside a
 //! device that plays brings its music here instead, and a capsule over the
@@ -35,8 +35,9 @@ pub struct Place {
     pub online: bool,
     pub playing: bool,
     pub selected: bool,
-    /// It plays music of its own (a tap takes it over as a remote).
-    pub plays: bool,
+    /// It has music of its own, playing or paused (a tap takes it over as
+    /// a remote; only ⇄ writes its queue over).
+    pub session: bool,
     /// ⇄ in its row.
     pub swap: bool,
     /// Its music can come here (this phone plays nothing): the row's button
@@ -62,7 +63,7 @@ pub fn places_in(state: &ViewState, loc: Locale) -> Vec<Place> {
         online: true,
         playing: target.is_none() && state.player.status == Status::Playing,
         selected: target.is_none(),
-        plays: false,
+        session: false,
         swap: attached,
         pull: false,
     }];
@@ -73,6 +74,7 @@ pub fn places_in(state: &ViewState, loc: Locale) -> Vec<Place> {
         let is_target = target.is_some_and(|t| t.node_id == n.id);
         let playing_now = n.playing.as_ref().filter(|_| n.online);
         let plays = playing_now.is_some_and(|p| !p.paused);
+        let session = playing_now.is_some();
         let pull = plays && idle_here;
         out.push(Place {
             node: Some(n.id.clone()),
@@ -83,8 +85,8 @@ pub fn places_in(state: &ViewState, loc: Locale) -> Vec<Place> {
             online: n.online || is_target,
             playing: plays,
             selected: is_target,
-            plays,
-            swap: plays && (!is_target || attached) && !pull,
+            session,
+            swap: session && (!is_target || attached) && !pull,
             pull,
         });
     }
@@ -106,7 +108,7 @@ pub fn choice(p: &Place, state: &ViewState) -> Option<Command> {
             RemoteHow::Transferred => Command::OutputTransfer { node_id: None },
         }),
         Some(_) if !p.online || p.selected => None,
-        Some(id) if p.plays => Some(Command::OutputAttach { node_id: id.clone() }),
+        Some(id) if p.session => Some(Command::OutputAttach { node_id: id.clone() }),
         Some(id) => Some(Command::OutputTransfer { node_id: Some(id.clone()) }),
     }
 }
@@ -228,7 +230,8 @@ fn row(ui: &mut Ui, i: usize, p: &Place) -> (bool, bool) {
         let b = IconButton::new(Icon::Login).style(nikgob_md3e::components::Style::Tonal).tooltip(screens().move_here).id_salt(("phone-output-pull", i));
         swap = crate::parts::put(ui, end, b).clicked();
     } else if p.swap {
-        swap = crate::parts::put(ui, end, IconButton::new(Icon::SwapHoriz).id_salt(("phone-output-swap", i))).clicked();
+        let tip = if p.node.is_some() { screens().move_queue_here } else { screens().move_here };
+        swap = crate::parts::put(ui, end, IconButton::new(Icon::SwapHoriz).tooltip(tip).id_salt(("phone-output-swap", i))).clicked();
     } else if p.selected {
         Icon::Check.widget(true, s.primary, 24.0).paint_at(ui, Rect::from_center_size(end.center(), vec2(24.0, 24.0)));
     }
@@ -352,6 +355,20 @@ mod tests {
         assert_eq!(choice(&p[2], &state), Some(Command::OutputTransfer { node_id: Some("tv".into()) }));
         assert_eq!(choice(&p[3], &state), None, "out of reach");
         assert!(p[1].pull && !p[1].swap && !p[2].swap && !p[2].pull);
+    }
+
+    /// A paused device keeps its queue: a tap drives it as it is, and only
+    /// ⇄ at the end of its row writes this phone's queue over it.
+    #[test]
+    fn a_paused_device_is_driven_not_written_over() {
+        let mut state = ViewState::default();
+        let mut paused = node("tv", true, true);
+        paused.playing.as_mut().unwrap().paused = true;
+        state.mesh.nodes = vec![paused];
+        let p = places(&state);
+        assert_eq!(choice(&p[1], &state), Some(Command::OutputAttach { node_id: "tv".into() }));
+        assert!(p[1].session && p[1].swap && !p[1].pull);
+        assert_eq!(trailing_choice(&p[1]), Some(Command::OutputTransfer { node_id: Some("tv".into()) }));
     }
 
     /// The button at the end of a playing device's row: its music here

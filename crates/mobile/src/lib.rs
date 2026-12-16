@@ -35,6 +35,7 @@ mod search;
 mod settings;
 mod sheets;
 mod text;
+mod update_banner;
 #[cfg(feature = "host")]
 pub mod web_images;
 mod worlds;
@@ -838,6 +839,9 @@ impl MobileUi {
         if let Some(r) = self.shell.overlays(&ctx, state, full, snack, out) {
             self.player.close(now, state);
             self.go(r, now, out);
+        }
+        if !self.player.is_open() && !splash_blocking {
+            update_banner::show(ui, full, ins.top, state, out);
         }
         if let Some(r) = self.shell.take_nav() {
             self.player.close(now, state);

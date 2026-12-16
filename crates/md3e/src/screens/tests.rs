@@ -11,12 +11,24 @@
     }
 
     fn frame(ctx: &Context, ui: &mut Md3eUi, state: &mut ViewState, time: f64, width: f32, key: Option<Key>) -> egui::FullOutput {
+        frame_sized(ctx, ui, state, time, width, 900.0, key)
+    }
+
+    fn frame_sized(
+        ctx: &Context,
+        ui: &mut Md3eUi,
+        state: &mut ViewState,
+        time: f64,
+        width: f32,
+        height: f32,
+        key: Option<Key>,
+    ) -> egui::FullOutput {
         let events = key.into_iter().map(|key| egui::Event::Key {
             key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
         }).collect();
         let mut commands = Vec::new();
         let mut output = ctx.run_ui(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0))),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height))),
             time: Some(time), events, ..Default::default()
         }, |root| ui.frame(root, state, &mut commands));
         output.textures_delta.clear();
@@ -76,10 +88,10 @@
         let ctx = context();
         let mut ui = Md3eUi::new();
         let mut state = ViewState::default();
-        frame(&ctx, &mut ui, &mut state, 0.0, 1280.0, None);
+        frame_sized(&ctx, &mut ui, &mut state, 0.0, 1280.0, 1080.0, None);
         ui.pages.open_setting_group(lyrics_ui::SETTINGS);
         for t in [1.0, 1.05, 1.1, 1.2, 1.4] {
-            frame(&ctx, &mut ui, &mut state, t, 1280.0, None);
+            frame_sized(&ctx, &mut ui, &mut state, t, 1280.0, 1080.0, None);
         }
         let tint = Theme::get(&ctx).scheme.primary;
         let tinted = |output: &egui::FullOutput| -> Vec<Rect> {
@@ -94,7 +106,7 @@
             egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
             _ => None,
         });
-        let output = frame(&ctx, &mut ui, &mut state, 1.6, 1280.0, None);
+        let output = frame_sized(&ctx, &mut ui, &mut state, 1.6, 1280.0, 1080.0, None);
         assert_eq!(ui.route(), &Route::Settings);
         let rects = tinted(&output);
         assert_eq!(rects.len(), 1, "one tinted group: {rects:?}");
@@ -103,15 +115,15 @@
         for label in ["Вид текста", "Анимация", "Размер текста"] {
             let at = text_at(&output, label).unwrap_or_else(|| panic!("{label} not drawn"));
             assert!(rects[0].contains(at + vec2(4.0, 4.0)), "{label} outside the tint");
-            assert!((0.0..900.0).contains(&at.y), "{label} not scrolled into view");
+            assert!((0.0..1080.0).contains(&at.y), "{label} not scrolled into view");
         }
         for label in ["Поиск текста", "Звук", "Для разработчика"] {
             if let Some(at) = text_at(&output, label) {
                 assert!(!rects[0].contains(at + vec2(4.0, 4.0)), "{label} inside the tint");
             }
         }
-        frame(&ctx, &mut ui, &mut state, 4.0, 1280.0, None);
-        let output = frame(&ctx, &mut ui, &mut state, 4.1, 1280.0, None);
+        frame_sized(&ctx, &mut ui, &mut state, 4.0, 1280.0, 1080.0, None);
+        let output = frame_sized(&ctx, &mut ui, &mut state, 4.1, 1280.0, 1080.0, None);
         assert!(tinted(&output).is_empty());
         // A row link still glows its row only.
         ui.pages.open_setting(pages::SettingId::LyricsUi);

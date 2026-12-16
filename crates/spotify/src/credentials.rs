@@ -1,5 +1,5 @@
 //! Durable Spotify grants in the platform credential store (Windows
-//! Credential Manager, the Secret Service on Linux), plus the small
+//! Credential Manager, the Secret Service on Linux, private files on Android), plus the small
 //! non-secret state file beside them.
 //!
 //! Ported (simplified) from Spotifast `src/credentials.rs`
@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::auth::StoredToken;
 
+#[cfg(any(windows, target_os = "linux"))]
 const SERVICE: &str = "nikgob-music";
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -168,6 +169,7 @@ pub(crate) trait Backend: Send {
 
 /// Kind of a native error for the log. Provider texts may contain the
 /// secret, so they are never logged.
+#[cfg(any(windows, target_os = "linux"))]
 fn log_native(operation: &str, error: &keyring_core::Error) {
     use keyring_core::Error as E;
     let kind = match error {
@@ -183,15 +185,15 @@ fn log_native(operation: &str, error: &keyring_core::Error) {
     log::warn!("spotify: credential store {operation} failed: {kind}");
 }
 
-/// Restricted-permissions file store used as a fallback on headless Linux
-/// when the D-Bus Secret Service is unavailable.
-#[cfg(any(target_os = "linux", test))]
+/// App-private storage on platforms without a keyring, and the Linux
+/// fallback when the D-Bus Secret Service is unavailable.
+#[cfg(any(not(windows), test))]
 #[derive(Clone)]
 struct FileFallback {
     dir: PathBuf,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(not(windows), test))]
 impl FileFallback {
     fn new(dir: PathBuf) -> Self {
         Self { dir: dir.join("credentials") }
@@ -202,11 +204,15 @@ impl FileFallback {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' })
             .collect();
-        self.dir.join(format!("{safe}.bin"))
+        #[cfg(target_os = "linux")]
+        let extension = "bin"; // Preserve existing headless profiles.
+        #[cfg(not(target_os = "linux"))]
+        let extension = "json";
+        self.dir.join(format!("{safe}.{extension}"))
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(not(windows), test))]
 impl Backend for FileFallback {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         match std::fs::read(self.path(key)) {
@@ -275,6 +281,7 @@ impl Backend for FileFallback {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 struct Native {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
     #[cfg(target_os = "linux")]
@@ -283,6 +290,7 @@ struct Native {
     fallback_noted: bool,
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl Native {
     fn new(_dir: PathBuf) -> Self {
         Self {
@@ -312,9 +320,6 @@ impl Native {
             #[cfg(target_os = "linux")]
             let store = zbus_secret_service_keyring_store::Store::new()
                 .map(|s| s as Arc<keyring_core::api::CredentialStore>);
-            #[cfg(not(any(windows, target_os = "linux")))]
-            let store: keyring_core::Result<Arc<keyring_core::api::CredentialStore>> =
-                Err(keyring_core::Error::NoDefaultStore);
             match store {
                 Ok(s) => self.store = Some(s),
                 Err(e) => {
@@ -336,11 +341,6 @@ impl Native {
             drop(modifiers);
             std::collections::HashMap::from([("label", label.as_str())])
         };
-        #[cfg(not(any(windows, target_os = "linux")))]
-        let modifiers = {
-            drop(modifiers);
-            std::collections::HashMap::new()
-        };
         self.store
             .as_ref()
             .ok_or(StoreError::Unavailable)?
@@ -352,6 +352,7 @@ impl Native {
     }
 }
 
+#[cfg(any(windows, target_os = "linux"))]
 impl Backend for Native {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         match self.entry(key) {
@@ -478,10 +479,18 @@ pub struct Store {
 }
 
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn file(dir: &std::path::Path) -> Self {
+        Self::with_backend(dir.to_owned(), Box::new(FileFallback::new(dir.to_owned())))
+    }
+
     /// The platform's credential store for the app data in `dir`.
     pub fn native(dir: PathBuf) -> Self {
-        let fallback_dir = dir.clone();
-        Self::with_backend(dir, Box::new(Native::new(fallback_dir)))
+        #[cfg(any(windows, target_os = "linux"))]
+        let backend = Native::new(dir.clone());
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let backend = FileFallback::new(dir.clone());
+        Self::with_backend(dir, Box::new(backend))
     }
 
     pub(crate) fn with_backend(dir: PathBuf, mut backend: Box<dyn Backend>) -> Self {
@@ -490,14 +499,16 @@ impl Store {
             hash[..4].iter().map(|b| format!("{b:02x}")).collect()
         };
         let (jobs, rx) = mpsc::channel::<Job>();
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("spotify-credentials".into())
             .spawn(move || {
                 for job in rx {
                     job(backend.as_mut());
                 }
             })
-            .expect("spawn the credential thread");
+        {
+            log::error!("spotify: credential thread: {e}");
+        }
         Self {
             jobs,
             generations: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
@@ -513,6 +524,12 @@ impl Store {
     /// The current generation of a slot; a save carries it.
     pub fn generation(&self, slot: Slot) -> u64 {
         self.generations[slot as usize].load(Ordering::SeqCst)
+    }
+
+    /// Advances a slot's generation when installing a replacement grant so
+    /// queued saves from a previous sign-in are rejected as stale.
+    pub fn rotate(&self, slot: Slot) -> u64 {
+        self.generations[slot as usize].fetch_add(1, Ordering::SeqCst) + 1
     }
 
     async fn run<T: Send + 'static>(
@@ -701,21 +718,32 @@ mod tests {
         for err in [StoreError::Unavailable, StoreError::Timeout, StoreError::Stale] {
             assert!(err.to_string().is_ascii(), "expected English message: {err}");
         }
-        let dir = TestDir::new("fallback");
-        let store = Store::with_backend(dir.0.clone(), Box::new(FileFallback::new(dir.0.clone())));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::file(dir.path());
         let g = store.generation(Slot::Personal);
         let tok = web("fallback-client");
         store.save(Slot::Personal, g, tok.clone()).await.unwrap();
+        let playback = Secret::Playback(PlaybackCredential { username: "user".into(), auth_data: vec![0, 1, 255] });
+        store.save(Slot::Playback, 0, playback.clone()).await.unwrap();
+        drop(store);
+        let store = Store::file(dir.path());
         assert!(store.load(Slot::Personal).await.unwrap() == Some(tok));
+        assert!(store.load(Slot::Playback).await.unwrap() == Some(playback.clone()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let entries: Vec<_> = std::fs::read_dir(dir.0.join("credentials")).unwrap().collect();
-            assert_eq!(entries.len(), 1);
-            let mode = entries[0].as_ref().unwrap().metadata().unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+            let folder = dir.path().join("credentials");
+            assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            let entries: Vec<_> = std::fs::read_dir(folder).unwrap().collect();
+            assert_eq!(entries.len(), 2);
+            for entry in entries {
+                assert_eq!(entry.unwrap().metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
         }
         store.clear(Slot::Personal);
         assert!(store.load(Slot::Personal).await.unwrap().is_none());
+        assert!(store.load(Slot::Playback).await.unwrap() == Some(playback));
+        store.clear(Slot::Playback);
+        assert!(store.load(Slot::Playback).await.unwrap().is_none());
     }
 }

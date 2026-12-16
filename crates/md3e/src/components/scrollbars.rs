@@ -10,22 +10,25 @@
 use egui::{Context, Id, Vec2, style::ScrollStyle};
 
 /// Width of the bar under the pointer.
-pub const BAR: f32 = 8.0;
+pub const BAR: f32 = 10.0;
 /// Width of the bar elsewhere.
 pub const THIN: f32 = 4.0;
 /// The gutter the bar floats in (content stops this far from the edge).
-pub const GUTTER: f32 = BAR + 4.0;
+pub const GUTTER: f32 = BAR + 2.0;
 /// Seconds after the last scroll the bar is still fully shown.
 pub const IDLE: f64 = 1.0;
 /// Seconds the fade-out takes.
-pub const FADE: f64 = 0.3;
+pub const FADE: f64 = 0.35;
 
-/// How visible a bar is `since` seconds after the last scroll (1 -> 0).
+/// How visible a bar is `since` seconds after the last scroll (1 -> 0), with a
+/// smooth cubic ease-out tail.
 pub fn visibility(since: f64) -> f32 {
     if since <= IDLE {
         1.0
     } else {
-        (1.0 - (since - IDLE) / FADE).clamp(0.0, 1.0) as f32
+        let t = ((since - IDLE) / FADE).clamp(0.0, 1.0) as f32;
+        let rem = 1.0 - t;
+        rem * rem * rem
     }
 }
 
@@ -36,9 +39,9 @@ pub fn style(visible: f32) -> ScrollStyle {
         bar_width: BAR,
         floating_width: THIN,
         floating_allocated_width: GUTTER,
-        bar_inner_margin: 4.0,
+        bar_inner_margin: 2.0,
         bar_outer_margin: 0.0,
-        handle_min_length: 32.0,
+        handle_min_length: 44.0,
         foreground_color: true,
         dormant_background_opacity: 0.0,
         active_background_opacity: 0.0,
@@ -58,13 +61,16 @@ fn last_scroll_id() -> Id {
 /// installs the style for the current visibility (for the next frame's
 /// `Ui`s; set the returned one on an already made root `Ui`).
 pub fn apply(ctx: &Context) -> ScrollStyle {
-    let (now, scrolled) = ctx.input(|i| {
+    let (now, input_scrolled) = ctx.input(|i| {
         (
             i.time,
             i.smooth_scroll_delta != Vec2::ZERO
                 || i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })),
         )
     });
+    let scrolled = input_scrolled
+        || crate::scroll_wheel::is_gliding(ctx)
+        || crate::scroll_speed_dp_s(ctx) > 1.0;
     let last = ctx.data_mut(|d| {
         let last = d.get_temp_mut_or_insert_with(last_scroll_id(), || f64::NEG_INFINITY);
         if scrolled {
@@ -79,9 +85,13 @@ pub fn apply(ctx: &Context) -> ScrollStyle {
         ctx.all_styles_mut(|s| s.spacing.scroll = want);
     }
     if visible > 0.0 {
-        // Wake up for the fade.
-        let wait = if since < IDLE { IDLE - since } else { 0.016 };
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.016)));
+        // Wake up for the fade: smooth continuous repaint while actively fading.
+        if since < IDLE {
+            let wait = (IDLE - since).max(0.008);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        } else {
+            ctx.request_repaint();
+        }
     }
     want
 }
@@ -94,7 +104,8 @@ mod tests {
     fn shown_while_scrolling_then_fades_after_a_second() {
         assert_eq!(visibility(0.0), 1.0);
         assert_eq!(visibility(IDLE), 1.0);
-        assert!((visibility(IDLE + FADE * 0.5) - 0.5).abs() < 1e-4);
+        let mid = visibility(IDLE + FADE * 0.5);
+        assert!(mid > 0.0 && mid < 0.5, "cubic ease-out midpoint should be gentle: {mid}");
         assert_eq!(visibility(IDLE + FADE), 0.0);
         assert_eq!(visibility(f64::INFINITY), 0.0);
     }

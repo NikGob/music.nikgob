@@ -88,6 +88,9 @@ pub enum SettingId {
     /// «Подъём спетого»: under karaoke the sung words float up a little.
     LyricsLift,
     LyricsGap,
+    /// «Адаптивные гребни» and «Количество гребней» of the pause ring.
+    LyricsGapWavesAuto,
+    LyricsGapWaves,
     /// «Высота волн» and «Размер индикатора» of the pause ring.
     LyricsGapHeight,
     LyricsGapSize,
@@ -117,6 +120,10 @@ pub enum SettingId {
     NavRoot,
     NpMotion,
     ReducedMotion,
+    SmoothScroll,
+    ScrollSmoothness,
+    ScrollSpeed,
+    ScrollFlick,
     Tooltips,
     FpsLimit,
     // Основные.
@@ -362,6 +369,24 @@ pub enum SettingId {
     MeshNearby,
     /// «Оригиналы FLAC на ПК»: always, after one copy, after two.
     MeshKeepMasters,
+    // Межсеть → Трафик и обновления.
+    /// «Экономия трафика»: pauses background network activity.
+    LowBandwidth,
+    /// «Рекомендации в фоне».
+    NetBgRecs,
+    /// «Обложки и сведения о музыке».
+    NetBgEnrichment,
+    /// «Улучшение качества и повторные поиски».
+    NetBgUpgrades,
+    /// «Анализ стримов и фрагменты песен».
+    NetBgPreviews,
+    /// «Обновления»: manual check and install from GitHub Releases.
+    AppUpdates,
+    // Межсеть → Облачный бэкап FLAC.
+    CloudBackupEnabled,
+    CloudBackupProvider,
+    CloudBackupAccount,
+    CloudBackupLimit,
     /// «Сохранять обработанные тексты, даже неудачные»: the word timing of
     /// a text that does not fit the recording is kept (never made again,
     /// passed on to the other devices).

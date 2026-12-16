@@ -1,0 +1,47 @@
+(function (root) {
+  'use strict';
+  const strings = {
+    connect: ['Подключение', 'Connect to a host'],
+    intro: ['Выберите устройство с music.nikgob в вашей сети.', 'Choose a device running music.nikgob on your network.'],
+    host: ['Адрес устройства', 'Host address'], token: ['Гостевой токен', 'Guest token'],
+    guest: ['Гостевой режим', 'Guest mode'], pc: ['Компьютер', 'Computer'], phone: ['Телефон', 'Phone'],
+    pi: ['Raspberry Pi', 'Raspberry Pi'], test: ['Проверить и подключиться', 'Test and connect'],
+    forget: ['Забыть', 'Forget'], saved: ['Сохранён', 'Saved'], checking: ['Подключение…', 'Connecting…'],
+    privacy: ['Музыка остаётся на устройстве. Ваши рекомендации не изменятся.',
+      'Music stays on the host. Your recommendations stay personal.'],
+    tv: ['Звук на ТВ', 'TV audio'], remote: ['Звук на устройстве', 'Host audio'],
+    home: ['Главная', 'Home'], library: ['Медиатека', 'Library'], search: ['Поиск', 'Search'],
+    settings: ['Настройки', 'Settings'], now: ['Сейчас играет', 'Now playing'],
+    queue: ['Очередь', 'Queue'], back: ['Назад', 'Back'], close: ['Закрыть', 'Close'],
+    pick: ['Быстрый выбор', 'Quick picks'], mix: ['Микс из любимого', 'Favourites mix'],
+    shuffle: ['Перемешать', 'Shuffle'], wave: ['Моя волна', 'My Wave'],
+    parts: [['Доброе утро', 'День', 'Вечер', 'Ночь'], ['Good morning', 'Day', 'Evening', 'Night']],
+    mixes: ['Миксы', 'Mixes'], liked: ['Любимые треки', 'Liked songs'],
+    artist: ['Артисты', 'Artists'], album: ['Альбомы', 'Albums'], track: ['Треки', 'Tracks'],
+    playlist: ['Плейлисты', 'Playlists'], play: ['Слушать', 'Play'], playAll: ['Слушать всё', 'Play all'],
+    paused: ['Пауза', 'Paused'], pause: ['Пауза', 'Pause'], playing: ['Играет', 'Playing'],
+    buffering: ['Загрузка…', 'Buffering…'], stopped: ['Нет воспроизведения', 'Nothing playing'],
+    previous: ['Предыдущий', 'Previous'], next: ['Следующий', 'Next'],
+    stop: ['Стоп', 'Stop'], forward: ['Вперёд на 10 с', 'Forward 10 s'], rewind: ['Назад на 10 с', 'Back 10 s'],
+    page: ['Страница', 'Page'], loading: ['Загрузка…', 'Loading…'], retry: ['Повторить', 'Retry'],
+    empty: ['Здесь пока пусто', 'Nothing here yet'], query: ['Введите название или имя', 'Enter a title or name'],
+    find: ['Найти', 'Search'], space: ['Пробел', 'Space'], clear: ['Очистить', 'Clear'],
+    filter: ['Фильтр', 'Filter'], lyrics: ['Текст песни', 'Lyrics'], noLyrics: ['Текста пока нет', 'Lyrics unavailable'],
+    instrumental: ['Без слов', 'Instrumental'], dim: ['Затемнить', 'Dim'], offline: ['Восстанавливаем связь…', 'Reconnecting…'],
+    guestOnly: ['Нужен токен с ролью «Гость»', 'Only Guest tokens are accepted'],
+    needPlayer: ['Для управления нужен гостевой токен «Управление» или «Полный»', 'Host playback needs Guest Control or Full'],
+    needMedia: ['Для звука на ТВ нужен гостевой токен «Полный»', 'TV audio requires a Full Guest token'],
+    unauthorized: ['Проверьте гостевой токен', 'Check the Guest token'], address: ['Проверьте адрес и порт', 'Check the address and port'],
+    network: ['Нет связи. Проверьте сеть и настройки CORS.', 'Cannot connect. Check the network and CORS settings.'],
+    timeout: ['Устройство не ответило вовремя', 'Host timed out'], invalid: ['Неожиданный ответ', 'Unexpected response'],
+    noFile: ['Для ТВ нужен файл на устройстве', 'TV audio needs a file on the host'],
+    streamError: ['Проверьте сеть и формат аудио. Нажмите OK для повтора.', 'Check the network and audio format. Press OK to retry.'],
+    error: ['Ошибка', 'Error'], storage: ['Настройки не сохранены', 'Settings could not be saved'],
+    no_audio: ['Аудиовыход недоступен', 'Audio output unavailable'],
+    nothing_to_play: ['Очередь пуста', 'Queue is empty'], rate_limited: ['Слишком много запросов. Повторите позже.', 'Too many requests. Try again shortly.'],
+    startGuest: ['Начните воспроизведение из медиатеки в гостевом режиме', 'Start Guest playback from the library'],
+    choose: ['Выбрать', 'Select'], edit: ['Ввод', 'Edit'], again: ['Введите токен для нового адреса', 'Enter a token for the new host']
+  };
+  root.translate = (key, lang) => Object.prototype.hasOwnProperty.call(strings, key) ?
+    strings[key][lang === 'en' ? 1 : 0] : '';
+})(globalThis);

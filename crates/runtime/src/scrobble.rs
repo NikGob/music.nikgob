@@ -73,6 +73,25 @@ pub(crate) struct Scrobbler {
     next_pending_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrobbleDelivery {
+    None,
+    SendNow,
+    QueuePending,
+}
+
+fn plan_scrobble_poll(can_send: bool, want_np: bool, want_scrobble: bool) -> (bool, ScrobbleDelivery) {
+    let send_np = can_send && want_np;
+    let scrobble = if !want_scrobble {
+        ScrobbleDelivery::None
+    } else if can_send {
+        ScrobbleDelivery::SendNow
+    } else {
+        ScrobbleDelivery::QueuePending
+    };
+    (send_np, scrobble)
+}
+
 /// Standard scrobble eligibility check (ListenBrainz & Last.fm rules):
 /// - Track must be at least 30 seconds long (if duration is known)
 /// - Listened for at least `min(duration / 2, 240s)` (or 60s if duration unknown)
@@ -286,15 +305,16 @@ impl Worker {
         if !creds.any() {
             return;
         }
+        let (do_np, delivery) = plan_scrobble_poll(self.background_sync(), want_np, want_scrobble);
         let (send_np, send_scrobble) = {
             let Some(active) = self.scrobble.active.as_mut() else {
                 return;
             };
-            let np = want_np.then(|| {
+            let np = do_np.then(|| {
                 active.now_playing_sent = true;
                 active.track.clone()
             });
-            let scrobble = want_scrobble.then(|| {
+            let scrobble = (delivery != ScrobbleDelivery::None).then(|| {
                 active.scrobbled = true;
                 active.track.clone()
             });
@@ -304,12 +324,30 @@ impl Worker {
             self.dispatch_now_playing(track, creds.clone());
         }
         if let Some(track) = send_scrobble {
-            self.dispatch_scrobble(track, creds);
+            match delivery {
+                ScrobbleDelivery::SendNow => self.dispatch_scrobble(track, creds),
+                ScrobbleDelivery::QueuePending => {
+                    // Offline, Data Saver, or buffering: persist the earned listen
+                    // into the retry queue so `scrobble_retry_due` flushes it later.
+                    self.push_pending_scrobble(PendingItem {
+                        id: 0,
+                        track,
+                        listenbrainz: creds.has_lb(),
+                        lastfm: creds.has_lfm(),
+                        lb_attempts: 0,
+                        lfm_attempts: 0,
+                    });
+                }
+                ScrobbleDelivery::None => {}
+            }
         }
     }
 
     /// Retries any failed scrobbles stored in the library cache.
     pub(crate) fn scrobble_retry_due(&mut self) {
+        if !self.background_sync() {
+            return;
+        }
         if self.scrobble.retrying || self.scrobble.pending_known_empty {
             return;
         }
@@ -345,7 +383,8 @@ impl Worker {
         self.scrobble.last_retry = Some(Instant::now());
         self.scrobble.retrying = true;
         let later = self.later_tx.clone();
-        self.streaming.rt.spawn(async move {
+        let state = self.state.clone();
+        self.streaming.rt.spawn(nikgob_metadata::in_background(async move {
             let lb = creds.listenbrainz_token.as_deref().map(|t| ListenBrainz::new(http.clone()).with_token(Some(t)));
             let lfm = match (&creds.lastfm_key, &creds.lastfm_secret, &creds.lastfm_session) {
                 (Some(k), Some(sec), Some(sk)) => LastFm::new(http, k).map(|c| c.with_auth(Some(sec), Some(sk))),
@@ -356,7 +395,11 @@ impl Worker {
             let mut lfm_auth_failed = false;
             let mut lb_succeeded = false;
             let mut lfm_succeeded = false;
-            for item in to_retry {
+            // Leave unsent entries on disk for the next retry interval.
+            for item in to_retry.into_iter().take(8) {
+                if !Self::sync_allowed(&state.read()) {
+                    break;
+                }
                 let id = item.id;
                 let lb_res = if item.listenbrainz && let Some(c) = &lb {
                     if lb_auth_failed {
@@ -407,6 +450,9 @@ impl Worker {
                     None
                 };
                 outcomes.insert(id, apply_retry_result(item, lb_res, lfm_res));
+                if [lb_res, lfm_res].contains(&Some(DeliveryOutcome::Retryable)) {
+                    break;
+                }
             }
             let _ = later.send(Later::new("scrobble retry", move |w| {
                 w.scrobble.retrying = false;
@@ -419,7 +465,7 @@ impl Worker {
                 w.merge_retry_outcomes(outcomes);
                 w.scrobble_notify_permanent(lb_auth_failed, lfm_auth_failed);
             }));
-        });
+        }));
     }
 
     fn dispatch_now_playing(&mut self, track: ScrobbleTrack, creds: ScrobbleCreds) {
@@ -703,7 +749,7 @@ fn is_safe_browser_url(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-fn open_browser_url(url: &str) {
+pub(crate) fn open_browser_url(url: &str) {
     if cfg!(test) || !is_safe_browser_url(url) {
         return;
     }
@@ -910,5 +956,23 @@ mod tests {
         assert!(!is_safe_browser_url("file:///C:/Windows/calc.exe"));
         assert!(!is_safe_browser_url("https://www.last.fm/api/auth/?api_key=a\ncalc"));
         assert!(!is_safe_browser_url("https://www.last.fm/api/auth/ bad"));
+    }
+
+    #[test]
+    fn offline_and_data_saver_queue_earned_scrobbles_instead_of_dropping() {
+        assert_eq!(plan_scrobble_poll(true, true, false), (true, ScrobbleDelivery::None));
+        assert_eq!(plan_scrobble_poll(true, true, true), (true, ScrobbleDelivery::SendNow));
+        // Offline / Data Saver / buffering: skip now-playing, queue earned scrobble!
+        assert_eq!(plan_scrobble_poll(false, true, false), (false, ScrobbleDelivery::None));
+        assert_eq!(plan_scrobble_poll(false, true, true), (false, ScrobbleDelivery::QueuePending));
+        assert_eq!(plan_scrobble_poll(false, false, true), (false, ScrobbleDelivery::QueuePending));
+
+        let mut vs = nikgob_view::ViewState::default();
+        vs.prefs.offline_mode = true;
+        assert!(!Worker::sync_allowed(&vs));
+
+        let mut vs_ds = nikgob_view::ViewState::default();
+        vs_ds.prefs.low_bandwidth = true;
+        assert!(!Worker::sync_allowed(&vs_ds));
     }
 }

@@ -7,7 +7,7 @@
 
 use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use nikgob_core::i18n::settings::{settings_choices_in, settings_row_labels_in};
-use nikgob_core::i18n::{common, downloads_in, errors, mesh as i18n_mesh, mobile, mobile_in, nav, settings_in, settings_tabs_in};
+use nikgob_core::i18n::{common, downloads_in, errors, mesh as i18n_mesh, mobile, mobile_in, nav, settings_in, settings_tabs_in, update_in};
 use nikgob_core::streaming::{Account, LoginInput, Service};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{
@@ -17,7 +17,7 @@ use nikgob_md3e::screens::phone;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{
     Ambient, Command, CoverShape, DownloadsTab, LIKED_PLAYLIST, LangPref, Locale, MeshPairing, MeshProfile, MeshTransfer, PrefPatch, Prefs,
-    Route, SourceKey, StorageView, ThemeMode, ViewState, kind_label,
+    Route, SourceKey, StorageView, ThemeMode, UpdateStatus, ViewState, kind_label,
 };
 
 use crate::parts::{self, PageOut};
@@ -121,6 +121,9 @@ struct PurgeAsk {
 pub struct Settings {
     sub: Option<SubPage>,
     ticket: String,
+    spotify_client_id: String,
+    #[cfg(not(target_os = "android"))]
+    soundcloud_token: String,
     purge_ask: Option<PurgeAsk>,
 }
 
@@ -266,10 +269,12 @@ impl Settings {
     }
 
     fn services_subtitle(&self, state: &ViewState) -> String {
-        if let Some(acc) = state.account(Service::Youtube)
-            && let Account::LoggedIn { name, .. } = &acc.account
-        {
-            return format!("YouTube Music · {name}");
+        for service in [Service::Youtube, Service::Spotify, Service::Soundcloud] {
+            if let Some(acc) = state.account(service)
+                && let Account::LoggedIn { name, .. } = &acc.account
+            {
+                return format!("{} · {name}", service.display_name());
+            }
         }
         mobile().cat_services_sub.to_owned()
     }
@@ -565,16 +570,147 @@ impl Settings {
         let m = mobile();
         let p = &state.prefs;
         self.youtube(ui, state, out);
+        self.streaming_account(ui, state, Service::Spotify, out);
+        self.streaming_account(ui, state, Service::Soundcloud, out);
         group_title(ui, m.group_services);
-        if let Some(on) = switch(ui, "set-svc-yt", (0, 3), Icon::MusicNote, "YouTube Music", p.youtube_enabled) {
+        if let Some(on) = switch(ui, "set-svc-yt", (0, 4), Icon::MusicNote, "YouTube Music", p.youtube_enabled) {
             push_prefs(p, out, |n| n.youtube_enabled = on);
         }
-        if let Some(on) = switch(ui, "set-svc-dz", (1, 3), Icon::Album, "Deezer", p.deezer_enabled) {
+        if let Some(on) = switch(ui, "set-svc-dz", (1, 4), Icon::Album, "Deezer", p.deezer_enabled) {
             push_prefs(p, out, |n| n.deezer_enabled = on);
         }
-        if let Some(on) = switch(ui, "set-svc-sc", (2, 3), Icon::CloudDownload, "SoundCloud", p.soundcloud_enabled) {
+        if let Some(on) = switch(ui, "set-svc-sp", (2, 4), Icon::MusicNote, "Spotify", p.spotify_enabled) {
+            push_prefs(p, out, |n| n.spotify_enabled = on);
+        }
+        if let Some(on) = switch(ui, "set-svc-sc", (3, 4), Icon::CloudDownload, "SoundCloud", p.soundcloud_enabled) {
             push_prefs(p, out, |n| n.soundcloud_enabled = on);
         }
+    }
+
+    fn streaming_account(&mut self, ui: &mut Ui, state: &ViewState, service: Service, out: &mut Vec<Command>) {
+        use nikgob_core::i18n::{common_in, errors_in, search, settings_tabs};
+
+        let Some(acc) = state.account(service) else { return };
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
+        let tabs = settings_tabs_in(loc);
+        let spotify = service == Service::Spotify;
+        let key = service.as_str();
+        let label = service.display_name();
+        group_title(ui, label);
+        if !acc.registered {
+            parts::error(ui, tabs.not_in_this_build);
+            return;
+        }
+        if acc.busy || matches!(acc.account, Account::LoggingIn(_)) {
+            let (r, _) = group_row(ui, Id::new(("set-wait", key)), 0, 1, Sense::hover());
+            parts::put(ui, Rect::from_center_size(r.center(), vec2(32.0, 32.0)), LoadingIndicator::new().size(32.0));
+            if let Account::LoggingIn(Some(prompt)) = &acc.account {
+                let hint = match prompt {
+                    nikgob_view::LoginPrompt::OpenUrl(_) => tabs.finish_in_browser,
+                    nikgob_view::LoginPrompt::Window(hint) => hint.as_str(),
+                    _ => tabs.finish_in_window,
+                };
+                Self::service_note(ui, hint);
+                // A Spotify logout also revokes an existing library grant during playback setup.
+                let (id, action) =
+                    if spotify { ("set-sp-stop", m.sign_out) } else { ("set-sc-cancel", common_in(loc).cancel) };
+                if link(ui, id, (0, 1), Icon::Logout, action, None) {
+                    out.push(Command::StreamLogout(service));
+                }
+            }
+            return;
+        }
+
+        if let Account::LoggedIn { name, audio, .. } = &acc.account {
+            let needs_audio = spotify && !audio;
+            if link(
+                ui,
+                &format!("set-{key}-out"),
+                (0, 1 + usize::from(needs_audio)),
+                Icon::Logout,
+                name,
+                Some(m.sign_out),
+            ) {
+                out.push(Command::StreamLogout(service));
+            }
+            if needs_audio && link(ui, "set-sp-audio", (1, 2), Icon::MusicNote, tabs.enable_sound, None) {
+                out.push(Command::StreamLogin { service, input: LoginInput::Playback });
+            }
+            if let Some(hm) = &acc.audio_refused_until_hm {
+                parts::error(ui, &settings_tabs::fmt_no_audio_until_in(loc, label, hm));
+            }
+            if spotify && (needs_audio || acc.audio_refused_until_hm.is_some()) && state.prefs.youtube_enabled {
+                Self::service_note(ui, m.spotify_fallback);
+            }
+        } else {
+            let mut input = Some(LoginInput::Browser);
+            if spotify {
+                let saved = state.prefs.spotify_personal_app;
+                if !saved {
+                    Self::service_note(ui, m.spotify_setup);
+                }
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+                let mut field = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
+                TextField::new(&mut self.spotify_client_id, "Client ID")
+                    .placeholder(if saved { tabs.saved } else { tabs.chars32 })
+                    .width(r.width() - 32.0)
+                    .id_salt("set-sp-client")
+                    .show(&mut field);
+                let id = self.spotify_client_id.trim();
+                if !id.is_empty() || !saved {
+                    input = (id.len() == 32 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+                        .then(|| LoginInput::PersonalApp { client_id: id.to_owned() });
+                    if input.is_none() && !id.is_empty() {
+                        Self::service_note(ui, tabs.chars32);
+                    }
+                }
+            }
+            // The desktop phone preview has no Android sign-in window.
+            #[cfg(not(target_os = "android"))]
+            if service == Service::Soundcloud {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+                let mut field = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
+                TextField::new(&mut self.soundcloud_token, "oauth_token")
+                    .password(true)
+                    .placeholder(tabs.paste_token)
+                    .width(r.width() - 32.0)
+                    .id_salt("set-sc-token")
+                    .show(&mut field);
+                if self.soundcloud_token.trim().is_empty() {
+                    input = None;
+                }
+            }
+            let clicked = ui
+                .add_enabled_ui(input.is_some(), |ui| {
+                    link(ui, &format!("set-{key}-in"), (0, 1), Icon::Login, errors_in(loc).sign_in, None)
+                })
+                .inner;
+            if clicked && let Some(input) = input {
+                #[cfg(not(target_os = "android"))]
+                let input = if service == Service::Soundcloud {
+                    LoginInput::Cookies(std::mem::take(&mut self.soundcloud_token))
+                } else {
+                    input
+                };
+                out.push(Command::StreamLogin { service, input });
+            }
+        }
+        if let Account::Failed(why) = &acc.account {
+            parts::error(ui, why);
+        } else if let Some(error) = &acc.error {
+            parts::error(ui, error);
+        }
+        if let Some(hm) = &acc.paused_until_hm {
+            Self::service_note(ui, &search::fmt_paused_until_in(loc, label, hm));
+        }
+    }
+
+    fn service_note(ui: &mut Ui, note: &str) {
+        let color = Theme::get(ui.ctx()).scheme.on_surface_variant;
+        let g = text::centred(ui, note, TypeRole::BodyMedium.style(), color, ui.available_width() - 40.0, 10);
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y + 16.0), Sense::hover());
+        ui.painter().galley(pos2(r.center().x, r.top() + 8.0), g, color);
     }
 
     /// Sub-screen: About & Advanced (full desktop settings fallback).
@@ -582,12 +718,41 @@ impl Settings {
         let m = mobile();
         let p = &state.prefs;
         let loc = p.resolved_locale();
+        let labels = settings_row_labels_in(loc);
+        let u = update_in(loc);
         group_title(ui, m.cat_system);
         let lang_label = settings_in(loc).language_label;
-        if let Some(lang) = language_picker_with_id(ui, "set-sys-lang", (0, 2), Icon::Tune, lang_label, p.language, loc) {
+        if let Some(lang) = language_picker_with_id(ui, "set-sys-lang", (0, 4), Icon::Tune, lang_label, p.language, loc) {
             out.push(Command::SetPref(PrefPatch::Language(lang)));
         }
-        if link(ui, "set-all", (1, 2), Icon::Settings, m.advanced_all_settings, None) {
+        if let Some(on) = switch(ui, "set-sys-low-bw", (1, 4), Icon::Sync, labels.low_bandwidth, p.low_bandwidth) {
+            out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
+        }
+        let up = &state.update;
+        let ver = format!("v{}", up.current_version);
+        let (up_label, up_val, up_cmd) = match &up.status {
+            UpdateStatus::Checking => (u.checking, ver, None),
+            UpdateStatus::Downloading { version, .. } => (u.downloading, format!("v{version}"), None),
+            UpdateStatus::Available(offer) => (
+                if offer.can_auto_install { u.download_btn } else { u.open_release_btn },
+                format!("{ver} → v{}", offer.version),
+                Some(Command::StartUpdateDownload),
+            ),
+            UpdateStatus::ReadyToInstall { version, .. } => (
+                u.install_apk_btn,
+                format!("v{version}"),
+                Some(Command::InstallReadyUpdate),
+            ),
+            UpdateStatus::UpToDate => (u.check_now_btn, format!("{ver} · {}", u.up_to_date), Some(Command::CheckForUpdates { manual: true })),
+            UpdateStatus::Error(_) => (u.retry_btn, u.failed_prefix.to_owned(), Some(Command::CheckForUpdates { manual: true })),
+            UpdateStatus::Idle => (u.check_now_btn, ver, Some(Command::CheckForUpdates { manual: true })),
+        };
+        if link(ui, "set-sys-update", (2, 4), Icon::Download, up_label, Some(&up_val))
+            && let Some(cmd) = up_cmd
+        {
+            out.push(cmd);
+        }
+        if link(ui, "set-all", (3, 4), Icon::Settings, m.advanced_all_settings, None) {
             page.nav = Some(Route::Settings);
         }
         ui.add_space(16.0);
@@ -1420,6 +1585,116 @@ fn link(ui: &mut Ui, salt: &str, pos: (usize, usize), icon: Icon, label: &str, v
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn services_dispatch_logins_toggles_audio_and_logout_from_phone_rows() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        let mut state = ViewState::default();
+        state.accounts = [Service::Spotify, Service::Soundcloud]
+            .into_iter()
+            .map(|service| nikgob_view::AccountView {
+                service,
+                registered: true,
+                enabled: true,
+                account: Account::LoggedOut,
+                usable: false,
+                busy: false,
+                error: None,
+                audio: false,
+                audio_refused_until_hm: None,
+                paused_until: None,
+                paused_until_hm: None,
+                suggestions: None,
+                suggestions_note: None,
+                soloist: None,
+            })
+            .collect();
+        state.prefs.spotify_personal_app = true;
+        let mut settings = Settings::default();
+        let mut time = 0.0;
+        let mut tap = |row: &str, settings: &mut Settings, state: &ViewState| {
+            let mut out = Vec::new();
+            let mut frame = |events| {
+                time += 0.05;
+                let mut done = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(390.0, 1200.0))),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default().show(root, |ui| settings.sub_services(ui, state, &mut out));
+                    },
+                );
+                done.textures_delta.clear();
+            };
+            frame(Vec::new());
+            let pos = ctx.read_response(Id::new(row)).expect("service row").rect.center();
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            out
+        };
+        for (service, toggle) in [(Service::Spotify, "set-svc-sp"), (Service::Soundcloud, "set-svc-sc")] {
+            let row = format!("set-{}-in", service.as_str());
+            let input = LoginInput::Browser;
+            #[cfg(not(target_os = "android"))]
+            let input = if service == Service::Soundcloud {
+                assert!(tap(&row, &mut settings, &state).is_empty());
+                settings.soundcloud_token = "example".into();
+                LoginInput::Cookies("example".into())
+            } else {
+                input
+            };
+            assert_eq!(tap(&row, &mut settings, &state), vec![Command::StreamLogin { service, input }]);
+            #[cfg(not(target_os = "android"))]
+            assert!(settings.soundcloud_token.is_empty());
+            let commands = tap(toggle, &mut settings, &state);
+            let [Command::SetPref(PrefPatch::Edit { before, after })] = commands.as_slice() else {
+                panic!("unexpected toggle commands: {commands:?}");
+            };
+            for &kind in Service::ALL {
+                assert_eq!(after.service_enabled(kind), before.service_enabled(kind) ^ (kind == service));
+            }
+        }
+        state.prefs.spotify_personal_app = false;
+        assert!(tap("set-spotify-in", &mut settings, &state).is_empty());
+        settings.spotify_client_id = "a".repeat(32);
+        assert_eq!(
+            tap("set-spotify-in", &mut settings, &state),
+            vec![Command::StreamLogin {
+                service: Service::Spotify,
+                input: LoginInput::PersonalApp { client_id: "a".repeat(32) },
+            }]
+        );
+        for a in &mut state.accounts {
+            a.account = Account::LoggedIn { name: "Listener".into(), audio: false, premium: Some(true) };
+        }
+        assert_eq!(
+            tap("set-sp-audio", &mut settings, &state),
+            vec![Command::StreamLogin { service: Service::Spotify, input: LoginInput::Playback }]
+        );
+        for service in [Service::Spotify, Service::Soundcloud] {
+            let row = format!("set-{}-out", service.as_str());
+            assert_eq!(tap(&row, &mut settings, &state), vec![Command::StreamLogout(service)]);
+        }
+        state.accounts[0].account = Account::Failed("Premium".into());
+        state.accounts[0].paused_until_hm = Some("14:05".into());
+        state.accounts[1].account = Account::LoggingIn(Some(nikgob_view::LoginPrompt::Window("Sign in".into())));
+        assert_eq!(tap("set-sc-cancel", &mut settings, &state), vec![Command::StreamLogout(Service::Soundcloud)]);
+    }
 
     #[test]
     fn a_group_is_round_at_its_ends() {

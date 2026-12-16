@@ -355,6 +355,25 @@ struct ScrollRestore {
     route: Route,
     y: f32,
     frames: u32,
+    deadline: Option<f64>,
+}
+
+/// Smooth desktop keyboard scroll command routed to the active page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KbdScroll {
+    PageDown,
+    PageUp,
+    StepDown,
+    StepUp,
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KbdGlide {
+    pos: f32,
+    vel: f32,
+    target: f32,
 }
 
 /// Page-level presentation state that outlives a frame.
@@ -368,6 +387,10 @@ pub struct PageState {
     /// Scrolled detail page title handed up to the Liquid Glass top bar.
     pub liquid_bar_title: Option<String>,
     scroll_restore: Option<ScrollRestore>,
+    kbd_scroll: Option<KbdScroll>,
+    kbd_glide: Option<KbdGlide>,
+    scroll_view_h: f32,
+    scroll_max: f32,
     /// The library tab came back from the history: it loads what it shows.
     reopen_library_tab: bool,
     /// A navigation requested from inside an overlay or menu.
@@ -607,8 +630,20 @@ impl PageState {
 
     /// The page of `route` shows from `y` down once it can.
     pub(crate) fn scroll_to(&mut self, route: Route, y: f32) {
-        // About two seconds for its content to arrive.
-        self.scroll_restore = Some(ScrollRestore { route, y, frames: 120 });
+        // About two seconds for its content to arrive (time-based when clock
+        // advances, bounded by 120 frames for synthetic zero-time tests).
+        self.scroll_restore = Some(ScrollRestore { route, y, frames: 120, deadline: None });
+        self.kbd_scroll = None;
+        self.kbd_glide = None;
+    }
+
+    pub(crate) fn request_kbd_scroll(&mut self, cmd: KbdScroll) {
+        self.kbd_scroll = Some(cmd);
+    }
+
+    pub(crate) fn cancel_kbd_scroll(&mut self) {
+        self.kbd_scroll = None;
+        self.kbd_glide = None;
     }
 
     /// Where the page waits to be scrolled to (tests).
@@ -1004,25 +1039,51 @@ pub fn page(
     // The track menus of the page leave out what leads back to it.
     set_here(ui.ctx(), Here::of(route));
     // Back where it was: the offset is held until the page is tall enough
-    // for it (a page that loads is short at first).
+    // for it (a page that loads is short at first). Any explicit user wheel or
+    // drag cancels pending restoration so it never fights the user.
+    let user_scroll = ui.ctx().input(|i| {
+        i.smooth_scroll_delta.y.abs() > 0.1
+            || i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+            || i.pointer.any_pressed()
+    });
+    if user_scroll {
+        if pages.scroll_restore.as_ref().is_some_and(|r| r.frames < 120) {
+            pages.scroll_restore = None;
+        }
+        pages.kbd_glide = None;
+    }
     let restore = pages.scroll_restore.as_ref().filter(|r| r.route == *route).map(|r| r.y);
+    let kbd_offset = if restore.is_none() {
+        step_kbd_scroll(ui.ctx(), pages)
+    } else {
+        pages.kbd_scroll = None;
+        pages.kbd_glide = None;
+        None
+    };
+    let forced_y = restore.or(kbd_offset);
     // Settings keeps its title and tabs and scrolls its rows (beside the
     // stage) itself.
     if *route == Route::Settings {
-        let o = settings::page(ui, state, bottom_inset, restore, pages, out);
-        settle_scroll(ui, pages, restore, o.offset, o.max);
+        let o = settings::page(ui, state, bottom_inset, forced_y, pages, out);
+        settle_scroll(ui, pages, restore, o.offset, o.max, ui.available_height());
         return None;
     }
     // «Карта сети» is a field of its own, not a page that scrolls.
     if *route == Route::Devices {
         pages.scroll_now = 0.0;
         pages.scroll_restore = None;
+        pages.cancel_kbd_scroll();
         return network::show(ui, state, bottom_inset, pages, out);
     }
     let phone = crate::is_phone(ui.ctx());
-    let scroll_salt = ("page-scroll", id);
+    let tab_salt = match route {
+        Route::Library(_) => pages.library_tab as u8,
+        Route::Downloads(_) => pages.downloads_tab as u8,
+        _ => 0,
+    };
+    let scroll_salt = ("page-scroll", id, tab_salt);
     let mut area = if phone {
-        crate::vertical_scroll(ui, &scroll_salt, false, !crate::is_horizontal_drag(ui.ctx()))
+        crate::vertical_scroll(ui, &scroll_salt, false, !crate::is_horizontal_drag(ui.ctx()) && !crate::is_control_drag(ui.ctx()))
     } else {
         use egui::containers::scroll_area::ScrollSource;
         egui::ScrollArea::vertical()
@@ -1030,7 +1091,7 @@ pub fn page(
             .auto_shrink([false, false])
             .scroll_source(ScrollSource::SCROLL_BAR | ScrollSource::MOUSE_WHEEL)
     };
-    if let Some(y) = restore {
+    if let Some(y) = forced_y {
         let scroll_id = ui.make_persistent_id(&scroll_salt);
         crate::halt_scroll_momentum(ui.ctx(), scroll_id);
         area = area.vertical_scroll_offset(y);
@@ -1072,8 +1133,54 @@ pub fn page(
             nav = r.or(nav.take());
             ui.add_space(bottom_inset);
         });
-    settle_scroll(ui, pages, restore, o.state.offset.y, (o.content_size.y - o.inner_rect.height()).max(0.0));
+    settle_scroll(ui, pages, restore, o.state.offset.y, (o.content_size.y - o.inner_rect.height()).max(0.0), o.inner_rect.height());
     nav
+}
+
+fn step_kbd_scroll(ctx: &egui::Context, pages: &mut PageState) -> Option<f32> {
+    const KBD_SPRING: crate::Spring = crate::Spring::new(1.0, 210.0);
+    let max_y = pages.scroll_max.max(0.0);
+    let view_h = pages.scroll_view_h.max(320.0);
+    if let Some(cmd) = pages.kbd_scroll.take() {
+        let base = pages.kbd_glide.map_or(pages.scroll_now, |g| g.target);
+        let next = match cmd {
+            KbdScroll::PageDown => (base + view_h * 0.82).min(max_y),
+            KbdScroll::PageUp => (base - view_h * 0.82).max(0.0),
+            KbdScroll::StepDown => (base + 120.0).min(max_y),
+            KbdScroll::StepUp => (base - 120.0).max(0.0),
+            KbdScroll::Top => 0.0,
+            KbdScroll::Bottom => max_y,
+        };
+        if Theme::get(ctx).reduced_motion {
+            pages.kbd_glide = None;
+            return Some(next);
+        }
+        let g = pages.kbd_glide.get_or_insert(KbdGlide { pos: pages.scroll_now, vel: 0.0, target: next });
+        g.target = next;
+    }
+    let mut g = pages.kbd_glide?;
+    if ctx.current_pass_index() > 0 {
+        return Some(g.pos);
+    }
+    let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+    let (rel, vel) = KBD_SPRING.solve(g.pos - g.target, g.vel, dt);
+    let next = (g.target + rel).clamp(0.0, max_y);
+    let moved = next - g.pos;
+    g.pos = next;
+    g.vel = vel;
+    if (g.target - g.pos).abs() < 0.35 && g.vel.abs() < 10.0 {
+        let final_y = g.target.clamp(0.0, max_y);
+        pages.kbd_glide = None;
+        if (final_y - pages.scroll_now).abs() > 0.25 {
+            crate::report_scroll_delta(ctx, final_y - pages.scroll_now);
+        }
+        Some(final_y)
+    } else {
+        pages.kbd_glide = Some(g);
+        crate::report_scroll_delta(ctx, moved);
+        ctx.request_repaint();
+        Some(g.pos)
+    }
 }
 
 /// Chronological listening history page (`Route::History`).
@@ -1104,15 +1211,24 @@ fn history_page(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut
     })
 }
 
-/// Keeps how far the page is scrolled (`offset`, of `max`), and lets go of
-/// the history's offset once the page is tall enough for it (or its time
-/// is up).
-fn settle_scroll(ui: &Ui, pages: &mut PageState, restore: Option<f32>, offset: f32, max: f32) {
+/// Keeps how far the page is scrolled (`offset`, of `max`), reports actual
+/// desktop scroll velocity for cover throttling & hover suppression, and lets
+/// go of the history's offset once the page is tall enough (or its time is up).
+fn settle_scroll(ui: &Ui, pages: &mut PageState, restore: Option<f32>, offset: f32, max: f32, view_h: f32) {
+    let prev = pages.scroll_now;
     pages.scroll_now = offset;
+    pages.scroll_max = max;
+    pages.scroll_view_h = view_h;
+    if restore.is_none() && !crate::is_phone(ui.ctx()) {
+        crate::report_scroll_delta(ui.ctx(), offset - prev);
+    }
     if let (Some(y), Some(r)) = (restore, pages.scroll_restore.as_mut()) {
+        let now = ui.ctx().input(|i| i.time);
+        let deadline = *r.deadline.get_or_insert(now + 2.0);
         let reachable = max + 0.5 >= y;
         r.frames = r.frames.saturating_sub(1);
-        if reachable || r.frames == 0 {
+        let expired = r.frames == 0 || (now > 0.0 && now >= deadline);
+        if reachable || expired {
             pages.scroll_restore = None;
         } else {
             ui.ctx().request_repaint();

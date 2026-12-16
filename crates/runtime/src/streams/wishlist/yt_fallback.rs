@@ -142,6 +142,9 @@ impl Worker {
     /// the save runs like the manual one's (its run, its «История» line),
     /// only without toasts.
     pub(super) fn yt_fallback_try(&mut self, id: WishlistId) -> Fallback {
+        if !self.background_upgrades() {
+            return Fallback::No;
+        }
         let pref = self.state.read().prefs.youtube_fallback;
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return Fallback::No };
         let has_copy = self.copy_quality(&item).is_some();

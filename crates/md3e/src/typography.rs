@@ -166,13 +166,23 @@ pub fn para_shift(ctx: &egui::Context, format: &TextFormat) -> f32 {
 /// galley only while it is used every pass, so text that leaves the screen
 /// for a moment (the page under Now Playing, the lyrics while the player is
 /// closed) was laid out again, all of it in the frame an animation starts.
+/// The font atlas's generation and DPI at the time a galley was laid out:
+/// external galley caches compare this token so DPI, zoom, font, or atlas
+/// changes invalidate stale glyph UVs reliably.
+pub fn render_epoch(painter: &egui::Painter) -> (u32, u64) {
+    (
+        painter.pixels_per_point().to_bits(),
+        painter.ctx().fonts(|f| f.font_atlas_generation()),
+    )
+}
+
 #[derive(Default)]
 struct Kept {
     galleys: std::collections::HashMap<u64, (Arc<egui::Galley>, f64)>,
-    /// The font atlas's height and fill when they were laid out: egui
-    /// starts a new atlas when one fills up (or the fonts change), and the
-    /// glyphs of these galleys are not in it.
-    atlas: (usize, f32),
+    /// Monotonic font-atlas generation when these galleys were laid out:
+    /// normal atlas growth keeps the same generation, whereas a recreated
+    /// atlas bumps it so cached UVs are never reused against a new atlas.
+    atlas_gen: u64,
     pass: u64,
     swept: f64,
 }
@@ -202,17 +212,13 @@ pub fn layout(painter: &egui::Painter, job: LayoutJob) -> Arc<egui::Galley> {
         painter.pixels_per_point().to_bits().hash(&mut h);
         h.finish()
     };
-    let atlas = ctx.fonts(|f| (f.font_image_size()[1], f.font_atlas_fill_ratio()));
+    let atlas_gen = ctx.fonts(|f| f.font_atlas_generation());
     {
         let mut k = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // One atlas only grows (its height and fill): less than at the last
-        // call is a new one. Checked at every call, not once a pass: a new
-        // atlas filled past the old one's mark by the next pass's first
-        // call went unnoticed, and its glyphs moved under the kept galleys.
-        if atlas.0 < k.atlas.0 || atlas.1 < k.atlas.1 {
+        if k.atlas_gen != atlas_gen {
             k.galleys.clear();
+            k.atlas_gen = atlas_gen;
         }
-        k.atlas = atlas;
         if k.pass != pass {
             k.pass = pass;
             if now - k.swept > 1.0 {

@@ -113,6 +113,9 @@ impl Worker {
     /// the track has no copy there yet and did not miss there lately, and
     /// no Spotify lookup failed just now.
     fn preferred_for(&mut self, e: Entry) -> Option<Service> {
+        if self.effective_offline() || !self.state.read().prefs.allow_bg_enrichment() {
+            return None;
+        }
         let via = Service::Spotify;
         if !self.has_audio(via) || self.pause_left(via).is_some() || self.streaming.prefer.held() {
             return None;
@@ -140,7 +143,7 @@ impl Worker {
     /// as it is: the engine holds it already, its time ran out, or no
     /// lookup could start.
     pub(crate) fn prefer_pending(&mut self, next: Entry) -> bool {
-        if self.playback.holds_next(next.id) || self.streaming.prefer.ahead_passed == Some(next.id) {
+        if !self.background_enrichment() || self.playback.holds_next(next.id) || self.streaming.prefer.ahead_passed == Some(next.id) {
             return false;
         }
         let asking = self.prefer_asking(next.track) || self.preferred_for(next).is_some_and(|via| self.ask_preferred(next.track, via));

@@ -13,11 +13,14 @@ use std::collections::HashMap;
 
 use egui::{Key, Modifiers, Ui, vec2};
 use nikgob_core::i18n;
-use nikgob_view::{ApiAccess, ApiActor, ApiNewToken, ApiPreset, ApiTokenView, ApiView, Command, ViewState, actor_label, preset_label};
+use nikgob_view::{
+    ApiAccess, ApiActor, ApiNewToken, ApiPreset, ApiTokenView, ApiView, CloudBackupPhase, CloudBackupView,
+    CloudProvider, Command, Prefs, UpdateStatus, ViewState, actor_label, preset_label,
+};
 
 use super::super::PageState;
 use super::super::settings_help::SettingId as Id;
-use super::rows::{Note, dimmed, group, row, row_note};
+use super::rows::{Note, child, dimmed, group, row, row_note, switch};
 use super::services::copy_button;
 use crate::{
     Icon, Theme, TypeRole,
@@ -44,6 +47,20 @@ pub(crate) struct NetState {
     pulses: HashMap<String, f64>,
     /// The devices' group.
     pub(super) devices: super::devices::DevicesState,
+    /// Cloud backup UI drafts & Google Drive OAuth dialog.
+    cloud_dialog: Option<CloudGDriveDialog>,
+    cloud_rclone_draft: String,
+    cloud_rclone_from: Option<String>,
+    cloud_rclone_focus: bool,
+    cloud_limit_draft: String,
+    cloud_limit_from: Option<u32>,
+    cloud_limit_focus: bool,
+}
+
+struct CloudGDriveDialog {
+    client_id: String,
+    client_secret: String,
+    focus: bool,
 }
 
 /// The token dialog: the form, then the secret (shown once).
@@ -105,8 +122,10 @@ const SENT_S: f64 = 3.0;
 /// How long a token sent may wait for the player to keep it.
 const KEEP_S: f64 = 5.0;
 
-pub(super) fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
+pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
     super::devices::show(ui, state, pages, out);
+    cloud_backup_group(ui, &state.cloud_backup, &mut pages.net, out);
+    traffic_group(ui, state, p, out);
     group(ui, i18n::settings_tabs().g_api);
     let api = &state.api;
     let mem = &mut pages.net;
@@ -120,6 +139,314 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &
         token_list(ui, api, mem, now, out);
     });
     dialog(ui, api, mem, now, out);
+    cloud_gdrive_dialog(ui, &state.cloud_backup, mem, out);
+}
+
+/// «Облачный бэкап FLAC»: Google Drive (`appDataFolder`) and `rclone` backup controls.
+fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, out: &mut Vec<Command>) {
+    let t = i18n::settings_tabs();
+    group(ui, t.g_cloud_backup);
+
+    let enable_note = (!cloud.configurable).then_some(Note::Blocker(t.no_settings_file));
+    row_note(ui, Id::CloudBackupEnabled, enable_note, |ui| {
+        let mut v = cloud.enabled;
+        ui.add(Switch::new(&mut v).enabled(cloud.configurable).id_salt(("set-switch", Id::CloudBackupEnabled)));
+        if v != cloud.enabled {
+            out.push(Command::CloudBackupSetEnabled(v));
+        }
+    });
+
+    row(ui, Id::CloudBackupProvider, |ui| {
+        let labels = [t.cloud_provider_gdrive, t.cloud_provider_rclone];
+        let at = usize::from(cloud.provider == CloudProvider::Rclone);
+        if let Some(n) = super::super::connected(ui, egui::Id::new("cloud-provider"), &labels, at, &[]).0
+            && n != at
+        {
+            out.push(Command::CloudBackupSetProvider(if n == 0 { CloudProvider::GDrive } else { CloudProvider::Rclone }));
+        }
+    });
+
+    let (status_text, is_error) = cloud_status_line(cloud);
+    let status_note = if is_error { Note::Error(&status_text) } else { Note::Value(&status_text) };
+    row_note(ui, Id::CloudBackupAccount, Some(status_note), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            match cloud.provider {
+                CloudProvider::GDrive => match &cloud.phase {
+                    CloudBackupPhase::SigningIn => {
+                        ui.add(LoadingIndicator::new().size(20.0));
+                        if ui
+                            .add(Button::new(i18n::common().cancel).style(Style::Outlined).size(Size::S).id_salt("cloud-gdrive-cancel"))
+                            .clicked()
+                        {
+                            out.push(Command::CloudBackupGDriveCancelSignIn);
+                        }
+                    }
+                    _ if !cloud.gdrive_connected => {
+                        if ui
+                            .add(
+                                Button::new(t.cloud_setup_btn)
+                                    .style(Style::Tonal)
+                                    .size(Size::S)
+                                    .enabled(cloud.configurable)
+                                    .id_salt("cloud-gdrive-setup"),
+                            )
+                            .clicked()
+                        {
+                            mem.cloud_dialog = Some(CloudGDriveDialog {
+                                client_id: cloud.gdrive_client_id.clone(),
+                                client_secret: String::new(),
+                                focus: true,
+                            });
+                        }
+                    }
+                    _ => {
+                        if cloud.is_busy() {
+                            ui.add(LoadingIndicator::new().size(20.0));
+                            if ui
+                                .add(Button::new(t.cloud_stop).style(Style::Outlined).size(Size::S).id_salt("cloud-stop"))
+                                .clicked()
+                            {
+                                out.push(Command::CloudBackupCancel);
+                            }
+                        } else if ui
+                            .add(Button::new(t.cloud_sync_now).style(Style::Tonal).size(Size::S).id_salt("cloud-sync"))
+                            .clicked()
+                        {
+                            out.push(Command::CloudBackupSyncNow);
+                        }
+                        if ui
+                            .add(Button::new(t.cloud_disconnect).style(Style::Text).size(Size::S).id_salt("cloud-gdrive-disconnect"))
+                            .clicked()
+                        {
+                            out.push(Command::CloudBackupGDriveDisconnect);
+                        }
+                    }
+                },
+                CloudProvider::Rclone => {
+                    if mem.cloud_rclone_from.as_deref() != Some(cloud.rclone_remote.as_str()) && !mem.cloud_rclone_focus {
+                        mem.cloud_rclone_draft = cloud.rclone_remote.clone();
+                        mem.cloud_rclone_from = Some(cloud.rclone_remote.clone());
+                    }
+                    let f = TextField::new(&mut mem.cloud_rclone_draft, "")
+                        .placeholder(t.cloud_rclone_placeholder)
+                        .width(210.0)
+                        .id_salt("cloud-rclone-remote")
+                        .show(ui);
+                    mem.cloud_rclone_focus = f.response.has_focus();
+                    if (f.submitted || f.response.lost_focus()) && mem.cloud_rclone_draft.trim() != cloud.rclone_remote {
+                        out.push(Command::CloudBackupSetRcloneRemote(mem.cloud_rclone_draft.trim().to_owned()));
+                    }
+                    if cloud.is_busy() {
+                        ui.add(LoadingIndicator::new().size(20.0));
+                        if ui
+                            .add(Button::new(t.cloud_stop).style(Style::Outlined).size(Size::S).id_salt("cloud-stop"))
+                            .clicked()
+                        {
+                            out.push(Command::CloudBackupCancel);
+                        }
+                    } else if ui
+                        .add(
+                            Button::new(t.cloud_sync_now)
+                                .style(Style::Tonal)
+                                .size(Size::S)
+                                .enabled(cloud.configurable && !cloud.rclone_remote.trim().is_empty())
+                                .id_salt("cloud-sync"),
+                        )
+                        .clicked()
+                    {
+                        out.push(Command::CloudBackupSyncNow);
+                    }
+                }
+            }
+        });
+    });
+
+    child(ui, !cloud.enabled, |ui| {
+        if mem.cloud_limit_from != Some(cloud.upload_kbps) && !mem.cloud_limit_focus {
+            mem.cloud_limit_draft = cloud.upload_kbps.to_string();
+            mem.cloud_limit_from = Some(cloud.upload_kbps);
+        }
+        let limit_note = if cloud.upload_kbps == 0 {
+            t.cloud_unlimited.to_owned()
+        } else {
+            format!("{}{}", cloud.upload_kbps, t.cloud_kbps_suffix)
+        };
+        row_note(ui, Id::CloudBackupLimit, Some(Note::Value(&limit_note)), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let parsed = mem.cloud_limit_draft.trim().parse::<u32>().ok();
+                let mut field = TextField::new(&mut mem.cloud_limit_draft, "").width(112.0).id_salt("cloud-limit-field");
+                if parsed.is_none() {
+                    field = field.error("0+");
+                }
+                let f = field.show(ui);
+                mem.cloud_limit_focus = f.response.has_focus();
+                if (f.submitted || f.response.lost_focus())
+                    && let Some(v) = parsed
+                    && v != cloud.upload_kbps
+                {
+                    out.push(Command::CloudBackupSetUploadLimit(v));
+                }
+                if cloud.upload_kbps != 0
+                    && ui
+                        .add(Button::new(i18n::common().reset).style(Style::Text).size(Size::S).id_salt("cloud-limit-reset"))
+                        .clicked()
+                {
+                    out.push(Command::CloudBackupSetUploadLimit(0));
+                    mem.cloud_limit_draft = "0".to_owned();
+                }
+            });
+        });
+    });
+}
+
+fn cloud_status_line(cloud: &CloudBackupView) -> (String, bool) {
+    let t = i18n::settings_tabs();
+    let coverage = if cloud.total_masters_count > 0 {
+        format!("{}/{} FLAC", cloud.backed_up_count, cloud.total_masters_count)
+    } else {
+        "0 FLAC".to_owned()
+    };
+    match &cloud.phase {
+        CloudBackupPhase::SigningIn => (t.cloud_signing_in.to_owned(), false),
+        CloudBackupPhase::Scanning => (format!("{} · {coverage}", t.cloud_scanning), false),
+        CloudBackupPhase::Syncing { done, total, current_bytes, current_total } => {
+            let pct = if *current_total > 0 {
+                format!(" ({}%)", (current_bytes.saturating_mul(100) / *current_total).min(100))
+            } else {
+                String::new()
+            };
+            (format!("{} {done}/{total}{pct}", t.cloud_syncing), false)
+        }
+        CloudBackupPhase::PausedMetered { pending, .. } => (format!("{} · {coverage} (+{pending})", t.cloud_paused_metered), false),
+        CloudBackupPhase::PausedQuota { pending, .. } => (format!("{} · {coverage} (+{pending})", t.cloud_paused_quota), true),
+        CloudBackupPhase::Error(err) => (err.clone(), true),
+        CloudBackupPhase::Idle => {
+            if cloud.is_ready() {
+                (format!("{} · {coverage}", t.cloud_connected), false)
+            } else {
+                (t.cloud_not_connected.to_owned(), false)
+            }
+        }
+    }
+}
+
+fn cloud_gdrive_dialog(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, out: &mut Vec<Command>) {
+    let Some(d) = mem.cloud_dialog.as_mut() else { return };
+    let ctx = ui.ctx().clone();
+    let s = Theme::get(&ctx).scheme;
+    let t = i18n::settings_tabs();
+    let c = i18n::common();
+    let mut open = true;
+    let can = !d.client_id.trim().is_empty();
+    let mut submitted = false;
+    let r = Dialog::new("cloud-gdrive-dialog", t.cloud_gdrive_dialog_title)
+        .max_width(500.0)
+        .action(c.cancel)
+        .action_with(DialogAction::new(t.cloud_gdrive_sign_in_btn).enabled(can))
+        .show_with(&ctx, &mut open, |ui| {
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(t.cloud_gdrive_hint, s.on_surface_variant)).wrap());
+            ui.add_space(16.0);
+            let f_id = TextField::new(&mut d.client_id, t.cloud_gdrive_client_id)
+                .placeholder("1234567890-xxxx.apps.googleusercontent.com")
+                .width(ui.available_width())
+                .request_focus(d.focus)
+                .id_salt("cloud-gdrive-client-id")
+                .show(ui);
+            d.focus = false;
+            submitted |= f_id.submitted;
+            ui.add_space(12.0);
+            let secret_hint = if cloud.gdrive_has_secret { t.cloud_gdrive_secret_optional } else { "GOCSPX-..." };
+            let f_sec = TextField::new(&mut d.client_secret, t.cloud_gdrive_client_secret)
+                .placeholder(secret_hint)
+                .password(true)
+                .width(ui.available_width())
+                .id_salt("cloud-gdrive-client-secret")
+                .show(ui);
+            submitted |= f_sec.submitted;
+        });
+    if (r.action == Some(1) || submitted) && can {
+        let client_secret = if d.client_secret.trim().is_empty() {
+            None
+        } else {
+            Some(d.client_secret.trim().to_owned())
+        };
+        out.push(Command::CloudBackupGDriveSignIn {
+            client_id: d.client_id.trim().to_owned(),
+            client_secret,
+        });
+        mem.cloud_dialog = None;
+    } else if r.action.is_some() || r.dismissed || !open {
+        mem.cloud_dialog = None;
+    }
+}
+
+/// «Трафик и обновления»: Data saver, granular background switches, and GitHub Releases check.
+fn traffic_group(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
+    group(ui, i18n::settings_tabs().g_traffic);
+    switch(ui, Id::LowBandwidth, &mut p.low_bandwidth);
+    let saver = p.low_bandwidth;
+    child(ui, saver, |ui| {
+        switch(ui, Id::NetBgRecs, &mut p.net_bg_recs);
+        switch(ui, Id::NetBgEnrichment, &mut p.net_bg_enrichment);
+        switch(ui, Id::NetBgUpgrades, &mut p.net_bg_upgrades);
+        switch(ui, Id::NetBgPreviews, &mut p.net_bg_previews);
+    });
+    updates_row(ui, state, out);
+}
+
+fn updates_row(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
+    let u = i18n::update();
+    let up = &state.update;
+    let ver = format!("v{}", up.current_version);
+    let (note_text, is_error) = match &up.status {
+        UpdateStatus::Idle => (ver, false),
+        UpdateStatus::Checking => (format!("{ver} · {}", u.checking), false),
+        UpdateStatus::UpToDate => (format!("{ver} · {}", u.up_to_date), false),
+        UpdateStatus::Available(offer) => (format!("{ver} → v{}", offer.version), false),
+        UpdateStatus::Downloading { version, received, total } => {
+            let pct = total
+                .filter(|t| *t > 0)
+                .map(|t| format!(" {}%", (received.saturating_mul(100) / t).min(100)))
+                .unwrap_or_default();
+            (format!("v{version} · {}{pct}", u.downloading), false)
+        }
+        UpdateStatus::ReadyToInstall { version, .. } => (format!("v{version} · {}", u.ready_title), false),
+        UpdateStatus::Error(err) => (format!("{}: {err}", u.failed_prefix), true),
+    };
+    let note = if is_error { Note::Error(&note_text) } else { Note::Value(&note_text) };
+    row_note(ui, Id::AppUpdates, Some(note), |ui| match &up.status {
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. } => {
+            ui.add(LoadingIndicator::new().size(20.0));
+        }
+        UpdateStatus::Available(offer) => {
+            let label = if offer.can_auto_install { u.download_btn } else { u.open_release_btn };
+            if ui
+                .add(Button::new(label).icon(Icon::Download).style(Style::Tonal).size(Size::S).id_salt("set-updates-dl"))
+                .clicked()
+            {
+                out.push(Command::StartUpdateDownload);
+            }
+        }
+        UpdateStatus::ReadyToInstall { .. } => {
+            if ui
+                .add(Button::new(u.install_restart_btn).style(Style::Filled).size(Size::S).id_salt("set-updates-inst"))
+                .clicked()
+            {
+                out.push(Command::InstallReadyUpdate);
+            }
+        }
+        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
+            if ui
+                .add(Button::new(u.check_now_btn).style(Style::Outlined).size(Size::S).id_salt("set-updates-chk"))
+                .clicked()
+            {
+                out.push(Command::CheckForUpdates { manual: true });
+            }
+        }
+    });
 }
 
 /// The switch as the user flipped it, until the runtime shows that.
@@ -688,6 +1015,7 @@ mod tests {
             hash: String::new(),
         });
         let mut pages = PageState::default();
+        let mut prefs = Prefs::default();
         let mut out = Vec::new();
         for frame in 0..3 {
             let input = egui::RawInput {
@@ -697,19 +1025,34 @@ mod tests {
             };
             let mut done = ctx.run_ui(input, |ui| {
                 super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: true, dev: false, opacity: 1.0, stage: false });
-                show(ui, &state, &mut pages, &mut out);
+                show(ui, &state, &mut prefs, &mut pages, &mut out);
             });
             done.textures_delta.clear();
         }
         let drawn: Vec<Id> = super::super::settings_help::drawn_rows(&ctx).1.into_iter().map(|r| r.id).collect();
-        for id in [Id::ApiEnabled, Id::ApiAccess, Id::ApiPort, Id::ApiTokens] {
+        for id in [
+            Id::CloudBackupEnabled,
+            Id::CloudBackupProvider,
+            Id::CloudBackupAccount,
+            Id::CloudBackupLimit,
+            Id::LowBandwidth,
+            Id::NetBgRecs,
+            Id::NetBgEnrichment,
+            Id::NetBgUpgrades,
+            Id::NetBgPreviews,
+            Id::AppUpdates,
+            Id::ApiEnabled,
+            Id::ApiAccess,
+            Id::ApiPort,
+            Id::ApiTokens,
+        ] {
             assert!(drawn.contains(&id), "{id:?}: {drawn:?}");
         }
         assert!(out.is_empty(), "nothing is sent by drawing: {out:?}");
         // A new use of the token: its row pulses.
         state.api.tokens[0].last_used_ms = Some(now_ms());
         let input = egui::RawInput { time: Some(0.4), ..Default::default() };
-        let mut done = ctx.run_ui(input, |ui| show(ui, &state, &mut pages, &mut out));
+        let mut done = ctx.run_ui(input, |ui| show(ui, &state, &mut prefs, &mut pages, &mut out));
         done.textures_delta.clear();
         assert!(pages.net.pulses.contains_key("a"));
     }

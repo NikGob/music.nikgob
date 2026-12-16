@@ -25,6 +25,10 @@ pub struct MeshStrings {
     pub map_title: &'static str,
     pub play_here: &'static str,
     pub remote: &'static str,
+    /// A device's passport: this window's music moves to that device.
+    pub play_there: &'static str,
+    /// The music, or the remote, back on this device.
+    pub back_here: &'static str,
     pub stores: &'static str,
     pub playing: &'static str,
     pub paused: &'static str,
@@ -112,6 +116,8 @@ pub static RU: MeshStrings = MeshStrings {
     map_title: "Карта сети",
     play_here: "Слушать здесь",
     remote: "Пульт",
+    play_there: "Играть там",
+    back_here: "Вернуть сюда",
     stores: "Хранит",
     playing: "Играет",
     paused: "На паузе",
@@ -194,6 +200,8 @@ pub static EN: MeshStrings = MeshStrings {
     map_title: "Network map",
     play_here: "Play here",
     remote: "Remote",
+    play_there: "Play there",
+    back_here: "Back here",
     stores: "Stores",
     playing: "Playing",
     paused: "Paused",
@@ -386,5 +394,7 @@ mod tests {
         assert_eq!(mesh_in(Locale::Ru).paused, "На паузе");
         assert_eq!(mesh_in(Locale::En).playing, "Playing");
         assert_eq!(mesh_in(Locale::En).paused, "Paused");
+        assert_eq!((mesh_in(Locale::Ru).play_there, mesh_in(Locale::Ru).back_here), ("Играть там", "Вернуть сюда"));
+        assert_eq!((mesh_in(Locale::En).play_there, mesh_in(Locale::En).back_here), ("Play there", "Back here"));
     }
 }

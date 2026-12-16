@@ -271,8 +271,9 @@ fn network(e: librespot_core::Error) -> StreamError {
 }
 
 /// Opens a track in the background; given to [`SpotifyStream`]. It gives
-/// up once the flag is set (see [`block_on_runtime`]).
-pub type Opener = Box<dyn FnOnce(&AtomicBool) -> Result<Opened, StreamError> + Send>;
+/// up once the flag is set (see [`block_on_runtime`]) and may be called again
+/// after an interrupted attempt clears.
+pub type Opener = Box<dyn FnMut(&AtomicBool) -> Result<Opened, StreamError> + Send>;
 
 /// The [`AudioStream`] handed to the engine: nothing happens until the
 /// first read or seek, which opens the track (blocking the engine's thread
@@ -294,6 +295,9 @@ pub type Opener = Box<dyn FnOnce(&AtomicBool) -> Result<Opened, StreamError> + S
 /// stopped.
 pub struct SpotifyStream {
     opener: Option<Opener>,
+    /// Track opened successfully but interrupted while waiting for a reader slot,
+    /// kept so the next attempt after the interrupt clears resumes directly.
+    pending: Option<Opened>,
     /// The engine interrupted the stream (the open looks at this).
     interrupted: Arc<AtomicBool>,
     reader: Arc<Reader>,
@@ -358,6 +362,7 @@ impl SpotifyStream {
     pub fn new(opener: Opener) -> Self {
         Self {
             opener: Some(opener),
+            pending: None,
             interrupted: Arc::new(AtomicBool::new(false)),
             reader: Arc::new(Reader::default()),
             info: None,
@@ -375,35 +380,65 @@ impl SpotifyStream {
 
     /// Opens the track on first use; what it says about itself.
     fn open(&mut self) -> io::Result<Info> {
-        if let Some(opener) = self.opener.take() {
-            match opener(&self.interrupted) {
-                Ok(o) => {
-                    let info = Info {
-                        len: o.body.len(),
-                        gain_db: o.gain_db,
-                        duration: o.duration,
-                        kbps: o.kbps,
-                    };
-                    let keep = self.keep.clone();
-                    let done = move |body: Body, dropped: u64| keep_recent(keep, body.0, dropped);
-                    // Never fall back to uninterruptible direct reads on the
-                    // decoder thread: wait briefly (interruptibly) for a reader
-                    // slot, and fail cleanly if all slots stay occupied.
-                    match start_reader_waiting(&self.reader, Body(o), done, &self.interrupted) {
-                        Ok(()) => self.info = Some(info),
-                        Err(StartSlotError::Interrupted) => return Err(interrupted_read()),
-                        Err(StartSlotError::Busy) => {
-                            log::warn!("spotify: all reader threads busy, refusing uninterruptible read");
-                            self.failure = Some("Spotify: reader threads busy".into());
-                        }
+        if let Some(info) = self.info {
+            return Ok(info);
+        }
+        if let Some(f) = &self.failure {
+            return Err(io::Error::other(f.clone()));
+        }
+        if self.interrupted.load(Ordering::SeqCst) {
+            return Err(interrupted_read());
+        }
+        let opened = match self.pending.take() {
+            Some(o) => Some(o),
+            None => match self.opener.as_mut() {
+                Some(opener) => match opener(&self.interrupted) {
+                    Ok(o) => {
+                        self.opener = None;
+                        Some(o)
                     }
+                    Err(_) if self.interrupted.load(Ordering::SeqCst) => {
+                        // Keep `self.opener` so a retry after the interrupt clears
+                        // can open the track without hitting "Spotify stream closed".
+                        return Err(interrupted_read());
+                    }
+                    Err(e) => {
+                        self.opener = None;
+                        self.failure = Some(describe(&e));
+                        None
+                    }
+                },
+                None => None,
+            },
+        };
+        if let Some(o) = opened {
+            let info = Info {
+                len: o.body.len(),
+                gain_db: o.gain_db,
+                duration: o.duration,
+                kbps: o.kbps,
+            };
+            let keep = self.keep.clone();
+            let done = move |body: Body, dropped: u64| keep_recent(keep, body.0, dropped);
+            // Never fall back to uninterruptible direct reads on the
+            // decoder thread: wait briefly (interruptibly) for a reader
+            // slot, and preserve the opened stream if interrupted.
+            match start_reader_waiting(&self.reader, Body(o), done, &self.interrupted) {
+                Ok(()) => self.info = Some(info),
+                Err((body, StartSlotError::Interrupted)) => {
+                    self.pending = Some(body.0);
+                    return Err(interrupted_read());
                 }
-                Err(e) => self.failure = Some(describe(&e)),
+                Err((_body, StartSlotError::Busy)) => {
+                    log::warn!("spotify: all reader threads busy, refusing uninterruptible read");
+                    self.failure = Some("Spotify: reader threads busy".into());
+                }
             }
         }
         match (self.info, &self.failure) {
             (Some(info), _) => Ok(info),
             (None, Some(f)) => Err(io::Error::other(f.clone())),
+            (None, None) if self.interrupted.load(Ordering::SeqCst) => Err(interrupted_read()),
             (None, None) => Err(io::Error::other("Spotify stream closed")),
         }
     }
@@ -556,12 +591,12 @@ fn start_reader_waiting<B: Read + Seek + Send + 'static>(
     mut body: B,
     done: impl FnOnce(B, u64) + Send + 'static,
     interrupted: &AtomicBool,
-) -> Result<(), StartSlotError> {
+) -> Result<(), (B, StartSlotError)> {
     let mut done = Some(done);
     let deadline = Instant::now() + READER_SLOT_WAIT;
     loop {
         if interrupted.load(Ordering::SeqCst) {
-            return Err(StartSlotError::Interrupted);
+            return Err((body, StartSlotError::Interrupted));
         }
         let d = done.take().expect("done callback");
         match Reader::start_returning(reader, body, d) {
@@ -573,7 +608,7 @@ fn start_reader_waiting<B: Read + Seek + Send + 'static>(
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(StartSlotError::Busy);
+            return Err((body, StartSlotError::Busy));
         }
         let (lock, cv) = reader_slots();
         let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1053,23 +1088,33 @@ mod tests {
             }
         }
         let gone = Arc::new(AtomicBool::new(false));
-        let g = Gone(Arc::clone(&gone));
+        let calls = Arc::new(AtomicUsize::new(0));
         let mut s = SpotifyStream::new(Box::new({
             let handle = rt.handle().clone();
+            let gone = Arc::clone(&gone);
+            let calls = Arc::clone(&calls);
             move |stop| {
-                block_on_runtime(&handle, stop, async move {
-                    let _g = g;
-                    std::future::pending::<Result<Opened, StreamError>>().await
-                })
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    let g = Gone(Arc::clone(&gone));
+                    block_on_runtime(&handle, stop, async move {
+                        let _g = g;
+                        std::future::pending::<Result<Opened, StreamError>>().await
+                    })
+                } else {
+                    Err(StreamError::Unavailable)
+                }
             }
         }));
         let interrupt = s.interrupter().unwrap();
+        let interrupt_bg = Arc::clone(&interrupt);
         let t = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            interrupt(true);
+            interrupt_bg(true);
         });
         let began = Instant::now();
-        assert!(s.read(&mut [0; 4]).is_err());
+        let err = s.read(&mut [0; 4]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err:?}");
         assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
         t.join().unwrap();
         let t = Instant::now();
@@ -1077,6 +1122,30 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(2), "the open's task is stopped");
             std::thread::sleep(Duration::from_millis(1));
         }
+        // Once the interrupt clears, the opener is still available to retry
+        // instead of failing with "Spotify stream closed".
+        interrupt(false);
+        let retry_err = s.read(&mut [0; 4]).unwrap_err();
+        assert!(retry_err.to_string().starts_with(TAG_UNAVAILABLE), "{retry_err}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn start_reader_waiting_returns_body_when_interrupted_and_succeeds_after_clear() {
+        let reader = Arc::new(Reader::default());
+        let interrupted = AtomicBool::new(true);
+        let body = Cursor::new(b"hello".to_vec());
+        let returned = match start_reader_waiting(&reader, body, |_, _| {}, &interrupted) {
+            Err((b, StartSlotError::Interrupted)) => b,
+            Ok(()) => panic!("expected interrupted"),
+            Err((_, StartSlotError::Busy)) => panic!("expected interrupted, not busy"),
+        };
+        interrupted.store(false, Ordering::SeqCst);
+        assert!(start_reader_waiting(&reader, returned, |_, _| {}, &interrupted).is_ok());
+        let mut buf = [0u8; 5];
+        assert_eq!(reader.read_at(0, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"hello");
+        reader.close(0);
     }
 
     #[test]
@@ -1225,7 +1294,7 @@ mod tests {
 
             let mut stream = SpotifyStream::new(Box::new({
                 let err = err.clone();
-                move |_| Err(err)
+                move |_| Err(err.clone())
             }));
             let io_err = stream.read(&mut [0; 4]).unwrap_err().to_string();
             assert!(io_err.starts_with(expected_tag), "{io_err}");

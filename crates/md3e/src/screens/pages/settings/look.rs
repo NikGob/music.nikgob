@@ -67,6 +67,21 @@ pub(super) fn show(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     sub(ui, st.g_right_pane);
     switch(ui, Id::PaneLyrics, &mut p.pane_lyrics);
     switch(ui, Id::PaneInfo, &mut p.pane_info);
+
+    group(ui, st.g_scroll);
+    switch(ui, Id::SmoothScroll, &mut p.smooth_scroll);
+    let smooth = p.smooth_scroll && !p.reduced_motion;
+    child(ui, !smooth, |ui| {
+        let softness = Num::pct(*v::SCROLL_SMOOTHNESS_RANGE.start(), *v::SCROLL_SMOOTHNESS_RANGE.end(), 0.05);
+        if let Some(s) = rows::slider(ui, Id::ScrollSmoothness, p.scroll_smoothness, softness) {
+            p.scroll_smoothness = s;
+        }
+        switch(ui, Id::ScrollFlick, &mut p.scroll_flick);
+    });
+    let speed = Num::pct(*v::SCROLL_SPEED_RANGE.start(), *v::SCROLL_SPEED_RANGE.end(), 0.05);
+    if let Some(s) = rows::slider(ui, Id::ScrollSpeed, p.scroll_speed, speed) {
+        p.scroll_speed = s;
+    }
 }
 
 /// «Экран трека», in «Подробно» under its subtitles: Обложка · Кольцо ·

@@ -954,6 +954,9 @@ People pleasing planet"));
         // A text stored earlier stays when the source has nothing now.
         let body = worded().body();
         lib.put_lyrics_text(t.id, "lyricsplus", body.as_deref()).unwrap();
+        // Simulate a healthy endpoint after the 502 cooldown.
+        let http = nikgob_metadata::Http::new(&MetadataConfig::new("tests@example.invalid")).unwrap();
+        meta.lyricsplus = LyricsPlus::with_base_url(http, &server.uri()).unwrap();
         server.reset().await;
         Mock::given(path("/v2/lyrics/get")).respond_with(ResponseTemplate::new(404)).mount(&server).await;
         assert!(fetch_online(meta, lib.clone(), row, LyricsSource::LyricsPlus).await.unwrap().is_none());

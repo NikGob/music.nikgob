@@ -362,6 +362,85 @@ async fn not_found() -> error::ApiError {
     error::ApiError::not_found("No such route")
 }
 
+/// Returns true for origins allowed to call the local LAN API directly
+/// (packaged TV/file apps with `Origin: null`, loopback, and private RFC-1918 LAN origins).
+fn allowed_lan_origin(origin: &str) -> bool {
+    if origin == "null" {
+        return true;
+    }
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(b) = host_port.strip_prefix('[') {
+        b.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+        Err(_) => false,
+    }
+}
+
+/// Handles CORS preflight and LAN origin headers so packaged TV clients (e.g. LG webOS)
+/// can stream directly from the player without a separate proxy, while keeping
+/// public websites blocked from calling localhost/LAN endpoints.
+async fn lan_cors(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{HeaderValue, Method, StatusCode, header};
+
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| allowed_lan_origin(o))
+        .and_then(|o| HeaderValue::from_str(o).ok());
+    let is_media = req.uri().path().starts_with("/v1/media/");
+
+    if req.method() == Method::OPTIONS {
+        let mut res = axum::response::Response::new(axum::body::Body::empty());
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        if let Some(o) = origin {
+            let h = res.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, HEAD, POST, PUT, DELETE, OPTIONS"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Authorization, Content-Type, Range"),
+            );
+            h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        }
+        return res;
+    }
+
+    let mut res = next.run(req).await;
+    if let Some(o) = origin {
+        let h = res.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        h.append(header::VARY, HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            HeaderValue::from_static("Content-Range, Accept-Ranges, Content-Length, X-NikGob-Blake3, X-NikGob-Ext"),
+        );
+    }
+    if is_media && !res.headers().contains_key(header::CACHE_CONTROL) {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
+    res
+}
+
 /// The routes: `/v1` and `/mcp` behind the token, the docs open.
 pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
     let v1 = v1_router(sh.clone(), closing);
@@ -374,7 +453,13 @@ pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
         .route_layer(axum::middleware::from_fn_with_state(sh.clone(), auth::guard))
         .layer(axum::Extension(mcp::Inner(v1.clone())))
         .with_state(sh);
-    Router::new().merge(v1).merge(mcp).merge(install).merge(docs::swagger()).fallback(not_found)
+    Router::new()
+        .merge(v1)
+        .merge(mcp)
+        .merge(install)
+        .merge(docs::swagger())
+        .fallback(not_found)
+        .layer(axum::middleware::from_fn(lan_cors))
 }
 
 /// The `/v1` routes behind the token.
@@ -678,5 +763,77 @@ mod tests {
         let second = tokio::net::TcpListener::bind(listen_addr("127.0.0.1", port)).await;
         let e = second.err().expect("the port is taken");
         assert_eq!(bind_error(&e, "127.0.0.1", port), format!("Порт {port} занят"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lan_cors_allows_lan_and_null_and_blocks_public_origin() {
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        let tmp = tempfile::tempdir().unwrap();
+        let library = Library::open_in_memory().unwrap();
+        let rt = nikgob_runtime::Runtime::start(
+            nikgob_runtime::RuntimeConfig {
+                library: library.clone(),
+                streams: Vec::new(),
+                library_dir: tmp.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(nikgob_runtime::NullPlayback),
+            Arc::new(|| {}),
+        );
+        let ctx = ApiContext { runtime: rt.handle(), library, wake: Wake::new(), media_roots: Vec::new() };
+        let local = LocalApi::new(Arc::new(Shared::new(ctx)));
+
+        // webOS / file-origin preflight (`Origin: null`) gets 204 + Allow-Origin: null.
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/state")
+            .header(header::ORIGIN, "null")
+            .body(Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("null"));
+
+        // RFC-1918 LAN origin gets reflected.
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/tracks")
+            .header(header::ORIGIN, "http://192.168.1.42:8080")
+            .body(Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()),
+            Some("http://192.168.1.42:8080")
+        );
+
+        // Public web origin gets no CORS allow header.
+        let req = Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/v1/state")
+            .header(header::ORIGIN, "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // Media endpoint response carries `Cache-Control: private, no-store` even on LAN origin.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/media/1")
+            .header(header::ORIGIN, "http://127.0.0.1:8443")
+            .body(Body::empty())
+            .unwrap();
+        let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
+        assert_eq!(
+            res.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        drop(rt);
     }
 }

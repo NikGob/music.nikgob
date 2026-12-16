@@ -47,7 +47,7 @@ impl SettingId {
             | LyricsGlow | WaveFallback => Part::LyricsLine,
             LyricsScale | LyricsCascade | LyricsReturn => Part::LyricsColumn,
             LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade => Part::LyricsEdges,
-            LyricsGap | LyricsGapHeight | LyricsGapSize | LyricsCountdown => Part::LyricsPause,
+            LyricsGap | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown => Part::LyricsPause,
             MixesProfiles | MixesEverything | MixesMoods | MixesOnRepeat | BackgroundCards | ProfileNames
             | HiddenMixes => Part::Home(Section::Mixes),
             AlbumDate => Part::AlbumDate,
@@ -77,7 +77,13 @@ impl SettingId {
         match self {
             WaveJump | JumpSpeed if q.lyrics_style != 2 => q.lyrics_style = 2,
             LyricsLift if q.lyrics_style != 0 => q.lyrics_style = 0,
-            LyricsGapHeight if q.lyrics_gap_style % 2 == 0 => q.lyrics_gap_style += 1,
+            LyricsGapWavesAuto | LyricsGapHeight if q.lyrics_gap_style % 2 == 0 => q.lyrics_gap_style += 1,
+            LyricsGapWaves => {
+                if q.lyrics_gap_style % 2 == 0 {
+                    q.lyrics_gap_style += 1;
+                }
+                q.lyrics_gap_waves_auto = false;
+            }
             LyricsSmooth | LightSpeed if q.lyrics_style == 1 && q.lyrics_unit == v::LYRICS_BY_LETTERS => {
                 q.lyrics_unit = v::LYRICS_BY_SYLLABLES;
             }
@@ -100,7 +106,7 @@ impl SettingId {
             LyricsCascade => Script::LyricsStep,
             LyricsReturn => Script::LyricsReturn,
             LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade => Script::EdgesScroll,
-            LyricsGap | LyricsGapHeight | LyricsGapSize => Script::Interlude,
+            LyricsGap | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize => Script::Interlude,
             LyricsCountdown => Script::Countdown,
             WaveFallback => Script::LineTimes,
             _ => Script::None,

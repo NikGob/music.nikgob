@@ -105,6 +105,8 @@ const ASIDE_LONGEST: Duration = Duration::from_secs(24 * 3600);
 
 /// Messages of the pipeline's background steps.
 pub(crate) enum WishMsg {
+    /// Automatic searches interrupted before all providers were asked.
+    Deferred { item: WishlistId, retry_only: Option<Vec<SourceKey>> },
     Searched {
         item: WishlistId,
         result: Result<Vec<Offer>, String>,
@@ -163,6 +165,10 @@ pub(crate) enum WishMsg {
 
 #[derive(Default)]
 pub(crate) struct WishState {
+    /// One search per explicit request, even when automatic work is paused.
+    requested: HashSet<WishlistId>,
+    /// Items whose in-flight search was triggered explicitly by the user.
+    manual_searching: HashSet<WishlistId>,
     /// Sure offers of items being handled, the one tried first.
     cands: HashMap<WishlistId, Vec<Offer>>,
     /// Doubtful offers of those items: «Подтверди» when the sure ones fail.

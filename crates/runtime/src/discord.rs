@@ -1243,9 +1243,14 @@ fn track_web_url(service: Service, id: &str) -> Option<String> {
 // ---- Worker integration --------------------------------------------------
 
 impl crate::Worker {
+    fn discord_enabled(&self) -> bool {
+        let s = self.state.read();
+        s.prefs.discord_rpc && !s.prefs.low_bandwidth && !s.prefs.offline_mode && !s.network_offline && !self.offline
+    }
+
     /// Syncs Discord RPC enablement, custom app id, and share page URL from current prefs/settings.
     pub(crate) fn discord_sync_prefs(&mut self) {
-        let enabled = self.state.read().prefs.discord_rpc;
+        let enabled = self.discord_enabled();
         let meta = if enabled {
             self.settings_path
                 .as_deref()
@@ -1274,7 +1279,7 @@ impl crate::Worker {
 
     /// Publishes the current playback state (or clears it when paused/stopped/guest) to Discord.
     pub(crate) fn discord_update(&mut self) {
-        if !self.state.read().prefs.discord_rpc {
+        if !self.discord_enabled() {
             self.discord.update(None);
             return;
         }
@@ -1428,7 +1433,7 @@ impl crate::Worker {
                 links.push((Service::Deezer, dz));
             }
         } else if (cover_url.is_none() || links.is_empty())
-            && !self.effective_offline()
+            && self.background_enrichment()
             && !cfg!(test)
             && !row.title.trim().is_empty()
             && !row.artist.trim().is_empty()

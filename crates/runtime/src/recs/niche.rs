@@ -429,7 +429,7 @@ impl Worker {
     /// Every tick: the next niche to top up when none is under way, its
     /// next request when it is time.
     pub(crate) fn niche_tick(&mut self) {
-        if self.effective_offline() {
+        if !self.background_recs() {
             return;
         }
         // Only while the mixes play new music at all, or a wave asks.
@@ -466,7 +466,7 @@ impl Worker {
     /// what a top-up of it kept lately, or that none can come (no service,
     /// a budget spent). The token; `None` without songs to look around.
     pub(crate) fn niche_want_wave(&mut self, run_id: u64, token: String, mut seeds: Vec<TrackId>) -> Option<String> {
-        if self.effective_offline() || seeds.is_empty() {
+        if !self.background_recs() || seeds.is_empty() {
             return None;
         }
         seeds.sort_unstable();
@@ -622,7 +622,7 @@ impl Worker {
     /// Sends the next request of the niche under way when everything
     /// allows it.
     fn niche_step(&mut self) {
-        if self.effective_offline() {
+        if !self.background_recs() {
             return;
         }
         let n = &self.recs.niche;

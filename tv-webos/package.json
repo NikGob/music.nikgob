@@ -1,0 +1,11 @@
+{
+  "name": "dev.nikgob.music.tv",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test",
+    "pack": "node scripts/pack-ipk.mjs",
+    "preview": "node scripts/preview.mjs"
+  },
+  "engines": { "node": ">=20" }
+}

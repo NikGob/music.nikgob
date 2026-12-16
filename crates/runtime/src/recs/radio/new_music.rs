@@ -434,11 +434,11 @@ impl Worker {
                 cached.extend(tracks);
                 continue;
             }
-            if self.pause_left(service).is_some() {
+            if self.effective_offline() || !self.state.read().prefs.allow_bg_recs() || self.pause_left(service).is_some() {
                 continue;
             }
             // The listener's YouTube Music first: held back, asked later.
-            if self.background_wait(service).is_some() {
+            if !self.background_ready() || self.background_wait(service).is_some() {
                 self.radio_defer(id, vec![(call, seed)]);
                 continue;
             }
@@ -457,6 +457,7 @@ impl Worker {
             return;
         }
         let listening = self.streaming.held.listening.clone();
+        let state = self.state.clone();
         self.streaming.spawn_internal(async move {
             let mut tracks = Vec::new();
             let mut artists = Vec::new();
@@ -464,6 +465,16 @@ impl Worker {
             let mut via = Vec::new();
             let mut held = Vec::new();
             for (svc, call, key, why, seed) in asks {
+                {
+                    let s = state.read();
+                    if !s.prefs.allow_bg_recs() || s.prefs.offline_mode || s.network_offline {
+                        break;
+                    }
+                    if s.player.status == v::Status::Buffering {
+                        held.push((call, seed));
+                        continue;
+                    }
+                }
                 // The listener's YouTube Music began meanwhile: later.
                 if svc.service() == Service::Youtube && listening.load(Ordering::Relaxed) {
                     held.push((call, seed));

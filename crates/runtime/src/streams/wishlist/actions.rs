@@ -38,6 +38,7 @@ impl Worker {
         let mut n = 0;
         for item in self.select(select) {
             if matches!(item.status, WishlistStatus::Waiting | WishlistStatus::NoTorrent | WishlistStatus::Failed) {
+                self.streaming.wish.requested.insert(item.id);
                 self.set_item(item.id, |i| {
                     i.status = WishlistStatus::New;
                     i.next_try_at = None;
@@ -67,6 +68,7 @@ impl Worker {
         for &id in ids {
             let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { continue };
             let w = &mut self.streaming.wish;
+            w.requested.remove(&id);
             w.cands.remove(&id);
             w.doubtful.remove(&id);
             w.probe.remove(&id);
@@ -165,7 +167,7 @@ impl Worker {
             let _ = self.wish_release_now(r);
         }
         for &t in tracks {
-            let _ = self.wish_track_now(t);
+            let _ = self.wish_track_now(t, true);
         }
         self.wish_restore(restore);
         self.refresh_stream_page();
@@ -175,7 +177,7 @@ impl Worker {
     /// one waits for «скачать» again, the others start.
     pub(crate) fn wish_restore(&mut self, ids: &[WishlistId]) {
         for &id in ids {
-            self.set_item(id, |i| {
+            let restored = self.set_item(id, |i| {
                 if i.status == WishlistStatus::Dismissed {
                     i.status = if i.origin == WishlistOrigin::Import {
                         WishlistStatus::Waiting
@@ -185,6 +187,9 @@ impl Worker {
                     i.next_try_at = None;
                 }
             });
+            if restored.is_some_and(|item| item.status == WishlistStatus::New) {
+                self.streaming.wish.requested.insert(id);
+            }
         }
         self.publish_wishlist();
         self.wish_tick();
@@ -203,6 +208,9 @@ impl Worker {
                 i.next_try_at = None;
             }
         });
+        if item.as_ref().is_some_and(|i| i.status == WishlistStatus::New && i.origin != WishlistOrigin::Upgrade) {
+            self.streaming.wish.requested.insert(id);
+        }
         // A better copy the user asks for now is searched now, not at the
         // pace of the ones that look by themselves.
         if let Some(item) = item
@@ -221,7 +229,7 @@ impl Worker {
 
     /// Everything not found (or only saved from YouTube) is searched for
     /// again, in every source that is on now.
-    pub(crate) fn wish_retry_all(&mut self) {
+    pub(crate) fn wish_retry_all(&mut self, manual: bool) {
         let now = Self::now();
         let mut n = 0;
         for status in [WishlistStatus::NoTorrent, WishlistStatus::Failed] {
@@ -237,6 +245,9 @@ impl Worker {
                 self.streaming.wish.retry_only.remove(&item.id);
                 self.streaming.wish.asked.remove(&item.id);
                 self.streaming.wish.tries.forget(item.id);
+                if manual {
+                    self.streaming.wish.requested.insert(item.id);
+                }
                 self.put_item(&item);
                 n += 1;
             }
@@ -250,6 +261,9 @@ impl Worker {
                 self.streaming.wish.tries.forget(item.id);
                 item.next_try_at = None;
                 item.updated_at = now;
+                if manual {
+                    self.streaming.wish.requested.insert(item.id);
+                }
                 self.put_item(&item);
                 n += 1;
             }

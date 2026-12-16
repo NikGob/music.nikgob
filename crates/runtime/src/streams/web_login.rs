@@ -142,7 +142,10 @@ impl WebLoginError {
 
 /// A web login of one service.
 pub(crate) enum WebState {
-    Running(Arc<AtomicBool>),
+    Running {
+        attempt: u64,
+        cancel: Arc<AtomicBool>,
+    },
     /// Why it gave no cookies, as data: its words are made when the account
     /// is shown.
     Failed(WebLoginError),
@@ -157,7 +160,7 @@ impl Worker {
     /// wins over what the service says (it knows nothing of the window).
     pub(crate) fn web_account(&self, service: Service, account: Account) -> Account {
         match self.streaming.web_state.get(&service) {
-            Some(WebState::Running(_)) => {
+            Some(WebState::Running { .. }) => {
                 Account::LoggingIn(Some(LoginPrompt::Window(window_hint_in(service, self.locale()).into())))
             }
             Some(WebState::Failed(e)) if !account.is_logged_in() => Account::Failed(e.text_for_in(service, self.locale())),
@@ -171,13 +174,17 @@ impl Worker {
         let Some(login) = self.streaming.web.get(&service).cloned() else {
             return false;
         };
-        if matches!(self.streaming.web_state.get(&service), Some(WebState::Running(_)))
+        if matches!(self.streaming.web_state.get(&service), Some(WebState::Running { .. }))
             || self.streaming.busy.contains(&service)
         {
             return true;
         }
+        self.streaming.web_login_seq = self.streaming.web_login_seq.wrapping_add(1).max(1);
+        let attempt = self.streaming.web_login_seq;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.streaming.web_state.insert(service, WebState::Running(cancel.clone()));
+        self.streaming
+            .web_state
+            .insert(service, WebState::Running { attempt, cancel: cancel.clone() });
         self.streaming.errors.remove(&service);
         log::info!("{service}: login in the app's window");
         let tx = self.streaming.internal.clone();
@@ -186,7 +193,7 @@ impl Worker {
             .name(format!("{service}-web-login"))
             .spawn(move || {
                 let r = login.sign_in(&cancel, loc);
-                let _ = tx.send(Internal::Stream(Msg::WebLoginDone(service, r)));
+                let _ = tx.send(Internal::Stream(Msg::WebLoginDone(service, attempt, r)));
             });
         if let Err(e) = spawned {
             self.streaming.web_state.insert(service, WebState::Failed(WebLoginError::Failed(e.to_string())));
@@ -195,12 +202,16 @@ impl Worker {
         true
     }
 
-    pub(crate) fn web_login_done(&mut self, service: Service, r: Result<String, WebLoginError>) {
-        // Cancelled from the app meanwhile: nothing to report.
-        if !matches!(self.streaming.web_state.remove(&service), Some(WebState::Running(_))) {
-            self.publish_accounts();
+    pub(crate) fn web_login_done(&mut self, service: Service, attempt: u64, r: Result<String, WebLoginError>) {
+        // Cancelled or superseded by a newer attempt meanwhile: ignore stale completion.
+        let active = matches!(
+            self.streaming.web_state.get(&service),
+            Some(WebState::Running { attempt: current, .. }) if *current == attempt
+        );
+        if !active {
             return;
         }
+        self.streaming.web_state.remove(&service);
         match r {
             Ok(cookies) => {
                 log::info!("{service}: the sign-in window gave the session cookies");
@@ -218,7 +229,7 @@ impl Worker {
     /// Stops a running web login; true if one ran.
     pub(crate) fn cancel_web_login(&mut self, service: Service) -> bool {
         match self.streaming.web_state.remove(&service) {
-            Some(WebState::Running(cancel)) => {
+            Some(WebState::Running { cancel, .. }) => {
                 cancel.store(true, Ordering::SeqCst);
                 true
             }

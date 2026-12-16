@@ -1,0 +1,58 @@
+:root { color-scheme:dark; font: 15px "Segoe UI", Arial, sans-serif; color:#f7faff; background:#070b1f; --mint:#84ffe1; }
+* { box-sizing:border-box }
+body { margin:0; overflow:hidden; user-select:none }
+canvas { display:block; width:100vw; height:100dvh; outline:none; touch-action:none }
+header, footer, .brand, .tips, .tips span, nav, .tools, .right, button, .top, .buttons, #profiles, .check {
+  display:flex; align-items:center; gap:9px
+}
+[hidden] {display:none!important}
+header,footer { position:fixed; left:0; right:0; justify-content:space-between; padding:22px 2.4vw; pointer-events:none }
+header { top:0; background:linear-gradient(#05071a9c,transparent) }
+footer { bottom:0; background:linear-gradient(transparent,#03092289) }
+.brand { font-size:22px; font-weight:690; letter-spacing:-.7px; gap:0 }
+.brand span {font-weight:420;color:#dddef6}
+.brand img { margin-right:12px }
+nav,.tools,button {border-radius:40px; background:#101630a6; box-shadow:inset 0 0 0 1px #e8f4ff20; backdrop-filter:blur(16px); pointer-events:auto}
+nav,.tools { padding:5px; gap:2px }
+nav { position:absolute; left:50%; transform:translateX(-50%) }
+button,input,select { color:inherit; font:inherit; border:0 }
+button { font-weight:550; padding:0 17px; height:43px; justify-content:center; cursor:pointer; transition:background .16s }
+nav button,.tools button { background:transparent; box-shadow:none; backdrop-filter:none }
+.tools button, .top button { padding:0; width:46px }
+.selected { color:var(--mint); background:#83ffe51a }
+button:hover { background:#ffffff22 }
+button.accent { background:var(--mint); color:#0a2330; font-weight:650 }
+button.accent:hover { background:#cbfff4 }
+button svg, .tips svg { width:20px; height:20px; flex:none }
+.tips { gap:22px; color:#d5dcf2; font-size:14px; text-shadow:0 2px 6px #000 }
+kbd { font:inherit; font-size:12px; padding:4px 8px; border:1px solid #ffffff50; border-radius:6px }
+output { position:fixed; top:14%; left:50%; transform:translateX(-50%); border-radius:20px; background:#142138f5; padding:15px 26px; pointer-events:none }
+dialog { background:linear-gradient(128deg,#192c41fa,#14162afa); width:min(92vw,460px); border:1px solid #cceeff35; border-radius:30px; padding:26px }
+dialog::backdrop { background:#01041991; backdrop-filter:blur(10px) }
+form {display:grid; gap:16px}
+h1 { margin:0 auto 0 0; font-size:24px }
+label { display:grid; gap:8px; color:#d3d9ee }
+input:not([type=checkbox]),select {background:#080e23a8; border:1px solid #ffffff24; border-radius:12px; padding:13px; width:100%}
+input[type=checkbox] {width:18px;height:18px;accent-color:var(--mint)}
+#result { color:var(--mint); min-height:20px }
+.buttons button { flex:1; padding:0 8px }
+@media(max-width:1010px) {
+  .brand {font-size:0}
+  .right #lang,nav button span,.tips { display:none }
+  footer { justify-content:flex-end }
+  nav button {padding:0 12px}
+}
+@media(max-width:630px) {
+  header,footer { padding:10px }
+  nav { top:66px }
+  .brand {font-size:18px}
+  .tools { margin:auto }
+  #message {top:26%;width:90%}
+}
+@media(max-height:600px) {
+  header,footer {padding:5px 12px}
+  nav, .tools {padding:2px}
+  button {height:35px;font-size:13px}
+  .tips { display:none }
+  footer {justify-content:flex-end}
+}

@@ -141,3 +141,84 @@ fn cancel_closes_the_window_and_keeps_its_session() {
     assert_eq!(w.forgot.load(Ordering::SeqCst), 0);
     assert!(matches!(yt(&r.rt.state()), Account::LoggedOut), "no failure after a cancel");
 }
+
+#[test]
+fn rapid_cancel_and_restart_ignores_stale_attempt_completion() {
+    struct TwoAttempts {
+        calls: AtomicUsize,
+        release_first: Arc<AtomicBool>,
+        release_second: Arc<AtomicBool>,
+        second_started: Arc<AtomicBool>,
+    }
+
+    impl WebLogin for TwoAttempts {
+        fn sign_in(&self, _cancel: &AtomicBool, _loc: nikgob_core::i18n::Locale) -> Result<String, WebLoginError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            if n == 0 {
+                // Deliberately ignore `cancel` until the second attempt has started,
+                // simulating a WebView onDestroy callback arriving after re-login began.
+                while !self.release_first.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline {
+                        return Err(WebLoginError::TimedOut);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(WebLoginError::Closed)
+            } else {
+                self.second_started.store(true, Ordering::SeqCst);
+                while !self.release_second.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline {
+                        return Err(WebLoginError::TimedOut);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tv2\n".into())
+            }
+        }
+        fn forget(&self) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = dir.path().join("settings.toml");
+    nikgob_core::settings::Settings::default().save(&settings).unwrap();
+    let streams: Vec<Arc<dyn StreamService>> = vec![Arc::new(FakeService::youtube().logged_out())];
+    let rt = Runtime::start(
+        RuntimeConfig {
+            library: Library::open_in_memory().unwrap(),
+            library_dir: dir.path().join("Music"),
+            prefs: Prefs::default(),
+            prefs_path: None,
+            settings_path: Some(settings),
+            import: None,
+            streams,
+        },
+        Box::new(NullPlayback),
+        Arc::new(|| {}),
+    );
+    let release_first = Arc::new(AtomicBool::new(false));
+    let release_second = Arc::new(AtomicBool::new(false));
+    let second_started = Arc::new(AtomicBool::new(false));
+    rt.set_web_login(
+        Service::Youtube,
+        Arc::new(TwoAttempts {
+            calls: AtomicUsize::new(0),
+            release_first: Arc::clone(&release_first),
+            release_second: Arc::clone(&release_second),
+            second_started: Arc::clone(&second_started),
+        }),
+    );
+
+    login(&rt);
+    wait("first attempt logging in", || matches!(yt(&rt.state()), Account::LoggingIn(_)));
+    rt.send(Command::StreamLogout(Service::Youtube));
+    login(&rt);
+    wait("second attempt started", || second_started.load(Ordering::SeqCst));
+    // First attempt finishes late with Closed — must NOT cancel or fail the second attempt.
+    release_first.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(yt(&rt.state()), Account::LoggingIn(_)), "second attempt must stay active: {:?}", yt(&rt.state()));
+    // Second attempt succeeds.
+    release_second.store(true, Ordering::SeqCst);
+    wait("second attempt logged in", || yt(&rt.state()).is_logged_in());
+}

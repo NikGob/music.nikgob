@@ -3,10 +3,13 @@
 //! verified by `cargo test` on the desktop.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use nikgob_mobile::SafeInsets;
 use nikgob_mobile::bridge::{MediaNotice, SystemEvent};
+use nikgob_mobile::host::WebLoginError;
 
 pub const ACTION_PLAY: i32 = 1;
 pub const ACTION_PAUSE: i32 = 2;
@@ -26,6 +29,109 @@ pub const LOGIN_OK: i32 = 0;
 pub const LOGIN_CLOSED: i32 = 1;
 pub const LOGIN_REFUSED: i32 = 2;
 pub const LOGIN_ERROR: i32 = 3;
+
+/// One completion slot per WebView service, tagged by a monotonic attempt ID so
+/// a late cancel/close callback from a superseded attempt never disturbs a new one.
+pub struct LoginWait {
+    state: Mutex<LoginWaitState>,
+    cv: Condvar,
+}
+
+struct LoginWaitState {
+    active_attempt: i64,
+    result: Option<(i64, Result<String, WebLoginError>)>,
+}
+
+impl LoginWait {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(LoginWaitState {
+                active_attempt: 0,
+                result: None,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Starts a new sign-in attempt if `cancel` is not already set, superseding
+    /// any earlier attempt and waking any lingering waiter. Returns `None` if
+    /// already cancelled so a late worker thread cannot evict a newer attempt.
+    pub fn begin(&self, cancel: &AtomicBool) -> Option<i64> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        st.active_attempt = if st.active_attempt == i64::MAX {
+            1
+        } else {
+            st.active_attempt + 1
+        };
+        st.result = None;
+        let id = st.active_attempt;
+        self.cv.notify_all();
+        Some(id)
+    }
+
+    /// Records a completion callback from the WebView if and only if `attempt_id`
+    /// matches the currently active attempt. Returns `true` when accepted.
+    pub fn finish(&self, attempt_id: i64, status: i32, cookies: Option<String>) -> bool {
+        let outcome = match status {
+            LOGIN_OK => cookies.ok_or(WebLoginError::NoCookies),
+            LOGIN_CLOSED => Err(WebLoginError::Closed),
+            LOGIN_REFUSED => Err(WebLoginError::Refused),
+            _ => Err(WebLoginError::NoWebView),
+        };
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if attempt_id <= 0 || st.active_attempt != attempt_id {
+            return false;
+        }
+        st.result = Some((attempt_id, outcome));
+        self.cv.notify_all();
+        true
+    }
+
+    /// Blocks until `attempt_id` completes, is superseded, is cancelled via `cancel`,
+    /// or `timeout` expires. Releases the internal lock before calling `on_close`.
+    pub fn wait(
+        &self,
+        attempt_id: i64,
+        cancel: &AtomicBool,
+        timeout: Duration,
+        on_close: impl FnOnce(i64),
+    ) -> Result<String, WebLoginError> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if st.active_attempt != attempt_id {
+                return Err(WebLoginError::Cancelled);
+            }
+            if st.result.as_ref().is_some_and(|(id, _)| *id == attempt_id) {
+                let (_, res) = st.result.take().expect("just checked");
+                return res;
+            }
+            if cancel.load(Ordering::Acquire) {
+                drop(st);
+                on_close(attempt_id);
+                return Err(WebLoginError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(st);
+                on_close(attempt_id);
+                return Err(WebLoginError::TimedOut);
+            }
+            let step = (deadline - now).min(Duration::from_millis(100));
+            let (next, _) = self.cv.wait_timeout(st, step).unwrap_or_else(PoisonError::into_inner);
+            st = next;
+        }
+    }
+}
+
+impl Default for LoginWait {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Number of completed frames before dismissing the native Android launch overlay
 /// so `eglSwapBuffers` has presented `#FF141218` onto the `SurfaceView`.
@@ -231,5 +337,69 @@ mod tests {
         assert!(netscape.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\t123/xyz\n"));
         assert!(netscape.contains(".youtube.com\tTRUE\t/\tTRUE\t0\tLOGIN_INFO\tAFmmF2sw\n"));
         assert_eq!(netscape.matches("\tSAPISID\t").count(), 1, "deduplicated");
+    }
+
+    #[test]
+    fn login_wait_ignores_stale_attempts_and_wakes_superseded_waiter() {
+        let slot = std::sync::Arc::new(LoginWait::new());
+        let cancel_first = AtomicBool::new(false);
+        let first = slot.begin(&cancel_first).expect("first attempt starts");
+        assert_eq!(first, 1);
+
+        // First attempt waiter runs on a background thread.
+        let slot_bg = std::sync::Arc::clone(&slot);
+        let h1 = std::thread::spawn(move || {
+            slot_bg.wait(first, &cancel_first, Duration::from_secs(5), |_| {})
+        });
+
+        // Rapid restart begins attempt 2 while attempt 1 is still waiting.
+        let cancel_second = AtomicBool::new(false);
+        let second = slot.begin(&cancel_second).expect("second attempt starts");
+        assert_eq!(second, 2);
+        assert_eq!(h1.join().unwrap(), Err(WebLoginError::Cancelled));
+
+        // Stale close/error callback from attempt 1 must be ignored.
+        assert!(!slot.finish(first, LOGIN_CLOSED, None));
+        assert!(!slot.finish(0, LOGIN_ERROR, None));
+
+        // Attempt 2 completes cleanly with its own token.
+        assert!(slot.finish(second, LOGIN_OK, Some("oauth_token=fresh".into())));
+        let got = slot.wait(second, &cancel_second, Duration::from_secs(5), |_| {});
+        assert_eq!(got, Ok("oauth_token=fresh".into()));
+    }
+
+    #[test]
+    fn login_wait_rejects_already_cancelled_late_begin_without_evicting_newer() {
+        let slot = LoginWait::new();
+        let cancel_new = AtomicBool::new(false);
+        let newer = slot.begin(&cancel_new).expect("new attempt starts");
+        assert_eq!(newer, 1);
+
+        // A delayed cancelled attempt arriving after `newer` started must not
+        // allocate a higher attempt ID or evict `newer`.
+        let cancel_old = AtomicBool::new(true);
+        assert_eq!(slot.begin(&cancel_old), None);
+
+        assert!(slot.finish(newer, LOGIN_OK, Some("oauth_token=still_active".into())));
+        assert_eq!(
+            slot.wait(newer, &cancel_new, Duration::from_secs(5), |_| {}),
+            Ok("oauth_token=still_active".into())
+        );
+    }
+
+    #[test]
+    fn login_wait_calls_close_with_attempt_id_without_deadlock() {
+        let slot = LoginWait::new();
+        let cancel = AtomicBool::new(false);
+        let attempt = slot.begin(&cancel).expect("attempt starts");
+        cancel.store(true, Ordering::Release);
+        let mut closed_id = 0;
+        let res = slot.wait(attempt, &cancel, Duration::from_secs(5), |id| {
+            closed_id = id;
+            // Re-entering `finish` from inside `on_close` must not deadlock.
+            let _ = slot.finish(id, LOGIN_CLOSED, None);
+        });
+        assert_eq!(closed_id, attempt);
+        assert_eq!(res, Err(WebLoginError::Cancelled));
     }
 }

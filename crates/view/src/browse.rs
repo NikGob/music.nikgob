@@ -462,6 +462,12 @@ pub struct ViewState {
     pub target: Option<RemoteTarget>,
     /// This device's own zone while the target is remote.
     pub parked: Option<ParkedView>,
+    /// GitHub Releases update state ([`UpdateView`]).
+    pub update: UpdateView,
+    /// One-shot request for the host shell to install a downloaded update or open the release page.
+    pub install_update: Option<InstallUpdateRequest>,
+    /// Cloud backup state for lossless FLAC masters ([`CloudBackupView`]).
+    pub cloud_backup: CloudBackupView,
 }
 
 impl ViewState {

@@ -1,0 +1,138 @@
+* { box-sizing:border-box }
+:root { --ink:#101017; --accent:#c6b6ff; --soft:#b8b7c9; --panel:#22222f; --tint:#302954 }
+body { margin:0; background:#09090e; color:#faf9ff; font:30px/1.26 "Segoe UI",Arial,sans-serif; overflow:hidden }
+#tv { position:absolute; width:1920px; height:1080px; top:50%; left:50%; margin:-540px -960px; padding:42px 94px 38px; background:var(--ink); overflow:hidden; transition:opacity .5s }
+#tv.dim { opacity:.16 }
+#tv.setup { background:radial-gradient(ellipse 52% 82% at 20% 44%,#413270,#1c192f 61%,#101017) }
+#tv.now { background:radial-gradient(ellipse 76% 105% at 17% 45%,var(--tint),#101017) }
+button,input { font:inherit; font-size:29px; font-weight:550; color:inherit; border:0; outline:0; border-radius:42px; background:var(--panel); height:76px; padding:0 31px; min-width:0 }
+button { display:inline-flex; align-items:center; justify-content:center; cursor:pointer; white-space:nowrap; transition:transform .13s ease-out }
+button:hover { background:#363646 }
+button:focus,input:focus { box-shadow:0 0 0 4px var(--ink),0 0 0 9px #fff; z-index:1; position:relative }
+button:focus { transform:scale(1.025); background:#46405d }
+button.selected { color:#dfd5ff; background:#41365f }
+button.primary { background:var(--accent); color:#201538; font-weight:650 }
+button.primary:focus,button.primary:hover { background:#ded4ff }
+button.circle { width:76px; padding:0; flex-shrink:0 }
+svg { width:34px; height:34px; stroke:currentColor; stroke-width:1.9; stroke-linejoin:round; stroke-linecap:round; fill:none; flex:none }
+button:not(.circle):not(.row):not(.card) svg,.guest svg,.kicker svg,footer svg { margin-right:14px }
+.actions button[data-do=connect] svg { margin:0 0 0 16px }
+h1,h2,p { margin:0 }
+h1 { font-size:68px; letter-spacing:-2px; line-height:1.12 }
+h2 { font-size:44px; letter-spacing:-1px }
+p,small { color:var(--soft) }
+strong,small,h1,h2,p,.query { overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+header,footer,.brand,.guest,nav,.slots,.actions,.modes,.section,.tabs,.timeline,.transport,.kicker,.pager { display:flex; align-items:center }
+header { height:82px }
+.brand { font-size:40px; font-weight:700; letter-spacing:-1.6px }
+.brand span { color:var(--accent) }
+.brand img { width:72px; margin-right:14px }
+.guest { margin-left:auto; color:#c8efda; font-size:26px }
+header>.circle, .language { margin-left:38px }
+.language { height:66px; font-size:26px }
+nav { margin-left:95px }
+nav button,.tabs button { background:transparent; color:var(--soft); margin:0 6px; padding:0 24px; height:66px }
+main { height:850px; padding-top:42px }
+footer { position:absolute; bottom:40px; right:94px; left:94px; height:50px; color:var(--soft); font-size:25px }
+footer b { flex:1 }
+footer span { display:flex; align-items:center; color:#e7e5f1; margin-right:42px }
+.setup footer span { margin-right:0; font-weight:bold }
+footer i { width:20px; height:20px; margin-right:14px; border-radius:50% }
+.c0 { background:#fc667a }.c1 { background:#6ce4ac }.c2 { background:#ffd26e }.c3 { background:#85aaff }
+#connection { color:#ffcb86 }
+#toast { position:absolute; z-index:5; bottom:120px; left:50%; transform:translateX(-50%); padding:22px 40px; border-radius:22px; background:#fff0d6; color:#281c13; width:max-content; max-width:1420px; text-align:center }
+.center { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center }
+.center h2 { margin-bottom:44px }
+.setup main { display:flex; align-items:center; justify-content:space-between; padding:26px 52px 0 0 }
+.poster { width:795px; text-align:center }
+.poster p { white-space:normal; width:620px; margin:34px auto 0; font-size:30px; color:#d5cee9; line-height:1.42 }
+.art { width:720px; height:630px; margin:auto; position:relative }
+.record { position:absolute; width:558px; height:558px; left:81px; top:36px; border-radius:50%; border:4px solid #87809f;
+  background:repeating-radial-gradient(circle,transparent 0 6px,#b6adff25 7px,transparent 9px),
+  conic-gradient(from 25deg,#151324,#444056 11%,#141323 23%,#090913 36%,#211e35 48%,#100f1f 53%,#48435c 65%,#12111f 77%,#0a0913 90%,#151324);
+  box-shadow:inset 0 0 0 11px #12111b,0 16px 0 #090810 }
+.record:before,.record:after { content:""; position:absolute; inset:0; top:12%; left:12%; width:76%; height:76%; border-radius:50%; border:3px solid #0a0915 }
+.record:after { top:19%; left:19%; width:62%; height:62% }
+.label { position:absolute; left:25%; top:25%; width:50%; height:50%; border-radius:50%; display:grid; place-items:center; background:linear-gradient(145deg,#fbd0c1,#ba9bff 65%,#8075f6); border:9px solid #090812 }
+.label img { width:77%; transform:rotate(-12deg) }
+.orbit { position:absolute; width:764px; height:256px; left:-22px; top:185px; border-radius:50%; transform:rotate(-28deg); border:3px solid #d5bdff94 }
+.art i { position:absolute; color:#ffdc94; font:112px/1 Arial; top:22px; right:32px }
+.art i+i { color:#e2caff; font-size:78px; left:24px; top:455px; right:auto }
+.art i+i+i { font-size:46px; top:126px; left:57px }
+.form { width:824px }
+.form p { margin:16px 0 34px; font-size:28px }
+.slots button,.modes button { flex:auto; padding:0 16px; height:70px; font-size:27px }
+.slots button+button,.modes button+button,.actions button+button { margin-left:20px }
+label { display:block; font-size:26px; color:#d9d7e5; margin-top:26px }
+label span { position:relative; display:block; margin-top:12px }
+label svg { position:absolute; top:26px; left:26px; z-index:2; color:var(--accent) }
+input { width:100%; height:86px; border:2px solid #575569; border-radius:20px; padding-left:86px; color:white; font-size:34px; background:#1b1b27 }
+input::placeholder { color:#9391a8 }
+input:not([readonly]) { border-color:var(--accent); background:#37304d }
+.modes { margin-top:36px }
+.actions { margin-top:34px }
+.actions .primary { flex:1; height:88px }
+.hero { height:358px; border-radius:44px; padding:52px 64px; position:relative; overflow:hidden; background:linear-gradient(115deg,#342758,#5b468b 60%,#bb90b9) }
+.hero .art { position:absolute; right:90px; top:-125px; transform:rotate(12deg) }
+.hero h1 { margin:18px 0 32px; font-size:76px }
+.hero button { margin-right:22px }
+.kicker { text-transform:uppercase; font-weight:600; letter-spacing:4px; font-size:23px; color:#eee7ff }
+.section { margin:28px 0; height:76px }
+.section h2 { margin-right:auto }
+.section button:last-child { margin-left:24px }
+.cards { display:grid; grid-template-columns:repeat(5,1fr); grid-gap:30px }
+.card { display:block; padding:0; background:none; text-align:left; height:auto; border-radius:24px }
+.card strong,.card small { display:block; padding:0 6px; margin-top:10px }
+.card small { margin-top:4px; font-size:24px }
+.cover { display:grid; place-items:center; position:relative; overflow:hidden; width:100%; height:100%; background:linear-gradient(130deg,#d59be4,#584397); border-radius:32px }
+.cover svg { width:35%; height:35%; opacity:.75 }
+.cover img { position:absolute; width:100%; height:100%; object-fit:cover; top:0; left:0 }
+.tone1 { background:linear-gradient(130deg,#e99685,#9c406d) }.tone2 { background:linear-gradient(130deg,#73b9da,#453e9e) }
+.tone3 { background:linear-gradient(130deg,#70cbb6,#256375) }.tone4 { background:linear-gradient(130deg,#f5c376,#af583e) }
+.card .cover { height:230px; border-radius:24px }
+.library .section { margin:0 0 38px }
+.library .section h2 { max-width:1200px; min-width:0 }
+.tabs { flex:none }
+.results { display:grid; grid-template-columns:510px 1fr; grid-gap:76px }
+.preview,.list { min-width:0 }
+.big { height:486px; width:486px }
+.preview h2 { margin:22px 0 8px; font-size:38px }
+.preview button { margin-top:24px }
+.row { display:flex; width:100%; text-align:left; justify-content:flex-start; border-radius:20px; padding:0 25px; height:84px; background:#1d1d28; margin-bottom:16px; font-size:29px }
+.num { width:76px; color:var(--accent); flex-shrink:0 }
+.row strong { flex:1; margin-right:15px; font-weight:600 }
+.row small { width:31%; margin-right:20px; font-size:26px }
+.row.active { color:var(--accent) }
+.pager { justify-content:center; color:var(--soft); margin-top:24px; font-size:26px; height:70px }
+.pager span { margin:0 28px }
+.pager .circle { width:65px; height:65px }
+.keyboard { width:1210px; margin:auto; text-align:center }
+.keyboard h1 { font-size:54px }
+.query { font-size:40px; border-bottom:3px solid var(--accent); padding:18px; margin:6px 0 22px }
+.hint { color:#aaa7bb }
+.keyboard .tabs { justify-content:center; margin-bottom:26px }
+.letters { display:grid; grid-template-columns:repeat(11,1fr); grid-gap:18px }
+.key { border-radius:21px; font-size:32px }
+.keyboard .actions { margin-top:28px }
+.stage { display:flex; align-items:center; height:560px; margin:0 46px }
+.sleeve { width:548px; height:548px; flex:none }
+.sleeve .art { transform:scale(.75); margin:-50px 0 0 -86px }
+.info { margin-left:112px; min-width:0; flex:1 }
+.info h1 { margin:24px 0 10px; font-size:66px }
+.info p { font-size:38px }
+#lyrics { font-size:34px; line-height:1.38; color:#c9c6d6; margin-top:54px; height:254px }
+#lyrics strong,#lyrics div { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:1; overflow:hidden; white-space:normal }
+#lyrics strong { font-size:45px; -webkit-line-clamp:2; color:white; margin:12px 0 }
+#lyrics div:only-child,#lyrics div:first-child:nth-last-child(2) { -webkit-line-clamp:3 }
+.timeline { margin:50px 46px 32px; font-size:28px; font-variant-numeric:tabular-nums }
+.bar { height:10px; border-radius:6px; background:#ffffff40; flex:1; overflow:hidden; margin:0 30px }
+.bar div { height:100%; background:var(--accent); transform-origin:left }
+.transport { justify-content:center }
+.transport button { margin:0 14px; height:82px }
+.transport .primary { width:106px; height:106px }
+.transport button:first-child { margin-right:100px }
+.transport button:last-child { margin-left:100px }
+aside { position:absolute; right:0; top:0; width:965px; height:100%; padding:56px; z-index:4; background:#171721; box-shadow:-1920px 0 0 1920px #070710b8 }
+aside .section { margin-bottom:60px }
+aside .row { height:100px }
+@media (prefers-reduced-motion:reduce) { button,#tv { transition:none } }

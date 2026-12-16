@@ -38,6 +38,8 @@ pub fn show(
     let mut result = BarOutput { open_now_playing: false, toggle_pane: None };
     let label = glass::label(&theme);
     let quiet = glass::label_variant(&theme);
+    // Icons that are on: the accent that keeps 3:1 on the glass at its worst.
+    let on_accent = glass::accent(&theme);
     let track = label.gamma_multiply(if theme.dark { 0.22 } else { 0.16 });
     chrome.set_volume_button(None);
     if !chrome.np_covering {
@@ -119,7 +121,7 @@ pub fn show(
             }
         } else if buttons.shuffle {
             let tip = if p.shuffle { tr.shuffle_on_tip } else { tr.shuffle_queue_tip };
-            if btn(ui, "bar-shuffle", Icon::Shuffle, if p.shuffle { s.primary } else { quiet }, 20.0, false, tip).clicked() {
+            if btn(ui, "bar-shuffle", Icon::Shuffle, if p.shuffle { on_accent } else { quiet }, 20.0, false, tip).clicked() {
                 out.push(Command::ToggleShuffle);
             }
         }
@@ -151,7 +153,7 @@ pub fn show(
         }
         if buttons.repeat {
             let on = p.repeat != Repeat::Off;
-            if btn(ui, "bar-repeat", repeat_icon(p.repeat), if on { s.primary } else { quiet }, 20.0, false, repeat_tip(p.repeat)).clicked() {
+            if btn(ui, "bar-repeat", repeat_icon(p.repeat), if on { on_accent } else { quiet }, 20.0, false, repeat_tip(p.repeat)).clicked() {
                 out.push(Command::CycleRepeat);
             }
         }
@@ -163,7 +165,8 @@ pub fn show(
         let mut show_lyrics = wide && PaneTab::Lyrics.on(&state.prefs) && buttons.lyrics;
         let mut show_volume = wide;
         let vol_w = 84.0;
-        let output_look = super::output::Look { circle: 36.0, pill: 26.0, content: label, accent: (s.primary, s.on_primary), collapsed: true };
+        let output_accent = glass::surface::palette(&theme).map_or((s.primary, s.on_primary), |p| (p.accent_fill, p.on_accent_fill));
+        let output_look = super::output::Look { circle: 36.0, pill: 26.0, content: label, accent: output_accent, collapsed: true };
         // Keep the overflow menu reachable even as animated slots shrink.
         let room = inner.right() - ui.cursor().left();
         let output_on = super::output::available(state) && state.target.is_some() && room >= 78.0;
@@ -282,14 +285,14 @@ pub fn show(
         if show_like {
             let liked = current.is_some_and(|t| t.liked);
             let tip = format!("{} (Ctrl+L)", super::pages::like_label(liked));
-            if btn(ui, "bar-like", Icon::Favorite, if liked { s.primary } else { quiet }, 20.0, liked, &tip).clicked()
+            if btn(ui, "bar-like", Icon::Favorite, if liked { on_accent } else { quiet }, 20.0, liked, &tip).clicked()
                 && let Some(t) = current
             {
                 out.push(Command::Like(LikeTarget::Track(t.id), !liked));
             }
         }
         if show_lyrics
-            && btn(ui, "bar-lyrics", Icon::Lyrics, if pane == Some(PaneTab::Lyrics) { s.primary } else { quiet }, 20.0, false, nikgob_core::i18n::lyrics().title).clicked()
+            && btn(ui, "bar-lyrics", Icon::Lyrics, if pane == Some(PaneTab::Lyrics) { on_accent } else { quiet }, 20.0, false, nikgob_core::i18n::lyrics().title).clicked()
         {
             result.toggle_pane = Some(PaneTab::Lyrics);
         }

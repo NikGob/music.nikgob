@@ -74,6 +74,10 @@ pub enum AuthError {
     /// The callback port is taken by another program.
     #[error("Port {0} is in use by another app. Close it and try again.")]
     PortBusy(u16),
+    #[error("Cannot open a browser")]
+    BrowserUnavailable,
+    #[error("Rate limited")]
+    RateLimited(Option<Duration>),
     #[error("Sign-in cancelled")]
     Cancelled,
     #[error("Sign-in timed out, try again")]
@@ -95,6 +99,8 @@ impl AuthError {
 
         match self {
             Self::PortBusy(port) => spotify_auth::fmt_port_busy_in(loc, *port),
+            Self::BrowserUnavailable => nikgob_core::i18n::mobile_in(loc).spotify_no_browser.to_owned(),
+            Self::RateLimited(_) => nikgob_core::i18n::ErrorStrings::stream_rate_limited_in(loc, None),
             Self::Cancelled => spotify_auth_in(loc).cancelled.to_owned(),
             Self::TimedOut => spotify_auth_in(loc).timed_out.to_owned(),
             Self::Rejected { status, detail } => {
@@ -390,6 +396,14 @@ async fn token_request(
         .await
         .map_err(|e| AuthError::Unreachable(e.without_url().to_string()))?;
     let status = response.status();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let delay = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
+            .map(|seconds| Duration::from_secs(u64::from(seconds)));
+        return Err(AuthError::RateLimited(delay));
+    }
     let text = response.text().await.unwrap_or_default();
     decode_token_response(status.as_u16(), &text)
 }
@@ -397,6 +411,9 @@ async fn token_request(
 /// Token endpoint errors may contain usable grants in their description:
 /// only known classifications are reported, never the response text.
 pub(crate) fn decode_token_response(status: u16, text: &str) -> Result<TokenResponse, AuthError> {
+    if status == 429 {
+        return Err(AuthError::RateLimited(None));
+    }
     if (400..500).contains(&status) {
         let value = serde_json::from_str::<serde_json::Value>(text).ok();
         let detail = match value.as_ref().and_then(|v| v["error"].as_str()) {
@@ -474,12 +491,18 @@ main{{max-width:28rem;padding:2rem;text-align:center}}</style>\
 
 /// How the service opens a sign-in page (the system browser; tests put a
 /// stub in, see [`open_browser`]).
-pub type Opener = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+pub type Opener = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Opens `url` in the system browser. Failing is not fatal: the UI shows the
-/// link too. A test must never get here (it would open the user's real
+/// Android supplies its own launcher through the host.
+#[cfg(target_os = "android")]
+pub fn open_browser(_url: &str) -> bool {
+    false
+}
+
+/// A test must never get here (it would open the user's real
 /// browser on a real sign-in page): it panics, unless the live tests run.
-pub fn open_browser(url: &str) {
+#[cfg(not(target_os = "android"))]
+pub fn open_browser(url: &str) -> bool {
     #[cfg(test)]
     assert!(live_tests(), "a test tried to open the system browser at {url}");
     #[cfg(windows)]
@@ -500,8 +523,12 @@ pub fn open_browser(url: &str) {
         }
         #[cfg(not(unix))]
         Ok(_) => {}
-        Err(e) => log::warn!("spotify: cannot open the browser: {e}"),
+        Err(e) => {
+            log::warn!("spotify: cannot open the browser: {e}");
+            return false;
+        }
     }
+    true
 }
 
 #[cfg(test)]

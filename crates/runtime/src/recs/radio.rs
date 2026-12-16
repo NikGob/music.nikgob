@@ -65,6 +65,8 @@
 //!   that no longer fit and picks again.
 
 mod new_music;
+mod autoplay;
+mod feedback;
 mod save;
 mod slots;
 
@@ -89,6 +91,7 @@ use slots::{entries_at, into_slots, list_seed, misfit_slot, places_of, queue_ord
 pub(crate) use save::RadioSave;
 pub(super) use save::ActiveMixNaming;
 
+use autoplay::SuspendedAutoplay;
 /// The queue extends itself when this many tracks or fewer are left…
 const EXTEND_AT: usize = 2;
 /// …up to this many ahead (all of them for a radio's first picks).
@@ -225,16 +228,6 @@ impl Mark {
 /// ([`nikgob_recs::session::judge`]), not reaching the end.
 fn outcome_of(complete: bool, position_ms: u32, duration_ms: Option<u32>, scrub: Option<nikgob_recs::session::Scrub>) -> Outcome {
     if complete && scrub.is_none_or(|s| s.blind) { Outcome::Complete } else { Outcome::Skip { position_ms, duration_ms, scrub } }
-}
-
-/// Autoplay state suspended while repeat (`All` or `One`) is active, keyed by
-/// the queue generation it belonged to so turning repeat back off at the end of
-/// the same queue restores the removed picks without re-querying the picker.
-struct SuspendedAutoplay {
-    queue_gen: u64,
-    run: Option<RadioRun>,
-    radio_tracks: Vec<(TrackId, Option<nikgob_core::i18n::PerLocale<String>>)>,
-    world_tracks: Vec<TrackId>,
 }
 
 #[derive(Default)]
@@ -449,15 +442,6 @@ impl Worker {
     }
 
     /// «Автовоспроизведение» added the queue entry `entry` to the queue
-    /// playing: the next albums of the world it continues, or its radio's
-    /// picks.
-    pub(crate) fn autoplay_owns(&self, entry: u64) -> bool {
-        let generation = self.queue.generation();
-        (self.autoplay_gen == Some(generation) && self.autoplay_entries.contains(&entry))
-            || self.recs.radio.run.as_ref().is_some_and(|r| r.autoplay && r.queue_gen == Some(generation) && r.added.contains(&entry))
-    }
-
-    /// Marks a queue entry as already visited/played so tail repicks never
     /// delete it when the user steps back and forward through history.
     pub(crate) fn radio_mark_visited(&mut self, entry: u64) {
         if self.radio_alive()
@@ -476,23 +460,6 @@ impl Worker {
             .as_ref()
             .is_some_and(|r| r.queue_gen.is_none_or(|g| g == generation) && (r.extending || r.want || r.redo.is_some()))
     }
-
-    /// The world's next album that autoplay added, as `session.json` keeps it.
-    pub(crate) fn autoplay_save(&self) -> Vec<(usize, TrackId)> {
-        if self.autoplay_gen != Some(self.queue.generation()) {
-            return Vec::new();
-        }
-        places_of(&queue_order(&self.queue), &self.autoplay_entries)
-    }
-
-    /// The world's next album that autoplay added, of the restored queue.
-    pub(crate) fn autoplay_restore(&mut self, places: &[(usize, TrackId)]) {
-        self.autoplay_entries = entries_at(&queue_order(&self.queue), places);
-        self.autoplay_gen = Some(self.queue.generation());
-        self.recs.radio.suspended_autoplay = None;
-    }
-
-    /// Where the queue entry `entry` plays and what plays it, when the
     /// playing radio (or autoplay) added it.
     pub(crate) fn radio_context(&mut self, entry: u64) -> Option<(EventContext, String)> {
         if !self.radio_alive() {
@@ -795,312 +762,6 @@ impl Worker {
         self.radio_extend();
     }
 
-    /// «Автовоспроизведение»: the last track of a queue that is no radio
-    /// plays (repeat off), so a radio of it continues the queue.
-    fn autoplay_start(&mut self) {
-        if !self.state.read().prefs.autoplay || self.queue.repeat != v::Repeat::Off || !self.queue.upcoming().is_empty() {
-            return;
-        }
-        self.recs.radio.suspended_autoplay = None;
-        let Some(e) = self.playing else { return };
-        let generation = self.queue.generation();
-        if self.recs.radio.autoplay_dry == Some(generation) {
-            return;
-        }
-        // After an album its world goes on first, album by album.
-        let local_only = self.radio_local_only();
-        let continue_world = self.state.read().prefs.autoplay_continue_world;
-        if continue_world && self.play_context == EventContext::Album {
-            let queued: HashSet<TrackId> = self.queue.tracks().into_iter().collect();
-            let next = crate::home_v2::world_next(&self.lib, e.track, &queued, local_only);
-            if !next.is_empty() {
-                log::info!("autoplay: the world goes on with {} tracks of its next album", next.len());
-                let shuffled = self.shuffle_radio();
-                let added = self.queue.enqueue_path(&next, shuffled);
-                if self.autoplay_gen != Some(generation) {
-                    self.autoplay_entries.clear();
-                    self.autoplay_gen = Some(generation);
-                }
-                self.autoplay_entries.extend(added.iter().map(|e| e.id));
-                self.preload_next();
-                self.publish_player();
-                return;
-            }
-        }
-        let title = self.lib.get_track(e.track).ok().flatten().map_or_else(String::new, |t| t.title);
-        // It keeps to the profile the session is pure in (the album's,
-        // after its world), or to none after a mixed queue.
-        let mut state = Engine::new(RadioSeed::Track(e.track)).continuing();
-        // A stream the catalog lacks (played from its album's page) is
-        // known by its artists, sound and title.
-        if let Some(facts) = self.seed_facts(e.track) {
-            state = state.with_seed_facts(facts);
-        }
-        // Nothing the queue had comes back.
-        state.mark_served(self.queue.tracks().into_iter().map(Item::Track));
-        let r = &mut self.recs.radio;
-        r.seq += 1;
-        r.run = Some(RadioRun {
-            id: r.seq,
-            state,
-            title: v::RadioTitle::Autoplay(title.clone()),
-            ctx: EventContext::Radio,
-            seed: fastrand::u64(..),
-            queue_gen: Some(generation),
-            streams: HashMap::new(),
-            pool: HashMap::new(),
-            extending: false,
-            want: false,
-            marks: Vec::new(),
-            pending_new: Vec::new(),
-            resume: false,
-            vibe_skip: None,
-            autoplay: true,
-            added: HashSet::new(),
-            visited: HashSet::new(),
-            heard: Vec::new(),
-            asked: HashSet::new(),
-            queued: (0, 0),
-            via: HashMap::new(),
-            seeds: HashMap::new(),
-            redo: None,
-            stale: false,
-            forgotten: Vec::new(),
-            heard_later: Vec::new(),
-            slots: Vec::new(),
-            wave_dry: None,
-            refill: None,
-            mix_naming: None,
-        });
-        log::info!("autoplay: the queue goes on with a radio of «{title}»");
-        if !self.radio_local_only() {
-            self.radio_fetch_new();
-        }
-        self.radio_extend();
-    }
-
-    /// What a track the snapshot's catalog lacks is to a radio of it: its
-    /// library artists, its sound if analysed, the language its title
-    /// shows. None for a track of the catalog.
-    fn seed_facts(&self, track: TrackId) -> Option<nikgob_recs::SeedFacts> {
-        self.seed_facts_in(&*self.snapshot()?, track)
-    }
-
-    fn seed_facts_in(&self, snap: &super::Snapshot, track: TrackId) -> Option<nikgob_recs::SeedFacts> {
-        if snap.catalog.get(track).is_some() {
-            return None;
-        }
-        let t = self.lib.get_track(track).ok().flatten()?;
-        let mut artists: Vec<ArtistId> = t.artist_credit.artist_ids().collect();
-        for a in &t.artist_credit.0 {
-            if let Some(id) = snap.artist_keys.get(&artist_key(&a.name)).copied()
-                && !artists.contains(&id)
-            {
-                artists.push(id);
-            }
-        }
-        // The index of the sound may not have it yet: the library has.
-        let vector = self.analysis.index().read().get(track).copied().or_else(|| {
-            let a = self.lib.get_analysis(track).ok().flatten()?;
-            (a.analyzed_with == nikgob_recs::ANALYZED_WITH).then(|| <[f32; nikgob_recs::DIM]>::try_from(a.bliss_vector.as_slice()).ok()).flatten()
-        });
-        let lane = nikgob_recs::songtype::title_language(&t.title).map(|l| match l {
-            nikgob_recs::Lang::Russian => nikgob_recs::SongLane::Russian,
-            nikgob_recs::Lang::Japanese => nikgob_recs::SongLane::Japanese,
-            nikgob_recs::Lang::English | nikgob_recs::Lang::Spanish | nikgob_recs::Lang::French | nikgob_recs::Lang::German => {
-                nikgob_recs::SongLane::Western
-            }
-            _ => nikgob_recs::SongLane::Unknown,
-        });
-        Some(nikgob_recs::SeedFacts { artists, vector, lane })
-    }
-
-    /// What the radio must not bring back as new music: the tracks of the
-    /// queue, of the session, and what started within «Не повторять
-    /// сыгранное».
-    fn played_lately(&self) -> HashSet<TrackId> {
-        let hours = i64::from(self.state.read().prefs.radio_no_repeat_hours);
-        let since = nikgob_library::now_ms() - hours * 3_600_000;
-        let mut out: HashSet<TrackId> = self.queue.tracks().into_iter().collect();
-        out.extend(self.recs.session.tracks().map(|p| p.track));
-        for e in self.lib.recent_events(500).unwrap_or_default() {
-            if e.ts >= since && e.event_type == nikgob_core::model::EventType::Start {
-                out.insert(e.track_id);
-            }
-        }
-        out
-    }
-
-    /// «Автовоспроизведение» was switched off: its radio stops picking (what
-    /// it queued stays).
-    pub(crate) fn autoplay_off(&mut self) {
-        self.recs.radio.suspended_autoplay = None;
-        if self.recs.radio.run.as_ref().is_some_and(|r| r.autoplay) {
-            log::info!("autoplay switched off: its radio ends");
-            self.recs.radio.run = None;
-            self.session_saved.mark_dirty();
-            self.publish_player();
-        }
-    }
-
-    /// Drops any repeat-suspended autoplay stash (e.g. on queue clear).
-    pub(crate) fn autoplay_clear_suspended(&mut self) {
-        self.recs.radio.suspended_autoplay = None;
-    }
-
-    /// Suspends active autoplay when repeat (`All` or `One`) is enabled so only
-    /// the user's album/playlist loops, and restores the stashed picks when
-    /// repeat turns back off while still at the end of the same queue.
-    /// Leaves `prefs.autoplay` and explicit user-started radios untouched.
-    pub(crate) fn autoplay_on_repeat_changed(&mut self) {
-        let generation = self.queue.generation();
-        if self.recs.radio.suspended_autoplay.as_ref().is_some_and(|s| s.queue_gen != generation) {
-            self.recs.radio.suspended_autoplay = None;
-        }
-        if self.queue.repeat != v::Repeat::Off {
-            let has_autoplay_run = self
-                .recs
-                .radio
-                .run
-                .as_ref()
-                .is_some_and(|r| r.autoplay && r.queue_gen == Some(generation));
-            let has_world_entries = self.autoplay_gen == Some(generation) && !self.autoplay_entries.is_empty();
-            if !has_autoplay_run && !has_world_entries {
-                return;
-            }
-
-            let current_is_autoplay = self.queue.current().is_some_and(|e| self.autoplay_owns(e.id));
-
-            let mut removed_ids: Vec<u64> = Vec::new();
-            let mut radio_tracks: Vec<(TrackId, Option<nikgob_core::i18n::PerLocale<String>>)> = Vec::new();
-            let mut world_tracks: Vec<TrackId> = Vec::new();
-
-            if !current_is_autoplay {
-                for e in self.queue.history() {
-                    if self.autoplay_owns(e.id) {
-                        removed_ids.push(e.id);
-                    }
-                }
-            }
-            for e in self.queue.upcoming() {
-                if self.autoplay_owns(e.id) {
-                    removed_ids.push(e.id);
-                    if self.autoplay_gen == Some(generation) && self.autoplay_entries.contains(&e.id) {
-                        world_tracks.push(e.track);
-                    } else {
-                        radio_tracks.push((e.track, self.recs.why.get(&e.id).cloned()));
-                    }
-                }
-            }
-
-            if !removed_ids.is_empty() {
-                self.sleep_replacing(&removed_ids);
-                for &id in &removed_ids {
-                    self.queue.remove(id);
-                    self.recs.why.remove(&id);
-                }
-            }
-
-            let mut run = if has_autoplay_run { self.recs.radio.run.take() } else { None };
-            if let Some(r) = run.as_mut() {
-                if self.recs.radio.paused_pick == Some(r.id) {
-                    self.recs.radio.paused_pick = None;
-                }
-                if self.recs.radio.paused_dry.is_some_and(|(id, _)| id == r.id) {
-                    self.recs.radio.paused_dry = None;
-                }
-                self.recs.radio.deferred.retain(|(id, ..)| *id != r.id);
-                for &id in &removed_ids {
-                    r.added.remove(&id);
-                    r.visited.remove(&id);
-                }
-                r.extending = false;
-                r.want = false;
-                r.stale = false;
-                r.resume = false;
-                r.redo = None;
-                r.marks.clear();
-                r.pending_new.clear();
-                r.forgotten.clear();
-                r.heard_later.clear();
-                r.slots.clear();
-            }
-
-            if has_world_entries {
-                self.autoplay_entries.clear();
-                self.autoplay_gen = None;
-            }
-
-            if run.is_some() || !radio_tracks.is_empty() || !world_tracks.is_empty() {
-                log::info!(
-                    "autoplay suspended for repeat {:?} ({} radio, {} world entries stashed)",
-                    self.queue.repeat,
-                    radio_tracks.len(),
-                    world_tracks.len()
-                );
-                self.recs.radio.suspended_autoplay = Some(SuspendedAutoplay {
-                    queue_gen: generation,
-                    run,
-                    radio_tracks,
-                    world_tracks,
-                });
-            }
-        } else {
-            let Some(suspended) = self.recs.radio.suspended_autoplay.take() else { return };
-            let autoplay_enabled = self.state.read().prefs.autoplay;
-            if suspended.queue_gen != generation || !autoplay_enabled || self.recs.radio.run.is_some() {
-                return;
-            }
-            if !self.queue.upcoming().is_empty() {
-                return;
-            }
-
-            let mut in_queue: HashSet<TrackId> = self.queue.tracks().into_iter().collect();
-
-            let mut world_restore: Vec<TrackId> = Vec::with_capacity(suspended.world_tracks.len());
-            for t in suspended.world_tracks {
-                if in_queue.insert(t) {
-                    world_restore.push(t);
-                }
-            }
-            if !world_restore.is_empty() {
-                let added = self.queue.enqueue(&world_restore);
-                if self.autoplay_gen != Some(generation) {
-                    self.autoplay_entries.clear();
-                    self.autoplay_gen = Some(generation);
-                }
-                self.autoplay_entries.extend(added.iter().map(|e| e.id));
-            }
-
-            let mut radio_ids: Vec<TrackId> = Vec::with_capacity(suspended.radio_tracks.len());
-            let mut radio_whys: Vec<Option<nikgob_core::i18n::PerLocale<String>>> = Vec::with_capacity(suspended.radio_tracks.len());
-            for (t, why) in suspended.radio_tracks {
-                if in_queue.insert(t) {
-                    radio_ids.push(t);
-                    radio_whys.push(why);
-                }
-            }
-
-            if let Some(mut run) = suspended.run {
-                let entries: Vec<u64> = if radio_ids.is_empty() {
-                    Vec::new()
-                } else {
-                    self.queue.enqueue(&radio_ids).iter().map(|e| e.id).collect()
-                };
-                self.explain_entries(&entries, radio_whys);
-                run.added.extend(entries);
-                self.recs.radio.seq += 1;
-                run.id = self.recs.radio.seq;
-                log::info!(
-                    "autoplay restored after repeat off ({} radio, {} world entries)",
-                    radio_ids.len(),
-                    world_restore.len()
-                );
-                self.recs.radio.run = Some(run);
-            }
-        }
-    }
-
     /// Stops any active radio or wave without interrupting the current track.
     pub(super) fn stop_radio(&mut self) {
         self.recs.radio.suspended_autoplay = None;
@@ -1375,28 +1036,34 @@ impl Worker {
         }
     }
 
+    /// Drains any new-music service calls held back while buffering or while
+    /// YouTube Music was playing.
+    pub(crate) fn radio_ask_deferred(&mut self) {
+        let held = std::mem::take(&mut self.recs.radio.deferred);
+        if held.is_empty() || self.radio_local_only() {
+            return;
+        }
+        let alive = self.radio_alive();
+        let run = self.recs.radio.run_id();
+        let mut by_run: Vec<(u64, Vec<(Call, String)>)> = Vec::new();
+        for (id, call, seed) in held.into_iter().filter(|(id, ..)| alive && Some(*id) == run) {
+            match by_run.iter_mut().find(|(r, _)| *r == id) {
+                Some((_, v)) => v.push((call, seed)),
+                None => by_run.push((id, vec![(call, seed)])),
+            }
+        }
+        for (id, calls) in by_run {
+            self.radio_ask(id, calls);
+        }
+    }
+
     pub(crate) fn radio_msg(&mut self, m: RadioMsg) {
         match m {
             RadioMsg::PauseOver(id) => self.radio_pause_over(id),
             RadioMsg::Heard { id, track, fits } => self.radio_heard(id, track, fits),
             RadioMsg::AskDeferred => {
                 self.recs.radio.deferred_wake = false;
-                let held = std::mem::take(&mut self.recs.radio.deferred);
-                if self.radio_local_only() {
-                    return;
-                }
-                let alive = self.radio_alive();
-                let run = self.recs.radio.run_id();
-                let mut by_run: Vec<(u64, Vec<(Call, String)>)> = Vec::new();
-                for (id, call, seed) in held.into_iter().filter(|(id, ..)| alive && Some(*id) == run) {
-                    match by_run.iter_mut().find(|(r, _)| *r == id) {
-                        Some((_, v)) => v.push((call, seed)),
-                        None => by_run.push((id, vec![(call, seed)])),
-                    }
-                }
-                for (id, calls) in by_run {
-                    self.radio_ask(id, calls);
-                }
+                self.radio_ask_deferred();
             }
             RadioMsg::Extended { id, state, picks, wave_pool, scenes, wave_asked } => {
                 if scenes.is_some() {
@@ -1765,387 +1432,4 @@ impl Worker {
         }
     }
 
-    /// How a track of the radio ended (see [`Engine::feedback`]), after
-    /// the session learnt it: a rejection picks the tail again (see the
-    /// module docs).
-    pub(crate) fn radio_feedback(&mut self, track: TrackId, complete: bool, position_ms: u32, duration_ms: Option<u32>) {
-        if !self.radio_alive() {
-            return;
-        }
-        // What the session says of it, and of the skips running.
-        let song = self.recs.snap.as_ref().and_then(|s| s.catalog.get(track)).map_or(track, |t| t.id);
-        let snap = self.snapshot();
-        let played = self.recs.session.last_of(song).cloned();
-        let scrub = played.as_ref().and_then(|p| p.dragged());
-        let outcome = outcome_of(complete, position_ms, duration_ms, scrub);
-        let (verdict, streak) = match (&snap, &played) {
-            (Some(s), Some(p)) => (Session::verdict(p, &s.model), self.recs.session.skip_streak(&s.model)),
-            _ => (outcome.verdict(), u8::from(outcome.verdict().rejects())),
-        };
-        let rejected = verdict.rejects();
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        if run.queue_gen.is_none() {
-            return;
-        }
-        let item = run.streams.get(&track).map_or(Item::Track(track), |r| Item::Stream(r.clone()));
-        if outcome == Outcome::Complete {
-            run.heard.retain(|t| *t != track);
-            run.heard.push(track);
-            let over = run.heard.len().saturating_sub(HEARD_KEEP);
-            run.heard.drain(..over);
-        }
-        run.state.judged(item.clone(), outcome, verdict);
-        self.session_saved.mark_dirty();
-        if run.extending {
-            run.marks.push(Mark::Ended(item, outcome, verdict));
-        }
-        // What the wave learnt stays for the next waves.
-        if let Some(mem) = run.state.wave_memory().filter(|m| !m.is_empty()) {
-            super::cache_write(&self.lib, WAVE_MEMORY_KEY, nikgob_library::now_ms(), mem);
-        }
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        let stepping_through_visited = self.queue.upcoming().first().is_some_and(|e| run.visited.contains(&e.id));
-        if rejected && !stepping_through_visited {
-            // Keep the #1 upcoming track so pressing Next always plays the track
-            // visibly sitting at the top of «Далее» (no disappearing/jumping
-            // queue), while re-picking the remaining tail behind it to adapt
-            // immediately to the skip streak.
-            let keep = 1usize;
-            log::info!("radio «{}»: a skip ({streak} running), the tail past {keep} is picked again", run.title.title_in(v::Locale::Ru));
-            run.redo = Some(run.redo.map_or(keep, |k| k.min(keep)));
-        }
-        // What a dislike of it asked waits for its end too.
-        self.radio_redo();
-    }
-
-    /// A new song's preview was just analysed: queued ahead by the radio
-    /// playing (not playing yet), it is looked at again on the picks'
-    /// thread against what the radio plays ([`Engine::still_fits`]: a
-    /// wave's character, scene and niche, the dislikes), and replaced in its
-    /// place when it no longer fits ([`Self::radio_heard`]).
-    pub(crate) fn radio_preview_heard(&mut self, track: TrackId) {
-        if !self.radio_alive() {
-            return;
-        }
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        // Picks on their way may hold it, or move the queue: it is looked
-        // at once they are applied.
-        if run.extending {
-            if !run.heard_later.contains(&track) {
-                run.heard_later.push(track);
-                let over = run.heard_later.len().saturating_sub(HEARD_LATER_MAX);
-                run.heard_later.drain(..over);
-            }
-            return;
-        }
-        let Some(run) = self.recs.radio.run.as_ref() else { return };
-        let Some(remote) = run.streams.get(&track).cloned() else { return };
-        if !self.queue.upcoming().iter().any(|e| e.track == track && run.added.contains(&e.id)) {
-            return;
-        }
-        let (vector, embedding) = {
-            let ix = self.analysis.index().read();
-            (ix.get(track).copied(), ix.embedding(track))
-        };
-        let Some(vector) = vector else { return };
-        let Some(snap) = self.snapshot() else { return };
-        // The song as the wave's pool has it (its links), else bare.
-        let pooled = self.recs.radio.wave_pool.as_ref().and_then(|p| p.cands.iter().find(|c| c.track.id == remote).cloned());
-        let bare = run.pool.get(&remote).map(|t| nikgob_recs::open_world::OpenCandidate {
-            key: nikgob_recs::stream_song_key(t),
-            track: t.clone(),
-            vector: None,
-            embedding: None,
-            lane: None,
-            near: Vec::new(),
-            weight: 0.0,
-        });
-        let Some(mut cand) = pooled.or(bare) else { return };
-        cand.vector = Some(vector);
-        cand.embedding = cand.embedding.or(embedding);
-        let (id, state) = (run.id, run.state.clone());
-        let local_only = self.radio_local_only();
-        let tx = self.recs.tx.clone();
-        let spawned = self.recs.picker.send(super::picker::Lane::Radio, move || {
-            let fits = super::wave::with_context(&snap, local_only, |ctx| state.still_fits(ctx, &cand));
-            let _ = tx.send(Internal::Recs(Msg::Radio(RadioMsg::Heard { id, track, fits })));
-        });
-        if let Err(e) = spawned {
-            log::warn!("radio: cannot look at a preview: {e}");
-        }
-    }
-
-    /// The new song `track` radio `id` queued was heard: one that no longer
-    /// fits leaves the queue before it plays and the radio's next pick
-    /// takes its very place ([`RadioRun::slots`]); the rest of the queue
-    /// stays as it is, the song itself kept served (never picked again; not
-    /// counted against anything: the user did nothing).
-    fn radio_heard(&mut self, id: u64, track: TrackId, fits: bool) {
-        if fits || !self.radio_alive() {
-            return;
-        }
-        let Some(run) = self.recs.radio.run.as_mut().filter(|r| r.id == id) else { return };
-        if run.queue_gen.is_none() {
-            return;
-        }
-        let up = self.queue.upcoming();
-        let Some(at) = up.iter().position(|e| e.track == track && run.added.contains(&e.id)) else { return };
-        let gone = up[at];
-        log::info!("radio «{}»: a new song queued no longer fits by its preview; it is replaced", run.title.title_in(v::Locale::Ru));
-        let own = misfit_slot(up, gone.id);
-        reanchor(&mut run.slots, gone.id, own);
-        run.added.remove(&gone.id);
-        run.queued.0 = run.queued.0.saturating_sub(1);
-        run.queued.1 = run.queued.1.saturating_sub(1);
-        self.sleep_replacing(&[gone.id]);
-        self.queue.remove(gone.id);
-        self.recs.why.remove(&gone.id);
-        if self.queue.upcoming().is_empty()
-            && let Some(run) = self.recs.radio.run.as_mut()
-        {
-            run.resume = true;
-        }
-        // An extension on its way takes the place; else one now.
-        self.radio_extend();
-        self.preload_next();
-        self.publish_player();
-    }
-
-    /// The upcoming entries of the radio past the first `keep` of the
-    /// queue are to be picked again (the least `keep` asked wins), now or
-    /// once the picks on their way come.
-    fn radio_repick(&mut self, keep: usize) {
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        run.redo = Some(run.redo.map_or(keep, |k| k.min(keep)));
-        self.radio_redo();
-    }
-
-    /// Picks the radio's tail again ([`RadioRun::redo`]): its entries
-    /// past the first `keep` upcoming leave the queue unplayed and the
-    /// radio picks on from what is left; nothing left, playback waits for
-    /// the picks. The user's own entries stay.
-    pub(crate) fn radio_redo(&mut self) {
-        if !self.radio_alive() {
-            return;
-        }
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        let Some(keep) = run.redo.take() else { return };
-        if run.queue_gen.is_none() {
-            return;
-        }
-        let gone: Vec<Entry> = self
-            .queue
-            .upcoming()
-            .iter()
-            .filter(|e| !run.visited.contains(&e.id))
-            .skip(keep)
-            .filter(|e| run.added.contains(&e.id))
-            .copied()
-            .collect();
-        let gone_ids: HashSet<u64> = gone.iter().map(|e| e.id).collect();
-        let kept_tracks: HashSet<TrackId> = self
-            .queue
-            .history()
-            .iter()
-            .chain(self.queue.current().iter())
-            .chain(self.queue.upcoming().iter().filter(|e| !gone_ids.contains(&e.id)))
-            .map(|e| e.track)
-            .collect();
-        let items: Vec<Item> = gone
-            .iter()
-            .filter(|e| !kept_tracks.contains(&e.track))
-            .map(|e| run.streams.get(&e.track).map_or(Item::Track(e.track), |r| Item::Stream(r.clone())))
-            .collect();
-        run.state.forget(&items);
-        // Picks on their way were picked before this: they go unplayed
-        // when they come, and what left the queue now is forgotten by the
-        // state they come with too.
-        if run.extending {
-            run.stale = true;
-            run.forgotten.extend(items);
-        }
-        for e in &gone {
-            run.added.remove(&e.id);
-        }
-        self.sleep_replacing(&gone.iter().map(|e| e.id).collect::<Vec<_>>());
-        for e in &gone {
-            self.queue.remove(e.id);
-            self.recs.why.remove(&e.id);
-        }
-        if self.queue.upcoming().is_empty()
-            && let Some(run) = self.recs.radio.run.as_mut()
-        {
-            run.resume = true;
-        }
-        self.radio_extend();
-        self.preload_next();
-        self.publish_player();
-    }
-
-    /// The user's «Дальше» found nothing queued: true when the radio is
-    /// picking what plays next (playback waits for it, buffering).
-    pub(crate) fn radio_holds(&mut self) -> bool {
-        if self.effective_offline() {
-            return false;
-        }
-        self.radio_alive() && self.recs.radio.run.as_ref().is_some_and(|r| r.resume && (r.extending || r.want))
-    }
-
-    /// The top-up of the wave's filter `token` ended with `found` songs
-    /// (found now, or kept from a top-up of it lately): a wave waiting for
-    /// its filters' top-ups (nothing to play yet; each pick of a wave of
-    /// every scene asks for the cluster it is in) picks again from its pool
-    /// with them (the pool is built again:
-    /// [`super::niche::NicheState::topped_gen`] moved), or ends when there
-    /// are none and none of its filters is still to be topped up.
-    pub(crate) fn wave_refill_ended(&mut self, run_id: u64, token: &str, found: usize) {
-        let Some(run) = self.recs.radio.run.as_mut().filter(|r| r.id == run_id) else { return };
-        let Some(refill) = run.refill.as_mut().filter(|r| !r.done) else { return };
-        if !refill.empty.iter().any(|t| t == token) {
-            refill.empty.push(token.to_owned());
-        }
-        if found > 0 {
-            refill.done = true;
-            log::info!("wave: the top-up of {token} brought {found} songs");
-            if run.want {
-                self.radio_extend();
-            }
-            return;
-        }
-        if self.niche_wave_pending(run_id) {
-            log::info!("wave: the top-up of {token} brought nothing, another is under way");
-            return;
-        }
-        log::info!("wave: its top-ups brought nothing");
-        self.recs.radio.run = None;
-        self.session_saved.mark_dirty();
-        self.recs.radio.wave_pool = None;
-        self.next_origin = None;
-        self.toast_nothing_to_play();
-        self.radio_stops_waiting();
-        self.publish_player();
-    }
-
-    /// Whether the wave plays nothing yet and waits for the top-ups of its
-    /// filters.
-    pub(crate) fn wave_waits(&self) -> bool {
-        self.recs.radio.run.as_ref().and_then(|r| r.refill.as_ref()).is_some_and(|r| !r.done)
-    }
-
-    /// Whether the waiting wave's filter `token` was already topped up for
-    /// this startup wait (it is not asked again before playback starts).
-    pub(crate) fn wave_refill_empty(&self, token: &str) -> bool {
-        self.recs.radio.run.as_ref().and_then(|r| r.refill.as_ref()).is_some_and(|r| r.empty.iter().any(|t| t == token))
-    }
-
-    /// The radio found nothing to play after all: the player waiting for
-    /// it stops.
-    pub(super) fn radio_stops_waiting(&mut self) {
-        if self.playing.is_none() && self.status == v::Status::Buffering {
-            self.status = v::Status::Stopped;
-        }
-    }
-
-    /// The user liked `track`: when the radio played it and it is new to
-    /// them, the best of its neighbours follows the next track, and the
-    /// services are asked around it.
-    pub(crate) fn radio_liked(&mut self, track: TrackId) {
-        if !self.radio_alive() || self.playing.map(|e| e.track) != Some(track) {
-            return;
-        }
-        let snap = self.snapshot();
-        let unfamiliar = snap.as_ref().is_none_or(|s| s.model.familiarity(track) == Familiarity::Unfamiliar);
-        let vector = self.analysis.index().read().get(track).copied();
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        if run.queue_gen.is_none() {
-            return;
-        }
-        let item = run.streams.get(&track).map_or(Item::Track(track), |r| Item::Stream(r.clone()));
-        // A wave learns every like (its cluster's α); the neighbours follow
-        // a track new to the user only.
-        if !unfamiliar {
-            if is_wave(&run.state.seed) {
-                run.state.liked(item.clone(), vector);
-                self.session_saved.mark_dirty();
-                if run.extending {
-                    run.marks.push(Mark::Liked(item, vector));
-                }
-            }
-            return;
-        }
-        run.state.liked(item.clone(), vector);
-        self.session_saved.mark_dirty();
-        if run.extending {
-            run.marks.push(Mark::Liked(item.clone(), vector));
-        }
-        log::info!("radio «{}»: an unfamiliar track liked, its neighbours come next", run.title.title_in(v::Locale::Ru));
-        let call = match run.streams.get(&track) {
-            Some(r) if r.service == Service::Youtube => Some(Call::Radio(r.id.clone())),
-            Some(r) if matches!(r.service, Service::Deezer | Service::Soundcloud) => Some(Call::Related(r.service, r.id.clone())),
-            Some(_) => None,
-            None => self.lib.stream_refs(track).unwrap_or_default().into_iter().find(|r| r.id.service == Service::Youtube).map(|r| Call::Radio(r.id.id)),
-        };
-        let local_only = self.radio_local_only();
-        let wants_new = self.recs.radio.run.as_ref().is_some_and(|r| !is_wave(&r.state.seed) && super::new_share(&self.state.read().prefs, r.kind()) > 0.0);
-        if let Some(call) = call.filter(|_| wants_new && !local_only) {
-            let key = match &call {
-                Call::Radio(v) | Call::Related(_, v) => v.clone(),
-                Call::ArtistRadio { name, .. } => name.clone(),
-            };
-            let title = self.lib.get_track(track).ok().flatten().map(|t| t.title).unwrap_or_default();
-            if let Some(run) = self.recs.radio.run.as_mut()
-                && run.asked.insert(key)
-            {
-                let id = run.id;
-                self.radio_ask(id, vec![(call, title)]);
-            }
-        }
-        self.radio_repick(1);
-    }
-
-    /// The user marked `track` «Не нравится»: the radio's whole tail is
-    /// picked again, its sound pushing. Its skip, when it plays and is
-    /// skipped for it, does so as it ends; else now.
-    pub(crate) fn radio_disliked(&mut self, track: TrackId, skips: bool) {
-        if !self.radio_alive() {
-            return;
-        }
-        let playing = self.playing.map(|e| e.track) == Some(track);
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        if run.queue_gen.is_none() {
-            return;
-        }
-        let item = run.streams.get(&track).map_or(Item::Track(track), |r| Item::Stream(r.clone()));
-        if run.extending {
-            run.marks.push(Mark::Removed(item.clone()));
-        }
-        run.state.removed(item);
-        self.session_saved.mark_dirty();
-        log::info!("radio «{}»: a dislike, its tail is picked again", run.title.title_in(v::Locale::Ru));
-        if playing && skips {
-            run.redo = Some(0);
-        } else {
-            self.radio_repick(0);
-        }
-    }
-
-    /// The user took the queue entry `entry` (of `track`) out: one the
-    /// radio added replaces the radio's whole tail, its sound pushing.
-    pub(crate) fn radio_removed(&mut self, entry: u64, track: TrackId) {
-        if !self.radio_alive() {
-            return;
-        }
-        let Some(run) = self.recs.radio.run.as_mut() else { return };
-        if run.queue_gen.is_none() || !run.added.remove(&entry) {
-            return;
-        }
-        let item = run.streams.get(&track).map_or(Item::Track(track), |r| Item::Stream(r.clone()));
-        if run.extending {
-            run.marks.push(Mark::Removed(item.clone()));
-        }
-        run.state.removed(item);
-        self.session_saved.mark_dirty();
-        log::info!("radio «{}»: a pick taken out, its tail is picked again", run.title.title_in(v::Locale::Ru));
-        self.radio_repick(0);
-    }
 }

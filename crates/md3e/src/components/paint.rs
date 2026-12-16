@@ -100,6 +100,99 @@ pub fn rounded_rect_points(rect: Rect, radii: Radii) -> Vec<Pos2> {
     pts
 }
 
+/// Clips a convex polygon `subject` against a convex polygon `clip`
+/// (Sutherland–Hodgman), returning their convex intersection. Works for
+/// either winding order of `clip`.
+pub fn clip_convex_polygon(subject: &[Pos2], clip: &[Pos2]) -> Vec<Pos2> {
+    if subject.len() < 3 || clip.len() < 3 {
+        return Vec::new();
+    }
+    // Positive signed area in screen space (+x right, +y down) means clockwise
+    // winding where interior points lie on the +cross side of each edge.
+    let area: f32 = (0..clip.len())
+        .map(|i| {
+            let a = clip[i];
+            let b = clip[(i + 1) % clip.len()];
+            a.x * b.y - b.x * a.y
+        })
+        .sum();
+    if area.abs() < 1e-6 {
+        return Vec::new();
+    }
+    let sign = if area > 0.0 { 1.0 } else { -1.0 };
+    let mut out = subject.to_vec();
+    let mut next = Vec::with_capacity(subject.len() + clip.len());
+    for i in 0..clip.len() {
+        let a = clip[i];
+        let b = clip[(i + 1) % clip.len()];
+        let edge = b - a;
+        if edge.length_sq() < 1e-8 {
+            continue;
+        }
+        next.clear();
+        let n = out.len();
+        if n < 3 {
+            return Vec::new();
+        }
+        let side = |p: Pos2| sign * (edge.x * (p.y - a.y) - edge.y * (p.x - a.x));
+        let mut prev = out[n - 1];
+        let mut d_prev = side(prev);
+        for &curr in &out {
+            let d_curr = side(curr);
+            let prev_in = d_prev >= 0.0;
+            let curr_in = d_curr >= 0.0;
+            if curr_in {
+                if !prev_in {
+                    let denom = d_prev - d_curr;
+                    if denom.abs() > 1e-8 {
+                        let t = (d_prev / denom).clamp(0.0, 1.0);
+                        next.push(prev + (curr - prev) * t);
+                    }
+                }
+                next.push(curr);
+            } else if prev_in {
+                let denom = d_prev - d_curr;
+                if denom.abs() > 1e-8 {
+                    let t = (d_prev / denom).clamp(0.0, 1.0);
+                    next.push(prev + (curr - prev) * t);
+                }
+            }
+            prev = curr;
+            d_prev = d_curr;
+        }
+        std::mem::swap(&mut out, &mut next);
+    }
+    out.dedup_by(|a, b| a.distance_sq(*b) < 1e-4);
+    if out.len() > 1 && out[0].distance_sq(out[out.len() - 1]) < 1e-4 {
+        out.pop();
+    }
+    if out.len() < 3 {
+        out.clear();
+    }
+    out
+}
+
+/// Paints a filled circle clipped cleanly to the convex polygon `clip` (such
+/// as [`rounded_rect_points`]), avoiding square `clip_rect` bleed into the
+/// rounded corners of a card or tile.
+pub fn circle_in_clip(painter: &Painter, clip: &[Pos2], center: Pos2, radius: f32, fill: Color32) {
+    use std::f32::consts::TAU;
+    if radius <= 0.0 || fill.a() == 0 || clip.len() < 3 {
+        return;
+    }
+    let steps = ((radius * TAU * 0.25).ceil() as usize).clamp(24, 64);
+    let circle: Vec<Pos2> = (0..steps)
+        .map(|i| {
+            let a = TAU * i as f32 / steps as f32;
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    let clipped = clip_convex_polygon(&circle, clip);
+    if clipped.len() >= 3 {
+        painter.add(Shape::Path(PathShape::convex_polygon(clipped, fill, Stroke::NONE)));
+    }
+}
+
 /// A texture over the convex outline `points` (as [`rounded_rect_points`]
 /// gives them): `uv` is the part of the texture that `rect` shows. An edge
 /// `soft` says yes to fades over `feather` (half inside, half outside, as
@@ -259,6 +352,218 @@ pub fn focus_ring(painter: &Painter, rect: Rect, radii: Radii, color: Color32) {
     )));
 }
 
+/// A filled circle at `center` of `radius`, rendered as a single-pass
+/// antialiased mesh matching [`ribbon`]'s edge profile (no texture-atlas
+/// disc mismatch, no pixel-snapping jump).
+pub fn smooth_disc(center: Pos2, radius: f32, color: Color32, feather: f32) -> Shape {
+    use std::f32::consts::TAU;
+    if radius <= 0.0 || color.a() == 0 {
+        return Shape::Noop;
+    }
+    let feather = feather.max(0.0);
+    let width = radius * 2.0;
+    let (core, color) = if feather > 0.0 && width < feather {
+        (0.0, color.gamma_multiply(width / feather))
+    } else {
+        ((radius - feather * 0.5).max(0.0), color)
+    };
+    let rim = core + feather;
+    let steps = ((rim * TAU * 0.5).ceil() as usize).clamp(12, 48);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color);
+    for i in 0..steps {
+        let a = TAU * i as f32 / steps as f32;
+        let d = vec2(a.cos(), a.sin());
+        mesh.colored_vertex(center + d * core, color);
+        mesh.colored_vertex(center + d * rim, Color32::TRANSPARENT);
+    }
+    for i in 0..steps {
+        let j = (i + 1) % steps;
+        let (c0, r0) = (1 + 2 * i as u32, 2 + 2 * i as u32);
+        let (c1, r1) = (1 + 2 * j as u32, 2 + 2 * j as u32);
+        mesh.add_triangle(0, c0, c1);
+        mesh.add_triangle(c0, c1, r1);
+        mesh.add_triangle(c0, r1, r0);
+    }
+    Shape::mesh(mesh)
+}
+
+/// A stroke `width` wide along `pts`, with round ends (a closed ring when
+/// `closed`), rendered as one mesh with a soft rim `feather` wide. Nothing is
+/// drawn twice, so caps never show brighter/darker dots or AA-style seams.
+pub fn ribbon(pts: &[Pos2], width: f32, closed: bool, color: Color32, feather: f32) -> Shape {
+    ribbon_mesh(pts, None, width, closed, color, feather, width * 0.5)
+}
+
+/// Like [`ribbon`] (open path), with a round cap at `pts[0]` and a smooth
+/// rounded-corner cap of radius `end_radius` (clamped to `0..=width * 0.5`) at
+/// the far end `pts[pts.len() - 1]`, seamlessly stitched into one mesh.
+pub fn ribbon_with_end_radius(
+    pts: &[Pos2],
+    width: f32,
+    color: Color32,
+    feather: f32,
+    end_radius: f32,
+) -> Shape {
+    ribbon_mesh(pts, None, width, false, color, feather, end_radius)
+}
+
+/// Like [`ribbon_with_end_radius`], using caller-supplied unit left-normals
+/// (`normals.len() == pts.len()`, perpendicular to the tangent via `(-ty, tx)`)
+/// so analytic curves keep exact thickness without finite-difference jitter.
+pub fn ribbon_with_normals(
+    pts: &[Pos2],
+    normals: &[Vec2],
+    width: f32,
+    color: Color32,
+    feather: f32,
+    end_radius: f32,
+) -> Shape {
+    let custom = (normals.len() == pts.len()).then_some(normals);
+    ribbon_mesh(pts, custom, width, false, color, feather, end_radius)
+}
+
+fn ribbon_mesh(
+    pts: &[Pos2],
+    normals: Option<&[Vec2]>,
+    width: f32,
+    closed: bool,
+    color: Color32,
+    feather: f32,
+    end_radius: f32,
+) -> Shape {
+    use std::f32::consts::PI;
+    let n = pts.len();
+    if n < 2 || width <= 0.0 || color.a() == 0 {
+        return Shape::Noop;
+    }
+    let feather = feather.max(0.0);
+    // Thinner than the rim: fainter instead.
+    let (core, color) = if feather > 0.0 && width < feather {
+        (0.0, color.gamma_multiply(width / feather))
+    } else {
+        ((width * 0.5 - feather * 0.5).max(0.0), color)
+    };
+    let rim = core + feather;
+    let unit = |v: Vec2| {
+        let len = v.length();
+        if len > 1e-6 { v / len } else { vec2(1.0, 0.0) }
+    };
+    let left = |i: usize| {
+        if let Some(ns) = normals {
+            let v = ns[i];
+            let len = v.length();
+            if len > 1e-6 {
+                return v / len;
+            }
+        }
+        let (a, b) = if closed {
+            (pts[(i + n - 1) % n], pts[(i + 1) % n])
+        } else {
+            (pts[i.saturating_sub(1)], pts[(i + 1).min(n - 1)])
+        };
+        let d = unit(b - a);
+        vec2(-d.y, d.x)
+    };
+    let mut mesh = Mesh::default();
+    mesh.vertices.reserve(4 * n + 64);
+    // Per point: outer left, core left, core right, outer right.
+    for (i, p) in pts.iter().enumerate() {
+        let l = left(i);
+        mesh.colored_vertex(*p + l * rim, Color32::TRANSPARENT);
+        mesh.colored_vertex(*p + l * core, color);
+        mesh.colored_vertex(*p - l * core, color);
+        mesh.colored_vertex(*p - l * rim, Color32::TRANSPARENT);
+    }
+    let segments = if closed { n } else { n - 1 };
+    for i in 0..segments {
+        let (a, b) = (4 * i as u32, 4 * ((i + 1) % n) as u32);
+        for (x, y) in [(0, 1), (1, 2), (2, 3)] {
+            mesh.add_triangle(a + x, a + y, b + x);
+            mesh.add_triangle(a + y, b + y, b + x);
+        }
+    }
+    if !closed {
+        let half = width * 0.5;
+        let emit_round_cap = |mesh: &mut Mesh, i: usize, back: Vec2| {
+            let (p, l, at) = (pts[i], left(i), 4 * i as u32);
+            let centre = mesh.vertices.len() as u32;
+            mesh.colored_vertex(p, color);
+            let steps = ((rim * PI * 0.5).ceil() as usize).clamp(4, 24);
+            let (mut core_was, mut rim_was) = (at + 1, at);
+            for j in 1..=steps {
+                let (c, r) = if j == steps {
+                    (at + 2, at + 3)
+                } else {
+                    let a = PI * j as f32 / steps as f32;
+                    let d = l * a.cos() + back * a.sin();
+                    let c = mesh.vertices.len() as u32;
+                    mesh.colored_vertex(p + d * core, color);
+                    mesh.colored_vertex(p + d * rim, Color32::TRANSPARENT);
+                    (c, c + 1)
+                };
+                mesh.add_triangle(centre, core_was, c);
+                mesh.add_triangle(core_was, c, r);
+                mesh.add_triangle(core_was, r, rim_was);
+                (core_was, rim_was) = (c, r);
+            }
+        };
+
+        // Start cap (always semicircular, sharing start vertices).
+        let start_l = left(0);
+        let start_back = if normals.is_some() { vec2(-start_l.y, start_l.x) } else { -unit(pts[1] - pts[0]) };
+        emit_round_cap(&mut mesh, 0, start_back);
+
+        // End cap: round when `end_radius` meets half-width, otherwise a smooth
+        // rounded-corner cap that morphs continuously from a flat bar into a
+        // semicircle with zero overdraw.
+        let r_end = end_radius.clamp(0.0, half);
+        let end_l = left(n - 1);
+        let end_back = if normals.is_some() { vec2(end_l.y, -end_l.x) } else { unit(pts[n - 1] - pts[n - 2]) };
+        if r_end >= half - 0.02 || core <= 1e-4 {
+            emit_round_cap(&mut mesh, n - 1, end_back);
+        } else {
+            let (p, l, at) = (pts[n - 1], end_l, 4 * (n - 1) as u32);
+            let r_core = (r_end - feather * 0.5).clamp(0.0, core);
+            let r_rim = r_core + feather;
+            let inset = (core - r_core).max(0.0);
+            let c_top = p + end_back * inset + l * inset;
+            let c_bot = p + end_back * inset - l * inset;
+            let centre = mesh.vertices.len() as u32;
+            mesh.colored_vertex(p, color);
+            let arc_steps = ((r_rim * FRAC_PI_2).ceil() as usize).clamp(4, 12);
+            let (mut core_was, mut rim_was) = (at + 1, at);
+            let push_step = |mesh: &mut Mesh, c_was: &mut u32, r_was: &mut u32, c_pt: Pos2, r_pt: Pos2| {
+                let c = mesh.vertices.len() as u32;
+                mesh.colored_vertex(c_pt, color);
+                mesh.colored_vertex(r_pt, Color32::TRANSPARENT);
+                mesh.add_triangle(centre, *c_was, c);
+                mesh.add_triangle(*c_was, c, c + 1);
+                mesh.add_triangle(*c_was, c + 1, *r_was);
+                *c_was = c;
+                *r_was = c + 1;
+            };
+            // Top-right corner: normal sweeps from +l (angle 0) to +end_back (PI/2).
+            for j in 0..=arc_steps {
+                let a = FRAC_PI_2 * j as f32 / arc_steps as f32;
+                let n_out = l * a.cos() + end_back * a.sin();
+                push_step(&mut mesh, &mut core_was, &mut rim_was, c_top + n_out * r_core, c_top + n_out * r_rim);
+            }
+            // Bottom-right corner: normal sweeps from +end_back (0) to -l (PI/2).
+            for j in 0..=arc_steps {
+                let a = FRAC_PI_2 * j as f32 / arc_steps as f32;
+                let n_out = end_back * a.cos() - l * a.sin();
+                push_step(&mut mesh, &mut core_was, &mut rim_was, c_bot + n_out * r_core, c_bot + n_out * r_rim);
+            }
+            // Stitch back to the end's right vertices.
+            mesh.add_triangle(centre, core_was, at + 2);
+            mesh.add_triangle(core_was, at + 2, at + 3);
+            mesh.add_triangle(core_was, at + 3, rim_was);
+        }
+    }
+    Shape::mesh(mesh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +612,57 @@ mod tests {
             }),
             "fractional-radius stroke path must stay inside rect"
         );
+    }
+
+    #[test]
+    fn circle_in_clip_respects_rounded_corners_without_square_corner_bleed() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(180.0, 180.0));
+        let r = 16.0;
+        let clip = rounded_rect_points(rect, Radii::all(r));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Large backdrop glow near top-left corner, like Home mix artwork.
+            circle_in_clip(ui.painter(), &clip, pos2(25.0, 28.0), 112.0, Color32::from_rgba_unmultiplied(200, 100, 180, 60));
+        });
+        out.textures_delta.clear();
+        let path = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Path(p) => Some(p),
+                _ => None,
+            })
+            .expect("clipped glow emits a convex polygon");
+        assert!(path.points.len() >= 3);
+        let corners = [
+            pos2(rect.left() + r, rect.top() + r),
+            pos2(rect.right() - r, rect.top() + r),
+            pos2(rect.right() - r, rect.bottom() - r),
+            pos2(rect.left() + r, rect.bottom() - r),
+        ];
+        for &p in &path.points {
+            assert!(
+                p.x >= rect.left() - 1e-3 && p.x <= rect.right() + 1e-3
+                    && p.y >= rect.top() - 1e-3 && p.y <= rect.bottom() + 1e-3,
+                "vertex {p:?} outside rect"
+            );
+            // If a vertex lies in any corner quadrant, it must stay within radius `r`
+            // of that corner's arc center (never poking out into a 90-degree square corner).
+            for &(cx, cy) in &[
+                (corners[0].x, corners[0].y),
+                (corners[1].x, corners[1].y),
+                (corners[2].x, corners[2].y),
+                (corners[3].x, corners[3].y),
+            ] {
+                let in_quadrant = (cx == corners[0].x && p.x < cx && cy == corners[0].y && p.y < cy)
+                    || (cx == corners[1].x && p.x > cx && cy == corners[1].y && p.y < cy)
+                    || (cx == corners[2].x && p.x > cx && cy == corners[2].y && p.y > cy)
+                    || (cx == corners[3].x && p.x < cx && cy == corners[3].y && p.y > cy);
+                if in_quadrant {
+                    let dist = (p.x - cx).hypot(p.y - cy);
+                    assert!(dist <= r + 0.05, "vertex {p:?} bleeds into square corner (dist {dist} > {r})");
+                }
+            }
+        }
     }
 }

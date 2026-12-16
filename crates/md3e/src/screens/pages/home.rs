@@ -285,14 +285,19 @@ fn compact_row(
     let hovered = live && visible_y && !occluded && ui.rect_contains_pointer(view.intersect(clip));
     if live && max > 0.0 {
         if hovered {
-            let turn = ctx.input_mut(|i| {
+            let (turn, shift) = ctx.input_mut(|i| {
                 let turn = row::Turn::of(&i.events);
+                let shift = i.modifiers.shift;
                 i.smooth_scroll_delta.x = 0.0;
-                if i.modifiers.shift {
+                if shift {
                     i.smooth_scroll_delta.y = 0.0;
                 }
-                turn
+                (turn, shift)
             });
+            crate::scroll_wheel::claim_x(&ctx);
+            if shift {
+                crate::scroll_wheel::claim_y(&ctx);
+            }
             if turn.cards != 0.0 {
                 scroll.end_turn();
                 scroll.step(turn.cards as i64, pitch, max);

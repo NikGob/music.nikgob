@@ -228,10 +228,10 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
             body: neutral,
             saturation: if dark { 1.24 } else { 1.12 },
             blur_levels: 3,
-            blur_offset: 1.75,
+            blur_offset: 1.45,
             blur_mix: 1.0,
-            edge_band: 16.0,
-            refraction: 1.2,
+            edge_band: 12.0,
+            refraction: 0.9,
             dispersion: 0.0,
             specular: if dark { 0.10 } else { 0.14 },
             counter: 0.0,
@@ -241,7 +241,7 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
             lum: (0.0, 1.0),
             shadow_alpha: if dark { 0.30 } else { 0.12 },
             extra: [
-                if dark { 0.017 } else { 0.014 },
+                if dark { 0.012 } else { 0.010 },
                 if dark { 0.36 } else { 0.32 },
                 0.0,
                 0.10,
@@ -254,10 +254,10 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
             body: neutral,
             saturation: 1.22,
             blur_levels: 3,
-            blur_offset: 1.50,
+            blur_offset: 1.30,
             blur_mix: 0.65,
-            edge_band: 16.0,
-            refraction: 1.8,
+            edge_band: 14.0,
+            refraction: 1.2,
             dispersion: 0.0,
             specular: if dark { 0.10 } else { 0.14 },
             counter: 0.0,
@@ -267,7 +267,7 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
             lum: (0.0, 1.0),
             shadow_alpha: if dark { 0.24 } else { 0.10 },
             extra: [
-                if dark { 0.014 } else { 0.012 },
+                if dark { 0.010 } else { 0.009 },
                 if dark { 0.24 } else { 0.22 },
                 0.0,
                 0.08,
@@ -280,10 +280,10 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
             body: tint,
             saturation: 1.18,
             blur_levels: 3,
-            blur_offset: 1.75,
+            blur_offset: 1.45,
             blur_mix: 1.0,
-            edge_band: 14.0,
-            refraction: 0.9,
+            edge_band: 12.0,
+            refraction: 0.8,
             dispersion: 0.0,
             specular: if dark { 0.09 } else { 0.12 },
             counter: 0.0,
@@ -293,7 +293,7 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
             lum: (0.0, 1.0),
             shadow_alpha: if dark { 0.34 } else { 0.14 },
             extra: [
-                if dark { 0.016 } else { 0.013 },
+                if dark { 0.011 } else { 0.010 },
                 if dark { 0.26 } else { 0.24 },
                 0.0,
                 0.12,
@@ -307,7 +307,7 @@ pub(super) fn params(theme: &Theme, variant: GlassVariant, large: bool, tint: Co
         p.fill = premul(fill_color, a);
         p.refraction *= 1.15;
         p.edge_band *= 1.15;
-        p.blur_offset = 1.85;
+        p.blur_offset = 1.60;
         p.shadow_alpha = (p.shadow_alpha * 1.15).min(0.46);
     }
     p

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 mod api;
 mod browse;
+mod cloud_backup;
 mod command;
 mod connect;
 mod credit;
@@ -29,6 +30,7 @@ mod stats;
 mod storage;
 mod streams;
 mod transfer;
+mod update;
 
 pub use nikgob_core::i18n::{
     LangPref, Locale, MixTitle, PerLocale, QueueOrigin, RadioOrigin, RadioTitle, SideMixFlavor, locale, view_in,
@@ -40,6 +42,7 @@ pub use nikgob_core::model::{
 };
 pub use api::*;
 pub use browse::*;
+pub use cloud_backup::*;
 pub use command::*;
 pub use connect::*;
 pub use credit::*;
@@ -56,6 +59,7 @@ pub use stats::*;
 pub use storage::*;
 pub use streams::*;
 pub use transfer::*;
+pub use update::*;
 
 /// A cover image on disk plus the palette seed computed at import.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]

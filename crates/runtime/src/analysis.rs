@@ -994,7 +994,11 @@ impl Worker {
             self.publish(|s| s.prefs.sound_neural = Some(mode));
             self.save_prefs();
         }
-        let neural = Neural::of(mode);
+        let neural = if !ready && (self.effective_offline() || !p.allow_bg_previews()) {
+            Neural::default()
+        } else {
+            Neural::of(mode)
+        };
         if neural != self.analysis.neural() {
             log::info!("analysis: the sound model hears {}", match mode {
                 v::SoundNeural::Off => "nothing",

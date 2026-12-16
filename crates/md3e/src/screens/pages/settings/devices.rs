@@ -62,6 +62,9 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &
     {
         let PageState { net, mesh, .. } = &mut *pages;
         let mem = &mut net.devices;
+        // The switch of the whole group first («Подробно»), what it turns
+        // on under it.
+        enabled_row(ui, m, on, mem, now, out);
         let _ = titled(ui, Id::MeshDevices, |ui| {
             dimmed(ui, !on, |ui| {
                 if let Some(id) = device_list(ui, state, mem, mesh, out) {
@@ -77,7 +80,6 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &
             dimmed(ui, !on, |ui| nearby(ui, m, mesh, out));
         }
         keep_masters_row(ui, m, mem, now, out);
-        enabled_row(ui, m, on, mem, now, out);
         mesh_ui::overlays(ui, state, mesh, out);
     }
     if nav.is_some() {
@@ -104,8 +106,12 @@ fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &
     let n = m.device_count();
     let mut clicked = None;
     // A device seen for the first time after the list was drawn grows in.
-    let fresh: Vec<String> = if mem.primed { m.nodes.iter().filter(|d| !mem.seen.contains(&d.id)).map(|d| d.id.clone()).collect() } else { Vec::new() };
-    mem.seen = m.nodes.iter().map(|d| d.id.clone()).collect();
+    // The set is built again only when the devices changed, not every frame.
+    let changed = mem.seen.len() != m.nodes.len() || m.nodes.iter().any(|d| !mem.seen.contains(&d.id));
+    let fresh: Vec<String> = if mem.primed && changed { m.nodes.iter().filter(|d| !mem.seen.contains(&d.id)).map(|d| d.id.clone()).collect() } else { Vec::new() };
+    if changed {
+        mem.seen = m.nodes.iter().map(|d| d.id.clone()).collect();
+    }
     mem.primed = true;
     let old = ui.spacing().item_spacing.y;
     ui.spacing_mut().item_spacing.y = 2.0;
@@ -125,7 +131,7 @@ fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &
         salt: "this".to_owned(),
         kind: m.this.kind,
         look: mesh_ui::this_look(state),
-        name: this_name(m),
+        name: mesh_ui::this_name(m).to_owned(),
         line: this_line,
         position: Position::of(0, n),
         transfer: m.this.transfer,
@@ -183,17 +189,6 @@ fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &
 }
 
 /// This computer's name: the one set, else the computer's own.
-fn this_name(m: &MeshView) -> String {
-    let set = m.name_setting.trim();
-    if !set.is_empty() {
-        set.to_owned()
-    } else if !m.this.name.is_empty() {
-        m.this.name.clone()
-    } else {
-        i18n::settings_tabs().this_computer.to_owned()
-    }
-}
-
 /// The pairing code of this computer while it is in no ring: «042 917» in
 /// a pill, the digits tabular.
 fn code_chip(ui: &mut Ui, code: &str, s: crate::ColorScheme) {
@@ -448,11 +443,13 @@ mod tests {
     #[test]
     fn this_computer_goes_by_the_name_set_or_its_own() {
         let mut m = MeshView::default();
-        assert_eq!(this_name(&m), "Этот компьютер");
+        assert_eq!(mesh_ui::this_name(&m), "Этот компьютер");
         m.this.name = "DESKTOP-1".into();
-        assert_eq!(this_name(&m), "DESKTOP-1");
+        assert_eq!(mesh_ui::this_name(&m), "DESKTOP-1");
+        m.name_setting = "  ".into();
+        assert_eq!(mesh_ui::this_name(&m), "DESKTOP-1", "a blank name set is no name");
         m.name_setting = "Кабинет".into();
-        assert_eq!(this_name(&m), "Кабинет");
+        assert_eq!(mesh_ui::this_name(&m), "Кабинет");
     }
 
     fn view() -> ViewState {

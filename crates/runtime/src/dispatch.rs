@@ -874,7 +874,7 @@ impl Worker {
             | Command::ConnectRun { .. }
             | Command::ConnectReport(_)
             | Command::ApiTransfer { .. }) => self.connect_command(c),
-            Command::ReplicaRechecked { card, ok, failed } => self.replica_rechecked(card, ok, failed),
+            Command::ReplicaRechecked { card, ok, counts, failed } => self.replica_rechecked(card, ok, counts, failed),
             Command::ReplicaUndoTrash { ids } => self.replica_undo(ids),
             Command::ReplicaCopiesChanged => self.replica_soon(),
             Command::ReplicaFileKept => {
@@ -882,6 +882,20 @@ impl Worker {
                 self.quality.kick();
             }
             Command::PurgeLossless { masters, convert_tracks } => self.purge_lossless(masters, convert_tracks),
+            Command::CheckForUpdates { manual } => self.check_for_updates(manual),
+            Command::StartUpdateDownload => self.start_update_download(),
+            Command::InstallReadyUpdate => self.install_ready_update(),
+            Command::DismissUpdate { skip_version } => self.dismiss_update(skip_version),
+            Command::CloudBackupSetEnabled(on) => self.cloud_set_enabled(on),
+            Command::CloudBackupSetProvider(p) => self.cloud_set_provider(p),
+            Command::CloudBackupGDriveSignIn { client_id, client_secret } => self.cloud_gdrive_sign_in(client_id, client_secret),
+            Command::CloudBackupGDriveCancelSignIn => self.cloud_gdrive_cancel_sign_in(),
+            Command::CloudBackupGDriveDisconnect => self.cloud_gdrive_disconnect(),
+            Command::CloudBackupSetRcloneRemote(r) => self.cloud_set_rclone_remote(r),
+            Command::CloudBackupSetUploadLimit(kbps) => self.cloud_set_upload_limit(kbps),
+            Command::CloudBackupSyncNow => self.cloud_backup_sync_now(),
+            Command::CloudBackupCancel => self.cloud_backup_cancel(),
+            Command::CloudBackupRestore { hash } => self.cloud_backup_restore(hash),
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }
     }

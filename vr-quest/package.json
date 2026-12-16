@@ -1,0 +1,9 @@
+{
+  "name": "nikgob-quest",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve": "node scripts/serve.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

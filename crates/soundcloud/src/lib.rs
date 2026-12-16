@@ -158,13 +158,10 @@ struct Inner {
     token: Mutex<Option<String>>,
     me: Mutex<Option<api::Me>>,
     account: Mutex<AccountState>,
-    /// Bumped by every logout: a login or restore that started before is
+    /// Bumped by every account change: a login or restore that started before is
     /// dropped.
     generation: AtomicU64,
     store: token::Store,
-    /// A sign-in is being tried: a refusal of the new token is the login's
-    /// to handle, not a sign-out.
-    trying: AtomicBool,
     /// When the client id was last scraped because of refusals.
     rescraped_at: Mutex<Option<Instant>>,
     /// The `/me` likes count minus the tracks the last full read kept (stubs
@@ -255,8 +252,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Soundcloud {
     /// Builds the client and the service's runtime, and restores the saved
-    /// sign-in in the background.
+    /// sign-in locally without hitting the network at startup.
     pub fn new(config: SoundcloudConfig) -> Result<Arc<Self>, StreamError> {
+        Self::start(config, false)
+    }
+
+    /// Restore the token locally. The first account request loads the profile.
+    pub fn new_lazy(config: SoundcloudConfig) -> Result<Arc<Self>, StreamError> {
+        Self::start(config, false)
+    }
+
+    fn start(config: SoundcloudConfig, check_profile: bool) -> Result<Arc<Self>, StreamError> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("soundcloud")
@@ -288,7 +294,6 @@ impl Soundcloud {
                 account: Mutex::new(AccountState::LoggedOut),
                 generation: AtomicU64::new(0),
                 store,
-                trying: AtomicBool::new(false),
                 rescraped_at: Mutex::new(None),
                 likes_skew: Mutex::new(None),
                 likes_capped: AtomicBool::new(false),
@@ -307,7 +312,7 @@ impl Soundcloud {
             runtime: Runtime(Some(runtime)),
         });
         let inner = Arc::clone(&me.inner);
-        me.runtime.handle().spawn(async move { inner.restore().await });
+        me.runtime.handle().spawn(async move { inner.restore(check_profile).await });
         Ok(me)
     }
 
@@ -397,6 +402,11 @@ fn script_urls(html: &str) -> Vec<String> {
     out
 }
 
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds = headers.get("retry-after")?.to_str().ok()?.trim().parse::<u32>().ok()?;
+    Some(Duration::from_secs(u64::from(seconds)))
+}
+
 /// DataDome's answer (its bot check) instead of the API's.
 fn is_bot_check(headers: &reqwest::header::HeaderMap, body: &[u8]) -> bool {
     headers.contains_key("x-datadome") || headers.contains_key("x-dd-b") || {
@@ -459,10 +469,14 @@ impl Inner {
             return Err(StreamError::Parse("soundcloud.com without scripts".into()));
         }
         for url in scripts.iter().take(12) {
-            if let Ok(js) = self.fetch_text(url).await
-                && let Some(id) = find_client_id(&js)
-            {
-                return Ok(id);
+            match self.fetch_text(url).await {
+                Ok(js) => {
+                    if let Some(id) = find_client_id(&js) {
+                        return Ok(id);
+                    }
+                }
+                Err(e @ StreamError::RateLimited { .. }) => return Err(e),
+                Err(_) => continue,
             }
         }
         Err(StreamError::Parse("no client id in soundcloud.com's scripts".into()))
@@ -473,8 +487,8 @@ impl Inner {
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
         let body = resp.bytes().await.map_err(|e| StreamError::Network(e.without_url().to_string()))?;
-        if status == 403 && is_bot_check(&headers, &body) {
-            return Err(StreamError::RateLimited { retry_after: None });
+        if status == 429 || (status == 403 && is_bot_check(&headers, &body)) {
+            return Err(StreamError::RateLimited { retry_after: retry_after(&headers) });
         }
         if !(200..300).contains(&status) {
             return Err(StreamError::Http { status });
@@ -513,8 +527,7 @@ impl Inner {
         let resp = req.send().await.map_err(|e| StreamError::Network(e.without_url().to_string()))?;
         let status = resp.status().as_u16();
         let headers = resp.headers().clone();
-        let retry_after =
-            headers.get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).map(Duration::from_secs);
+        let retry_after = retry_after(&headers);
         let body = resp.bytes().await.map_err(|e| StreamError::Network(e.without_url().to_string()))?;
         match status {
             200..=299 => Ok(Answer::Ok(body.to_vec())),
@@ -684,20 +697,12 @@ impl Inner {
     /// The token was refused: the account must sign in again, and the
     /// saved copy must not come back.
     fn token_refused(&self, generation: u64, used: Option<&str>) {
-        if self.generation.load(Ordering::SeqCst) != generation {
+        let mut current = lock(&self.token);
+        if self.generation.load(Ordering::SeqCst) != generation || current.as_deref() != used {
             return;
         }
-        {
-            let mut current = lock(&self.token);
-            if current.as_deref() != used {
-                return;
-            }
-            current.take();
-        }
-        // A sign-in being tried: the login restores the old one itself.
-        if self.trying.load(Ordering::SeqCst) {
-            return;
-        }
+        current.take();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         log::warn!("soundcloud: the sign-in was refused");
         *lock(&self.me) = None;
         *self.account() = AccountState::SessionExpired;
@@ -705,18 +710,19 @@ impl Inner {
     }
 
     /// The saved sign-in, at the start.
-    async fn restore(&self) {
-        let generation = self.generation.load(Ordering::SeqCst);
+    async fn restore(&self, check_profile: bool) {
         let Some(token) = self.store.load().await else { return };
-        if self.generation.load(Ordering::SeqCst) != generation || self.token().is_some() {
+        {
+            let mut current = lock(&self.token);
+            if self.generation.load(Ordering::SeqCst) != 0 || current.is_some() {
+                return;
+            }
+            *current = Some(token);
+            *self.account() = AccountState::LoggedIn { name: "SoundCloud".into(), premium: None, audio: true };
+        }
+        if !check_profile {
             return;
         }
-        *lock(&self.token) = Some(token);
-        *self.account() = AccountState::LoggedIn {
-            name: "SoundCloud".into(),
-            premium: None,
-            audio: true,
-        };
         match self.load_me().await {
             Ok(_) => log::info!("soundcloud: signed in again"),
             // Offline at the start: the sign-in stays, /me is asked later.
@@ -724,22 +730,31 @@ impl Inner {
         }
     }
 
-    /// `/me`, kept; sets the account's name.
-    async fn load_me(&self) -> Result<api::Me, StreamError> {
-        let generation = self.generation.load(Ordering::SeqCst);
-        let me: api::Me = self.get(Lane::SignedIn, "/me", &[], true).await?;
+    async fn profile(&self, token: Option<String>) -> Result<api::Me, StreamError> {
+        let request = self.request_as(reqwest::Method::GET, "/me", &[], true, token);
+        let body = self.gate.run(Lane::SignedIn, request).await?;
+        let me: api::Me = serde_json::from_slice(&body).map_err(|e| StreamError::Parse(format!("/me: {e}")))?;
         if me.id == 0 {
             return Err(StreamError::Parse("/me without an id".into()));
         }
-        if self.generation.load(Ordering::SeqCst) == generation && self.token().is_some() {
-            let name = me.full_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| me.username.clone());
-            *self.account() = AccountState::LoggedIn {
-                name,
-                premium: None,
-                audio: true,
-            };
-            *lock(&self.me) = Some(me.clone());
+        Ok(me)
+    }
+
+    /// The caller holds the token lock, so logout cannot split a profile update.
+    fn keep_profile(&self, me: api::Me) {
+        let name = me.full_name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| me.username.clone());
+        *self.account() = AccountState::LoggedIn { name, premium: None, audio: true };
+        *lock(&self.me) = Some(me);
+    }
+
+    async fn load_me(&self) -> Result<api::Me, StreamError> {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let me = self.profile(self.token()).await?;
+        let current = lock(&self.token);
+        if self.generation.load(Ordering::SeqCst) != generation || current.is_none() {
+            return Err(StreamError::NotLoggedIn);
         }
+        self.keep_profile(me.clone());
         Ok(me)
     }
 
@@ -761,40 +776,31 @@ impl Inner {
             ));
         };
         let generation = self.generation.load(Ordering::SeqCst);
-        let before = lock(&self.token).replace(token.clone());
-        let account_before = self.account().clone();
-        let me_before = lock(&self.me).take();
-        self.trying.store(true, Ordering::SeqCst);
-        let result = self.load_me().await;
-        self.trying.store(false, Ordering::SeqCst);
-        match result {
-            Ok(_) if self.generation.load(Ordering::SeqCst) == generation => {
-                self.store.save(&token);
-                log::info!("soundcloud: signed in");
-                Ok(())
+        // A tentative cookie is only sent to /me. Catalogue calls keep using
+        // the previous sign-in until the user and token have been verified.
+        let me = self.profile(Some(token.clone())).await.map_err(|e| {
+            if matches!(e, StreamError::NotLoggedIn) {
+                StreamError::Network(backend_in(nikgob_core::i18n::locale()).soundcloud_login_refused.into())
+            } else {
+                e
             }
-            Ok(_) => Err(StreamError::NotLoggedIn),
-            Err(e) => {
-                if self.generation.load(Ordering::SeqCst) == generation {
-                    // The old sign-in, if any, holds with its account.
-                    *lock(&self.token) = before;
-                    *self.account() = account_before;
-                    *lock(&self.me) = me_before;
-                }
-                if matches!(e, StreamError::NotLoggedIn) {
-                    Err(StreamError::Network(
-                        backend_in(nikgob_core::i18n::locale()).soundcloud_login_refused.into(),
-                    ))
-                } else {
-                    Err(e)
-                }
-            }
+        })?;
+        let mut current = lock(&self.token);
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return Err(StreamError::NotLoggedIn);
         }
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.store.save(&token);
+        *current = Some(token);
+        self.keep_profile(me);
+        log::info!("soundcloud: signed in");
+        Ok(())
     }
 
     fn logout(&self) {
+        let mut current = lock(&self.token);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.token) = None;
+        *current = None;
         *lock(&self.me) = None;
         *self.account() = AccountState::LoggedOut;
         lock(&self.permalinks).clear();
@@ -1344,6 +1350,9 @@ impl Inner {
     /// again (its `track_authorization` and stream urls expire).
     async fn plan(&self, id: &str, fresh: bool) -> Result<(hls::Plan, u32), StreamError> {
         let t = self.raw_track(id, fresh).await?;
+        if t.preview_only() || t.policy.as_deref() == Some("BLOCK") {
+            return Err(StreamError::Unavailable);
+        }
         let Some(tc) = t.playable_transcoding() else {
             if t.drm_only() {
                 log::info!("soundcloud: track {id} has only encrypted streams");
@@ -1604,7 +1613,9 @@ impl StreamService for Soundcloud {
         // error would only be a failed read. The listing just shown usually
         // has the track already. The lookup gives up (and is stopped) once
         // the track is no longer wanted.
-        if tokio::runtime::Handle::try_current().is_err() {
+        let listing = if let Some(t) = self.inner.raw.get(&id) {
+            Some(t)
+        } else if tokio::runtime::Handle::try_current().is_err() {
             let inner = Arc::clone(&self.inner);
             let probe = id.clone();
             let looked = wait_while(
@@ -1612,13 +1623,16 @@ impl StreamService for Soundcloud {
                 async move { inner.raw_track(&probe, false).await },
                 wanted,
             );
-            match looked {
-                Some(Ok(t)) if t.playable_transcoding().is_none() && t.drm_only() => {
-                    log::info!("soundcloud: track {id} has only encrypted streams");
-                    return Err(StreamError::Drm);
-                }
-                Some(_) => {}
-                None => return Err(StreamError::Network("no longer wanted".into())),
+            Some(looked.ok_or_else(|| StreamError::Network("no longer wanted".into()))??)
+        } else {
+            None
+        };
+        if let Some(t) = listing {
+            if t.drm_only() {
+                return Err(StreamError::Drm);
+            }
+            if t.preview_only() || t.policy.as_deref() == Some("BLOCK") {
+                return Err(StreamError::Unavailable);
             }
         }
         let inner = Arc::clone(&self.inner);
@@ -1774,6 +1788,190 @@ mod tests {
     }
 
     use super::*;
+
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn phone() -> (tempfile::TempDir, MockServer, Arc<Soundcloud>) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockServer::start().await;
+        let mut cfg = SoundcloudConfig::new(dir.path().to_owned());
+        cfg.api_base = server.uri();
+        cfg.site = server.uri();
+        cfg.memory_store = true;
+        std::fs::write(client_id_path(dir.path()), "a".repeat(32)).unwrap();
+        let sc = Soundcloud::new_lazy(cfg).unwrap();
+        (dir, server, sc)
+    }
+
+    #[tokio::test]
+    async fn oauth_cookie_is_verified_before_storage_and_sent_on_library_calls() {
+        let (_dir, server, sc) = phone().await;
+        Mock::given(method("GET"))
+            .and(path("/me"))
+            .and(header("Authorization", "OAuth 2-1-2-example"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 42, "username": "listener", "full_name": "Test Listener"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/42/track_likes"))
+            .and(header("Authorization", "OAuth 2-1-2-example"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "collection": [{"track": {"id": 23, "title": "Liked track"}}],
+                "next_href": null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(sc.login(LoginInput::Cookies("other=unrelated".into())).await.is_err());
+        assert_eq!(sc.inner.store.load().await, None);
+        sc.login(LoginInput::Cookies("other=x; oauth_token=2-1-2-example; locale=en".into())).await.unwrap();
+        assert!(matches!(sc.account(), Account::LoggedIn { name, .. } if name == "Test Listener"));
+        assert_eq!(sc.inner.store.load().await.as_deref(), Some("2-1-2-example"));
+        let head = sc.liked_head().await.unwrap();
+        assert_eq!(head.total, Some(1));
+        assert_eq!(head.tracks[0].id.id, "23");
+        sc.logout();
+        assert_eq!(sc.inner.store.load().await, None);
+        assert_eq!(sc.account(), Account::LoggedOut);
+        assert!(matches!(sc.liked_head().await, Err(StreamError::NotLoggedIn)));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_restore_waits_for_a_library_call_and_forgets_an_expired_session() {
+        let (_dir, server, sc) = phone().await;
+        sc.inner.store.save("old-token");
+        sc.inner.restore(false).await;
+        assert!(sc.account().is_logged_in());
+        assert!(server.received_requests().await.unwrap().is_empty());
+        Mock::given(path("/me"))
+            .and(header("Authorization", "OAuth old-token"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/search/tracks")).respond_with(ResponseTemplate::new(200)).expect(1).mount(&server).await;
+        assert!(matches!(sc.liked().await, Err(StreamError::NotLoggedIn)));
+        assert!(matches!(sc.account(), Account::Failed(_)));
+        assert_eq!(sc.inner.store.load().await, None);
+        assert!(matches!(sc.liked().await, Err(StreamError::NotLoggedIn)));
+    }
+
+    #[tokio::test]
+    async fn a_refused_web_cookie_is_never_saved() {
+        let (_dir, server, sc) = phone().await;
+        Mock::given(path("/me"))
+            .and(header("Authorization", "OAuth expired"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/search/tracks"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = sc.login(LoginInput::Cookies("oauth_token=expired".into())).await;
+        assert!(matches!(result, Err(StreamError::Network(_))));
+        assert_eq!(sc.account(), Account::LoggedOut);
+        assert_eq!(sc.inner.store.load().await, None);
+    }
+
+    #[tokio::test]
+    async fn retry_after_on_catalogue_pauses_login_without_another_request() {
+        let (_dir, server, sc) = phone().await;
+        Mock::given(path("/tracks/5"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "900"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(matches!(sc.track("5").await,
+            Err(StreamError::RateLimited { retry_after: Some(d) }) if d == Duration::from_secs(900)));
+        assert!(sc.paused_until().is_some());
+        assert!(matches!(sc.login(LoginInput::Cookies("oauth_token=test".into())).await,
+            Err(StreamError::RateLimited { retry_after: Some(d) }) if d > Duration::from_secs(850)));
+        assert!(!sc.signed_in());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clear_aac_uses_the_track_authorization_and_resolves_the_hls_playlist() {
+        let (_dir, server, sc) = phone().await;
+        let base = server.uri();
+        Mock::given(path("/tracks/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 7, "title": "Playable", "track_authorization": "ticket",
+                "media": {"transcodings": [{
+                    "url": format!("{base}/media"), "preset": "aac_96k",
+                    "format": {"protocol": "hls", "mime_type": "audio/mp4"}
+                }]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/media"))
+            .and(wiremock::matchers::query_param("track_authorization", "ticket"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "url": format!("{base}/stream.m3u8")
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let playlist = format!("#EXTM3U\n#EXT-X-MAP:URI=\"{base}/init.mp4\"\n#EXTINF:8,\n{base}/1.m4s\n");
+        Mock::given(path("/stream.m3u8"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(playlist))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert!(sc.track("7").await.unwrap().playable);
+        let (plan, kbps) = sc.inner.plan("7", false).await.unwrap();
+        assert_eq!(kbps, 96);
+        assert_eq!(plan.init, format!("{base}/init.mp4"));
+        assert_eq!(plan.segments, vec![(format!("{base}/1.m4s"), 8.0)]);
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn playlist_throttling_preserves_retry_after() {
+        let (_dir, server, sc) = phone().await;
+        Mock::given(path("/stream.m3u8"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "90"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let result = sc.inner.fetch_text(&format!("{}/stream.m3u8", server.uri())).await;
+        assert_eq!(result, Err(StreamError::RateLimited { retry_after: Some(Duration::from_secs(90)) }));
+    }
+
+    #[tokio::test]
+    async fn go_plus_and_preview_listings_refuse_audio_without_requesting_encrypted_media() {
+        let (_dir, server, sc) = phone().await;
+        for (id, policy, protocol, preview) in [(5, "ALLOW", "ctr-encrypted-hls", false), (6, "SNIP", "hls", true)] {
+            Mock::given(path(format!("/tracks/{id}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": id, "title": "Restricted", "policy": policy, "full_duration": 190000,
+                    "media": {"transcodings": [{
+                        "url": format!("{}/media", server.uri()), "snipped": preview,
+                        "format": {"protocol": protocol, "mime_type": "audio/mp4"}
+                    }]}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let key = id.to_string();
+            let track = sc.track(&key).await.unwrap();
+            assert_eq!(track.playable, cfg!(windows) && !preview);
+            assert_eq!(track.duration_ms, Some(190000));
+            let expected = if preview { StreamError::Unavailable } else { StreamError::Drm };
+            assert_eq!(sc.open_audio(&key).err(), Some(expected.clone()));
+            assert_eq!(sc.inner.plan(&key, false).await.err(), Some(expected));
+        }
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    }
 
     #[test]
     fn the_client_id_is_found_in_a_script() {

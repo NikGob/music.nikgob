@@ -839,7 +839,7 @@ impl Worker {
     /// in the background, those whose own cover is small and that were not
     /// asked lately.
     pub(crate) fn kick_hd_covers(&mut self, albums: impl IntoIterator<Item = ReleaseId>) {
-        if self.effective_offline() {
+        if !self.background_enrichment() {
             return;
         }
         let meta = self.import.as_ref().filter(|s| s.config().fetch_cover_online).and_then(|s| s.metadata());
@@ -859,7 +859,8 @@ impl Worker {
         let lib = self.lib.clone();
         let root = self.res.root().to_owned();
         let asked = self.hd_asked.clone();
-        self.streaming.spawn_reporting(move |tx| async move {
+        let ready = self.enrichment_ready.subscribe();
+        self.streaming.spawn_reporting(move |tx| crate::enrich::run_when_ready(ready, async move {
             let probe_lib = lib.clone();
             let wants = tokio::task::spawn_blocking(move || {
                 let mut wants = Vec::new();
@@ -919,7 +920,7 @@ impl Worker {
                     return;
                 }
             }
-        });
+        }));
     }
 
     /// A larger cover was found for `id`: the worlds on screen take it.

@@ -113,7 +113,7 @@ impl Worker {
     /// A source the user turned on or set up can search now: everything not
     /// found is searched for again, there too.
     pub(crate) fn wish_sources_ready(&mut self) {
-        if self.streaming.wish.enabled.is_empty() {
+        if !self.background_upgrades() || self.streaming.wish.enabled.is_empty() {
             return;
         }
         let keys: Vec<SourceKey> = self.download_sources().iter().map(|s| s.key()).collect();
@@ -132,7 +132,7 @@ impl Worker {
         }
         self.streaming.wish.enabled.retain(|k| !keys.contains(k));
         if self.streaming.wish.enabled.len() < before {
-            self.wish_retry_all();
+            self.wish_retry_all(false);
         }
     }
 
@@ -161,7 +161,7 @@ impl Worker {
 
     /// Something can search for the items by itself.
     pub(crate) fn can_download(&self) -> bool {
-        !self.download_sources().is_empty()
+        !self.effective_offline() && !self.download_sources().is_empty()
     }
 
     /// The quality of the copy `item`'s track has (saved from YouTube),

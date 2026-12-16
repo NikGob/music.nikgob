@@ -433,28 +433,9 @@ impl Youtube {
         self
     }
 
-    /// Gets the client ready in the background (visitor data, client
-    /// version, a pooled connection), so the first search of a session does
-    /// not pay for it (~2.2 s instead of ~0.6 s). One small request.
-    pub fn warm_up(&self) {
-        let http = self.inner.http.clone();
-        self.runtime.handle().spawn(async move {
-            let _ = http
-                .get("https://www.youtube.com/generate_204")
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await;
-        });
-        let inner = Arc::clone(&self.inner);
-        self.runtime.handle().spawn(async move {
-            let started = std::time::Instant::now();
-            match player::no_panic(inner.rp.query().music_search_suggestion("music")).await {
-                Ok(Ok(_)) => log::debug!("youtube: warmed up in {} ms", started.elapsed().as_millis()),
-                Ok(Err(e)) => log::info!("youtube: warm-up failed: {e}"),
-                Err(panic) => log::info!("youtube: warm-up failed: RustyPipe failed: {panic}"),
-            }
-        });
-    }
+    /// Kept for hosts that call this at launch. Visitor data is obtained
+    /// on the first real request, when the network is known to be wanted.
+    pub fn warm_up(&self) {}
 
     /// Opens an audio stream whose range fetches and reads are capped at `max_bytes`.
     pub fn open_audio_prefix(&self, id: &str, max_bytes: u64) -> Result<Box<dyn AudioStream>, StreamError> {

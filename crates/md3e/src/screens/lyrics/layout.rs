@@ -448,6 +448,7 @@ pub(super) struct Breaks {
     pub(super) text: String,
     pub(super) wrap: f32,
     pub(super) big: f32,
+    epoch: (u32, u64),
     pub(super) forced: String,
     pub(super) height: f32,
     /// Width of the widest row at BIG.
@@ -460,8 +461,9 @@ pub(super) struct Breaks {
 /// Kept shared, so taking it every frame for every line copies no text.
 pub(super) fn fixed_breaks(painter: &egui::Painter, id: egui::Id, text: &str, wrap: f32, big: f32) -> Arc<Breaks> {
     let ctx = painter.ctx();
+    let epoch = crate::typography::render_epoch(painter);
     if let Some(b) = ctx.data(|d| d.get_temp::<Arc<Breaks>>(id))
-        && b.text == text && b.wrap == wrap && b.big == big
+        && b.epoch == epoch && b.text == text && b.wrap == wrap && b.big == big
     {
         return b;
     }
@@ -470,7 +472,7 @@ pub(super) fn fixed_breaks(painter: &egui::Painter, id: egui::Id, text: &str, wr
     let g = crate::typography::layout(painter, job);
     let forced = g.rows.iter().map(|r| r.row.glyphs.iter().map(|gl| gl.chr).collect::<String>()).collect::<Vec<_>>().join("\n");
     let size = fixed_layout(painter, &forced, big).size();
-    let b = Arc::new(Breaks { text: text.to_owned(), wrap, big, forced, height: size.y, width: size.x });
+    let b = Arc::new(Breaks { text: text.to_owned(), wrap, big, epoch, forced, height: size.y, width: size.x });
     ctx.data_mut(|d| d.insert_temp(id, b.clone()));
     b
 }
@@ -486,6 +488,7 @@ pub(super) struct LineGalleys {
     forced: String,
     small_sz: u32,
     big_sz: u32,
+    epoch: (u32, u64),
     pub(super) small: Arc<Galley>,
     pub(super) big: Arc<Galley>,
 }
@@ -493,7 +496,9 @@ pub(super) struct LineGalleys {
 pub(super) fn cached_line_galleys(painter: &egui::Painter, id: egui::Id, forced: &str, small: f32, big: f32) -> Arc<LineGalleys> {
     let ctx = painter.ctx();
     let (small_sz, big_sz) = (small.to_bits(), big.to_bits());
+    let epoch = crate::typography::render_epoch(painter);
     if let Some(g) = ctx.data(|d| d.get_temp::<Arc<LineGalleys>>(id))
+        && g.epoch == epoch
         && g.small_sz == small_sz
         && g.big_sz == big_sz
         && g.forced == forced
@@ -504,6 +509,7 @@ pub(super) fn cached_line_galleys(painter: &egui::Painter, id: egui::Id, forced:
         forced: forced.to_owned(),
         small_sz,
         big_sz,
+        epoch,
         small: fixed_layout(painter, forced, small),
         big: fixed_layout(painter, forced, big),
     });
@@ -517,13 +523,16 @@ struct SubGalley {
     text: String,
     wrap: u32,
     size: u32,
+    epoch: (u32, u64),
     galley: Arc<Galley>,
 }
 
 pub(super) fn cached_sub_galley(painter: &egui::Painter, id: egui::Id, text: &str, wrap: f32, size: f32) -> Arc<Galley> {
     let ctx = painter.ctx();
     let (wrap_b, size_b) = (wrap.to_bits(), size.to_bits());
+    let epoch = crate::typography::render_epoch(painter);
     if let Some(entry) = ctx.data(|d| d.get_temp::<Arc<SubGalley>>(id))
+        && entry.epoch == epoch
         && entry.wrap == wrap_b
         && entry.size == size_b
         && entry.text == text
@@ -533,7 +542,7 @@ pub(super) fn cached_sub_galley(painter: &egui::Painter, id: egui::Id, text: &st
     let mut job = LayoutJob::single_section(text.to_owned(), style_at(size).text_format(Color32::WHITE));
     job.wrap.max_width = wrap;
     let galley = crate::typography::layout(painter, job);
-    let entry = Arc::new(SubGalley { text: text.to_owned(), wrap: wrap_b, size: size_b, galley: galley.clone() });
+    let entry = Arc::new(SubGalley { text: text.to_owned(), wrap: wrap_b, size: size_b, epoch, galley: galley.clone() });
     ctx.data_mut(|d| d.insert_temp(id, entry));
     galley
 }

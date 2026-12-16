@@ -274,7 +274,7 @@ pub(super) fn page(
     // axis lock keeps a horizontal swipe from nudging them, and drags
     // claimed elsewhere leave them still.
     let mut area = if crate::is_phone(&ctx) {
-        crate::vertical_scroll(&rui, ("settings-rows", tab), false, !crate::is_horizontal_drag(&ctx))
+        crate::vertical_scroll(&rui, ("settings-rows", tab), false, !crate::is_horizontal_drag(&ctx) && !crate::is_control_drag(&ctx))
     } else {
         use egui::containers::scroll_area::ScrollSource;
         egui::ScrollArea::vertical()
@@ -301,7 +301,7 @@ pub(super) fn page(
             settings_help::TAB_LOOK => look::show(ui, &mut p, out),
             settings_help::TAB_SERVICES => services::show(ui, state, &mut p, pages, out),
             settings_help::TAB_DOWNLOADS => downloads::show(ui, state, &mut p, pages, out),
-            settings_help::TAB_NET => net::show(ui, state, pages, out),
+            settings_help::TAB_NET => net::show(ui, state, &mut p, pages, out),
             _ => system::show(ui, state, &mut p, pages, out),
         }
         // Beside the stage the ⓘ cards have no sample of their own.
@@ -422,7 +422,9 @@ fn follow(
     changed: bool,
 ) -> StageRequest {
     let now = anim::now(ctx);
-    let pointer = ctx.pointer_hover_pos();
+    let pointer = (!crate::is_scroll_hover_suppressed(ctx))
+        .then(|| ctx.pointer_hover_pos())
+        .flatten();
     let down = ctx.input(|i| i.pointer.any_down());
     // The row and option under the pointer: an open menu's item first (it
     // lies over other rows), then the row's own buttons.

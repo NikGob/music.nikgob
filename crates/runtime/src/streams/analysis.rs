@@ -535,7 +535,11 @@ fn stream_outcome(e: StreamError) -> Outcome {
 
 impl Worker {
     fn stream_analysis_on(&self) -> bool {
-        self.compute && self.state.read().prefs.stream_analysis
+        if !self.compute || self.effective_offline() {
+            return false;
+        }
+        let s = self.state.read();
+        s.prefs.stream_analysis && s.prefs.allow_bg_previews()
     }
 
     /// Hands a job to the analysis thread (started on the first one); the
@@ -621,6 +625,9 @@ impl Worker {
     /// «Моя волна» asks for the new songs it is about to play
     /// ([`Worker::wave_asked`]).
     pub(crate) fn want_preview(&mut self, track: TrackId, video: Option<String>) {
+        if !self.stream_analysis_on() {
+            return;
+        }
         let a = &mut self.streaming.analysis;
         if a.previewed.contains(&track) || a.wanted.iter().any(|(t, _)| *t == track) || self.analysis.index().read().contains(track) {
             return;
@@ -862,6 +869,9 @@ impl Worker {
     /// Starts the next background track if everything allows it (see the
     /// module docs).
     pub(crate) fn stream_analysis_step(&mut self) {
+        if !self.background_ready() {
+            return;
+        }
         let now = Instant::now();
         let a = &self.streaming.analysis;
         if a.busy.is_some()
@@ -898,10 +908,6 @@ impl Worker {
         // Playback and its lookups go first.
         if self.streams_idle() {
             self.analysis_held("the app is idle");
-            return;
-        }
-        if self.status == v::Status::Buffering {
-            self.analysis_held("playback is buffering");
             return;
         }
         if !self.streaming.resolving.is_empty() {
@@ -1114,24 +1120,30 @@ impl Worker {
         self.streaming.analysis.busy = Some((track, Step::Free));
         self.count_free();
         log::info!("stream analysis: looking for a free preview of new music {track}");
-        self.streaming.spawn(async move {
+        let state = self.state.clone();
+        self.streaming.spawn(nikgob_metadata::in_background(async move {
+            let allowed = || {
+                let s = state.read();
+                Self::sync_allowed(&s) && s.prefs.stream_analysis && s.prefs.allow_bg_previews()
+            };
             let by_isrc = match (deezer, isrc.as_deref()) {
-                (None, Some(code)) => meta.deezer.preview_by_isrc(code).await.ok().flatten(),
+                (None, Some(code)) if allowed() => meta.deezer.preview_by_isrc(code).await.ok().flatten(),
                 _ => None,
             };
             let url = match by_isrc {
                 Some(url) => Ok(Some(url)),
-                None => meta.deezer.preview_url(deezer, &artist, &title, duration).await,
+                None if allowed() => meta.deezer.preview_url(deezer, &artist, &title, duration).await,
+                None => Ok(None),
             };
             let found = match url {
-                Ok(Some(url)) => match meta.deezer.download_preview(&url).await {
+                Ok(Some(url)) if allowed() => match meta.deezer.download_preview(&url).await {
                     Ok(bytes) if !bytes.is_empty() => Some((bytes, ext_of(&url))),
                     _ => None,
                 },
                 _ => None,
             };
             Msg::FreePreview { track, found }
-        });
+        }));
         true
     }
 
@@ -1198,6 +1210,9 @@ impl Worker {
             return;
         }
         self.streaming.analysis.busy = None;
+        if !self.background_ready() || !self.stream_analysis_on() {
+            return;
+        }
         match found {
             Found::Hit(hit) => {
                 // YouTube Music began to play meanwhile: the song (attached

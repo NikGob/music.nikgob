@@ -5,7 +5,7 @@
 use std::f32::consts::TAU;
 
 use egui::{
-    Align2, Color32, Context, Id, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, epaint::PathShape, pos2,
+    Align2, Color32, Context, Id, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2, epaint::PathShape, pos2,
     vec2,
 };
 
@@ -181,6 +181,9 @@ impl Slider {
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let id = ui.id().with(self.id);
         let response = ui.interact(rect, id, Sense::click_and_drag());
+        if !crate::suppress_hover(&ctx) && (response.hovered() || response.dragged()) {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         let to_value = |p: Pos2| ((p.x - rect.left()) / rect.width().max(1e-6)).clamp(0.0, 1.0);
         let mut dragging = None;
@@ -587,8 +590,26 @@ impl Slider {
                     }
                 }
 
+                let hovered = !crate::suppress_hover(&ctx)
+                    && (response.hovered() || response.contains_pointer());
+                let hover_k = anim::fraction(
+                    &ctx,
+                    id.with("hover"),
+                    f32::from(u8::from(hovered || pressed)),
+                    theme.motion.fast_effects,
+                )
+                .clamp(0.0, 1.0);
                 // Handle bar.
                 let handle = Rect::from_center_size(pos2(x, cy), vec2(handle_w, height));
+                if hover_k > 0.01 {
+                    paint::container_smooth(
+                        ui.painter(),
+                        handle.expand(3.0),
+                        Radii::all(shape::FULL),
+                        active.gamma_multiply(0.12 * hover_k),
+                        Stroke::NONE,
+                    );
+                }
                 paint::container_smooth(
                     ui.painter(),
                     handle,
@@ -686,8 +707,80 @@ pub fn wave_line(
     wave_path(ui, x0, x1, cy, amplitude, wavelength, phase, stroke, stroke.width * 0.5);
 }
 
+fn smootherstep(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+}
+
+fn smootherstep_deriv(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    30.0 * t * t * (1.0 - t) * (1.0 - t)
+}
+
+/// Centerline samples and analytic unit left-normals for a wavy ribbon from
+/// `x0` to `x1` around `cy`. A quintic smootherstep envelope tapers amplitude
+/// to zero (with zero slope and curvature) over `0.40 * wavelength` at both
+/// ends so the wave leaves and meets the caps calm and horizontal.
+fn wave_samples(
+    x0: f32,
+    x1: f32,
+    cy: f32,
+    amplitude: f32,
+    wavelength: f32,
+    phase: f32,
+    width: f32,
+    ppp: f32,
+) -> (Vec<Pos2>, Vec<Vec2>) {
+    let span = x1 - x0;
+    let wavelength = wavelength.max(4.0);
+    let k = TAU / wavelength;
+    let feather = 1.0 / ppp.max(0.5);
+    let outer = width * 0.5 + feather * 0.5;
+    let max_amp = if outer > 0.0 { 0.75 / (outer * k * k) } else { amplitude };
+    let amp = amplitude.max(0.0).min(max_amp);
+    let fade = (wavelength * 0.40).max(1.0);
+    let step = 1.0_f32.min(1.0 / ppp.max(0.5)).min((wavelength / 32.0).max(0.5)).max(0.5);
+
+    let est = (span / step).ceil().max(1.0) as usize + 2;
+    let mut pts = Vec::with_capacity(est);
+    let mut normals = Vec::with_capacity(est);
+    let sample = |x: f32| {
+        let u = (x - x0) / fade;
+        let v = (x1 - x) / fade;
+        let a = smootherstep(u);
+        let b = smootherstep(v);
+        let env = a * b;
+        let d_env = (smootherstep_deriv(u) * b - a * smootherstep_deriv(v)) / fade;
+        let theta = k * (x1 - x) - phase;
+        let (sin_t, cos_t) = theta.sin_cos();
+        let y = cy + amp * env * sin_t;
+        let dy_dx = amp * (d_env * sin_t - k * env * cos_t);
+        (pos2(x, y), vec2(-dy_dx, 1.0).normalized())
+    };
+
+    let mut x = x0;
+    while x < x1 - 1e-3 {
+        let (p, n) = sample(x);
+        pts.push(p);
+        normals.push(n);
+        x += step;
+    }
+    if pts.last().is_none_or(|p| (x1 - p.x).abs() > 1e-3) {
+        let (p, n) = sample(x1);
+        pts.push(p);
+        normals.push(n);
+    } else if let Some(last) = pts.last_mut() {
+        *last = pos2(x1, cy);
+        if let Some(n) = normals.last_mut() {
+            *n = vec2(0.0, 1.0);
+        }
+    }
+    (pts, normals)
+}
+
 /// [`wave_line`] whose end at `x1` has corners of radius `end_radius` (up to
-/// half the stroke width, which is the round cap).
+/// half the stroke width, which is the round cap). Rendered as one continuous
+/// zero-overdraw antialiased ribbon mesh with integrated caps.
 #[allow(clippy::too_many_arguments)]
 fn wave_path(
     ui: &Ui,
@@ -700,30 +793,24 @@ fn wave_path(
     stroke: Stroke,
     end_radius: f32,
 ) {
-    if x1 <= x0 {
-        ui.painter().circle_filled(pos2(x0, cy), stroke.width * 0.5, stroke.color);
+    if stroke.width <= 0.0 || stroke.color.a() == 0 {
         return;
     }
-    let step = 3.5;
-    let n = ((x1 - x0) / step).ceil().max(1.0) as usize;
-    let k = TAU / wavelength;
-    let pts: Vec<Pos2> = (0..=n)
-        .map(|i| {
-            let x = x0 + (x1 - x0) * i as f32 / n as f32;
-            pos2(x, cy + amplitude * (k * (x1 - x) - phase).sin())
-        })
-        .collect();
-    let (first, last) = (pts[0], pts[pts.len() - 1]);
-    let half = stroke.width * 0.5;
-    ui.painter().add(Shape::Path(PathShape::line(pts, stroke)));
-    ui.painter().circle_filled(first, half, stroke.color);
-    if end_radius >= half - 0.01 {
-        ui.painter().circle_filled(last, half, stroke.color);
-    } else {
-        let cap = Rect::from_min_max(pos2(last.x, last.y - half), pos2(last.x + half, last.y + half));
-        let r = end_radius.max(0.0);
-        paint::container_smooth(ui.painter(), cap, Radii([0.0, r, r, 0.0]), stroke.color, Stroke::NONE);
+    let ppp = ui.painter().pixels_per_point().max(0.5);
+    let feather = 1.0 / ppp;
+    if x1 <= x0 + 1e-3 {
+        ui.painter().add(paint::smooth_disc(pos2(x0, cy), stroke.width * 0.5, stroke.color, feather));
+        return;
     }
+    let (pts, normals) = wave_samples(x0, x1, cy, amplitude, wavelength, phase, stroke.width, ppp);
+    ui.painter().add(paint::ribbon_with_normals(
+        &pts,
+        &normals,
+        stroke.width,
+        stroke.color,
+        feather,
+        end_radius,
+    ));
 }
 
 /// A straight piece of a track at its exact place: a line segment would be
@@ -770,7 +857,7 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
         let id = ui.id().with(id_salt);
         let f = anim::fraction(ui.ctx(), id, fraction.clamp(0.0, 1.0), theme.motion.default_effects);
         let cy = rect.center().y;
-        let thick = 4.0;
+        let thick: f32 = 4.0;
         let x = rect.left() + f * rect.width();
         let active_col = glass.map_or(s.primary, |st| st.active);
         let stop_col = glass.map_or(s.primary, |st| st.stop_dot);
@@ -779,17 +866,21 @@ pub fn wavy_progress_on(ui: &mut Ui, id_salt: impl egui::AsId, fraction: f32, wi
         } else {
             glass.map_or(3.0, |st| st.wave_amplitude)
         };
-        let phase = (anim::now(ui.ctx()) as f32 * 0.6).fract() * TAU;
-        wave_line(
-            ui,
-            rect.left() + thick * 0.5,
-            (x - thick * 0.5).max(rect.left() + thick * 0.5),
-            cy,
-            amp,
-            40.0,
-            phase,
-            Stroke::new(thick, active_col),
-        );
+        let active_span = x - rect.left();
+        if active_span > 0.5 {
+            let thick_active = thick.min(active_span);
+            let phase = (anim::now(ui.ctx()) as f32 * 0.6).fract() * TAU;
+            wave_line(
+                ui,
+                rect.left() + thick_active * 0.5,
+                (x - thick_active * 0.5).max(rect.left() + thick_active * 0.5),
+                cy,
+                amp,
+                40.0,
+                phase,
+                Stroke::new(thick_active, active_col),
+            );
+        }
         let track_start = x + 4.0 + thick * 0.5;
         if track_start < rect.right() - thick * 0.5 {
             smooth_segment(ui.painter(), 
@@ -820,6 +911,9 @@ pub fn wavy_progress_indeterminate(ui: &mut Ui, width: f32) -> Response {
     let cy = rect.center().y;
     let thick = 4.0;
     let (left, right) = (rect.left() + thick * 0.5, rect.right() - thick * 0.5);
+    if right <= left {
+        return response;
+    }
     let (head, tail) = indeterminate_span(anim::now(ui.ctx()), left, right);
     let track = Stroke::new(thick, glass.map_or(s.secondary_container, |st| st.inactive));
     let active_col = glass.map_or(s.primary, |st| st.active);
@@ -923,8 +1017,40 @@ mod tests {
         assert!(seen.iter().any(|(_, c)| c.is_some()), "a plain click sets it: {seen:?}");
     }
 
+    /// Extracts the centerline Y extent (peak-to-peak amplitude) and nominal
+    /// stroke thickness from an open ribbon `Mesh` emitted by `wave_path`.
+    fn ribbon_metrics(mesh: &egui::Mesh, feather: f32) -> Option<(f32, f32, Color32)> {
+        // Body stations occupy contiguous groups of 4 vertices:
+        // [outer_left(A=0), core_left(A>0), core_right(A>0), outer_right(A=0)].
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        let mut thickness = None;
+        let mut color = None;
+        let mut stations = 0usize;
+        for chunk in mesh.vertices.chunks_exact(4) {
+            if chunk[0].color.a() == 0
+                && chunk[1].color.a() > 0
+                && chunk[2].color.a() > 0
+                && chunk[3].color.a() == 0
+                && chunk[1].color == chunk[2].color
+            {
+                let mid = chunk[1].pos.lerp(chunk[2].pos, 0.5);
+                lo = lo.min(mid.y);
+                hi = hi.max(mid.y);
+                if thickness.is_none() {
+                    thickness = Some(chunk[1].pos.distance(chunk[2].pos) + feather);
+                    color = Some(chunk[1].color);
+                }
+                stations += 1;
+            } else {
+                break;
+            }
+        }
+        (stations > 5).then(|| (hi - lo, thickness.unwrap_or(0.0), color.unwrap_or(Color32::TRANSPARENT)))
+    }
+
     /// One frame of a 400 px slider at `time`; returns the vertical extent
-    /// of the wave (0 if the active track is drawn as a flat bar).
+    /// of the wave centerline (0 if the active track is drawn as a flat bar).
     fn frame(ctx: &Context, time: f64, value: f32, wavy: bool) -> f32 {
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 100.0))),
@@ -935,15 +1061,11 @@ mod tests {
             Slider::new("t", value).width(400.0).wavy(wavy).show(ui);
         });
         out.textures_delta.clear();
+        let feather = 1.0 / out.pixels_per_point.max(0.5);
         out.shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                Shape::Path(p) if !p.closed && p.points.len() > 5 => {
-                    let (lo, hi) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
-                        (lo.min(q.y), hi.max(q.y))
-                    });
-                    Some(hi - lo)
-                }
+                Shape::Mesh(m) => ribbon_metrics(m, feather).map(|(ext, _, _)| ext),
                 _ => None,
             })
             .fold(0.0, f32::max)
@@ -1056,12 +1178,23 @@ mod tests {
         });
         out.textures_delta.clear();
         let red = |c: Color32| c == Color32::RED;
+        let feather = 1.0 / out.pixels_per_point.max(0.5);
         let mut found = Vec::new();
         for s in &out.shapes {
             match &s.shape {
                 Shape::Circle(c) if red(c.fill) => found.push((c.center.x - c.radius, c.center.x + c.radius)),
                 Shape::Rect(r) if r.rect.height() <= 30.0 && red(r.fill) => {
                     found.push((r.rect.left(), r.rect.right()));
+                }
+                Shape::Mesh(m) if m.vertices.iter().any(|v| red(v.color)) => {
+                    let (lo, hi) = m
+                        .vertices
+                        .iter()
+                        .filter(|v| red(v.color))
+                        .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v.pos.x), hi.max(v.pos.x)));
+                    if lo <= hi {
+                        found.push((lo - feather * 0.5, hi + feather * 0.5));
+                    }
                 }
                 Shape::Path(p) => {
                     let (top, bottom) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| (lo.min(q.y), hi.max(q.y)));
@@ -1095,7 +1228,11 @@ mod tests {
                 let (found, rect) = active_extents(&ctx, t, value, wavy, track);
                 let x = rect.left() + value * rect.width();
                 // The stop dot at the far end is the active colour too.
-                for (lo, hi) in found.into_iter().filter(|(lo, _)| *lo < x) {
+                let active_left: Vec<_> = found.into_iter().filter(|(lo, _)| *lo < x).collect();
+                if x - 8.0 - rect.left() > 0.5 {
+                    assert!(!active_left.is_empty(), "frame {f}: expected active shape for value={value}");
+                }
+                for (lo, hi) in active_left {
                     assert!(hi <= x - 6.0 + 0.01, "frame {f}: the played part reaches {hi}, the handle's gap starts at {}", x - 6.0);
                     assert!(lo >= rect.left() - 0.01, "frame {f}: {lo} left of {}", rect.left());
                 }
@@ -1279,20 +1416,21 @@ mod tests {
                 .count();
             assert_eq!(callbacks, 0, "sea glass slider must emit zero GPU glass callbacks");
 
+            let feather = 1.0 / out.pixels_per_point.max(0.5);
             let mut wave_extent = 0.0_f32;
             let mut wave_stroke_w = None;
             let mut bar_height = None;
             for s in &out.shapes {
                 match &s.shape {
+                    Shape::Mesh(m) => {
+                        if let Some((ext, thick, col)) = ribbon_metrics(m, feather) {
+                            wave_extent = wave_extent.max(ext);
+                            assert_eq!(col, tokens.active);
+                            wave_stroke_w = Some(thick);
+                        }
+                    }
                     Shape::Path(p) => {
-                        if !p.closed && p.points.len() > 5 {
-                            let (lo, hi) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
-                                (lo.min(q.y), hi.max(q.y))
-                            });
-                            wave_extent = wave_extent.max(hi - lo);
-                            assert_eq!(p.stroke.color, egui::epaint::ColorMode::Solid(tokens.active));
-                            wave_stroke_w = Some(p.stroke.width);
-                        } else if p.closed && p.fill == tokens.active && !p.points.is_empty() {
+                        if p.closed && p.fill == tokens.active && !p.points.is_empty() {
                             let (x0, x1) = p.points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), q| {
                                 (lo.min(q.x), hi.max(q.x))
                             });
@@ -1359,5 +1497,72 @@ mod tests {
             last = e;
         }
         assert!((last - full).abs() < 0.2, "{last} vs {full}");
+    }
+
+    #[test]
+    fn wavy_endpoints_sit_centered_and_horizontal_without_overlapping_cap_circles() {
+        let cy = 40.0_f32;
+        for step in 0..64 {
+            let phase = TAU * step as f32 / 64.0;
+            let (pts, normals) = wave_samples(10.0, 210.0, cy, 3.0, 40.0, phase, 6.0, 1.5);
+            assert!(pts.len() > 100);
+            assert!((pts[0].y - cy).abs() < 1e-4, "left end must sit on centerline: {:?}", pts[0]);
+            assert!((pts[pts.len() - 1].y - cy).abs() < 1e-4, "right end must sit on centerline: {:?}", pts[pts.len() - 1]);
+            assert!((normals[0].x).abs() < 1e-4 && (normals[0].y - 1.0).abs() < 1e-4, "left tangent must be horizontal");
+            let last_n = *normals.last().unwrap();
+            assert!(last_n.x.abs() < 1e-4 && (last_n.y - 1.0).abs() < 1e-4, "right tangent must be horizontal");
+        }
+
+        // Emitted slider shapes use ONE mesh for the wave and zero extra active circles at the endpoints.
+        let ctx = context();
+        let active = Color32::from_rgba_unmultiplied(240, 180, 190, 160);
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 100.0))),
+                time: Some(0.5),
+                ..Default::default()
+            },
+            |ui| {
+                Slider::new("no-dots", 0.5).width(400.0).wavy(true).colors(active, Color32::GRAY).show(ui);
+            },
+        );
+        out.textures_delta.clear();
+        let active_meshes: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == active) => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(active_meshes.len(), 1, "expected exactly one unified ribbon mesh");
+        let mesh = active_meshes[0];
+        assert!(mesh.vertices.iter().all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()));
+        assert!(mesh.indices.iter().all(|&idx| (idx as usize) < mesh.vertices.len()));
+        // Only the far-right stop dot may be an active Circle (x > 380); zero cap circles near the wave!
+        let wave_circles = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, Shape::Circle(c) if c.fill == active && c.center.x < 300.0))
+            .count();
+        assert_eq!(wave_circles, 0, "wave must not paint separate overlapping cap circles");
+    }
+
+    #[test]
+    fn determinate_wavy_progress_draws_nothing_at_zero() {
+        let ctx = context();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 40.0))),
+                time: Some(0.1),
+                ..Default::default()
+            },
+            |ui| {
+                wavy_progress(ui, "zero-prog", 0.0, 200.0);
+            },
+        );
+        out.textures_delta.clear();
+        let meshes = out.shapes.iter().filter(|s| matches!(s.shape, Shape::Mesh(_))).count();
+        assert_eq!(meshes, 0, "zero-fraction progress must not emit an active dot mesh");
     }
 }

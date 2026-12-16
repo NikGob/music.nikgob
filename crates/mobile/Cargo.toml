@@ -40,6 +40,8 @@ host = [
     "dep:nikgob-recs",
     "dep:nikgob-youtube",
     "dep:nikgob-deezer",
+    "dep:nikgob-spotify",
+    "dep:nikgob-soundcloud",
 ]
 desktop = [
     "host",
@@ -84,6 +86,8 @@ nikgob-mesh = { path = "../mesh", optional = true }
 nikgob-recs = { path = "../recs", optional = true }
 nikgob-youtube = { path = "../youtube", optional = true }
 nikgob-deezer = { path = "../deezer", optional = true }
+nikgob-spotify = { path = "../spotify", default-features = false, optional = true }
+nikgob-soundcloud = { path = "../soundcloud", optional = true }
 # The installed faces for the scripts Roboto Flex does not draw (Japanese
 # titles), as fastframe chooses them.
 fastframe-fonts = { workspace = true, optional = true }

@@ -38,7 +38,7 @@ pub(super) fn ring_in(t: f32) -> f32 {
 /// one shape, so no end or joint ever shows. Song time drives it, so
 /// pausing freezes it. `k` scales it with the text (bigger in mega mode).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Duration, end: Duration, pos: Duration, appear: f32, playing: bool, bass: f32, edge: f32, prefs: &Prefs) {
+pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, steady_k: f32, start: Duration, end: Duration, pos: Duration, appear: f32, playing: bool, bass: f32, edge: f32, prefs: &Prefs) {
     use std::f32::consts::{FRAC_PI_2, TAU};
     let theme = Theme::get(painter.ctx());
     let s = theme.scheme;
@@ -59,7 +59,9 @@ pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Durati
     let reveal = 1.0 - (1.0 - reveal).powi(3);
     let thick_form = prefs.lyrics_gap_style >= 2;
     let base_radius = if thick_form { 16.0 } else { 13.0 } * k;
-    let base_thick = if thick_form { 6.0 } else { 3.0 } * k;
+    let steady_k = steady_k.max(0.01);
+    let steady_radius = if thick_form { 16.0 } else { 13.0 } * steady_k;
+    let steady_thick = if thick_form { 6.0 } else { 3.0 } * steady_k;
     let c = pos2(line.left() + 2.0 * k + base_radius, line.center().y);
     if countdown {
         let ease = 1.0 - (1.0 - (age / 0.22).clamp(0.0, 1.0)).powi(3);
@@ -106,8 +108,9 @@ pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Durati
     // it is still when paused and goes on from there.
     let ramp = (progress / 0.1).min((1.0 - progress) / 0.05).clamp(0.0, 1.0);
     let height = prefs.lyrics_gap_height.clamp(0.5, 2.0);
-    // Crest count is chosen automatically from the ring's proportions and the
-    // user's wave height so every height stays smooth, balanced and fold-free.
+    // By default crest count adapts to the resting ring proportions and chosen
+    // wave height so every size stays smooth and balanced; users can also turn
+    // adaptive crests off for a fixed uniform count.
     let base_amp_factor = if thick_form { 0.105 } else { 0.12 };
     let bass_boost = if motion && playing { 0.28 * bass.clamp(0.0, 1.0) } else { 0.0 };
     let requested_amp = if prefs.lyrics_gap_style % 2 == 1 {
@@ -115,8 +118,8 @@ pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Durati
     } else {
         0.0
     };
-    let auto_waves = auto_wave_count(base_radius, base_thick, height);
-    let (waves, amp) = wave_geometry(auto_waves, radius, thick, requested_amp, height);
+    let target_waves = effective_wave_count(prefs, steady_radius, steady_thick, height);
+    let (waves, amp) = wave_geometry(target_waves, radius, thick, requested_amp, height);
     let amp = amp * (1.0 - close);
     // The song's own time: it stops where it is on a pause and goes on from
     // there (the wall clock while playing and 0 when paused made the wave
@@ -179,84 +182,32 @@ pub(super) fn waiting(painter: &egui::Painter, line: Rect, k: f32, start: Durati
 /// darker (cap discs laid over a stroke did, as two dots where the ring
 /// closes).
 pub(super) fn ribbon(pts: &[egui::Pos2], width: f32, closed: bool, color: Color32, feather: f32) -> egui::Shape {
-    use std::f32::consts::PI;
-    let n = pts.len();
-    if n < 2 || width <= 0.0 || color.a() == 0 {
-        return egui::Shape::Noop;
-    }
-    // Thinner than the rim: fainter instead.
-    let (core, color) = if width < feather {
-        (0.0, color.gamma_multiply(width / feather))
+    crate::components::paint::ribbon(pts, width, closed, color, feather)
+}
+
+/// Picks the crest count for the pause ring: adaptive by default from its
+/// resting proportions and wave height, or the user's fixed count when
+/// adaptive crests are turned off.
+pub(super) fn effective_wave_count(prefs: &Prefs, steady_radius: f32, steady_stroke: f32, height: f32) -> f32 {
+    if prefs.lyrics_gap_waves_auto {
+        auto_wave_count(steady_radius, steady_stroke, height)
     } else {
-        (width * 0.5 - feather * 0.5, color)
-    };
-    let rim = core + feather;
-    let left = |i: usize| {
-        let (a, b) = if closed {
-            (pts[(i + n - 1) % n], pts[(i + 1) % n])
-        } else {
-            (pts[i.saturating_sub(1)], pts[(i + 1).min(n - 1)])
-        };
-        let d = (b - a).normalized();
-        vec2(-d.y, d.x)
-    };
-    let mut mesh = egui::epaint::Mesh::default();
-    // Per point: outer left, core left, core right, outer right.
-    for (i, p) in pts.iter().enumerate() {
-        let l = left(i);
-        mesh.colored_vertex(*p + l * rim, Color32::TRANSPARENT);
-        mesh.colored_vertex(*p + l * core, color);
-        mesh.colored_vertex(*p - l * core, color);
-        mesh.colored_vertex(*p - l * rim, Color32::TRANSPARENT);
+        prefs.lyrics_gap_waves.clamp(3.0, 16.0).round()
     }
-    let segments = if closed { n } else { n - 1 };
-    for i in 0..segments {
-        let (a, b) = (4 * i as u32, 4 * ((i + 1) % n) as u32);
-        for (x, y) in [(0, 1), (1, 2), (2, 3)] {
-            mesh.add_triangle(a + x, a + y, b + x);
-            mesh.add_triangle(a + y, b + y, b + x);
-        }
-    }
-    if !closed {
-        // Half discs from the left edge round the back to the right one,
-        // sharing the end's own vertices.
-        for (i, back) in [(0, -(pts[1] - pts[0]).normalized()), (n - 1, (pts[n - 1] - pts[n - 2]).normalized())] {
-            let (p, l, at) = (pts[i], left(i), 4 * i as u32);
-            let centre = mesh.vertices.len() as u32;
-            mesh.colored_vertex(p, color);
-            let steps = ((rim * PI * 0.5).ceil() as usize).clamp(4, 24);
-            let (mut core_was, mut rim_was) = (at + 1, at);
-            for j in 1..=steps {
-                let (c, r) = if j == steps {
-                    (at + 2, at + 3)
-                } else {
-                    let a = PI * j as f32 / steps as f32;
-                    let d = l * a.cos() + back * a.sin();
-                    let c = mesh.vertices.len() as u32;
-                    mesh.colored_vertex(p + d * core, color);
-                    mesh.colored_vertex(p + d * rim, Color32::TRANSPARENT);
-                    (c, c + 1)
-                };
-                mesh.add_triangle(centre, core_was, c);
-                mesh.add_triangle(core_was, c, r);
-                mesh.add_triangle(core_was, r, rim_was);
-                (core_was, rim_was) = (c, r);
-            }
-        }
-    }
-    egui::Shape::mesh(mesh)
 }
 
 /// Automatically picks the most balanced integer crest count for a ring of
 /// `base_radius` and `base_stroke` at `height` (0.5..=2.0), keeping waves
-/// proportional and guaranteed free of inner-stroke folding.
+/// visually rhythmic across compact and large rings and guaranteed free of
+/// inner-stroke folding.
 pub(super) fn auto_wave_count(base_radius: f32, base_stroke: f32, height: f32) -> f32 {
     let h = height.clamp(0.5, 2.0);
     let radius = base_radius.max(1.0);
     let stroke = base_stroke.max(0.5);
     let thick_form = stroke > radius * 0.30;
     let desired_amp = radius * (if thick_form { 0.105 } else { 0.12 }) * h;
-    let target_wl = (desired_amp / 0.135).max(stroke * 2.45).max(radius * 0.72);
+    let size_bias = (16.0 / radius).powf(0.22).clamp(0.84, 1.16);
+    let target_wl = ((desired_amp / 0.128).max(stroke * 2.75).max(radius * 0.78)) * size_bias;
     let circ = std::f32::consts::TAU * radius;
     let mut n = (circ / target_wl).round().clamp(4.0, 9.0);
     while n > 4.0 {

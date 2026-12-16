@@ -931,6 +931,132 @@ async fn a_login_without_premium_keeps_nothing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn phone_restore_is_local_then_refreshes_and_persists_the_rotated_grant() {
+    use wiremock::matchers::{body_string_contains, header};
+
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::file(dir.path());
+    let mut expired = api::tests_support::token(TEST_CLIENT);
+    expired.expires_at = 0;
+    store.save(Slot::Personal, 0, Secret::Web(expired)).await.unwrap();
+    store.save_state(&profile_state(None));
+    let mut config = SpotifyConfig::new(dir.path());
+    config.lazy_start = true;
+    let s = Spotify::with_parts(config, store.clone(), endpoints(&server));
+    wait_restored(&s).await;
+    assert!(matches!(s.account(), Account::LoggedIn { audio: false, .. }));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("POST"))
+        .and(path("/api/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("refresh_token=refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "new-access", "refresh_token": "rotated", "expires_in": 3600
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/tracks"))
+        .and(header("Authorization", "Bearer new-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [{"track": {"id": "t1", "name": "First"}}],
+            "total": 1, "limit": 50, "offset": 0, "next": null
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (a, b) = tokio::join!(s.liked(), s.liked());
+    assert_eq!(a.unwrap()[0].id.id, "t1");
+    assert_eq!(b.unwrap()[0].title, "First");
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < end, "refresh was not persisted");
+        if let Some(Secret::Web(t)) = store.load(Slot::Personal).await.unwrap()
+            && t.refresh_token == "rotated"
+        {
+            assert_eq!(t.access_token, "new-access");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.verify().await;
+    s.logout();
+    assert!(store.load(Slot::Personal).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn throttled_refresh_retains_the_grant_and_pauses_catalogue_and_library() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::file(dir.path());
+    let mut expired = api::tests_support::token(TEST_CLIENT);
+    expired.expires_at = 0;
+    store.save(Slot::Personal, 0, Secret::Web(expired)).await.unwrap();
+    store.save_state(&profile_state(Some(now_secs())));
+    Mock::given(method("POST"))
+        .and(path("/api/token"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "180"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let s = service(dir.path(), store.clone(), &server);
+    wait_restored(&s).await;
+    assert!(
+        matches!(s.liked().await, Err(StreamError::RateLimited { retry_after: Some(d) }) if d == Duration::from_secs(180))
+    );
+    assert!(s.paused_until().is_some());
+    assert!(matches!(s.search("track").await, Err(StreamError::RateLimited { .. })));
+    assert!(s.account().is_logged_in());
+    assert!(store.load(Slot::Personal).await.unwrap().is_some());
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn browser_launch_failure_releases_the_listener_and_reports_the_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let s = service(dir.path(), memory(dir.path()), &server);
+    wait_restored(&s).await;
+    let port = free_port();
+    s.set_browser_opener(Arc::new(move |url| {
+        let url = url::Url::parse(url).unwrap();
+        assert_eq!(url.host_str(), Some("accounts.spotify.com"));
+        let query: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["redirect_uri"], format!("http://127.0.0.1:{port}/login"));
+        assert_eq!(query["code_challenge_method"], "S256");
+        false
+    }));
+    let result = tokio::time::timeout(Duration::from_secs(2), s.login_web(web_grant(TEST_CLIENT, port))).await;
+    assert!(matches!(result, Ok(Err(StreamError::Network(_)))));
+    assert!(matches!(s.account(), Account::Failed(_)));
+    assert!(auth::listen_for_redirect(port).is_ok());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(any(not(feature = "soloist"), target_os = "android"))]
+#[tokio::test]
+async fn without_capture_refused_keys_signal_youtube_fallback_until_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let store = stored(dir.path(), profile_state(Some(now_secs()))).await;
+    let s = service(dir.path(), store, &server);
+    wait_restored(&s).await;
+    assert!(s.soloist().is_none());
+    assert!(matches!(s.open_audio("missing"), Err(StreamError::PremiumRequired)));
+    for _ in 0..KEY_REFUSALS {
+        s.note_key(false);
+    }
+    assert!(s.audio_refused());
+    assert!(s.audio_refused_until().is_some());
+    s.retry_audio();
+    assert!(!s.audio_refused());
+    assert!(s.account().is_logged_in());
+}
+
 fn top_track(id: &str, name: &str, artist: &str) -> serde_json::Value {
     serde_json::json!({
         "id": id, "name": name, "duration_ms": 200000, "is_playable": true,
@@ -1094,5 +1220,58 @@ async fn nothing_is_asked_while_not_connected() {
     assert!(matches!(s.open_audio("t1"), Err(StreamError::NotLoggedIn)));
     assert!(s.paused_until().is_none());
     assert!(server.received_requests().await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_token_events_do_not_overwrite_or_clear_newer_grant() {
+    let server = MockServer::start().await;
+    let dir = temp_dir("token-race");
+    let store = memory(&dir);
+    let s = service(&dir, store.clone(), &server);
+    wait_restored(&s).await;
+
+    let fresh = StoredToken {
+        client_id: TEST_CLIENT.into(),
+        access_token: "fresh-access".into(),
+        refresh_token: "fresh-refresh".into(),
+        expires_at: now_secs() + 3600,
+        scope: String::new(),
+    };
+    let fresh_gen = {
+        let mut st = lock(&s.state);
+        let g = s.store.rotate(Slot::Personal);
+        s.web.install(fresh.clone());
+        st.add_slot(Slot::Personal);
+        g
+    };
+    let current_web_gen = s.web.generation();
+    s.store
+        .save(Slot::Personal, fresh_gen, Secret::Web(fresh))
+        .await
+        .unwrap();
+
+    let stale = StoredToken {
+        client_id: TEST_CLIENT.into(),
+        access_token: "stale-access".into(),
+        refresh_token: "stale-refresh".into(),
+        expires_at: now_secs() + 3600,
+        scope: String::new(),
+    };
+    s.token_event(TokenEvent::Refreshed {
+        token: stale,
+        generation: current_web_gen.saturating_sub(1),
+    });
+    s.token_event(TokenEvent::Rejected {
+        generation: current_web_gen.saturating_sub(1),
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert!(s.web.has_grant());
+    let saved = store.load(Slot::Personal).await.unwrap();
+    match saved {
+        Some(Secret::Web(t)) => assert_eq!(t.access_token, "fresh-access"),
+        _ => panic!("expected fresh token to remain stored"),
+    }
     let _ = std::fs::remove_dir_all(dir);
 }

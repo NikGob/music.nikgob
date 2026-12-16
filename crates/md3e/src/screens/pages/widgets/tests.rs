@@ -40,3 +40,32 @@ fn initials_skip_particles() {
     assert_eq!(initials("Nick Cave & the Bad Seeds"), "NS");
     assert_eq!(initials(""), "");
 }
+
+/// Overflowing horizontal card rows near the bottom fold of a page can report a
+/// tiny viewport height on their first layout frame (or in compact strips) and
+/// must never panic when clamping scroll-button geometry.
+#[test]
+fn card_row_handles_short_viewport_heights_without_panicking() {
+    for avail_h in [0.0_f32, 12.0, 24.0, 42.0, 46.0, 220.0] {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        for frame in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(f64::from(frame) * 0.05),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space((600.0 - avail_h).max(0.0));
+                    super::card_row(ui, "short-row", |ui| {
+                        for _ in 0..8 {
+                            ui.allocate_exact_size(egui::vec2(180.0, 210.0), egui::Sense::hover());
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+        }
+    }
+}

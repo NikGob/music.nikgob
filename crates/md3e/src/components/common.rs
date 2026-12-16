@@ -247,6 +247,13 @@ pub(crate) fn paint_image_zoomed(
                 f32::from(corner.sw),
             ]);
             paint::container(ui.painter(), rect, radii, s.secondary_container, egui::Stroke::NONE);
+            let icon_alpha = (1.0 - fade).clamp(0.0, 1.0);
+            if icon_alpha > 0.01 {
+                let size = (rect.width().min(rect.height()) * 0.4).clamp(16.0, 56.0);
+                fallback
+                    .widget(true, s.on_secondary_container.gamma_multiply(icon_alpha), size)
+                    .paint_at(ui, Rect::from_center_size(rect.center(), vec2(size, size)));
+            }
         }
         let (tw, th) = (texture.size.x.max(1.0), texture.size.y.max(1.0));
         let target = rect.width() / rect.height().max(1.0);
@@ -321,6 +328,13 @@ pub(crate) fn paint_image_shaped(
         if fade < 0.999 {
             let s = Theme::get(ui.ctx()).scheme;
             paint::container(ui.painter(), rect, radii, s.secondary_container, egui::Stroke::NONE);
+            let icon_alpha = (1.0 - fade).clamp(0.0, 1.0);
+            if icon_alpha > 0.01 {
+                let size = (rect.width().min(rect.height()) * 0.4).clamp(16.0, 56.0);
+                fallback
+                    .widget(true, s.on_secondary_container.gamma_multiply(icon_alpha), size)
+                    .paint_at(ui, Rect::from_center_size(rect.center(), vec2(size, size)));
+            }
         }
         let (tw, th) = (texture.size.x.max(1.0), texture.size.y.max(1.0));
         let target = rect.width() / rect.height().max(1.0);

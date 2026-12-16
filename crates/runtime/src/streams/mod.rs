@@ -130,7 +130,7 @@ pub(crate) struct LikeSync {
 pub(crate) enum Msg {
     LoginDone(Service, nikgob_core::streaming::LoginInput, Result<(), StreamError>),
     /// The app's sign-in window is done (see [`web_login`]).
-    WebLoginDone(Service, Result<String, WebLoginError>),
+    WebLoginDone(Service, u64, Result<String, WebLoginError>),
     Searched {
         seq: u64,
         service: Service,
@@ -283,6 +283,7 @@ impl Msg {
             Self::LikeFlush(..) => "like flush",
             Self::LikesPushed { .. } => "likes pushed",
             Self::Wish(w) => match w {
+                wishlist::WishMsg::Deferred { .. } => "wish deferred",
                 wishlist::WishMsg::Searched { .. } => "wish searched",
                 wishlist::WishMsg::Fetched { .. } => "wish fetched",
                 wishlist::WishMsg::Inspected { .. } => "wish inspected",
@@ -317,6 +318,8 @@ pub(crate) struct Streams {
     /// Albums, artists and playlists fetched, and who waits for a fetch.
     pub(crate) pages: pages::PageCache,
     pub(crate) schedule: StreamSchedule,
+    /// Shared by playlist checks and pulls, including version-only reads.
+    sync_slots: Arc<tokio::sync::Semaphore>,
     /// The app window is shown / has the focus ([`Command::WindowState`]).
     window_visible: bool,
     window_focused: bool,
@@ -330,6 +333,7 @@ pub(crate) struct Streams {
     /// The app's sign-in windows, and the ones open or failed (see [`web_login`]).
     web: HashMap<Service, Arc<dyn WebLogin>>,
     web_state: HashMap<Service, web_login::WebState>,
+    web_login_seq: u64,
     last_accounts: Vec<v::AccountView>,
     /// SoundCloud's own account read Failed at the last publish.
     sc_refused: bool,
@@ -402,6 +406,7 @@ impl Streams {
             known: Known::default(),
             pages: pages::PageCache::default(),
             schedule: StreamSchedule::default(),
+            sync_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             window_visible: true,
             window_focused: true,
             window_known: false,
@@ -410,6 +415,7 @@ impl Streams {
             errors: HashMap::new(),
             web: HashMap::new(),
             web_state: HashMap::new(),
+            web_login_seq: 0,
             last_accounts: Vec::new(),
             sc_refused: false,
             last_soloist: None,
@@ -657,9 +663,7 @@ impl Worker {
         self.retry_clip_misses_once();
         self.retry_tracklist_misses_once();
         self.publish_accounts();
-        if !self.effective_offline() {
-            self.likes_tick();
-        }
+        self.likes_tick();
         self.publish_wishlist();
     }
 
@@ -681,10 +685,12 @@ impl Worker {
         let idle = self.streams_idle();
         // Unattended passes wait while a game is in front.
         let quiet = crate::quiet::busy();
-        self.sync_tick(!idle);
+        if self.background_sync() {
+            self.sync_tick(!idle);
+        }
         self.turn.lap("sync");
         if !idle {
-            if !quiet {
+            if !quiet && self.background_enrichment() {
                 self.tracklist_tick();
                 self.turn.lap("tracklists");
                 self.enrich_tick();
@@ -692,7 +698,7 @@ impl Worker {
             }
             self.likes_tick();
             self.turn.lap("likes");
-            if !quiet {
+            if !quiet && self.background_enrichment() {
                 self.clips_tick();
                 self.turn.lap("clips");
             }
@@ -706,6 +712,7 @@ impl Worker {
             self.streaming.last_wish_tick = Some(Instant::now());
             self.publish_stream_cache();
             self.turn.lap("stream cache");
+            self.wish_sources_ready();
             self.wish_tick();
             self.turn.lap("wishes");
             if !idle && !quiet {
@@ -817,7 +824,7 @@ impl Worker {
             Command::WishlistRestore(ids) => self.wish_restore(&ids),
             Command::WishlistUndoDismiss { restore, tracks, albums } => self.wish_undo_dismiss(&restore, &tracks, &albums),
             Command::WishlistRetry(id) => self.wish_retry(id),
-            Command::WishlistRetryAll => self.wish_retry_all(),
+            Command::WishlistRetryAll => self.wish_retry_all(true),
             Command::WishlistSaveFromYoutube(id) => self.wish_save_from_youtube(id),
             Command::WishlistAttach { item, what } => self.wish_attach(item, what),
             Command::ImportFromService(service) => self.import_from_service(service),
@@ -853,7 +860,7 @@ impl Worker {
     pub(crate) fn stream_msg(&mut self, m: Msg) {
         match m {
             Msg::LoginDone(service, input, r) => self.login_done(service, input, r),
-            Msg::WebLoginDone(service, r) => self.web_login_done(service, r),
+            Msg::WebLoginDone(service, attempt, r) => self.web_login_done(service, attempt, r),
             Msg::Searched {
                 seq,
                 service,

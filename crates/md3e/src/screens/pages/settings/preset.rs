@@ -89,10 +89,14 @@ pub(super) fn row(ui: &mut Ui, area: Area, p: &Prefs) -> Option<Prefs> {
         // The presets are the row's options (the ⓘ card names the one
         // under the pointer).
         settings_help::report_choices(ui.ctx(), rects.iter().take(names.len()).copied().collect());
-        if let Some(last) = rects.last() {
-            settings_help::help_button_beside(ui, id, *last);
+        if let Some(anchor) = rects
+            .iter()
+            .min_by(|a, b| a.top().total_cmp(&b.top()).then_with(|| b.right().total_cmp(&a.right())))
+            .copied()
+        {
+            settings_help::help_button_beside(ui, id, anchor);
             if hidden {
-                let at = Rect::from_min_size(last.right_top() + vec2(8.0 + settings_help::BTN + 4.0, (last.height() - 32.0) * 0.5), vec2(32.0, 32.0));
+                let at = Rect::from_min_size(anchor.right_top() + vec2(8.0 + settings_help::BTN + 4.0, (anchor.height() - 32.0) * 0.5), vec2(32.0, 32.0));
                 let is_open = open.contains(&area);
                 let icon = if is_open { Icon::ExpandLess } else { Icon::ExpandMore };
                 if ui.put(at, IconButton::new(icon).size(Size::Xs).id_salt(("set-preset-more", id))).clicked() {
@@ -263,62 +267,73 @@ fn tiles(ui: &mut Ui, area: Area, p: &Prefs, custom: bool, current: usize) -> (O
     let mut picked = None;
     let mut rects = Vec::with_capacity(n);
     let label_h = TypeRole::LabelLarge.style().line_height;
-    // As wide as the row has room for beside the ⓘ: four presets and
-    // «Свои» would stand past a column beside the stage.
-    let room = ui.available_width() - 8.0 - settings_help::BTN;
-    let gaps = 12.0 * n.saturating_sub(1) as f32;
-    let tile = vec2(((room - gaps) / n.max(1) as f32).clamp(TILE_MIN_W, TILE.x), TILE.y);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 12.0;
-        for i in 0..n {
-            let name = area.names().get(i).copied().unwrap_or(view_in(locale()).preset_custom);
-            let (rect, _) = ui.allocate_exact_size(vec2(tile.x, tile.y + 6.0 + label_h), Sense::hover());
-            let resp = ui.interact(rect, egui::Id::new(("set-preset-tile", area, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            let card = Rect::from_min_size(rect.min, tile);
-            let selected = i == current;
-            let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(card));
-            painter.rect_filled(card, shape::MEDIUM, s.surface_container_high);
-            // The tile under the pointer and the chosen lyrics look move,
-            // when in sight (a row scrolled away asks for no frames) and
-            // unless motion is reduced.
-            let hovered = !crate::suppress_hover(&ctx) && resp.hovered();
-            let moving = (hovered || (selected && area == Area::Lyrics)) && !app.reduced_motion && ui.is_rect_visible(card);
-            let shown = offered(area, p, i);
-            let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(card).id_salt(("set-preset-tile-ui", area, i)));
-            tui.set_clip_rect(ui.clip_rect().intersect(card));
-            if moving {
-                sample(&tui, area, i, card, &shown, true);
-                ctx.request_repaint();
-            } else {
-                still(&tui, area, i, card, &shown);
-            }
-            // The hover and press state layers fade in and out (M3).
-            let layer = if resp.is_pointer_button_down_on() {
-                0.10
-            } else if hovered {
-                0.08
-            } else {
-                0.0
-            };
-            let layer = anim::fraction(&ctx, egui::Id::new(("set-preset-tile-hover", area, i)), layer, app.motion.fast_effects);
-            if layer > 0.001 {
-                painter.rect_filled(card, shape::MEDIUM, s.on_surface.gamma_multiply(layer));
-            }
-            if selected {
-                painter.rect_stroke(card, shape::MEDIUM, Stroke::new(2.0, s.primary), egui::StrokeKind::Inside);
-            }
-            let color = if selected { s.primary } else { s.on_surface_variant };
-            ui.painter().text(
-                egui::pos2(card.center().x, card.bottom() + 6.0),
-                egui::Align2::CENTER_TOP,
-                name,
-                TypeRole::LabelLarge.font_id(),
-                color,
-            );
-            rects.push(rect);
-            if resp.clicked() && !selected {
-                picked = Some(i);
-            }
+    // As wide as the row has room for beside the ⓘ; when more presets (e.g.
+    // six lyrics looks + «Свои») do not fit on one row, wrap into balanced rows.
+    let gap = 12.0;
+    let room = (ui.available_width() - 8.0 - settings_help::BTN).max(TILE_MIN_W);
+    let max_cols = (((room + gap) / (TILE_MIN_W + gap)).floor() as usize).clamp(1, n.max(1));
+    let rows_n = n.div_ceil(max_cols);
+    let cols = n.div_ceil(rows_n).min(max_cols).max(1);
+    let gaps = gap * cols.saturating_sub(1) as f32;
+    let tile_h = if rows_n > 1 { 62.0 } else { TILE.y };
+    let tile = vec2(((room - gaps) / cols as f32).clamp(TILE_MIN_W, TILE.x), tile_h);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for row_start in (0..n).step_by(cols) {
+            let row_end = (row_start + cols).min(n);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for i in row_start..row_end {
+                    let name = area.names().get(i).copied().unwrap_or(view_in(locale()).preset_custom);
+                    let (rect, _) = ui.allocate_exact_size(vec2(tile.x, tile.y + 6.0 + label_h), Sense::hover());
+                    let resp = ui.interact(rect, egui::Id::new(("set-preset-tile", area, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let card = Rect::from_min_size(rect.min, tile);
+                    let selected = i == current;
+                    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(card));
+                    painter.rect_filled(card, shape::MEDIUM, s.surface_container_high);
+                    // The tile under the pointer and the chosen lyrics look move,
+                    // when in sight (a row scrolled away asks for no frames) and
+                    // unless motion is reduced.
+                    let hovered = !crate::suppress_hover(&ctx) && resp.hovered();
+                    let moving = (hovered || (selected && area == Area::Lyrics)) && !app.reduced_motion && ui.is_rect_visible(card);
+                    let shown = offered(area, p, i);
+                    let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(card).id_salt(("set-preset-tile-ui", area, i)));
+                    tui.set_clip_rect(ui.clip_rect().intersect(card));
+                    if moving {
+                        sample(&tui, area, i, card, &shown, true);
+                        ctx.request_repaint();
+                    } else {
+                        still(&tui, area, i, card, &shown);
+                    }
+                    // The hover and press state layers fade in and out (M3).
+                    let layer = if resp.is_pointer_button_down_on() {
+                        0.10
+                    } else if hovered {
+                        0.08
+                    } else {
+                        0.0
+                    };
+                    let layer = anim::fraction(&ctx, egui::Id::new(("set-preset-tile-hover", area, i)), layer, app.motion.fast_effects);
+                    if layer > 0.001 {
+                        painter.rect_filled(card, shape::MEDIUM, s.on_surface.gamma_multiply(layer));
+                    }
+                    if selected {
+                        painter.rect_stroke(card, shape::MEDIUM, Stroke::new(2.0, s.primary), egui::StrokeKind::Inside);
+                    }
+                    let color = if selected { s.primary } else { s.on_surface_variant };
+                    ui.painter().text(
+                        egui::pos2(card.center().x, card.bottom() + 6.0),
+                        egui::Align2::CENTER_TOP,
+                        name,
+                        TypeRole::LabelLarge.font_id(),
+                        color,
+                    );
+                    rects.push(rect);
+                    if resp.clicked() && !selected {
+                        picked = Some(i);
+                    }
+                }
+            });
         }
     });
     (picked, rects)

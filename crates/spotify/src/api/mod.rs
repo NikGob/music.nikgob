@@ -131,10 +131,10 @@ pub type Result<T> = std::result::Result<T, ApiError>;
 
 /// What happened to a client's grant, for persistence.
 pub enum TokenEvent {
-    /// A refresh minted a new token (save it).
-    Refreshed(StoredToken),
-    /// Spotify rejected the refresh token: the grant was dropped.
-    Rejected,
+    /// A refresh minted a new token under grant `generation` (save it).
+    Refreshed { token: StoredToken, generation: u64 },
+    /// Spotify rejected the refresh token under grant `generation`: the grant was dropped.
+    Rejected { generation: u64 },
     /// The client learnt what this app lacks ([`Probes`]): remember it.
     Probed(Probes),
     /// Spotify refused the app because its owner has no Premium (a
@@ -220,6 +220,11 @@ impl ApiClient {
         }
     }
 
+    /// Current grant generation (incremented on every install and clear).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
     /// What this app was found to lack.
     pub fn probes(&self) -> Probes {
         Probes {
@@ -269,13 +274,26 @@ impl ApiClient {
     }
 
     pub fn install(&self, token: StoredToken) {
+        let mut grant = lock(&self.grant);
+        *grant = Some(token);
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.grant) = Some(token);
     }
 
     pub fn clear(&self) {
+        let mut grant = lock(&self.grant);
+        *grant = None;
         self.generation.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.grant) = None;
+    }
+
+    /// Clears the grant only if its generation still matches `expected`, returning
+    /// the new post-clear generation.
+    fn clear_if_generation(&self, expected: u64) -> Option<u64> {
+        let mut grant = lock(&self.grant);
+        if self.generation.load(Ordering::SeqCst) != expected {
+            return None;
+        }
+        *grant = None;
+        Some(self.generation.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
     pub fn endpoints(&self) -> &Endpoints {
@@ -294,8 +312,15 @@ impl ApiClient {
     /// when `rejected` (the token a 401 refused) is still the current one.
     async fn access_token(&self, rejected: Option<&str>) -> Result<String> {
         let _serial = self.refreshing.lock().await;
-        let generation = self.generation.load(Ordering::SeqCst);
-        let current = lock(&self.grant).clone().ok_or(ApiError::NotSignedIn)?;
+        if let Some(left) = self.cooldown_left() {
+            return Err(ApiError::RateLimited { retry_after: Some(left) });
+        }
+        let (generation, current) = {
+            let grant = lock(&self.grant);
+            let generation = self.generation.load(Ordering::SeqCst);
+            let current = grant.clone().ok_or(ApiError::NotSignedIn)?;
+            (generation, current)
+        };
         let force = rejected.is_some_and(|t| t == current.access_token);
         if !force && !current.needs_refresh() {
             return Ok(current.access_token);
@@ -316,19 +341,25 @@ impl ApiClient {
                 ) else {
                     return Err(ApiError::Decode("token response".into()));
                 };
-                if self.generation.load(Ordering::SeqCst) != generation {
-                    return Err(ApiError::NotSignedIn);
+                {
+                    let mut grant = lock(&self.grant);
+                    if self.generation.load(Ordering::SeqCst) != generation {
+                        return Err(ApiError::NotSignedIn);
+                    }
+                    *grant = Some(updated.clone());
                 }
-                *lock(&self.grant) = Some(updated.clone());
                 let access = updated.access_token.clone();
-                self.notify(TokenEvent::Refreshed(updated));
+                self.notify(TokenEvent::Refreshed { token: updated, generation });
                 Ok(access)
             }
+            Err(AuthError::RateLimited(retry_after)) => {
+                self.extend_cooldown(retry_after.unwrap_or(MAX_RETRY_WAIT));
+                Err(ApiError::RateLimited { retry_after })
+            }
             Err(AuthError::Rejected { .. }) => {
-                if self.generation.load(Ordering::SeqCst) == generation {
-                    self.clear();
+                if let Some(cleared_gen) = self.clear_if_generation(generation) {
                     log::warn!("spotify: grant rejected on refresh, dropped");
-                    self.notify(TokenEvent::Rejected);
+                    self.notify(TokenEvent::Rejected { generation: cleared_gen });
                 }
                 Err(ApiError::SignInExpired)
             }
@@ -475,8 +506,8 @@ impl ApiClient {
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                    .map_or(Duration::from_secs(1), Duration::from_secs);
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .map_or(Duration::from_secs(1), |s| Duration::from_secs(u64::from(s)));
                 let text = response.text().await.unwrap_or_default();
                 drop(permit);
                 if is_quota_exhausted(&text) {
@@ -1017,6 +1048,38 @@ mod tests {
         assert!(first.limiter.available_permits() == MAX_IN_FLIGHT);
     }
 
+    #[tokio::test]
+    async fn unauthorized_refreshes_once_and_keeps_the_previous_refresh_token() {
+        use wiremock::matchers::{body_string_contains, header};
+        crate::install_crypto_provider();
+        let server = MockServer::start().await;
+        let c = client(&server);
+        Mock::given(path("/me"))
+            .and(header("Authorization", "Bearer access"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/token"))
+            .and(body_string_contains("refresh_token=refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(path("/me"))
+            .and(header("Authorization", "Bearer fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": "listener"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        assert_eq!(c.me().await.unwrap().id, "listener");
+        assert_eq!(lock(&c.grant).as_ref().unwrap().refresh_token, "refresh");
+        server.verify().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_rejected_refresh_drops_the_grant() {
         let server = MockServer::start().await;
@@ -1031,7 +1094,7 @@ mod tests {
         let rejected = Arc::new(AtomicBool::new(false));
         let flag = rejected.clone();
         c.set_listener(Box::new(move |event| {
-            if matches!(event, TokenEvent::Rejected) {
+            if matches!(event, TokenEvent::Rejected { .. }) {
                 flag.store(true, Ordering::SeqCst);
             }
         }));

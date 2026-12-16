@@ -12,6 +12,7 @@ mod artist_names;
 mod quality;
 mod same_audio;
 mod better_covers;
+mod cloud_backup;
 mod cover_refresh;
 mod stream_covers;
 mod convert;
@@ -63,6 +64,7 @@ mod library_ops;
 mod playback;
 mod prefs_ops;
 mod scrobble;
+mod update;
 #[cfg(test)]
 mod perf;
 #[cfg(test)]
@@ -177,6 +179,7 @@ struct Worker {
     res: Resolver,
     playback: engine::Engine,
     state: Arc<RwLock<ViewState>>,
+    enrichment_ready: tokio::sync::watch::Sender<bool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     queue: Queue,
     /// What the backend is playing (entry id) and since when.
@@ -409,6 +412,10 @@ struct Worker {
     discord: discord::DiscordRpc,
     /// ListenBrainz & Last.fm scrobbler and pending offline retry queue.
     scrobble: scrobble::Scrobbler,
+    /// GitHub Releases background update checker and asset downloader.
+    updater: update::Updater,
+    /// Cloud backup worker for lossless FLAC masters ([`cloud_backup`]).
+    cloud: cloud_backup::CloudBackupKeep,
     /// Monotonic generation bumped on every user playback/route intent so stale
     /// asynchronous sonic-route or open-link resolutions never hijack newer choices.
     play_intent_gen: u64,
@@ -528,10 +535,19 @@ impl Worker {
         let same_audio = same_audio::SameAudioJob::new(internal.clone());
         let recs = recs::RecsState::new(internal.clone());
         let models_dir = config.import.as_ref().and_then(|i| i.models_dir.clone());
+        let updates_dir = config
+            .prefs_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("updates"))
+            .unwrap_or_else(|| config.library_dir.join(".musiclib").join("updates"));
+        let (upd_etag, upd_skipped) = update::load_updater_meta(&config.library);
+        let updater = update::Updater::new(updates_dir, upd_etag, upd_skipped);
         let internal_tx = internal.clone();
+        let import_online = config.prefs.allow_bg_enrichment() && !config.prefs.offline_mode && !state.read().network_offline;
         let import = config
             .import
-            .and_then(|setup| ImportService::start(setup, config.library.clone(), internal));
+            .and_then(|setup| ImportService::start(setup, config.library.clone(), internal, import_online));
         let mut playback = playback;
         nikgob_core::i18n::apply_pref(config.prefs.language);
         let session_path = config.prefs_path.as_ref().map(|p| p.with_file_name("session.json"));
@@ -578,6 +594,7 @@ impl Worker {
             lib: config.library,
             playback: engine::Engine::new(playback),
             state,
+            enrichment_ready: tokio::sync::watch::channel(false).0,
             wake,
             queue: Queue::default(),
             playing: None,
@@ -689,6 +706,8 @@ impl Worker {
             replica: Default::default(),
             discord: Default::default(),
             scrobble: Default::default(),
+            updater,
+            cloud: cloud_backup::CloudBackupKeep::default(),
             play_intent_gen: 0,
         }
     }
@@ -698,13 +717,47 @@ impl Worker {
         self.play_intent_gen
     }
 
-    /// True whenever network calls must be skipped: lost OS connectivity or
-    /// a hard offline flag.
+    /// The user, the host or the operating system has disabled network access.
     pub(crate) fn effective_offline(&self) -> bool {
         if self.offline {
             return true;
         }
-        self.state.read().network_offline
+        let s = self.state.read();
+        s.network_offline || s.prefs.offline_mode
+    }
+
+    fn background_ready(&self) -> bool {
+        !self.effective_offline() && self.status != Status::Buffering
+    }
+
+    fn background_recs(&self) -> bool {
+        self.background_ready() && self.state.read().prefs.allow_bg_recs()
+    }
+
+    fn background_enrichment(&self) -> bool {
+        self.background_ready() && self.state.read().prefs.allow_bg_enrichment()
+    }
+
+    fn update_enrichment(&self) {
+        let ready = self.background_enrichment();
+        self.enrichment_ready.send_if_modified(|previous| {
+            let changed = *previous != ready;
+            *previous = ready;
+            changed
+        });
+    }
+
+    fn background_upgrades(&self) -> bool {
+        self.background_ready() && self.state.read().prefs.allow_bg_upgrades()
+    }
+
+    fn background_sync(&self) -> bool {
+        self.background_ready() && !self.state.read().prefs.low_bandwidth
+    }
+
+    /// Recheck delayed work against the latest published state before sending.
+    fn sync_allowed(s: &ViewState) -> bool {
+        !s.prefs.low_bandwidth && !s.prefs.offline_mode && !s.network_offline && s.player.status != Status::Buffering
     }
 
     fn run(&mut self, rx: Receiver<Msg>, pb: Receiver<PlaybackEvent>, internal: Receiver<Internal>) {
@@ -732,6 +785,7 @@ impl Worker {
         self.publish_downloads();
         self.resume_torrents();
         self.soulseek_apply();
+        self.update_enrichment();
         self.start_enrich();
         self.restore_session();
         self.offer_editions();
@@ -740,6 +794,8 @@ impl Worker {
         self.wake_for_new_builtin_sources();
         self.api_load();
         self.mesh_load();
+        self.cloud_backup_load();
+        self.init_updater_state();
         self.start_streams();
         if self.compute {
             self.start_analysis();
@@ -873,8 +929,11 @@ impl Worker {
                     self.turn.lap("replica");
                     self.reload_sources_file();
                     self.scrobble_retry_due();
+                    self.updater_tick();
+                    self.cloud_backup_tick();
                 }
             }
+            self.update_enrichment();
             self.save_session(false);
             std::mem::take(&mut self.turn).end();
             self.analysis.set_playing(matches!(self.status, Status::Playing | Status::Buffering));

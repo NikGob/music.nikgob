@@ -157,8 +157,8 @@
     }
 
     /// Word timing keeps «do-dodge» one timed word: its parts share the
-    /// word's time by their letters, weighted as everywhere: «do-» is
-    /// d 1 + o 2.5 + «-» 0.25, «dodge» 1 + 2.5 + 1 + 1 + 2.5.
+    /// word's time by their vowel-weighted letters (with silent trailing «e»
+    /// in «dodge» not stealing a second vowel's hold).
     #[test]
     fn words_split_at_the_hyphen_share_the_word_time_by_letters() {
         with_painter(|painter| {
@@ -166,7 +166,9 @@
             l.words = vec![word(1.0, 1.2, "Я "), word(1.2, 2.0, "делаю "), word(2.0, 2.8, "do-dodge "), word(3.0, 3.5, "back")];
             let u = units_of(painter, &l);
             assert_eq!(u.iter().map(|u| u.0.as_str()).collect::<Vec<_>>(), ["Я", "делаю", "do-", "dodge", "back"]);
-            let cut = 2.0 + 0.8 * 3.75 / 11.75;
+            let chars: Vec<char> = "do-dodge".chars().collect();
+            let durs = syllable_letter_durations(&chars, 0.8);
+            let cut = 2.0 + durs[..3].iter().sum::<f32>();
             assert!(close(u[2].1, 2.0) && close(u[2].2, cut), "{:?}", u[2]);
             assert!(close(u[3].1, cut) && close(u[3].2, 2.8), "{:?}", u[3]);
             assert!(close(u[4].1, 3.0) && close(u[4].2, 3.5));
@@ -243,9 +245,12 @@
             let u = units_of(painter, &paced_words(&lines_only[0], None));
             assert_eq!(u.iter().map(|u| u.0.as_str()).collect::<Vec<_>>(), ["do-", "dodge", "back"]);
             // 8 + 4 letters over the line's two seconds; inside «do-dodge»
-            // its parts by their weighted letters (3.75 and 8).
-            assert!(close(u[1].1, 1.0 + 2.0 * 8.0 / 12.0 * 3.75 / 11.75), "{:?}", u[1]);
-            assert!(close(u[2].1, 1.0 + 2.0 * 8.0 / 12.0), "{:?}", u[2]);
+            // its parts share time by their vowel-weighted durations.
+            let word_dur = 2.0 * 8.0 / 12.0;
+            let chars: Vec<char> = "do-dodge".chars().collect();
+            let do_dur: f32 = syllable_letter_durations(&chars, word_dur)[..3].iter().sum();
+            assert!(close(u[1].1, 1.0 + do_dur), "{:?}", u[1]);
+            assert!(close(u[2].1, 1.0 + word_dur), "{:?}", u[2]);
         });
     }
 
@@ -1079,20 +1084,25 @@
                     assert!(close(pair[0].1, pair[1].0), "{pair:?}");
                 }
             }
-            // «домой»: 1 + 2.5 + 1 + 2.5 + 1 = 8 shares of a second.
+            // «домой» over 1.0 s: consonants stay crisp and equal while the
+            // two vowels absorb the sustained time.
             let len = |(a, b): (f32, f32)| b - a;
-            assert!(close(len(b[0]), 1.0 / 8.0) && close(len(b[1]), 2.5 / 8.0) && close(len(b[4]), 1.0 / 8.0));
-            assert!(len(b[3]) > 2.0 * len(b[2]));
+            assert!(close(len(b[0]), len(b[2])) && close(len(b[0]), len(b[4])));
+            assert!(close(len(b[1]), len(b[3])));
+            assert!(len(b[0]) < 0.10, "consonant stays bounded: {}", len(b[0]));
+            assert!(len(b[3]) > 3.0 * len(b[2]), "vowels carry the hold: {} vs {}", len(b[3]), len(b[2]));
             // The karaoke front by letters, on the times exactly, crosses
-            // the «д» by its share, not by a fifth.
+            // the «д» in its vowel-weighted share, not by a fifth.
             let k = Timing::build(&l, &g, Look { style: Style::Karaoke, by: By::Letters }, 0.0, Ease::EXACT).unwrap();
             assert_eq!(k.front.runs.len(), 2, "a pause parts the words");
             let at = |s: f32| k.front.runs[1].way(f64::from(s));
             let x = |i: usize| t.xs[i];
             let d = 6; // «д» after «здесь» and the space
-            assert!((at(2.0 + 0.5 / 8.0) - (x(d).0 + x(d).1) / 2.0).abs() < 0.5);
-            assert!((at(2.0 + 1.0 / 8.0) - x(d).1).abs() < 0.5);
-            assert!((at(2.0 + 2.25 / 8.0) - (x(d + 1).0 + x(d + 1).1) / 2.0).abs() < 0.5);
+            let td = len(b[0]);
+            let to = len(b[1]);
+            assert!((at(2.0 + 0.5 * td) - (x(d).0 + x(d).1) / 2.0).abs() < 0.5);
+            assert!((at(2.0 + td) - x(d).1).abs() < 0.5);
+            assert!((at(2.0 + td + 0.5 * to) - (x(d + 1).0 + x(d + 1).1) / 2.0).abs() < 0.5);
             let mut was = 0.0;
             for ms in 1000..3000 {
                 let h = at(ms as f32 / 1000.0);
@@ -1226,7 +1236,7 @@
     /// The meshes a wait paints at `pos` of a ten-second wait, and its texts.
     fn wait_shapes(ctx: &egui::Context, prefs: &Prefs, pos: f32, appear: f32) -> (Vec<Arc<egui::epaint::Mesh>>, usize) {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            waiting(ui.painter(), Rect::from_min_size(pos2(20.0, 20.0), vec2(56.0, 42.0)), 1.0,
+            waiting(ui.painter(), Rect::from_min_size(pos2(20.0, 20.0), vec2(56.0, 42.0)), 1.0, 1.0,
                 Duration::ZERO, Duration::from_secs(10), Duration::from_secs_f32(pos), appear, false, 1.0, 1.0, prefs);
         });
         output.textures_delta.clear();
@@ -1270,7 +1280,7 @@
             let prefs = Prefs { lyrics_countdown: true, ..Prefs::default() };
             for remaining in [2.95, 2.5, 1.5, 0.5] {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    waiting(ui.painter(), Rect::from_min_size(pos2(20.0, 20.0), vec2(56.0, 42.0)), 1.0,
+                    waiting(ui.painter(), Rect::from_min_size(pos2(20.0, 20.0), vec2(56.0, 42.0)), 1.0, 1.0,
                         Duration::ZERO, Duration::from_secs(10), Duration::from_secs_f32(10.0 - remaining),
                         1.0, false, 0.0, 1.0, &prefs);
                 });
@@ -1336,14 +1346,29 @@
         assert_eq!(ring_in(0.0), 0.0);
         assert!(ring_in(0.1) > 0.3 && ring_in(1.0) > 0.99);
 
-        // Automatic crest count stays integer, proportional and non-folding across heights.
-        for (r, s) in [(13.0, 3.0), (16.0, 6.0), (26.0, 6.0)] {
+        // Automatic crest count stays integer, proportional and non-folding across heights
+        // and adapts gently from compact pane rings to larger mega rings.
+        for (r, s) in [(10.4, 2.4), (13.0, 3.0), (16.0, 6.0), (26.0, 6.0)] {
             let low = auto_wave_count(r, s, 0.5);
             let mid = auto_wave_count(r, s, 1.0);
             let high = auto_wave_count(r, s, 2.0);
             assert!((4.0..=9.0).contains(&low) && (4.0..=9.0).contains(&mid) && (4.0..=9.0).contains(&high));
             assert!(low >= mid && mid >= high, "higher waves open up crests gracefully: {low} >= {mid} >= {high}");
         }
+        assert!(auto_wave_count(26.0, 6.0, 1.0) >= auto_wave_count(13.0, 3.0, 1.0));
+        assert!(auto_wave_count(13.0, 3.0, 1.0) >= auto_wave_count(10.4, 2.4, 1.0));
+
+        // Adaptive is the default, and disabling it uses the user's fixed uniform crest count.
+        assert!(p.lyrics_gap_waves_auto);
+        assert_eq!(effective_wave_count(&p, 13.0, 3.0, 1.0), auto_wave_count(13.0, 3.0, 1.0));
+        let fixed = Prefs { lyrics_gap_waves_auto: false, lyrics_gap_waves: 11.0, ..p.clone() };
+        assert_eq!(effective_wave_count(&fixed, 13.0, 3.0, 0.5), 11.0);
+        assert_eq!(effective_wave_count(&fixed, 26.0, 6.0, 2.0), 11.0);
+        // Out-of-range fixed counts still clamp safely.
+        let low_fixed = Prefs { lyrics_gap_waves_auto: false, lyrics_gap_waves: 1.0, ..p.clone() };
+        let high_fixed = Prefs { lyrics_gap_waves_auto: false, lyrics_gap_waves: 30.0, ..p };
+        assert_eq!(effective_wave_count(&low_fixed, 13.0, 3.0, 1.0), 3.0);
+        assert_eq!(effective_wave_count(&high_fixed, 13.0, 3.0, 1.0), 16.0);
     }
 
     /// Every glyph is drawn once and whole: the pieces a front splits it
@@ -2055,10 +2080,11 @@
         });
     }
 
-    /// The unit is what the karaoke front keeps time by. By syllables each
-    /// piece fills evenly across its letters over its own time: a fast «ко»
-    /// and «смо», a held «цве», then «ток». By letters its vowel takes
-    /// longer; by words the whole word is crossed evenly.
+    /// The unit is what the karaoke front keeps time by. By syllables and by
+    /// letters each piece starts and ends on its own times while a long
+    /// syllable lingers on its vowel rather than dragging across consonants:
+    /// a fast «ко» and «смо», a held «цве» lingering on «е», then «ток».
+    /// By words the whole word is crossed evenly.
     #[test]
     fn a_syllable_fills_evenly_over_its_own_time() {
         with_painter(|painter| {
@@ -2070,22 +2096,77 @@
             let t = exact(By::Syllables);
             let at = |p: f32| t.front.runs[0].way(f64::from(p));
             let s = &t.syllables[2];
-            // Halfway through its time the front is halfway across it.
-            let mid = at((s.start + s.end) * 0.5);
-            assert!((mid - (s.from + s.to) * 0.5).abs() < 0.5, "{mid} in {}..{}", s.from, s.to);
             assert!((at(s.start) - s.from).abs() < 0.05 && (at(s.end) - s.to).abs() < 0.05);
-            // The held one runs slowest.
+            // Halfway through held «цве» the front is already inside the vowel «е».
+            let e_glyph = t.xs[s.glyphs.1 - 1];
+            let mid = at((s.start + s.end) * 0.5);
+            assert!(mid > e_glyph.0 && mid < e_glyph.1, "expected front on «е» ({e_glyph:?}), got {mid}");
+            // The held one runs slowest overall.
             let pace = |i: usize| (t.syllables[i].to - t.syllables[i].from) / (t.syllables[i].end - t.syllables[i].start);
             assert!(pace(2) < pace(0) && pace(2) < pace(1));
-            // By letters the same piece is weighted (its vowel takes longer).
+            // By letters uses the same vowel-held curve inside the syllable.
             let letters = exact(By::Letters);
-            assert!((letters.front.runs[0].way(f64::from((s.start + s.end) * 0.5)) - mid).abs() > 0.5);
+            assert!((letters.front.runs[0].way(f64::from((s.start + s.end) * 0.5)) - mid).abs() < 0.05);
             // By words the front is halfway across the word halfway through
             // it, whatever its syllables do (they are well past that).
             let words = exact(By::Words);
             let (from, to) = (t.syllables[0].from, t.syllables[3].to);
             let half = words.front.runs[0].way(1.65);
             assert!((half - (from + to) * 0.5).abs() < 0.5 && (half - at(1.65)).abs() > 5.0, "{half} against {}", at(1.65));
+        });
+    }
+
+    /// Long sustained syllables stretch their vowel nucleus instead of
+    /// dragging consonants out to half the note, both in exact timing and
+    /// under default karaoke smoothing («Караоке» by syllables).
+    #[test]
+    fn long_syllables_stretch_their_vowels_rather_than_consonants() {
+        // Short vs long «же»: consonant caps smoothly while vowel absorbs the hold.
+        let zhe: Vec<char> = "же".chars().collect();
+        let short = syllable_letter_durations(&zhe, 0.15);
+        let long = syllable_letter_durations(&zhe, 1.5);
+        assert!(close(short.iter().sum(), 0.15) && close(long.iter().sum(), 1.5));
+        assert!(long[0] < 0.10, "«ж» must stay crisp on a 1.5s hold: {}", long[0]);
+        assert!(long[1] > 1.35, "«е» must carry the hold: {}", long[1]);
+        assert!(long[1] / long[0] > short[1] / short[0] * 3.0);
+
+        // Consonant cluster «страх» held for 1.8s: «а» carries >75% of the syllable.
+        let strah: Vec<char> = "страх".chars().collect();
+        let d = syllable_letter_durations(&strah, 1.8);
+        assert!(close(d.iter().sum(), 1.8));
+        assert!(d[3] > 1.35, "«а» carries the hold: {d:?}");
+        assert!(d[0] < 0.10 && d[4] < 0.10, "onset and coda stay crisp: {d:?}");
+
+        // English silent trailing 'e' («love»), prevocalic 'y' («you»), vocalic 'y' («sky»).
+        let love = syllable_letter_durations(&"love".chars().collect::<Vec<_>>(), 1.5);
+        assert!(love[1] > 1.15 && love[3] < 0.12, "«o» holds, silent «e» does not: {love:?}");
+        let you = syllable_letter_durations(&"you".chars().collect::<Vec<_>>(), 1.5);
+        assert!(you[0] < 0.12 && you[1] + you[2] > 1.35, "«ou» holds, onset «y» is brief: {you:?}");
+        let sky = syllable_letter_durations(&"sky".chars().collect::<Vec<_>>(), 1.5);
+        assert!(sky[2] > 1.25 && sky[0] < 0.12 && sky[1] < 0.12, "vocalic «y» holds: {sky:?}");
+
+        // Vowelless and kana pieces degrade gracefully without NaNs.
+        for text in ["в", "ммм", "かな"] {
+            let cs: Vec<char> = text.chars().collect();
+            let ds = syllable_letter_durations(&cs, 0.9);
+            assert!(ds.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(close(ds.iter().sum(), 0.9));
+        }
+
+        // End-to-end default Karaoke by syllables (smooth = 0.6) on a 1.5s «же»:
+        // the front crosses «ж» quickly and lingers across «е».
+        with_painter(|painter| {
+            let mut l = line(1.0, Some(2.5), "же");
+            l.words = vec![word(1.0, 2.5, "же")];
+            let g = fixed_layout(painter, &l.text, 32.0);
+            let prefs = Prefs::first_start();
+            let look = Look::of(&prefs);
+            assert_eq!(look, Look { style: Style::Karaoke, by: By::Syllables });
+            let t = Timing::of(&l, &g, look, Pace::of(&prefs), 32.0).unwrap();
+            let x_e = t.xs[1].0;
+            let reached_e = t.front.runs[0].reached(x_e);
+            let consonant_share = (reached_e - 1.0) / 1.5;
+            assert!(consonant_share < 0.18, "«ж» should take <18% of 1.5s hold, took {:.1}% ({reached_e})", consonant_share * 100.0);
         });
     }
 
@@ -2326,4 +2407,316 @@
         assert!(b1 < a - 20.0, "then it moves to its own middle: {a} → {b1}");
         let c = left_at(&state, 3.1, 800.0);
         assert!((left_at(&state, 5.0, 800.0) - c).abs() < 0.5, "a resize at once");
+    }
+
+    /// The look «Фокус» and «Волна» stand for: Focus a word at a time, the
+    /// wave letter by letter, lower and quicker than «Прыжок».
+    #[test]
+    fn the_focus_and_wave_presets_are_the_looks_they_say() {
+        use nikgob_view::presets::Area;
+        let names = Area::Lyrics.names_in(nikgob_core::i18n::Locale::En);
+        let at = |name: &str| names.iter().position(|n| *n == name).unwrap();
+        let with = |n: usize| Area::Lyrics.with(&Prefs::first_start(), n);
+        assert_eq!(Look::of(&with(at("Focus"))), Look { style: Style::Focus, by: By::Words });
+        assert_eq!(Look::of(&with(at("Wave"))), Look { style: Style::Wave, by: By::Letters });
+        assert_eq!(Look::of(&with(at("Calm"))), CALM);
+        let (wave, bounce) = (with(at("Wave")), with(at("Bounce")));
+        assert!(wave_jump(&wave) < wave_jump(&bounce));
+        assert!(Pace::of(&wave).jump > Pace::of(&bounce).jump);
+    }
+
+    /// The current line and its neighbours are never softened for their
+    /// distance, at any size or strength.
+    #[test]
+    fn distance_blur_keeps_current_and_neighbors_sharp() {
+        for size in [12.0, 20.0, 32.0, 44.0] {
+            for strength in [0.1, 0.25, 1.0, 1.5] {
+                for away in [0.0, 0.3, -0.6, 1.0, -1.0] {
+                    assert_eq!(distance_blur(away, 0.0, size, strength), 0.0, "{away} {size} {strength}");
+                }
+            }
+        }
+    }
+
+    /// Further lines soften more, evenly (one small step where it starts
+    /// to show), the same above and below, and never past a pixel or two:
+    /// still readable.
+    #[test]
+    fn distance_blur_increases_smoothly_and_is_bounded() {
+        let size = MEGA.small;
+        let most = FAR_BLUR * size;
+        assert!(most <= 2.0, "{most}");
+        let mut was = 0.0;
+        for i in 0..=900 {
+            let away = i as f32 * 0.01;
+            let r = distance_blur(away, 0.0, size, FAR_STRENGTH);
+            assert_eq!(r, distance_blur(-away, 0.0, size, FAR_STRENGTH), "{away}");
+            assert!(r >= was, "{away}: {was} → {r}");
+            assert!(r - was <= BLUR_MIN + 0.02, "{away}: {was} → {r}");
+            assert!(r <= most + 1e-4, "{away}: {r}");
+            was = r;
+        }
+        assert!((distance_blur(FAR_FULL, 0.0, size, FAR_STRENGTH) - most).abs() < 1e-4);
+        assert_eq!(distance_blur(20.0, 0.0, size, 1.5), distance_blur(FAR_FULL, 0.0, size, 1.5));
+        let (two, three) = (distance_blur(2.0, 0.0, size, FAR_STRENGTH), distance_blur(3.0, 0.0, size, FAR_STRENGTH));
+        assert!(two > 0.0 && two < three);
+        // The haze's share of the opacity is gentler than the edge's.
+        assert!(Haze::far(9.0, 0.0, size, 1.5).spread <= FAR_SPREAD && FAR_SPREAD < BLUR_SPREAD);
+    }
+
+    /// Read through by hand (or under the pointer, or in focus) a line
+    /// clears evenly, to sharp.
+    #[test]
+    fn distance_blur_clears_during_manual_inspection() {
+        let (size, strength) = (PANE.small, FAR_STRENGTH);
+        let mut was = distance_blur(5.0, 0.0, size, strength);
+        assert!(was > 0.0);
+        for i in 1..=100 {
+            let r = distance_blur(5.0, i as f32 * 0.01, size, strength);
+            assert!(r <= was, "{i}: {was} → {r}");
+            was = r;
+        }
+        assert_eq!(distance_blur(5.0, 1.0, size, strength), 0.0);
+        assert_eq!(distance_blur(5.0, 3.0, size, strength), 0.0);
+        assert_eq!(distance_blur(f32::NAN, 0.0, size, strength), 0.0);
+        assert_eq!(Haze::far(5.0, 1.0, size, strength), Haze::NONE);
+    }
+
+    /// No strength, no haze; with the soft edges off nothing goes through
+    /// the soft path at all.
+    #[test]
+    fn distance_blur_respects_disabled_soft_edges() {
+        assert_eq!(distance_blur(6.0, 0.0, 26.0, 0.0), 0.0);
+        assert!(distance_blur(6.0, 0.0, 26.0, 0.1) < distance_blur(6.0, 0.0, 26.0, FAR_STRENGTH));
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "Строка номер", 26.0);
+            let haze = Haze::far(6.0, 0.0, 26.0, FAR_STRENGTH);
+            assert!(haze.on());
+            assert!(through_with(&g, pos2(0.0, 300.0), Some(Color32::WHITE), None, haze).is_none());
+            // In the clear middle a line with no haze is drawn as it is.
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
+            let fade = Fade::of(rect, Soft::of(&Prefs::default()).text(60.0, 26.0));
+            assert!(through_with(&g, pos2(0.0, 285.0), Some(Color32::WHITE), Some(fade), Haze::NONE).is_none());
+            assert!(through_with(&g, pos2(0.0, 285.0), Some(Color32::WHITE), Some(fade), haze).is_some());
+        });
+    }
+
+    /// A far line gets one set of copies per glyph: four in the middle,
+    /// and near the edge the edge's eight alone, not four more on top.
+    #[test]
+    fn distance_blur_does_not_duplicate_edge_kernel() {
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "Строка номер", 30.0);
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
+            let fade = Fade::of(rect, Soft::of(&Prefs::default()).text(60.0, 30.0));
+            let count = |g: &Galley| g.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum::<usize>();
+            let base = count(&g);
+            let haze = Haze::far(6.0, 0.0, 30.0, FAR_STRENGTH);
+            assert!(haze.on());
+            let white = Some(Color32::WHITE);
+            assert_eq!(count(&faded_with(&g, pos2(0.0, 285.0), white, fade, haze)), base * (1 + FAR_TAPS.len()));
+            assert_eq!(count(&faded_with(&g, pos2(0.0, 285.0), white, fade, Haze::NONE)), base);
+            // In the outer part of the band, clear of the edge itself.
+            let y = fade.band * 0.15;
+            assert!(fade.blur_at(y + 10.0) >= BLUR_MIN);
+            let edge = count(&faded(&g, pos2(0.0, y), white, fade));
+            assert_eq!(edge, base * (1 + BLUR_TAPS.len()));
+            assert_eq!(count(&faded_with(&g, pos2(0.0, y), white, fade, haze)), edge);
+        });
+    }
+
+    /// The haze changes the glyphs' colours and copies only: the layout,
+    /// the rows' places, the glyphs and the font's texture are the same,
+    /// the bounds take the copies in.
+    #[test]
+    fn distance_blur_preserves_bounds_and_texture_id() {
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "Строка номер\nи ещё одна", 30.0);
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
+            let fade = Fade::of(rect, Soft::of(&Prefs::default()).text(60.0, 30.0));
+            let haze = Haze::far(6.0, 0.0, 30.0, FAR_STRENGTH);
+            let out = faded_with(&g, pos2(0.0, 250.0), Some(Color32::WHITE), fade, haze);
+            assert_eq!(out.rect, g.rect);
+            assert_eq!(out.rows.len(), g.rows.len());
+            for (o, r) in out.rows.iter().zip(&g.rows) {
+                assert_eq!(o.row.visuals.mesh.texture_id, r.row.visuals.mesh.texture_id);
+                assert_eq!(o.pos, r.pos);
+                assert_eq!(o.row.glyphs.len(), r.row.glyphs.len());
+                assert!(o.row.visuals.mesh_bounds.contains_rect(r.row.visuals.mesh_bounds.expand(haze.reach - 1e-3)));
+            }
+            assert!(out.mesh_bounds.contains_rect(g.mesh_bounds));
+        });
+    }
+
+    /// The galley's totals are its rows' meshes as drawn, sharp, hazy,
+    /// blurred at the edge or cut on it; every index is in its mesh.
+    #[test]
+    fn distance_blur_keeps_mesh_counts_consistent() {
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "Строка номер\nи ещё одна", 30.0);
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 600.0));
+            let fade = Fade::of(rect, Soft::of(&Prefs::default()).text(60.0, 30.0));
+            let sums = |g: &Galley| {
+                let v = g.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum::<usize>();
+                let i = g.rows.iter().map(|r| r.row.visuals.mesh.indices.len()).sum::<usize>();
+                (v, i)
+            };
+            for y in [-20.0, 2.0, 250.0, 560.0] {
+                for haze in [Haze::NONE, Haze::far(6.0, 0.0, 30.0, FAR_STRENGTH)] {
+                    let out = faded_with(&g, pos2(0.0, y), Some(Color32::WHITE), fade, haze);
+                    assert_eq!((out.num_vertices, out.num_indices), sums(&out), "{y} {haze:?}");
+                    for r in &out.rows {
+                        let m = &r.row.visuals.mesh;
+                        assert_eq!(m.indices.len() % 3, 0);
+                        assert!(m.indices.iter().all(|&i| (i as usize) < m.vertices.len()), "{y} {haze:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// Focus over a quick run of syllables: the light passes from one to
+    /// the next, never two standing out in full together, with no step,
+    /// and each still shows plainly; a piece with room after it is lit as
+    /// before.
+    #[test]
+    fn focus_fast_syllables_do_not_remain_fully_lit_together() {
+        // «Фокус»'s light and smoothness.
+        let pace = Pace { jump: 1.0, light: 0.65, smooth: 0.25 };
+        let rise = pace.rise(Style::Wave);
+        for window in [0.0, pace.window()] {
+            for (gap, d) in [(0.06, 0.05), (0.1, 0.08), (0.2, 0.18)] {
+                let starts: Vec<f32> = (0..8).map(|i| 1.0 + i as f32 * gap).collect();
+                let at = |k: usize, p: f32| focus_pulse_before(p, starts[k], starts[k] + d, starts.get(k + 1).copied(), rise, window);
+                let mut was = vec![0.0; starts.len()];
+                for ms in 900..3000 {
+                    let p = ms as f32 / 1000.0;
+                    let lit: Vec<f32> = (0..starts.len()).map(|k| at(k, p)).collect();
+                    assert!(lit.iter().filter(|v| **v > 0.9).count() <= 1, "{gap} {window} at {p}: {lit:?}");
+                    for (v, w) in lit.iter().zip(&was) {
+                        assert!((v - w).abs() < 0.05, "{gap} {window} at {p}: a step");
+                    }
+                    was = lit;
+                }
+                for k in 0..starts.len() {
+                    let peak = (0..400).map(|i| at(k, starts[k] + i as f32 * 0.001)).fold(0.0, f32::max);
+                    assert!(peak > 0.75, "{gap} {window} piece {k}: {peak}");
+                }
+            }
+        }
+        assert_eq!(focus_pulse_before(2.3, 2.0, 2.05, Some(3.0), 0.1, 0.0), focus_pulse(2.3, 2.0, 2.05, 0.1, 0.0));
+        assert_eq!(focus_pulse_before(2.3, 2.0, 2.05, None, 0.1, 0.0), focus_pulse(2.3, 2.0, 2.05, 0.1, 0.0));
+        assert_eq!(focus_pulse_before(2.3, 2.0, 2.05, Some(2.005), 0.1, 0.0), focus_pulse(2.3, 2.0, 2.05, 0.1, 0.0));
+    }
+
+    /// «Высота прыжка» as drawn stays within its row's range, whatever a
+    /// prefs file says.
+    #[test]
+    fn wave_height_is_bounded_for_invalid_preferences() {
+        for (stored, drawn) in [(-1.0, 0.0), (0.0, 0.0), (0.6, 0.6), (2.0, 2.0), (7.5, WAVE_JUMP_MAX), (f32::INFINITY, 0.0), (f32::NAN, 0.0)] {
+            let p = Prefs { lyrics_wave_jump: stored, ..Prefs::default() };
+            assert_eq!(wave_jump(&p), drawn, "{stored}");
+        }
+    }
+
+    /// A word's jump worked out once for all its letters is the same as
+    /// worked out for each.
+    #[test]
+    fn wave_cached_word_motion_matches_uncached_motion() {
+        with_painter(|painter| {
+            let mut l = line(1.0, Some(4.0), "нон-стоп ok");
+            l.words = vec![word(1.0, 1.5, "нон-"), word(1.5, 2.5, "стоп "), word(3.0, 3.5, "ok")];
+            let g = fixed_layout(painter, &l.text, 26.0);
+            let t = Timing::build(&l, &g, Look { style: Style::Wave, by: By::Syllables }, 0.0, Ease::EXACT).unwrap();
+            for p in [0.5, 1.2, 1.45, 1.8, 2.4, 3.1, 3.6] {
+                for (speed, window) in [(1.0, 0.0), (1.15, 0.05), (0.5, 0.2)] {
+                    let mut words = WordJumps::default();
+                    for s in t.glyphs.iter().flatten().copied() {
+                        assert_eq!(words.get(&t, s, p, speed, window), t.word_jump(s, p, speed, window), "{p} {s}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn lyric_glow_kernel_is_symmetric_normalized_and_single_mesh() {
+        let sum_w: f32 = GLOW_TAPS.iter().map(|(_, w)| *w).sum();
+        assert!((sum_w - 1.0).abs() < 1e-5, "glow weights must sum to 1: {sum_w}");
+        let centroid = GLOW_TAPS.iter().fold(egui::Vec2::ZERO, |acc, (d, w)| acc + *d * *w);
+        assert!(centroid.length() < 1e-5, "glow kernel must have zero directional bias: {centroid:?}");
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "Лучше варианта не", 40.0);
+            let halo = glow_galley(&g, Some(Color32::WHITE.gamma_multiply(0.18)), 0.95);
+            let base_v: usize = g.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
+            let halo_v: usize = halo.rows.iter().map(|r| r.row.visuals.mesh.vertices.len()).sum();
+            assert_eq!(halo_v, base_v * GLOW_TAPS.len());
+            assert_eq!(halo.num_vertices, halo_v);
+        });
+    }
+
+    #[test]
+    fn afloat_preserves_fractional_x_and_y_and_skips_clone_at_rest() {
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "после тебя стал сле", 40.0);
+            let (at, same) = afloat(painter, pos2(40.0, 120.0), &g);
+            assert_eq!(at, pos2(40.0, 120.0));
+            assert!(Arc::ptr_eq(&same, &g), "whole-pixel resting placement must not clone galley");
+            let (at, moved) = afloat(painter, pos2(40.35, 120.4), &g);
+            assert_eq!(at, pos2(40.0, 120.0));
+            assert!((moved.rows[0].pos.x - (g.rows[0].pos.x + 0.35)).abs() < 1e-4);
+            assert!((moved.rows[0].pos.y - (g.rows[0].pos.y + 0.4)).abs() < 1e-4);
+        });
+    }
+
+    #[test]
+    fn centered_resting_rows_snap_to_whole_physical_pixels() {
+        with_painter(|painter| {
+            let g = fixed_layout(painter, "Лучше варианта не\nпосле тебя", 32.0);
+            let ppp = 1.5_f32;
+            let snapped = center_galley_rows(&g, Some(ppp));
+            assert!(snapped.rows.len() == 2);
+            for placed in &snapped.rows {
+                let px = placed.pos.x * ppp;
+                assert!((px - px.round()).abs() < 1e-4, "row x must sit on physical pixel grid: {}", placed.pos.x);
+            }
+        });
+    }
+
+    #[test]
+    fn lyric_galley_caches_invalidate_on_dpi_or_atlas_change() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts.clone());
+        let id = egui::Id::new("cache-inval-test");
+        let run = |ppp: f32| -> Arc<LineGalleys> {
+            let mut got = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    viewport_id: egui::ViewportId::ROOT,
+                    viewports: [(
+                        egui::ViewportId::ROOT,
+                        egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() },
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                },
+                |ui| {
+                    got = Some(cached_line_galleys(ui.painter(), id, "Обрету (Обрету)", 29.0, 40.0));
+                },
+            );
+            out.textures_delta.clear();
+            got.unwrap()
+        };
+        let a = run(1.0);
+        let b = run(1.0);
+        assert!(Arc::ptr_eq(&a, &b), "same DPI and atlas generation must hit cache");
+        let c = run(1.5);
+        assert!(!Arc::ptr_eq(&a, &c), "DPI change must invalidate cached lyric galleys");
+        // Switching theme flips TextOptions::color_transfer_function, recreating the font atlas.
+        ctx.set_visuals(egui::Visuals::light());
+        let d = run(1.5);
+        assert!(!Arc::ptr_eq(&c, &d), "atlas recreation must invalidate cached lyric galleys");
     }

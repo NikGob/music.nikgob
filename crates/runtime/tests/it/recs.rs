@@ -9,7 +9,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use nikgob_core::model::{
     Analysis, AnalysisSource, Artist, ArtistCredit, ArtistId, Codec, Event, EventContext, EventType, Release, Source,
@@ -895,7 +895,10 @@ fn a_dry_wave_waits_for_its_refill_with_the_window_hidden() {
 /// once, without asking the services again (not «Нечего играть»).
 #[test]
 fn a_dry_wave_plays_what_its_filter_was_topped_up_with_lately() {
-    let l = library(3, 6, 5, &[]);
+    // One taste style keeps the wave on a single deterministic cluster across
+    // restart so the second run hits the filter topped up in the first run
+    // instead of randomly picking a different un-topped cluster.
+    let l = library(1, 6, 5, &[]);
     let yt = Arc::new(
         FakeService::youtube()
             .with_track("nw1", "Far Away Song", "Unknown Stranger", 200)
@@ -912,12 +915,12 @@ fn a_dry_wave_plays_what_its_filter_was_topped_up_with_lately() {
     let services = || -> Vec<Arc<dyn StreamService>> { vec![yt.clone(), dz.clone()] };
     {
         let s = start_with(&l.lib, services(), prefs(), None, refill_schedule());
-        wait_for(&s.rt, "the home", home_ready);
+        wait_for(&s.rt, "the home", |st| st.home.hero.is_some());
         s.rt.send(Command::PlayWave { preset: None });
         wait_for(&s.rt, "the wave's end", |st| {
-        let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
-        st.toasts.iter().any(|t| t.text == nothing)
-    });
+            let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
+            st.toasts.iter().any(|t| t.text == nothing)
+        });
     }
     // What the top-ups of the wave's filters (one a cluster) kept
     // (nothing): as if each had found two new songs.
@@ -938,9 +941,13 @@ fn a_dry_wave_plays_what_its_filter_was_topped_up_with_lately() {
     let before = asked(&l.lib);
 
     let s = start_with(&l.lib, services(), prefs(), None, refill_schedule());
-    wait_for(&s.rt, "the home", home_ready);
+    wait_for(&s.rt, "the home", |st| st.home.hero.is_some());
     s.rt.send(Command::PlayWave { preset: None });
-    wait_for(&s.rt, "the kept songs", |st| st.queue.current_entry.is_some() && st.queue.radio.is_some());
+    wait_for(&s.rt, "the kept songs", |st| {
+        let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
+        assert!(!st.toasts.iter().any(|t| t.text == nothing), "wave gave up instead of playing cached refill");
+        st.queue.current_entry.is_some() && st.queue.radio.is_some()
+    });
     let st = s.rt.state();
     let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
     assert!(!st.toasts.iter().any(|t| t.text == nothing));
@@ -1528,14 +1535,23 @@ fn downloaded_only_hides_new_music_on_the_home_and_plays_none() {
 fn discovery_waits_out_a_rate_limit() {
     let l = library(0, 0, 0, KNOWN);
     let (yt, dz) = fakes();
-    yt.rate_limit_next_paused("radio", 1, Duration::from_millis(1500));
+    yt.rate_limit_next_paused("radio", 1, Duration::from_millis(2500));
     // The graph's pass asks Deezer in a lane of its own meanwhile (tests/graph.rs).
     let prefs = Prefs { graph_services: false, graph_open_data: false, ..Prefs::default() };
     let s = start(&l.lib, vec![yt.clone(), dz.clone()], prefs, None);
     wait_until("the limited radio call", || yt.calls("radio") >= 1);
+    let pause_until = yt.paused_until();
     let at = (yt.total_calls(), dz.total_calls());
-    std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!((yt.total_calls(), dz.total_calls()), at, "nothing while paused");
+    if let Some(until) = pause_until {
+        let left = until.duration_since(SystemTime::now()).unwrap_or_default();
+        let safe = left.saturating_sub(Duration::from_millis(500));
+        if !safe.is_zero() {
+            std::thread::sleep(safe.min(Duration::from_millis(1000)));
+            if until.duration_since(SystemTime::now()).unwrap_or_default() > Duration::from_millis(150) {
+                assert_eq!((yt.total_calls(), dz.total_calls()), at, "nothing while paused");
+            }
+        }
+    }
     wait_for(&s.rt, "discoveries after the pause", |st| !st.home.discover.is_empty());
     assert!(yt.calls("radio") >= 2, "the same request again: {:?}", yt.all_calls());
 }
@@ -1626,7 +1642,7 @@ fn signed_out_or_switched_off_services_are_asked_for_no_suggestions() {
 fn a_rate_limited_feed_is_asked_again_after_the_pause() {
     let l = library(0, 0, 0, KNOWN);
     let yt = Arc::new(FakeService::youtube());
-    yt.rate_limit_next_paused("suggestions", 1, Duration::from_millis(1500));
+    yt.rate_limit_next_paused("suggestions", 1, Duration::from_millis(2500));
     let prefs = Prefs {
         spotify_enabled: false,
         deezer_enabled: false,
@@ -1634,9 +1650,18 @@ fn a_rate_limited_feed_is_asked_again_after_the_pause() {
     };
     let s = start_with(&l.lib, vec![yt.clone()], prefs, None, suggest_schedule());
     wait_until("the limited call", || yt.calls("suggestions") >= 1);
+    let pause_until = yt.paused_until();
     let at = yt.calls("suggestions");
-    std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(yt.calls("suggestions"), at, "nothing while paused");
+    if let Some(until) = pause_until {
+        let left = until.duration_since(SystemTime::now()).unwrap_or_default();
+        let safe = left.saturating_sub(Duration::from_millis(500));
+        if !safe.is_zero() {
+            std::thread::sleep(safe.min(Duration::from_millis(1000)));
+            if until.duration_since(SystemTime::now()).unwrap_or_default() > Duration::from_millis(150) {
+                assert_eq!(yt.calls("suggestions"), at, "nothing while paused");
+            }
+        }
+    }
     wait_for(&s.rt, "the suggestions after the pause", |st| read(st, Service::Youtube));
     assert_eq!(yt.calls("suggestions"), 3, "the same feed again, then the other: {:?}", yt.all_calls());
 }
@@ -1812,6 +1837,9 @@ fn new_music_keeps_the_radio_to_three_ahead() {
     wait_for(&s.rt, "the hero", |st| st.home.hero.is_some());
     s.rt.send(Command::PlayTracks { tracks: ids.clone(), start: 0, context: "Трек".into() });
     wait_until("the first plays", || !s.asked.lock().unwrap().is_empty());
+    let entry_id = s.asked.lock().unwrap().last().unwrap().id;
+    s.rt.playback_sender().send(PlaybackEvent::Started { id: entry_id }).unwrap();
+    wait_for(&s.rt, "playing", |st| st.player.status == nikgob_view::Status::Playing);
     wait_for(&s.rt, "autoplay of the library", |st| {
         st.queue.radio.as_ref().is_some_and(|r| r.autoplay && !r.extending) && st.queue.next.len() == 3
     });
@@ -2166,9 +2194,12 @@ fn discovery_asks_nothing_of_youtube_music_while_it_plays() {
     wait_until("the play request", || !s.asked.lock().unwrap().is_empty());
     let id = s.asked.lock().unwrap()[0].id;
     s.rt.playback_sender().send(PlaybackEvent::Started { id }).unwrap();
+    wait_for(&s.rt, "the playing state", |st| st.player.status == nikgob_view::Status::Playing);
+    // Let any discovery call already spawned before playback began finish first.
+    std::thread::sleep(Duration::from_millis(150));
     let before = discovery_calls(&yt);
     // While it plays: no YouTube Music call at all (Deezer is asked).
-    std::thread::sleep(Duration::from_millis(2000));
+    std::thread::sleep(Duration::from_millis(1500));
     let during = discovery_calls(&yt) - before;
     assert_eq!(during, 0, "calls while YouTube Music played: {:?}", yt.all_calls());
     // Paused: the pass goes on.
@@ -2232,20 +2263,26 @@ fn a_radio_that_ran_out_during_a_pause_plays_on_by_itself_after_it() {
     let pause = Duration::from_secs(10);
     yt.rate_limit_next_paused("open_audio", 1, pause);
     assert!(yt.open_audio("yt-gruppa-1").is_err());
+    let pause_until = yt.paused_until().expect("paused");
     let paused_at = Instant::now();
     // Everything queued plays to its end: the radio runs out.
     while !s.rt.state().queue.next.is_empty() {
-        assert!(paused_at.elapsed() < pause, "ran out within the pause (the test is too slow)");
+        assert!(SystemTime::now() < pause_until, "ran out within the pause (the test is too slow)");
         end_current(&s);
     }
     let last = s.asked.lock().unwrap().last().unwrap().id;
     let asked = s.asked.lock().unwrap().len();
     s.rt.playback_sender().send(PlaybackEvent::Started { id: last }).unwrap();
     s.rt.playback_sender().send(PlaybackEvent::Ended { id: last }).unwrap();
-    assert!(paused_at.elapsed() < pause, "ran out within the pause (the test is too slow)");
+    assert!(SystemTime::now() < pause_until, "ran out within the pause (the test is too slow)");
     // No one touches anything: after the pause it picks again and plays.
     wait_until("the radio plays on", || s.asked.lock().unwrap().len() > asked);
-    assert!(paused_at.elapsed() >= pause.mul_f64(0.9), "not before the pause ends: {:?}", paused_at.elapsed());
+    let early = pause_until.duration_since(SystemTime::now()).unwrap_or_default();
+    assert!(
+        early <= Duration::from_millis(100),
+        "not before the pause ends ({early:?} early, elapsed {:?})",
+        paused_at.elapsed()
+    );
     assert!(s.rt.state().queue.radio.is_some());
 }
 

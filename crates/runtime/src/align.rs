@@ -1115,7 +1115,7 @@ impl Worker {
     /// folder).
     pub(crate) fn start_align(&mut self) {
         let Some(models) = self.models_dir.clone() else { return };
-        let settings = Settings::of(&self.state.read().prefs);
+        let settings = self.network_align_settings();
         let root = self.res.root().to_owned();
         let start = self.streaming.schedule.analysis_start;
         let tx = self.internal_tx.clone();
@@ -1128,8 +1128,14 @@ impl Worker {
         self.align.start(self.lib.clone(), root, models, settings, tx, start);
     }
 
+    fn network_align_settings(&self) -> Settings {
+        let mut settings = Settings::of(&self.state.read().prefs);
+        settings.models_auto &= !self.effective_offline() && self.state.read().prefs.allow_bg_enrichment();
+        settings
+    }
+
     pub(crate) fn align_settings(&mut self) {
-        let s = Settings::of(&self.state.read().prefs);
+        let s = self.network_align_settings();
         self.align.send(Req::Settings(s));
     }
 

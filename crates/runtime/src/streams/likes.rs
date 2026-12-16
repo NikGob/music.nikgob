@@ -190,6 +190,9 @@ impl Worker {
                 self.flush_likes(s);
             }
         }
+        if !self.background_sync() {
+            return;
+        }
         let now = Instant::now();
         for &s in Service::ALL {
             let due = self
@@ -206,7 +209,7 @@ impl Worker {
     /// Window focus, a playback start: a check older than
     /// [`super::StreamSchedule::likes_fresh`] runs now.
     pub(crate) fn likes_if_stale(&mut self) {
-        if self.effective_offline() {
+        if !self.background_sync() {
             return;
         }
         let fresh = self.streaming.schedule.likes_fresh;
@@ -228,7 +231,7 @@ impl Worker {
     /// Checks a service's likes now: its head, or the whole list when that
     /// is due (first pull, once a day).
     pub(crate) fn pull_likes(&mut self, service: Service) {
-        if self.effective_offline() {
+        if !self.background_sync() {
             return;
         }
         let Some(svc) = self.service(service) else { return };
@@ -250,6 +253,7 @@ impl Worker {
         if l.pulling {
             return;
         }
+        let initial = l.last.is_none();
         l.pulling = true;
         l.last = Some(Instant::now());
         l.next_at = Some(Instant::now() + every);
@@ -261,14 +265,37 @@ impl Worker {
             .ok()
             .flatten()
             .is_none_or(|(at, _)| now - at >= full_every.as_millis() as i64);
+        let stagger = if initial { self.like_stagger(service) } else { Duration::ZERO };
         if first || full_due {
             log::debug!("{service}: reading the whole liked list");
-            self.streaming
-                .spawn(async move { Msg::LikesPulled(service, svc.liked().await) });
+            let state = self.state.clone();
+            self.streaming.spawn(async move {
+                if !stagger.is_zero() {
+                    tokio::time::sleep(stagger).await;
+                }
+                if !Self::sync_allowed(&state.read()) {
+                    return Msg::LikesPulled(service, Err(StreamError::Unavailable));
+                }
+                Msg::LikesPulled(service, svc.liked().await)
+            });
         } else {
-            self.streaming
-                .spawn(async move { Msg::LikesHead(service, svc.liked_head().await) });
+            let state = self.state.clone();
+            self.streaming.spawn(async move {
+                if !stagger.is_zero() {
+                    tokio::time::sleep(stagger).await;
+                }
+                if !Self::sync_allowed(&state.read()) {
+                    return Msg::LikesPulled(service, Err(StreamError::Unavailable));
+                }
+                Msg::LikesHead(service, svc.liked_head().await)
+            });
         }
+    }
+
+    fn like_stagger(&self, service: Service) -> Duration {
+        let slot = Service::ALL.iter().position(|s| *s == service).unwrap_or_default();
+        let schedule = &self.streaming.schedule;
+        schedule.jittered(schedule.sync_stagger.min(Duration::from_millis(350)) * slot as u32)
     }
 
     pub(crate) fn likes_head(&mut self, service: Service, r: Result<LikedHead, StreamError>) {
@@ -305,7 +332,7 @@ impl Worker {
             }
             HeadVerdict::Full => {
                 log::debug!("{service}: likes changed beyond their first page: reading them all");
-                if self.effective_offline() {
+                if !self.background_sync() {
                     let l = self.streaming.likes.entry(service).or_default();
                     l.pulling = false;
                     l.next_at = None;
@@ -343,7 +370,7 @@ impl Worker {
     /// Stores a pull's likes; a few new YouTube clips first ask for their
     /// songs (see [`super::clips`]).
     fn take_likes(&mut self, service: Service, liked: Vec<StreamTrack>, partial: bool) {
-        let videos = if self.effective_offline() {
+        let videos = if !self.background_enrichment() {
             Vec::new()
         } else {
             self.videos_to_convert(service, &liked)
@@ -360,7 +387,7 @@ impl Worker {
     /// within a minute or two even under 429s), then at the normal
     /// interval; anything else waits for the normal interval.
     fn likes_failed(&mut self, service: Service, e: &StreamError) {
-        if self.effective_offline() {
+        if !self.background_sync() {
             let l = self.streaming.likes.entry(service).or_default();
             l.pulling = false;
             l.limited = 0;

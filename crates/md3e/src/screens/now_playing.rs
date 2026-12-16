@@ -631,7 +631,8 @@ pub fn show_on(
         let content = mega.content.translate(vec2(slide, 0.0));
         mega_ui.interact(content, mega_ui.id().with("np-content-bg"), Sense::click_and_drag());
         if stage.live {
-            chrome.wheel_block(content);
+            let block = Rect::from_min_max(pos2(content.left(), content.top() - mega.lyrics_lift), content.max);
+            chrome.wheel_block(block);
         }
         for (slot, alpha) in [NpSlot::Lyrics, NpSlot::Queue, NpSlot::Info].into_iter().zip(content_alpha) {
             if alpha <= 0.001 { continue; }

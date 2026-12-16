@@ -15,7 +15,7 @@ pub enum PlayFrom {
     /// The merged «Всё» search: a queue of library and stream tracks,
     /// started at `at` (the row's own place in it).
     Search {
-        picks: Vec<nikgob_view::SearchPick>,
+        picks: std::sync::Arc<[nikgob_view::SearchPick]>,
         at: usize,
         context: nikgob_view::QueueOrigin,
     },
@@ -667,12 +667,14 @@ fn reorder(
             let line_col = crate::glass::surface::row(&theme, false).map_or(s.primary, |r| r.active_fg);
             paint::container(ui.painter(), line, Radii::all(1.5), line_col, Stroke::NONE);
         }
-        // Scroll while dragging near the edges of the viewport.
+        // Time-based scroll while dragging near the edges of the viewport.
+        let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+        let step = 560.0 * dt;
         let clip = ui.clip_rect();
         if pointer.y < clip.top() + 56.0 {
-            ui.scroll_with_delta(vec2(0.0, 14.0));
+            ui.scroll_with_delta(vec2(0.0, step));
         } else if pointer.y > clip.bottom() - 120.0 {
-            ui.scroll_with_delta(vec2(0.0, -14.0));
+            ui.scroll_with_delta(vec2(0.0, -step));
         }
         ctx.request_repaint();
     } else if to != from {
@@ -708,7 +710,7 @@ fn play_from(from: &PlayFrom, tracks: &[TrackRow], i: usize) -> Command {
             context: ctx.clone(),
         },
         PlayFrom::Search { picks, at, context } => Command::PlaySearch {
-            tracks: picks.clone(),
+            tracks: picks.to_vec(),
             start: *at,
             context: context.clone(),
         },

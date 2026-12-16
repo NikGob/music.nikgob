@@ -1,0 +1,9 @@
+{
+  "name":"music.nikgob · Spatial",
+  "short_name":"music.nikgob",
+  "display":"standalone",
+  "start_url":"./",
+  "background_color":"#090e20",
+  "theme_color":"#090e20",
+  "icons":[{"src":"icon.svg","sizes":"any","type":"image/svg+xml"}]
+}

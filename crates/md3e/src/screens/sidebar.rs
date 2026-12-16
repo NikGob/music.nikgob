@@ -289,7 +289,7 @@ fn row(ui: &mut Ui, rect: Rect, id: Id, glyph: Glyph<'_>, text: &str, badge: u32
     let text_alpha = ((expansion - 0.15) / 0.55).clamp(0.0, 1.0);
     let (x, icon_cx) = match glyph {
         Glyph::Icon(icon) => {
-            let color = if chosen { theme.scheme.primary } else { label };
+            let color = if chosen { glass::accent(&theme) } else { label };
             let glyph_size = 22.0 + (20.0 - 22.0) * expansion;
             let compact_cx = rect.center().x;
             let icon_cx = compact_cx + ((rect.left() + 22.0) - compact_cx) * expansion;
@@ -311,17 +311,21 @@ fn row(ui: &mut Ui, rect: Rect, id: Id, glyph: Glyph<'_>, text: &str, badge: u32
     };
     let mut right = rect.right() - 12.0;
     if badge > 0 {
-        let g = text_plain(ui.painter(), &badge.to_string(), TypeRole::LabelSmall.style(), theme.scheme.on_primary);
+        // The palette's accent fill holds 4.5:1 under white digits; the raw
+        // accent does not.
+        let (badge_fill, badge_ink) =
+            glass::surface::palette(&theme).map_or((theme.scheme.primary, theme.scheme.on_primary), |p| (p.accent_fill, p.on_accent_fill));
+        let g = text_plain(ui.painter(), &badge.to_string(), TypeRole::LabelSmall.style(), badge_ink);
         if expansion < 0.5 {
             let w = (g.size().x + 8.0).max(16.0);
             let pill = Rect::from_center_size(pos2(icon_cx + 11.0, rect.center().y - 10.0), vec2(w, 16.0));
-            paint::container(ui.painter(), pill, Radii::all(8.0), theme.scheme.primary, egui::Stroke::NONE);
-            ui.painter().galley(pill.center() - g.size() * 0.5, g, theme.scheme.on_primary);
+            paint::container(ui.painter(), pill, Radii::all(8.0), badge_fill, egui::Stroke::NONE);
+            ui.painter().galley(pill.center() - g.size() * 0.5, g, badge_ink);
         } else {
             let w = (g.size().x + 12.0).max(20.0);
             let pill = Rect::from_center_size(pos2(right - w * 0.5, rect.center().y), vec2(w, 18.0));
-            paint::container(ui.painter(), pill, Radii::all(9.0), theme.scheme.primary, egui::Stroke::NONE);
-            ui.painter().galley(pill.center() - g.size() * 0.5, g, theme.scheme.on_primary);
+            paint::container(ui.painter(), pill, Radii::all(9.0), badge_fill, egui::Stroke::NONE);
+            ui.painter().galley(pill.center() - g.size() * 0.5, g, badge_ink);
             right = pill.left() - 8.0;
         }
     }
