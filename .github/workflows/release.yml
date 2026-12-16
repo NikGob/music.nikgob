@@ -223,37 +223,69 @@ jobs:
     needs: resolve-meta
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - id: signing-check
+        name: Check Android release signing secrets
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are not configured. Skipping Android APK to avoid publishing an ephemerally-signed debug APK; other platform binaries will still publish."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.signing-check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
         with:
           ref: ${{ needs.resolve-meta.outputs.ref }}
 
-      - uses: actions/setup-java@v4
+      - if: steps.signing-check.outputs.enabled == 'true'
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
 
-      - uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK & NDK 27
+      - if: steps.signing-check.outputs.enabled == 'true'
+        name: Install Android SDK & NDK 27
+        shell: bash
         run: |
-          yes | sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@master
+      - if: steps.signing-check.outputs.enabled == 'true'
+        uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.0
           targets: aarch64-linux-android
 
-      - name: Install cargo-ndk
+      - if: steps.signing-check.outputs.enabled == 'true'
+        name: Install cargo-ndk
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
 
-      - uses: Swatinem/rust-cache@v2
+      - if: steps.signing-check.outputs.enabled == 'true'
+        uses: Swatinem/rust-cache@v2
         with:
           key: release-android-arm64
 
-      - name: Build Android APK
+      - if: steps.signing-check.outputs.enabled == 'true'
+        name: Build Android APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -261,10 +293,6 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
-            echo "::warning::Android release signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD) are not configured. Skipping Android APK to avoid publishing an ephemerally-signed debug APK; other platform binaries will still publish."
-            exit 0
-          fi
           mkdir -p releases
           trap 'rm -f /tmp/release.keystore' EXIT
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.keystore
@@ -273,7 +301,8 @@ jobs:
           apk="android/app/build/outputs/apk/release/app-release.apk"
           cp "$apk" "releases/music.nikgob-${{ needs.resolve-meta.outputs.version }}-android-arm64.apk"
 
-      - uses: actions/upload-artifact@v4
+      - if: steps.signing-check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
         with:
           name: dist-android
           path: releases/music.nikgob-*-android-arm64.apk

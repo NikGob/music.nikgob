@@ -508,11 +508,6 @@ pub(crate) fn pair_card_in(id: u64, o: &SameAudioOffer, loc: nikgob_core::i18n::
 
 /// The «Подтверди» card of a pair: on one album, which file holds the
 /// other song; on two albums, whether the two are one song.
-#[cfg(test)]
-pub(crate) fn pair_card(id: u64, o: &SameAudioOffer) -> v::Confirm {
-    pair_card_in(id, o, nikgob_core::i18n::locale())
-}
-
 impl SameAudioJob {
     pub(crate) fn new(tx: Sender<Internal>) -> Self {
         Self {
@@ -874,7 +869,7 @@ mod tests {
             album: "8 способов как бросить".into(),
             artist: "Пошлая Молли".into(),
         };
-        let card = pair_card(SAME_AUDIO_ID | 1, &o);
+        let card = pair_card_in(SAME_AUDIO_ID | 1, &o, nikgob_core::i18n::Locale::Ru);
         assert_eq!(card.title, "8 способов как бросить");
         assert_eq!(card.options.len(), 2);
         assert_eq!(card.options[0].label, "Сфотографирую");
@@ -902,7 +897,7 @@ mod tests {
             artist: "Joe Hisaishi".into(),
         };
         assert!(on_two_albums(&o));
-        let card = pair_card(SAME_AUDIO_ID | 2, &o);
+        let card = pair_card_in(SAME_AUDIO_ID | 2, &o, nikgob_core::i18n::Locale::Ru);
         assert_eq!(card.question, "Одна и та же песня?");
         assert_eq!(card.title, "Joe Hisaishi");
         assert!(card.yes_no);

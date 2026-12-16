@@ -263,7 +263,7 @@
         let offers = offers_of_json(&serde_json::to_string(&old).unwrap());
         assert_eq!(offers.len(), 1);
         assert_eq!(offers[0].source, SourceKey::Torrents);
-        assert_eq!(offers[0].detail(), "FLAC · 400 МБ · 9 сид. · RuTracker");
+        assert_eq!(offers[0].detail_in(nikgob_core::i18n::Locale::Ru), "FLAC · 400 МБ · 9 сид. · RuTracker");
         assert_eq!(candidate_of(&offers[0]).unwrap(), old[0]);
         let new = offers_of_json(&serde_json::to_string(&offers).unwrap());
         assert_eq!(new, offers);

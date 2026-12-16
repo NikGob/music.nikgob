@@ -671,6 +671,15 @@ mod tests {
                 profile: Some("library".into()),
                 profile_updated_ms: 1_763_300_000_999,
             },
+            cloud: CloudBackupSettings {
+                enabled: true,
+                provider: CloudProvider::GDrive,
+                gdrive_client_id: Some("gdrive-client-id".into()),
+                gdrive_client_secret: Some("gdrive-secret-val".into()),
+                gdrive_refresh_token: Some("gdrive-refresh-val".into()),
+                rclone_remote: "gdrive:music-masters".into(),
+                upload_kbps: 1500,
+            },
         }
     }
 
@@ -728,6 +737,8 @@ username = \"me\"
         assert!(!dbg.contains("navi-pass"));
         assert!(!dbg.contains("dz-pass"));
         assert!(!dbg.contains("api-hash-secret"));
+        assert!(!dbg.contains("gdrive-secret-val"));
+        assert!(!dbg.contains("gdrive-refresh-val"));
         assert!(dbg.contains("navi-user"));
         assert!(dbg.contains("localhost:9696"));
     }
