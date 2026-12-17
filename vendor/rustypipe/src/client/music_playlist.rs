@@ -194,48 +194,71 @@ impl MapResponse<MusicPlaylist> for response::MusicPlaylist {
                 secondary_contents.section_list_renderer,
             ),
         };
-        let shelf = music_contents
-            .contents
-            .into_iter()
-            .find_map(|section| match section {
-                response::music_item::ItemSection::MusicShelfRenderer(shelf) => Some(shelf),
-                _ => None,
-            })
-            .ok_or(ExtractionError::InvalidData(Cow::Borrowed(
-                "no sectionListRenderer content",
-            )))?;
-
-        if let Some(playlist_id) = shelf.playlist_id {
-            if playlist_id != ctx.id {
-                return Err(ExtractionError::WrongResult(format!(
-                    "got wrong playlist id {}, expected {}",
-                    playlist_id, ctx.id
-                )));
+        let is_editable = header.as_ref().is_some_and(response::music_playlist::Header::is_editable);
+        let mut playlist_shelf = None;
+        let mut fallback_shelf = None;
+        for section in music_contents.contents {
+            match section {
+                response::music_item::ItemSection::MusicPlaylistShelfRenderer(shelf) => {
+                    if playlist_shelf.is_none() {
+                        playlist_shelf = Some(shelf);
+                    }
+                }
+                response::music_item::ItemSection::MusicShelfRenderer(shelf) => {
+                    // On an empty editable playlist, YouTube Music may show only a
+                    // "Suggestions" musicShelfRenderer (with no playlistId). Do not
+                    // mistake suggestions for the playlist's own tracks.
+                    let is_playlist_shelf = shelf.playlist_id.is_some() || !is_editable;
+                    if is_playlist_shelf && fallback_shelf.is_none() {
+                        fallback_shelf = Some(shelf);
+                    }
+                }
+                _ => {}
             }
         }
+        let shelf = playlist_shelf.or(fallback_shelf);
+        let (map_res, ctoken) = match shelf {
+            Some(shelf) => {
+                if let Some(playlist_id) = shelf.playlist_id {
+                    if playlist_id != ctx.id {
+                        return Err(ExtractionError::WrongResult(format!(
+                            "got wrong playlist id {}, expected {}",
+                            playlist_id, ctx.id
+                        )));
+                    }
+                }
 
-        let mut mapper = MusicListMapper::new(ctx.lang);
-        mapper.map_response(shelf.contents);
+                let mut mapper = MusicListMapper::new(ctx.lang);
+                mapper.map_response(shelf.contents);
 
-        let ctoken = mapper.ctoken.clone().or_else(|| {
-            shelf
-                .continuations
-                .into_iter()
-                .next()
-                .map(|cont| cont.next_continuation_data.continuation)
-        });
-        let map_res = mapper.conv_items();
+                let ctoken = mapper.ctoken.clone().or_else(|| {
+                    shelf
+                        .continuations
+                        .into_iter()
+                        .next()
+                        .map(|cont| cont.next_continuation_data.continuation)
+                });
+                (mapper.conv_items(), ctoken)
+            }
+            None if header.is_some() => (MapResult::default(), None),
+            None => {
+                return Err(ExtractionError::InvalidData(Cow::Borrowed(
+                    "no sectionListRenderer content",
+                )));
+            }
+        };
 
         let track_count = if ctoken.is_some() {
             header.as_ref().and_then(|h| {
                 let parts = h
-                    .music_detail_header_renderer
+                    .renderer()
                     .second_subtitle
                     .split(|p| p == DOT_SEPARATOR)
                     .collect::<Vec<_>>();
                 parts
                     .get(usize::from(parts.len() > 2))
-                    .and_then(|txt| util::parse_numeric::<u64>(&txt[0]).ok())
+                    .and_then(|txt| txt.first())
+                    .and_then(|txt| util::parse_numeric::<u64>(txt).ok())
             })
         } else {
             Some(map_res.c.len() as u64)
@@ -249,7 +272,7 @@ impl MapResponse<MusicPlaylist> for response::MusicPlaylist {
 
         let (from_ytm, channel, name, thumbnail, description) = match header {
             Some(header) => {
-                let h = header.music_detail_header_renderer;
+                let h = header.into_renderer();
 
                 let (from_ytm, channel) = match h.facepile {
                     Some(facepile) => {
@@ -398,13 +421,16 @@ impl MapResponse<MusicAlbum> for response::MusicPlaylist {
         };
         let header = header
             .ok_or(ExtractionError::InvalidData(Cow::Borrowed("no header")))?
-            .music_detail_header_renderer;
+            .into_renderer();
 
         let mut shelf = None;
         let mut album_variants = None;
         for section in sections {
             match section {
-                response::music_item::ItemSection::MusicShelfRenderer(sh) => shelf = Some(sh),
+                response::music_item::ItemSection::MusicShelfRenderer(sh)
+                | response::music_item::ItemSection::MusicPlaylistShelfRenderer(sh) => {
+                    shelf = Some(sh)
+                }
                 response::music_item::ItemSection::MusicCarouselShelfRenderer(sh) => {
                     if sh
                         .header
@@ -522,7 +548,8 @@ impl MapResponse<MusicAlbum> for response::MusicPlaylist {
             .collect::<Vec<_>>();
         let track_count = second_subtitle_parts
             .get(usize::from(second_subtitle_parts.len() > 2))
-            .and_then(|txt| util::parse_numeric::<u16>(&txt[0]).ok());
+            .and_then(|txt| txt.first())
+            .and_then(|txt| util::parse_numeric::<u16>(txt).ok());
 
         let mut mapper = MusicListMapper::with_album(
             ctx.lang,
@@ -626,5 +653,357 @@ mod tests {
             map_res.warnings
         );
         insta::assert_ron_snapshot!(format!("map_music_album_{name}"), map_res.c);
+    }
+
+    fn track_item_json(id: &str, title: &str, artist: &str, album: Option<(&str, &str)>) -> serde_json::Value {
+        let mut flex = vec![
+            serde_json::json!({
+                "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": {
+                        "runs": [{
+                            "text": title,
+                            "navigationEndpoint": {
+                                "watchEndpoint": {
+                                    "videoId": id,
+                                    "watchEndpointMusicSupportedConfigs": {
+                                        "watchEndpointMusicConfig": {
+                                            "musicVideoType": if album.is_some() {
+                                                "MUSIC_VIDEO_TYPE_ATV"
+                                            } else {
+                                                "MUSIC_VIDEO_TYPE_UGC"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }),
+            serde_json::json!({
+                "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": {
+                        "runs": [{ "text": artist }]
+                    }
+                }
+            }),
+        ];
+        if let Some((album_id, album_name)) = album {
+            flex.push(serde_json::json!({
+                "musicResponsiveListItemFlexColumnRenderer": {
+                    "text": {
+                        "runs": [{
+                            "text": album_name,
+                            "navigationEndpoint": {
+                                "browseEndpoint": {
+                                    "browseId": album_id,
+                                    "browseEndpointContextSupportedConfigs": {
+                                        "browseEndpointContextMusicConfig": {
+                                            "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                                        }
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }));
+        }
+        serde_json::json!({
+            "musicResponsiveListItemRenderer": {
+                "playlistItemData": { "videoId": id },
+                "flexColumns": flex,
+                "fixedColumns": [{
+                    "musicResponsiveListItemFixedColumnRenderer": {
+                        "text": { "runs": [{ "text": "3:15" }] }
+                    }
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn map_editable_two_column_playlist_with_mixed_albums_and_videos() {
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicEditablePlaylistDetailHeaderRenderer": {
+                                            "header": {
+                                                "musicResponsiveHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "My Night Mix" }] },
+                                                    "subtitle": { "runs": [{ "text": "Playlist" }, { "text": " • " }, { "text": "2026" }] },
+                                                    "secondSubtitle": { "runs": [{ "text": "3 songs" }] }
+                                                }
+                                            },
+                                            "editHeader": {
+                                                "musicPlaylistEditHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "My Night Mix" }] },
+                                                    "privacy": "PRIVATE"
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": {
+                                    "playlistId": "PL_OWN_MIX_1",
+                                    "contents": [
+                                        track_item_json("vid11111111", "Upload Track", "Channel A", None),
+                                        track_item_json("vid22222222", "Song One", "Artist A", Some(("MPREb_album1", "Album One"))),
+                                        track_item_json("vid33333333", "Song Two", "Artist B", Some(("MPREb_album2", "Album Two")))
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let playlist: response::MusicPlaylist = serde_json::from_value(payload).unwrap();
+        let map_res: MapResult<model::MusicPlaylist> =
+            playlist.map_response(&MapRespCtx::test("PL_OWN_MIX_1")).unwrap();
+        assert_eq!(map_res.c.name, "My Night Mix");
+        assert_eq!(map_res.c.track_count, Some(3));
+        assert_eq!(map_res.c.tracks.items.len(), 3);
+        assert_eq!(map_res.c.tracks.items[0].id, "vid11111111");
+        assert_eq!(map_res.c.tracks.items[1].id, "vid22222222");
+        assert_eq!(map_res.c.tracks.items[2].id, "vid33333333");
+    }
+
+    #[test]
+    fn map_editable_single_column_playlist() {
+        let payload = serde_json::json!({
+            "header": {
+                "musicEditablePlaylistDetailHeaderRenderer": {
+                    "header": {
+                        "musicDetailHeaderRenderer": {
+                            "title": { "runs": [{ "text": "Legacy Editable" }] },
+                            "subtitle": { "runs": [{ "text": "Playlist" }] }
+                        }
+                    }
+                }
+            },
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicPlaylistShelfRenderer": {
+                                            "playlistId": "PL_LEGACY_1",
+                                            "contents": [
+                                                track_item_json("vid44444444", "Track", "Artist", None)
+                                            ]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+
+        let playlist: response::MusicPlaylist = serde_json::from_value(payload).unwrap();
+        let map_res: MapResult<model::MusicPlaylist> =
+            playlist.map_response(&MapRespCtx::test("PL_LEGACY_1")).unwrap();
+        assert_eq!(map_res.c.name, "Legacy Editable");
+        assert_eq!(map_res.c.tracks.items.len(), 1);
+    }
+
+    #[test]
+    fn map_empty_editable_playlist_ignores_suggestions_shelf() {
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicEditablePlaylistDetailHeaderRenderer": {
+                                            "header": {
+                                                "musicResponsiveHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Empty Own Playlist" }] }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [
+                                {
+                                    "musicPlaylistShelfRenderer": {
+                                        "playlistId": "PL_EMPTY_1",
+                                        "collapsedItemCount": 0
+                                    }
+                                },
+                                {
+                                    "musicShelfRenderer": {
+                                        "title": { "runs": [{ "text": "Suggestions" }] },
+                                        "contents": [
+                                            track_item_json("sug11111111", "Suggested Song", "Random Artist", None)
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+
+        let playlist: response::MusicPlaylist = serde_json::from_value(payload).unwrap();
+        let map_res: MapResult<model::MusicPlaylist> =
+            playlist.map_response(&MapRespCtx::test("PL_EMPTY_1")).unwrap();
+        assert_eq!(map_res.c.name, "Empty Own Playlist");
+        assert_eq!(map_res.c.track_count, Some(0));
+        assert!(map_res.c.tracks.items.is_empty());
+    }
+
+    #[test]
+    fn map_empty_editable_playlist_without_playlist_shelf() {
+        let payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicEditablePlaylistDetailHeaderRenderer": {
+                                            "header": {
+                                                "musicResponsiveHeaderRenderer": {
+                                                    "title": { "runs": [{ "text": "Brand New Playlist" }] }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicShelfRenderer": {
+                                    "title": { "runs": [{ "text": "Suggestions" }] },
+                                    "contents": [
+                                        track_item_json("sug22222222", "Suggested Song", "Random Artist", None)
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let playlist: response::MusicPlaylist = serde_json::from_value(payload).unwrap();
+        let map_res: MapResult<model::MusicPlaylist> =
+            playlist.map_response(&MapRespCtx::test("PL_EMPTY_2")).unwrap();
+        assert_eq!(map_res.c.name, "Brand New Playlist");
+        assert_eq!(map_res.c.track_count, Some(0));
+        assert!(map_res.c.tracks.items.is_empty());
+    }
+
+    #[test]
+    fn map_standard_non_editable_playlist_and_album() {
+        let playlist_payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveHeaderRenderer": {
+                                            "title": { "runs": [{ "text": "Community Mix" }] },
+                                            "subtitle": { "runs": [{ "text": "Playlist" }, { "text": " • " }, { "text": "2025" }] },
+                                            "secondSubtitle": { "runs": [{ "text": "2 songs" }] }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicPlaylistShelfRenderer": {
+                                    "playlistId": "PL_PUBLIC_1",
+                                    "contents": [
+                                        track_item_json("pub11111111", "Song 1", "Artist 1", Some(("MPREb_a1", "A1"))),
+                                        track_item_json("pub22222222", "Song 2", "Artist 2", Some(("MPREb_a2", "A2")))
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let pl: response::MusicPlaylist = serde_json::from_value(playlist_payload).unwrap();
+        let pl_res: MapResult<model::MusicPlaylist> =
+            pl.map_response(&MapRespCtx::test("PL_PUBLIC_1")).unwrap();
+        assert_eq!(pl_res.c.name, "Community Mix");
+        assert_eq!(pl_res.c.tracks.items.len(), 2);
+
+        let album_payload = serde_json::json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveHeaderRenderer": {
+                                            "title": { "runs": [{ "text": "Test Album" }] },
+                                            "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "2024" }] },
+                                            "straplineTextOne": { "runs": [{ "text": "Test Artist" }] },
+                                            "secondSubtitle": { "runs": [{ "text": "1 song" }] }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }],
+                    "secondaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "musicShelfRenderer": {
+                                    "contents": [
+                                        track_item_json("alb11111111", "Album Track", "Test Artist", None)
+                                    ]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+
+        let alb: response::MusicPlaylist = serde_json::from_value(album_payload).unwrap();
+        let alb_res: MapResult<model::MusicAlbum> =
+            alb.map_response(&MapRespCtx::test("MPREb_test_alb")).unwrap();
+        assert_eq!(alb_res.c.name, "Test Album");
+        assert_eq!(alb_res.c.tracks.len(), 1);
     }
 }

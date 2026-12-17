@@ -167,7 +167,10 @@ impl MapResponse<Paginator<MusicItem>> for response::MusicContinuation {
             Some(response::music_item::ContinuationContents::SectionListContinuation(contents)) => {
                 for c in contents.contents {
                     match c {
-                        response::music_item::ItemSection::MusicShelfRenderer(mut shelf) => {
+                        response::music_item::ItemSection::MusicShelfRenderer(mut shelf)
+                        | response::music_item::ItemSection::MusicPlaylistShelfRenderer(
+                            mut shelf,
+                        ) => {
                             mapper.map_response(shelf.contents);
                             continuations.append(&mut shelf.continuations);
                         }

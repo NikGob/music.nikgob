@@ -17,11 +17,13 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 nixos=0
 dev=0
+tarball_only=0
 for arg in "$@"; do
   case "$arg" in
     --nixos) nixos=1 ;;
     --dev) dev=1 ;;
-    *) echo "usage: $0 [--nixos] [--dev]" >&2; exit 2 ;;
+    --tarball-only) tarball_only=1 ;;
+    *) echo "usage: $0 [--nixos] [--dev] [--tarball-only]" >&2; exit 2 ;;
   esac
 done
 
@@ -92,20 +94,22 @@ EOF
 tar -C "$stage" --owner=0 --group=0 -czf "$out/$name.tar.gz" "$name"
 echo "  $out/$name.tar.gz"
 
-# The pacman package of the same binary.
-pkg="$stage/pkg"
-mkdir -p "$pkg"
-pkgver="${suffix//-/_}"
-sed "s/^pkgver=.*/pkgver=$pkgver/" "$root/packaging/arch/PKGBUILD" > "$pkg/PKGBUILD"
-cp "$stage/$name/nikgob" "$root/LICENSE.md" "$root/packaging/music.nikgob.desktop" "$pkg/"
-cp "$root"/packaging/icons/music.nikgob-*.png "$pkg/"
-(
-  cd "$pkg"
-  # A repack of a finished binary: its build dependencies are not needed.
-  PKGDEST="$out" PKGEXT='.pkg.tar.zst' SRCDEST="$pkg" BUILDDIR="$pkg/build" \
-    makepkg --force --nodeps --noconfirm >/dev/null
-)
-echo "  $out/music.nikgob-$pkgver-1-x86_64.pkg.tar.zst"
+if [ "$tarball_only" != 1 ]; then
+  # The pacman package of the same binary.
+  pkg="$stage/pkg"
+  mkdir -p "$pkg"
+  pkgver="${suffix//-/_}"
+  sed "s/^pkgver=.*/pkgver=$pkgver/" "$root/packaging/arch/PKGBUILD" > "$pkg/PKGBUILD"
+  cp "$stage/$name/nikgob" "$root/LICENSE.md" "$root/packaging/music.nikgob.desktop" "$pkg/"
+  cp "$root"/packaging/icons/music.nikgob-*.png "$pkg/"
+  (
+    cd "$pkg"
+    # A repack of a finished binary: its build dependencies are not needed.
+    PKGDEST="$out" PKGEXT='.pkg.tar.zst' SRCDEST="$pkg" BUILDDIR="$pkg/build" \
+      makepkg --force --nodeps --noconfirm >/dev/null
+  )
+  echo "  $out/music.nikgob-$pkgver-1-x86_64.pkg.tar.zst"
+fi
 
 if [ "$nixos" = 1 ]; then
   bash "$root/scripts/release-nixos.sh"

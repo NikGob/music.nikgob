@@ -30,8 +30,8 @@ use time::UtcOffset;
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ItemSection {
-    #[serde(alias = "musicPlaylistShelfRenderer")]
     MusicShelfRenderer(MusicShelf),
+    MusicPlaylistShelfRenderer(MusicShelf),
     MusicCarouselShelfRenderer(MusicCarouselShelf),
     GridRenderer(GridRenderer),
     #[serde(other, deserialize_with = "deserialize_ignore_any")]
@@ -49,6 +49,7 @@ pub(crate) struct MusicShelf {
     pub title: Option<String>,
     /// Playlist ID (only for playlists)
     pub playlist_id: Option<String>,
+    #[serde(default)]
     pub contents: MapResult<Vec<MusicResponseItem>>,
     /// Continuation token for fetching more (>100) playlist items
     #[serde(default)]
@@ -297,12 +298,23 @@ pub(crate) struct PlaylistItemData {
 #[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 pub(crate) struct MusicContentsRenderer<T> {
+    #[serde(default = "Vec::new")]
     pub contents: Vec<T>,
     /// Continuation token for fetching recommended items
     #[serde(default)]
     #[serde_as(as = "VecSkipError<_>")]
     pub continuations: Vec<MusicContinuationData>,
+}
+
+impl<T> Default for MusicContentsRenderer<T> {
+    fn default() -> Self {
+        Self {
+            contents: Vec::new(),
+            continuations: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]

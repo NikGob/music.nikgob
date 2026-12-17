@@ -30,6 +30,7 @@ pub(crate) enum Contents {
     #[serde(rename_all = "camelCase")]
     TwoColumnBrowseResultsRenderer {
         /// List content
+        #[serde(default)]
         secondary_contents: PlSectionList,
         /// Header
         #[serde_as(as = "VecSkipError<_>")]
@@ -37,24 +38,53 @@ pub(crate) enum Contents {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Default, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlSectionList {
     /// Includes a continuation token for fetching recommendations
+    #[serde(default)]
     pub section_list_renderer: MusicContentsRenderer<ItemSection>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Header {
+pub(crate) enum Header {
     #[serde(alias = "musicResponsiveHeaderRenderer")]
-    pub music_detail_header_renderer: HeaderRenderer,
+    MusicDetailHeaderRenderer(HeaderRenderer),
+    MusicEditablePlaylistDetailHeaderRenderer(EditableHeader),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct EditableHeader {
+    pub header: Box<Header>,
+}
+
+impl Header {
+    pub(crate) fn is_editable(&self) -> bool {
+        matches!(self, Self::MusicEditablePlaylistDetailHeaderRenderer(_))
+    }
+
+    pub(crate) fn renderer(&self) -> &HeaderRenderer {
+        match self {
+            Self::MusicDetailHeaderRenderer(h) => h,
+            Self::MusicEditablePlaylistDetailHeaderRenderer(e) => e.header.renderer(),
+        }
+    }
+
+    pub(crate) fn into_renderer(self) -> HeaderRenderer {
+        match self {
+            Self::MusicDetailHeaderRenderer(h) => h,
+            Self::MusicEditablePlaylistDetailHeaderRenderer(e) => e.header.into_renderer(),
+        }
+    }
 }
 
 #[serde_as]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HeaderRenderer {
+    #[serde(default)]
     #[serde_as(as = "Text")]
     pub title: String,
     /// Content type + Channel/Artist + Year.
@@ -64,15 +94,21 @@ pub(crate) struct HeaderRenderer {
     ///
     /// `"Album", " • ", <"Helene Fischer">, " • ", "2021"`
     #[serde(default)]
+    #[serde_as(as = "DefaultOnError")]
     pub subtitle: TextComponents,
     /// Playlist/album description. May contain hashtags which are
     /// displayed as search links on the YouTube website.
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnError")]
     pub description: Option<Description>,
     /// Playlist thumbnail / album cover.
     /// Missing on artist_tracks view.
     #[serde(default)]
+    #[serde_as(as = "DefaultOnError")]
     pub thumbnail: MusicThumbnailRenderer,
     /// Channel (only on TwoColumnBrowseResultsRenderer)
+    #[serde(default)]
+    #[serde_as(as = "DefaultOnError")]
     pub strapline_text_one: Option<TextComponents>,
     /// Number of tracks + playtime.
     /// Missing on artist_tracks view.
@@ -81,7 +117,7 @@ pub(crate) struct HeaderRenderer {
     ///
     /// `"1B views", " • ", "200 songs", " • ", "6+ hours"`
     #[serde(default)]
-    #[serde_as(as = "Text")]
+    #[serde_as(as = "DefaultOnError<Text>")]
     pub second_subtitle: Vec<String>,
     /// Channel (newer data model)
     #[serde(default)]
