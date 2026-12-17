@@ -53,6 +53,7 @@ pub struct MenuItem {
     pub shortcut: Option<String>,
     pub enabled: bool,
     pub selected: bool,
+    tooltip: Option<String>,
     submenu: Option<Vec<Entry>>,
 }
 
@@ -64,6 +65,7 @@ impl MenuItem {
             shortcut: None,
             enabled: true,
             selected: false,
+            tooltip: None,
             submenu: None,
         }
     }
@@ -86,6 +88,12 @@ impl MenuItem {
     /// The selected item (`tertiary-container`).
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Plain hover hint shown when the pointer rests on this row.
+    pub fn tooltip(mut self, text: impl Into<String>) -> Self {
+        self.tooltip = Some(text.into());
         self
     }
 
@@ -1023,6 +1031,9 @@ fn panel(ui: &mut Ui, size: Vec2, entries: &[Entry], id: Id, highlight: Option<u
                     }
                     let lit = highlight == Some(index) || expanded == Some(index);
                     paint_item(ui, row, item, &r, lit, id.with(("item", index)));
+                    if let Some(tip) = &item.tooltip {
+                        super::tooltip::tooltip(r, tip, None);
+                    }
                     y += ITEM_HEIGHT;
                     index += 1;
                 }

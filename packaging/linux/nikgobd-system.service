@@ -1,0 +1,27 @@
+[Unit]
+Description=nikgobd, the music.nikgob headless server daemon
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nikgobd
+Group=nikgobd
+SupplementaryGroups=audio
+StateDirectory=nikgobd
+ConfigurationDirectory=nikgobd
+Environment=NIKGOBD_DATA_DIR=/var/lib/nikgobd
+ExecStart=/usr/local/bin/nikgobd --config /etc/nikgobd/nikgobd.toml
+Restart=always
+RestartSec=3
+# SIGTERM: the session and the prefs are saved before it exits.
+TimeoutStopSec=20
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nikgobd
+
+[Install]
+WantedBy=multi-user.target

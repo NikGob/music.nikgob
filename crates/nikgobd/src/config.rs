@@ -50,6 +50,10 @@ pub struct Config {
     /// What it is: `pi`, `server`, `pc`, `tv`, `phone`; unset: `pi` on a
     /// 64-bit ARM Linux, else `server`.
     pub kind: Option<String>,
+    /// Optional Spotify personal app Client ID (written to settings.toml
+    /// `[streaming]`). Can also be set via `NIKGOBD_SPOTIFY_CLIENT_ID` or
+    /// `nikgobd spotify-login --client-id <ID>`.
+    pub spotify_client_id: Option<String>,
 }
 
 impl Default for Config {
@@ -67,23 +71,29 @@ impl Default for Config {
             mesh: true,
             name: None,
             kind: None,
+            spotify_client_id: None,
         }
     }
 }
 
-/// Third-party targets whose routine warnings are harmless noise.
-pub const QUIET_LOG_FILTERS: &str = "netwatch::netmon::windows=error";
-
 impl Config {
     /// Effective `env_logger` filter string: silences harmless third-party
-    /// warnings unless the caller configured that target explicitly.
+    /// noise unless the caller configured those targets explicitly.
     pub fn log_filters(&self) -> String {
-        if self.log.contains("netwatch") {
-            self.log.clone()
-        } else if self.log.trim().is_empty() {
-            QUIET_LOG_FILTERS.to_owned()
+        let mut prefix = Vec::new();
+        if !self.log.contains("netwatch") {
+            prefix.push("netwatch::netmon::windows=error");
+        }
+        if !self.log.contains("iroh::socket::transports") && !self.log.contains("iroh=") {
+            prefix.push("iroh::socket::transports=warn");
+        }
+        let trimmed = self.log.trim();
+        if prefix.is_empty() {
+            trimmed.to_owned()
+        } else if trimmed.is_empty() {
+            prefix.join(",")
         } else {
-            format!("{QUIET_LOG_FILTERS},{}", self.log)
+            format!("{},{trimmed}", prefix.join(","))
         }
     }
 
@@ -140,6 +150,10 @@ pub fn parse(text: &str) -> Result<Config, String> {
     }
     cfg.output_device = cfg.output_device.map(|d| d.trim().to_owned()).filter(|d| !d.is_empty());
     cfg.name = cfg.name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    cfg.spotify_client_id = cfg
+        .spotify_client_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     if let Some(k) = &cfg.kind
         && nikgob_view::MeshKind::parse(k).is_none()
     {
@@ -185,6 +199,9 @@ pub fn apply_env(cfg: &mut Config, var: impl Fn(&str) -> Option<String>) {
             "0" | "false" | "no" | "off" => cfg.mesh = false,
             other => eprintln!("NIKGOBD_MESH={other}: not a yes or no, left as it was"),
         }
+    }
+    if let Some(v) = var("NIKGOBD_SPOTIFY_CLIENT_ID") {
+        cfg.spotify_client_id = Some(v);
     }
 }
 
@@ -316,8 +333,20 @@ mod tests {
     #[test]
     fn log_filters_silence_netwatch_windows_warnings_unless_overridden() {
         let cfg = Config::default();
-        assert_eq!(cfg.log_filters(), "netwatch::netmon::windows=error,info");
+        assert_eq!(cfg.log_filters(), "netwatch::netmon::windows=error,iroh::socket::transports=warn,info");
         let custom = Config { log: "debug,netwatch::netmon::windows=warn".into(), ..Config::default() };
-        assert_eq!(custom.log_filters(), "debug,netwatch::netmon::windows=warn");
+        assert_eq!(custom.log_filters(), "iroh::socket::transports=warn,debug,netwatch::netmon::windows=warn");
+        let both = Config { log: "debug,netwatch::netmon::windows=warn,iroh=debug".into(), ..Config::default() };
+        assert_eq!(both.log_filters(), "debug,netwatch::netmon::windows=warn,iroh=debug");
+    }
+
+    #[test]
+    fn spotify_client_id_parses_and_env_overrides() {
+        let mut cfg = parse("spotify_client_id = \"  abc123  \"\n").unwrap();
+        assert_eq!(cfg.spotify_client_id.as_deref(), Some("abc123"));
+        apply_env(&mut cfg, |k| {
+            (k == "NIKGOBD_SPOTIFY_CLIENT_ID").then(|| "env-id".to_owned())
+        });
+        assert_eq!(cfg.spotify_client_id.as_deref(), Some("env-id"));
     }
 }

@@ -84,38 +84,90 @@ impl Elevation {
         }
     }
 
-    /// One egui shadow standing in for M3's two-layer recipe.
+    /// Two-layer soft shadow: `[ambient, key]` painted in order.
     ///
-    /// M3 draws a key shadow (30% black, small blur, y 1-4) plus an ambient
-    /// one (15% black, wider blur and spread, y 1-8). egui paints one shadow
-    /// per shape, so we take the ambient layer's blur, an offset between the
-    /// two layers, half its spread, and an alpha between the two:
-    ///
-    /// | level | offset y | blur | spread | alpha |
-    /// |---|---|---|---|---|
-    /// | 1 | 1 | 3 | 0 | 56 |
-    /// | 2 | 2 | 6 | 1 | 60 |
-    /// | 3 | 3 | 9 | 1 | 66 |
-    /// | 4 | 4 | 11 | 2 | 72 |
-    /// | 5 | 6 | 14 | 3 | 78 |
+    /// - Layer 0 (ambient): wide, soft, low-alpha bloom with gentle downward
+    ///   offset and zero spread. Dark theme uses an extra-wide, lower-alpha
+    ///   falloff so it never forms a muddy charcoal halo on colored dark
+    ///   backgrounds.
+    /// - Layer 1 (key): tight, subtle downward contact shadow with zero spread
+    ///   anchoring the bottom edge without ringing the top or sides.
     ///
     /// Depth is mostly tonal in M3; use this only where the spec asks for a
-    /// shadow (FAB, menus, dialogs, floating toolbar).
-    pub const fn shadow(self) -> Shadow {
-        let (y, blur, spread, alpha) = match self {
-            Self::Level0 => return Shadow::NONE,
-            Self::Level1 => (1, 3, 0, 56),
-            Self::Level2 => (2, 6, 1, 60),
-            Self::Level3 => (3, 9, 1, 66),
-            Self::Level4 => (4, 11, 2, 72),
-            Self::Level5 => (6, 14, 3, 78),
+    /// shadow (FAB, menus, dialogs, floating pills and toolbars).
+    pub const fn shadow_layers(self, dark: bool) -> [Shadow; 2] {
+        // (ambient_y, ambient_blur, ambient_alpha, key_y, key_blur, key_alpha)
+        let (ay, ab, aa, ky, kb, ka) = if dark {
+            match self {
+                Self::Level0 => return [Shadow::NONE, Shadow::NONE],
+                Self::Level1 => (2, 12, 12, 1, 3, 24),
+                Self::Level2 => (4, 18, 16, 1, 4, 30),
+                Self::Level3 => (6, 26, 20, 2, 6, 36),
+                Self::Level4 => (8, 32, 24, 3, 8, 42),
+                Self::Level5 => (10, 38, 28, 4, 10, 48),
+            }
+        } else {
+            match self {
+                Self::Level0 => return [Shadow::NONE, Shadow::NONE],
+                Self::Level1 => (2, 8, 14, 1, 3, 20),
+                Self::Level2 => (4, 14, 18, 1, 4, 24),
+                Self::Level3 => (6, 20, 22, 2, 6, 28),
+                Self::Level4 => (8, 26, 26, 3, 8, 32),
+                Self::Level5 => (10, 32, 30, 4, 10, 36),
+            }
+        };
+        [
+            Shadow {
+                offset: [0, ay],
+                blur: ab,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(aa),
+            },
+            Shadow {
+                offset: [0, ky],
+                blur: kb,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(ka),
+            },
+        ]
+    }
+
+    /// Single-layer soft shadow for callers constrained to one `egui::Shadow`
+    /// (such as `egui::Frame` and `egui::Visuals`), tuned for `dark` vs light
+    /// theme with zero positive spread and wide soft falloff.
+    pub const fn shadow_for(self, dark: bool) -> Shadow {
+        let (y, blur, alpha) = if dark {
+            match self {
+                Self::Level0 => return Shadow::NONE,
+                Self::Level1 => (1, 8, 22),
+                Self::Level2 => (3, 16, 26),
+                Self::Level3 => (5, 24, 32),
+                Self::Level4 => (7, 30, 38),
+                Self::Level5 => (10, 36, 44),
+            }
+        } else {
+            match self {
+                Self::Level0 => return Shadow::NONE,
+                Self::Level1 => (1, 6, 24),
+                Self::Level2 => (3, 12, 28),
+                Self::Level3 => (5, 18, 34),
+                Self::Level4 => (7, 24, 40),
+                Self::Level5 => (10, 30, 46),
+            }
         };
         Shadow {
             offset: [0, y],
             blur,
-            spread,
+            spread: 0,
             color: egui::Color32::from_black_alpha(alpha),
         }
+    }
+
+    /// Single-layer soft shadow with zero spread (light/neutral curve).
+    /// Prefer [`Self::shadow_layers`] or `paint::shadow` when painting
+    /// directly, and [`Self::shadow_for`] when theme polarity is known.
+    pub const fn shadow(self) -> Shadow {
+        self.shadow_for(false)
     }
 }
 
@@ -270,10 +322,56 @@ mod tests {
             Elevation::Level4,
             Elevation::Level5,
         ];
+        for level in levels {
+            assert_eq!(level.shadow().spread, 0, "{level:?} must not use positive spread");
+        }
         for pair in levels.windows(2) {
             let (a, b) = (pair[0].shadow(), pair[1].shadow());
             assert!(b.blur > a.blur && b.offset[1] > a.offset[1], "{pair:?}");
             assert!(b.color.a() > a.color.a());
+        }
+    }
+
+    #[test]
+    fn shadow_layers_have_zero_spread_and_theme_tuning() {
+        for dark in [false, true] {
+            assert_eq!(Elevation::Level0.shadow_layers(dark), [Shadow::NONE, Shadow::NONE]);
+            assert_eq!(Elevation::Level0.shadow_for(dark), Shadow::NONE);
+        }
+        let levels = [
+            Elevation::Level1,
+            Elevation::Level2,
+            Elevation::Level3,
+            Elevation::Level4,
+            Elevation::Level5,
+        ];
+        for dark in [false, true] {
+            for &level in &levels {
+                let [ambient, key] = level.shadow_layers(dark);
+                let single = level.shadow_for(dark);
+                assert_eq!(ambient.spread, 0, "{level:?} dark={dark} ambient spread");
+                assert_eq!(key.spread, 0, "{level:?} dark={dark} key spread");
+                assert_eq!(single.spread, 0, "{level:?} dark={dark} single spread");
+                assert!(ambient.blur > key.blur, "{level:?} dark={dark} ambient must be wider than key");
+                assert!(ambient.color.a() < key.color.a(), "{level:?} dark={dark} ambient must be softer than key");
+                assert!(ambient.offset[1] > 0 && key.offset[1] > 0, "{level:?} dark={dark} downward offset");
+            }
+            for pair in levels.windows(2) {
+                let [amb_a, key_a] = pair[0].shadow_layers(dark);
+                let [amb_b, key_b] = pair[1].shadow_layers(dark);
+                assert!(amb_b.blur > amb_a.blur && amb_b.offset[1] > amb_a.offset[1] && amb_b.color.a() > amb_a.color.a());
+                assert!(key_b.blur > key_a.blur && key_b.offset[1] >= key_a.offset[1] && key_b.color.a() > key_a.color.a());
+                let (sa, sb) = (pair[0].shadow_for(dark), pair[1].shadow_for(dark));
+                assert!(sb.blur > sa.blur && sb.offset[1] > sa.offset[1] && sb.color.a() > sa.color.a());
+            }
+        }
+        // Dark mode uses a wider, lower-alpha ambient bloom than light mode so
+        // colored dark surfaces never pick up a muddy charcoal halo.
+        for &level in &levels {
+            let [light_amb, _] = level.shadow_layers(false);
+            let [dark_amb, _] = level.shadow_layers(true);
+            assert!(dark_amb.blur > light_amb.blur, "{level:?} dark ambient blur");
+            assert!(dark_amb.color.a() < light_amb.color.a(), "{level:?} dark ambient alpha");
         }
     }
 

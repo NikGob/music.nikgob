@@ -1,11 +1,14 @@
 package dev.nikgob.music
 
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
+import androidx.browser.customtabs.CustomTabColorSchemeParams
+import androidx.browser.customtabs.CustomTabsIntent
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
@@ -230,12 +233,44 @@ object NativeBridge {
     }
 
     // Called on the sign-in worker after Rust has bound the loopback listener.
+    // Launches Spotify OAuth inside an Android Custom Tab (falling back to the
+    // default browser) so the sign-in sheet stays in our task stack.
     @JvmStatic
     fun openUrl(url: String): Boolean {
         val act = activityRef.get() ?: return false
         val uri = Uri.parse(url)
         if (uri.scheme != "https" || uri.host != "accounts.spotify.com" || uri.path != "/authorize") return false
+        return launchBrowserUri(act, uri)
+    }
+
+    /**
+     * Opens an HTTPS URL from mobile UI (e.g. Spotify Developer Dashboard) in
+     * an Android Custom Tab with automatic fallback to ACTION_VIEW.
+     */
+    @JvmStatic
+    fun openExternalUrl(url: String) {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        if (uri.scheme != "https" && uri.scheme != "http") return
+        mainHandler.post {
+            val act = activityRef.get() ?: return@post
+            launchBrowserUri(act, uri)
+        }
+    }
+
+    private fun launchBrowserUri(act: MainActivity, uri: Uri): Boolean {
         return runCatching {
+            val colors = CustomTabColorSchemeParams.Builder()
+                .setToolbarColor(Color.parseColor("#141218"))
+                .setNavigationBarColor(Color.parseColor("#141218"))
+                .build()
+            val tabs = CustomTabsIntent.Builder()
+                .setDefaultColorSchemeParams(colors)
+                .setShowTitle(true)
+                .setShareState(CustomTabsIntent.SHARE_STATE_OFF)
+                .build()
+            tabs.launchUrl(act, uri)
+            true
+        }.recoverCatching {
             act.startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
             true
         }.getOrDefault(false)

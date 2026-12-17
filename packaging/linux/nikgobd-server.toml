@@ -1,0 +1,52 @@
+# nikgobd: the player without a window (Linux server / homelab example).
+# Default place: ~/.config/nikgob/nikgobd.toml (or nikgobd --config <file>).
+# Every key is optional. NIKGOBD_DATA_DIR, NIKGOBD_LIBRARY_DIR,
+# NIKGOBD_MASTERS_DIR, NIKGOBD_OUTPUT_DEVICE, NIKGOBD_BACKGROUND_COMPUTE,
+# NIKGOBD_NAME, NIKGOBD_MESH, NIKGOBD_SPOTIFY_CLIENT_ID and NIKGOBD_LOG
+# override the keys below.
+
+# The library database, prefs, session, settings.toml, the lock and
+# crash.log. Default: ~/.local/share/nikgobd
+#data_dir = "/var/lib/nikgobd"
+
+# The music: this machine's own copy, not a folder the desktop app uses.
+# Default: <data_dir>/Music
+#library_dir = "/srv/music/nikgob"
+
+# The lossless masters. Default: <library_dir>/.musiclib/masters
+#masters_dir = "/srv/music/masters"
+
+# The output: a PulseAudio / PipeWire sink name (pactl list short sinks,
+# second column) or an ALSA device description. Leave unset on a pure
+# headless storage/streaming server without speakers.
+#output_device = ""
+
+# Sound analysis and file checks in the background. Set true on a fast
+# x86_64 server that should analyse tracks itself; keep false if the PC
+# sends analysis results over the mesh.
+background_compute = false
+
+# env_logger filters: error, warn, info, debug, or e.g. "info,nikgob_runtime=debug".
+log = "info"
+
+# The local API (REST, /docs): how this player is driven.
+# On by default; tokens: nikgobd token <name> [control|full|read] while it
+# is stopped.
+api = true
+# Listen on a specific LAN/Tailscale IP or "0.0.0.0" for all interfaces;
+# unset listens on loopback only (127.0.0.1).
+#api_address = "0.0.0.0"
+# Default 47210.
+#api_port = 47210
+
+# The owner's devices: this server appears on the PC automatically
+# (Настройки → Межсеть) and is paired once with `nikgobd pair <ticket>`
+# or `nikgobd pair-code`. On by default.
+mesh = true
+# Its name on the other devices. Default: the machine's hostname.
+#name = "Home Server"
+# pi, server, pc, tv or phone. Default: pi on 64-bit ARM Linux, else server.
+kind = "server"
+
+# Optional Spotify Personal App Client ID (or pass via `nikgobd spotify-login`).
+#spotify_client_id = ""

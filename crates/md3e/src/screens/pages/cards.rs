@@ -648,11 +648,52 @@ const HEART_SECOND: f32 = 0.24;
 /// «Любимые» plays and at a beat for a liked song; never more than
 /// `HEART_MAX` together.
 const HEART_HOVER: f32 = 0.07;
-const HEART_PLAY: f32 = 0.09;
+const HEART_PLAY: f32 = 0.12;
 const HEART_LIKED: f32 = 0.12;
 const HEART_MAX: f32 = 1.14;
 /// How far the heart's colour goes to primary at a full beat.
-const HEART_WARM: f32 = 0.18;
+const HEART_WARM: f32 = 0.28;
+/// Gentle remote-playback fallback amplitude when local bass audio is absent.
+const HEART_REMOTE_FALLBACK: f32 = 0.55;
+
+/// Real-time bass envelope and beat-onset follower for the «Любимые» heart.
+#[derive(Clone, Copy, Debug, Default)]
+struct BassPulse {
+    /// Slow adaptive rolling bass baseline (0..1) so loud and quiet tracks both punch.
+    avg: f32,
+    /// Previous frame's bass energy for transient onset detection.
+    prev: f32,
+    /// Fast-attack / smooth-decay output envelope (0..1).
+    level: f32,
+}
+
+impl BassPulse {
+    fn step(&mut self, bass: f32, dt: f32, active: bool) -> f32 {
+        let dt = dt.clamp(0.0, 0.1);
+        let bass = if active && bass.is_finite() { bass.clamp(0.0, 1.0) } else { 0.0 };
+        let alpha = |tau: f32| if dt <= 0.0 { 0.0 } else { 1.0 - (-dt / tau).exp() };
+        if !active {
+            self.level += (0.0 - self.level) * alpha(0.14);
+            self.avg += (0.0 - self.avg) * alpha(0.35);
+            self.prev = 0.0;
+            if self.level < 1e-4 {
+                self.level = 0.0;
+            }
+            return self.level;
+        }
+        self.avg += (bass - self.avg) * alpha(0.45);
+        let excess = (bass - self.avg).max(0.0);
+        let slope = (bass - self.prev).max(0.0);
+        self.prev = bass;
+        // Modest low-end body plus punchy transient kick so beats pump organically.
+        let body = (bass * 0.50).clamp(0.0, 0.45);
+        let kick = (excess * 2.6 + slope * 3.2).clamp(0.0, 1.0);
+        let target = (body + kick * 0.85).clamp(0.0, 1.0);
+        let tau = if target > self.level { 0.022 } else { 0.16 };
+        self.level += (target - self.level) * alpha(tau);
+        self.level.clamp(0.0, 1.0)
+    }
+}
 
 /// One double beat of the heart `dt` seconds after it started: a beat and
 /// a softer one after it, each a push of the default spatial spring (a
@@ -1093,11 +1134,11 @@ fn mix_palette(l: &LaneCard, base_tile: Color32, s: &crate::ColorScheme) -> (Col
 /// A click opens the playlist, ▶ plays it; under the pointer ⋮ at the top
 /// grows in as on a mix (the playlist's own actions, the right click too);
 /// under the pointer the heart grows a little (fast spatial); while it
-/// plays the name is primary, ⏸ stays in its square and the heart beats
-/// with the song (`song_s`: where the song is), warming toward primary at
-/// each beat; the beat fades in and out and rests where it stopped; a song
-/// liked while the page is shown beats it once. With less motion it only
-/// grows, without a bounce.
+/// plays the name is primary, ⏸ stays in its square and the heart pulses
+/// with the track's live bass energy (`bass`, falling back gently to a soft
+/// heartbeat only while remote-playing without local audio), warming toward
+/// primary on each hit; a song liked while the page is shown beats it once.
+/// With less motion it only grows, without a bounce.
 #[allow(clippy::too_many_arguments)]
 pub fn liked_playlist(
     ui: &mut Ui,
@@ -1106,6 +1147,8 @@ pub fn liked_playlist(
     playing: bool,
     status: Status,
     song_s: f32,
+    bass: f32,
+    remote: bool,
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let theme = Theme::get(ui.ctx());
@@ -1121,18 +1164,38 @@ pub fn liked_playlist(
     // Under the pointer the heart grows (with less motion the spring does
     // not bounce).
     let grow = anim::fraction(ui.ctx(), id.with("grow"), f32::from(u8::from(hover)), theme.motion.fast_spatial);
-    // It beats while «Любимые» plays, with the song.
+    // It pulses to the track's bass beat while «Любимые» plays (with a gentle
+    // heartbeat fallback only when remote-playing with no local audio levels).
     let with_song = playing && status == Status::Playing && !theme.reduced_motion;
     let beat_k = anim::fraction(ui.ctx(), id.with("beat"), f32::from(u8::from(with_song)), theme.motion.default_effects).clamp(0.0, 1.0);
-    let phase = ui.ctx().data_mut(|d| {
-        let song = with_song.then_some(song_s);
-        let start = song.map_or(0.0, |t| t.rem_euclid(HEART_PERIOD));
-        let (t, ph) = d.get_temp::<(f64, f32)>(id.with("beat-phase")).unwrap_or((now, start));
-        let ph = heart_phase(ph, ((now - t) as f32).clamp(0.0, 0.1), beat_k, song);
-        d.insert_temp(id.with("beat-phase"), (now, ph));
-        ph
+    let use_remote_fallback = remote && bass <= 1e-4;
+    let (pulse_level, phase) = ui.ctx().data_mut(|d| {
+        let (t, mut pulse) = d.get_temp::<(f64, BassPulse)>(id.with("bass-pulse")).unwrap_or((now, BassPulse::default()));
+        let dt = ((now - t) as f32).clamp(0.0, 0.1);
+        let level = pulse.step(bass, dt, with_song && !use_remote_fallback);
+        d.insert_temp(id.with("bass-pulse"), (now, pulse));
+
+        let ph = if use_remote_fallback {
+            let song = with_song.then_some(song_s);
+            let start = song.map_or(0.0, |s| s.rem_euclid(HEART_PERIOD));
+            let (pt, ph) = d.get_temp::<(f64, f32)>(id.with("beat-phase")).unwrap_or((now, start));
+            let ph = heart_phase(ph, ((now - pt) as f32).clamp(0.0, 0.1), beat_k, song);
+            d.insert_temp(id.with("beat-phase"), (now, ph));
+            ph
+        } else {
+            0.0
+        };
+        (level, ph)
     });
-    let play_beat = if beat_k > 0.001 { beat_k * heartbeat(phase) } else { 0.0 };
+    let play_beat = if beat_k > 0.001 || pulse_level > 0.001 {
+        if use_remote_fallback {
+            beat_k * HEART_REMOTE_FALLBACK * heartbeat(phase)
+        } else {
+            pulse_level * beat_k.max(if with_song { 0.0 } else { 1.0 })
+        }
+    } else {
+        0.0
+    };
     // A song liked anywhere while the page is shown beats it once.
     let pass = ui.ctx().cumulative_pass_nr();
     let liked_beat = ui.ctx().data_mut(|d| {
@@ -1152,7 +1215,7 @@ pub fn liked_playlist(
         }
     });
     // Out of sight (below the window) it asks for no frames.
-    let beating = beat_k > 0.001 || ui.ctx().data(|d| d.get_temp::<f64>(id.with("liked-beat")).is_some());
+    let beating = beat_k > 0.001 || pulse_level > 0.001 || ui.ctx().data(|d| d.get_temp::<f64>(id.with("liked-beat")).is_some());
     if beating && ui.is_rect_visible(cell) {
         ui.ctx().request_repaint();
     }
@@ -1776,17 +1839,56 @@ mod tests {
         assert!(heartbeat_once(HEART_SECOND + HEART_LOBE - 0.002) < 0.02, "a beat ends at rest");
     }
 
-    /// The heart grows 7 % under the pointer, 9 % at a beat, 12 % at a liked
+    /// The heart grows 7 % under the pointer, 12 % at a full bass hit or liked
     /// song's beat, and together never past 14 %.
     #[test]
     fn the_heart_grows_within_its_cap() {
         assert_eq!(heart_scale(0.0, 0.0, 0.0), 1.0);
         assert!((heart_scale(1.0, 0.0, 0.0) - 1.07).abs() < 1e-6);
-        assert!((heart_scale(0.0, 1.0, 0.0) - 1.09).abs() < 1e-6);
+        assert!((heart_scale(0.0, 1.0, 0.0) - 1.12).abs() < 1e-6);
         assert!((heart_scale(0.0, 0.0, 1.0) - 1.12).abs() < 1e-6);
         assert!((heart_scale(1.0, 1.0, 1.0) - HEART_MAX).abs() < 1e-6, "capped");
         // The spring's overshoot under the pointer stays under the cap too.
         assert!(heart_scale(1.1, 1.0, 0.0) <= HEART_MAX);
+    }
+
+    /// Real-time bass energy punches the heart quickly on beat hits, relaxes
+    /// smoothly between beats, stays calm on silence or steady hum, and decays
+    /// to rest on pause.
+    #[test]
+    fn bass_pulse_tracks_beats_and_relaxes_cleanly() {
+        let dt = 1.0 / 60.0;
+        let mut p = BassPulse::default();
+        // Silence stays completely at rest.
+        for _ in 0..30 {
+            assert_eq!(p.step(0.0, dt, true), 0.0);
+        }
+        // Steady low hum settles to a modest body level, well below a beat kick.
+        let mut hum = 0.0;
+        for _ in 0..120 {
+            hum = p.step(0.25, dt, true);
+        }
+        assert!(hum > 0.05 && hum < 0.25, "steady hum stays modest: {hum}");
+        // A sudden kick drum spikes quickly within 3 frames.
+        let mut peak = 0.0_f32;
+        for _ in 0..3 {
+            peak = peak.max(p.step(0.75, dt, true));
+        }
+        assert!(peak > 0.70 && peak <= 1.0, "kick punches hard: {peak}");
+        // Between beats, it decays smoothly back down toward the baseline.
+        let mut after_gap = peak;
+        for _ in 0..20 {
+            after_gap = p.step(0.20, dt, true);
+        }
+        assert!(after_gap < peak * 0.5, "decays between beats: peak={peak}, after={after_gap}");
+        // Pausing smoothly relaxes to 0 and clamps non-finite/out-of-range inputs.
+        assert!((0.0..=1.0).contains(&p.step(f32::NAN, dt, true)));
+        assert!((0.0..=1.0).contains(&p.step(5.0, dt, true)));
+        let mut paused = 1.0;
+        for _ in 0..90 {
+            paused = p.step(0.8, dt, false);
+        }
+        assert_eq!(paused, 0.0, "paused settles to zero");
     }
 
     /// A song liked on the next passes beats the heart once; a song taken

@@ -28,6 +28,10 @@ pub trait PlatformHooks {
     fn on_copy_text(&mut self, ctx: &egui::Context, text: &str) {
         ctx.copy_text(text.to_owned());
     }
+    /// Opens an external HTTP(S) URL in the platform browser / Custom Tab.
+    fn on_open_url(&mut self, ctx: &egui::Context, url: &str) {
+        ctx.open_url(egui::OpenUrl::new_tab(url));
+    }
     /// Installs a verified downloaded update package or opens its fallback release URL.
     fn on_install_update(&mut self, _req: &nikgob_view::InstallUpdateRequest) {}
 }
@@ -197,6 +201,12 @@ impl<H: PlatformHooks> eframe::App for MobileApp<H> {
         if let Some((id, text)) = clip_text {
             self.copied_id = id;
             self.hooks.on_copy_text(&ctx, &text);
+        }
+        if let Some(text) = frame_out.copy_text.as_deref() {
+            self.hooks.on_copy_text(&ctx, text);
+        }
+        if let Some(url) = frame_out.open_url.as_deref() {
+            self.hooks.on_open_url(&ctx, url);
         }
         if let Some(req) = install_req {
             self.install_update_id = req.id;

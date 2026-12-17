@@ -43,29 +43,35 @@
         }
     }
 
-    /// «Просто» has whether a thing is there and which kind of it;
-    /// «Подробно» adds how strong, how fast and how long, the rare cases
-    /// and the technical rows.
+    /// «Просто» has the everyday controls users look for first (audio, boost,
+    /// streaming/Spotify, lyrics look + models, theme, data saver, phone sync,
+    /// download mode); «Подробно» adds fine-grained tuning and technical rows.
     #[test]
     fn simple_has_the_thing_and_deep_its_tuning() {
         use SettingId as S;
         for id in [
-            // The animation, its step, each effect's switch.
-            S::LyricsStyle, S::LyricsUnit, S::LyricsScale, S::LyricsLead, S::LyricsCascade, S::LyricsGlow, S::LyricsSoftEdges,
-            S::LyricsGap, S::LyricsCountdown, S::LyricsWordsPlaying, S::LyricsLinesAuto, S::LyricsStreams,
-            // Each part of the track screen.
-            S::Contrast, S::CoverShape, S::CoverSpin, S::CoverPulse, S::Ring, S::Ambient, S::BgShapes,
-            S::ProgressWave, S::NpVolume, S::HiddenMixes,
-            S::SpotifyPlayback, S::ImportSpotify, S::DownloadToasts, S::Inbox, S::Trash,
+            // Core audio & recs.
+            S::OutputDevice, S::VolumeBoost, S::MixesDownloadedOnly,
+            // Core lyrics look & models.
+            S::LyricsStyle, S::LyricsUnit, S::LyricsScale, S::LyricsLead, S::LyricsGlow,
+            S::LyricsWordsPlaying, S::LyricsModels,
+            // Core look & appearance.
+            S::Language, S::Theme, S::Scheme, S::CoverShape, S::Ambient, S::BgShapes,
+            S::ShowBitrate, S::NpVolume, S::HiddenMixes,
+            // Core services, streaming, downloads & mesh.
+            S::SpotifyEnabled, S::Spotify, S::SpotifyPlayback, S::ImportSpotify, S::ImportFiles, S::StreamCache,
+            S::LikeDownload, S::NoSeed, S::DownloadLimit,
+            S::MeshEnabled, S::MeshDevices, S::LowBandwidth, S::AppUpdates,
+            S::DownloadToasts, S::Trash,
         ] {
             assert_eq!(id.level(), Level::Simple, "{id:?}");
         }
         for id in [
             S::LyricsSmooth, S::LightSpeed, S::WaveJump, S::JumpSpeed, S::LyricsLift, S::LyricsDim, S::LyricsSoftDepth,
             S::LyricsSoftStrength, S::LyricsSoftFade, S::LyricsGapWavesAuto, S::LyricsGapWaves, S::LyricsGapHeight, S::LyricsGapSize, S::LyricsReturn, S::WaveFallback,
-            S::LyricsModels, S::CoverDir, S::CoverSpinSpeed, S::CoverPulseStrength, S::RingStyle,
-            S::AmbientStrength, S::BgCount, S::NpVolumeHold, S::TapWait, S::ToastTime, S::StreamCache,
-            S::SeedRatio, S::FpsLimit,
+            S::CoverDir, S::CoverSpinSpeed, S::CoverPulseStrength, S::RingStyle,
+            S::AmbientStrength, S::BgCount, S::NpVolumeHold, S::TapWait, S::ToastTime,
+            S::DiscordRpc, S::Prowlarr, S::Soulseek, S::ApiEnabled, S::SeedRatio, S::FpsLimit,
         ] {
             assert_eq!(id.level(), Level::Deep, "{id:?}");
         }
@@ -261,7 +267,7 @@
             assert_eq!((id.scene(), id.part()), (Some(Scene::Track), Some(Part::Cover)), "{id:?}");
         }
         assert_eq!((S::RingStyle.scene(), S::RingStyle.part()), (Some(Scene::Track), Some(Part::Ring)));
-        assert_eq!((S::Ring.level(), S::RingStyle.level()), (Level::Simple, Level::Deep));
+        assert_eq!((S::Ring.level(), S::RingStyle.level()), (Level::Deep, Level::Deep));
         assert_eq!(S::HomeSections.scene(), Some(Scene::Home));
         assert_eq!(S::MixesProfiles.part(), Some(Part::Home(Section::Mixes)));
         assert_eq!(S::AlbumDate.scene(), Some(Scene::Album));

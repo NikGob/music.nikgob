@@ -1,8 +1,13 @@
 <script lang="ts">
 	import '../app.css';
 	import SiteFooter from '$lib/components/SiteFooter.svelte';
+	import { initLocale } from '$lib/locale.svelte';
+	import type { Snippet } from 'svelte';
+	import type { LayoutData } from './$types';
 
-	let { children } = $props();
+	let { data, children }: { data: LayoutData; children: Snippet } = $props();
+
+	initLocale(() => data.locale);
 </script>
 
 <div class="shell">

@@ -246,7 +246,8 @@ impl TrackMenu {
             let gaps = groups.len().saturating_sub(1) as f32 * GROUP_GAP;
             (total_rows, gaps)
         };
-        let want = HANDLE_H + HEADER_H + if self.picker { 12.0 } else { TILE_H + 24.0 } + rows as f32 * (ITEM_H + JOIN) + group_gaps + 28.0;
+        let bottom_inset = nikgob_md3e::components::sheet::bottom_inset(ctx);
+        let want = HANDLE_H + HEADER_H + if self.picker { 12.0 } else { TILE_H + 24.0 } + rows as f32 * (ITEM_H + JOIN) + group_gaps + 28.0 + bottom_inset;
         let max_k = (want / screen.height().max(1.0)).clamp(LOW, HIGH);
         let target_open = if self.picker { max_k } else { LOW.min(max_k) };
         if self.open && self.drag.is_none() && self.height.target() <= 0.001 {
@@ -373,7 +374,8 @@ impl TrackMenu {
                 s.on_surface_variant.gamma_multiply(if dragging_sheet { 0.9 } else { 0.4 }),
                 Stroke::NONE,
             );
-            let content = Rect::from_min_max(pos2(rect.left() + 16.0, strip.bottom()), pos2(rect.right() - 16.0, screen.bottom()));
+            let content_bottom = (screen.bottom() - bottom_inset).max(strip.bottom() + 1.0);
+            let content = Rect::from_min_max(pos2(rect.left() + 16.0, strip.bottom()), pos2(rect.right() - 16.0, content_bottom));
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(content).id_salt("phone-track-menu-content"));
             cui.set_clip_rect(content.intersect(screen));
             let allow_list_drag = !dragging_sheet && !(can_expand && self.drag.is_some());
@@ -417,7 +419,7 @@ impl TrackMenu {
                 // or the sheet keeps the shorter menu height and clips
                 // the playlists until some later frame.
                 let rows = eligible().count() + 2;
-                let want = HANDLE_H + HEADER_H + 12.0 + rows as f32 * (ITEM_H + JOIN) + 28.0;
+                let want = HANDLE_H + HEADER_H + 12.0 + rows as f32 * (ITEM_H + JOIN) + 28.0 + bottom_inset;
                 let picker_k = (want / screen.height().max(1.0)).clamp(LOW, HIGH);
                 self.height.go(picker_k, spring, now);
             }
@@ -571,7 +573,7 @@ fn body(
                     act = Some(a);
                 }
             }
-            ui.add_space(16.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
+            ui.add_space(16.0);
         });
         return (act, so.state.offset.y);
     }
@@ -622,7 +624,7 @@ fn body(
                 }
             }
         }
-        ui.add_space(16.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
+        ui.add_space(16.0);
     });
     (act, so.state.offset.y)
 }

@@ -111,6 +111,8 @@ const SHOWN: &str = "lyrics-ui-variant";
 pub(crate) enum Request {
     /// Settings at the «Текст песен» rows.
     Settings,
+    /// Settings at the «Поиск текстов» group (e.g. clicking a paused source).
+    SourcesSettings,
     /// The «Текст песни» page.
     Page,
 }
@@ -133,6 +135,37 @@ pub(crate) fn take_request(ctx: &Context) -> Option<Request> {
 
 /// The settings row «Настройки текста…» leads to.
 pub(crate) const SETTINGS: super::pages::SettingId = super::pages::SettingId::LyricsUi;
+/// The settings group for lyrics sources («Поиск текстов»), opened when
+/// clicking a paused source across the menu, dialog or lyrics page.
+pub(crate) const SOURCES_SETTINGS: super::pages::SettingId = super::pages::SettingId::LyricsGenius;
+
+/// What clicking a lyrics source row or chip does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceAction {
+    Pick,
+    OpenSettings,
+}
+
+/// Interactive action for a source in `state`, or `None` when it is not clickable.
+pub(crate) fn source_action(state: LyricsAvail) -> Option<SourceAction> {
+    match state {
+        LyricsAvail::Ready(_) => Some(SourceAction::Pick),
+        LyricsAvail::Paused => Some(SourceAction::OpenSettings),
+        LyricsAvail::Loading | LyricsAvail::Missing | LyricsAvail::Failed => None,
+    }
+}
+
+/// Hover hint for a source in `state`, when it needs extra explanation.
+pub(crate) fn source_tooltip(state: LyricsAvail) -> Option<&'static str> {
+    (state == LyricsAvail::Paused).then(|| nikgob_core::i18n::lyrics().state_paused_hint)
+}
+
+/// Opens the lyrics sources settings group from any lyrics surface (closing
+/// the modal lyrics dialog if it was open).
+pub(crate) fn open_sources_settings(ctx: &Context) {
+    dialog::close(ctx);
+    request(ctx, Request::SourcesSettings);
+}
 
 /// Opens where the text is managed: the menu, the window or the page
 /// (screenshot runs).
@@ -603,27 +636,44 @@ fn ring(painter: &egui::Painter, c: Pos2, r: f32, f: f32, color: egui::Color32, 
 
 /// The work under way, for the dialog and the page: the Expressive loading
 /// shape in its container, the stage (cross-fading when it changes) and a
-/// wavy bar on a spring.
+/// wavy bar on a spring. Allocates an exact 48 dp tall block so parent
+/// `Layout::left_to_right(Align::Center)` rows centre it accurately beside
+/// buttons (unlike a nested `ui.horizontal`, which anchors at `interact_size.y`).
 pub(crate) fn progress(ui: &mut Ui, b: &Busy, width: f32) {
+    const SPINNER: f32 = 48.0;
+    const GAP_X: f32 = 16.0;
+    const LABEL_WAVE_GAP: f32 = 8.0;
+    const WAVE_H: f32 = 10.0;
+
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
     let shown = anim::f32(&ctx, ui.id().with("lyrics-ui-progress"), b.fraction, Spring::new(1.0, 120.0)).clamp(0.0, 1.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        ui.add(LoadingIndicator::new().contained(true).size(48.0));
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(4.0);
-            let fade = anim::fraction(&ctx, ui.id().with(("stage", b.stage as u8)), 1.0, theme.motion.default_effects).clamp(0.0, 1.0);
-            ui.scope(|ui| {
-                ui.multiply_opacity(fade);
-                ui.label(TypeRole::TitleSmall.style().rich(&b.label, s.on_surface));
-            });
-            ui.add_space(10.0);
-            crate::components::wavy_progress(ui, "lyrics-ui-wave", shown, (width - 64.0).max(80.0));
-        });
+    let wave_w = (width - SPINNER - GAP_X).max(80.0);
+    let total_w = SPINNER + GAP_X + wave_w;
+    let (rect, _) = ui.allocate_exact_size(vec2(total_w, SPINNER), Sense::hover());
+
+    let spinner_rect = Rect::from_min_size(rect.min, vec2(SPINNER, SPINNER));
+    ui.place(spinner_rect, LoadingIndicator::new().contained(true).size(SPINNER));
+
+    let label_h = TypeRole::TitleSmall.style().line_height;
+    let stack_h = label_h + LABEL_WAVE_GAP + WAVE_H;
+    let stack_top = rect.center().y - stack_h * 0.5;
+    let stack_rect = Rect::from_min_size(pos2(rect.left() + SPINNER + GAP_X, stack_top), vec2(wave_w, stack_h));
+    let mut col = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(stack_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min))
+            .id_salt("lyrics-ui-progress-col"),
+    );
+    col.spacing_mut().item_spacing.y = 0.0;
+    let fade = anim::fraction(&ctx, col.id().with(("stage", b.stage as u8)), 1.0, theme.motion.default_effects).clamp(0.0, 1.0);
+    col.scope(|ui| {
+        ui.multiply_opacity(fade);
+        ui.add(egui::Label::new(TypeRole::TitleSmall.style().rich(&b.label, s.on_surface)).truncate());
     });
+    col.add_space(LABEL_WAVE_GAP);
+    crate::components::wavy_progress(&mut col, "lyrics-ui-wave", shown, wave_w);
     ctx.request_repaint();
 }
 
@@ -878,5 +928,22 @@ mod tests {
         assert_eq!(source_name(&state.lyrics, LyricsSource::Genius), "Genius");
         state.lyrics.stream = false;
         assert_eq!(source_name(&state.lyrics, LyricsSource::File), "Файл трека");
+    }
+
+    #[test]
+    fn paused_sources_offer_settings_navigation_and_tooltip() {
+        assert_eq!(source_action(LyricsAvail::Ready(LyricsSync::Word)), Some(SourceAction::Pick));
+        assert_eq!(source_action(LyricsAvail::Paused), Some(SourceAction::OpenSettings));
+        for state in [LyricsAvail::Loading, LyricsAvail::Missing, LyricsAvail::Failed] {
+            assert_eq!(source_action(state), None, "{state:?}");
+            assert_eq!(source_tooltip(state), None, "{state:?}");
+        }
+        assert_eq!(source_tooltip(LyricsAvail::Ready(LyricsSync::Line)), None);
+        assert!(source_tooltip(LyricsAvail::Paused).is_some_and(|t| !t.is_empty()));
+
+        let ctx = Context::default();
+        open_sources_settings(&ctx);
+        assert_eq!(take_request(&ctx), Some(Request::SourcesSettings));
+        assert_eq!(take_request(&ctx), None);
     }
 }

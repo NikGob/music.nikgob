@@ -49,7 +49,17 @@ impl<T> Page<T> {
     /// The offset of the next page, `None` on the last one.
     pub fn next_offset(&self) -> Option<u32> {
         let consumed = self.limit.unwrap_or(0).max(self.items.len() as u32);
-        (self.next.is_some() && consumed > 0).then(|| self.offset.unwrap_or(0) + consumed)
+        let has_next = self.next.as_deref().is_some_and(|n| !n.is_empty());
+        (has_next && consumed > 0).then(|| self.offset.unwrap_or(0).saturating_add(consumed))
+    }
+
+    /// Monotonically advancing next offset after `current_offset` — guards
+    /// against infinite pagination loops if a response omits or echoes `offset`.
+    pub fn next_offset_after(&self, current_offset: u32) -> Option<u32> {
+        let consumed = self.limit.unwrap_or(0).max(self.items.len() as u32);
+        let has_next = self.next.as_deref().is_some_and(|n| !n.is_empty());
+        let next = self.offset.unwrap_or(current_offset).saturating_add(consumed);
+        (has_next && consumed > 0 && next > current_offset).then_some(next)
     }
 }
 
@@ -83,7 +93,7 @@ pub struct Artist {
     pub id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "skip_nulls")]
     pub images: Vec<Image>,
 }
 
@@ -100,9 +110,9 @@ pub struct Album {
     pub album_group: Option<String>,
     #[serde(default)]
     pub total_tracks: Option<u32>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "skip_nulls")]
     pub images: Vec<Image>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "skip_nulls")]
     pub artists: Vec<ArtistRef>,
     #[serde(default)]
     pub release_date: Option<String>,
@@ -134,7 +144,7 @@ pub struct Track {
     pub name: String,
     #[serde(default)]
     pub duration_ms: Option<u64>,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "skip_nulls")]
     pub artists: Vec<ArtistRef>,
     #[serde(default)]
     pub album: Option<Album>,
@@ -142,7 +152,7 @@ pub struct Track {
     pub track_number: Option<u32>,
     #[serde(default)]
     pub disc_number: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub is_local: bool,
     #[serde(default)]
     pub is_playable: Option<bool>,
@@ -187,7 +197,7 @@ pub struct Playlist {
     pub id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub name: String,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "skip_nulls")]
     pub images: Vec<Image>,
     #[serde(default, deserialize_with = "null_default")]
     pub owner: Owner,
@@ -237,6 +247,43 @@ pub struct SavedTrack {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct SavedAlbum {
+    #[serde(default, deserialize_with = "null_default")]
+    pub album: Album,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Cursors {
+    #[serde(default)]
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FollowedArtistsPage {
+    #[serde(default, deserialize_with = "skip_nulls")]
+    pub items: Vec<Artist>,
+    #[serde(default)]
+    pub cursors: Option<Cursors>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+impl FollowedArtistsPage {
+    pub fn next_after(&self) -> Option<String> {
+        self.next
+            .as_ref()
+            .and_then(|_| self.cursors.as_ref()?.after.clone())
+            .filter(|a| !a.is_empty())
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FollowedArtistsEnvelope {
+    #[serde(default, deserialize_with = "null_default")]
+    pub artists: FollowedArtistsPage,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct PlayHistory {
     #[serde(default, deserialize_with = "null_default")]
     pub track: Track,
@@ -280,13 +327,13 @@ pub struct Tracks {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ApiErrorBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub error: ApiErrorDetail,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ApiErrorDetail {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub message: String,
     #[serde(default)]
     pub reason: Option<String>,

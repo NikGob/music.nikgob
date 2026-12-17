@@ -427,6 +427,10 @@ pub struct RadioState {
     /// picked even once the pool no longer holds them.
     #[serde(default)]
     stream_works: VecDeque<String>,
+    /// Works added to [`Self::stream_works`] by unplayed wave stream picks so
+    /// [`Self::forget`] can release them when dropped from the queue tail.
+    #[serde(skip)]
+    served_works: HashMap<RemoteId, String>,
 }
 
 fn no_repeat_default() -> i64 {
@@ -511,6 +515,7 @@ impl RadioState {
             wave_memory: None,
             upcoming: None,
             stream_works: VecDeque::new(),
+            served_works: HashMap::new(),
             seed,
         };
         match &s.seed {
@@ -847,6 +852,14 @@ impl RadioState {
         }
         let before = self.served.len();
         self.served.retain(|x| !items.contains(x));
+        for item in items {
+            if let Item::Stream(r) = item
+                && let Some(w) = self.served_works.remove(r)
+                && !self.served_works.values().any(|x| x == &w)
+            {
+                self.stream_works.retain(|x| x != &w);
+            }
+        }
         let gone = before - self.served.len();
         let keep = self.tail.len().saturating_sub(gone);
         self.tail.truncate(keep);
@@ -914,14 +927,30 @@ impl RadioState {
         }
         let out: Vec<Pick> = picked.picks.into_iter().map(|p| Pick { reason: if p.new { Reason::New } else { Reason::Favourite }, item: p.item }).collect();
         // The new songs' works stay known whatever the pool becomes.
-        let picked_works: Vec<String> =
-            out.iter().filter_map(|p| if let Item::Stream(r) = &p.item { pool.iter().find(|c| c.track.id == *r).map(|c| crate::discover::stream_work_key(&c.track)) } else { None }).collect();
+        let mut picked_works = Vec::new();
+        for p in &out {
+            if let Item::Stream(r) = &p.item
+                && let Some(c) = pool.iter().find(|c| c.track.id == *r)
+            {
+                let w = crate::discover::stream_work_key(&c.track);
+                if !w.is_empty() {
+                    if !self.stream_works.contains(&w) {
+                        self.served_works.insert(r.clone(), w.clone());
+                    }
+                    picked_works.push(w);
+                }
+            }
+        }
         self.note_stream_works(picked_works);
         for p in &out {
             self.served.push_back(p.item.clone());
         }
         while self.served.len() > SERVED_CAP {
-            self.served.pop_front();
+            if let Some(Item::Stream(old)) = self.served.pop_front()
+                && !self.served.iter().any(|x| matches!(x, Item::Stream(r) if r == &old))
+            {
+                self.served_works.remove(&old);
+            }
         }
         if let Some(p) = out.last() {
             self.last = Some(p.item.clone());

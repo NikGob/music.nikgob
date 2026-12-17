@@ -193,13 +193,12 @@ fn control_in(ui: &mut Ui, row: Rect, left: Option<f32>, state: &ViewState, out:
 }
 
 /// How `lines` are drawn: the look the settings ask for over real times
-/// (syllables or words). On line-synced tracks, `wave_syllables_only` only
-/// falls back to calm Focus for Wave (`Style::Wave`) so Karaoke still sweeps
-/// smoothly with the chosen step unit.
+/// (syllables or words), or [`CALM`] (whole-line Focus) on line-synced
+/// tracks when «Если нет времени слов» is set to «Спокойный Фокус».
 fn style_for(prefs: &Prefs, lines: &[LyricLine]) -> Look {
     let look = Look::of(prefs);
     let guessed = LyricsSync::of(lines) == Some(LyricsSync::Line);
-    if prefs.wave_syllables_only && guessed && look.style == Style::Wave {
+    if prefs.wave_syllables_only && guessed {
         return CALM;
     }
     look
@@ -226,6 +225,12 @@ struct LyricsFling {
 /// `snap_ppp` is `Some(ppp)` (line at rest), per-row offsets snap to whole
 /// physical pixels so resting glyphs stay razor-sharp.
 fn center_galley_rows(g: &Arc<Galley>, snap_ppp: Option<f32>) -> Arc<Galley> {
+    center_galley_rows_blended(g, snap_ppp.unwrap_or(1.0), if snap_ppp.is_some() { 1.0 } else { 0.0 })
+}
+
+/// Like [`center_galley_rows`], blending per-row offsets toward whole physical
+/// pixels by `snap_k` (0..1) so settling into rest never snaps on one frame.
+fn center_galley_rows_blended(g: &Arc<Galley>, ppp: f32, snap_k: f32) -> Arc<Galley> {
     if g.rows.len() <= 1 {
         return g.clone();
     }
@@ -233,10 +238,13 @@ fn center_galley_rows(g: &Arc<Galley>, snap_ppp: Option<f32>) -> Arc<Galley> {
     let mut out = (**g).clone();
     let mut bounds = Rect::NOTHING;
     for placed in &mut out.rows {
-        let mut dx = ((w - placed.row.size.x) * 0.5).max(0.0);
-        if let Some(ppp) = snap_ppp {
-            dx = (dx * ppp).round() / ppp;
-        }
+        let raw_dx = ((w - placed.row.size.x) * 0.5).max(0.0);
+        let dx = if snap_k > 0.0 {
+            let snapped = (raw_dx * ppp).round() / ppp;
+            raw_dx + (snapped - raw_dx) * snap_k
+        } else {
+            raw_dx
+        };
         if dx > 0.01 {
             placed.pos.x += dx;
         }
@@ -687,10 +695,6 @@ fn paint(
             Spring::new(1.0, 170.0),
         )
         .clamp(0.0, 1.0);
-        // The sung part's colour comes in faster than the line's focus, so
-        // the first word lights on its beat instead of easing in with it.
-        let shine = anim::fraction(&ctx, id.with(("shine", slot_of[i])), if is_cur { 1.0 } else { 0.0 }, nikgob_motion::tokens::FAST_EFFECTS)
-            .clamp(0.0, 1.0);
         let duet = match *item {
             DisplayLine::Line(j) => lines[j].duet,
             DisplayLine::Interlude { duet, .. } => duet,
@@ -780,14 +784,21 @@ fn paint(
         } else {
             moving_layout_between(small, big, rest_sizes, focus)
         };
-        let line_resting = block_resting && (focus <= 0.0 || focus >= 1.0);
-        let g = if center_align { center_galley_rows(&g, line_resting.then_some(ppp)) } else { g };
+        // Ease horizontal snapping onto whole physical pixels near rest instead
+        // of jumping on the single frame `focus` reaches 0 or 1.
+        let snap_k = if block_resting {
+            smoothstep((focus - 0.92) / 0.08).max(smoothstep((0.08 - focus) / 0.08))
+        } else {
+            0.0
+        };
+        let g = if center_align { center_galley_rows_blended(&g, ppp, snap_k) } else { g };
         // In the middle of its slot: on whole pixels at either resting
         // size and evenly from one to the other, so the line is sharp where
         // it rests and never steps on its way there.
         let inset = |g: &Galley| to_px((slot_h - g.size().y) * 0.5);
         let inset = inset(small) + (inset(big) - inset(small)) * focus;
-        let line_x = if line_resting { to_px(side(g.size().x)) } else { side(g.size().x) };
+        let raw_x = side(g.size().x);
+        let line_x = raw_x + (to_px(raw_x) - raw_x) * snap_k;
         let line = Rect::from_min_size(pos2(line_x, y + inset), g.size());
         if is_cur && !l.background {
             stage.part(&ctx, Part::LyricsLine, line);
@@ -815,51 +826,76 @@ fn paint(
             let sx = if block_resting { to_px(side(sg.size().x)) } else { side(sg.size().x) };
             fade_galley(&painter, pos2(sx, y + to_px(slot_h + 4.0)), &sg, c, fade);
         }
-        if !is_cur && focus < 0.01 {
+        let retire_id = id.with(("retire", slot_of[i]));
+        let prev_retire = ctx.data(|d| d.get_temp::<RetireState>(retire_id));
+        let retiring_active = prev_retire.is_some_and(RetireState::active_retire);
+        if !is_cur && focus < 0.01 && !retiring_active {
             // The line under the pointer is read: sharp again.
             let haze = if far_soft { Haze::far(aways[i], hover.max(inspect).max(focus), size, soft.strength) } else { Haze::NONE };
             fade_galley_with(&painter, line.min, &g, dim, fade, haze);
             continue;
         }
-        // Where the line is sung up to: the position while it is current;
-        // once it is not, it goes on being sung as it fades (a front or a
-        // jump mid-word when the next line comes in finishes instead of
-        // jumping to the end), held where it was after a seek.
-        let sung_id = id.with(("sung", slot_of[i]));
-        let sung = if is_cur { pos } else { sung_pos(ctx.data(|d| d.get_temp::<Duration>(sung_id)), pos) };
-        ctx.data_mut(|d| d.insert_temp(sung_id, sung));
         // A line-synced line is sung at a speaking pace (the source label
-        // says «по строкам», so it's not passed off as real timing).
+        // says «по строкам», so it's not passed off as real timing); real word
+        // timings are always kept verbatim so overlapping vocals finish
+        // naturally at 1.0× speed.
+        let next = (!l.background)
+            .then(|| lines[j + 1..].iter().find(|n| !n.background).map(|n| n.start))
+            .flatten();
         let paced;
         let timed = if l.words.is_empty() {
-            let next = lines[j + 1..].iter().find(|n| !n.background).map(|n| n.start);
             paced = paced_words(l, next);
             &paced
         } else {
             l
         };
         let pace = Pace::of(&state.prefs);
-        let Some(timing) = timing_of(&ctx, timed, &g, look, pace, size) else {
+        // Build and cache `Timing` once from `big` at `rest_sizes.1` so focus
+        // transitions get 100% cache hits and scale front coordinates cleanly.
+        let Some(timing) = timing_of(&ctx, timed, big, look, pace, rest_sizes.1) else {
             if state.prefs.lyrics_glow {
                 glow(&painter, &g, line, lit, focus * 0.1, fade);
             }
             fade_galley(&painter, line.min, &g, crate::lerp_color(dim, lit, focus), fade);
             continue;
         };
+        let scale_x = if focus > 0.0 {
+            size / rest_sizes.1.max(f32::EPSILON)
+        } else if timing.span_x > f32::EPSILON {
+            let g_span: f32 = g.rows.iter().flat_map(|r| &r.row.glyphs).map(|gl| gl.advance_width).sum();
+            g_span / timing.span_x
+        } else {
+            size / rest_sizes.1.max(f32::EPSILON)
+        };
+        // Where the line is sung up to: tracks `pos` at natural 1.0× speed
+        // while current and while retiring, holding highlight brightness until
+        // the trailing sweep finishes and then easing `hold` cleanly to 0;
+        // a seek freezes it immediately.
+        let finish_at = timing.finish_time(look, pace);
+        let (retire, hold) = RetireState::step(prev_retire, pos, is_cur, focus, finish_at);
+        ctx.data_mut(|d| d.insert_temp(retire_id, retire));
+        let sung = retire.sung;
+        // The sung part's colour comes in faster than the line's focus, so
+        // the first word lights on its beat instead of easing in with it.
+        let shine = anim::fraction(
+            &ctx,
+            id.with(("shine", slot_of[i])),
+            if is_cur { 1.0 } else { 0.0 },
+            nikgob_motion::tokens::FAST_EFFECTS,
+        )
+        .clamp(0.0, 1.0);
         // The not-yet-sung part eases with focus from the line's resting
         // brightness to a darker tone (for contrast with the sung part): a
         // fixed tone here made a line dip darker the moment it became
-        // current, and jump back when it stopped being so.
-        let base = s.on_surface.gamma_multiply(edge * (rest + (rest.min(UNSUNG) - rest) * focus));
-        let color = crate::lerp_color(dim, lit, focus.max(shine));
+        // current, and jump back when it stopped being so. During retirement,
+        // `hold` keeps contrast steady until the trailing sweep finishes.
+        let contrast = if is_cur { focus } else { focus.max(hold) };
+        let base = s.on_surface.gamma_multiply(edge * (rest + (rest.min(UNSUNG) - rest) * contrast));
+        let color = crate::lerp_color(dim, lit, if is_cur { focus.max(shine) } else { focus.max(shine).max(hold) });
         // Focus draws the whole line in that colour, sung or not: there it
         // eases in with the line's focus (as fast as the sung part's, the
         // line went bright in a few frames, well before it had grown).
-        let calm = crate::lerp_color(dim, lit, focus);
-        // Sung pieces stay lit (and wave pieces up) in full while the line
-        // is current and go back with its focus after it; a line left
-        // before its focus was whole goes on from full all the same.
-        let hold = if is_cur { 1.0 } else { focus.max(shine) };
+        let calm = crate::lerp_color(dim, lit, if is_cur { focus } else { focus.max(hold) });
         let draw = |painter: &egui::Painter, look: Look, timing: &Timing| {
             let color = if look.style == Style::Focus { calm } else { color };
             // Reduced motion keeps everything down: karaoke by letters
@@ -872,10 +908,10 @@ fn paint(
                 }
                 fade_galley(painter, line.min, &g, color, fade);
             } else {
-                timed_line(painter, &g, line, timing, sung, focus, hold, size, look, base, color, &state.prefs, fade);
+                timed_line_scaled(painter, &g, line, timing, scale_x, sung, focus, hold, size, look, base, color, &state.prefs, fade);
             }
         };
-        match look_was.and_then(|was| Some((was, timing_of(&ctx, timed, &g, was, pace, size)?))) {
+        match look_was.and_then(|was| Some((was, timing_of(&ctx, timed, big, was, pace, rest_sizes.1)?))) {
             // The look before goes as the new one comes, the line about as
             // opaque as ever between them (see [`look_fades`]).
             Some((was, before)) => {
@@ -918,8 +954,13 @@ fn paint(
         let pill = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - pill_h * 0.5 - 8.0), vec2(pill_w, pill_h));
         let sync_resp = ui.interact(pill, id.with("sync-pill"), Sense::click());
         let radii = crate::components::Radii::all(pill_h * 0.5);
+        let rim = if theme.dark {
+            s.on_surface.gamma_multiply(0.10)
+        } else {
+            s.outline_variant.gamma_multiply(0.35)
+        };
         crate::components::paint::shadow(&painter, pill, radii, crate::Elevation::Level2);
-        crate::components::paint::container(&painter, pill, radii, s.primary_container, egui::Stroke::NONE);
+        crate::components::paint::container(&painter, pill, radii, s.primary_container, egui::Stroke::new(1.0, rim));
         crate::Icon::Sync
             .widget(false, s.on_primary_container, 18.0)
             .paint_at(ui, Rect::from_center_size(pos2(pill.left() + 14.0 + 9.0, pill.center().y), vec2(18.0, 18.0)));

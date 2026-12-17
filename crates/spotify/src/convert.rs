@@ -60,7 +60,7 @@ pub fn release_type(album_type: Option<&str>, album_group: Option<&str>) -> Rele
 fn artists(list: &[models::ArtistRef]) -> Vec<ArtistRef> {
     list.iter()
         .filter(|a| !a.name.is_empty())
-        .map(|a| ArtistRef::new(a.id.as_deref().map(rid), a.name.clone()))
+        .map(|a| ArtistRef::new(a.id.as_deref().filter(|id| !id.is_empty()).map(rid), a.name.clone()))
         .collect()
 }
 
@@ -68,7 +68,7 @@ fn album_ref(album: &models::Album) -> Option<AlbumRef> {
     if album.name.is_empty() {
         return None;
     }
-    let mut r = AlbumRef::new(album.id.as_deref().map(rid), album.name.clone());
+    let mut r = AlbumRef::new(album.id.as_deref().filter(|id| !id.is_empty()).map(rid), album.name.clone());
     r.artists = artists(&album.artists);
     r.year = year(album.release_date.as_deref());
     if album.album_group.is_some() || album.album_type.is_some() {
@@ -90,7 +90,8 @@ pub fn track(t: &models::Track, album: Option<&models::Album>) -> Option<StreamT
         .linked_from
         .as_ref()
         .and_then(|l| l.id.as_deref())
-        .or(t.id.as_deref())?;
+        .filter(|s| !s.is_empty())
+        .or_else(|| t.id.as_deref().filter(|s| !s.is_empty()))?;
     let album = t.album.as_ref().or(album);
     let mut s = StreamTrack::new(rid(id), t.name.clone());
     s.artists = artists(&t.artists);
@@ -107,7 +108,7 @@ pub fn track(t: &models::Track, album: Option<&models::Album>) -> Option<StreamT
 
 /// An album; its tracks are whatever page of them the object carries.
 pub fn album(a: &models::Album) -> Option<StreamAlbum> {
-    let id = a.id.as_deref()?;
+    let id = a.id.as_deref().filter(|s| !s.is_empty())?;
     let tracks = a
         .tracks
         .as_ref()
@@ -174,26 +175,43 @@ pub fn entries(e: &models::PlaylistEntries) -> Vec<StreamTrack> {
 /// `played_at` (RFC 3339, UTC) as unix ms.
 pub fn rfc3339_ms(text: &str) -> Option<i64> {
     // 2026-10-17T08:15:30.123Z
+    if !text.is_ascii() {
+        return None;
+    }
     let b = text.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[10] != b'T' {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let num = |r: std::ops::Range<usize>| text.get(r)?.parse::<i64>().ok();
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, s) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=60).contains(&s) {
+        return None;
+    }
     let mut ms = 0;
-    let mut rest = &text[19..];
+    let mut rest = text.get(19..)?;
     if let Some(frac) = rest.strip_prefix('.') {
         let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
-        rest = &frac[digits.len()..];
+        rest = frac.get(digits.len()..)?;
         let padded = format!("{digits:0<3}");
-        ms = padded[..3].parse().ok()?;
+        ms = padded.get(..3)?.parse().ok()?;
     }
     let offset_s = match rest {
         "Z" | "z" | "" => 0,
-        o if o.len() == 6 => {
+        o if o.len() == 6 && matches!(o.as_bytes()[0], b'+' | b'-') && o.as_bytes()[3] == b':' => {
             let sign = if o.starts_with('-') { -1 } else { 1 };
-            sign * (o[1..3].parse::<i64>().ok()? * 3600 + o[4..6].parse::<i64>().ok()? * 60)
+            let oh = o.get(1..3)?.parse::<i64>().ok()?;
+            let om = o.get(4..6)?.parse::<i64>().ok()?;
+            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+                return None;
+            }
+            sign * (oh * 3600 + om * 60)
         }
         _ => return None,
     };
@@ -396,6 +414,37 @@ mod tests {
         assert_eq!(rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(rfc3339_ms("1970-01-01T01:00:00+01:00"), Some(0));
         assert_eq!(rfc3339_ms("garbage"), None);
+        assert_eq!(rfc3339_ms("1970-01-01T00:00:00X01:00"), None);
+        assert_eq!(rfc3339_ms("1970-13-01T00:00:00Z"), None);
+        assert_eq!(rfc3339_ms("2026-10-17T08:15:30яZ"), None);
+    }
+
+    #[test]
+    fn null_is_local_and_empty_ids_are_handled_safely() {
+        let t: Track = serde_json::from_str(
+            r#"{"id":"abc","name":"Song","is_local":null,"artists":[null,{"id":"","name":"A"}]}"#,
+        )
+        .unwrap();
+        let s = track(&t, None).unwrap();
+        assert_eq!(s.id.id, "abc");
+        assert_eq!(s.artists.len(), 1);
+        assert!(s.artists[0].id.is_none());
+
+        let blank: Track = serde_json::from_str(r#"{"id":"","name":"Blank"}"#).unwrap();
+        assert!(track(&blank, None).is_none());
+
+        let page: Page<Track> = serde_json::from_str(
+            r#"{"items":[{"id":"t","name":"T"}],"limit":50,"offset":0,"next":"https://api/next"}"#,
+        )
+        .unwrap();
+        assert_eq!(page.next_offset_after(0), Some(50));
+        // Echoed offset=0 on a later page must not loop back to 50 forever.
+        assert_eq!(page.next_offset_after(50), None);
+        let missing_offset: Page<Track> = serde_json::from_str(
+            r#"{"items":[{"id":"t","name":"T"}],"limit":50,"next":"https://api/next"}"#,
+        )
+        .unwrap();
+        assert_eq!(missing_offset.next_offset_after(50), Some(100));
     }
 
     #[test]

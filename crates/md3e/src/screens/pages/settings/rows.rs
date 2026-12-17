@@ -49,9 +49,14 @@ fn mode_key() -> egui::Id {
     egui::Id::new("settings-mode")
 }
 
+fn group_count_key() -> egui::Id {
+    egui::Id::new("settings-group-count")
+}
+
 pub(super) fn set_mode(ctx: &egui::Context, mode: Mode) {
     ctx.data_mut(|d| {
         d.insert_temp(mode_key(), mode);
+        d.insert_temp(group_count_key(), 0usize);
         d.remove::<bool>(expanded_key());
         // A title no row came for does not wait for another tab's row.
         d.remove::<Pending>(pending_key());
@@ -159,12 +164,25 @@ fn flush(ui: &mut Ui, same: Option<&str>) {
         // Not faded with a dependent row, not moved in with it.
         ui.set_opacity(m.opacity);
         if let Some(title) = &p.group {
+            let idx = ctx.data(|d| d.get_temp::<usize>(group_count_key())).unwrap_or(0);
+            ctx.data_mut(|d| d.insert_temp(group_count_key(), idx + 1));
             settings_help::group_start(ui);
             settings_help::note_group(&ctx, title);
             if same != Some(title.as_str()) {
-                ui.add_space(24.0);
-                ui.label(TypeRole::TitleSmall.style().rich(title, s.primary));
-                ui.add_space(4.0);
+                if idx > 0 {
+                    ui.add_space(16.0);
+                    let w = column_room(ui);
+                    let (line, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
+                    let theme = Theme::get(&ctx);
+                    let stroke = crate::glass::surface::divider(&theme, false)
+                        .unwrap_or_else(|| Stroke::new(1.0, s.outline_variant.gamma_multiply(0.55)));
+                    ui.painter().hline(line.x_range(), line.center().y, stroke);
+                    ui.add_space(14.0);
+                } else {
+                    ui.add_space(16.0);
+                }
+                ui.label(TypeRole::TitleSmall.emphasized().rich(title, s.primary));
+                ui.add_space(6.0);
             }
         }
         if let Some(title) = &p.sub {
@@ -202,7 +220,7 @@ pub(crate) fn child(ui: &mut Ui, dim: bool, add: impl FnOnce(&mut Ui)) {
 pub(crate) fn dimmed(ui: &mut Ui, dim: bool, add: impl FnOnce(&mut Ui)) {
     ui.scope(|ui| {
         if dim {
-            ui.multiply_opacity(0.55);
+            ui.multiply_opacity(0.72);
         }
         add(ui);
     });
@@ -299,15 +317,18 @@ fn note_label(ui: &mut Ui, note: Note<'_>) {
     ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich(text, color)).truncate());
 }
 
-/// «Бета» after a row's label: a 16 dp outlined label-small mark.
+/// «Бета» after a row's label: a 16 dp outlined label-small mark centred
+/// inside the 24 dp `BodyLarge` line box so it aligns optically inside
+/// `horizontal_wrapped` rows.
 fn beta_mark(ui: &mut Ui) {
     let s = Theme::get(ui.ctx()).scheme;
     let galley = ui.painter().layout_no_wrap(i18n::settings_tabs().beta.to_owned(), TypeRole::LabelSmall.font_id(), s.tertiary);
-    let size = vec2(galley.size().x + 12.0, 16.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let slot = vec2(galley.size().x + 12.0, TypeRole::BodyLarge.style().line_height);
+    let (slot_rect, _) = ui.allocate_exact_size(slot, Sense::hover());
+    let pill = egui::Rect::from_center_size(slot_rect.center(), vec2(slot.x, 16.0));
     let p = ui.painter();
-    p.rect_stroke(rect, rect.height() * 0.5, Stroke::new(1.0, s.tertiary), egui::StrokeKind::Inside);
-    p.galley(rect.center() - galley.size() * 0.5, galley, s.tertiary);
+    p.rect_stroke(pill, pill.height() * 0.5, Stroke::new(1.0, s.tertiary), egui::StrokeKind::Inside);
+    p.galley(pill.center() - galley.size() * 0.5, galley, s.tertiary);
 }
 
 /// The control, reported so the sweep can check it stays on the page and
@@ -371,31 +392,48 @@ fn row_body(ui: &mut Ui, id: Id, note: Option<Note<'_>>, control: impl FnOnce(&m
             });
         });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(indent);
-            row_control(ui, id, false, control);
-            if let Some(v) = value {
+        if let Some(v) = value {
+            ui.allocate_ui_with_layout(vec2(full, 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add_space(indent);
+                row_control(ui, id, false, control);
                 ui.add_space(VALUE_GAP);
                 v(ui);
-            }
-        });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add_space(indent);
+                row_control(ui, id, false, control);
+            });
+        }
         ui.add_space(6.0);
         return;
     }
-    let h = if note.is_some() { 72.0 } else { 56.0 };
-    ui.allocate_ui_with_layout(vec2(full, h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+    let h: f32 = if note.is_some() { 72.0 } else { 56.0 };
+    let label_h_key = egui::Id::new(("settings-label-h", id));
+    let default_block: f32 = if note.is_some() { 44.0 } else { 24.0 };
+    let measured_block: f32 = ui.ctx().data(|d| d.get_temp(label_h_key)).unwrap_or(default_block);
+    let row_h = h.max(measured_block + 12.0);
+    ui.allocate_ui_with_layout(vec2(full, row_h), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.add_space(indent);
-        ui.vertical(|ui| {
-            // The control's left edge stays on the line of the rows above.
-            ui.set_width((label_w - indent).max(80.0));
-            // Centre the text block against the control.
-            let block = if note.is_some() { 44.0 } else { 24.0 };
-            ui.add_space(((h - block) * 0.5).max(0.0));
-            row_label(ui, id);
-            if let Some(n) = note {
-                note_label(ui, n);
-            }
-        });
+        let col_w = (label_w - indent).max(80.0);
+        let col_rect = egui::Rect::from_min_size(egui::pos2(ui.cursor().left(), ui.max_rect().top()), vec2(col_w, row_h));
+        let pad_top = ((row_h - measured_block) * 0.5).max(0.0);
+        let mut lcol = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(egui::Rect::from_min_max(col_rect.min + vec2(0.0, pad_top), col_rect.max))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        lcol.set_width(col_w);
+        lcol.spacing_mut().item_spacing.y = 2.0;
+        row_label(&mut lcol, id);
+        if let Some(n) = note {
+            note_label(&mut lcol, n);
+        }
+        let actual_h = lcol.min_rect().height().max(20.0);
+        if (actual_h - measured_block).abs() > 0.5 {
+            ui.ctx().data_mut(|d| d.insert_temp(label_h_key, actual_h));
+        }
+        ui.allocate_exact_size(vec2(col_w, row_h), Sense::hover());
         ui.add_space(16.0);
         row_control(ui, id, true, control);
         if let Some(v) = value {
@@ -661,17 +699,21 @@ fn slider_row(ui: &mut Ui, id: Id, value: f32, num: Num, extra_w: f32, extra: im
         id,
         None,
         |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let w = slider_width(ui, extra_w);
-                let o = Slider::new(("set-slider", id), num.frac(value))
-                    .width(w)
-                    .track(8.0)
-                    .value_label(move |v| num.fmt(num.at(v)))
-                    .show(ui);
-                dragged = o.committed.or(o.dragging.filter(|_| live)).map(|v| num.at(v));
-                extra(ui);
-            });
+            let s = Theme::get(ui.ctx()).scheme;
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let w = slider_width(ui, extra_w + VALUE_W + 8.0);
+            let o = Slider::new(("set-slider", id), num.frac(value))
+                .width(w)
+                .track(8.0)
+                .value_label(move |v| num.fmt(num.at(v)))
+                .show(ui);
+            dragged = o.committed.or(o.dragging.filter(|_| live)).map(|v| num.at(v));
+            let shown = num.fmt(dragged.unwrap_or(value));
+            ui.add_sized(
+                vec2(VALUE_W, 20.0),
+                egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant)).selectable(false),
+            );
+            extra(ui);
         },
         None,
     );
@@ -733,14 +775,22 @@ pub(crate) fn speed(ui: &mut Ui, id: Id, kbps: u32, enabled: bool) -> (Option<u3
         id,
         None,
         |ui| {
+            let s = Theme::get(ui.ctx()).scheme;
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.add_enabled_ui(enabled, |ui| {
-                let w = ui.available_width().clamp(160.0, SLIDER_W);
+                const SPEED_LABEL_W: f32 = 88.0;
+                let w = (ui.available_width() - SPEED_LABEL_W - 8.0).clamp(160.0, SLIDER_W);
                 let o = Slider::new(("set-slider", id), speed_frac(kbps))
                     .width(w)
                     .track(8.0)
                     .value_label(move |v| fmt_speed(speed_at(v)))
                     .show(ui);
                 moved = (o.dragging.map(speed_at), o.committed.map(speed_at));
+                let shown = fmt_speed(moved.0.or(moved.1).unwrap_or(kbps));
+                ui.add_sized(
+                    vec2(SPEED_LABEL_W, 20.0),
+                    egui::Label::new(TypeRole::BodyMedium.style().rich(shown, s.on_surface_variant)).selectable(false),
+                );
             });
         },
         None,
@@ -781,13 +831,15 @@ pub(crate) fn mark_row(ui: &mut Ui, salt: egui::Id, title: &str, sub: Option<&st
 /// A progress bar under a switch while background work goes on (no words).
 pub(crate) fn switch_with_progress(ui: &mut Ui, id: Id, on: &mut bool, progress: Option<f32>, note: Option<Note<'_>>) {
     row_note(ui, id, note, |ui| {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
+        if let Some(f) = progress {
+            let (rect, _) = ui.allocate_exact_size(vec2(96.0, 48.0), Sense::hover());
+            let mut col = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+            col.spacing_mut().item_spacing.y = 6.0;
+            col.add(Switch::new(on).id_salt(("set-switch", id)));
+            crate::components::wavy_progress(&mut col, ("set-progress", id), f, 96.0);
+        } else {
             ui.add(Switch::new(on).id_salt(("set-switch", id)));
-            if let Some(f) = progress {
-                crate::components::wavy_progress(ui, ("set-progress", id), f, 96.0);
-            }
-        });
+        }
     });
 }
 

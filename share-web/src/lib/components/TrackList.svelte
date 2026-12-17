@@ -1,12 +1,14 @@
 <script lang="ts">
 	import { slide } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
+	import { useLocale } from '$lib/locale.svelte';
 	import { formatDuration, kindRoutePrefix } from '$lib/services';
 	import type { ShareCard } from '$lib/types';
 	import Icon from './Icon.svelte';
 	import { sameName } from './theme';
 
 	let { card }: { card: ShareCard } = $props();
+	const i18n = useLocale();
 
 	const listId = $props.id();
 
@@ -43,7 +45,7 @@
 		onclick={() => (open = !open)}
 	>
 		<span class="toggle-label">
-			Посмотреть все треки <span class="count">({card.tracks.length})</span>
+			{i18n.t.showAllTracks} <span class="count">({card.tracks.length})</span>
 		</span>
 		<span class={['chevron', { open }]}><Icon name="expand" size={22} /></span>
 	</button>
@@ -78,7 +80,7 @@
 						{/if}
 						<span class="end">
 							{#if busy}
-								<span class="spinner keep-motion" role="progressbar" aria-label="Загрузка"></span>
+								<span class="spinner keep-motion" role="progressbar" aria-label={i18n.t.loadingAria}></span>
 							{:else}
 								<Icon name="chevron" size={20} />
 							{/if}

@@ -25,6 +25,10 @@ pub struct PageOut {
     pub menu: Option<(TrackRow, Route)>,
     /// The search bar at the top was tapped.
     pub search: bool,
+    /// External HTTPS URL to open in Android Custom Tabs / desktop browser.
+    pub open_url: Option<String>,
+    /// Plain text to copy directly to the OS clipboard (e.g. redirect URI, pairing code).
+    pub copy_text: Option<String>,
 }
 
 impl PageOut {

@@ -473,12 +473,17 @@ fn row(ui: &mut Ui, d: &mut Draft, i: usize, now: Option<usize>, here: bool, out
     ui.painter().galley(pos2(time.left() + 12.0, time.center().y - galley.size().y * 0.5), galley, color);
 
     // The text, edited in place; a background voice smaller.
-    let cy = rect.center().y;
-    let area = Rect::from_min_max(pos2(rect.left() + TIME_W, cy - 12.0), pos2((rect.right() - 12.0).max(rect.left() + TIME_W + 8.0), cy + 12.0));
     let (font, ink) =
         if d.lines[i].background() { (TypeRole::BodyMedium.font_id(), s.on_surface_variant) } else { (TypeRole::BodyLarge.font_id(), s.on_surface) };
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
+    let cy = rect.center().y;
+    let area = Rect::from_min_max(
+        pos2(rect.left() + TIME_W, cy - row_h * 0.5),
+        pos2((rect.right() - 12.0).max(rect.left() + TIME_W + 8.0), cy + row_h * 0.5),
+    );
     let edit_id = ui.id().with(("lyrics-edit-text", i));
-    let mut child = ui.new_child(UiBuilder::new().max_rect(area));
+    let mut child = ui.new_child(UiBuilder::new().max_rect(area).layout(egui::Layout::left_to_right(Align::Center)));
+    child.spacing_mut().interact_size.y = row_h;
     let edit = TextEdit::singleline(&mut d.lines[i].text)
         .id(edit_id)
         .frame(Frame::NONE)
@@ -486,6 +491,7 @@ fn row(ui: &mut Ui, d: &mut Draft, i: usize, now: Option<usize>, here: bool, out
         .font(font)
         .text_color(ink)
         .desired_width(area.width())
+        .min_size(vec2(area.width(), row_h))
         .vertical_align(Align::Center)
         .show(&mut child);
     let r = edit.response.response;

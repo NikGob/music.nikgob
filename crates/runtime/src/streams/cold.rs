@@ -865,6 +865,8 @@ fn apply_import_options(data: &mut ExportData, options: &v::ExportImportOptions)
     }
     if !options.import_likes {
         data.likes.clear();
+        data.albums.clear();
+        data.artists.clear();
     }
     if !options.import_saved {
         data.saved.clear();
@@ -903,6 +905,7 @@ fn build_export_preview(path: PathBuf, lib: &Library, loc: Locale) -> v::ExportP
     for svc in [Service::Spotify, Service::Youtube, Service::Soundcloud, Service::Deezer] {
         let present = data.plays.iter().any(|p| p.item.service == svc)
             || data.likes.iter().any(|i| i.service == svc)
+            || (svc == Service::Spotify && (!data.albums.is_empty() || !data.artists.is_empty()))
             || data.saved.iter().any(|i| i.service == svc)
             || data.playlists.iter().any(|p| p.service == svc || p.items.iter().any(|i| i.service == svc));
         if present {
@@ -920,7 +923,12 @@ fn build_export_preview(path: PathBuf, lib: &Library, loc: Locale) -> v::ExportP
             tracks: p.items.len(),
         })
         .collect();
-    let empty = cls.music_plays == 0 && data.likes.is_empty() && data.saved.is_empty() && playlists.is_empty();
+    let empty = cls.music_plays == 0
+        && data.likes.is_empty()
+        && data.albums.is_empty()
+        && data.artists.is_empty()
+        && data.saved.is_empty()
+        && playlists.is_empty();
     let error = empty.then(|| {
         if data.problems.is_empty() {
             nikgob_core::i18n::export_import_in(loc).empty_error.to_owned()
@@ -1130,8 +1138,45 @@ async fn read_export_with(
     let problems = data.problems.clone();
     let saved = data.saved.len();
     let progress_tx = tx.clone();
+    let albums_to_import = std::mem::take(&mut data.albums);
+    let artists_to_import = std::mem::take(&mut data.artists);
     let (new_plays, new_saved) = tokio::task::spawn_blocking(move || {
         let new_saved = store_saved(&lib, &data.saved, &songs, &shelf).map_err(|e| ColdFailure::Words(e.to_string()))?;
+        if !albums_to_import.is_empty() {
+            let stream_albums: Vec<nikgob_core::streaming::StreamAlbum> = albums_to_import
+                .into_iter()
+                .map(|a| nikgob_core::streaming::StreamAlbum {
+                    id: RemoteId::new(Service::Spotify, a.id.unwrap_or_default()),
+                    title: a.title,
+                    artists: (!a.artist.is_empty())
+                        .then(|| vec![ArtistRef::new(None, a.artist)])
+                        .unwrap_or_default(),
+                    year: None,
+                    release_date: None,
+                    release_type: nikgob_core::model::ReleaseType::Album,
+                    cover_url: None,
+                    total_tracks: None,
+                    tracks: Vec::new(),
+                })
+                .collect();
+            if let Err(e) = nikgob_import::import_saved_albums(&lib, &stream_albums) {
+                log::warn!("export: spotify saved albums: {e}");
+            }
+        }
+        if !artists_to_import.is_empty() {
+            let stream_artists: Vec<nikgob_core::streaming::StreamArtist> = artists_to_import
+                .into_iter()
+                .map(|a| nikgob_core::streaming::StreamArtist {
+                    id: RemoteId::new(Service::Spotify, a.id.unwrap_or_default()),
+                    name: a.name,
+                    image_url: None,
+                    albums: Vec::new(),
+                })
+                .collect();
+            if let Err(e) = nikgob_import::import_followed_artists(&lib, &stream_artists) {
+                log::warn!("export: spotify followed artists: {e}");
+            }
+        }
         let progress = |done: usize| {
             let done = done.min(plays);
             send(&progress_tx, ColdMsg::Progress {

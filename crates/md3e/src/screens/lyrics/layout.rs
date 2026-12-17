@@ -105,10 +105,79 @@ pub(super) const STEP_BACK: Duration = Duration::from_millis(350);
 /// sung the frame before (`last`): on with the song as it plays, but a
 /// seek either way (further than [`STEP_BACK`]) leaves it as it was while
 /// it fades.
+#[cfg(test)]
 pub(super) fn sung_pos(last: Option<Duration>, pos: Duration) -> Duration {
     match last {
         Some(last) if pos < last || pos - last > STEP_BACK => last,
         _ => pos,
+    }
+}
+
+/// Maximum forward step while retiring that still counts as normal playback
+/// rather than a seek.
+pub(super) const RETIRE_JUMP: Duration = Duration::from_millis(800);
+/// Safety cap (seconds) beyond retirement onset for pathological metadata
+/// whose final word ends far past the next line's start.
+pub(super) const RETIRE_MAX_WAIT: f64 = 0.85;
+/// Smooth ease-out duration (seconds) for a retiring line's highlight `hold`
+/// once its visual sweep completes.
+pub(super) const RETIRE_FADE_S: f64 = 0.20;
+
+/// Tracks a line's playback position and retirement highlight `hold` at
+/// natural 1.0× speed. While current, `sung` tracks `pos` and `hold` is 1.0.
+/// On normal forward retirement, `sung` keeps advancing at 1.0× with `pos`
+/// while `hold` stays 1.0 until the highlight finishes (capped at
+/// [`RETIRE_MAX_WAIT`] past retirement) and then eases smoothly to 0 over
+/// [`RETIRE_FADE_S`]. A backward seek or forward jump past [`RETIRE_JUMP`]
+/// freezes `sung` immediately so skipped or unsung words never light up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct RetireState {
+    /// Effective song position fed to `timed_line`.
+    pub(super) sung: Duration,
+    /// Song position when the line first stopped being current.
+    pub(super) retired_at: Option<Duration>,
+    /// Set on a seek while retiring so subsequent ticks stay frozen.
+    pub(super) frozen: bool,
+    /// Last computed `hold` (0..1), keeping an actively retiring line out of
+    /// the static dim fast-path until its highlight fade finishes.
+    pub(super) last_hold: f32,
+}
+
+impl RetireState {
+    pub(super) fn step(
+        last: Option<Self>,
+        pos: Duration,
+        is_cur: bool,
+        focus: f32,
+        finish_at: Option<f64>,
+    ) -> (Self, f32) {
+        let focus = focus.clamp(0.0, 1.0);
+        if is_cur {
+            let state = Self { sung: pos, retired_at: None, frozen: false, last_hold: 1.0 };
+            return (state, 1.0);
+        }
+        let Some(last) = last else {
+            let state = Self { sung: pos, retired_at: Some(pos), frozen: true, last_hold: focus };
+            return (state, focus);
+        };
+        if last.frozen || pos < last.sung || pos.saturating_sub(last.sung) > RETIRE_JUMP {
+            let state = Self { sung: last.sung, retired_at: last.retired_at, frozen: true, last_hold: focus };
+            return (state, focus);
+        }
+        let retired_at = last.retired_at.unwrap_or(pos);
+        let retired_s = retired_at.as_secs_f64();
+        let t_visual_end = finish_at.filter(|f| f.is_finite()).unwrap_or(retired_s);
+        let t_finish = retired_s.max(t_visual_end.min(retired_s + RETIRE_MAX_WAIT));
+        let u = ((pos.as_secs_f64() - t_finish) / RETIRE_FADE_S).clamp(0.0, 1.0) as f32;
+        let hold = 1.0 - smoothstep(u);
+        let state = Self { sung: pos, retired_at: Some(retired_at), frozen: false, last_hold: hold };
+        (state, hold)
+    }
+
+    /// True while a retiring line still has visible highlight `hold` and must
+    /// keep rendering through `timed_line` even if `focus` has dropped near 0.
+    pub(super) fn active_retire(self) -> bool {
+        !self.frozen && self.last_hold >= 0.01
     }
 }
 
@@ -233,10 +302,12 @@ pub(super) fn jump_pos(jump: Option<Jump>, pos: Duration, back: Duration, lead: 
 /// Word timing for a line that only has a start: its words share a
 /// speaking-pace span (see [`speaking_secs`]) in proportion to their letters.
 pub(super) fn paced_words(l: &LyricLine, next: Option<Duration>) -> LyricLine {
-    let gap = l
-        .end
-        .or(next)
-        .map_or(6.0, |t| t.saturating_sub(l.start).as_secs_f32());
+    let cap = match (l.end, next) {
+        (Some(e), Some(n)) if !l.background && n > l.start => Some(e.min(n)),
+        (Some(e), _) => Some(e),
+        (None, n) => n,
+    };
+    let gap = cap.map_or(6.0, |t| t.saturating_sub(l.start).as_secs_f32());
     let span = if l.end.is_some() { gap.max(0.3) } else { speaking_secs(&l.text, gap) };
     let letters = |w: &str| w.chars().filter(|c| !c.is_whitespace()).count() as f32;
     let total = letters(&l.text).max(1.0);
@@ -549,15 +620,15 @@ pub(super) fn cached_sub_galley(painter: &egui::Painter, id: egui::Id, text: &st
 
 /// [`fixed_layout`] for a line whose size moves between its resting sizes
 /// `rest` (small, big), `t` (0..1) of the way. It is the big resting
-/// layout scaled down to the size (the small one scaled up within half a
-/// point of it): one layout all the way, so each letter keeps its place in
-/// the line as it grows. Laid out anew at every whole size on the way, each
-/// with its letters on its own whole pixels, the letters shook against
-/// each other a dozen times a move, and each size drew its glyphs into the
-/// font atlas the first time. Its rows and height go evenly between the two
-/// resting layouts', so the line grows without the whole-pixel steps of
-/// each size's own rounded row height (which moved it in its slot by half
-/// a pixel at a time) and meets either resting layout where it ends.
+/// layout scaled down to the size for all `t > 0`: one layout all the way
+/// with no mid-growth base swap, so each letter keeps its place in the line
+/// as it grows. Laid out anew at every whole size on the way, each with its
+/// letters on its own whole pixels, the letters shook against each other a
+/// dozen times a move, and each size drew its glyphs into the font atlas the
+/// first time. Its rows and height go evenly between the two resting
+/// layouts', so the line grows without the whole-pixel steps of each size's
+/// own rounded row height (which moved it in its slot by half a pixel at a
+/// time) and meets either resting layout where it ends.
 #[cfg(test)]
 pub(super) fn moving_layout(painter: &egui::Painter, text: &str, rest: (f32, f32), t: f32) -> Arc<Galley> {
     let (from, to) = (fixed_layout(painter, text, rest.0), fixed_layout(painter, text, rest.1));
@@ -566,9 +637,14 @@ pub(super) fn moving_layout(painter: &egui::Painter, text: &str, rest: (f32, f32
 
 /// Like [`moving_layout`], reusing pre-shaped `from` (small) and `to` (big) galleys.
 pub(super) fn moving_layout_between(from: &Arc<Galley>, to: &Arc<Galley>, rest: (f32, f32), t: f32) -> Arc<Galley> {
+    if t <= 0.0 {
+        return from.clone();
+    }
+    if t >= 1.0 {
+        return to.clone();
+    }
     let size = rest.0 + (rest.1 - rest.0) * t;
-    let (base, at) = if (size - rest.0).abs() <= 0.5 && (size - rest.1).abs() > 0.5 { (from, rest.0) } else { (to, rest.1) };
-    let g = crate::typography::scale_galley(base, size / at.max(f32::EPSILON));
+    let g = crate::typography::scale_galley(to, size / rest.1.max(f32::EPSILON));
     between(g, from, to, t)
 }
 

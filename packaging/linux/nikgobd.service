@@ -1,7 +1,7 @@
 [Unit]
 Description=nikgobd, the music.nikgob player without a window
-After=pulseaudio.service
-Wants=pulseaudio.service
+After=network-online.target sound.target pipewire-pulse.service pulseaudio.service
+Wants=network-online.target
 
 [Service]
 Type=simple

@@ -88,7 +88,8 @@ fn header(
     // Input.
     // One row tall: TextEdit draws its hint at the top of the rect.
     let has_text = !text.is_empty();
-    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font.font_id()));
+    let font_id = font.font_id();
+    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font_id));
     let text_rect = Rect::from_min_max(
         pos2(rect.left() + text_x, rect.center().y - row_h * 0.5),
         pos2(
@@ -97,18 +98,25 @@ fn header(
         ),
     );
     let edit = ui
-        .scope_builder(UiBuilder::new().max_rect(text_rect), |ui| {
-            TextEdit::singleline(text)
-                .id(edit_id)
-                .frame(Frame::NONE)
-                .margin(Margin::ZERO)
-                .font(font.font_id())
-                .text_color(ink)
-                .desired_width(text_rect.width())
-                .vertical_align(Align::Center)
-                .hint_text(RichText::new(placeholder).color(ink_variant))
-                .show(ui)
-        })
+        .scope_builder(
+            UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().interact_size.y = row_h;
+                TextEdit::singleline(text)
+                    .id(edit_id)
+                    .frame(Frame::NONE)
+                    .margin(Margin::ZERO)
+                    .font(font_id)
+                    .text_color(ink)
+                    .desired_width(text_rect.width())
+                    .min_size(vec2(text_rect.width(), row_h))
+                    .vertical_align(Align::Center)
+                    .hint_text(RichText::new(placeholder).color(ink_variant))
+                    .show(ui)
+            },
+        )
         .inner
         .response
         .response;

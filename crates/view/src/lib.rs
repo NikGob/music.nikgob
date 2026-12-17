@@ -119,6 +119,54 @@ pub fn file_uri(path: &std::path::Path) -> String {
     }
 }
 
+/// Whether `path` sits under a Cargo `target/debug` (or
+/// `target/<triple>/debug`) build output directory.
+pub fn is_debug_exe_path(path: &std::path::Path) -> bool {
+    let raw = path.to_string_lossy();
+    let comps: Vec<String> = raw
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    comps.windows(2).any(|w| w[0] == "target" && w[1] == "debug")
+        || comps.windows(3).any(|w| w[0] == "target" && w[2] == "debug")
+}
+
+/// For a Cargo debug executable (`.../target/debug/nikgob.exe` or
+/// `.../target/<triple>/debug/nikgob.exe`), returns the sibling release
+/// executable if it exists on disk.
+pub fn sibling_release_exe(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    let file_name = exe.file_name()?;
+    let comps: Vec<std::path::Component<'_>> = exe.components().collect();
+    let norm = |c: std::path::Component<'_>| match c {
+        std::path::Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+        _ => None,
+    };
+    let mut candidates = Vec::new();
+    for i in 0..comps.len() {
+        if norm(comps[i]).as_deref() != Some("target") {
+            continue;
+        }
+        if i + 2 == comps.len() - 1 && norm(comps[i + 1]).as_deref() == Some("debug") {
+            let mut base = std::path::PathBuf::new();
+            for c in &comps[..=i] {
+                base.push(c.as_os_str());
+            }
+            candidates.push(base.join("release").join(file_name));
+        } else if i + 3 == comps.len() - 1 && norm(comps[i + 2]).as_deref() == Some("debug") {
+            let mut base = std::path::PathBuf::new();
+            for c in &comps[..=i] {
+                base.push(c.as_os_str());
+            }
+            let mut with_triple = base.clone();
+            with_triple.push(comps[i + 1].as_os_str());
+            candidates.push(with_triple.join("release").join(file_name));
+            candidates.push(base.join("release").join(file_name));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file() && !is_debug_exe_path(p))
+}
+
 /// Live audio levels for ambient effects, read by the UI only while visible.
 pub trait Levels {
     /// Bass energy 20–150 Hz, smoothed, 0..1.
@@ -174,6 +222,38 @@ mod toast_tests {
         let en = Prefs { language: LangPref::En, ..Prefs::default() };
         assert_eq!(ru.resolved_locale(), Locale::Ru);
         assert_eq!(en.resolved_locale(), Locale::En);
+    }
+
+    #[test]
+    fn debug_exe_path_and_sibling_release_detection() {
+        use std::path::Path;
+        assert!(super::is_debug_exe_path(Path::new(r"C:\repo\target\debug\nikgob.exe")));
+        assert!(super::is_debug_exe_path(Path::new(r"C:\repo\Target\Debug\nikgob.exe")));
+        assert!(super::is_debug_exe_path(Path::new(r"C:\repo\target\x86_64-pc-windows-msvc\debug\nikgob.exe")));
+        assert!(super::is_debug_exe_path(Path::new("/home/dev/repo/target/debug/nikgob")));
+        assert!(!super::is_debug_exe_path(Path::new(r"C:\repo\target\release\nikgob.exe")));
+        assert!(!super::is_debug_exe_path(Path::new(r"C:\Program Files\nikgob\nikgob.exe")));
+        assert!(!super::is_debug_exe_path(Path::new("/usr/local/bin/nikgob")));
+
+        let root = std::env::temp_dir().join(format!("nikgob-view-sibling-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let debug_dir = root.join("target").join("debug");
+        let release_dir = root.join("target").join("release");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        let debug_exe = debug_dir.join("nikgob.exe");
+        std::fs::write(&debug_exe, b"").unwrap();
+        assert_eq!(super::sibling_release_exe(&debug_exe), None);
+
+        std::fs::create_dir_all(&release_dir).unwrap();
+        let release_exe = release_dir.join("nikgob.exe");
+        std::fs::write(&release_exe, b"").unwrap();
+        assert_eq!(super::sibling_release_exe(&debug_exe).as_deref(), Some(release_exe.as_path()));
+
+        // Test binaries in target/debug/deps should not resolve to target/release/<test>.
+        let deps_exe = debug_dir.join("deps").join("nikgob.exe");
+        assert_eq!(super::sibling_release_exe(&deps_exe), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

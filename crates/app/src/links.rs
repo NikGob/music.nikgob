@@ -7,6 +7,7 @@
 //! `HKCU\Software\music.nikgob\PrevSpotifyCommand` and restored cleanly if the
 //! user disables the toggle.
 
+#[cfg(windows)]
 use std::path::Path;
 
 /// Prefix sent across `fastframe_instance::Slot` when a second launch forwards a URL.

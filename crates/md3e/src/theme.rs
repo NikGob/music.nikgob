@@ -155,9 +155,9 @@ impl Theme {
         v.window_fill = s.surface_container_high;
         v.window_stroke = Stroke::NONE;
         v.window_corner_radius = CornerRadius::same(shape::EXTRA_LARGE as u8);
-        v.window_shadow = Elevation::Level3.shadow();
+        v.window_shadow = Elevation::Level3.shadow_for(self.dark);
         v.menu_corner_radius = CornerRadius::same(shape::EXTRA_SMALL as u8);
-        v.popup_shadow = Elevation::Level2.shadow();
+        v.popup_shadow = Elevation::Level2.shadow_for(self.dark);
         v.disabled_alpha = state::DISABLED_CONTENT;
 
         v.selection = Selection {

@@ -31,8 +31,20 @@ fn main() {
     let mut token: Option<Vec<String>> = None;
     let mut pair: Option<Vec<String>> = None;
     let mut pair_code = false;
+    let mut spotify_cmd: Option<(String, Vec<String>)> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if let Some((_, words)) = spotify_cmd.as_mut() {
+            if a == "--config" {
+                match args.next() {
+                    Some(p) => asked = Some(PathBuf::from(p)),
+                    None => usage("--config needs a file"),
+                }
+            } else {
+                words.push(a);
+            }
+            continue;
+        }
         if let Some(words) = pair.as_mut() {
             if a == "--config" {
                 match args.next() {
@@ -59,6 +71,9 @@ fn main() {
             "token" => token = Some(Vec::new()),
             "pair" => pair = Some(Vec::new()),
             "pair-code" => pair_code = true,
+            "spotify-login" | "spotify-status" | "spotify-logout" | "spotify-import" => {
+                spotify_cmd = Some((a, Vec::new()));
+            }
             "--config" => match args.next() {
                 Some(p) => asked = Some(PathBuf::from(p)),
                 None => usage("--config needs a file"),
@@ -99,6 +114,10 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        return;
+    }
+    if let Some((cmd, words)) = spotify_cmd {
+        run_spotify_cmd(&cfg, &cmd, &words);
         return;
     }
     init_log(&cfg.log_filters());
@@ -263,8 +282,231 @@ fn pair_with(cfg: &config::Config, words: &[String]) {
 }
 
 fn usage(problem: &str) -> ! {
-    eprintln!("nikgobd: {problem}\nusage: nikgobd [--config <file>] [--console] | token <name> [control|full|read] [owner|assistant|agent|guest] [--config <file>] | pair <ticket> [--config <file>] | pair-code [--config <file>] | --print-config | --version");
+    eprintln!("nikgobd: {problem}\nusage: nikgobd [--config <file>] [--console] | token <name> [control|full|read] [owner|assistant|agent|guest] [--config <file>] | pair <ticket> [--config <file>] | pair-code [--config <file>] | spotify-login [--client-id <id>] [--playback] [--config <file>] | spotify-status [--verify] [--audio] [--config <file>] | spotify-import [--config <file>] | spotify-logout [--config <file>] | --print-config | --version");
     std::process::exit(2);
+}
+
+fn run_spotify_cmd(cfg: &config::Config, cmd: &str, words: &[String]) {
+    use nikgob_core::settings::Settings;
+    use nikgob_core::streaming::{Account, LoginInput, StreamService};
+
+    init_log(&cfg.log_filters());
+    let paths = config::Paths::of(cfg);
+    if let Err(e) = std::fs::create_dir_all(&paths.data) {
+        eprintln!("nikgobd: {}: {e}", paths.data.display());
+        std::process::exit(1);
+    }
+    let mut settings = Settings::load(&paths.settings).unwrap_or_default();
+    let configured_id = cfg
+        .spotify_client_id
+        .clone()
+        .or_else(|| settings.streaming.spotify_client_id.clone());
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("nikgobd-spotify")
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("nikgobd: tokio: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    rt.block_on(async {
+        let spotify = host::build_spotify(&paths.data, configured_id.clone());
+        spotify.wait_ready().await;
+        match cmd {
+            "spotify-login" => {
+                let mut client_id: Option<String> = None;
+                let mut playback = false;
+                let mut i = 0;
+                while i < words.len() {
+                    match words[i].as_str() {
+                        "--playback" => playback = true,
+                        "--client-id" => {
+                            i += 1;
+                            match words.get(i) {
+                                Some(v) => client_id = Some(v.trim().to_owned()),
+                                None => usage("--client-id needs a 32-character Spotify Client ID"),
+                            }
+                        }
+                        other => usage(&format!("unknown spotify-login option {other}")),
+                    }
+                    i += 1;
+                }
+                let input = if playback {
+                    LoginInput::Playback
+                } else if let Some(id) = client_id.or(configured_id) {
+                    LoginInput::PersonalApp { client_id: id }
+                } else {
+                    eprintln!("nikgobd: pass --client-id <32-char-id> or set NIKGOBD_SPOTIFY_CLIENT_ID");
+                    std::process::exit(2);
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    if std::io::stdin().read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                        let _ = tx.send(line);
+                    }
+                });
+                let port = if playback {
+                    nikgob_spotify::PLAYBACK_REDIRECT_PORT
+                } else {
+                    nikgob_spotify::WEB_REDIRECT_PORT
+                };
+                let result = spotify
+                    .login_headless(
+                        input.clone(),
+                        |url| {
+                            println!("Open this URL in a browser to authorize Spotify:\n\n  {url}\n");
+                            println!("Option A (SSH port forward): ssh -L {port}:127.0.0.1:{port} <host>");
+                            println!("Option B (no tunnel): after approving, paste the full http://127.0.0.1:{port}/login?code=... URL here and press Enter:");
+                            let _ = std::io::stdout().flush();
+                        },
+                        Some(rx),
+                    )
+                    .await;
+                match result {
+                    Ok(()) => {
+                        if let LoginInput::PersonalApp { client_id } = input {
+                            settings.streaming.spotify_client_id = Some(client_id);
+                            let _ = settings.save(&paths.settings);
+                        }
+                        println!("Spotify sign-in succeeded: {:?}", spotify.account());
+                        if !playback {
+                            println!("Next step for native audio: run `nikgobd spotify-login --playback`");
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("nikgobd: spotify-login failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "spotify-status" => {
+                let verify = words.iter().any(|w| w == "--verify");
+                let audio = words.iter().any(|w| w == "--audio");
+                for w in words {
+                    if w != "--verify" && w != "--audio" {
+                        usage(&format!("unknown spotify-status option {w}"));
+                    }
+                }
+                let acc = spotify.account();
+                match &acc {
+                    Account::LoggedIn { name, premium, audio: has_audio } => {
+                        println!(
+                            "account: logged in as \"{name}\" (premium={premium:?}, audio={has_audio}, client_id_set={})",
+                            spotify.personal_client_id().is_some()
+                        );
+                    }
+                    other => {
+                        println!(
+                            "account: {other:?} (client_id_set={}, playback_grant={})",
+                            spotify.personal_client_id().is_some(),
+                            spotify.has_playback_grant(),
+                        );
+                    }
+                }
+                if verify || audio {
+                    if !acc.is_logged_in() && spotify.has_playback_grant() {
+                        let pb = spotify.verify_playback_live().await;
+                        println!("  playback_user:     {:?}", pb.username);
+                        println!("  country:           {:?}", pb.country);
+                        println!("  premium:           {:?}", pb.premium);
+                        println!("  track_meta:        {:?}", pb.track_meta);
+                        println!("  artist_albums:     {:?}", pb.artist_albums);
+                        println!("  artist_top:        {:?}", pb.artist_top_tracks);
+                        println!("  audio_key_refused: {}", pb.audio_key_refused);
+                        println!("  audio_silent:      {:?}", pb.audio);
+                        if !pb.ok() {
+                            std::process::exit(1);
+                        }
+                    } else {
+                        let check = spotify.verify_live(audio).await;
+                        println!("  search:           {:?}", check.search_tracks);
+                        println!("  liked_total:      {:?}", check.liked_total);
+                        println!("  playlists:        {:?}", check.playlists);
+                        println!("  saved_albums:     {:?}", check.saved_albums);
+                        println!("  followed_artists: {:?}", check.followed_artists);
+                        if let Some(a) = &check.audio {
+                            println!("  audio_silent:     {a:?}");
+                        }
+                        if !check.ok() {
+                            std::process::exit(1);
+                        }
+                    }
+                }
+            }
+            "spotify-import" => {
+                if !words.is_empty() {
+                    usage("spotify-import takes no extra arguments");
+                }
+                let _lock = match lock::DataLock::acquire(&paths.lock) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("nikgobd: {e} (stop nikgobd before running spotify-import)");
+                        std::process::exit(1);
+                    }
+                };
+                if !spotify.account().is_logged_in() {
+                    eprintln!("nikgobd: not logged in to Spotify (run `nikgobd spotify-login` first)");
+                    std::process::exit(1);
+                }
+                let lib = match nikgob_library::Library::open(&paths.db) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        eprintln!("nikgobd: cannot open {}: {e}", paths.db.display());
+                        std::process::exit(1);
+                    }
+                };
+                let liked = spotify.liked().await.unwrap_or_else(|e| {
+                    eprintln!("nikgobd: liked tracks failed: {e}");
+                    Vec::new()
+                });
+                let mut playlists = Vec::new();
+                if let Ok(list) = spotify.my_playlists().await {
+                    for p in list {
+                        if let Ok(full) = spotify.playlist(&p.id.id).await {
+                            playlists.push(full);
+                        }
+                    }
+                }
+                let albums = spotify.saved_albums().await.unwrap_or_default();
+                let artists = spotify.followed_artists().await.unwrap_or_default();
+                match nikgob_import::import_spotify_account(&lib, &liked, &playlists, &albums, &artists) {
+                    Ok(r) => {
+                        println!(
+                            "Spotify import complete: {} tracks ({} new likes), {} albums ({} new), {} followed artists ({} new), {} playlists ({} new)",
+                            r.tracks,
+                            r.new_tracks_liked,
+                            r.albums,
+                            r.new_albums_liked,
+                            r.artists,
+                            r.new_artists_followed,
+                            r.playlists,
+                            r.new_playlists,
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("nikgobd: import failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "spotify-logout" => {
+                if !words.is_empty() {
+                    usage("spotify-logout takes no extra arguments");
+                }
+                spotify.logout();
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                println!("Spotify signed out.");
+            }
+            _ => unreachable!(),
+        }
+    });
 }
 
 /// Logs to stderr at the config's level; under systemd, whose journal

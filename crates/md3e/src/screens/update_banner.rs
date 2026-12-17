@@ -49,22 +49,26 @@ pub(crate) fn show(ctx: &Context, content: Rect, state: &ViewState, out: &mut Ve
 
             frame.show(ui, |ui| match &state.update.status {
                 UpdateStatus::Available(offer) => {
-                    ui.horizontal(|ui| {
-                        ui.add(Icon::Download.widget(false, s.primary, 18.0));
-                        ui.label(
-                            TypeRole::TitleSmall
-                                .emphasized()
-                                .rich(format!("{} · v{}", u.title, offer.version), s.on_surface),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(IconButton::new(Icon::Close).id_salt("upd-close").size(Size::Xs))
-                                .clicked()
-                            {
-                                out.push(Command::DismissUpdate { skip_version: false });
-                            }
-                        });
-                    });
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), Size::Xs.height()),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(Icon::Download.widget(false, s.primary, 18.0));
+                            ui.label(
+                                TypeRole::TitleSmall
+                                    .emphasized()
+                                    .rich(format!("{} · v{}", u.title, offer.version), s.on_surface),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(IconButton::new(Icon::Close).id_salt("upd-close").size(Size::Xs))
+                                    .clicked()
+                                {
+                                    out.push(Command::DismissUpdate { skip_version: false });
+                                }
+                            });
+                        },
+                    );
 
                     if !offer.notes.is_empty() && show_notes {
                         ui.add_space(6.0);

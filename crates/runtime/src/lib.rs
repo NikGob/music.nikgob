@@ -397,7 +397,11 @@ struct Worker {
     /// The heavy background passes run ([`RuntimeOptions::background_compute`]).
     compute: bool,
     /// The user data is exported next to the library ([`RuntimeOptions::userdata_export`]).
+    /// Export user data to `.musiclib/userdata` (off on headless devices).
     userdata_export: bool,
+    /// Deferred cold `--autostart` mode: heavy startup builds, disk scans, and
+    /// background compute wait until the window opens or playback/commands wake it.
+    autostart_deferred: bool,
     /// The sound lowered for a while ([`duck`]).
     duck: duck::DuckState,
     /// The local API's settings and the tokens' uses ([`api`]).
@@ -699,6 +703,7 @@ impl Worker {
             db_copies: Default::default(),
             compute: true,
             userdata_export: true,
+            autostart_deferred: false,
             duck: Default::default(),
             api: Default::default(),
             mesh: Default::default(),
@@ -727,7 +732,7 @@ impl Worker {
     }
 
     fn background_ready(&self) -> bool {
-        !self.effective_offline() && self.status != Status::Buffering
+        !self.autostart_deferred && !self.effective_offline() && self.status != Status::Buffering
     }
 
     fn background_recs(&self) -> bool {
@@ -765,11 +770,10 @@ impl Worker {
         let fast = tick(Duration::from_secs(1));
         let homes = self.home_build.done.clone();
         let later = self.later_rx.clone();
-        // The last run's home page at once; this run's is built while the
-        // rest below starts (the command the start sent builds it again
-        // once the loop runs).
+        // The last run's home page at once from `home.json`; fresh home/library
+        // loads arrive via `Command::LoadLibrary` + `Command::LoadHome` on
+        // interactive startup, or wait until wake on cold `--autostart`.
         self.show_kept_home();
-        self.load_home();
         // Once each, after a backup: doubles of a song, an artist or an
         // album become one, and every album has a line per place it counts.
         self.lib.repair_catalog();
@@ -780,13 +784,17 @@ impl Worker {
             Ok(n) => log::info!("library: repair of imported non-music entries: {n}"),
             Err(e) => log::warn!("library: repair of imported non-music entries: {e}"),
         }
-        self.export_if_stale();
+        if !self.autostart_deferred {
+            self.export_if_stale();
+        }
         self.load_torrent_history();
         self.publish_downloads();
         self.resume_torrents();
         self.soulseek_apply();
         self.update_enrichment();
-        self.start_enrich();
+        if !self.autostart_deferred {
+            self.start_enrich();
+        }
         self.restore_session();
         self.offer_editions();
         self.wish_restart();
@@ -797,16 +805,10 @@ impl Worker {
         self.cloud_backup_load();
         self.init_updater_state();
         self.start_streams();
-        if self.compute {
-            self.start_analysis();
-            self.start_quality();
-            self.start_same_audio();
-            self.start_align();
+        if self.autostart_deferred {
+            log::info!("autostart: deferring home/library builds, background compute, and enrichment until wake");
         } else {
-            log::info!("background compute is off: no sound analysis, lyrics alignment or file checks here");
-            // The vectors the other devices made, as the sync brought them.
-            let prefs = self.state.read().prefs.clone();
-            self.analysis.load_synced(self.lib.clone(), prefs);
+            self.start_background_compute();
         }
         self.dislikes_load(false);
         self.discord_sync_prefs();
@@ -962,6 +964,47 @@ impl Worker {
         self.align.shutdown();
         self.discord.shutdown();
         self.event_writer.shutdown();
+    }
+
+    fn start_background_compute(&mut self) {
+        if self.compute {
+            self.start_analysis();
+            self.start_quality();
+            self.start_same_audio();
+            self.start_align();
+        } else {
+            log::info!("background compute is off: no sound analysis, lyrics alignment or file checks here");
+            // The vectors the other devices made, as the sync brought them.
+            let prefs = self.state.read().prefs.clone();
+            self.analysis.load_synced(self.lib.clone(), prefs);
+        }
+    }
+
+    /// Wakes heavy startup work deferred during unattended `--autostart`.
+    pub(crate) fn wake_from_autostart(&mut self) {
+        self.wake_from_autostart_with(true, true);
+    }
+
+    pub(crate) fn wake_from_autostart_with(&mut self, load_library: bool, load_home: bool) {
+        if !self.autostart_deferred {
+            return;
+        }
+        self.autostart_deferred = false;
+        log::info!("autostart: waking deferred startup tasks");
+        if load_library {
+            self.load_library();
+        }
+        if load_home {
+            self.load_home();
+        }
+        self.export_if_stale();
+        self.update_enrichment();
+        self.start_enrich();
+        if !self.effective_offline() {
+            self.likes_tick();
+        }
+        self.start_background_compute();
+        self.storage_changed();
     }
 
     /// Applies `f` under the state's write lock. The UI waits for this lock

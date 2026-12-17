@@ -670,7 +670,10 @@ fn forget_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec
         .supporting(forget_text(d.originals))
         .max_width(420.0)
         .action(nikgob_core::i18n::common().cancel)
-        .action_with(DialogAction::new(nikgob_core::i18n::mesh().forget_anyway))
+        .action_with(
+            DialogAction::new(nikgob_core::i18n::mesh().forget_anyway)
+                .cooldown(crate::components::dialog::DESTRUCTIVE_COOLDOWN_S),
+        )
         .show_with(&ctx, &mut open, |_| {});
     let answer = if r.action == Some(1) {
         Some(true)

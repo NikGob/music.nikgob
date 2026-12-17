@@ -46,12 +46,13 @@ pub const REDIRECT_PATH: &str = "/login";
 /// Playback: what librespot needs to stream.
 pub const PLAYBACK_SCOPES: &[&str] = &["streaming"];
 
-/// Web API: library, playlists, history, and `user-read-private` for the plan.
+/// Web API: library, playlists, followed artists, history, and `user-read-private` for the plan.
 pub const WEB_SCOPES: &[&str] = &[
     "playlist-modify-private",
     "playlist-modify-public",
     "playlist-read-collaborative",
     "playlist-read-private",
+    "user-follow-read",
     "user-library-modify",
     "user-library-read",
     "user-read-private",
@@ -275,6 +276,7 @@ pub async fn wait_for_code(
                     common_in(Locale::En).done,
                     ru.signed_in,
                     en.signed_in,
+                    true,
                 ),
             ),
             Err(e) => (
@@ -284,6 +286,7 @@ pub async fn wait_for_code(
                     en.sign_in_failed,
                     &e.text_in(Locale::Ru),
                     &e.text_in(Locale::En),
+                    false,
                 ),
             ),
         };
@@ -331,7 +334,22 @@ pub(crate) fn parse_request_line(line: &str, expected_state: &str) -> Result<Str
             detail: Rejection::BrowserDenied,
         });
     }
-    code.ok_or(AuthError::Callback("no authorization code"))
+    code.filter(|c| !c.is_empty())
+        .ok_or(AuthError::Callback("no authorization code"))
+}
+
+/// Parses a full redirect URL (`http://127.0.0.1:8989/login?code=...&state=...`)
+/// pasted into a headless CLI login (e.g. `nikgobd` over SSH without port
+/// forwarding). Never echoes the URL into errors.
+pub fn parse_redirect_url(raw: &str, expected_state: &str) -> Result<String, AuthError> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| AuthError::Callback("invalid redirect URL"))?;
+    if parsed.path() != REDIRECT_PATH {
+        return Err(AuthError::Callback("unexpected path"));
+    }
+    let query = parsed.query().unwrap_or("");
+    let synthetic = format!("GET {REDIRECT_PATH}?{query} HTTP/1.1");
+    parse_request_line(&synthetic, expected_state)
 }
 
 #[derive(Clone, Deserialize)]
@@ -400,7 +418,7 @@ async fn token_request(
         let delay = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()?.parse::<u32>().ok())
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u32>().ok())
             .map(|seconds| Duration::from_secs(u64::from(seconds)));
         return Err(AuthError::RateLimited(delay));
     }
@@ -452,9 +470,13 @@ impl StoredToken {
         response: TokenResponse,
         previous_refresh: Option<&str>,
     ) -> Option<Self> {
+        if response.access_token.is_empty() {
+            return None;
+        }
         let refresh_token = response
             .refresh_token
-            .or_else(|| previous_refresh.map(str::to_string))?;
+            .filter(|r| !r.is_empty())
+            .or_else(|| previous_refresh.filter(|r| !r.is_empty()).map(str::to_string))?;
         Some(Self {
             client_id: client_id.into(),
             access_token: response.access_token,
@@ -480,12 +502,27 @@ pub(crate) fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn page(heading_ru: &str, heading_en: &str, body_ru: &str, body_en: &str) -> String {
+fn page(heading_ru: &str, heading_en: &str, body_ru: &str, body_en: &str, ok: bool) -> String {
+    #[cfg(target_os = "android")]
+    let (meta_refresh, action, script) = if ok {
+        (
+            "<meta http-equiv=\"refresh\" content=\"0;url=nikgob://auth/done\">",
+            "<p style=\"margin-top:1.5rem\"><a href=\"nikgob://auth/done\" style=\"display:inline-block;padding:.75rem 1.5rem;border-radius:999px;background:#1db954;color:#000;font-weight:600;text-decoration:none\">Открыть music.nikgob / Return to app</a></p>",
+            "<script>window.location.href='nikgob://auth/done';</script>",
+        )
+    } else {
+        ("", "", "")
+    };
+    #[cfg(not(target_os = "android"))]
+    let (meta_refresh, action, script) = {
+        let _ = ok;
+        ("", "", "<script>setTimeout(function(){window.close()},1500)</script>")
+    };
     format!(
-        "<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\"><title>{heading_ru} / {heading_en}</title>\
+        "<!doctype html><html lang=\"ru\"><meta charset=\"utf-8\">{meta_refresh}<title>{heading_ru} / {heading_en}</title>\
 <style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#111;color:#eee;font-family:system-ui,sans-serif}}\
 main{{max-width:28rem;padding:2rem;text-align:center}}</style>\
-<main><h1>{heading_ru}<br><span lang=\"en\">{heading_en}</span></h1><p>{body_ru}<br><span lang=\"en\">{body_en}</span></p></main><script>setTimeout(function(){{window.close()}},1500)</script></html>"
+<main><h1>{heading_ru}<br><span lang=\"en\">{heading_en}</span></h1><p>{body_ru}<br><span lang=\"en\">{body_en}</span></p>{action}</main>{script}</html>"
     )
 }
 
@@ -691,5 +728,22 @@ mod tests {
         let waiting = tokio::spawn(async move { wait_for_code(listener, "st", rx).await });
         tx.send(true).unwrap();
         assert!(matches!(waiting.await.unwrap(), Err(AuthError::Cancelled)));
+    }
+
+    #[test]
+    fn pasted_redirect_urls_are_parsed_without_leaking_secrets() {
+        let ok = parse_redirect_url(
+            "  http://127.0.0.1:8989/login?code=abc123&state=s1  ",
+            "s1",
+        );
+        assert_eq!(ok.unwrap(), "abc123");
+        let bad = parse_redirect_url("http://127.0.0.1:8989/login?code=secret&state=wrong", "s1")
+            .unwrap_err();
+        assert!(!bad.to_string().contains("secret"));
+        let denied = parse_redirect_url("http://127.0.0.1:8989/login?error=access_denied&state=s1", "s1");
+        assert!(matches!(
+            denied,
+            Err(AuthError::Rejected { status: 400, detail: Rejection::BrowserDenied })
+        ));
     }
 }

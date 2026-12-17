@@ -30,9 +30,9 @@ rand = "0.9"
 # encrypted file downloads and quota-free metadata reads. Its build script
 # needs vergen 9.0 (Cargo.lock pins 9.0.6: vergen 9.1 brings a vergen-lib that
 # vergen-gitcl 1.0 does not implement).
-librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
-librespot-audio = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
-librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-native-roots"] }
+librespot-core = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-audio = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-protocol = "0.8"
 protobuf = "3"
 # librespot's hyper-rustls enables ring next to reqwest's aws-lc-rs, so a
@@ -44,9 +44,6 @@ keyring-core = "1"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 nikgob-soloist = { path = "../soloist", optional = true }
-
-[target.'cfg(target_os = "android")'.dependencies]
-rustls-native-certs = "0.8.4"
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1.1", default-features = false }

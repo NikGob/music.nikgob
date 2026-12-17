@@ -40,8 +40,9 @@ pub(crate) type NotAdded = (String, Option<std::path::PathBuf>, Option<WishlistI
 pub(crate) const TORRENT_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Poll interval when no torrents are actively downloading and Downloads UI is hidden.
 const IDLE_POLL_INTERVAL: Duration = Duration::from_secs(5);
-/// Shut down the embedded torrent session after this long with zero torrents or pending work.
-const IDLE_SHUTDOWN: Duration = Duration::from_secs(5 * 60);
+/// Shut down the embedded torrent session promptly once zero torrents or pending work remain
+/// so DHT/UDP sockets do not stay open while idle.
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(30);
 
 /// Tracks per-torrent byte progress to detect stalled wishlist torrents
 /// (e.g. stuck in `Initializing` or 0 peers with zero byte progress).
@@ -314,17 +315,66 @@ impl Worker {
     }
 
     pub(crate) fn resume_online_torrents(&mut self) {
-        if self.effective_offline() || self.state.read().prefs.low_bandwidth {
+        if self.effective_offline() {
             return;
         }
-        let unfinished = self
+        let (low_bandwidth, no_seed) = {
+            let s = self.state.read();
+            (s.prefs.low_bandwidth, s.prefs.no_seed)
+        };
+        if low_bandwidth {
+            return;
+        }
+        let should_resume = self
             .lib
             .list_downloads()
             .unwrap_or_default()
             .iter()
-            .any(|d| d.status != DownloadStatus::Done && d.status != DownloadStatus::Failed);
-        if unfinished {
+            .any(|d| match d.status {
+                DownloadStatus::Queued | DownloadStatus::Downloading => true,
+                DownloadStatus::Seeding => !no_seed,
+                DownloadStatus::Done | DownloadStatus::Paused | DownloadStatus::Failed => false,
+            });
+        if should_resume {
             self.start_torrents();
+        }
+    }
+
+    /// Shuts down the embedded torrent session immediately when entering
+    /// Data Saver or offline mode if no active incomplete downloads are in
+    /// progress, stopping background DHT/seeding UDP activity right away.
+    pub(crate) fn quiet_torrents_if_not_downloading(&mut self) {
+        if self.torrents.shutting_down
+            || !self.torrents.pending.is_empty()
+            || !self.torrents.pending_adds.is_empty()
+            || !self.torrents.cleanup.is_empty()
+            || self.torrents.cleaning
+            || !self.torrents.cleanup_retry.is_empty()
+        {
+            return;
+        }
+        let Some(client) = self.torrents.client.as_ref() else {
+            return;
+        };
+        let has_incomplete = client.list().iter().any(|t| !complete(t));
+        if has_incomplete {
+            return;
+        }
+        if let (Some(client), Some(svc)) = (self.torrents.client.take(), self.import.as_ref()) {
+            log::info!("torrents: shutting down idle/seeding client for quiet network mode");
+            self.torrents.shutting_down = true;
+            self.torrents.idle_since = None;
+            self.torrents.last_poll = None;
+            self.torrents.last_had_active = false;
+            self.torrents.last_view = None;
+            self.torrents.last_shape = None;
+            let later = self.later_tx.clone();
+            svc.spawn(async move {
+                client.shutdown().await;
+                let _ = later.send(crate::Later::new("torrent quiet shutdown", |w| {
+                    w.torrent_idle_shutdown_done();
+                }));
+            });
         }
     }
 
@@ -343,19 +393,14 @@ impl Worker {
             return;
         };
         self.torrents.starting = true;
-        let offline = self.torrents.offline;
+        let offline = self.torrents.offline || self.effective_offline();
+        let (low_bandwidth, no_seed) = {
+            let s = self.state.read();
+            (s.prefs.low_bandwidth, s.prefs.no_seed)
+        };
         let tx = svc.internal();
         svc.spawn(async move {
-            let net = if offline {
-                nikgob_torrent::NetOptions {
-                    dht: false,
-                    listen: false,
-                    upnp: false,
-                    local_discovery: false,
-                }
-            } else {
-                nikgob_torrent::NetOptions::default()
-            };
+            let net = nikgob_torrent::NetOptions::for_session(offline, low_bandwidth, no_seed);
             let r = TorrentClient::start_with(cfg, net).await.map_err(|e| e.to_string());
             let _ = tx.send(Internal::TorrentStarted(r));
         });

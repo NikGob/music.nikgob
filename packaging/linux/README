@@ -1,54 +1,86 @@
-nikgobd: the music.nikgob player without a window (Raspberry Pi, server)
+nikgobd: the music.nikgob headless player & server (Linux x86_64 / aarch64)
 
 Files
-  nikgobd           the binary
-  nikgobd.toml      example config (also: nikgobd --print-config)
-  nikgobd.service   systemd user unit
+  nikgobd                  the standalone binary (no GUI dependencies)
+  nikgobd.toml             example config (also: nikgobd --print-config)
+  nikgobd.service          systemd user unit (for PipeWire / PulseAudio speakers)
+  nikgobd-system.service   systemd system unit (for headless servers / homelabs)
+  Dockerfile               lightweight Debian-slim container definition
+  docker-compose.yml       sample Compose stack for homelabs / NAS
 
-Install (as the user who owns the sound, not root)
-  install -Dm755 nikgobd ~/.local/bin/nikgobd
-  install -Dm644 nikgobd.toml ~/.config/nikgob/nikgobd.toml
-  install -Dm644 nikgobd.service ~/.config/systemd/user/nikgobd.service
-  # edit ~/.config/nikgob/nikgobd.toml: library_dir (this machine's own
-  # copy of the music, never a folder the desktop app uses), output_device
-  sudo loginctl enable-linger "$USER"
-  systemctl --user daemon-reload
-  systemctl --user enable --now nikgobd
+Option A — User service (Raspberry Pi or Linux box with speakers)
+  Run as the user who owns the audio session, not root:
+    install -Dm755 nikgobd ~/.local/bin/nikgobd
+    install -Dm644 nikgobd.toml ~/.config/nikgob/nikgobd.toml
+    install -Dm644 nikgobd.service ~/.config/systemd/user/nikgobd.service
+    # edit ~/.config/nikgob/nikgobd.toml: library_dir, output_device, name
+    sudo loginctl enable-linger "$USER"
+    systemctl --user daemon-reload
+    systemctl --user enable --now nikgobd
 
-Linger keeps the user's services, PulseAudio among them, running without
-a login session. Without it the player and PulseAudio stop when the last
-session ends.
+  Linger keeps the user's services (and PipeWire/PulseAudio) running without
+  an active login session.
 
-Output
+Option B — System service (headless Linux x86_64/aarch64 server, Proxmox, NAS)
+  sudo useradd -r -m -d /var/lib/nikgobd -s /usr/sbin/nologin -G audio nikgobd
+  sudo install -Dm755 nikgobd /usr/local/bin/nikgobd
+  sudo install -Dm644 nikgobd.toml /etc/nikgobd/nikgobd.toml
+  sudo install -Dm644 nikgobd-system.service /etc/systemd/system/nikgobd.service
+  # edit /etc/nikgobd/nikgobd.toml (e.g. api_address, library_dir, name)
+  # if library_dir is outside /var/lib/nikgobd, add it to ReadWritePaths= in
+  # /etc/systemd/system/nikgobd.service
+  sudo systemctl daemon-reload
+  sudo systemctl enable --now nikgobd
+
+Option C — Docker / Compose
+  docker compose up -d --build
+  To run one-off pairing commands inside the container:
+    docker exec -it nikgobd nikgobd pair <ticket>
+    docker exec -it nikgobd nikgobd pair-code
+
+Audio output
   pactl list short sinks
-The second column is the sink name to put in output_device. A sink that is
-not there plays on the default output until it comes back.
+  Put the second column into output_device. If a configured sink is unplugged,
+  playback falls back to the default output until it returns. On a pure
+  headless server without speakers, leave output_device unset.
 
-Pairing with the PC (once)
+Pairing with your PC / phone (once)
   On the PC: Настройки → Межсеть → «Добавить устройство», then here:
     nikgobd pair <ticket>
-  or, with the player running here, «Подключить» on the PC next to this
-  device and type the code that
+  or, while nikgobd is running, click «Подключить» on the PC next to this
+  device and enter the code printed by:
     nikgobd pair-code
-  prints (it is in the log too). The devices find each other over mDNS on
-  the home network (UDP 5353) and talk over UDP 47220 (another port when
-  it is taken); mesh = false in the config turns this off.
+  (also shown in the log). Devices discover each other via mDNS (UDP 5353)
+  and communicate over UDP 47220 (or another free port). Set mesh = false
+  in nikgobd.toml to disable mesh networking.
+
+Spotify CLI (optional)
+  nikgobd spotify-login [--client-id <ID>]
+  nikgobd spotify-status
+  nikgobd spotify-import
+  nikgobd spotify-logout
 
 Logs and state
-  journalctl --user -u nikgobd -f
-  systemctl --user status nikgobd
-  ~/.local/share/nikgobd/crash.log      panics
-  ~/.local/share/nikgobd/               library database, prefs, session
+  User service:   journalctl --user -u nikgobd -f
+                  systemctl --user status nikgobd
+                  ~/.local/share/nikgobd/     (DB, prefs, session, crash.log)
+  System service: journalctl -u nikgobd -f
+                  systemctl status nikgobd
+                  /var/lib/nikgobd/
 
-Trying it by hand (stop the service first: one nikgobd per data dir)
+Interactive console (stop the service first: one nikgobd per data dir)
   nikgobd --console
-then type help; e.g. "liked", "duck 0.18 120 8000", "unduck", "status",
-"device alsa_output.usb-3142_fifine_Headset-00.analog-stereo".
+  Type "help" for commands (liked, duck, unduck, status, device, ...).
 
 Stop and remove
-  systemctl --user disable --now nikgobd
-  rm ~/.local/bin/nikgobd ~/.config/systemd/user/nikgobd.service
+  User service:
+    systemctl --user disable --now nikgobd
+    rm ~/.local/bin/nikgobd ~/.config/systemd/user/nikgobd.service
+  System service:
+    sudo systemctl disable --now nikgobd
+    sudo rm /usr/local/bin/nikgobd /etc/systemd/system/nikgobd.service
 
-Runtime packages: libasound2 (Debian/Raspberry Pi OS) or alsa-lib (Arch),
-and a PulseAudio server (or PipeWire's pulse service) for the user. One
-nikgobd per data dir: a second one on the same dir exits at once.
+Runtime packages: libasound2 (Debian/Ubuntu/Raspberry Pi OS) or alsa-lib
+(Arch/Fedora). PipeWire (pipewire-pulse) or PulseAudio is only needed when
+playing audio locally on the machine. One nikgobd per data dir: a second
+instance on the same dir exits immediately.

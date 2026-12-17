@@ -2595,3 +2595,198 @@ fn r_title_differs(origin: &nikgob_view::QueueOrigin, loc: Locale, ru: &str) -> 
         _ => false,
     }
 }
+
+/// Regression: enabling the Library page's «Только скачанное» filter
+/// (`library_only_downloaded: true`) while «Миксы только из скачанного» is off
+/// (`mixes_downloaded_only: false`) must NOT starve «Моя волна» / «Только новое»
+/// into a 0-track open pool or «Нечего играть».
+#[test]
+fn only_new_wave_plays_and_refills_when_library_only_downloaded_is_on() {
+    const ALL_KNOWN: &[(&str, &[&str])] = &[
+        ("Кино", &["Группа крови", "Война", "Спокойная ночь", "Закрой за мной дверь, я ухожу"]),
+        ("Daft Punk", &["One More Time", "Aerodynamic", "Digital Love"]),
+        ("Björk", &["Hunter", "Jóga"]),
+        ("宇多田ヒカル", &["Automatic", "First Love"]),
+    ];
+    let l = library(0, 0, 0, ALL_KNOWN);
+    let (yt, dz) = fakes();
+    let prefs = Prefs {
+        library_only_downloaded: true,
+        mixes_downloaded_only: false,
+        mixes_with_new: true,
+        graph_services: false,
+        graph_open_data: false,
+        wave_novelty: nikgob_view::WaveNovelty::More,
+        ..Prefs::default()
+    };
+    let s = start_with(&l.lib, vec![yt.clone(), dz.clone()], prefs, None, refill_schedule());
+    wait_for(&s.rt, "discoveries ready", |st| !st.home.discover.is_empty());
+
+    s.rt.send(Command::PlayWave { preset: None });
+    wait_for(&s.rt, "wave started", |st| st.queue.current_entry.is_some() && st.queue.radio.is_some());
+
+    let only_new = nikgob_view::WaveFilter { novelty: nikgob_view::WaveNovelty::OnlyNew, ..Default::default() };
+    s.rt.send(Command::SetWave(only_new));
+    wait_for(&s.rt, "only-new wave upcoming tracks", |st| {
+        let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
+        assert!(!st.toasts.iter().any(|t| t.text == nothing), "wave popped nothing_to_play under library_only_downloaded");
+        st.queue
+            .radio
+            .as_ref()
+            .and_then(|r| r.wave.as_ref())
+            .is_some_and(|w| w.filter.novelty == nikgob_view::WaveNovelty::OnlyNew)
+            && !st.queue.next.is_empty()
+            && st.queue.next.iter().all(|e| !l.tracks.contains(&e.track.id))
+    });
+
+    // Advance several tracks and verify «Только новое» keeps refilling fresh
+    // unseen tracks without ever popping «Нечего играть».
+    for step in 0..4 {
+        let before_entry = s.rt.state().queue.current_entry;
+        s.rt.send(Command::Next);
+        wait_for(&s.rt, &format!("only-new step {step} advanced and refilled"), |st| {
+            let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
+            assert!(!st.toasts.iter().any(|t| t.text == nothing), "step {step}: unexpected nothing_to_play");
+            st.queue.current_entry != before_entry && st.queue.current_entry.is_some() && !st.queue.next.is_empty()
+        });
+        let cur = s.rt.state().queue.current.as_ref().map(|t| t.id);
+        assert!(cur.is_some_and(|id| !l.tracks.contains(&id)), "step {step}: expected new track, got library track");
+    }
+}
+
+/// Regression: switching an already-playing wave mid-stream to «Только новое»
+/// when the open pool is empty must wait for its filter top-up instead of
+/// immediately setting `wave_dry` and popping «Нечего играть».
+#[test]
+fn mid_stream_switch_to_only_new_waits_for_wave_refill_instead_of_dying() {
+    let l = library(1, 2, 4, &[]);
+    let yt = Arc::new(
+        FakeService::youtube()
+            .logged_out()
+            .with_track("mw1", "Mid Wave One", "Fresh Artist One", 200)
+            .with_track("mw2", "Mid Wave Two", "Fresh Artist Two", 205)
+            .with_track("mw3", "Mid Wave Three", "Fresh Artist Three", 210)
+            .with_track("mw4", "Mid Wave Four", "Fresh Artist Four", 215)
+            .with_track("mw5", "Mid Wave Five", "Fresh Artist Five", 220)
+            .with_track("mw6", "Mid Wave Six", "Fresh Artist Six", 225),
+    );
+    let dz = Arc::new(FakeService::deezer());
+
+    // Pre-seed the wave filter top-up cache (not loaded into the initial pool
+    // until `niche_want_wave` asks for this filter mid-stream).
+    let now = now_ms();
+    let mut seeds = l.tracks.clone();
+    seeds.sort_unstable();
+    let seed = seeds[0];
+    let tracks_json: Vec<serde_json::Value> = yt
+        .tracks()
+        .into_iter()
+        .filter(|t| t.title.starts_with("Mid Wave"))
+        .map(|t| serde_json::json!([t, [seed]]))
+        .collect();
+    assert_eq!(tracks_json.len(), 6);
+    let kept = serde_json::json!({
+        "at": now,
+        "seeds": seeds,
+        "tracks": tracks_json,
+    })
+    .to_string();
+    for suffix in std::iter::once("all".to_owned()).chain((0..12).map(|k| format!("p{k}"))) {
+        l.lib.cache_put(&format!("niche.wave.any.{suffix}"), now, &kept).unwrap();
+    }
+
+    let prefs = Prefs {
+        mixes_with_new: false,
+        graph_services: false,
+        graph_open_data: false,
+        wave_novelty: nikgob_view::WaveNovelty::Familiar,
+        ..Prefs::default()
+    };
+    let s = start_with(&l.lib, vec![yt.clone(), dz.clone()], prefs, None, refill_schedule());
+    wait_for(&s.rt, "home ready", |st| st.home.hero.is_some());
+
+    // Start playing a Familiar wave (`queue_gen` becomes `Some`).
+    s.rt.send(Command::PlayWave { preset: None });
+    wait_for(&s.rt, "familiar wave playing", |st| st.queue.current_entry.is_some() && !st.queue.next.is_empty());
+
+    // Switch mid-stream to «Только новое»: open pool starts empty, so the wave
+    // must trigger and wait for its filter top-up rather than popping «Нечего играть».
+    let only_new = nikgob_view::WaveFilter { novelty: nikgob_view::WaveNovelty::OnlyNew, ..Default::default() };
+    s.rt.send(Command::SetWave(only_new));
+    wait_for(&s.rt, "mid-stream only-new refilled", |st| {
+        let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
+        assert!(!st.toasts.iter().any(|t| t.text == nothing), "mid-stream switch popped nothing_to_play before refill");
+        st.queue
+            .radio
+            .as_ref()
+            .and_then(|r| r.wave.as_ref())
+            .is_some_and(|w| w.filter.novelty == nikgob_view::WaveNovelty::OnlyNew)
+            && !st.queue.next.is_empty()
+            && st.queue.next.iter().all(|e| !l.tracks.contains(&e.track.id))
+    });
+
+    // Stepping to Next plays the freshly refilled new track.
+    let before = s.rt.state().queue.current_entry;
+    s.rt.send(Command::Next);
+    wait_for(&s.rt, "advanced to refilled new track", |st| {
+        st.queue.current_entry != before
+            && st.queue.current.as_ref().is_some_and(|c| !l.tracks.contains(&c.id))
+    });
+    let st = s.rt.state();
+    let nothing = nikgob_core::i18n::errors_in(st.prefs.resolved_locale()).nothing_to_play;
+    assert!(!st.toasts.iter().any(|t| t.text == nothing));
+}
+
+/// Regression: unattended `--autostart` (`RuntimeOptions { autostart: true }`)
+/// must stay lightweight in tray — deferring home/library builds, recs
+/// snapshots, likes sync, and discovery passes across passive system commands
+/// until the window is opened (or an interactive command arrives).
+#[test]
+fn autostart_defers_heavy_startup_until_window_opens() {
+    let l = library(1, 2, 4, KNOWN);
+    let (yt, dz) = fakes();
+    let dir = tempfile::tempdir().unwrap();
+    let prefs = Prefs {
+        mixes_with_new: true,
+        graph_services: false,
+        graph_open_data: false,
+        ..Prefs::default()
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let rt = Runtime::start_with(
+        RuntimeConfig {
+            library: l.lib.clone(),
+            library_dir: dir.path().to_owned(),
+            prefs,
+            prefs_path: None,
+            settings_path: None,
+            import: None,
+            streams: vec![yt.clone(), dz.clone()],
+        },
+        Box::new(Recorder(asked)),
+        Arc::new(|| {}),
+        schedule(),
+        nikgob_runtime::RuntimeOptions {
+            autostart: true,
+            ..nikgob_runtime::RuntimeOptions::default()
+        },
+    );
+
+    // Passive startup events must not wake the deferred autostart tasks.
+    rt.send(Command::WindowState { visible: false, focused: false });
+    rt.send(Command::SetNetworkOnline(true));
+    std::thread::sleep(Duration::from_millis(250));
+    {
+        let st = rt.state();
+        assert!(st.home.hero.is_none(), "autostart must not build recs snapshot while hidden");
+        assert!(st.library.releases.is_empty(), "autostart must not run full library load while hidden");
+    }
+    assert_eq!(discovery_calls(&yt), 0, "autostart must not launch discovery while hidden");
+    assert_eq!(yt.calls("likes"), 0, "autostart must not pull likes while hidden");
+
+    // Opening the window wakes deferred library, home, and recs builds cleanly.
+    rt.send(Command::WindowState { visible: true, focused: true });
+    wait_for(&rt, "autostart woke library and recs", |st| {
+        !st.library.releases.is_empty() && st.home.hero.is_some()
+    });
+}

@@ -20,7 +20,13 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     user_name(ui, p, pages, out);
 
     group(ui, st.g_startup);
-    switch(ui, Id::Autostart, &mut p.autostart);
+    if !p.autostart && autostart_release_only() {
+        row_note(ui, Id::Autostart, Some(Note::Blocker(st.autostart_release_only)), |ui| {
+            ui.add(Switch::new(&mut p.autostart).enabled(false).id_salt(("set-switch", Id::Autostart)));
+        });
+    } else {
+        switch(ui, Id::Autostart, &mut p.autostart);
+    }
     let autostart = p.autostart;
     child(ui, !autostart, |ui| switch(ui, Id::AutostartHidden, &mut p.autostart_hidden));
 
@@ -39,6 +45,18 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     library(ui, p, out);
 
     super::dev::show(ui, state, p, pages, out);
+}
+
+/// True when running from a debug build with no sibling release binary,
+/// so Windows/Linux autostart refuses to register a `target/debug` exe.
+fn autostart_release_only() -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    std::env::current_exe().ok().is_some_and(|exe| {
+        (cfg!(debug_assertions) || nikgob_view::is_debug_exe_path(&exe))
+            && nikgob_view::sibling_release_exe(&exe).is_none()
+    })
 }
 
 /// «Как к тебе обращаться»: kept when the field is left or Enter pressed.
@@ -111,15 +129,13 @@ fn library(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     let masters_dir = if p.masters_dir.as_os_str().is_empty() { p.library_dir.join(".musiclib").join("masters") } else { p.masters_dir.clone() };
     let masters = masters_dir.display().to_string();
     row_note(ui, Id::MastersDir, Some(Note::Value(&masters)), |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui.add(Button::new(st.move_btn).style(Style::Tonal).id_salt("move-masters")).clicked() {
-                super::super::dialogs::folder(|d| d.set_title(st.masters_dir_title), Command::MoveMastersDir, out);
-            }
-            if ui.add(Button::new(i18n::common().open).style(Style::Outlined).id_salt("open-masters")).clicked() {
-                let _ = rows::open_folder(&masters_dir);
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.add(Button::new(st.move_btn).style(Style::Tonal).id_salt("move-masters")).clicked() {
+            super::super::dialogs::folder(|d| d.set_title(st.masters_dir_title), Command::MoveMastersDir, out);
+        }
+        if ui.add(Button::new(i18n::common().open).style(Style::Outlined).id_salt("open-masters")).clicked() {
+            let _ = rows::open_folder(&masters_dir);
+        }
     });
     let inbox = p.inbox_dir.display().to_string();
     row_note(ui, Id::Inbox, Some(Note::Value(&inbox)), |ui| {
@@ -129,13 +145,11 @@ fn library(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     });
     let trash = p.library_dir.parent().map_or_else(|| p.library_dir.join("Trash"), |d| d.join("Trash"));
     row_note(ui, Id::Trash, None, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            ui.add(Switch::new(&mut p.use_trash).id_salt(("set-switch", Id::Trash)));
-            if ui.add(Button::new(st.open_folder).style(Style::Outlined).id_salt("open-trash")).clicked() {
-                let _ = rows::open_folder(&trash);
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.add(Switch::new(&mut p.use_trash).id_salt(("set-switch", Id::Trash)));
+        if ui.add(Button::new(st.open_folder).style(Style::Outlined).id_salt("open-trash")).clicked() {
+            let _ = rows::open_folder(&trash);
+        }
     });
     let userdata = p.library_dir.join(".musiclib").join("userdata");
     row_note(ui, Id::ExportData, None, |ui| {

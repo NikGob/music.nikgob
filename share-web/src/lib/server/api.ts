@@ -1,5 +1,6 @@
 import { error, redirect } from '@sveltejs/kit';
 import { env } from '$env/dynamic/private';
+import { messagesFor, type Locale } from '$lib/i18n';
 import type { CardPageData } from '$lib/types';
 
 const FORBIDDEN_SLUG_PREFIXES = new Set(['t', 'a', 'p', 's', 'api', '_app', 'static', 'assets']);
@@ -72,9 +73,9 @@ export function fetchCardBySlug(
 	return fetchCardFromPath(fetchFn, '/api/card-by-slug', params);
 }
 
-export function throwForApiStatus(status: number, notFoundMessage: string): never {
+export function throwForApiStatus(status: number, notFoundMessage: string, locale: Locale = 'ru'): never {
 	if (status >= 500) {
-		error(503, 'Сервис временно недоступен, попробуй чуть позже');
+		error(503, messagesFor(locale).errorServiceUnavailable);
 	}
 	error(404, notFoundMessage);
 }
@@ -82,14 +83,16 @@ export function throwForApiStatus(status: number, notFoundMessage: string): neve
 export async function loadShortCardRedirect(
 	id: string,
 	from: string | null,
-	fetchFn: typeof fetch
+	fetchFn: typeof fetch,
+	locale: Locale = 'ru'
 ): Promise<never> {
+	const t = messagesFor(locale);
 	if (!validateCardId(id)) {
-		error(404, 'Карточка не найдена');
+		error(404, t.errorNotFound);
 	}
 	const res = await fetchCardPage(fetchFn, id, { view: false, from });
 	if (!res.data) {
-		throwForApiStatus(res.status, 'Карточка не найдена');
+		throwForApiStatus(res.status, t.errorNotFound, locale);
 	}
 	const qs = from ? `?from=${encodeURIComponent(from)}` : '';
 	redirect(302, `/${res.data.card.slug}${qs}`);
@@ -126,24 +129,26 @@ export async function handleChildTrackRedirect(
 	indexRaw: string,
 	clientIp: string,
 	fetchFn: typeof fetch,
-	expectedKind: 'album' | 'playlist'
+	expectedKind: 'album' | 'playlist',
+	locale: Locale = 'ru'
 ): Promise<never> {
-	const missingParent = expectedKind === 'album' ? 'Альбом не найден' : 'Плейлист не найден';
-	const missingTrack = expectedKind === 'album' ? 'Трек не найден в альбоме' : 'Трек не найден в плейлисте';
+	const t = messagesFor(locale);
+	const missingParent = expectedKind === 'album' ? t.errorAlbumNotFound : t.errorPlaylistNotFound;
+	const missingTrack = expectedKind === 'album' ? t.errorTrackNotInAlbum : t.errorTrackNotInPlaylist;
 
 	if (!validateCardId(parentId)) {
 		error(404, missingParent);
 	}
 	const trackIndex = Number.parseInt(indexRaw, 10);
 	if (!Number.isFinite(trackIndex) || trackIndex < 1 || trackIndex > 200) {
-		error(404, 'Трек не найден');
+		error(404, t.errorTrackNotFound);
 	}
 	const res = await resolveParentTrack(fetchFn, parentId, trackIndex, clientIp);
 	if (res.status === 429) {
-		error(429, 'Слишком много запросов, попробуй чуть позже');
+		error(429, t.errorTooManyRequestsDetail);
 	}
 	if (res.status >= 500) {
-		error(503, 'Сервис временно недоступен, попробуй чуть позже');
+		error(503, t.errorServiceUnavailable);
 	}
 	if (!res.redirectPath || res.parentKind !== expectedKind) {
 		error(404, missingTrack);

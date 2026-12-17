@@ -1049,19 +1049,36 @@ enum Listen {
     Back(Command),
 }
 
+/// «Вернуть сюда» in the Network Map passport: when the driven device is online
+/// and has music (either moved there by transfer or playing/paused on its own),
+/// bring playback to this device; otherwise detach the remote back here.
+fn passport_back(state: &ViewState) -> Option<Command> {
+    let t = state.target.as_ref()?;
+    let node = state.mesh.node(&t.node_id);
+    let can_transfer = node.is_some_and(|n| {
+        n.online && (t.how == RemoteHow::Transferred || output::peer_session(n) || state.player.current.is_some())
+    });
+    Some(if can_transfer {
+        Command::OutputTransfer { node_id: None }
+    } else {
+        Command::OutputDetach
+    })
+}
+
 /// The passport's buttons for the music, by the popover's rule
 /// ([`output::peer_session`]): a device with music of its own, playing or
 /// paused, is driven first and written over only on purpose; a free one
-/// takes this window's music; the one the window drives brings the music
-/// (or the remote) back, and after an attach can take this queue too. This
-/// computer's passport brings it back while another device plays. Nothing
-/// for a device out of reach.
+/// takes this window's music; the one the window drives brings playback (or,
+/// when idle/offline, the remote) back here, and after an attach can take this
+/// device's parked queue too. This computer's passport brings it back while
+/// another device plays. Nothing for a device out of reach.
 fn listen_acts(state: &ViewState, node: Option<&MeshNodeView>) -> Vec<Listen> {
-    let back = || output::back_here(state).map(Listen::Back);
+    let back = || passport_back(state).map(Listen::Back);
     let Some(n) = node else { return back().into_iter().collect() };
     let there = || Listen::There(Command::OutputTransfer { node_id: Some(n.id.clone()) });
+    let has_parked = state.parked.as_ref().is_some_and(|p| p.current.is_some());
     match state.target.as_ref().filter(|t| t.node_id == n.id) {
-        Some(t) => (t.how == RemoteHow::Attached && n.online).then(there).into_iter().chain(back()).collect(),
+        Some(t) => back().into_iter().chain((t.how == RemoteHow::Attached && n.online && has_parked).then(there)).collect(),
         None if !n.online => Vec::new(),
         None if output::peer_session(n) => vec![Listen::Remote(Command::OutputAttach { node_id: n.id.clone() }), there()],
         None => vec![there()],
@@ -1080,13 +1097,13 @@ fn listen(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, out: &mut Vec<Command>) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for (i, a) in acts.into_iter().enumerate() {
-            let (label, icon, c) = match a {
-                Listen::Remote(c) => (t.remote, Icon::Tune, c),
-                Listen::There(c) => (t.play_there, Icon::SpeakerGroup, c),
-                Listen::Back(c) => (t.back_here, Icon::Login, c),
+            let (kind, label, icon, c) = match a {
+                Listen::Remote(c) => ("remote", t.remote, Icon::Tune, c),
+                Listen::There(c) => ("there", t.play_there, Icon::SpeakerGroup, c),
+                Listen::Back(c) => ("back", t.back_here, Icon::Login, c),
             };
             let style = if i == 0 { Style::Filled } else { Style::Tonal };
-            if ui.add(Button::new(label).icon(icon).style(style).size(Size::S).id_salt(("mesh-passport-listen", d.id, i))).clicked() {
+            if ui.add(Button::new(label).icon(icon).style(style).size(Size::S).id_salt(("mesh-passport-listen", d.id, kind))).clicked() {
                 out.push(c);
             }
         }
@@ -1245,12 +1262,13 @@ mod tests {
     /// device out of reach.
     #[test]
     fn the_passport_drives_first_and_moves_on_purpose() {
-        use nikgob_view::{MeshPlaying, RemoteHow as How, RemoteLink, RemoteTarget};
+        use nikgob_view::{MeshPlaying, ParkedView, RemoteHow as How, RemoteLink, RemoteTarget, TrackId, ZoneTrack};
         let mut state = ViewState::default();
         let pi = MeshNodeView { id: "pi".into(), online: true, playing: Some(MeshPlaying::default()), ..MeshNodeView::default() };
         let paused = MeshNodeView { id: "tv".into(), online: true, playing: Some(MeshPlaying { paused: true, ..MeshPlaying::default() }), ..MeshNodeView::default() };
         let free = MeshNodeView { id: "box".into(), online: true, ..MeshNodeView::default() };
         let off = MeshNodeView { id: "off".into(), online: false, playing: Some(MeshPlaying::default()), ..MeshNodeView::default() };
+        state.mesh.nodes = vec![pi.clone(), paused.clone(), free.clone(), off.clone()];
         let attach = |id: &str| Listen::Remote(Command::OutputAttach { node_id: id.into() });
         let there = |id: &str| Listen::There(Command::OutputTransfer { node_id: Some(id.into()) });
         assert!(listen_acts(&state, None).is_empty(), "this computer plays here already");
@@ -1261,11 +1279,24 @@ mod tests {
         state.target = Some(RemoteTarget { node_id: "pi".into(), name: "Pi".into(), kind: MeshKind::Pi, link: RemoteLink::Live, volume: 0.5, muted: false, how: How::Transferred });
         let back = Listen::Back(Command::OutputTransfer { node_id: None });
         assert_eq!(listen_acts(&state, Some(&pi)), vec![back.clone()], "the queue went there already");
-        assert_eq!(listen_acts(&state, None), vec![back]);
-        // Driven by an attach: back here is this computer's own queue, and
-        // this queue can still go there.
+        assert_eq!(listen_acts(&state, None), vec![back.clone()]);
+        // Driven by an attach to a playing device: «Вернуть сюда» pulls playback
+        // back to this device; if this computer has a parked queue, «Играть там»
+        // can still move it over.
         state.target.as_mut().unwrap().how = How::Attached;
-        assert_eq!(listen_acts(&state, Some(&pi)), vec![there("pi"), Listen::Back(Command::OutputDetach)]);
+        assert_eq!(listen_acts(&state, Some(&pi)), vec![back.clone()]);
+        assert_eq!(listen_acts(&state, None), vec![back.clone()]);
+        state.parked = Some(ParkedView {
+            current: Some(ZoneTrack { id: TrackId::new(), title: "Local".into(), artist: "Band".into(), album: None, duration_ms: None, liked: false }.row()),
+            position: std::time::Duration::ZERO,
+        });
+        assert_eq!(listen_acts(&state, Some(&pi)), vec![back.clone(), there("pi")]);
+        assert_eq!(listen_acts(&state, None), vec![back]);
+        // Attached to an idle or offline device: «Вернуть сюда» detaches back here.
+        state.target = Some(RemoteTarget { node_id: "box".into(), name: "Box".into(), kind: MeshKind::Pi, link: RemoteLink::Live, volume: 0.5, muted: false, how: How::Attached });
+        assert_eq!(listen_acts(&state, Some(&free)), vec![Listen::Back(Command::OutputDetach), there("box")]);
+        state.target = Some(RemoteTarget { node_id: "off".into(), name: "Off".into(), kind: MeshKind::Pi, link: RemoteLink::Lost, volume: 0.5, muted: false, how: How::Attached });
+        assert_eq!(listen_acts(&state, Some(&off)), vec![Listen::Back(Command::OutputDetach)]);
         assert_eq!(listen_acts(&state, None), vec![Listen::Back(Command::OutputDetach)]);
     }
 

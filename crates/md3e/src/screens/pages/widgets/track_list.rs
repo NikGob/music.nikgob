@@ -237,22 +237,32 @@ fn render_tracks<'a>(
             };
             if let Some(head) = head {
                 ui.add_space(if j == 0 { 4.0 } else { 16.0 });
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    ui.label(TypeRole::TitleSmall.style().rich(head, s.on_surface_variant));
-                    // Whether they play with the album, on its row's right
-                    // (under the ⋮ column of the tracks).
-                    if versions_head && let Some(id) = album {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add_space(16.0);
-                            let mut on = opts.versions_on;
-                            let sw = ui.add(crate::components::Switch::new(&mut on).id_salt(("rel-versions", id)));
-                            if sw.changed() {
-                                versions_toggle = Some((id, on));
-                            }
-                        });
-                    }
-                });
+                let has_switch = versions_head && album.is_some();
+                let row_h = if has_switch {
+                    crate::components::switch::TRACK_HEIGHT
+                } else {
+                    TypeRole::TitleSmall.style().line_height
+                };
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), row_h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(16.0);
+                        ui.label(TypeRole::TitleSmall.style().rich(head, s.on_surface_variant));
+                        // Whether they play with the album, on its row's right
+                        // (under the ⋮ column of the tracks).
+                        if versions_head && let Some(id) = album {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add_space(16.0);
+                                let mut on = opts.versions_on;
+                                let sw = ui.add(crate::components::Switch::new(&mut on).id_salt(("rel-versions", id)));
+                                if sw.changed() {
+                                    versions_toggle = Some((id, on));
+                                }
+                            });
+                        }
+                    },
+                );
                 ui.add_space(4.0);
             }
             if let Some(r) = row(ui, j, &mut nav) && opts.reorder {

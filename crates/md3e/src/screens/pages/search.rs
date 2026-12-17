@@ -1181,7 +1181,8 @@ pub fn search_preview(
         return res;
     }
 
-    let s = Theme::get(ctx).scheme;
+    let theme = Theme::get(ctx);
+    let s = theme.scheme;
     let card_w = anchor.width().max(260.0);
 
     let area_resp = egui::Area::new(Id::new("md3e-search-preview"))
@@ -1395,21 +1396,22 @@ pub fn search_preview(
                     .paint_at(ui.painter(), bg_slot);
             } else {
                 let shadow_shape = {
-                    // Material 3 Level 3 elevation shadow + tonal container surface.
-                    let mut shapes = Vec::with_capacity(3);
-                    let elev = crate::tokens::Elevation::Level3.shadow();
-                    shapes.push(egui::Shape::from(elev.as_shape(
-                        panel,
-                        egui::CornerRadius::same(shape::LARGE as u8),
-                    )));
+                    // Material 3 Level 3 two-layer soft shadow + tonal container surface.
+                    let mut shapes = Vec::with_capacity(4);
+                    let rounding = egui::CornerRadius::same(shape::LARGE as u8);
+                    for layer in crate::tokens::Elevation::Level3.shadow_layers(theme.dark) {
+                        if layer.color.a() > 0 {
+                            shapes.push(egui::Shape::from(layer.as_shape(panel, rounding)));
+                        }
+                    }
                     shapes.push(egui::Shape::rect_filled(
                         panel,
-                        egui::CornerRadius::same(shape::LARGE as u8),
+                        rounding,
                         s.surface_container_high,
                     ));
                     shapes.push(egui::Shape::rect_stroke(
                         panel,
-                        egui::CornerRadius::same(shape::LARGE as u8),
+                        rounding,
                         Stroke::new(1.0, s.outline_variant.gamma_multiply(0.35)),
                         egui::StrokeKind::Inside,
                     ));

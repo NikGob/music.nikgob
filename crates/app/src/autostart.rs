@@ -10,7 +10,7 @@
 //! have removed it, or it was written by a run inside a sandbox that keeps
 //! its own copy of the registry, where Windows never saw it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The argument the sign-in launch carries.
 pub const FLAG: &str = "--autostart";
@@ -43,6 +43,60 @@ fn command(exe: &Path) -> String {
         }
     }
     format!("\"{quoted}\" {FLAG}")
+}
+
+/// Extracts the executable path from a stored Run / Exec command line.
+#[cfg(not(target_os = "linux"))]
+fn parse_line_exe(line: &str) -> Option<PathBuf> {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let exe = &rest[..end];
+        (!exe.is_empty()).then(|| PathBuf::from(exe))
+    } else {
+        let exe = trimmed.split_whitespace().next()?;
+        (!exe.is_empty()).then(|| PathBuf::from(exe))
+    }
+}
+
+/// Extracts the executable path from a stored XDG desktop `Exec=` line.
+#[cfg(target_os = "linux")]
+fn parse_line_exe(line: &str) -> Option<PathBuf> {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix('"') else {
+        let exe = trimmed.split_whitespace().next()?;
+        return (!exe.is_empty()).then(|| PathBuf::from(exe));
+    };
+    let mut out = String::new();
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return (!out.is_empty()).then(|| PathBuf::from(out)),
+            '%' if chars.peek() == Some(&'%') => {
+                chars.next();
+                out.push('%');
+            }
+            '\\' if chars.peek() == Some(&'\\') => {
+                chars.next();
+                match chars.peek().copied() {
+                    Some('\\') => {
+                        chars.next();
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        out.push('\\');
+                    }
+                    Some(esc @ ('"' | '`' | '$')) => {
+                        chars.next();
+                        out.push(esc);
+                    }
+                    _ => out.push('\\'),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    None
 }
 
 /// A `StartupApproved` value: its first byte is even while the line is on.
@@ -227,11 +281,6 @@ fn state_as(name: &str) -> State {
     }
 }
 
-/// Whether the system starts the app at sign-in.
-pub fn enabled() -> bool {
-    enabled_as(NAME)
-}
-
 fn enabled_as(name: &str) -> bool {
     state_as(name) == State::On
 }
@@ -245,10 +294,18 @@ pub fn reconcile(wanted: bool) -> bool {
 }
 
 fn reconcile_as(name: &str, wanted: bool) -> bool {
+    reconcile_as_with(name, wanted, program)
+}
+
+fn reconcile_as_with(
+    name: &str,
+    wanted: bool,
+    resolve: impl FnOnce(Option<&str>) -> Result<PathBuf, String>,
+) -> bool {
     match state_as(name) {
         State::On => true,
         State::Off => false,
-        State::Missing if wanted => match set_as(name, true) {
+        State::Missing if wanted => match resolve(None).and_then(|exe| set_exe_as(name, Some(&exe))) {
             Ok(()) => {
                 log::warn!("autostart was on but its Run line was gone; written again");
                 enabled_as(name)
@@ -262,40 +319,61 @@ fn reconcile_as(name: &str, wanted: bool) -> bool {
     }
 }
 
-/// Turns autostart on (for this exe) or off.
+/// Turns autostart on (for the resolved release exe) or off.
 pub fn set(on: bool) -> Result<(), String> {
     set_as(NAME, on)
 }
 
 fn set_as(name: &str, on: bool) -> Result<(), String> {
-    let line = if on {
-        Some(command(&program().map_err(|e| e.to_string())?))
-    } else {
-        None
-    };
+    if !on {
+        return set_exe_as(name, None);
+    }
+    let existing = sys::line(name);
+    let exe = program(existing.as_deref())?;
+    set_exe_as(name, Some(&exe))
+}
+
+fn set_exe_as(name: &str, exe: Option<&Path>) -> Result<(), String> {
+    let line = exe.map(command);
     sys::write(name, line.as_deref()).map_err(|e| e.to_string())
 }
 
-/// The program the line starts: this exe, or on Linux the Nix wrapper that
-/// ran it. Nix's wrappers run the binary as `.nikgob-wrapped` with the
-/// wrapper's own `argv[0]` (a path, relative to the working folder or not,
-/// or the bare name it was found by on `PATH`), and the binary alone lacks
-/// what the wrapper sets up (GTK's schemas, GIO's TLS module), so the entry
-/// starts the wrapper. A path into the Nix store changes with every
-/// version and goes away with garbage collection: the profile's own path to
-/// the same file is written when there is one.
-fn program() -> std::io::Result<std::path::PathBuf> {
-    let exe = std::env::current_exe()?;
+/// Resolves which executable may be registered for autostart.
+///
+/// Never allows a debug build (`cfg!(debug_assertions)` or a `target/debug`
+/// path) to be written to startup: prefers a sibling `target/release` binary,
+/// then an existing installed non-debug binary, otherwise refuses.
+fn resolve_program(exe: &Path, existing_line: Option<&str>, debug_build: bool) -> Result<PathBuf, String> {
+    let exe_is_debug = debug_build || nikgob_view::is_debug_exe_path(exe);
+    if !exe_is_debug {
+        return Ok(exe.to_path_buf());
+    }
+    if let Some(release) = nikgob_view::sibling_release_exe(exe) {
+        return Ok(release);
+    }
+    if let Some(existing) = existing_line
+        .and_then(parse_line_exe)
+        .filter(|p| !nikgob_view::is_debug_exe_path(p) && p.is_file())
+    {
+        return Ok(existing);
+    }
+    Err(format!(
+        "refusing to register debug binary {} for autostart (no release build found)",
+        exe.display()
+    ))
+}
+
+/// The program the line starts: this exe (or its Nix wrapper on Linux),
+/// resolved through [`resolve_program`] so a debug binary is never registered.
+fn program(existing_line: Option<&str>) -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(target_os = "linux")]
-    return Ok(linux_program(exe));
-    #[cfg(not(target_os = "linux"))]
-    Ok(exe)
+    let exe = linux_program(exe);
+    resolve_program(&exe, existing_line, cfg!(debug_assertions))
 }
 
 #[cfg(target_os = "linux")]
-fn linux_program(exe: std::path::PathBuf) -> std::path::PathBuf {
-    use std::path::PathBuf;
-
+fn linux_program(exe: PathBuf) -> PathBuf {
     let wrapped = exe
         .file_name()
         .and_then(|n| n.to_str())
@@ -326,9 +404,7 @@ fn linux_program(exe: std::path::PathBuf) -> std::path::PathBuf {
 /// system) reaches it, `~/.nix-profile/bin/nikgob` and the like; `path`
 /// itself when it is elsewhere or no profile has it.
 #[cfg(target_os = "linux")]
-fn stable_nix_path(path: std::path::PathBuf) -> std::path::PathBuf {
-    use std::path::PathBuf;
-
+fn stable_nix_path(path: PathBuf) -> PathBuf {
     if !path.starts_with("/nix/store") {
         return path;
     }
@@ -354,13 +430,41 @@ fn stable_nix_path(path: std::path::PathBuf) -> std::path::PathBuf {
         .unwrap_or(path)
 }
 
-/// An enabled line follows the exe that runs now (a moved or rebuilt copy).
+/// An enabled line follows the exe that runs now (a moved or rebuilt copy),
+/// and self-heals any stale `target/debug` entry to the release binary.
 pub fn refresh() {
-    if let (true, Some(line), Ok(exe)) = (enabled(), sys::line(NAME), program())
-        && line != command(&exe)
-        && let Err(e) = set(true)
-    {
-        log::warn!("cannot point autostart at {}: {e}", exe.display());
+    refresh_as_with(NAME, program);
+}
+
+fn refresh_as_with(name: &str, resolve: impl FnOnce(Option<&str>) -> Result<PathBuf, String>) {
+    if !enabled_as(name) {
+        return;
+    }
+    let Some(line) = sys::line(name) else { return };
+    let existing_is_debug = parse_line_exe(&line).is_some_and(|p| nikgob_view::is_debug_exe_path(&p));
+    match resolve(Some(&line)) {
+        Ok(exe) => {
+            let wanted = command(&exe);
+            if line != wanted {
+                match set_exe_as(name, Some(&exe)) {
+                    Ok(()) if existing_is_debug => {
+                        log::info!(
+                            "autostart pointed at a debug binary; updated to release binary {}",
+                            exe.display()
+                        );
+                    }
+                    Ok(()) => {}
+                    Err(e) => {
+                        log::warn!("cannot point autostart at {}: {e}", exe.display());
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if existing_is_debug {
+                log::warn!("autostart points at a debug binary ({line}) and cannot be self-healed yet: {e}");
+            }
+        }
     }
 }
 
@@ -419,17 +523,65 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_line_quotes_the_exe() {
-        assert_eq!(
-            command(Path::new(r"C:\Program Files\nikgob\nikgob.exe")),
-            r#""C:\Program Files\nikgob\nikgob.exe" --autostart"#
-        );
+        let exe = Path::new(r"C:\Program Files\nikgob\nikgob.exe");
+        let line = command(exe);
+        assert_eq!(line, r#""C:\Program Files\nikgob\nikgob.exe" --autostart"#);
+        assert_eq!(parse_line_exe(&line).as_deref(), Some(exe));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn the_entry_quotes_the_exe() {
-        assert_eq!(command(Path::new("/opt/music nikgob/nikgob")), r#""/opt/music nikgob/nikgob" --autostart"#);
-        assert_eq!(command(Path::new(r#"/a$b/"c"/100%/d\e"#)), r#""/a\\$b/\\"c\\"/100%%/d\\\\e" --autostart"#);
+        let p1 = Path::new("/opt/music nikgob/nikgob");
+        let l1 = command(p1);
+        assert_eq!(l1, r#""/opt/music nikgob/nikgob" --autostart"#);
+        assert_eq!(parse_line_exe(&l1).as_deref(), Some(p1));
+        let p2 = Path::new(r#"/a$b/"c"/100%/d\e"#);
+        let l2 = command(p2);
+        assert_eq!(l2, r#""/a\\$b/\\"c\\"/100%%/d\\\\e" --autostart"#);
+        assert_eq!(parse_line_exe(&l2).as_deref(), Some(p2));
+    }
+
+    #[test]
+    fn debug_binary_is_refused_unless_release_binary_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let debug_dir = root.join("target").join("debug");
+        let release_dir = root.join("target").join("release");
+        let installed_dir = root.join("installed");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        let debug_exe = debug_dir.join("nikgob.exe");
+        std::fs::write(&debug_exe, b"").unwrap();
+
+        // 1. Debug path with no sibling release and no existing entry -> refused.
+        assert!(resolve_program(&debug_exe, None, false).is_err());
+        assert!(resolve_program(&debug_exe, None, true).is_err());
+        // Even if the existing registry entry already pointed at target/debug -> still refused.
+        let stale_debug_line = command(&debug_exe);
+        assert!(resolve_program(&debug_exe, Some(&stale_debug_line), false).is_err());
+
+        // 2. Existing installed release path is preserved when no sibling release exists.
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        let installed_exe = installed_dir.join("nikgob.exe");
+        std::fs::write(&installed_exe, b"").unwrap();
+        let existing_release_line = command(&installed_exe);
+        assert_eq!(
+            resolve_program(&debug_exe, Some(&existing_release_line), false).unwrap(),
+            installed_exe
+        );
+
+        // 3. Sibling target/release binary takes precedence when present.
+        std::fs::create_dir_all(&release_dir).unwrap();
+        let release_exe = release_dir.join("nikgob.exe");
+        std::fs::write(&release_exe, b"").unwrap();
+        assert_eq!(resolve_program(&debug_exe, None, false).unwrap(), release_exe);
+        assert_eq!(resolve_program(&debug_exe, Some(&stale_debug_line), true).unwrap(), release_exe);
+
+        // 4. Running the release binary itself always resolves to itself.
+        assert_eq!(resolve_program(&release_exe, Some(&stale_debug_line), false).unwrap(), release_exe);
+
+        // 5. Debug-assertions build outside target/debug is also refused without an existing release.
+        assert!(resolve_program(&installed_exe, None, true).is_err());
     }
 
     /// The real keys (on Linux, entries in a test folder), under a throwaway
@@ -438,16 +590,20 @@ mod tests {
     #[test]
     fn on_off_and_task_manager() {
         let name = "music.nikgob test";
-        set_as(name, true).unwrap();
-        let exe = program().unwrap();
-        assert_eq!(sys::line(name), Some(command(&exe)));
+        let exe = if cfg!(windows) {
+            Path::new(r"C:\Program Files\nikgob\nikgob.exe")
+        } else {
+            Path::new("/opt/music.nikgob/nikgob")
+        };
+        set_exe_as(name, Some(exe)).unwrap();
+        assert_eq!(sys::line(name), Some(command(exe)));
         assert!(enabled_as(name));
         sys::switch_off(name);
         assert!(!enabled_as(name), "switched off in Task Manager");
-        set_as(name, true).unwrap();
+        set_exe_as(name, Some(exe)).unwrap();
         assert!(enabled_as(name), "turning it on clears the mark");
         assert!(!sys::switched_off(name));
-        set_as(name, false).unwrap();
+        set_exe_as(name, None).unwrap();
         assert_eq!(sys::line(name), None);
         assert!(!sys::switched_off(name));
         assert!(!enabled_as(name));
@@ -460,13 +616,14 @@ mod tests {
     #[test]
     fn gnomes_off_is_off() {
         let name = "music.nikgob gnome test";
-        set_as(name, true).unwrap();
+        let exe = Path::new("/opt/music.nikgob/nikgob");
+        set_exe_as(name, Some(exe)).unwrap();
         assert_eq!(state_as(name), State::On);
         sys::switch_off_gnome(name);
         assert_eq!(state_as(name), State::Off);
-        set_as(name, true).unwrap();
+        set_exe_as(name, Some(exe)).unwrap();
         assert_eq!(state_as(name), State::On);
-        set_as(name, false).unwrap();
+        set_exe_as(name, None).unwrap();
         assert_eq!(state_as(name), State::Missing);
     }
 
@@ -476,15 +633,43 @@ mod tests {
     #[test]
     fn a_lost_line_comes_back_and_task_managers_off_stays() {
         let name = "music.nikgob reconcile test";
-        set_as(name, false).unwrap();
-        assert!(!reconcile_as(name, false), "nothing wished, nothing written");
+        let exe = if cfg!(windows) {
+            PathBuf::from(r"C:\Program Files\nikgob\nikgob.exe")
+        } else {
+            PathBuf::from("/opt/music.nikgob/nikgob")
+        };
+        set_exe_as(name, None).unwrap();
+        assert!(!reconcile_as_with(name, false, |_| Ok(exe.clone())), "nothing wished, nothing written");
         assert_eq!(sys::line(name), None);
-        assert!(reconcile_as(name, true), "a wished-for line that is gone comes back");
+        assert!(reconcile_as_with(name, true, |_| Ok(exe.clone())), "a wished-for line that is gone comes back");
         assert_eq!(state_as(name), State::On);
         sys::switch_off(name);
-        assert!(!reconcile_as(name, true), "Task Manager's off wins over the prefs");
+        assert!(!reconcile_as_with(name, true, |_| Ok(exe.clone())), "Task Manager's off wins over the prefs");
         assert_eq!(state_as(name), State::Off);
-        set_as(name, false).unwrap();
+        set_exe_as(name, None).unwrap();
+        assert_eq!(state_as(name), State::Missing);
+    }
+
+    /// Running the release binary self-heals a stale `target/debug` entry.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn refresh_self_heals_stale_debug_entry() {
+        let name = "music.nikgob self-heal test";
+        let debug_exe = if cfg!(windows) {
+            Path::new(r"C:\repo\target\debug\nikgob.exe")
+        } else {
+            Path::new("/repo/target/debug/nikgob")
+        };
+        let release_exe = if cfg!(windows) {
+            PathBuf::from(r"C:\repo\target\release\nikgob.exe")
+        } else {
+            PathBuf::from("/repo/target/release/nikgob")
+        };
+        set_exe_as(name, Some(debug_exe)).unwrap();
+        assert_eq!(sys::line(name), Some(command(debug_exe)));
+        refresh_as_with(name, |_| Ok(release_exe.clone()));
+        assert_eq!(sys::line(name), Some(command(&release_exe)));
+        set_exe_as(name, None).unwrap();
         assert_eq!(state_as(name), State::Missing);
     }
 

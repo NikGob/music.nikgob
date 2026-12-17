@@ -928,9 +928,13 @@ impl Player {
         let title_style = if in_lyrics { TypeRole::TitleMedium.emphasized() } else { np_title() };
         let sub_style = if in_lyrics { TypeRole::BodyMedium.style() } else { TypeRole::TitleMedium.style() };
         let tw = (meta_rect.width() - right_w - 10.0).max(24.0);
-        let tr = Rect::from_min_size(meta_rect.min, vec2(tw, 48.0));
-        let ar = tr.translate(vec2(0.0, 48.0));
-        let ty = tr.center().y - title_style.line_height * 0.5;
+        let gap = if in_lyrics { 2.0 } else { 4.0 };
+        let total_h = title_style.line_height + gap + sub_style.line_height;
+        let ty = meta_rect.center().y - total_h * 0.5;
+        let ay = ty + title_style.line_height + gap;
+        let mid_y = ty + title_style.line_height + gap * 0.5;
+        let tr = Rect::from_min_max(pos2(meta_rect.left(), (ty - 8.0).min(meta_rect.top())), pos2(meta_rect.left() + tw, mid_y));
+        let ar = Rect::from_min_max(pos2(meta_rect.left(), mid_y), pos2(meta_rect.left() + tw, (ay + sub_style.line_height + 8.0).max(meta_rect.bottom())));
         nikgob_md3e::components::marquee::paint_moving(
             &ui,
             pos2(meta_rect.left(), ty),
@@ -949,7 +953,6 @@ impl Player {
             self.close(now, state);
         }
         let quiet = s.on_surface.gamma_multiply(0.72);
-        let ay = ar.center().y - sub_style.line_height * 0.5;
         nikgob_md3e::components::marquee::paint_moving(
             &ui,
             pos2(meta_rect.left(), ay),

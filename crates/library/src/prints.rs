@@ -274,11 +274,33 @@ impl Library {
     /// Drops the prints and pairs of sources that are no longer in the
     /// library. Returns how many rows went.
     pub fn drop_orphan_prints(&self) -> Result<usize> {
+        let has_orphans = self.read(|c| {
+            let p: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM audio_print p WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.id = p.source_id))",
+                [],
+                |r| r.get(0),
+            )?;
+            if p {
+                return Ok(true);
+            }
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM same_audio a WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.id = a.source_id)
+                    OR NOT EXISTS (SELECT 1 FROM source s WHERE s.id = a.other_source))",
+                [],
+                |r| r.get(0),
+            )?)
+        })?;
+        if !has_orphans {
+            return Ok(0);
+        }
         self.write(|tx| {
-            let mut n = tx.execute("DELETE FROM audio_print WHERE source_id NOT IN (SELECT id FROM source)", [])?;
+            let mut n = tx.execute(
+                "DELETE FROM audio_print WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.id = audio_print.source_id)",
+                [],
+            )?;
             n += tx.execute(
-                "DELETE FROM same_audio WHERE source_id NOT IN (SELECT id FROM source)
-                    OR other_source NOT IN (SELECT id FROM source)",
+                "DELETE FROM same_audio WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.id = same_audio.source_id)
+                    OR NOT EXISTS (SELECT 1 FROM source s WHERE s.id = same_audio.other_source)",
                 [],
             )?;
             Ok(n)

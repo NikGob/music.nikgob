@@ -145,12 +145,17 @@ fn models(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
     let bytes: u64 = a.models.iter().map(|m| m.size).sum();
     let summary = i18n::settings_tabs::fmt_models_summary_in(i18n::locale(), ready, a.models.len(), &size_label(bytes));
     rows::titled(ui, Id::LyricsModels, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(TypeRole::BodyLarge.style().rich(summary, Theme::get(ui.ctx()).scheme.on_surface));
-            if ui.add(Button::new(i18n::common().open).style(Style::Outlined).size(Size::S).id_salt("lyrics-models-open")).clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
-            }
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), Size::S.height()),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.label(TypeRole::BodyLarge.style().rich(summary, Theme::get(ui.ctx()).scheme.on_surface));
+                if ui.add(Button::new(i18n::common().open).style(Style::Outlined).size(Size::S).id_salt("lyrics-models-open")).clicked() {
+                    ui.ctx().data_mut(|d| d.insert_temp(open_id, true));
+                }
+            },
+        );
         if let Some(e) = &a.error {
             ui.label(TypeRole::BodyMedium.style().rich(e, Theme::get(ui.ctx()).scheme.error));
         }

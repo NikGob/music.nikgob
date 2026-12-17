@@ -15,7 +15,7 @@ use crate::migrations;
 use crate::util::{meta_get, meta_set};
 
 /// Read-only connections kept for UI-adjacent reads.
-const READ_POOL_SIZE: usize = 6;
+const READ_POOL_SIZE: usize = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pages one step of [`Library::backup_to`] copies (4 MB of 4 KB pages).
 const BACKUP_STEP_PAGES: i32 = 1024;
@@ -176,13 +176,12 @@ fn configure(conn: &Connection, writer: bool) -> Result<()> {
     // Hot reads (queue rows, cards, likes) keep their statements prepared.
     conn.set_prepared_statement_cache_capacity(64);
     conn.pragma_update(None, "temp_store", "MEMORY")?;
-    // 16 MB of pages for the writer, 2 MB for each reader: their full-table
-    // reads (recs, stats, export) would otherwise each keep a copy of most of
-    // the database, which the system's file cache already holds once. No
-    // memory mapping: on Windows a file mapped by the readers cannot be
-    // truncated by the writer's checkpoint, and an I/O error in a mapping
-    // ends the process instead of failing the query.
-    conn.pragma_update(None, "cache_size", if writer { -16_000 } else { -2_000 })?;
+    // 16 MB of pages for the writer, 24 MB for each reader (LIFO checkout keeps
+    // 1–2 readers hot, covering the library/recs working set without repeated
+    // ReadFile cache thrashing). No memory mapping: on Windows a file mapped by
+    // the readers cannot be truncated by the writer's checkpoint, and an I/O
+    // error in a mapping ends the process instead of failing the query.
+    conn.pragma_update(None, "cache_size", if writer { -16_000 } else { -24_000 })?;
     if writer {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;

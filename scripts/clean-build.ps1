@@ -69,7 +69,7 @@ function Get-DirBytes([string]$Path) {
 
 function Get-RunningNikgobPaths {
     $paths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($proc in (Get-Process -Name 'nikgob' -ErrorAction SilentlyContinue)) {
+    foreach ($proc in @(Get-Process -Name 'nikgob' -ErrorAction SilentlyContinue)) {
         try {
             if ($proc.Path) {
                 [void]$paths.Add($proc.Path)
@@ -80,7 +80,7 @@ function Get-RunningNikgobPaths {
             # Ignore inaccessible process metadata.
         }
     }
-    return $paths
+    return , $paths
 }
 
 $runningPaths = Get-RunningNikgobPaths
@@ -93,13 +93,13 @@ $totalBefore = Get-DirBytes $TargetDir
 Write-Host ""
 Write-Host "Target breakdown: $TargetDir ($(Format-Size $totalBefore))" -ForegroundColor Cyan
 
-$topEntries = Get-ChildItem -LiteralPath $TargetDir -Directory -Force -ErrorAction SilentlyContinue |
+$topEntries = @(Get-ChildItem -LiteralPath $TargetDir -Directory -Force -ErrorAction SilentlyContinue |
     ForEach-Object {
         [PSCustomObject]@{
             Name  = $_.Name
             Bytes = Get-DirBytes $_.FullName
         }
-    } | Sort-Object Bytes -Descending
+    } | Sort-Object Bytes -Descending)
 
 foreach ($entry in $topEntries) {
     Write-Host ("  {0,-24} {1,10}" -f $entry.Name, (Format-Size $entry.Bytes))
@@ -130,7 +130,7 @@ $script:skippedLocked = 0
 
 function Remove-SafePath([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return }
-    if ($runningPaths.Contains($Path)) {
+    if ($null -ne $runningPaths -and $runningPaths.Contains($Path)) {
         Write-Host "  Skipping running binary: $Path" -ForegroundColor Yellow
         $script:skippedLocked++
         return

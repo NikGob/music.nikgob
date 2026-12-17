@@ -292,9 +292,14 @@ class MainActivity : GameActivity() {
     private fun dispatchIntentUrl(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
         val url = intent.dataString?.trim() ?: return
-        if (url.isNotEmpty()) {
-            NativeBridge.onOpenUrl(url)
+        if (url.isEmpty()) return
+        // OAuth browser/Custom Tab return link (`nikgob://auth/done`): bringing
+        // MainActivity (singleTask) to the front is all that is needed.
+        val uri = runCatching { Uri.parse(url) }.getOrNull()
+        if (uri?.scheme == "nikgob" && uri.host == "auth") {
+            return
         }
+        NativeBridge.onOpenUrl(url)
     }
 
     override fun onStart() {

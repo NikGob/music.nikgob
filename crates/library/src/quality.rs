@@ -412,9 +412,19 @@ impl Library {
 
     /// Drops the checks of sources that are no longer in the library.
     pub fn drop_orphan_checks(&self) -> Result<usize> {
+        let has_orphans = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM source_quality q WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.id = q.source_id))",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })?;
+        if !has_orphans {
+            return Ok(0);
+        }
         self.write(|tx| {
             Ok(tx.execute(
-                "DELETE FROM source_quality WHERE source_id NOT IN (SELECT id FROM source)",
+                "DELETE FROM source_quality WHERE NOT EXISTS (SELECT 1 FROM source s WHERE s.id = source_quality.source_id)",
                 [],
             )?)
         })

@@ -26,6 +26,7 @@ pub mod host;
 mod library;
 mod menu;
 mod nav;
+mod onboarding;
 mod output;
 mod parts;
 mod player;
@@ -61,7 +62,7 @@ pub struct SafeInsets {
 }
 
 /// What the interface asks the mobile OS shell to mirror after drawing a frame.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameOut {
     /// True only when the system back button/gesture was pressed at the root
     /// Главная page with every sheet and player closed (Android should move
@@ -76,6 +77,10 @@ pub struct FrameOut {
     pub light_status_bar: bool,
     /// True while the full player is showing synced lyrics during active playback.
     pub keep_screen_on: bool,
+    /// External HTTP(S) URL requested by mobile UI (opened via Custom Tabs / browser).
+    pub open_url: Option<String>,
+    /// Plain text to copy directly to the OS clipboard.
+    pub copy_text: Option<String>,
 }
 
 /// What the host tells the interface each frame.
@@ -161,6 +166,7 @@ pub struct MobileUi {
     sleep: sheets::SleepSheet,
     lyrics_sheet: sheets::LyricsSheet,
     settings: settings::Settings,
+    onboarding: onboarding::Onboarding,
     worlds: worlds::Worlds,
 }
 
@@ -192,6 +198,7 @@ impl MobileUi {
             sleep: sheets::SleepSheet::default(),
             lyrics_sheet: sheets::LyricsSheet::default(),
             settings: settings::Settings::default(),
+            onboarding: onboarding::Onboarding::default(),
             worlds: worlds::Worlds::default(),
         }
     }
@@ -484,10 +491,16 @@ impl MobileUi {
                 10
             }
             "all_settings" => {
+                // Desktop settings are disabled on mobile; open native mobile Settings root.
                 self.player.close(now, state);
                 self.select(Tab::Settings, now, out);
-                self.go(Route::Settings, now, out);
-                40
+                self.settings.close_sub();
+                30
+            }
+            "onboarding" => {
+                self.player.close(now, state);
+                self.onboarding.shot_jump(arg, now);
+                30
             }
             "output" => {
                 self.output.open();
@@ -548,12 +561,6 @@ impl MobileUi {
             self.go(route.clone(), now, out);
             ctx.request_repaint();
         }
-        // Handle OS back immediately before layout so closing the player or a
-        // sheet begins on this very frame (no 1-frame mini-player lag).
-        let mut back_unhandled = false;
-        if env.back_pressed {
-            back_unhandled = !self.handle_back(Some(&ctx), now, state, out);
-        }
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
         ui.painter().rect_filled(full, 0.0, s.surface);
@@ -589,6 +596,37 @@ impl MobileUi {
             0.0
         };
         let splash_blocking = splash_alpha > 0.1;
+
+        // First-run mobile onboarding owns the full screen (no bottom nav,
+        // mini-player, or desktop name_dialog overlay leaking over it).
+        if self.onboarding.is_active(state) {
+            let mut back_unhandled = false;
+            if env.back_pressed && !splash_blocking {
+                if !self.onboarding.handle_back(now) {
+                    back_unhandled = true;
+                }
+            }
+            let po = self.onboarding.show(ui, full, env.insets, state, out);
+            if splash_alpha > 0.001 {
+                paint_splash(&ctx, full, s.surface, splash_alpha, splash_blocking);
+            }
+            return FrameOut {
+                back_unhandled,
+                can_go_back: self.onboarding.can_go_back(),
+                wants_keyboard: ctx.egui_wants_keyboard_input(),
+                light_status_bar: !Theme::get(&ctx).dark,
+                keep_screen_on: false,
+                open_url: po.open_url,
+                copy_text: po.copy_text,
+            };
+        }
+
+        // Handle OS back immediately before layout so closing the player or a
+        // sheet begins on this very frame (no 1-frame mini-player lag).
+        let mut back_unhandled = false;
+        if env.back_pressed {
+            back_unhandled = !self.handle_back(Some(&ctx), now, state, out);
+        }
         let ins = env.insets;
         let keyboard = ins.ime_bottom > 0.0;
         let has_track = state.player.current.is_some();
@@ -653,6 +691,8 @@ impl MobileUi {
         // visible as it reveals, but block touch drags and accidental clicks
         // from leaking into the page, nav bar, or mini-player behind it.
         let player_blocking = self.player.full_drag_active() || k > 0.25;
+        let mut page_open_url = None;
+        let mut page_copy_text = None;
         // Under a player open all the way nothing else is laid out — unless a
         // drag that began on the mini player is still holding it there: that
         // drag keeps being tracked (and finishes on release) even at k = 1.
@@ -735,6 +775,12 @@ impl MobileUi {
                 }
                 if let Some(r) = po.nav {
                     self.go(r, now, out);
+                }
+                if po.open_url.is_some() {
+                    page_open_url = po.open_url;
+                }
+                if po.copy_text.is_some() {
+                    page_copy_text = po.copy_text;
                 }
             }
         }
@@ -851,25 +897,7 @@ impl MobileUi {
             back_unhandled = !self.handle_back(Some(&ctx), now, state, out);
         }
         if splash_alpha > 0.001 {
-            egui::Area::new(egui::Id::new("phone-splash"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(full.min)
-                .fade_in(false)
-                .interactable(splash_blocking)
-                .show(&ctx, |ui| {
-                    let mut sui = ui.new_child(UiBuilder::new().max_rect(full).id_salt("phone-splash-inner"));
-                    sui.set_clip_rect(full);
-                    if splash_alpha < 1.0 {
-                        sui.multiply_opacity(splash_alpha);
-                    }
-                    sui.painter().rect_filled(full, 0.0, s.surface);
-                    if splash_blocking {
-                        sui.interact(full, egui::Id::new("phone-splash-block"), egui::Sense::click_and_drag());
-                    }
-                    let mut bui = sui.new_child(UiBuilder::new().max_rect(full).id_salt("phone-splash-brand"));
-                    bui.set_clip_rect(full);
-                    nikgob_md3e::screens::brand::loading(&mut bui);
-                });
+            paint_splash(&ctx, full, s.surface, splash_alpha, splash_blocking);
         }
         FrameOut {
             back_unhandled,
@@ -879,6 +907,8 @@ impl MobileUi {
             wants_keyboard: ctx.egui_wants_keyboard_input(),
             light_status_bar: !Theme::get(&ctx).dark,
             keep_screen_on: self.player.is_open() && self.player.lyrics && state.player.status == Status::Playing,
+            open_url: page_open_url,
+            copy_text: page_copy_text,
         }
     }
 
@@ -913,6 +943,7 @@ impl MobileUi {
             (_, Some(Route::Stream(page))) => detail::stream(ui, frame, &page, state, out),
             (_, Some(Route::Mix { key, world })) => detail::mix(ui, frame, key, world.as_deref(), state, out),
             (_, Some(Route::History)) => history::show(ui, frame, state, out),
+            (_, Some(Route::Settings)) => self.settings.show(ui, frame, state, out),
             (_, Some(route)) => PageOut::nav(self.desktop_page(ui, frame, &route, state, !matches!(route, Route::Devices), out)),
         }
     }
@@ -972,6 +1003,28 @@ impl MobileUi {
             Tab::Search | Tab::Settings => {}
         }
     }
+}
+
+fn paint_splash(ctx: &Context, full: Rect, surface: egui::Color32, alpha: f32, blocking: bool) {
+    egui::Area::new(egui::Id::new("phone-splash"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(full.min)
+        .fade_in(false)
+        .interactable(blocking)
+        .show(ctx, |ui| {
+            let mut sui = ui.new_child(UiBuilder::new().max_rect(full).id_salt("phone-splash-inner"));
+            sui.set_clip_rect(full);
+            if alpha < 1.0 {
+                sui.multiply_opacity(alpha);
+            }
+            sui.painter().rect_filled(full, 0.0, surface);
+            if blocking {
+                sui.interact(full, egui::Id::new("phone-splash-block"), egui::Sense::click_and_drag());
+            }
+            let mut bui = sui.new_child(UiBuilder::new().max_rect(full).id_salt("phone-splash-brand"));
+            bui.set_clip_rect(full);
+            nikgob_md3e::screens::brand::loading(&mut bui);
+        });
 }
 
 #[cfg(test)]

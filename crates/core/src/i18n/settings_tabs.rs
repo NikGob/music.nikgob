@@ -154,6 +154,7 @@ pub struct SettingsTabsStrings {
     pub lfm_api_hint: &'static str,
     pub reset_demo_title: &'static str,
     pub name_hint: &'static str,
+    pub autostart_release_only: &'static str,
     pub need_youtube: &'static str,
     pub move_btn: &'static str,
     pub masters_dir_title: &'static str,
@@ -346,6 +347,7 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     lfm_api_hint: "Создай бесплатное API-приложение на last.fm/api/account/create и вставь API Key и Shared Secret:",
     reset_demo_title: "Сбросить демо-профиль?",
     name_hint: "Имя",
+    autostart_release_only: "Автозапуск доступен только для release-сборки",
     need_youtube: "Нужен YouTube Music",
     move_btn: "Перенести…",
     masters_dir_title: "Выбери диск или папку для FLAC-оригиналов",
@@ -536,6 +538,7 @@ pub static EN: SettingsTabsStrings = SettingsTabsStrings {
     lfm_api_hint: "Create a free API app at last.fm/api/account/create and paste its API Key and Shared Secret:",
     reset_demo_title: "Reset the demo profile?",
     name_hint: "Name",
+    autostart_release_only: "Autostart requires a release build",
     need_youtube: "YouTube Music required",
     move_btn: "Move…",
     masters_dir_title: "Choose a disk or folder for FLAC masters",
@@ -806,5 +809,7 @@ mod tests {
         assert_eq!(EN.remove_keys, "Remove key & secret");
         assert_eq!(RU.lfm_signin, "Войти в Last.fm");
         assert_eq!(EN.lfm_signin, "Sign in to Last.fm");
+        assert_eq!(RU.autostart_release_only, "Автозапуск доступен только для release-сборки");
+        assert_eq!(EN.autostart_release_only, "Autostart requires a release build");
     }
 }

@@ -316,16 +316,19 @@ pub fn afloat(painter: &Painter, pos: Pos2, galley: &std::sync::Arc<egui::Galley
     (whole, std::sync::Arc::new(out))
 }
 
-/// The level's shadow under a container of this shape.
+/// The level's two-layer soft shadow (wide ambient bloom + tight downward key
+/// shadow, tuned to the active dark/light theme) under a container of this shape.
 pub fn shadow(painter: &Painter, rect: Rect, radii: Radii, elevation: Elevation) {
     if elevation == Elevation::Level0 {
         return;
     }
-    painter.add(
-        elevation
-            .shadow()
-            .as_shape(rect, radii.clamped(rect).whole_points()),
-    );
+    let dark = crate::Theme::get(painter.ctx()).dark;
+    let rounding = radii.clamped(rect).whole_points();
+    for layer in elevation.shadow_layers(dark) {
+        if layer.color.a() > 0 {
+            painter.add(layer.as_shape(rect, rounding));
+        }
+    }
 }
 
 /// The state layer: the content colour over the container at `opacity`.
@@ -664,5 +667,53 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shadow_level0_emits_no_shapes() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 34.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            shadow(ui.painter(), rect, Radii::all(17.0), Elevation::Level0);
+        });
+        out.textures_delta.clear();
+        assert!(out.shapes.is_empty(), "Level0 must emit no shadow shapes");
+    }
+
+    #[test]
+    fn shadow_emits_two_theme_aware_layers() {
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 34.0));
+        let radii = Radii::all(17.0);
+        let rounding = radii.clamped(rect).whole_points();
+
+        let run_for = |dark: bool| {
+            let ctx = egui::Context::default();
+            crate::Theme::set(&ctx, crate::Theme::new(crate::ColorScheme::baseline(dark), dark));
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                shadow(ui.painter(), rect, radii, Elevation::Level2);
+            });
+            out.textures_delta.clear();
+            let rects: Vec<RectShape> = out
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Rect(r) => Some(r),
+                    _ => None,
+                })
+                .collect();
+            let expected = Elevation::Level2.shadow_layers(dark);
+            assert_eq!(rects.len(), 2, "dark={dark} must emit ambient + key shadow shapes");
+            for (emitted, layer) in rects.iter().zip(expected.iter()) {
+                let want = layer.as_shape(rect, rounding);
+                assert_eq!(emitted.fill, want.fill);
+                assert_eq!(emitted.rect, want.rect);
+            }
+            rects
+        };
+
+        let light = run_for(false);
+        let dark = run_for(true);
+        assert_ne!(light[0].fill, dark[0].fill, "ambient shadow adapts to dark vs light theme");
+        assert_ne!(light[1].fill, dark[1].fill, "key shadow adapts to dark vs light theme");
     }
 }

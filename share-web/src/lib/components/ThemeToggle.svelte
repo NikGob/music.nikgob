@@ -1,14 +1,17 @@
 <script lang="ts">
+	import { useLocale } from '$lib/locale.svelte';
 	import Icon from './Icon.svelte';
 	import { toggleTheme } from './theme';
+
+	const i18n = useLocale();
 </script>
 
 <!-- The visible icon follows CSS (data-theme / system scheme), so SSR and hydration agree. -->
 <button
 	type="button"
 	class="icon-button state toggle"
-	aria-label="Сменить тему"
-	title="Сменить тему"
+	aria-label={i18n.t.toggleTheme}
+	title={i18n.t.toggleTheme}
 	onclick={() => toggleTheme()}
 >
 	<span class="glyph sun"><Icon name="sun" size={22} /></span>

@@ -98,6 +98,7 @@ impl Md3eUi {
             "devices" => S::MeshDevices,
             "keep-masters" => S::MeshKeepMasters,
             "api" => S::ApiEnabled,
+            "system" | "name" => S::UserName,
             _ => S::CoverClickPause,
         });
     }

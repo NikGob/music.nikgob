@@ -1,19 +1,26 @@
 <script lang="ts">
+	import { serviceDisplayName } from '$lib/i18n';
+	import { useLocale } from '$lib/locale.svelte';
 	import { SERVICES, type ServiceMeta } from '$lib/services';
 	import type { ServiceLinks } from '$lib/types';
 	import Logo from './Logo.svelte';
 	import ServiceIcon from './ServiceIcon.svelte';
+	import { watchAppLaunch } from './app-launch';
 	import { isSearchLink } from './theme';
 
 	let {
 		links,
 		openAppUrl,
-		onappmiss
+		onappmiss,
+		onappopen
 	}: {
 		links: ServiceLinks;
 		openAppUrl: string | null;
 		onappmiss: () => void;
+		onappopen?: () => void;
 	} = $props();
+
+	const i18n = useLocale();
 
 	interface Row {
 		meta: ServiceMeta;
@@ -35,23 +42,22 @@
 	const primary = $derived(rowsOf('primary'));
 	const bottom = $derived(rowsOf('bottom'));
 
-	// A custom scheme fails silently when the app is not installed: if the page
-	// still has focus a moment later, offer the download.
+	let cancelAppWatch: (() => void) | null = null;
+
+	$effect(() => () => {
+		cancelAppWatch?.();
+		cancelAppWatch = null;
+	});
+
+	// A custom scheme fails silently when the app is not installed: wait for
+	// cold-start focus handoff before offering the download, and auto-dismiss
+	// the fallback if the app steals focus shortly after.
 	function openApp() {
-		let left = false;
-		const markLeft = () => (left = true);
-		const onVisibility = () => {
-			if (document.visibilityState === 'hidden') left = true;
-		};
-		window.addEventListener('blur', markLeft, { once: true });
-		window.addEventListener('pagehide', markLeft, { once: true });
-		document.addEventListener('visibilitychange', onVisibility);
-		setTimeout(() => {
-			window.removeEventListener('blur', markLeft);
-			window.removeEventListener('pagehide', markLeft);
-			document.removeEventListener('visibilitychange', onVisibility);
-			if (!left && document.visibilityState === 'visible' && document.hasFocus()) onappmiss();
-		}, 2400);
+		cancelAppWatch?.();
+		cancelAppWatch = watchAppLaunch({
+			onMiss: onappmiss,
+			onHandoff: onappopen
+		});
 	}
 </script>
 
@@ -59,8 +65,8 @@
 	<li>
 		<a class="row state press" href={row.href} target="_blank" rel="noopener noreferrer">
 			<ServiceIcon service={row.meta.key} />
-			<span class="name">{row.meta.name}</span>
-			<span class="pill">{row.search ? 'Найти' : 'Слушать'}</span>
+			<span class="name">{serviceDisplayName(row.meta, i18n.locale)}</span>
+			<span class="pill">{row.search ? i18n.t.find : i18n.t.listen}</span>
 		</a>
 	</li>
 {/snippet}
@@ -72,12 +78,12 @@
 				<Logo size={30} />
 			</span>
 			<span class="name app-name">music.nikgob</span>
-			<span class="pill app-pill">Открыть</span>
+			<span class="pill app-pill">{i18n.t.openApp}</span>
 		</a>
 	{/if}
 
 	{#if primary.length > 0}
-		<ul class="list" aria-label="Стриминговые сервисы">
+		<ul class="list" aria-label={i18n.t.streamingServicesAria}>
 			{#each primary as row (row.meta.key)}
 				{@render serviceRow(row)}
 			{/each}
@@ -88,7 +94,7 @@
 		{#if primary.length > 0}
 			<hr class="divider" />
 		{/if}
-		<ul class="list" aria-label="Другие сервисы">
+		<ul class="list" aria-label={i18n.t.otherServicesAria}>
 			{#each bottom as row (row.meta.key)}
 				{@render serviceRow(row)}
 			{/each}

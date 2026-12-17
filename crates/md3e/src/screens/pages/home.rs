@@ -649,7 +649,7 @@ pub fn show_on(ui: &mut Ui, state: &ViewState, pages: &mut PageState, stage: &St
             }
             match section {
                 Section::Shortcuts => shortcuts(ui, grid, i, stage.live, state, out),
-                Section::Mixes => mixes(ui, grid, i, stage.live, state, out),
+                Section::Mixes => mixes(ui, grid, i, stage.live, state, pages, out),
                 Section::ListenAgain => listen_again(ui, grid, i, stage.live, state, pages, out),
                 Section::OfDay => of_day(ui, grid, i, stage.live, state, out),
                 Section::FromLibrary => from_library(ui, grid, i, stage.live, state, out),
@@ -889,17 +889,21 @@ fn name_prompt(ui: &mut Ui, grid: Grid, pages: &mut PageState, out: &mut Vec<Com
         name_answer(pages, name, skip, done || field.submitted, out);
         return;
     }
-    c.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let field = crate::components::TextField::new(&mut pages.name_draft, t.name_field)
-            .width((ui.available_width() - buttons).max(120.0))
-            .id_salt("home-name-field")
-            .show(ui);
-        let name = nikgob_view::user_name(&pages.name_draft);
-        let skip = ui.add(Button::new(words.skip).style(Style::Text).id_salt("home-name-skip")).clicked();
-        let done = ui.add(Button::new(words.done).style(Style::Filled).enabled(!name.is_empty()).id_salt("home-name-done")).clicked();
-        name_answer(pages, name, skip, done || field.submitted, out);
-    });
+    c.allocate_ui_with_layout(
+        vec2(c.available_width(), crate::components::textfield::HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let field = crate::components::TextField::new(&mut pages.name_draft, t.name_field)
+                .width((ui.available_width() - buttons).max(120.0))
+                .id_salt("home-name-field")
+                .show(ui);
+            let name = nikgob_view::user_name(&pages.name_draft);
+            let skip = ui.add(Button::new(words.skip).style(Style::Text).id_salt("home-name-skip")).clicked();
+            let done = ui.add(Button::new(words.done).style(Style::Filled).enabled(!name.is_empty()).id_salt("home-name-done")).clicked();
+            name_answer(pages, name, skip, done || field.submitted, out);
+        },
+    );
 }
 
 /// What the name card was answered: «Пропустить» (`skip`) asks no more,
@@ -1143,6 +1147,7 @@ fn mix_row(
     lanes: &[&LaneCard],
     live: bool,
     state: &ViewState,
+    pages: &mut PageState,
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let h = &state.home;
@@ -1167,7 +1172,7 @@ fn mix_row(
             .collect()
     });
     if grid.width < COMPACT_BELOW {
-        return compact_mix_row(ui, grid, rect, name, liked, lanes, first, wave_at, with_new, live, state, changes, out);
+        return compact_mix_row(ui, grid, rect, name, liked, lanes, first, wave_at, with_new, live, state, pages, changes, out);
     }
     let pitch = grid.tile(per) + GUTTER;
     let at = row::Row {
@@ -1180,11 +1185,14 @@ fn mix_row(
         live,
         bleed: 0.0,
     };
+    let bass = pages.levels_bass;
+    let remote = state.target.is_some();
+    let mut wants_bass = false;
     let near = row::show(ui, grid, at, |ui, i, cell| {
         changes.card(ui, i, cell, refresh::place(cell, grid.left, pitch), |ui, old| {
             match old {
                 Some(MixItem::Liked(p)) => {
-                    let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, &mut Vec::new());
+                    let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, 0.0, false, &mut Vec::new());
                     return;
                 }
                 Some(MixItem::Lane(l)) => {
@@ -1199,7 +1207,17 @@ fn mix_row(
                 None => {}
             }
             if let Some(p) = liked.filter(|_| i == 0) {
-                nav = cards::liked_playlist(ui, cell, p, liked_playing(state, p), state.player.status, song_s(state), out).or(nav.take());
+                let is_playing = liked_playing(state, p);
+                if live
+                    && is_playing
+                    && state.player.status == Status::Playing
+                    && !remote
+                    && !Theme::get(ui.ctx()).reduced_motion
+                    && ui.is_rect_visible(cell)
+                {
+                    wants_bass = true;
+                }
+                nav = cards::liked_playlist(ui, cell, p, is_playing, state.player.status, song_s(state), bass, remote, out).or(nav.take());
                 return;
             }
             if i == wave_at {
@@ -1217,6 +1235,9 @@ fn mix_row(
             nav = cards::mix(ui, cell, l, with_new, can_blend, playing, state.player.status, click, None, out).or(nav.take());
         });
     });
+    if wants_bass {
+        pages.wants_bass = true;
+    }
     if near {
         ask_more(ui.ctx(), HomeRow::Mixes, first + lanes.len(), out);
     }
@@ -1239,6 +1260,7 @@ fn compact_mix_row(
     with_new: bool,
     live: bool,
     state: &ViewState,
+    pages: &mut PageState,
     changes: refresh::Changes<MixItem>,
     out: &mut Vec<Command>,
 ) -> Option<Route> {
@@ -1249,11 +1271,14 @@ fn compact_mix_row(
     let n = first + lanes.len();
     let top = rect.top() + HEADER_H + HEADER_GAP;
     let mut nav = None;
+    let bass = pages.levels_bass;
+    let remote = state.target.is_some();
+    let mut wants_bass = false;
     let near = compact_row(ui, grid, top, name, card_w, card_h, COMPACT_MIX_GAP, n, 8, live, |child, i, cell| {
         changes.card(child, i, cell, i, |ui, old| {
             match old {
                 Some(MixItem::Liked(p)) => {
-                    let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, &mut Vec::new());
+                    let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, 0.0, false, &mut Vec::new());
                     return;
                 }
                 Some(MixItem::Lane(l)) => {
@@ -1268,7 +1293,17 @@ fn compact_mix_row(
                 None => {}
             }
             if let Some(p) = liked.filter(|_| i == 0) {
-                nav = cards::liked_playlist(ui, cell, p, liked_playing(state, p), state.player.status, song_s(state), out).or(nav.take());
+                let is_playing = liked_playing(state, p);
+                if live
+                    && is_playing
+                    && state.player.status == Status::Playing
+                    && !remote
+                    && !Theme::get(ui.ctx()).reduced_motion
+                    && ui.is_rect_visible(cell)
+                {
+                    wants_bass = true;
+                }
+                nav = cards::liked_playlist(ui, cell, p, is_playing, state.player.status, song_s(state), bass, remote, out).or(nav.take());
                 return;
             }
             if i == wave_at {
@@ -1283,6 +1318,9 @@ fn compact_mix_row(
             nav = cards::mix(ui, cell, l, with_new, can_blend, playing, state.player.status, click, None, out).or(nav.take());
         });
     });
+    if wants_bass {
+        pages.wants_bass = true;
+    }
     if near {
         ask_more(ui.ctx(), HomeRow::Mixes, n, out);
     }
@@ -1313,7 +1351,7 @@ fn lane_key(l: &LaneCard) -> u64 {
     refresh::key((l.key, &l.title, &l.artists, l.covers.first(), &l.new_cover))
 }
 
-fn mixes(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
+fn mixes(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
     let lanes: Vec<&LaneCard> = state.home.lanes.iter().collect();
     let local_only = state.prefs.mixes_downloaded_only;
     let s = Theme::get(ui.ctx()).scheme;
@@ -1342,7 +1380,7 @@ fn mixes(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, out: 
             out.push(Command::SetPref(nikgob_view::PrefPatch::MixesWithNew(p == 1)));
         }
         let cards = Rect::from_min_max(pos2(rect.left(), rect.top() + extra), rect.max);
-        nav = mix_row(ui, grid, cards, "mixes", liked_playlist(state), &lanes, live, state, out);
+        nav = mix_row(ui, grid, cards, "mixes", liked_playlist(state), &lanes, live, state, pages, out);
     });
     nav
 }

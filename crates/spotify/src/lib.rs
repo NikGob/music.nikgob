@@ -140,6 +140,62 @@ impl SpotifyConfig {
     }
 }
 
+/// Summary of a silent decrypted audio probe ([`Spotify::verify_live`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioProbe {
+    pub bytes: u64,
+    pub duration_ms: Option<u64>,
+    pub gain_db: Option<f32>,
+    pub kbps: Option<u32>,
+}
+
+/// Result of a live librespot playback/spclient verification (works with
+/// `LoginInput::Playback` alone, even without a Developer Dashboard Web API app).
+#[derive(Clone, Debug)]
+pub struct PlaybackLiveCheck {
+    pub username: Option<String>,
+    pub country: Option<String>,
+    pub premium: Option<bool>,
+    pub track_meta: Result<String, String>,
+    pub artist_albums: Result<usize, String>,
+    pub artist_top_tracks: Result<usize, String>,
+    pub audio: Result<AudioProbe, String>,
+    pub audio_key_refused: bool,
+}
+
+impl PlaybackLiveCheck {
+    pub fn ok(&self) -> bool {
+        self.premium == Some(true)
+            && self.track_meta.is_ok()
+            && self.artist_albums.is_ok()
+            && self.artist_top_tracks.is_ok()
+            && self.audio.is_ok()
+    }
+}
+
+/// Result of a non-destructive live Spotify verification pass.
+#[derive(Clone, Debug)]
+pub struct LiveCheck {
+    pub account: Account,
+    pub search_tracks: Result<usize, String>,
+    pub liked_total: Result<usize, String>,
+    pub playlists: Result<usize, String>,
+    pub saved_albums: Result<usize, String>,
+    pub followed_artists: Result<usize, String>,
+    pub audio: Option<Result<AudioProbe, String>>,
+}
+
+impl LiveCheck {
+    pub fn ok(&self) -> bool {
+        self.account.is_logged_in()
+            && self.search_tracks.is_ok()
+            && self.liked_total.is_ok()
+            && self.playlists.is_ok()
+            && self.saved_albums.is_ok()
+            && self.audio.as_ref().is_none_or(Result::is_ok)
+    }
+}
+
 /// How the account relates to a playlist, which decides what reads it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Access {
@@ -520,6 +576,17 @@ impl Spotify {
             .or_else(|| lock(&self.state).saved.personal_client_id.clone())
     }
 
+    /// Waits until background credential restore has finished.
+    pub async fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while lock(&self.state).restoring {
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     // ---- restore ---------------------------------------------------------
 
     async fn restore(self: Arc<Self>, configured_client: Option<String>, lazy_start: bool) {
@@ -824,15 +891,130 @@ impl Spotify {
         Ok((code, flow.verifier, guard))
     }
 
+    /// Headless sign-in (for `nikgobd` on a Raspberry Pi or SSH server): never
+    /// launches a local browser. Calls `on_url` with the Spotify authorize URL,
+    /// binds the loopback callback port when available, and accepts either the
+    /// loopback redirect (e.g. via SSH port forwarding) or a manually pasted
+    /// redirect URL delivered through `manual_redirect`.
+    pub async fn login_headless(
+        &self,
+        input: LoginInput,
+        on_url: impl FnOnce(&str),
+        manual_redirect: Option<tokio::sync::oneshot::Receiver<String>>,
+    ) -> Result<(), StreamError> {
+        match input {
+            LoginInput::Browser => match self.personal_client_id().as_deref().and_then(Grant::personal) {
+                Some(grant) => self.login_web_headless(grant, on_url, manual_redirect).await,
+                None => Err(StreamError::NotConfigured),
+            },
+            LoginInput::PersonalApp { client_id } => match Grant::personal(&client_id) {
+                Some(grant) => self.login_web_headless(grant, on_url, manual_redirect).await,
+                None => Err(StreamError::NotConfigured),
+            },
+            LoginInput::Playback => self.login_playback_headless(on_url, manual_redirect).await,
+            LoginInput::Cookies(_) => Err(StreamError::Unsupported),
+        }
+    }
+
+    async fn headless_code(
+        &self,
+        grant: &Grant,
+        on_url: impl FnOnce(&str),
+        manual_redirect: Option<tokio::sync::oneshot::Receiver<String>>,
+    ) -> Result<(String, String, PromptGuard<'_>), StreamError> {
+        let listener = match auth::listen_for_redirect(grant.redirect_port) {
+            Ok(l) => Some(l),
+            Err(_) if manual_redirect.is_some() => None,
+            Err(e) => return Err(self.fail(e)),
+        };
+        let flow = auth::begin(grant);
+        let (cancel, cancelled) = watch::channel(false);
+        if let Some(old) = lock(&self.login_cancel).replace(cancel) {
+            let _ = old.send(true);
+        }
+        {
+            let mut st = lock(&self.state);
+            st.prompt = Some(Some(LoginPrompt::OpenUrl(flow.url.clone())));
+            st.failure = None;
+        }
+        let guard = PromptGuard(self, flow.url.clone());
+        on_url(&flow.url);
+        let code = match (listener, manual_redirect) {
+            (Some(l), Some(mut rx)) => {
+                let mut wait_cancel = cancelled.clone();
+                tokio::select! {
+                    res = auth::wait_for_code(l, &flow.state, cancelled) => res.map_err(|e| self.fail(e))?,
+                    pasted = &mut rx => {
+                        let raw = pasted.map_err(|_| self.fail(AuthError::Cancelled))?;
+                        auth::parse_redirect_url(&raw, &flow.state).map_err(|e| self.fail(e))?
+                    }
+                    _ = wait_cancel.changed() => {
+                        return Err(self.fail(AuthError::Cancelled));
+                    }
+                }
+            }
+            (Some(l), None) => auth::wait_for_code(l, &flow.state, cancelled)
+                .await
+                .map_err(|e| self.fail(e))?,
+            (None, Some(mut rx)) => {
+                let mut wait_cancel = cancelled;
+                tokio::select! {
+                    pasted = &mut rx => {
+                        let raw = pasted.map_err(|_| self.fail(AuthError::Cancelled))?;
+                        auth::parse_redirect_url(&raw, &flow.state).map_err(|e| self.fail(e))?
+                    }
+                    _ = wait_cancel.changed() => {
+                        return Err(self.fail(AuthError::Cancelled));
+                    }
+                }
+            }
+            (None, None) => return Err(self.fail(AuthError::PortBusy(grant.redirect_port))),
+        };
+        Ok((code, flow.verifier, guard))
+    }
+
+    async fn login_web_headless(
+        &self,
+        grant: Grant,
+        on_url: impl FnOnce(&str),
+        manual_redirect: Option<tokio::sync::oneshot::Receiver<String>>,
+    ) -> Result<(), StreamError> {
+        let epoch = self.epoch();
+        let (code, verifier, _prompt) = self.headless_code(&grant, on_url, manual_redirect).await?;
+        self.finish_login_web(grant, &code, &verifier, epoch).await
+    }
+
+    async fn login_playback_headless(
+        &self,
+        on_url: impl FnOnce(&str),
+        manual_redirect: Option<tokio::sync::oneshot::Receiver<String>>,
+    ) -> Result<(), StreamError> {
+        let epoch = self.epoch();
+        let generation = self.sessions.generation();
+        let grant = Grant::playback();
+        let (code, verifier, _prompt) = self.headless_code(&grant, on_url, manual_redirect).await?;
+        self.finish_login_playback(grant, &code, &verifier, epoch, generation).await
+    }
+
     /// The Web API sign-in with the user's own app. Verified with `GET /me`
     /// on a scratch client before anything is kept: an account without
     /// Premium (its plan, or Spotify refusing the app for its owner) ends
     /// signed out with [`premium_required_in`].
     async fn login_web(&self, grant: Grant) -> Result<(), StreamError> {
         let epoch = self.epoch();
-        let endpoints = self.web.endpoints().clone();
         let (code, verifier, _prompt) = self.browser_code(&grant).await?;
-        let response = auth::exchange_code(&self.http, &endpoints.token, &grant, &code, &verifier)
+        self.finish_login_web(grant, &code, &verifier, epoch).await
+    }
+
+    async fn finish_login_web(
+        &self,
+        grant: Grant,
+        code: &str,
+        verifier: &str,
+        epoch: u64,
+    ) -> Result<(), StreamError> {
+        let endpoints = self.web.endpoints().clone();
+        let response = auth::exchange_code(&self.http, &endpoints.token, &grant, code, verifier)
             .await
             .map_err(|e| self.fail(e))?;
         let token = StoredToken::from_response(&grant.client_id, response, None)
@@ -865,6 +1047,8 @@ impl Spotify {
             }
             let generation = self.store.rotate(slot);
             self.web.install(token.clone());
+            self.web.set_probes(api::Probes::default());
+            self.apply_probes(&st.saved);
             st.restoring = false;
             st.add_slot(slot);
             st.saved.personal_client_id = Some(grant.client_id.clone());
@@ -920,8 +1104,19 @@ impl Spotify {
         let generation = self.sessions.generation();
         let grant = Grant::playback();
         let (code, verifier, _prompt) = self.browser_code(&grant).await?;
+        self.finish_login_playback(grant, &code, &verifier, epoch, generation).await
+    }
+
+    async fn finish_login_playback(
+        &self,
+        grant: Grant,
+        code: &str,
+        verifier: &str,
+        epoch: u64,
+        generation: u64,
+    ) -> Result<(), StreamError> {
         let token_url = self.web.endpoints().token.clone();
-        let response = auth::exchange_code(&self.http, &token_url, &grant, &code, &verifier)
+        let response = auth::exchange_code(&self.http, &token_url, &grant, code, verifier)
             .await
             .map_err(|e| self.fail(e))?;
         // The new session replaces the current one only once it is known to
@@ -1134,6 +1329,9 @@ impl Spotify {
         let mut found: HashMap<String, StreamTrack> = HashMap::new();
         let mut missing: Vec<String> = Vec::new();
         for id in ids {
+            if id.is_empty() {
+                continue;
+            }
             match self.tracks.get(id) {
                 Some(t) => {
                     found.insert(id.clone(), t);
@@ -1311,7 +1509,7 @@ impl Spotify {
         let client = self.web()?;
         let raw = client.album(id).await?;
         let mut album = convert::album(&raw).ok_or(StreamError::Unavailable)?;
-        let mut next = raw.tracks.as_ref().and_then(|p| p.next_offset());
+        let mut next = raw.tracks.as_ref().and_then(|p| p.next_offset_after(0));
         let mut pages = 0;
         while let Some(offset) = next
             && pages < MAX_PAGES
@@ -1322,7 +1520,7 @@ impl Spotify {
                     .iter()
                     .filter_map(|t| convert::track(t, Some(&raw))),
             );
-            next = page.next_offset();
+            next = page.next_offset_after(offset);
             pages += 1;
         }
         self.fill_isrcs(client, &mut album.tracks).await;
@@ -1357,7 +1555,7 @@ impl Spotify {
         {
             let page = client.artist_albums(id, o).await?;
             albums.extend(page.items.iter().cloned());
-            offset = page.next_offset();
+            offset = page.next_offset_after(o);
             pages += 1;
         }
         // Newest first; the listing is grouped by kind.
@@ -1415,8 +1613,9 @@ impl Spotify {
         let (mut next, mut read) = match first {
             Some(e) => {
                 playlist.tracks = convert::entries(e);
-                let read = e.offset.unwrap_or(0) + e.items.len() as u32;
-                (e.next.is_some().then_some(read), read)
+                let read = e.offset.unwrap_or(0).saturating_add(e.items.len() as u32);
+                let has_next = e.next.as_deref().is_some_and(|n| !n.is_empty());
+                (has_next.then_some(read), read)
             }
             None if total > 0 => (Some(0), 0),
             None => (None, 0),
@@ -1430,8 +1629,9 @@ impl Spotify {
                 break;
             }
             playlist.tracks.extend(convert::entries(&page));
-            read = offset + page.items.len() as u32;
-            next = page.next.is_some().then_some(read);
+            read = offset.saturating_add(page.items.len() as u32);
+            let has_next = page.next.as_deref().is_some_and(|n| !n.is_empty());
+            next = (has_next && read > offset).then_some(read);
             pages += 1;
         }
         if total > 0 && read == 0 {
@@ -1454,7 +1654,44 @@ impl Spotify {
                     .iter()
                     .filter_map(|s| convert::track(&s.track, None)),
             );
-            offset = page.next_offset();
+            offset = page.next_offset_after(o);
+            pages += 1;
+        }
+        Ok(out)
+    }
+
+    /// Saved albums in the user's Spotify library (`GET /me/albums`), paged.
+    pub async fn saved_albums(&self) -> Result<Vec<StreamAlbum>, StreamError> {
+        let client = self.web()?;
+        let mut out = Vec::new();
+        let mut offset = Some(0);
+        let mut pages = 0;
+        while let Some(o) = offset
+            && pages < MAX_PAGES
+        {
+            let page = client.saved_albums(o).await?;
+            out.extend(page.items.iter().filter_map(|s| convert::album(&s.album)));
+            offset = page.next_offset_after(o);
+            pages += 1;
+        }
+        Ok(out)
+    }
+
+    /// Followed artists (`GET /me/following?type=artist`), cursor-paged.
+    /// Needs the `user-follow-read` scope.
+    pub async fn followed_artists(&self) -> Result<Vec<StreamArtist>, StreamError> {
+        let client = self.web()?;
+        let mut out = Vec::new();
+        let mut after: Option<String> = None;
+        let mut pages = 0;
+        while pages < MAX_PAGES {
+            let page = client.followed_artists(after.as_deref()).await?;
+            out.extend(page.items.iter().filter_map(convert::artist));
+            let next = page.next_after();
+            if next.is_none() || next == after {
+                break;
+            }
+            after = next;
             pages += 1;
         }
         Ok(out)
@@ -1478,7 +1715,7 @@ impl Spotify {
                     .iter()
                     .filter_map(|p| convert::playlist(p, me.as_deref())),
             );
-            offset = page.next_offset();
+            offset = page.next_offset_after(o);
             pages += 1;
         }
         Ok(out)
@@ -1554,6 +1791,32 @@ impl Spotify {
                     ..Suggestions::default()
                 });
             }
+            SuggestionFeed::Followings => {
+                let artists = match self.followed_artists().await {
+                    Ok(a) => a,
+                    Err(StreamError::Http { status: 403 }) => {
+                        log::info!("spotify: {feed:?}: the sign-in lacks user-follow-read");
+                        return Ok(Suggestions {
+                            needs_reconnect: true,
+                            ..Suggestions::default()
+                        });
+                    }
+                    Err(e) => return Err(e),
+                };
+                let n = artists.len();
+                return Ok(Suggestions {
+                    artists: artists
+                        .into_iter()
+                        .enumerate()
+                        .map(|(rank, a)| SuggestedArtist {
+                            artist: nikgob_core::streaming::ArtistRef::new(Some(a.id), a.name),
+                            kind: SuggestionKind::Followed,
+                            weight: rank_weight(rank, n),
+                        })
+                        .collect(),
+                    ..Suggestions::default()
+                });
+            }
             _ => return Err(StreamError::Unsupported),
         };
         let (tracks, artists) = match answer {
@@ -1601,6 +1864,183 @@ impl Spotify {
         session::artist_top_tracks(&s, id)
             .await
             .map_err(|e| StreamError::Network(e.to_string()))
+    }
+
+    /// Runs a read-only end-to-end verification against Spotify (search, liked
+    /// head, playlists, saved albums, followed artists, and optionally a
+    /// silent librespot OggS stream header + seek check without audio output).
+    pub async fn verify_live(&self, include_audio: bool) -> LiveCheck {
+        let account = self.account();
+        let search_tracks = self
+            .search_now("Daft Punk Discovery")
+            .await
+            .map(|r| r.tracks.len())
+            .map_err(|e| e.to_string());
+        let liked_total = self
+            .liked_head_now()
+            .await
+            .map(|h| h.total.unwrap_or(h.tracks.len() as u32) as usize)
+            .map_err(|e| e.to_string());
+        let playlists = self
+            .my_playlists_now()
+            .await
+            .map(|p| p.len())
+            .map_err(|e| e.to_string());
+        let saved_albums = self
+            .saved_albums()
+            .await
+            .map(|a| a.len())
+            .map_err(|e| e.to_string());
+        let followed_artists = self
+            .followed_artists()
+            .await
+            .map(|a| a.len())
+            .map_err(|e| e.to_string());
+        let audio = if include_audio {
+            Some(self.verify_audio_silent("0DiWol3AO6WpXZgp0goxAV").await)
+        } else {
+            None
+        };
+        LiveCheck {
+            account,
+            search_tracks,
+            liked_total,
+            playlists,
+            saved_albums,
+            followed_artists,
+            audio,
+        }
+    }
+
+    /// Whether a reusable librespot playback credential is stored.
+    pub fn has_playback_grant(&self) -> bool {
+        lock(&self.state).playback.is_some()
+    }
+
+    /// Runs a silent live verification of the librespot playback session
+    /// (metadata + decrypted `OggS` header + mid-stream seek, zero audio
+    /// output). Works with `LoginInput::Playback` even without a Web API app.
+    pub async fn verify_playback_live(&self) -> PlaybackLiveCheck {
+        let Some((credential, generation)) = self.playback_credential() else {
+            return PlaybackLiveCheck {
+                username: None,
+                country: None,
+                premium: None,
+                track_meta: Err("no playback grant stored".into()),
+                artist_albums: Err("no playback grant stored".into()),
+                artist_top_tracks: Err("no playback grant stored".into()),
+                audio: Err("no playback grant stored".into()),
+                audio_key_refused: false,
+            };
+        };
+        let session = match self.sessions.get(credential, generation).await {
+            Ok(s) => s,
+            Err(e) => {
+                let msg = format!("session connect failed: {e}");
+                return PlaybackLiveCheck {
+                    username: None,
+                    country: None,
+                    premium: None,
+                    track_meta: Err(msg.clone()),
+                    artist_albums: Err(msg.clone()),
+                    artist_top_tracks: Err(msg.clone()),
+                    audio: Err(msg),
+                    audio_key_refused: false,
+                };
+            }
+        };
+        self.note_session(&session).await;
+        let username = Some(session.username());
+        let country = Some(session.country()).filter(|c| !c.is_empty());
+        let premium = lock(&self.state).premium();
+        let default_track_id = "0DiWol3AO6WpXZgp0goxAV"; // Daft Punk - One More Time
+        let artist_id = "4tZwfgrHOc3mvqYlEYSvVi"; // Daft Punk
+        let track_meta = session::track_by_id(&session, default_track_id)
+            .await
+            .map(|t| format!("{} — {} (isrc={:?})", t.artist_line(), t.title, t.isrc))
+            .map_err(|e| e.to_string());
+        let artist_albums = session::artist(&session, artist_id)
+            .await
+            .map(|a| a.albums.len())
+            .map_err(|e| e.to_string());
+        let top = session::artist_top_tracks(&session, artist_id).await;
+        // Prefer the artist's #1 top track in this account's market so market
+        // restrictions cannot mask audio-key diagnostics.
+        let probe_track_id = top
+            .as_ref()
+            .ok()
+            .and_then(|list| list.first())
+            .map(|t| t.id.id.clone())
+            .unwrap_or_else(|| default_track_id.to_owned());
+        let artist_top_tracks = top.map(|t| t.len()).map_err(|e| e.to_string());
+        let (audio, audio_key_refused) = match audio::open(&session, &probe_track_id, premium).await {
+            Ok(opened) => (Self::probe_opened_silent(opened).await, false),
+            Err(e) => {
+                let detail = if e.key_refused {
+                    format!("audio key refused by Spotify (librespot #1649) for {probe_track_id}: {}", e.error)
+                } else {
+                    format!("open {probe_track_id}: {}", e.error)
+                };
+                (Err(detail), e.key_refused)
+            }
+        };
+        PlaybackLiveCheck {
+            username,
+            country,
+            premium,
+            track_meta,
+            artist_albums,
+            artist_top_tracks,
+            audio,
+            audio_key_refused,
+        }
+    }
+
+    /// Opens `track_id` via librespot and verifies the decrypted `OggS` header
+    /// and mid-stream seek without touching any audio output device.
+    async fn verify_audio_silent(&self, track_id: &str) -> Result<AudioProbe, String> {
+        let opened = self
+            .open_track(track_id.to_owned())
+            .await
+            .map_err(|e| e.to_string())?;
+        Self::probe_opened_silent(opened).await
+    }
+
+    async fn probe_opened_silent(mut opened: audio::Opened) -> Result<AudioProbe, String> {
+        use std::io::{Read, Seek, SeekFrom};
+        tokio::task::spawn_blocking(move || {
+            let mut head = [0u8; 4];
+            opened
+                .body
+                .read_exact(&mut head)
+                .map_err(|e| format!("read header: {e}"))?;
+            if &head != b"OggS" {
+                return Err(format!("unexpected header bytes: {head:02x?}"));
+            }
+            let bytes = opened.body.len();
+            let duration_ms = opened.duration.map(|d| d.as_millis() as u64);
+            let gain_db = opened.gain_db;
+            let kbps = Some(opened.kbps);
+            if bytes > 4096 {
+                opened
+                    .body
+                    .seek(SeekFrom::Start(bytes / 2))
+                    .map_err(|e| format!("seek mid-stream: {e}"))?;
+                let mut probe = [0u8; 1024];
+                opened
+                    .body
+                    .read_exact(&mut probe)
+                    .map_err(|e| format!("read mid-stream: {e}"))?;
+            }
+            Ok(AudioProbe {
+                bytes,
+                duration_ms,
+                gain_db,
+                kbps,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     // ---- audio -------------------------------------------------------------
@@ -1931,6 +2371,7 @@ impl StreamService for Spotify {
             SuggestionFeed::TopTracksHalfYear,
             SuggestionFeed::TopArtistsHalfYear,
             SuggestionFeed::RecentlyPlayed,
+            SuggestionFeed::Followings,
         ]
     }
 

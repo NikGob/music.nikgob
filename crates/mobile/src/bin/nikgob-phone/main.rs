@@ -78,15 +78,22 @@ fn default_data() -> PathBuf {
         .map_or_else(|| PathBuf::from("nikgob-phone"), |d| d.data_dir().to_owned())
 }
 
-/// The demo's fake YouTube Music and Deezer (their new singles for Главная).
+/// The demo's fake streaming services (YouTube Music, Deezer, Spotify, SoundCloud).
 fn demo_streams() -> Vec<Arc<dyn StreamService>> {
     let yt = FakeService::new(Service::Youtube)
         .with_new_release("utada", "kaze", "風の歌", 23)
         .with_new_release("bjork", "aurora", "Aurora", 9);
     let dz = FakeService::new(Service::Deezer).with_new_release("daft", "voyager2", "Voyager 2", 12);
+    let sp = FakeService::spotify().logged_out();
+    let sc = FakeService::new(Service::Soundcloud).logged_out();
     yt.set_audio_secs(180.0);
     dz.set_audio_secs(180.0);
-    vec![Arc::new(yt) as Arc<dyn StreamService>, Arc::new(dz) as Arc<dyn StreamService>]
+    vec![
+        Arc::new(yt) as Arc<dyn StreamService>,
+        Arc::new(dz) as Arc<dyn StreamService>,
+        Arc::new(sp) as Arc<dyn StreamService>,
+        Arc::new(sc) as Arc<dyn StreamService>,
+    ]
 }
 
 fn build_config(opts: &CliOptions) -> Result<PhoneConfig, String> {
@@ -168,12 +175,12 @@ impl eframe::App for Phone {
             reduced_motion: false,
             desktop_mouse: false,
         };
-        let clip_text = {
+        let (clip_text, ui_copy, ui_open_url) = {
             let state = self.host.runtime.state();
             // A screenshot run may lay states the demo cannot reach over it.
             let faked = self.shot.as_ref().and_then(|s| s.overlay(&state));
             let shown: &nikgob_view::ViewState = faked.as_ref().unwrap_or(&*state);
-            let _out = self.ui.frame_out(ui, &env, shown, &mut self.commands);
+            let fo = self.ui.frame_out(ui, &env, shown, &mut self.commands);
             let clip = state
                 .clipboard
                 .as_ref()
@@ -182,11 +189,17 @@ impl eframe::App for Phone {
             if let Some(s) = self.shot.as_mut() {
                 s.frame(&ctx, &mut self.ui, shown, &mut self.commands, &mut self.knobs);
             }
-            clip
+            (clip, fo.copy_text, fo.open_url)
         };
         if let Some((id, text)) = clip_text {
             self.copied = id;
             ctx.copy_text(text);
+        }
+        if let Some(text) = ui_copy {
+            ctx.copy_text(text);
+        }
+        if let Some(url) = ui_open_url {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
         }
         self.host.runtime.send_all(self.commands.drain(..));
         let screen = ctx.content_rect();

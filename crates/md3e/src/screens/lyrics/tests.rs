@@ -225,8 +225,7 @@
             for (unit, by) in [(LYRICS_BY_LETTERS, By::Letters), (LYRICS_BY_SYLLABLES, By::Syllables), (LYRICS_BY_WORDS, By::Words)] {
                 let calm = Prefs { lyrics_style: anim, lyrics_unit: unit, wave_syllables_only: true, ..Prefs::default() };
                 let case = format!("style {anim}, unit {unit}");
-                let expected_calm = if style == Style::Wave { CALM } else { Look { style, by } };
-                assert_eq!(style_for(&calm, &lines_only), expected_calm, "{case}");
+                assert_eq!(style_for(&calm, &lines_only), CALM, "{case}");
                 let paced = Prefs { wave_syllables_only: false, ..calm.clone() };
                 assert_eq!(style_for(&paced, &lines_only), Look { style, by }, "{case}");
                 for timed in [&worded, &syllabled] {
@@ -973,10 +972,15 @@
                 was = g;
             }
             let near = |t: f32| moving_layout(painter, &b.forced, rest, t);
-            for (g, rest) in [(near(1e-4), &from), (near(1.0 - 1e-4), &to)] {
-                assert!((g.rect.height() - rest.rect.height()).abs() < 0.01);
-                assert!((g.rect.width() - rest.rect.width()).abs() < 0.05);
-            }
+            let at_zero = moving_layout(painter, &b.forced, rest, 0.0);
+            assert!((at_zero.rect.height() - from.rect.height()).abs() < 0.01);
+            assert!((at_zero.rect.width() - from.rect.width()).abs() < 0.05);
+            let g0 = near(1e-4);
+            assert!((g0.rect.height() - from.rect.height()).abs() < 0.01);
+            assert!((g0.rect.width() - to.rect.width() * rest.0 / rest.1).abs() < 0.05);
+            let g1 = near(1.0 - 1e-4);
+            assert!((g1.rect.height() - to.rect.height()).abs() < 0.01);
+            assert!((g1.rect.width() - to.rect.width()).abs() < 0.05);
         });
     }
 
@@ -1084,13 +1088,13 @@
                     assert!(close(pair[0].1, pair[1].0), "{pair:?}");
                 }
             }
-            // «домой» over 1.0 s: consonants stay crisp and equal while the
+            // «домой» over 1.0 s: consonants stay bounded and equal while the
             // two vowels absorb the sustained time.
             let len = |(a, b): (f32, f32)| b - a;
             assert!(close(len(b[0]), len(b[2])) && close(len(b[0]), len(b[4])));
             assert!(close(len(b[1]), len(b[3])));
-            assert!(len(b[0]) < 0.10, "consonant stays bounded: {}", len(b[0]));
-            assert!(len(b[3]) > 3.0 * len(b[2]), "vowels carry the hold: {} vs {}", len(b[3]), len(b[2]));
+            assert!(len(b[0]) < 0.15, "consonant stays bounded: {}", len(b[0]));
+            assert!(len(b[3]) > 2.0 * len(b[2]), "vowels carry the hold: {} vs {}", len(b[3]), len(b[2]));
             // The karaoke front by letters, on the times exactly, crosses
             // the «д» in its vowel-weighted share, not by a fifth.
             let k = Timing::build(&l, &g, Look { style: Style::Karaoke, by: By::Letters }, 0.0, Ease::EXACT).unwrap();
@@ -1790,10 +1794,11 @@
                         assert_eq!(glyphs.len(), text.chars().count(), "{case}: the line was not painted with its timing");
                         // Focus by syllables or words has no fill: the word
                         // sung and the word to come are one tone, the
-                        // line's, and not the lit one.
-                        if style == 1 && !letters {
+                        // line's, and not the lit one (unless «Спокойный Фокус»
+                        // fell back to lighting the whole line).
+                        if style == 1 && !letters && timing != "calm" {
                             // (A guessed «Свет» has only just been sung.)
-                            if timing != "guessed" && timing != "calm" {
+                            if timing != "guessed" {
                                 assert_eq!(glyphs[0], glyphs[13], "{case}: «Свет» and «ложится» differ");
                             }
                             assert!(!close(glyphs[0].unwrap(), lit), "{case}: the line is lit whole");
@@ -1804,7 +1809,7 @@
                             assert!(close(c.unwrap(), lit), "{case}: letter {k} is {:?}, lit is {lit:?}", c.unwrap());
                         }
                         // «ложится» is still to come.
-                        let whole = (style == 1 && letters) || (timing == "calm" && style == 2);
+                        let whole = (style == 1 && letters) || timing == "calm";
                         for (k, c) in glyphs[13..].iter().enumerate() {
                             assert_eq!(close(c.unwrap(), lit), whole, "{case}: letter {} is {:?}", 13 + k, c.unwrap());
                         }
@@ -1932,9 +1937,9 @@
     }
 
     /// A growing line is one layout scaled: each letter moves along the
-    /// line evenly, a little every frame, with one small shift at most (off
-    /// the small resting layout), where a layout at every whole size on the
-    /// way shook the letters against each other.
+    /// line evenly, a little every frame, with zero mid-growth shifts, where
+    /// a layout at every whole size on the way shook the letters against each
+    /// other.
     #[test]
     fn a_growing_lines_letters_keep_their_places() {
         with_painter(|painter| {
@@ -1957,7 +1962,7 @@
                 }
                 was = now;
             }
-            assert!(shifts <= 1, "{shifts} shifts");
+            assert_eq!(shifts, 0, "{shifts} shifts");
             // Above the small resting size it is the big layout, scaled.
             let size = rest.0 + (rest.1 - rest.0) * 0.5;
             for (x, b) in xs(&*moving_layout(painter, text, rest, 0.5)).iter().zip(&big) {
@@ -2121,29 +2126,30 @@
     /// under default karaoke smoothing («Караоке» by syllables).
     #[test]
     fn long_syllables_stretch_their_vowels_rather_than_consonants() {
-        // Short vs long «же»: consonant caps smoothly while vowel absorbs the hold.
+        // Short vs long «же»: short flows evenly, long caps consonant smoothly while vowel absorbs the hold.
         let zhe: Vec<char> = "же".chars().collect();
         let short = syllable_letter_durations(&zhe, 0.15);
         let long = syllable_letter_durations(&zhe, 1.5);
         assert!(close(short.iter().sum(), 0.15) && close(long.iter().sum(), 1.5));
-        assert!(long[0] < 0.10, "«ж» must stay crisp on a 1.5s hold: {}", long[0]);
+        assert!(close(short[0], short[1]), "short syllable flows evenly: {short:?}");
+        assert!(long[0] < 0.15, "«ж» must stay bounded on a 1.5s hold: {}", long[0]);
         assert!(long[1] > 1.35, "«е» must carry the hold: {}", long[1]);
         assert!(long[1] / long[0] > short[1] / short[0] * 3.0);
 
-        // Consonant cluster «страх» held for 1.8s: «а» carries >75% of the syllable.
+        // Consonant cluster «страх» held for 1.8s: «а» carries >65% of the syllable.
         let strah: Vec<char> = "страх".chars().collect();
         let d = syllable_letter_durations(&strah, 1.8);
         assert!(close(d.iter().sum(), 1.8));
-        assert!(d[3] > 1.35, "«а» carries the hold: {d:?}");
-        assert!(d[0] < 0.10 && d[4] < 0.10, "onset and coda stay crisp: {d:?}");
+        assert!(d[3] > 1.20, "«а» carries the hold: {d:?}");
+        assert!(d[0] < 0.15 && d[4] < 0.15, "onset and coda stay bounded: {d:?}");
 
         // English silent trailing 'e' («love»), prevocalic 'y' («you»), vocalic 'y' («sky»).
         let love = syllable_letter_durations(&"love".chars().collect::<Vec<_>>(), 1.5);
-        assert!(love[1] > 1.15 && love[3] < 0.12, "«o» holds, silent «e» does not: {love:?}");
+        assert!(love[1] > 1.05 && love[3] < 0.15, "«o» holds, silent «e» does not: {love:?}");
         let you = syllable_letter_durations(&"you".chars().collect::<Vec<_>>(), 1.5);
-        assert!(you[0] < 0.12 && you[1] + you[2] > 1.35, "«ou» holds, onset «y» is brief: {you:?}");
+        assert!(you[0] < 0.15 && you[1] + you[2] > 1.35, "«ou» holds, onset «y» is brief: {you:?}");
         let sky = syllable_letter_durations(&"sky".chars().collect::<Vec<_>>(), 1.5);
-        assert!(sky[2] > 1.25 && sky[0] < 0.12 && sky[1] < 0.12, "vocalic «y» holds: {sky:?}");
+        assert!(sky[2] > 1.20 && sky[0] < 0.15 && sky[1] < 0.15, "vocalic «y» holds: {sky:?}");
 
         // Vowelless and kana pieces degrade gracefully without NaNs.
         for text in ["в", "ммм", "かな"] {
@@ -2719,4 +2725,315 @@
         ctx.set_visuals(egui::Visuals::light());
         let d = run(1.5);
         assert!(!Arc::ptr_eq(&c, &d), "atlas recreation must invalidate cached lyric galleys");
+    }
+
+    /// Short and normal-pace words distribute duration evenly across letters
+    /// without vowel/consonant speed whipsaws, while genuinely sustained
+    /// syllables ramp smoothly into holding their vowel.
+    #[test]
+    fn short_words_flow_evenly_while_held_syllables_linger_on_vowels() {
+        // Normal/short «если»: vowels and consonants share time evenly.
+        let esli: Vec<char> = "если".chars().collect();
+        for dur in [0.25, 0.40, 0.45] {
+            let d = syllable_letter_durations(&esli, dur);
+            assert!(close(d.iter().sum(), dur));
+            assert!(d.windows(2).all(|w| close(w[0], w[1])), "dur {dur}: {d:?}");
+        }
+        // Long word sung at a normal speaking pace (~0.10 s/letter) stays even.
+        let word_long: Vec<char> = "космоцветок".chars().collect();
+        let d = syllable_letter_durations(&word_long, 1.1);
+        assert!(close(d.iter().sum(), 1.1));
+        assert!(d.windows(2).all(|w| close(w[0], w[1])), "normal-pace long word: {d:?}");
+
+        // Soft sign and punctuation are gently lighter without a 4x speed jump.
+        let zdes = syllable_letter_durations(&"здесь".chars().collect::<Vec<_>>(), 0.35);
+        assert!(zdes[4] / zdes[0] >= 0.5 && zdes[4] < zdes[0], "soft sign: {zdes:?}");
+        let punct = syllable_letter_durations(&"если,".chars().collect::<Vec<_>>(), 0.35);
+        assert!(punct[4] / punct[0] >= 0.45 && punct[4] < punct[0], "comma: {punct:?}");
+
+        // Sustained hold ramps smoothly and monotonically from 0.45 s to 1.25 s.
+        let zhe: Vec<char> = "же".chars().collect();
+        let mut prev_share = 0.0f32;
+        for step in 0..=16 {
+            let dur = 0.45 + step as f32 * 0.05;
+            let d = syllable_letter_durations(&zhe, dur);
+            let share = d[1] / dur;
+            assert!(share >= prev_share - 1e-5, "step {step} ({dur}s): {prev_share} -> {share}");
+            prev_share = share;
+        }
+        assert!(prev_share > 0.85, "full hold on 1.25 s «же»: {prev_share}");
+
+        // End-to-end Karaoke by letters (smooth 90%, light 80%) sweeps «если»
+        // at a steady pace with no vowel/consonant whipsaw.
+        with_painter(|painter| {
+            let mut l = line(1.0, Some(2.0), "если");
+            l.words = vec![word(1.0, 1.4, "если")];
+            let g = fixed_layout(painter, &l.text, 32.0);
+            let prefs = Prefs { lyrics_smooth: 0.9, lyrics_light_speed: 0.8, ..Prefs::default() };
+            let t = Timing::of(&l, &g, Look { style: Style::Karaoke, by: By::Letters }, Pace::of(&prefs), 32.0).unwrap();
+            let run = &t.front.runs[0];
+            let paces: Vec<f32> = (0..4)
+                .map(|k| {
+                    let (x0, x1) = t.xs[k];
+                    (x1 - x0) / (run.reached(x1) - run.reached(x0)).max(1e-4)
+                })
+                .collect();
+            let (low, high) = paces.iter().fold((f32::MAX, 0.0f32), |a, &v| (a.0.min(v), a.1.max(v)));
+            assert!(high / low < 1.35, "even sweep across «если»: {paces:?}");
+        });
+    }
+
+    /// The Wave preset («Волна») lands right on each word's vocal beat without
+    /// double-lag from `Ease::late`, and paces the last letter smoothly without
+    /// compressing or snapping it at the end of the run.
+    #[test]
+    fn wave_preset_lands_on_the_beat_without_double_lag_or_last_letter_snap() {
+        use nikgob_view::presets::Area;
+        let names = Area::Lyrics.names_in(nikgob_core::i18n::Locale::En);
+        let wave_idx = names.iter().position(|n| *n == "Wave").unwrap();
+        let prefs = Area::Lyrics.with(&Prefs::first_start(), wave_idx);
+        let look = Look::of(&prefs);
+        let pace = Pace::of(&prefs);
+        assert_eq!(look, Look { style: Style::Wave, by: By::Letters });
+
+        with_painter(|painter| {
+            let mut l = line(1.0, Some(3.0), "если ты рядом да");
+            l.words = vec![word(1.0, 1.4, "если "), word(1.4, 1.9, "ты "), word(1.9, 2.2, "рядом "), word(2.2, 2.42, "да")];
+            let g = fixed_layout(painter, &l.text, 32.0);
+            let t = Timing::of(&l, &g, look, pace, 32.0).unwrap();
+            // Every word's first letter starts right on its vocal onset (zero lag).
+            for s in &t.syllables {
+                let onset = t.lit[s.glyphs.0].expect("first letter timed");
+                assert!((onset - s.start).abs() < 1e-4, "lag on word starting at {}: got {onset}", s.start);
+            }
+            // The final word «да» (2.20..2.42) lights its last letter smoothly
+            // near the midpoint, neither lagging nor snapping to 2.42.
+            let last = t.syllables.last().unwrap();
+            let first_lit = t.lit[last.glyphs.0].unwrap();
+            let last_lit = t.lit[last.glyphs.1 - 1].unwrap();
+            assert!((first_lit - 2.2).abs() < 1e-4);
+            assert!(last_lit > 2.27 && last_lit < 2.35, "last letter onset should be smooth: {last_lit}");
+
+            // At 0 ms offset on the beat, Wave's light and jump are already
+            // actively rising through the onset rather than lagging behind.
+            let rise = pace.rise(Style::Wave);
+            let window = smooth_window(look, pace);
+            let spread = (window / pace.jump).max(JUMP_EASE);
+            assert!(light_over(0.0, rise, window) > 0.40, "light on beat: {}", light_over(0.0, rise, window));
+            assert!(jump_over(0.0, pace.jump, spread) > 0.50, "jump on beat: {}", jump_over(0.0, pace.jump, spread));
+        });
+    }
+
+    /// Karaoke with «Если нет времени слов → Спокойный Фокус» on line-synced
+    /// lyrics falls back to whole-line calm Focus instead of sweeping guessed
+    /// word/letter timestamps.
+    #[test]
+    fn karaoke_with_calm_fallback_lights_line_synced_lyrics_whole() {
+        let lines_only = line(1.0, Some(5.0), "Свет из окна ложится");
+        let prefs = Prefs {
+            lyrics_style: 0,
+            lyrics_unit: nikgob_view::LYRICS_BY_SYLLABLES,
+            wave_syllables_only: true,
+            ..Prefs::default()
+        };
+        assert_eq!(style_for(&prefs, std::slice::from_ref(&lines_only)), CALM);
+        let close_c = |a: Color32, b: Color32| a.to_array().iter().zip(b.to_array()).all(|(x, y)| x.abs_diff(y) <= 3);
+        let (glyphs, lit) = painted_glyphs(&prefs, &lines_only, 1.5);
+        assert!(close_c(glyphs[0].unwrap(), lit), "first letter lit");
+        assert!(close_c(glyphs[13].unwrap(), lit), "last word lit whole on calm fallback");
+    }
+
+    /// Fast back-to-back lines finish their trailing highlight at natural 1.0×
+    /// playback speed while `hold` stays 1.0 through completion and then eases
+    /// smoothly to 0 over `RETIRE_FADE_S` (even if `focus` has already decayed
+    /// below 0.01), under Karaoke, Wave, and Focus.
+    #[test]
+    fn retiring_line_finishes_at_natural_speed_and_eases_hold_after_sweep() {
+        with_painter(|painter| {
+            let mut l = line(1.0, Some(2.4), "быстро бежим к цели");
+            l.words = vec![word(1.0, 1.5, "быстро "), word(1.5, 2.0, "бежим "), word(2.0, 2.15, "к "), word(2.15, 2.4, "цели")];
+            let g = fixed_layout(painter, &l.text, 32.0);
+            let prefs = Prefs { lyrics_smooth: 0.9, lyrics_light_speed: 0.8, ..Prefs::default() };
+            let pace = Pace::of(&prefs);
+            for by in [By::Letters, By::Syllables, By::Words] {
+                let look = Look { style: Style::Karaoke, by };
+                let t = Timing::of(&l, &g, look, pace, 32.0).unwrap();
+                let finish = t.finish_time(look, pace).expect("karaoke finish time");
+                let last_run = t.front.runs.len() - 1;
+                // Still mid-tail right at handoff (2.40 s) because of high smooth.
+                assert!(t.front.head(last_run, 2.40).is_finite(), "{by:?}: expected active tail at 2.40");
+                let (mut st, hold0) = RetireState::step(None, Duration::from_secs_f64(2.384), true, 1.0, Some(finish));
+                assert_eq!(hold0, 1.0);
+                let mut prev_hold = 1.0f32;
+                let mut saw_mid_fade = false;
+                for frame in 1..=60 {
+                    let pos = Duration::from_secs_f64(2.384 + f64::from(frame) * 0.016);
+                    // Simulate focus decaying all the way to 0 before the tail finishes.
+                    let focus = (1.0 - f32::from(frame as u16) * 0.1).max(0.0);
+                    let (next_st, hold) = RetireState::step(Some(st), pos, false, focus, Some(finish));
+                    assert_eq!(next_st.sung, pos, "{by:?} frame {frame}: sung must advance at natural 1.0x");
+                    assert!(hold <= prev_hold + 1e-6, "{by:?} frame {frame}: hold must ease monotonically");
+                    if pos.as_secs_f64() < finish {
+                        assert_eq!(hold, 1.0, "{by:?} frame {frame}: hold stays 1.0 while sweeping");
+                        assert!(next_st.active_retire(), "{by:?}: stays out of early-out while sweeping");
+                    } else if hold > 0.05 && hold < 0.95 {
+                        saw_mid_fade = true;
+                        assert!(next_st.active_retire(), "{by:?}: stays active through hold fade");
+                    }
+                    prev_hold = hold;
+                    st = next_st;
+                }
+                assert!(saw_mid_fade, "{by:?}: hold must ease smoothly over RETIRE_FADE_S");
+                assert_eq!(t.front.head(last_run, st.sung.as_secs_f64()), f32::INFINITY, "{by:?}: reaches 100% lit");
+                assert!(prev_hold < 0.01 && !st.active_retire(), "{by:?}: settles cleanly to 0");
+            }
+
+            // Clipped 100 ms final word under Wave also finishes cleanly at 1.0×.
+            let mut clipped = line(1.0, Some(2.4), "скоро да");
+            clipped.words = vec![word(1.0, 2.3, "скоро "), word(2.3, 2.4, "да")];
+            let gc = fixed_layout(painter, &clipped.text, 32.0);
+            let wave_pace = Pace::of(&Prefs { lyrics_smooth: 0.45, lyrics_light_speed: 0.65, ..Prefs::default() });
+            let wave_look = Look { style: Style::Wave, by: By::Letters };
+            let tw = Timing::of(&clipped, &gc, wave_look, wave_pace, 32.0).unwrap();
+            let finish = tw.finish_time(wave_look, wave_pace).expect("wave finish time");
+            let last_lit = tw.lit.iter().flatten().copied().fold(f32::NEG_INFINITY, f32::max);
+            let (mut st, _) = RetireState::step(None, Duration::from_secs_f64(2.384), true, 1.0, Some(finish));
+            let mut hold = 1.0;
+            let mut t_s = 2.384;
+            while t_s < finish + 0.005 {
+                t_s += 0.016;
+                let (next_st, h) = RetireState::step(Some(st), Duration::from_secs_f64(t_s), false, 0.2, Some(finish));
+                st = next_st;
+                hold = h;
+            }
+            let lit_v = light_over(st.sung.as_secs_f32() - last_lit, wave_pace.rise(Style::Wave), smooth_window(wave_look, wave_pace));
+            assert!(lit_v > 0.95 && hold > 0.9, "wave final letter finishes cleanly: lit={lit_v} hold={hold}");
+
+            // Focus returns the last piece's end time as its finish_time.
+            let focus_look = Look { style: Style::Focus, by: By::Words };
+            let tf = Timing::of(&clipped, &gc, focus_look, wave_pace, 32.0).unwrap();
+            let f_end = tf.finish_time(focus_look, wave_pace).expect("focus finish time");
+            assert!((f_end - 2.4).abs() < 1e-3, "focus finish_time: {f_end}");
+        });
+    }
+
+    /// Overlapping real word timings finish naturally without truncation, while
+    /// pathological metadata tails are capped at `RETIRE_MAX_WAIT` past
+    /// retirement; line-synced `paced_words` still caps guessed words at `next`.
+    #[test]
+    fn retiring_line_preserves_overlapping_words_and_caps_pathological_tails() {
+        let ms = Duration::from_millis;
+        let (cur, _) = RetireState::step(None, ms(2380), true, 1.0, Some(2.85));
+        // Real vocal overlap finishing 450 ms past handoff: holds 1.0 until 2.85 s,
+        // then eases smoothly to 0 over RETIRE_FADE_S (0.20 s).
+        let (r1, h1) = RetireState::step(Some(cur), ms(2400), false, 0.8, Some(2.85));
+        assert_eq!(r1.retired_at, Some(ms(2400)));
+        assert_eq!(h1, 1.0);
+        let (r2, h2) = RetireState::step(Some(r1), ms(2800), false, 0.0, Some(2.85));
+        assert_eq!(h2, 1.0, "still finishing real vocal overlap at 2.80 s");
+        assert!(r2.active_retire());
+        let (r3, h3) = RetireState::step(Some(r2), ms(2950), false, 0.0, Some(2.85));
+        assert!(h3 > 0.4 && h3 < 0.6, "halfway through 0.20 s fade: {h3}");
+        let (r4, h4) = RetireState::step(Some(r3), ms(3060), false, 0.0, Some(2.85));
+        assert_eq!(h4, 0.0);
+        assert!(!r4.active_retire());
+
+        // Pathological metadata ending 5 s past retirement: capped at retired_at + RETIRE_MAX_WAIT.
+        let (p1, ph1) = RetireState::step(Some(cur), ms(2400), false, 0.8, Some(7.5));
+        assert_eq!(ph1, 1.0);
+        let (p2, ph2) = RetireState::step(Some(p1), ms(3200), false, 0.0, Some(7.5));
+        assert_eq!(ph2, 1.0, "still inside 0.85 s safety cap");
+        let (p3, ph3) = RetireState::step(Some(p2), ms(3350), false, 0.0, Some(7.5));
+        assert!(ph3 > 0.4 && ph3 < 0.6, "fading after cap at 3.25 s: {ph3}");
+        let (p4, ph4) = RetireState::step(Some(p3), ms(3460), false, 0.0, Some(7.5));
+        assert_eq!(ph4, 0.0);
+        assert!(!p4.active_retire());
+
+        // Line-synced `paced_words` still respects `next` when `l.end > next`.
+        let p = paced_words(&line(1.0, Some(2.8), "раз два"), Some(ms(2400)));
+        assert!((p.words.last().unwrap().end.as_secs_f32() - 2.4).abs() < 1e-3);
+    }
+
+    /// Seeking backward/forward freezes a retiring line immediately so skipped
+    /// or unsung words never light up; pausing holds position steady.
+    #[test]
+    fn retiring_line_freezes_on_seek_and_never_falsely_lights_unsung_words() {
+        let ms = Duration::from_millis;
+        let finish = Some(2.65);
+        let (cur, _) = RetireState::step(None, ms(2200), true, 1.0, finish);
+
+        // Seek backward while retiring: freezes and stays frozen on later ticks.
+        let (back, h_back) = RetireState::step(Some(cur), ms(1000), false, 0.6, finish);
+        assert!(back.frozen && back.sung == ms(2200) && close(h_back, 0.6) && !back.active_retire());
+        let (back2, h_back2) = RetireState::step(Some(back), ms(1016), false, 0.4, finish);
+        assert!(back2.frozen && back2.sung == ms(2200) && close(h_back2, 0.4) && !back2.active_retire());
+
+        // Big seek forward (> RETIRE_JUMP): freezes and never rushes the skipped line.
+        let (fwd, h_fwd) = RetireState::step(Some(cur), ms(15_000), false, 0.5, finish);
+        assert!(fwd.frozen && fwd.sung == ms(2200) && close(h_fwd, 0.5) && !fwd.active_retire());
+        let (fwd2, h_fwd2) = RetireState::step(Some(fwd), ms(15_016), false, 0.3, finish);
+        assert!(fwd2.frozen && fwd2.sung == ms(2200) && close(h_fwd2, 0.3) && !fwd2.active_retire());
+
+        // Paused on retirement (pos unchanged): holds position steady without advancing.
+        let (paused, h_p) = RetireState::step(Some(cur), ms(2200), false, 0.9, finish);
+        assert!(!paused.frozen && paused.sung == ms(2200) && h_p == 1.0);
+        let (paused2, h_p2) = RetireState::step(Some(paused), ms(2200), false, 0.5, finish);
+        assert!(!paused2.frozen && paused2.sung == ms(2200) && h_p2 == 1.0);
+    }
+
+    /// Building `Timing` once from `big` at `rest.1` gives 100% cache hits
+    /// across focus growth and maps Karaoke/Wave/Focus cleanly onto scaled
+    /// galleys via `timed_line_scaled`.
+    #[test]
+    fn timing_cache_hits_across_focus_growth_and_scales_front_cleanly() {
+        with_painter(|painter| {
+            let ctx = painter.ctx();
+            let mut l = line(1.0, Some(3.0), "космо цветок сияет");
+            l.words = vec![
+                word(1.0, 1.5, "кос"),
+                word(1.5, 1.9, "мо "),
+                word(1.9, 2.4, "цветок "),
+                word(2.4, 3.0, "сияет"),
+            ];
+            let rest = (20.0, 26.0);
+            let small = fixed_layout(painter, &l.text, rest.0);
+            let big = fixed_layout(painter, &l.text, rest.1);
+            let prefs = Prefs::default();
+            let pace = Pace::of(&prefs);
+            for style in [Style::Karaoke, Style::Wave, Style::Focus] {
+                let look = Look { style, by: By::Letters };
+                let first = timing_of(ctx, &l, &big, look, pace, rest.1).expect("timing");
+                assert!(first.span_x > 0.0);
+                for step in 0..=40 {
+                    let focus = step as f32 / 40.0;
+                    let size = rest.0 + (rest.1 - rest.0) * focus;
+                    let cached = timing_of(ctx, &l, &big, look, pace, rest.1).expect("cached timing");
+                    assert!(Arc::ptr_eq(&first, &cached), "{style:?} step {step}: must hit cache");
+                    let g = moving_layout_between(&small, &big, rest, focus);
+                    let scale_x = if focus > 0.0 {
+                        size / rest.1
+                    } else {
+                        let g_span: f32 = g.rows.iter().flat_map(|r| &r.row.glyphs).map(|gl| gl.advance_width).sum();
+                        g_span / cached.span_x
+                    };
+                    let rect = Rect::from_min_size(pos2(0.0, 0.0), g.size());
+                    timed_line_scaled(
+                        painter,
+                        &g,
+                        rect,
+                        &cached,
+                        scale_x,
+                        Duration::from_secs_f32(1.7),
+                        focus,
+                        1.0,
+                        size,
+                        look,
+                        Color32::GRAY,
+                        Color32::WHITE,
+                        &prefs,
+                        None,
+                    );
+                }
+            }
+        });
     }

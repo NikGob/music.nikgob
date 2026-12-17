@@ -1,7 +1,9 @@
 <script lang="ts">
+	import { useLocale } from '$lib/locale.svelte';
 	import Icon from './Icon.svelte';
 
 	let { url, onresult }: { url: string; onresult: (ok: boolean) => void } = $props();
+	const i18n = useLocale();
 
 	let copied = $state(false);
 	let resetTimer: ReturnType<typeof setTimeout> | undefined;
@@ -49,8 +51,8 @@
 <button
 	type="button"
 	class={['icon-button', 'state', { copied }]}
-	aria-label="Скопировать ссылку"
-	title="Скопировать ссылку"
+	aria-label={i18n.t.copyLink}
+	title={i18n.t.copyLink}
 	onclick={copy}
 >
 	{#if copied}

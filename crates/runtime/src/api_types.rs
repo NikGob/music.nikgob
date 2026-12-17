@@ -227,11 +227,21 @@ pub struct RuntimeOptions {
     /// connection, so `ViewState::network_offline` starts `true` before
     /// `start_enrich()` and `start_streams()` run.
     pub initial_network_offline: bool,
+    /// True when launched unattended via OS sign-in `--autostart` (minimized
+    /// to tray): defers heavy startup builds, disk walks, background compute,
+    /// and enrichment until the window opens or an interactive/playback
+    /// command arrives.
+    pub autostart: bool,
 }
 
 impl Default for RuntimeOptions {
     fn default() -> Self {
-        Self { background_compute: true, userdata_export: true, initial_network_offline: false }
+        Self {
+            background_compute: true,
+            userdata_export: true,
+            initial_network_offline: false,
+            autostart: false,
+        }
     }
 }
 
@@ -325,6 +335,10 @@ impl Runtime {
                     w.streaming.schedule = schedule;
                     w.compute = options.background_compute;
                     w.userdata_export = options.userdata_export;
+                    w.autostart_deferred = options.autostart;
+                    if options.autostart {
+                        w.streaming.set_initial_hidden();
+                    }
                     w.run(rx, pb_rx, in_rx);
                 })
                 .expect("spawn runtime thread")
@@ -339,8 +353,10 @@ impl Runtime {
             worker_id,
             streams,
         };
-        rt.send(Command::LoadHome);
-        rt.send(Command::LoadLibrary);
+        if !options.autostart {
+            rt.send(Command::LoadLibrary);
+            rt.send(Command::LoadHome);
+        }
         rt
     }
 

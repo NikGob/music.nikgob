@@ -276,8 +276,10 @@ fn device_index(d: SoundDevice) -> u8 {
 #[cfg(test)]
 static BENCH_GPU: AtomicBool = AtomicBool::new(false);
 
-/// The session goes this long after its last use.
-pub(crate) const KEEP_LOADED: Duration = Duration::from_secs(20);
+/// The session goes this long after its last use (longer than `analysis_gap`
+/// plus preview fetch latency so consecutive previews do not reload the ONNX
+/// model every ~25 s).
+pub(crate) const KEEP_LOADED: Duration = Duration::from_secs(90);
 /// A failed download or load is not tried again for this long.
 const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 

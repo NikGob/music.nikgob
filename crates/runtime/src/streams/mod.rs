@@ -393,6 +393,12 @@ pub(crate) struct Streams {
 }
 
 impl Streams {
+    pub(crate) fn set_initial_hidden(&mut self) {
+        self.window_visible = false;
+        self.window_focused = false;
+        self.window_known = true;
+    }
+
     pub(crate) fn new(internal: Sender<Internal>) -> Self {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -663,7 +669,9 @@ impl Worker {
         self.retry_clip_misses_once();
         self.retry_tracklist_misses_once();
         self.publish_accounts();
-        self.likes_tick();
+        if !self.autostart_deferred && !self.streams_idle() {
+            self.likes_tick();
+        }
         self.publish_wishlist();
     }
 
@@ -750,6 +758,9 @@ impl Worker {
         self.streaming.window_focused = focused;
         self.streaming.window_known = true;
         log::debug!("window: visible {visible}, focused {focused}");
+        if visible {
+            self.wake_from_autostart();
+        }
         if visible && gained && !self.effective_offline() {
             self.likes_if_stale();
         }

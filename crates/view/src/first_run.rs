@@ -153,6 +153,7 @@ impl Choices {
 /// value in `start` (the prefs the first run began with) and `c`.
 pub fn apply(p: &mut Prefs, start: &Prefs, c: &Choices) {
     let local = c.picks.has(Source::LocalOnly);
+    let streaming = !local && c.picks.services().next().is_some();
     let on = |was: bool, s: Source| !local && (was || c.picks.has(s));
     p.spotify_enabled = on(start.spotify_enabled, Source::Spotify);
     p.youtube_enabled = on(start.youtube_enabled, Source::YouTube);
@@ -160,7 +161,20 @@ pub fn apply(p: &mut Prefs, start: &Prefs, c: &Choices) {
     // Deezer is a catalogue without an account whose songs play from
     // YouTube Music: it goes with the other services.
     p.deezer_enabled = !local && start.deezer_enabled;
-    p.mixes_downloaded_only = local || start.mixes_downloaded_only;
+    p.mixes_downloaded_only = if local {
+        true
+    } else if streaming || c.keep() == Some(Keep::Listen) {
+        false
+    } else {
+        start.mixes_downloaded_only
+    };
+    p.library_only_downloaded = if local {
+        true
+    } else if streaming || c.keep() == Some(Keep::Listen) {
+        false
+    } else {
+        start.library_only_downloaded
+    };
     p.like_downloads = match c.keep() {
         Some(Keep::Files) => true,
         Some(Keep::Listen) => false,
@@ -219,7 +233,7 @@ mod tests {
         apply(&mut p, &start, &Choices { picks: picks(&[Source::Spotify]), keep: None });
         assert!(p.spotify_enabled, "off on a first start, on when picked");
         assert_eq!((p.youtube_enabled, p.soundcloud_enabled, p.deezer_enabled), (start.youtube_enabled, start.soundcloud_enabled, start.deezer_enabled));
-        assert_eq!(p.mixes_downloaded_only, start.mixes_downloaded_only);
+        assert!(!p.library_only_downloaded && !p.mixes_downloaded_only, "picking a streaming service clears downloaded-only filters");
     }
 
     #[test]
@@ -228,7 +242,7 @@ mod tests {
         let mut p = start.clone();
         apply(&mut p, &start, &Choices { picks: picks(&[Source::LocalOnly]), keep: Some(Keep::Listen) });
         assert!(!p.spotify_enabled && !p.youtube_enabled && !p.soundcloud_enabled && !p.deezer_enabled);
-        assert!(p.mixes_downloaded_only, "«Только скачанное»");
+        assert!(p.library_only_downloaded && p.mixes_downloaded_only, "«Только скачанное»");
         assert_eq!(p.like_downloads, start.like_downloads, "the keep answer does not count: the step is not asked");
     }
 
@@ -239,9 +253,10 @@ mod tests {
             let mut p = start.clone();
             apply(&mut p, &start, &Choices { picks: picks(&[Source::YouTube]), keep: Some(Keep::Listen) });
             assert!(!p.like_downloads);
+            assert!((!p.library_only_downloaded && !p.mixes_downloaded_only), "streaming-only shows online library & mixes");
             apply(&mut p, &start, &Choices { picks: picks(&[Source::YouTube]), keep: Some(Keep::Files) });
             assert!(p.like_downloads);
-            assert_eq!((p.library_only_downloaded, p.mixes_downloaded_only), (only, only), "the filters stay the user's");
+            assert!((!p.library_only_downloaded && !p.mixes_downloaded_only), "picked streaming service clears downloaded-only filter");
             assert_eq!((p.upgrade_every, p.lyrics_stream_keep), (start.upgrade_every, start.lyrics_stream_keep));
         }
     }

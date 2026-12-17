@@ -341,7 +341,7 @@ impl Worker {
     /// own tick, within its budgets). Nothing under «Только скачанное».
     /// The filter's token when a refill of it is now to be waited for.
     pub(crate) fn wave_asked(&mut self, id: u64, asked: WaveAsked) -> Option<String> {
-        if self.recs.radio.run_id() != Some(id) || self.state.read().prefs.mixes_downloaded_only {
+        if self.recs.radio.run_id() != Some(id) || self.radio_local_only() {
             return None;
         }
         for (track, video) in asked.previews {

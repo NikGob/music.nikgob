@@ -252,7 +252,7 @@ async fn a_busy_port_fails_the_login_with_a_human_message() {
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
     let e = s.login_web(web_grant(TEST_CLIENT, port)).await.unwrap_err();
-    let message = format!("Порт {port} занят другой программой");
+    let message = nikgob_core::i18n::spotify_auth::fmt_port_busy_in(nikgob_core::i18n::locale(), port);
     assert!(
         matches!(&e, StreamError::Network(m) if m.contains(&message)),
         "{e:?}"
@@ -1273,5 +1273,128 @@ async fn stale_token_events_do_not_overwrite_or_clear_newer_grant() {
         Some(Secret::Web(t)) => assert_eq!(t.access_token, "fresh-access"),
         _ => panic!("expected fresh token to remain stored"),
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_albums_and_followed_artists_page_and_handle_missing_scope() {
+    use wiremock::matchers::query_param;
+
+    let server = mock_spotify("me", Some("premium")).await;
+    let (s, _dir_s) = connected("library-extra", &server).await;
+
+    Mock::given(method("GET"))
+        .and(path("/me/albums"))
+        .and(query_param("offset", "0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                {"album": {"id": "al1", "name": "Discovery", "album_type": "album", "release_date": "2001-03-12", "artists": [{"id": "ar1", "name": "Daft Punk"}]}},
+            ],
+            "limit": 1,
+            "offset": 0,
+            "total": 2,
+            "next": "more"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/me/albums"))
+        .and(query_param("offset", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "items": [
+                {"album": {"id": "al2", "name": "Homework", "album_type": "album", "release_date": "1997-01-20", "artists": [{"id": "ar1", "name": "Daft Punk"}]}},
+            ],
+            "limit": 1,
+            "offset": 1,
+            "total": 2,
+            "next": null
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let albums = s.saved_albums().await.unwrap();
+    assert_eq!(albums.len(), 2);
+    assert_eq!(albums[0].title, "Discovery");
+    assert_eq!(albums[1].title, "Homework");
+
+    Mock::given(method("GET"))
+        .and(path("/me/following"))
+        .and(query_param("type", "artist"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "artists": {
+                "items": [
+                    {"id": "ar1", "name": "Daft Punk", "images": []},
+                    {"id": "ar2", "name": "Justice", "images": []}
+                ],
+                "cursors": {"after": null},
+                "next": null,
+                "total": 2
+            }
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let artists = s.followed_artists().await.unwrap();
+    assert_eq!(artists.len(), 2);
+    assert_eq!(artists[0].name, "Daft Punk");
+    assert_eq!(artists[1].name, "Justice");
+
+    let feed = s.suggestions(SuggestionFeed::Followings).await.unwrap();
+    assert!(!feed.needs_reconnect);
+    assert_eq!(feed.artists.len(), 2);
+    assert_eq!(feed.artists[0].kind, SuggestionKind::Followed);
+    server.verify().await;
+
+    // Missing `user-follow-read` scope (403) reports `needs_reconnect` instead of failing.
+    let server403 = mock_spotify("me", Some("premium")).await;
+    let (s403, _dir403) = connected("follow-403", &server403).await;
+    Mock::given(method("GET"))
+        .and(path("/me/following"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(r#"{"error":{"status":403,"message":"Insufficient client scope"}}"#))
+        .expect(1)
+        .mount(&server403)
+        .await;
+    let feed = s403.suggestions(SuggestionFeed::Followings).await.unwrap();
+    assert!(feed.needs_reconnect);
+    assert!(feed.artists.is_empty());
+    server403.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headless_login_accepts_pasted_redirect_url_without_browser() {
+    let server = mock_spotify("piuser", Some("premium")).await;
+    let dir = temp_dir("headless");
+    let store = memory(&dir);
+    let s = service(&dir, store, &server);
+    s.wait_ready().await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let seen_url = Arc::new(Mutex::new(String::new()));
+    let seen_url_cb = seen_url.clone();
+    let port = free_port();
+    s.login_web_headless(
+        web_grant(TEST_CLIENT, port),
+        move |url| {
+            *lock(&seen_url_cb) = url.to_owned();
+            let parsed = url::Url::parse(url).unwrap();
+            let state = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let _ = tx.send(format!("http://127.0.0.1:{port}/login?code=headless-code&state={state}"));
+        },
+        Some(rx),
+    )
+    .await
+    .unwrap();
+    assert!(lock(&seen_url).contains("accounts.spotify.com/authorize"));
+    assert!(matches!(
+        s.account(),
+        Account::LoggedIn { ref name, premium: Some(true), .. } if name == "Name of piuser"
+    ));
     let _ = std::fs::remove_dir_all(dir);
 }

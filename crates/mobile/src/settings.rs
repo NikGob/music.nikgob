@@ -67,7 +67,7 @@ impl SubPage {
             "sound" | "audio" => Some(Self::Sound),
             "library" => Some(Self::Library),
             "storage" | "downloads" => Some(Self::Storage),
-            "services" | "accounts" => Some(Self::Services),
+            "services" | "accounts" | "spotify" => Some(Self::Services),
             "mesh" | "devices" => Some(Self::Mesh),
             "system" | "about" => Some(Self::System),
             _ => None,
@@ -111,10 +111,23 @@ fn group_row(ui: &mut Ui, id: Id, i: usize, n: usize, sense: Sense) -> (Rect, eg
     group_row_h(ui, id, i, n, ROW_H, sense)
 }
 
+pub(crate) const SPOTIFY_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
+pub(crate) const SPOTIFY_REDIRECT_URI: &str = "http://127.0.0.1:8989/login";
+
+pub(crate) fn is_valid_spotify_client_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PurgeAsk {
     masters: bool,
     convert_tracks: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopiedTag {
+    RedirectUri,
+    LoginUrl,
 }
 
 #[derive(Default)]
@@ -122,6 +135,9 @@ pub struct Settings {
     sub: Option<SubPage>,
     ticket: String,
     spotify_client_id: String,
+    spotify_edit_id: bool,
+    advanced_open: bool,
+    copied_at: Option<(f64, CopiedTag)>,
     #[cfg(not(target_os = "android"))]
     soundcloud_token: String,
     purge_ask: Option<PurgeAsk>,
@@ -141,7 +157,7 @@ pub fn ticket_of(pasted: &str) -> Option<String> {
 /// the runtime lays them over the prefs as they are when the command
 /// arrives, so a change still on its way is not taken back. A no-op edit
 /// sends nothing (and writes no prefs file).
-fn push_prefs(p: &Prefs, out: &mut Vec<Command>, edit: impl FnOnce(&mut Prefs)) {
+pub(crate) fn push_prefs(p: &Prefs, out: &mut Vec<Command>, edit: impl FnOnce(&mut Prefs)) {
     let mut next = p.clone();
     edit(&mut next);
     if next != *p {
@@ -217,7 +233,7 @@ impl Settings {
                 Some(SubPage::Sound) => self.sub_sound(ui, state, out),
                 Some(SubPage::Library) => self.sub_library(ui, state, out),
                 Some(SubPage::Storage) => self.sub_storage(ui, state, out, &mut page),
-                Some(SubPage::Services) => self.sub_services(ui, state, out),
+                Some(SubPage::Services) => self.sub_services(ui, state, out, &mut page),
                 Some(SubPage::Mesh) => self.mesh(ui, state, out, &mut page),
                 Some(SubPage::System) => self.sub_system(ui, body, state, out, &mut page),
             }
@@ -227,11 +243,32 @@ impl Settings {
         page
     }
 
-    /// Root mobile Settings: appearance controls + MD3 Expressive segmented
-    /// category card groups opening native sub-screens.
+    /// Root mobile Settings: quick top controls + Streaming & Devices right up
+    /// front, followed by Playback/Look, Library/Storage, and About/Advanced
+    /// (with zero desktop-only settings leaking onto mobile).
     fn root(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
         self.look(ui, state, out);
+
+        // Spotify & Streaming right up front so users see Spotify on screen 1.
+        let streaming_group = match loc {
+            Locale::Ru => "Spotify и стриминг",
+            Locale::En => "Spotify & streaming",
+        };
+        group_title(ui, streaming_group);
+        let sp_sub = self.spotify_subtitle(state);
+        if category_row(ui, "set-cat-spotify", (0, 3), Icon::MusicNote, "Spotify", &sp_sub) {
+            self.sub = Some(SubPage::Services);
+        }
+        let svc_sub = self.services_subtitle(state);
+        if category_row(ui, "set-cat-services", (1, 3), Icon::CloudDownload, m.cat_services, &svc_sub) {
+            self.sub = Some(SubPage::Services);
+        }
+        let mesh_sub = self.mesh_subtitle(state);
+        if category_row(ui, "set-cat-mesh", (2, 3), Icon::Sync, m.cat_mesh, &mesh_sub) {
+            self.sub = Some(SubPage::Mesh);
+        }
 
         group_title(ui, m.group_player);
         if category_row(ui, "set-cat-player", (0, 3), Icon::AutoAwesome, m.cat_player_look, m.cat_player_look_sub) {
@@ -245,38 +282,94 @@ impl Settings {
         }
 
         group_title(ui, m.group_storage);
-        if category_row(ui, "set-cat-library", (0, 4), Icon::LibraryMusic, m.cat_library, m.cat_library_sub) {
+        if category_row(ui, "set-cat-library", (0, 2), Icon::LibraryMusic, m.cat_library, m.cat_library_sub) {
             self.sub = Some(SubPage::Library);
         }
-        if category_row(ui, "set-cat-storage", (1, 4), Icon::Download, m.cat_storage, m.cat_storage_sub) {
+        if category_row(ui, "set-cat-storage", (1, 2), Icon::Download, m.cat_storage, m.cat_storage_sub) {
             self.sub = Some(SubPage::Storage);
-        }
-        let yt_sub = self.services_subtitle(state);
-        if category_row(ui, "set-cat-services", (2, 4), Icon::CloudDownload, m.cat_services, &yt_sub) {
-            self.sub = Some(SubPage::Services);
-        }
-        let mesh_sub = self.mesh_subtitle(state);
-        if category_row(ui, "set-cat-mesh", (3, 4), Icon::Sync, m.cat_mesh, &mesh_sub) {
-            self.sub = Some(SubPage::Mesh);
         }
 
         group_title(ui, common().more);
-        if category_row(ui, "set-cat-system", (0, 1), Icon::Tune, m.cat_system, m.cat_system_sub) {
+        let sys_sub = self.system_subtitle(state);
+        if category_row(ui, "set-cat-system", (0, 1), Icon::Tune, m.cat_system, &sys_sub) {
             self.sub = Some(SubPage::System);
         }
         ui.add_space(16.0);
         nikgob_md3e::screens::brand::made_by(ui, body.x_range());
     }
 
+    fn spotify_subtitle(&self, state: &ViewState) -> String {
+        let loc = state.prefs.resolved_locale();
+        let Some(acc) = state.account(Service::Spotify) else {
+            return match loc {
+                Locale::Ru => "Войти · нужен Premium".to_owned(),
+                Locale::En => "Sign in · Premium required".to_owned(),
+            };
+        };
+        if !acc.registered {
+            return settings_tabs_in(loc).not_in_this_build.to_owned();
+        }
+        if acc.busy || matches!(acc.account, Account::LoggingIn(_)) {
+            return match loc {
+                Locale::Ru => "Ожидаем подтверждения…".to_owned(),
+                Locale::En => "Waiting for confirmation…".to_owned(),
+            };
+        }
+        match &acc.account {
+            Account::LoggedIn { name, audio, .. } => {
+                if !audio {
+                    match loc {
+                        Locale::Ru => format!("{name} · включить звук"),
+                        Locale::En => format!("{name} · enable audio"),
+                    }
+                } else {
+                    match loc {
+                        Locale::Ru => format!("Подключено · {name}"),
+                        Locale::En => format!("Connected · {name}"),
+                    }
+                }
+            }
+            Account::Failed(_) => match loc {
+                Locale::Ru => "Не удалось войти · повторить".to_owned(),
+                Locale::En => "Sign-in failed · retry".to_owned(),
+            },
+            _ => match loc {
+                Locale::Ru => "Войти · нужен Premium".to_owned(),
+                Locale::En => "Sign in · Premium required".to_owned(),
+            },
+        }
+    }
+
     fn services_subtitle(&self, state: &ViewState) -> String {
-        for service in [Service::Youtube, Service::Spotify, Service::Soundcloud] {
+        let mut connected = Vec::new();
+        for service in [Service::Youtube, Service::Soundcloud] {
             if let Some(acc) = state.account(service)
                 && let Account::LoggedIn { name, .. } = &acc.account
             {
-                return format!("{} · {name}", service.display_name());
+                connected.push(format!("{} · {name}", service.display_name()));
             }
         }
-        mobile().cat_services_sub.to_owned()
+        if !connected.is_empty() {
+            return connected.join(" · ");
+        }
+        match state.prefs.resolved_locale() {
+            Locale::Ru => "YouTube Music, SoundCloud, Deezer".to_owned(),
+            Locale::En => "YouTube Music, SoundCloud, Deezer".to_owned(),
+        }
+    }
+
+    fn system_subtitle(&self, state: &ViewState) -> String {
+        let loc = state.prefs.resolved_locale();
+        let u = update_in(loc);
+        let ver = format!("v{}", state.update.current_version);
+        match &state.update.status {
+            UpdateStatus::Available(offer) => format!("{ver} → v{}", offer.version),
+            UpdateStatus::ReadyToInstall { version, .. } => format!("{ver} · {} v{version}", u.install_apk_btn),
+            _ => match loc {
+                Locale::Ru => format!("{ver} · Обновления, первый запуск, расширенные"),
+                Locale::En => format!("{ver} · Updates, setup wizard, advanced"),
+            },
+        }
     }
 
     fn mesh_subtitle(&self, state: &ViewState) -> String {
@@ -287,24 +380,36 @@ impl Settings {
                 return sub;
             }
         }
-        mobile().cat_mesh_sub.to_owned()
+        mobile_in(loc).cat_mesh_sub.to_owned()
     }
 
     fn look(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
-        group_title(ui, m.group_look);
         let p = &state.prefs;
         let loc = p.resolved_locale();
+        let m = mobile_in(loc);
+        let labels = settings_row_labels_in(loc);
+        group_title(ui, m.group_look);
         let lang_label = settings_in(loc).language_label;
-        if let Some(lang) = language_picker(ui, (0, 2), Icon::Tune, lang_label, p.language, loc) {
+        if let Some(lang) = language_picker(ui, (0, 4), Icon::Tune, lang_label, p.language, loc) {
             out.push(Command::SetPref(PrefPatch::Language(lang)));
         }
-        let (r, _) = group_row(ui, Id::new("set-theme-row"), 1, 2, Sense::hover());
-        let inner = r.shrink2(vec2(8.0, 8.0));
+        let (r, _) = group_row(ui, Id::new("set-theme-row"), 1, 4, Sense::hover());
+        // 48 dp tall touch targets inside the 56 dp row.
+        let inner = r.shrink2(vec2(6.0, 4.0));
         let modes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
         let at = modes.iter().position(|mode| *mode == p.theme).unwrap_or(0);
         if let Some(i) = segmented_bar(ui, "set-theme", inner, &[m.theme_system, m.theme_dark, m.theme_light], at) {
             push_prefs(p, out, |n| n.theme = modes[i]);
+        }
+        if let Some(on) = switch_sub(ui, "set-root-offline", (2, 4), Icon::DownloadDone, m.offline_mode, m.offline_mode_sub, p.offline_mode) {
+            out.push(Command::SetPref(PrefPatch::OfflineMode(on)));
+        }
+        let low_bw_sub = match loc {
+            Locale::Ru => "Без фоновых загрузок и синка",
+            Locale::En => "Pauses background downloads and sync",
+        };
+        if let Some(on) = switch_sub(ui, "set-root-low-bw", (3, 4), Icon::Sync, labels.low_bandwidth, low_bw_sub, p.low_bandwidth) {
+            out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
         }
     }
 
@@ -418,7 +523,7 @@ impl Settings {
             m.lyrics_scale,
             p.lyrics_scale,
             0.8..=1.4,
-            |v| format!("{}%", (v * 100.0).round() as u32),
+            |v| format!("{}%", ((v * 20.0).round() * 5.0).clamp(80.0, 140.0) as u32),
         ) && let Some(scale) = lyrics_scale_edit(p.lyrics_scale, v)
         {
             push_prefs(p, out, |n| n.lyrics_scale = scale);
@@ -494,7 +599,7 @@ impl Settings {
         let st = &state.downloads.storage;
         let has_flac_action = st.cleaning_lossless
             || (p.phone_opus_only && (st.masters > 0 || st.lossless_bytes > 0));
-        let group_n = 5 + usize::from(has_flac_action);
+        let group_n = 6 + usize::from(has_flac_action);
 
         group_title(ui, m.group_storage);
         let active_profile = (state.mesh.enabled && state.mesh.paired && !state.mesh.this.id.is_empty())
@@ -516,13 +621,34 @@ impl Settings {
             push_prefs(p, out, |n| n.stream_cache_mb = cache_opts[i].0);
         }
 
-        if let Some(on) = switch(ui, "set-download-toasts", (used + 2, group_n), Icon::Info, m.download_toasts, p.download_toasts) {
+        let clear_label = match loc {
+            Locale::Ru => "Очистить кэш стримов",
+            Locale::En => "Clear stream cache",
+        };
+        let cache_val = if state.stream_cache_bytes > 0 {
+            nikgob_view::size_in(loc, state.stream_cache_bytes)
+        } else {
+            match loc {
+                Locale::Ru => "Пусто".to_owned(),
+                Locale::En => "Empty".to_owned(),
+            }
+        };
+        let clear_clicked = ui
+            .add_enabled_ui(state.stream_cache_bytes > 0, |ui| {
+                link(ui, "set-clear-cache", (used + 2, group_n), Icon::Delete, clear_label, Some(&cache_val))
+            })
+            .inner;
+        if clear_clicked {
+            out.push(Command::ClearStreamCache);
+        }
+
+        if let Some(on) = switch(ui, "set-download-toasts", (used + 3, group_n), Icon::Info, m.download_toasts, p.download_toasts) {
             out.push(Command::SetPref(PrefPatch::DownloadToasts(on)));
         }
 
         let yt_title = settings_row_labels_in(loc).youtube_fallback;
         let yt_sub = settings_choices_in(loc).youtube_fallback[usize::from(p.youtube_fallback)].label;
-        if let Some(on) = switch_sub(ui, "set-yt-fallback", (used + 3, group_n), Icon::Download, yt_title, yt_sub, p.youtube_fallback) {
+        if let Some(on) = switch_sub(ui, "set-yt-fallback", (used + 4, group_n), Icon::Download, yt_title, yt_sub, p.youtube_fallback) {
             push_prefs(p, out, |n| n.youtube_fallback = on);
         }
 
@@ -565,35 +691,49 @@ impl Settings {
         }
     }
 
-    /// Sub-screen: Services & Accounts.
-    fn sub_services(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
+    /// Sub-screen: Services & Accounts (Spotify up front, followed by YouTube
+    /// Music, SoundCloud, and service switches).
+    fn sub_services(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>, page: &mut PageOut) {
+        let loc = state.prefs.resolved_locale();
+        let m = mobile_in(loc);
         let p = &state.prefs;
+        self.streaming_account(ui, state, Service::Spotify, out, page);
         self.youtube(ui, state, out);
-        self.streaming_account(ui, state, Service::Spotify, out);
-        self.streaming_account(ui, state, Service::Soundcloud, out);
+        self.streaming_account(ui, state, Service::Soundcloud, out, page);
         group_title(ui, m.group_services);
-        if let Some(on) = switch(ui, "set-svc-yt", (0, 4), Icon::MusicNote, "YouTube Music", p.youtube_enabled) {
-            push_prefs(p, out, |n| n.youtube_enabled = on);
-        }
-        if let Some(on) = switch(ui, "set-svc-dz", (1, 4), Icon::Album, "Deezer", p.deezer_enabled) {
-            push_prefs(p, out, |n| n.deezer_enabled = on);
-        }
-        if let Some(on) = switch(ui, "set-svc-sp", (2, 4), Icon::MusicNote, "Spotify", p.spotify_enabled) {
+        if let Some(on) = switch(ui, "set-svc-sp", (0, 4), Icon::MusicNote, "Spotify", p.spotify_enabled) {
             push_prefs(p, out, |n| n.spotify_enabled = on);
         }
-        if let Some(on) = switch(ui, "set-svc-sc", (3, 4), Icon::CloudDownload, "SoundCloud", p.soundcloud_enabled) {
+        if let Some(on) = switch(ui, "set-svc-yt", (1, 4), Icon::PlayArrow, "YouTube Music", p.youtube_enabled) {
+            push_prefs(p, out, |n| n.youtube_enabled = on);
+        }
+        if let Some(on) = switch(ui, "set-svc-sc", (2, 4), Icon::CloudDownload, "SoundCloud", p.soundcloud_enabled) {
             push_prefs(p, out, |n| n.soundcloud_enabled = on);
+        }
+        if let Some(on) = switch(ui, "set-svc-dz", (3, 4), Icon::Album, "Deezer", p.deezer_enabled) {
+            push_prefs(p, out, |n| n.deezer_enabled = on);
         }
     }
 
-    fn streaming_account(&mut self, ui: &mut Ui, state: &ViewState, service: Service, out: &mut Vec<Command>) {
+    fn is_copied_recently(&self, now: f64, tag: CopiedTag) -> bool {
+        self.copied_at.is_some_and(|(at, k)| k == tag && now - at < 2.5)
+    }
+
+    fn streaming_account(
+        &mut self,
+        ui: &mut Ui,
+        state: &ViewState,
+        service: Service,
+        out: &mut Vec<Command>,
+        page: &mut PageOut,
+    ) {
         use nikgob_core::i18n::{common_in, errors_in, search, settings_tabs};
 
         let Some(acc) = state.account(service) else { return };
         let loc = state.prefs.resolved_locale();
         let m = mobile_in(loc);
         let tabs = settings_tabs_in(loc);
+        let now = anim::now(ui.ctx());
         let spotify = service == Service::Spotify;
         let key = service.as_str();
         let label = service.display_name();
@@ -612,10 +752,40 @@ impl Settings {
                     _ => tabs.finish_in_window,
                 };
                 Self::service_note(ui, hint);
+                let login_url = match prompt {
+                    nikgob_view::LoginPrompt::OpenUrl(url) => Some(url.as_str()),
+                    _ => None,
+                };
+                let n_actions = 1 + if login_url.is_some() { 2 } else { 0 };
+                let mut row_i = 0;
+                if let Some(url) = login_url {
+                    let reopen_lbl = match loc {
+                        Locale::Ru => "Открыть браузер снова",
+                        Locale::En => "Open browser again",
+                    };
+                    if link(ui, &format!("set-{key}-reopen"), (row_i, n_actions), Icon::OpenInNew, reopen_lbl, None) {
+                        page.open_url = Some(url.to_owned());
+                    }
+                    row_i += 1;
+                    let copied = self.is_copied_recently(now, CopiedTag::LoginUrl);
+                    let copy_lbl = match loc {
+                        Locale::Ru => "Скопировать ссылку входа",
+                        Locale::En => "Copy sign-in link",
+                    };
+                    let copy_val = copied.then_some(match loc {
+                        Locale::Ru => "Скопировано",
+                        Locale::En => "Copied",
+                    });
+                    if link(ui, &format!("set-{key}-copy-url"), (row_i, n_actions), Icon::ContentCopy, copy_lbl, copy_val) {
+                        page.copy_text = Some(url.to_owned());
+                        self.copied_at = Some((now, CopiedTag::LoginUrl));
+                    }
+                    row_i += 1;
+                }
                 // A Spotify logout also revokes an existing library grant during playback setup.
                 let (id, action) =
                     if spotify { ("set-sp-stop", m.sign_out) } else { ("set-sc-cancel", common_in(loc).cancel) };
-                if link(ui, id, (0, 1), Icon::Logout, action, None) {
+                if link(ui, id, (row_i, n_actions), Icon::Logout, action, None) {
                     out.push(Command::StreamLogout(service));
                 }
             }
@@ -623,19 +793,44 @@ impl Settings {
         }
 
         if let Account::LoggedIn { name, audio, .. } = &acc.account {
+            self.spotify_edit_id = false;
             let needs_audio = spotify && !audio;
+            let has_retry_audio = spotify && acc.audio_refused_until_hm.is_some();
+            let total_rows = 2 + usize::from(needs_audio) + usize::from(has_retry_audio);
+            let mut row_i = 0;
             if link(
                 ui,
                 &format!("set-{key}-out"),
-                (0, 1 + usize::from(needs_audio)),
+                (row_i, total_rows),
                 Icon::Logout,
                 name,
                 Some(m.sign_out),
             ) {
                 out.push(Command::StreamLogout(service));
             }
-            if needs_audio && link(ui, "set-sp-audio", (1, 2), Icon::MusicNote, tabs.enable_sound, None) {
-                out.push(Command::StreamLogin { service, input: LoginInput::Playback });
+            row_i += 1;
+            if needs_audio {
+                if link(ui, "set-sp-audio", (row_i, total_rows), Icon::VolumeUp, tabs.enable_sound, None) {
+                    out.push(Command::StreamLogin { service, input: LoginInput::Playback });
+                }
+                row_i += 1;
+            }
+            if has_retry_audio {
+                let retry_lbl = match loc {
+                    Locale::Ru => "Попробовать звук снова",
+                    Locale::En => "Retry Spotify audio",
+                };
+                if link(ui, "set-sp-retry-audio", (row_i, total_rows), Icon::Refresh, retry_lbl, None) {
+                    out.push(Command::RetryStreamAudio(service));
+                }
+                row_i += 1;
+            }
+            let import_lbl = match loc {
+                Locale::Ru => format!("Импортировать из {label}"),
+                Locale::En => format!("Import from {label}"),
+            };
+            if link(ui, &format!("set-{key}-import"), (row_i, total_rows), Icon::CloudDownload, &import_lbl, None) {
+                out.push(Command::ImportFromService(service));
             }
             if let Some(hm) = &acc.audio_refused_until_hm {
                 parts::error(ui, &settings_tabs::fmt_no_audio_until_in(loc, label, hm));
@@ -647,22 +842,52 @@ impl Settings {
             let mut input = Some(LoginInput::Browser);
             if spotify {
                 let saved = state.prefs.spotify_personal_app;
-                if !saved {
-                    Self::service_note(ui, m.spotify_setup);
-                }
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-                let mut field = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
-                TextField::new(&mut self.spotify_client_id, "Client ID")
-                    .placeholder(if saved { tabs.saved } else { tabs.chars32 })
-                    .width(r.width() - 32.0)
-                    .id_salt("set-sp-client")
-                    .show(&mut field);
-                let id = self.spotify_client_id.trim();
-                if !id.is_empty() || !saved {
-                    input = (id.len() == 32 && id.bytes().all(|c| c.is_ascii_alphanumeric()))
-                        .then(|| LoginInput::PersonalApp { client_id: id.to_owned() });
-                    if input.is_none() && !id.is_empty() {
-                        Self::service_note(ui, tabs.chars32);
+                let show_setup = !saved || self.spotify_edit_id;
+                if show_setup {
+                    let guide_intro = match loc {
+                        Locale::Ru => "Нужен Spotify Premium. Быстрая настройка в 3 шага (Web API + Web Playback SDK):",
+                        Locale::En => "Spotify Premium required. Quick 3-step setup (Web API + Web Playback SDK):",
+                    };
+                    Self::service_note(ui, guide_intro);
+                    let dash_lbl = match loc {
+                        Locale::Ru => "1. Открыть Spotify Dashboard",
+                        Locale::En => "1. Open Spotify Dashboard",
+                    };
+                    if link(ui, "set-sp-dash", (0, 2), Icon::OpenInNew, dash_lbl, None) {
+                        page.open_url = Some(SPOTIFY_DASHBOARD_URL.to_owned());
+                    }
+                    let copied = self.is_copied_recently(now, CopiedTag::RedirectUri);
+                    let uri_lbl = match loc {
+                        Locale::Ru => "2. Redirect URI",
+                        Locale::En => "2. Redirect URI",
+                    };
+                    let uri_val = if copied {
+                        match loc {
+                            Locale::Ru => "Скопировано",
+                            Locale::En => "Copied",
+                        }
+                    } else {
+                        "127.0.0.1:8989/login"
+                    };
+                    if link(ui, "set-sp-copy-uri", (1, 2), Icon::ContentCopy, uri_lbl, Some(uri_val)) {
+                        page.copy_text = Some(SPOTIFY_REDIRECT_URI.to_owned());
+                        self.copied_at = Some((now, CopiedTag::RedirectUri));
+                    }
+                    ui.add_space(6.0);
+                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+                    let mut field = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
+                    TextField::new(&mut self.spotify_client_id, "3. Client ID")
+                        .placeholder(if saved { tabs.saved } else { tabs.chars32 })
+                        .width(r.width() - 32.0)
+                        .id_salt("set-sp-client")
+                        .show(&mut field);
+                    let id = self.spotify_client_id.trim();
+                    if !id.is_empty() || !saved {
+                        input = is_valid_spotify_client_id(id)
+                            .then(|| LoginInput::PersonalApp { client_id: id.to_owned() });
+                        if input.is_none() && !id.is_empty() {
+                            Self::service_note(ui, tabs.chars32);
+                        }
                     }
                 }
             }
@@ -681,9 +906,11 @@ impl Settings {
                     input = None;
                 }
             }
+            let show_change_id = spotify && state.prefs.spotify_personal_app && !self.spotify_edit_id;
+            let n_rows = 1 + usize::from(show_change_id);
             let clicked = ui
                 .add_enabled_ui(input.is_some(), |ui| {
-                    link(ui, &format!("set-{key}-in"), (0, 1), Icon::Login, errors_in(loc).sign_in, None)
+                    link(ui, &format!("set-{key}-in"), (0, n_rows), Icon::Login, errors_in(loc).sign_in, None)
                 })
                 .inner;
             if clicked && let Some(input) = input {
@@ -694,6 +921,15 @@ impl Settings {
                     input
                 };
                 out.push(Command::StreamLogin { service, input });
+            }
+            if show_change_id {
+                let change_lbl = match loc {
+                    Locale::Ru => "Сменить Client ID",
+                    Locale::En => "Change Client ID",
+                };
+                if link(ui, "set-sp-change-id", (1, n_rows), Icon::Edit, change_lbl, Some(tabs.saved)) {
+                    self.spotify_edit_id = true;
+                }
             }
         }
         if let Account::Failed(why) = &acc.account {
@@ -713,20 +949,19 @@ impl Settings {
         ui.painter().galley(pos2(r.center().x, r.top() + 8.0), g, color);
     }
 
-    /// Sub-screen: About & Advanced (full desktop settings fallback).
-    fn sub_system(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>, page: &mut PageOut) {
-        let m = mobile();
+    /// Sub-screen: About, Updates & Mobile-only Advanced Controls (zero desktop
+    /// settings such as Discord Rich Presence, tray, or desktop folders).
+    fn sub_system(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>, _page: &mut PageOut) {
         let p = &state.prefs;
         let loc = p.resolved_locale();
+        let m = mobile_in(loc);
         let labels = settings_row_labels_in(loc);
         let u = update_in(loc);
+
         group_title(ui, m.cat_system);
         let lang_label = settings_in(loc).language_label;
-        if let Some(lang) = language_picker_with_id(ui, "set-sys-lang", (0, 4), Icon::Tune, lang_label, p.language, loc) {
+        if let Some(lang) = language_picker_with_id(ui, "set-sys-lang", (0, 3), Icon::Tune, lang_label, p.language, loc) {
             out.push(Command::SetPref(PrefPatch::Language(lang)));
-        }
-        if let Some(on) = switch(ui, "set-sys-low-bw", (1, 4), Icon::Sync, labels.low_bandwidth, p.low_bandwidth) {
-            out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
         }
         let up = &state.update;
         let ver = format!("v{}", up.current_version);
@@ -747,13 +982,74 @@ impl Settings {
             UpdateStatus::Error(_) => (u.retry_btn, u.failed_prefix.to_owned(), Some(Command::CheckForUpdates { manual: true })),
             UpdateStatus::Idle => (u.check_now_btn, ver, Some(Command::CheckForUpdates { manual: true })),
         };
-        if link(ui, "set-sys-update", (2, 4), Icon::Download, up_label, Some(&up_val))
+        if link(ui, "set-sys-update", (1, 3), Icon::Download, up_label, Some(&up_val))
             && let Some(cmd) = up_cmd
         {
             out.push(cmd);
         }
-        if link(ui, "set-all", (3, 4), Icon::Settings, m.advanced_all_settings, None) {
-            page.nav = Some(Route::Settings);
+        let onb_label = match loc {
+            Locale::Ru => "Мастер первого запуска",
+            Locale::En => "Run setup wizard again",
+        };
+        if link(ui, "set-sys-onboarding", (2, 3), Icon::AutoAwesome, onb_label, None) {
+            out.push(Command::SetPref(PrefPatch::FirstRun(true)));
+        }
+
+        let adv_group = match loc {
+            Locale::Ru => "Расширенные",
+            Locale::En => "Advanced",
+        };
+        group_title(ui, adv_group);
+        let toggle_icon = if self.advanced_open { Icon::ExpandLess } else { Icon::ExpandMore };
+        let toggle_lbl = match (loc, self.advanced_open) {
+            (Locale::Ru, false) => "Показать расширенные параметры",
+            (Locale::Ru, true) => "Скрыть расширенные параметры",
+            (Locale::En, false) => "Show advanced options",
+            (Locale::En, true) => "Hide advanced options",
+        };
+        let adv_rows = if self.advanced_open {
+            if p.low_bandwidth { 3 } else { 7 }
+        } else {
+            1
+        };
+        if link(ui, "set-sys-adv-toggle", (0, adv_rows), toggle_icon, toggle_lbl, None) {
+            self.advanced_open = !self.advanced_open;
+        }
+        if self.advanced_open {
+            if let Some(on) = switch(ui, "set-sys-reduced-motion", (1, adv_rows), Icon::Tune, m.reduced_motion, p.reduced_motion) {
+                push_prefs(p, out, |n| n.reduced_motion = on);
+            }
+            if let Some(on) = switch(ui, "set-sys-low-bw", (2, adv_rows), Icon::Sync, labels.low_bandwidth, p.low_bandwidth) {
+                out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
+            }
+            if !p.low_bandwidth {
+                let (bg_recs, bg_enrich, bg_up, bg_prev) = match loc {
+                    Locale::Ru => (
+                        "Фоновые рекомендации",
+                        "Фоновые обложки и тексты",
+                        "Фоновое улучшение качества",
+                        "Фоновые превью треков",
+                    ),
+                    Locale::En => (
+                        "Background recommendations",
+                        "Background covers & lyrics",
+                        "Background quality upgrades",
+                        "Background track previews",
+                    ),
+                };
+                if let Some(on) = switch(ui, "set-sys-bg-recs", (3, adv_rows), Icon::Radio, bg_recs, p.net_bg_recs) {
+                    out.push(Command::SetPref(PrefPatch::NetBgRecs(on)));
+                }
+                if let Some(on) = switch(ui, "set-sys-bg-enrich", (4, adv_rows), Icon::AutoAwesome, bg_enrich, p.net_bg_enrichment) {
+                    out.push(Command::SetPref(PrefPatch::NetBgEnrichment(on)));
+                }
+                if let Some(on) = switch(ui, "set-sys-bg-upgrades", (5, adv_rows), Icon::Download, bg_up, p.net_bg_upgrades) {
+                    out.push(Command::SetPref(PrefPatch::NetBgUpgrades(on)));
+                }
+                if let Some(on) = switch(ui, "set-sys-bg-previews", (6, adv_rows), Icon::PlayArrow, bg_prev, p.net_bg_previews) {
+                    out.push(Command::SetPref(PrefPatch::NetBgPreviews(on)));
+                }
+            }
         }
         ui.add_space(16.0);
         nikgob_md3e::screens::brand::made_by(ui, body.x_range());
@@ -761,11 +1057,19 @@ impl Settings {
 
     fn youtube(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
         let Some(acc) = state.account(Service::Youtube) else { return };
+        let loc = state.prefs.resolved_locale();
         group_title(ui, "YouTube Music");
         match &acc.account {
             Account::LoggedIn { name, .. } => {
-                if link(ui, "set-yt-out", (0, 1), Icon::Logout, name, Some(mobile().sign_out)) {
+                if link(ui, "set-yt-out", (0, 2), Icon::Logout, name, Some(mobile_in(loc).sign_out)) {
                     out.push(Command::StreamLogout(Service::Youtube));
+                }
+                let imp = match loc {
+                    Locale::Ru => "Импортировать из YouTube Music",
+                    Locale::En => "Import from YouTube Music",
+                };
+                if link(ui, "set-yt-import", (1, 2), Icon::CloudDownload, imp, None) {
+                    out.push(Command::ImportFromService(Service::Youtube));
                 }
             }
             Account::LoggingIn(_) => {
@@ -1081,12 +1385,13 @@ fn connected_card(
 ) -> Option<usize> {
     let s = Theme::get(ui.ctx()).scheme;
     let id = Id::new(salt);
-    let (r, _) = group_row_h(ui, id, pos.0, pos.1, 88.0, Sense::hover());
+    let (r, _) = group_row_h(ui, id, pos.0, pos.1, 96.0, Sense::hover());
     icon.widget(false, s.on_surface_variant, 20.0)
         .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
     let ts = TypeRole::BodyMedium.emphasized();
     text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, r.width() - 62.0);
-    let bar = Rect::from_min_max(pos2(r.left() + 10.0, r.top() + 40.0), pos2(r.right() - 10.0, r.bottom() - 8.0));
+    // 48 dp tall segmented bar for comfortable thumb tapping.
+    let bar = Rect::from_min_max(pos2(r.left() + 10.0, r.top() + 42.0), pos2(r.right() - 10.0, r.bottom() - 6.0));
     segmented_bar(ui, salt, bar, options, selected)
 }
 
@@ -1142,7 +1447,27 @@ pub(crate) fn segmented_bar(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::
     picked
 }
 
-/// Grouped row with title, live formatted readout, and an MD3E `Slider`.
+/// Paints the right-aligned slider value readout, lifting it into a crisp
+/// primary-container pill while the user is actively dragging the thumb.
+fn paint_slider_readout(ui: &Ui, card: Rect, text_val: String, active: bool) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let ink = if active { s.on_primary_container } else { s.primary };
+    let vg = text::line(ui, text_val, TypeRole::LabelLarge.emphasized(), ink, 96.0);
+    let cy = card.top() + 22.0;
+    if active {
+        let pad_x = 10.0;
+        let pill_h = (vg.size().y + 6.0).max(24.0);
+        let pill_w = vg.size().x + pad_x * 2.0;
+        let pill = Rect::from_min_size(pos2(card.right() - 12.0 - pill_w, cy - pill_h * 0.5), vec2(pill_w, pill_h));
+        paint::container(ui.painter(), pill, Radii::all(pill_h * 0.5), s.primary_container, Stroke::NONE);
+        ui.painter().galley(pos2(pill.center().x - vg.size().x * 0.5, pill.center().y - vg.size().y * 0.5), vg, ink);
+    } else {
+        ui.painter().galley(pos2(card.right() - 16.0 - vg.size().x, cy - vg.size().y * 0.5), vg, ink);
+    }
+}
+
+/// Grouped row with title, live formatted readout (updates every frame while
+/// dragging!), and an MD3E `Slider`.
 #[allow(clippy::too_many_arguments)]
 fn slider_card(
     ui: &mut Ui,
@@ -1157,21 +1482,24 @@ fn slider_card(
     let s = Theme::get(ui.ctx()).scheme;
     let id = Id::new(salt);
     let (r, _) = group_row_h(ui, id, pos.0, pos.1, 88.0, Sense::hover());
-    icon.widget(false, s.on_surface_variant, 20.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
     let lo = *range.start();
     let hi = *range.end();
     let span = (hi - lo).max(1e-4);
     let norm = ((value - lo) / span).clamp(0.0, 1.0);
-    let val_str = format_val(value);
-    let vg = text::line(ui, val_str, TypeRole::LabelLarge.emphasized(), s.primary, 96.0);
-    ui.painter().galley(pos2(r.right() - 16.0 - vg.size().x, r.top() + 22.0 - vg.size().y * 0.5), vg, s.primary);
-    let ts = TypeRole::BodyMedium.emphasized();
-    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, (r.width() - 150.0).max(48.0));
 
+    // Run the slider BEFORE painting the header readout so `so.dragging` drives
+    // live numeric feedback on every frame while the finger moves.
     let srect = Rect::from_min_max(pos2(r.left() + 14.0, r.top() + 38.0), pos2(r.right() - 14.0, r.bottom() - 4.0));
     let mut sui = ui.new_child(UiBuilder::new().max_rect(srect).id_salt((salt, "slider")));
     let so = Slider::new((salt, "sl"), norm).width(srect.width()).show(&mut sui);
+
+    let live_value = so.dragging.or(so.committed).map(|t| lo + t * span).unwrap_or(value);
+    icon.widget(false, s.on_surface_variant, 20.0)
+        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
+    paint_slider_readout(ui, r, format_val(live_value), so.dragging.is_some());
+    let ts = TypeRole::BodyMedium.emphasized();
+    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, (r.width() - 150.0).max(48.0));
+
     // Only the frame the finger lets go of the slider (or a tap on it) is a
     // value the user chose: a held slider sends no pref per frame, so the
     // runtime writes the prefs file once per change instead of 60 times a
@@ -1213,7 +1541,7 @@ fn format_lyrics_lead(v: f32) -> String {
 }
 
 /// Compact timing offset card (`-0.50 s .. +0.50 s` in `0.05 s` steps) with
-/// − / + stepper buttons flanking an MD3E slider.
+/// − / + stepper buttons flanking an MD3E slider and live readout while dragging.
 fn lead_stepper_card(
     ui: &mut Ui,
     salt: &str,
@@ -1226,13 +1554,6 @@ fn lead_stepper_card(
     let s = theme.scheme;
     let id = Id::new(salt);
     let (r, _) = group_row_h(ui, id, pos.0, pos.1, 88.0, Sense::hover());
-    icon.widget(false, s.on_surface_variant, 20.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
-    let val_str = format_lyrics_lead(value);
-    let vg = text::line(ui, val_str, TypeRole::LabelLarge.emphasized(), s.primary, 96.0);
-    ui.painter().galley(pos2(r.right() - 16.0 - vg.size().x, r.top() + 22.0 - vg.size().y * 0.5), vg, s.primary);
-    let ts = TypeRole::BodyMedium.emphasized();
-    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, (r.width() - 150.0).max(48.0));
 
     let cy = r.bottom() - 24.0;
     const BTN: f32 = 34.0;
@@ -1271,17 +1592,30 @@ fn lead_stepper_card(
 
     let span = LEAD_MAX - LEAD_MIN;
     let norm = ((value - LEAD_MIN) / span).clamp(0.0, 1.0);
+    let mut live_val = next.unwrap_or(value);
+    let mut dragging = false;
     let srect = Rect::from_min_max(pos2(minus_r.right() + 8.0, r.top() + 38.0), pos2(plus_r.left() - 8.0, r.bottom() - 4.0));
     if srect.width() > 24.0 {
         let mut sui = ui.new_child(UiBuilder::new().max_rect(srect).id_salt((salt, "slider")));
         let so = Slider::new((salt, "sl"), norm).width(srect.width()).show(&mut sui);
+        if let Some(t) = so.dragging {
+            dragging = true;
+            live_val = snap_lyrics_lead(LEAD_MIN + t * span);
+        }
         if let Some(t) = so.committed {
             let snapped = snap_lyrics_lead(LEAD_MIN + t * span);
+            live_val = snapped;
             if (snapped - value).abs() > 1e-4 {
                 next = Some(snapped);
             }
         }
     }
+
+    icon.widget(false, s.on_surface_variant, 20.0)
+        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
+    paint_slider_readout(ui, r, format_lyrics_lead(live_val), dragging);
+    let ts = TypeRole::BodyMedium.emphasized();
+    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, (r.width() - 150.0).max(48.0));
     next
 }
 
@@ -1629,7 +1963,8 @@ mod tests {
                         ..Default::default()
                     },
                     |root| {
-                        egui::CentralPanel::default().show(root, |ui| settings.sub_services(ui, state, &mut out));
+                        let mut page = PageOut::default();
+                        egui::CentralPanel::default().show(root, |ui| settings.sub_services(ui, state, &mut out, &mut page));
                     },
                 );
                 done.textures_delta.clear();
@@ -1872,5 +2207,123 @@ mod tests {
         assert!(body.contains("Raspberry Pi"), "{body}");
         settings.close_dialog();
         assert!(!settings.has_dialog());
+    }
+
+    #[test]
+    fn lyrics_sliders_update_displayed_value_live_while_dragging() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut settings = Settings::default();
+        settings.open_sub(SubPage::Lyrics);
+        let mut state = ViewState::default();
+        state.prefs.lyrics_scale = 1.0;
+        state.prefs.lyrics_lead = 0.0;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 1200.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>| -> (Vec<Command>, Vec<String>) {
+            t += 0.05;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        settings.show(ui, frame, &state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            let texts: Vec<String> = done
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) => Some(txt.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            (out, texts)
+        };
+
+        let (_, initial_texts) = step(Vec::new());
+        assert!(initial_texts.iter().any(|s| s == "100%"), "initial scale 100%: {initial_texts:?}");
+        assert!(initial_texts.iter().any(|s| s == "0.00 s"), "initial lead 0.00 s: {initial_texts:?}");
+
+        // Drag the lyrics scale slider toward the right edge WITHOUT releasing.
+        let scale_card = ctx.read_response(Id::new("set-lyrics-scale")).expect("lyrics scale card").rect;
+        let drag_start = pos2(scale_card.center().x, scale_card.bottom() - 24.0);
+        let drag_to = pos2(scale_card.right() - 24.0, scale_card.bottom() - 24.0);
+        step(vec![egui::Event::PointerMoved(drag_start)]);
+        step(vec![egui::Event::PointerButton {
+            pos: drag_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let (cmds_dragging, drag_texts) = step(vec![egui::Event::PointerMoved(drag_to)]);
+        assert!(cmds_dragging.is_empty(), "prefs must not spam writes while dragging: {cmds_dragging:?}");
+        assert!(
+            drag_texts.iter().any(|s| s == "135%" || s == "140%"),
+            "displayed scale must update live during drag, got: {drag_texts:?}"
+        );
+        // Release commits once.
+        let (cmds_release, _) = step(vec![egui::Event::PointerButton {
+            pos: drag_to,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(cmds_release.len(), 1, "release commits one pref edit: {cmds_release:?}");
+
+        // Drag the lyrics timing offset slider toward the right WITHOUT releasing.
+        let lead_card = ctx.read_response(Id::new("set-lyrics-lead")).expect("lyrics lead card").rect;
+        let l_start = pos2(lead_card.center().x, lead_card.bottom() - 24.0);
+        let l_to = pos2(lead_card.right() - 72.0, lead_card.bottom() - 24.0);
+        step(vec![egui::Event::PointerMoved(l_start)]);
+        step(vec![egui::Event::PointerButton {
+            pos: l_start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let (lead_drag_cmds, lead_drag_texts) = step(vec![egui::Event::PointerMoved(l_to)]);
+        assert!(lead_drag_cmds.is_empty(), "lead slider must not spam writes while dragging: {lead_drag_cmds:?}");
+        assert!(
+            lead_drag_texts.iter().any(|s| s.starts_with('+') && s.ends_with(" s")),
+            "displayed timing offset must update live during drag, got: {lead_drag_texts:?}"
+        );
+    }
+
+    #[test]
+    fn mobile_system_settings_never_exposes_desktop_settings_fallback() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut settings = Settings::default();
+        settings.open_sub(SubPage::System);
+        let state = ViewState::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 900.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut out = Vec::new();
+        let mut done = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    settings.show(ui, frame, &state, &mut out);
+                });
+            },
+        );
+        done.textures_delta.clear();
+        assert!(ctx.read_response(Id::new("set-all")).is_none(), "full desktop settings link must be removed on mobile");
+        assert!(ctx.read_response(Id::new("set-sys-onboarding")).is_some(), "onboarding restart link should be present");
     }
 }

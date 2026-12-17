@@ -150,14 +150,13 @@ fn demo_profile(ui: &mut Ui, out: &mut Vec<Command>) {
     let st = i18n::settings_tabs();
     let asking = egui::Id::new("set-dev-profile-asking");
     row(ui, Id::DemoProfile, |ui| {
-        ui.horizontal(|ui| {
-            if ui.add(Button::new(i18n::common().open).style(Style::Tonal).id_salt("set-dev-profile-open")).clicked() {
-                out.push(Command::DevProfile(DevProfile::Open));
-            }
-            if ui.add(Button::new(i18n::common().reset).style(Style::Outlined).id_salt("set-dev-profile-reset")).clicked() {
-                ui.ctx().data_mut(|d| d.insert_temp(asking, true));
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.add(Button::new(i18n::common().open).style(Style::Tonal).id_salt("set-dev-profile-open")).clicked() {
+            out.push(Command::DevProfile(DevProfile::Open));
+        }
+        if ui.add(Button::new(i18n::common().reset).style(Style::Outlined).id_salt("set-dev-profile-reset")).clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(asking, true));
+        }
     });
     if ui.ctx().data(|d| d.get_temp::<bool>(asking)).unwrap_or(false) {
         let mut open = true;

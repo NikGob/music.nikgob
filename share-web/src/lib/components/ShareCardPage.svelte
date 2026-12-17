@@ -1,29 +1,33 @@
 <script lang="ts">
-	import { formatDuration } from '$lib/services';
+	import {
+		formatCardDescription,
+		formatParentLabel,
+		formatTotalDuration,
+		formatTrackCount
+	} from '$lib/i18n';
+	import { useLocale } from '$lib/locale.svelte';
+	import { formatDuration, SERVICES } from '$lib/services';
 	import type { CardPageData } from '$lib/types';
 	import CopyLinkButton from './CopyLinkButton.svelte';
 	import Cover from './Cover.svelte';
 	import Icon from './Icon.svelte';
+	import LangToggle from './LangToggle.svelte';
 	import Logo from './Logo.svelte';
 	import ServiceList from './ServiceList.svelte';
 	import Snackbar, { type Toast } from './Snackbar.svelte';
 	import ThemeToggle from './ThemeToggle.svelte';
 	import TrackList from './TrackList.svelte';
-	import {
-		OG_TYPE,
-		RELEASES_URL,
-		themeCss,
-		totalDurationLabel,
-		trackCountLabel
-	} from './theme';
+	import { OG_TYPE, RELEASES_URL, themeCss } from './theme';
 
 	let { data }: { data: CardPageData } = $props();
+	const i18n = useLocale();
 
 	const card = $derived(data.card);
 	const artist = $derived(card.artist.trim());
 	const pageTitle = $derived(
 		`${artist ? `${artist} — ${card.title}` : card.title} · music.nikgob`
 	);
+	const ogDescription = $derived(formatCardDescription(card, SERVICES, i18n.locale));
 	const styleTag = $derived(`<style>${themeCss(data.theme)}</style>`);
 
 	const meta = $derived.by(() => {
@@ -35,8 +39,8 @@
 			const d = formatDuration(card.duration_ms);
 			if (d) parts.push(d);
 		} else if (card.tracks.length > 0) {
-			parts.push(trackCountLabel(card.tracks.length));
-			const total = totalDurationLabel(card.tracks);
+			parts.push(formatTrackCount(card.tracks.length, i18n.locale));
+			const total = formatTotalDuration(card.tracks, i18n.locale);
 			if (total) parts.push(total);
 		}
 		return parts;
@@ -44,27 +48,37 @@
 
 	const coverAlt = $derived(artist ? `${card.title} — ${artist}` : card.title);
 	const parentLabel = $derived(
-		data.parent ? `${data.parent.kind === 'album' ? 'Из альбома' : 'Из плейлиста'} «${data.parent.title}»` : ''
+		data.parent ? formatParentLabel(data.parent.kind, data.parent.title, i18n.locale) : ''
 	);
 
 	let toast = $state<Toast | null>(null);
 	let toastSeq = 0;
+	let appMissToastId: number | null = null;
 
-	function notify(text: string, action?: Toast['action']) {
-		toast = { id: ++toastSeq, text, action };
+	function notify(text: string, action?: Toast['action']): number {
+		const id = ++toastSeq;
+		toast = { id, text, action };
+		return id;
+	}
+
+	function dismissAppMiss() {
+		if (toast && toast.id === appMissToastId) {
+			toast = null;
+			appMissToastId = null;
+		}
 	}
 </script>
 
 <svelte:head>
 	<title>{pageTitle}</title>
 	<link rel="canonical" href={data.canonicalUrl} />
-	<meta name="description" content={data.ogDescription} />
+	<meta name="description" content={ogDescription} />
 	<meta name="theme-color" content={data.theme.dark.primary} />
 
 	<meta property="og:type" content={OG_TYPE[card.kind]} />
 	<meta property="og:site_name" content="music.nikgob" />
 	<meta property="og:title" content={artist ? `${artist} — ${card.title}` : card.title} />
-	<meta property="og:description" content={data.ogDescription} />
+	<meta property="og:description" content={ogDescription} />
 	<meta property="og:url" content={data.canonicalUrl} />
 	{#if card.cover_url}
 		<meta property="og:image" content={card.cover_url} />
@@ -73,7 +87,7 @@
 
 	<meta name="twitter:card" content="summary" />
 	<meta name="twitter:title" content={artist ? `${artist} — ${card.title}` : card.title} />
-	<meta name="twitter:description" content={data.ogDescription} />
+	<meta name="twitter:description" content={ogDescription} />
 	{#if card.cover_url}
 		<meta name="twitter:image" content={card.cover_url} />
 	{/if}
@@ -84,7 +98,7 @@
 
 <div class="page">
 	{#if data.parent}
-		<nav class="crumbs" aria-label="Назад">
+		<nav class="crumbs" aria-label={i18n.t.backAria}>
 			<a class="crumb state press" href={data.parent.href}>
 				<Icon name="arrow-back" size={18} />
 				<span class="crumb-text">{parentLabel}</span>
@@ -94,16 +108,16 @@
 
 	<main class="card">
 		<header class="bar">
-			<a class="brand" href="/" aria-label="music.nikgob — главная">
+			<a class="brand" href="/" aria-label={i18n.t.brandHomeAria}>
 				<Logo size={28} />
 				<span class="brand-name">music.nikgob</span>
 			</a>
 			<span class="bar-actions">
 				<CopyLinkButton
 					url={data.canonicalUrl}
-					onresult={(ok) =>
-						notify(ok ? 'Ссылка скопирована' : 'Не удалось скопировать ссылку')}
+					onresult={(ok) => notify(ok ? i18n.t.linkCopied : i18n.t.copyFailed)}
 				/>
+				<LangToggle />
 				<ThemeToggle />
 			</span>
 		</header>
@@ -131,12 +145,17 @@
 				</div>
 			</section>
 
-			<section class="actions" aria-label="Где слушать">
+			<section class="actions" aria-label={i18n.t.whereToListenAria}>
 				<ServiceList
 					links={card.links}
 					openAppUrl={data.openAppUrl}
-					onappmiss={() =>
-						notify('Не удалось открыть music.nikgob', { label: 'Скачать', href: RELEASES_URL })}
+					onappmiss={() => {
+						appMissToastId = notify(i18n.t.appOpenFailed, {
+							label: i18n.t.download,
+							href: RELEASES_URL
+						});
+					}}
+					onappopen={dismissAppMiss}
 				/>
 				{#if card.kind !== 'track' && card.tracks.length > 0}
 					{#key card.id}
@@ -148,7 +167,13 @@
 	</main>
 </div>
 
-<Snackbar {toast} ondismiss={() => (toast = null)} />
+<Snackbar
+	{toast}
+	ondismiss={() => {
+		toast = null;
+		appMissToastId = null;
+	}}
+/>
 
 <style>
 	.page {

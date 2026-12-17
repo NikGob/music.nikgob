@@ -29,6 +29,19 @@ const ROW: f32 = 40.0;
 /// The least room between the choice and making timing on one row.
 const BESIDE_GAP: f32 = 24.0;
 
+/// Gap between the text card and the timing controls (matches [`CARD_PAD`] so
+/// content centred inside the timing band sits equidistant from the text card
+/// and the outer card's bottom edge).
+const TIMING_GAP: f32 = CARD_PAD;
+/// Height of a single-row timing band (room for the 48 dp progress indicator
+/// or a 40 dp button row centred inside it; `TIMING_GAP + SINGLE_ROW_H = 72`).
+const SINGLE_ROW_H: f32 = 52.0;
+
+/// Vertical height of the timing band for `rows` button rows.
+fn timing_band_height(rows: usize) -> f32 {
+    if rows <= 1 { SINGLE_ROW_H } else { rows as f32 * ROW + (rows - 1) as f32 * 12.0 }
+}
+
 /// Opens the dialog growing out of `from` (the control).
 pub(super) fn open(ctx: &Context, from: Rect) {
     grow(ctx, OPEN, from);
@@ -130,11 +143,25 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
             }
             for o in &l.sources {
                 let on = l.picked && l.source == Some(o.source);
-                let chip = FilterChip::new(super::source_name(l, o.source), on)
-                    .enabled(matches!(o.state, LyricsAvail::Ready(_)))
+                let action = super::source_action(o.state);
+                let label = if o.state == LyricsAvail::Paused {
+                    format!("{} · {}", super::source_name(l, o.source), super::source_state(l, o.source))
+                } else {
+                    super::source_name(l, o.source).to_owned()
+                };
+                let chip = FilterChip::new(label, on)
+                    .enabled(action.is_some())
                     .id_salt(("lyrics-dialog-src", o.source.key()));
-                if ui.add(chip).clicked() && !on {
-                    out.push(Command::PickLyricsSource(track, Some(o.source)));
+                let resp = ui.add(chip);
+                if let Some(tip) = super::source_tooltip(o.state) {
+                    crate::components::tooltip::tooltip(resp.clone(), tip, None);
+                }
+                if resp.clicked() {
+                    match action {
+                        Some(super::SourceAction::Pick) if !on => out.push(Command::PickLyricsSource(track, Some(o.source))),
+                        Some(super::SourceAction::OpenSettings) => super::open_sources_settings(ui.ctx()),
+                        _ => {}
+                    }
                 }
             }
         });
@@ -167,16 +194,15 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
     // The foot only for a failure or a reason timing cannot be made.
     let foot = reason.is_some();
     let foot_h = if foot { 40.0 } else { 0.0 };
-    // Room for the progress (48) with one row; rows of buttons 12 apart.
-    let timing_h = if rows <= 1 { 56.0 } else { rows as f32 * ROW + (rows - 1) as f32 * 12.0 };
+    let timing_h = timing_band_height(rows);
     // 24 of air above the footer under the timing (no heading: its
     // buttons say what it is).
     let air = if foot { 24.0 } else { 0.0 };
-    let below = if timing { 16.0 + timing_h + air + foot_h } else if foot { 16.0 + foot_h } else { 0.0 };
+    let below = if timing { TIMING_GAP + timing_h + air + foot_h } else if foot { TIMING_GAP + foot_h } else { 0.0 };
     let text_h = (inner.bottom() - ui.cursor().top() - below).max(120.0);
     super::text_card(ui, vec2(inner.width(), text_h), state, out);
     if timing {
-        ui.add_space(16.0);
+        ui.add_space(TIMING_GAP);
         let top = ui.cursor().top();
         if let Some(b) = &busy {
             // The progress in the whole height (centred in it).
@@ -191,7 +217,7 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
             });
         } else {
             // How the text is seen, where it has timing to choose from.
-            let mut show = |ui: &mut Ui| {
+            let show = |ui: &mut Ui, out: &mut Vec<Command>| {
                 let all = super::all_shows(state);
                 let labels = all.map(|a| a.1);
                 let on = all.map(|a| a.2);
@@ -202,25 +228,35 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
             };
             if beside {
                 // One row: the choice on the left, making timing at the
-                // right end.
-                let mut make = Vec::new();
-                ui.allocate_ui_with_layout(vec2(inner.width(), ROW), Layout::left_to_right(Align::Center), |ui| {
-                    ui.allocate_ui_with_layout(vec2(choice_w, ROW), Layout::left_to_right(Align::Center), &mut show);
+                // right end, vertically centred inside `timing_h`.
+                ui.allocate_ui_with_layout(vec2(inner.width(), timing_h), Layout::left_to_right(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(choice_w, ROW), Layout::left_to_right(Align::Center), |ui| show(ui, out));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        super::make_row(ui, state, "lyrics-dialog", false, &mut make);
+                        super::make_row(ui, state, "lyrics-dialog", false, out);
                     });
                 });
-                out.append(&mut make);
-            } else if choice {
-                show(ui);
-            }
-            // The timing to make under it: the finest is the primary action;
-            // its deep variant is in the split button's menu.
-            if !actions.is_empty() && !beside {
+            } else if rows <= 1 {
+                // Single button row (choice alone or one make row), vertically
+                // centred inside `timing_h`.
+                ui.allocate_ui_with_layout(vec2(inner.width(), timing_h), Layout::left_to_right(Align::Center), |ui| {
+                    if choice {
+                        show(ui, out);
+                    } else if !actions.is_empty() {
+                        super::make_row(ui, state, "lyrics-dialog", false, out);
+                    }
+                });
+            } else {
                 if choice {
-                    ui.add_space(12.0);
+                    show(ui, out);
                 }
-                super::make_row(ui, state, "lyrics-dialog", make_rows > 1, out);
+                // The timing to make under it: the finest is the primary action;
+                // its deep variant is in the split button's menu.
+                if !actions.is_empty() {
+                    if choice {
+                        ui.add_space(12.0);
+                    }
+                    super::make_row(ui, state, "lyrics-dialog", make_rows > 1, out);
+                }
             }
         }
         // The same height however it is filled.
@@ -230,7 +266,7 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
         }
         ui.add_space(air);
     } else if foot {
-        ui.add_space(16.0);
+        ui.add_space(TIMING_GAP);
     }
     let Some((why, error)) = reason else {
         return;
@@ -238,4 +274,26 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
     ui.allocate_ui_with_layout(vec2(inner.width(), foot_h), Layout::left_to_right(Align::Center), |ui| {
         ui.label(TypeRole::BodyMedium.style().rich(why, if error { s.error } else { s.on_surface_variant }));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_row_and_progress_are_vertically_centred_in_card() {
+        let h = timing_band_height(1);
+        assert_eq!(TIMING_GAP + h, 72.0);
+        // 40 dp button row centred in 52 dp band: 26 dp above and 26 dp below.
+        let btn_slack = (h - ROW) * 0.5;
+        assert_eq!(TIMING_GAP + btn_slack, 26.0);
+        assert_eq!(CARD_PAD + btn_slack, 26.0);
+        // 48 dp progress row centred in 52 dp band: 22 dp above and 22 dp below.
+        let prog_slack = (h - 48.0) * 0.5;
+        assert_eq!(TIMING_GAP + prog_slack, 22.0);
+        assert_eq!(CARD_PAD + prog_slack, 22.0);
+        // Multi-row stack sits equidistant (20 dp above and 20 dp below).
+        assert_eq!(timing_band_height(2), 2.0 * ROW + 12.0);
+        assert_eq!(TIMING_GAP, CARD_PAD);
+    }
 }

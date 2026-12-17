@@ -9,7 +9,7 @@
 Made by **[NikGob](https://github.com/NikGob)**
 
 [![Русский](https://img.shields.io/badge/README-Русский-2b6cb0?style=for-the-badge)](README.ru.md)
-[![Version](https://img.shields.io/badge/version-0.1.8-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.2.0-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,11 +21,11 @@ Made by **[NikGob](https://github.com/NikGob)**
 ---
 
 > [!WARNING]
-> **Early Release (`v0.1.8`) — Raw & Needs Real-World Testing**
+> **Early Release (`v0.2.0`) — Raw & Needs Real-World Testing**
 >
 > `music.nikgob` is a personal daily-driver player opened up for public testing. Expect rough edges:
 > - **Spotify & SoundCloud** work, but have seen **very limited real-world testing** across different account tiers, regional restrictions, rate limits, and multi-device handoffs.
-> - **Linux builds** (`x86_64` Wayland/X11, NixOS flake, and headless `nikgobd` on `aarch64`) compile and run, but have been **tested far less** than Windows (especially PipeWire/PulseAudio device switching, WebKitGTK sign-in windows, and keyring edge cases).
+> - **Linux builds** (`x86_64` Wayland/X11, NixOS flake, and headless `nikgobd` on `x86_64` / `aarch64`) compile and run, but have been **tested far less** than Windows (especially PipeWire/PulseAudio device switching, WebKitGTK sign-in windows, and keyring edge cases).
 > - **Android app** (`android/` + `crates/mobile`, ARM64) is **new and early**: the whole UI, audio and library run in native Rust over a thin Kotlin shell, and it has seen far less testing than the desktop player.
 > - **UI language**: full **Russian and English** localization across both desktop and mobile UIs, with live switching in Settings.
 
@@ -83,13 +83,13 @@ Simple & Detailed presets, <code>Ctrl+Z</code> undo, and a live preview stage sh
 ## Install & Build
 
 ### Prebuilt Binaries
-Grab the latest `v0.1.8` release from [**GitHub Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.1.8.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
-- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.1.8-android-arm64.apk` — sideload it (allow installs from unknown sources).
-- **Linux (`x86_64`)**: `music.nikgob-0.1.8-linux-x86_64.tar.gz` and Arch `music.nikgob-0.1.8-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: `music.nikgob-0.1.8-nixos-x86_64.tar.gz` (or build directly from `flake.nix`).
-- **Linux `aarch64` (Raspberry Pi 4/5 / Server)**: `nikgobd-0.1.8-linux-aarch64.tar.gz` — headless player daemon with `systemd --user` unit.
-- **LG webOS TV**: `music.nikgob-0.1.8-webos.ipk` — thin LAN client.
+Grab the latest `v0.2.0` release from [**GitHub Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.2.0.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.0-android-arm64.apk` — sideload it (allow installs from unknown sources).
+- **Linux (`x86_64`)**: `music.nikgob-0.2.0-linux-x86_64.tar.gz` and Arch `music.nikgob-0.2.0-1-x86_64.pkg.tar.zst`.
+- **NixOS (`x86_64`)**: `music.nikgob-0.2.0-nixos-x86_64.tar.gz` — lean prebuilt archive (~30 MB, zero Rust compilation: `install.sh` fetches standard nixpkgs deps from `cache.nixos.org`), or build directly from `flake.nix` (also exposes `nikgobd`).
+- **Linux headless server (`x86_64` & `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.0-linux-x86_64.tar.gz` and `nikgobd-0.2.0-linux-aarch64.tar.gz` — standalone headless daemon (zero GUI deps) with `systemd` user & system units and Docker/Compose files.
+- **LG webOS TV**: `music.nikgob-0.2.0-webos.ipk` — thin LAN client.
 
 ### Build from Source
 
@@ -108,18 +108,18 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Release packaging scripts:**
 ```powershell
-# Windows standalone .exe -> releases\music.nikgob-0.1.8.exe
+# Windows standalone .exe -> releases\music.nikgob-0.2.0.exe
 .\scripts\release.ps1
 
-# Windows build with developer & demo tools -> releases\music.nikgob-0.1.8-dev.exe
+# Windows build with developer & demo tools -> releases\music.nikgob-0.2.0-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash
-# Linux tarball + Arch package (+ --nixos for Nix closure, --dev for developer build)
+# Linux tarball + Arch package (+ --nixos for lean NixOS package, --dev for developer build)
 ./scripts/release-linux.sh
 
-# Cross-compile headless nikgobd for Raspberry Pi (aarch64, glibc 2.36+)
-./scripts/release-linux-arm64.sh
+# Headless nikgobd for Linux servers (x86_64 glibc 2.35+, aarch64 glibc 2.36+)
+./scripts/release-linux-daemon.sh all   # or x86_64 / aarch64
 ```
 
 ### Developer & Demo Profile (`--features dev`)

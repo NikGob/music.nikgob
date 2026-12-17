@@ -54,6 +54,9 @@ const PAUSE_FOR: Duration = Duration::from_secs(5);
 const VOLUME_HOLD: Duration = Duration::from_millis(800);
 /// Target changes waiting for the one that runs.
 const WAITING_MAX: usize = 16;
+/// Longest a single target change may hold `busy` before a subsequent command
+/// treats it as stalled and clears it (exceeds snapshot + pause + load waits).
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Files of the next tracks fetched ahead.
 const PULL_AHEAD: usize = 2;
 
@@ -93,6 +96,8 @@ struct Busy {
     doing: Doing,
     /// The API's request waiting for its end.
     reply: Option<ApiReply>,
+    /// When the job was dispatched (for stalled-job recovery).
+    started: Instant,
 }
 
 /// «Отменить» of a transfer onto a device that was playing.
@@ -202,9 +207,34 @@ impl Worker {
         }
     }
 
+    /// Background/system commands that should not wake a cold `--autostart`
+    /// session out of its lightweight tray-only state.
+    fn is_passive_autostart_command(c: &Command) -> bool {
+        matches!(
+            c,
+            Command::WindowState { .. }
+                | Command::SetNetworkOnline(_)
+                | Command::ApiStatus { .. }
+                | Command::ApiTokensUsed(_)
+                | Command::MeshUpdate(_)
+                | Command::MeshSyncReport { .. }
+                | Command::MeshPicturesSynced
+                | Command::MeshForgetFailed { .. }
+                | Command::ReplicaCopiesChanged
+                | Command::ReplicaFileKept
+                | Command::ReplicaRechecked { .. }
+                | Command::ConnectReport(_)
+        )
+    }
+
     /// A command of the window or the API: while the target is another
     /// device, the player's commands go there.
     pub(crate) fn user_command(&mut self, c: Command) {
+        if self.autostart_deferred && !Self::is_passive_autostart_command(&c) {
+            let load_library = !matches!(c, Command::LoadLibrary);
+            let load_home = !matches!(c, Command::LoadHome);
+            self.wake_from_autostart_with(load_library, load_home);
+        }
         if let Some(c) = self.connect_intercept(c) {
             self.command(c);
         }
@@ -272,6 +302,7 @@ impl Worker {
             | Command::OutputContinueHere
             | Command::OutputUndoTransfer
             | Command::ApiTransfer { .. }) => {
+                self.connect_clear_stale_busy();
                 if self.connect.busy.is_none() {
                     self.connect_op(c);
                 } else if self.connect.waiting.len() < WAITING_MAX {
@@ -326,6 +357,18 @@ impl Worker {
         }
     }
 
+    /// Clears a stalled `busy` slot if the mesh never delivered a report within
+    /// [`BUSY_TIMEOUT`], so subsequent attach/detach/transfer actions cannot wedge.
+    fn connect_clear_stale_busy(&mut self) {
+        if self.connect.busy.as_ref().is_some_and(|b| b.started.elapsed() >= BUSY_TIMEOUT)
+            && let Some(b) = self.connect.busy.take()
+        {
+            log::warn!("connect: target change {} stalled past {} s, clearing busy", b.seq, BUSY_TIMEOUT.as_secs());
+            answer(b.reply, Err(activity_in(self.locale()).move_back_failed.to_owned()));
+            self.connect_next();
+        }
+    }
+
     /// The next target change waiting, now that none runs.
     fn connect_next(&mut self) {
         while self.connect.busy.is_none() {
@@ -353,7 +396,11 @@ impl Worker {
         let from = self.connect.target.as_ref().map(|t| t.node.clone());
         match to {
             Some(node) => {
-                if from.as_deref() == Some(node.as_str()) {
+                // While attached as a remote to `node`, transferring to `node`
+                // means moving THIS device's parked queue onto `node` (not a
+                // no-op transfer from `node` to `node`).
+                let attached_same = self.connect.target.as_ref().is_some_and(|t| t.node == node && t.how == RemoteHow::Attached);
+                if from.as_deref() == Some(node.as_str()) && !attached_same {
                     answer(reply, Ok(()));
                     return;
                 }
@@ -367,16 +414,36 @@ impl Worker {
                     answer(reply, Err(m));
                     return;
                 }
+                let move_from = if attached_same { None } else { from };
                 // Nothing here to move: that device is the target as it is.
-                if from.is_none() && self.queue.current().is_none() {
-                    answer(reply, self.connect_attach(node));
+                if move_from.is_none() && self.queue.current().is_none() {
+                    if attached_same {
+                        answer(reply, Ok(()));
+                    } else {
+                        answer(reply, self.connect_attach(node));
+                    }
                     return;
                 }
-                self.connect_move(from, Some(node), reply);
+                self.connect_move(move_from, Some(node), reply);
             }
             // Here already.
             None if from.is_none() => answer(reply, Ok(())),
-            None => self.connect_move(from, None, reply),
+            None => {
+                let offline = from.as_deref().is_some_and(|n| self.node_view(n).is_none_or(|(_, _, online)| !online));
+                if offline {
+                    if let Some(reply) = reply {
+                        let name = from.as_deref().and_then(|n| self.node_view(n)).map(|v| v.0).unwrap_or_default();
+                        let m = format!("{name} {}", activity_in(self.locale()).offline);
+                        self.toast_err(m.clone(), None);
+                        answer(Some(reply), Err(m));
+                    } else {
+                        log::info!("connect: target is offline, detaching back to this device");
+                        self.connect_detach();
+                    }
+                    return;
+                }
+                self.connect_move(from, None, reply);
+            }
         }
     }
 
@@ -413,7 +480,7 @@ impl Worker {
             answer(reply, Err(off.to_owned()));
             return;
         }
-        self.connect.busy = Some(Busy { seq, sess, doing: Doing::Move { from }, reply });
+        self.connect.busy = Some(Busy { seq, sess, doing: Doing::Move { from }, reply, started: Instant::now() });
     }
 
     /// `node` becomes the target as it is (nothing moves); why not.
@@ -427,6 +494,7 @@ impl Worker {
             self.toast_err(m.clone(), None);
             return Err(m);
         }
+        log::info!("connect: attached remote to {name}");
         self.connect_target(node, name, kind, RemoteHow::Attached);
         Ok(())
     }
@@ -485,9 +553,10 @@ impl Worker {
     }
 
     fn connect_detach(&mut self) {
-        if self.connect.target.is_none() {
+        let Some(name) = self.connect.target.as_ref().map(|t| t.name.clone()) else {
             return;
-        }
+        };
+        log::info!("connect: detached remote from {name}");
         self.connect_leave();
         self.connect_show_local();
     }
@@ -576,7 +645,7 @@ impl Worker {
             self.connect.seq += 1;
             let seq = self.connect.seq;
             if self.connect_send(ConnectJob::Here { seq, sess, snapshot: Box::new(snapshot) }) {
-                self.connect.busy = Some(Busy { seq, sess, doing: Doing::Here, reply: None });
+                self.connect.busy = Some(Busy { seq, sess, doing: Doing::Here, reply: None, started: Instant::now() });
             }
         }
         self.connect_send(ConnectJob::Pause { sess, node, until: Instant::now() + PAUSE_FOR });
@@ -594,7 +663,7 @@ impl Worker {
         self.connect.seq += 1;
         let seq = self.connect.seq;
         if self.connect_send(ConnectJob::Undo { seq, sess: u.sess, node: u.node, snapshot: Box::new(u.previous) }) {
-            self.connect.busy = Some(Busy { seq, sess: u.sess, doing: Doing::Undo { before: u.before }, reply: None });
+            self.connect.busy = Some(Busy { seq, sess: u.sess, doing: Doing::Undo { before: u.before }, reply: None, started: Instant::now() });
         }
     }
 
@@ -997,7 +1066,8 @@ impl Worker {
     /// it). What the zone held before, for an undo.
     pub(crate) fn zone_load(&mut self, snap: ZoneSnapshot, from: Option<String>) -> Option<ZoneSnapshot> {
         // The music plays here now: the window shows this device.
-        if self.connect.target.is_some() {
+        let was_remote = self.connect.target.is_some();
+        if was_remote {
             self.connect_leave();
         }
         let previous = (!self.queue.is_empty()).then(|| self.zone_snapshot());
@@ -1041,6 +1111,12 @@ impl Worker {
             self.status = Status::Stopped;
             self.position = Duration::ZERO;
             self.publish_now_playing();
+        }
+        if was_remote {
+            self.publish_volume();
+            let duck = self.duck.view();
+            self.publish(move |s| s.player.duck = duck);
+            self.sleep_publish();
         }
         self.connect_prefetch();
         log::info!("connect: a queue of {} tracks loaded here{}", snap.tracks.len(), if snap.paused { ", paused" } else { "" });

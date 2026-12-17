@@ -69,6 +69,9 @@ impl DbCopies {
 impl Worker {
     /// Once a second: starts a look at the copy when one is due.
     pub(crate) fn db_copy_poll(&mut self) {
+        if self.autostart_deferred {
+            return;
+        }
         let Some(root) = self.import.as_ref().map(|s| s.config().masters_dir()) else { return };
         self.db_copies.folder(&root);
         let now = Instant::now();

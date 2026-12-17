@@ -41,6 +41,7 @@ pub(crate) enum Step {
 
 impl Step {
     /// The steps the choices so far lead through.
+    #[cfg(test)]
     pub(crate) fn path(c: &Choices) -> Vec<Self> {
         let mut v = vec![Self::Sources];
         if c.picks.asks_keep() {
@@ -89,6 +90,36 @@ impl Step {
     }
 }
 
+/// Active steps for this onboarding session: includes `Connect` when a
+/// streaming service, local folder, or Home Server / Device pairing was picked.
+fn step_path(st: &State) -> Vec<Step> {
+    let mut v = vec![Step::Sources];
+    if st.choices.picks.asks_keep() && !(st.home_server && st.choices.picks.is_empty()) {
+        v.push(Step::Keep);
+    }
+    if st.choices.picks.connects() || st.home_server {
+        v.push(Step::Connect);
+    }
+    v.extend([Step::Lyrics, Step::More]);
+    v
+}
+
+/// Short friendly 1-line subtitle under each step's heading.
+fn step_subtitle(step: Step, ru: bool) -> Option<&'static str> {
+    Some(match (step, ru) {
+        (Step::Sources, true) => "Выбери один или несколько способов — всё можно поменять в Настройках",
+        (Step::Sources, false) => "Pick one or more — you can change this anytime in Settings",
+        (Step::Keep, true) => "Можно просто слушать онлайн или сохранять любимые треки на диск",
+        (Step::Keep, false) => "Stream online without storing files, or save liked tracks to disk",
+        (Step::Connect, true) => "Можно настроить сейчас или нажать «Далее» и вернуться позже в Настройках",
+        (Step::Connect, false) => "Set up now, or press Next to configure later in Settings",
+        (Step::Lyrics, true) => "Наведи на карточку, чтобы увидеть анимацию вживую",
+        (Step::Lyrics, false) => "Hover any card to preview the live animation",
+        (Step::More, true) => "Последние штрихи перед запуском",
+        (Step::More, false) => "A few quick touches before you start",
+    })
+}
+
 /// What the first run keeps between frames.
 #[derive(Default)]
 pub(crate) struct State {
@@ -109,6 +140,8 @@ pub(crate) struct State {
     folder_path: Option<std::path::PathBuf>,
     /// «Как к тебе обращаться» as typed.
     name: String,
+    /// User also wants to pair with a home server / phone / PC during setup.
+    home_server: bool,
     /// It was closed: hidden until the prefs say so too.
     closing: bool,
 }
@@ -129,6 +162,10 @@ pub(crate) fn jump(state: &ViewState, pages: &mut PageState, step: Step, picks: 
     *st = State::default();
     let start = state.prefs.clone();
     for name in picks.split('+') {
+        if name.trim() == "server" {
+            st.home_server = true;
+            continue;
+        }
         let pick = match name.trim() {
             "spotify" => Source::Spotify,
             "youtube" => Source::YouTube,
@@ -140,7 +177,12 @@ pub(crate) fn jump(state: &ViewState, pages: &mut PageState, step: Step, picks: 
         st.choices.picks.toggle(pick);
     }
     st.start = Some(start.clone());
-    st.step = if Step::path(&st.choices).contains(&step) { step } else { Step::Sources };
+    st.step = if step_path(st).contains(&step) { step } else { Step::Sources };
+    st.spotify_steps = st.step == Step::Connect
+        && st.choices.picks.has(Source::Spotify)
+        && !st.choices.picks.has(Source::YouTube)
+        && !st.choices.picks.has(Source::SoundCloud)
+        && !state.prefs.spotify_personal_app;
     st.dir = 1.0;
     st.name = start.user_name.clone();
     if !state.prefs.first_run {
@@ -171,7 +213,7 @@ pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageS
             st.folder = Some(name);
             st.folder_path = Some(path);
         }
-        if !Step::path(&st.choices).contains(&st.step) {
+        if !step_path(st).contains(&st.step) {
             st.step = Step::Sources;
         }
     }
@@ -179,7 +221,7 @@ pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageS
     let margin = if narrow { 16.0 } else { 24.0 };
 
     // The top: the steps' indicator in the middle, ✕ at the right.
-    let path = Step::path(&pages.first_run.choices);
+    let path = step_path(&pages.first_run);
     let at = path.iter().position(|s| *s == pages.first_run.step).unwrap_or(0);
     let top = Rect::from_min_size(full.min + vec2(margin, 8.0), vec2(full.width() - 2.0 * margin, 56.0));
     indicator(ui, top.center(), path.len(), at);
@@ -223,8 +265,8 @@ pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageS
         act = Some(Act::Back);
     }
     match act {
-        Some(Act::Back) => go(pages, &path, at.saturating_sub(1), -1.0, now),
-        Some(Act::Next) if at + 1 < path.len() => go(pages, &path, at + 1, 1.0, now),
+        Some(Act::Back) => go(pages, state, &path, at.saturating_sub(1), -1.0, now),
+        Some(Act::Next) if at + 1 < path.len() => go(pages, state, &path, at + 1, 1.0, now),
         Some(Act::Next | Act::Done) => finish(pages, state, true, out),
         None => {}
     }
@@ -242,12 +284,20 @@ enum Act {
     Done,
 }
 
-fn go(pages: &mut PageState, path: &[Step], to: usize, dir: f32, now: f64) {
+fn go(pages: &mut PageState, state: &ViewState, path: &[Step], to: usize, dir: f32, now: f64) {
     let st = &mut pages.first_run;
     if let Some(s) = path.get(to) {
         st.step = *s;
         st.dir = dir;
         st.since = Some(now);
+        if *s == Step::Connect
+            && st.choices.picks.has(Source::Spotify)
+            && !state.prefs.spotify_personal_app
+            && st.choices.picks.services().count() == 1
+            && !state.account(Service::Spotify).is_some_and(|a| a.account.is_logged_in())
+        {
+            st.spotify_steps = true;
+        }
     }
 }
 
@@ -323,6 +373,7 @@ impl Slide {
 fn column(ui: &mut Ui, step: Step, at: usize, steps: usize, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Act> {
     let s = Theme::get(ui.ctx()).scheme;
     let w = ui.available_width();
+    let ru = i18n::locale() == i18n::Locale::Ru;
     slide.part(ui, 0, |ui| {
         if step == Step::Sources {
             super::brand::mark(ui, 56.0);
@@ -334,8 +385,17 @@ fn column(ui: &mut Ui, step: Step, at: usize, steps: usize, slide: &Slide, state
         let g = crate::typography::layout(ui.painter(), job);
         let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
         ui.painter().galley(pos2(r.center().x, r.top()), g, s.on_surface);
+        if let Some(sub) = step_subtitle(step, ru) {
+            ui.add_space(6.0);
+            let mut sjob = TypeRole::BodyMedium.style().job(sub, s.on_surface_variant);
+            sjob.halign = egui::Align::Center;
+            sjob.wrap.max_width = w.min(540.0);
+            let sg = crate::typography::layout(ui.painter(), sjob);
+            let (sr, _) = ui.allocate_exact_size(vec2(w, sg.size().y), Sense::hover());
+            ui.painter().galley(pos2(sr.center().x, sr.top()), sg, s.on_surface_variant);
+        }
     });
-    ui.add_space(32.0);
+    ui.add_space(28.0);
     let chosen = match step {
         Step::Sources => sources(ui, slide, state, pages, out),
         Step::Keep => keep(ui, slide, state, pages, out),
@@ -428,6 +488,15 @@ pub(super) enum Art {
 /// turns secondary, its corners round further and a check comes in at its
 /// corner (all on springs). True when clicked.
 pub(super) fn tile(ui: &mut Ui, rect: Rect, id: Id, art: Art, label: &str, picked: bool) -> bool {
+    tile_inner(ui, rect, id, art, label, None, picked)
+}
+
+/// A choice tile with a concise supporting hint line underneath the title.
+fn tile_with_hint(ui: &mut Ui, rect: Rect, id: Id, art: Art, label: &str, hint: &str, picked: bool) -> bool {
+    tile_inner(ui, rect, id, art, label, Some(hint), picked)
+}
+
+fn tile_inner(ui: &mut Ui, rect: Rect, id: Id, art: Art, label: &str, hint: Option<&str>, picked: bool) -> bool {
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
@@ -452,10 +521,28 @@ pub(super) fn tile(ui: &mut Ui, rect: Rect, id: Id, art: Art, label: &str, picke
     if layer > 0.001 {
         p.rect_filled(card, radius, content.gamma_multiply(layer));
     }
-    let side = (card.height() * 0.34).clamp(28.0, 48.0);
+    if on > 0.01 {
+        p.rect_stroke(card, radius, egui::Stroke::new(1.5, s.primary.gamma_multiply(on)), egui::StrokeKind::Inside);
+    }
+    let side = (card.height() * if hint.is_some() { 0.26 } else { 0.34 }).clamp(28.0, 46.0);
     let label_h = TypeRole::TitleSmall.style().line_height;
-    let gap = 12.0;
-    let top = card.center().y - (side + gap + label_h) / 2.0;
+    let mut job = TypeRole::TitleSmall.style().job(label, content);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(card.width() - 20.0);
+    let g = crate::typography::layout(ui.painter(), job);
+    let hint_g = hint.map(|h| {
+        let mut hj = TypeRole::BodySmall.style().job(h, mix(s.on_surface_variant, s.on_secondary_container, on * 0.75));
+        hj.halign = egui::Align::Center;
+        hj.wrap = egui::text::TextWrapping {
+            max_width: (card.width() - 24.0).max(60.0),
+            max_rows: 2,
+            ..Default::default()
+        };
+        crate::typography::layout(ui.painter(), hj)
+    });
+    let gap = 10.0;
+    let hint_h = hint_g.as_ref().map_or(0.0, |hg| 4.0 + hg.size().y);
+    let total_h = side + gap + label_h + hint_h;
+    let top = card.center().y - total_h / 2.0;
     let art_rect = Rect::from_center_size(pos2(card.center().x, top + side / 2.0), Vec2::splat(side));
     match art {
         Art::Logo(service) => logos::paint(ui, art_rect, service, 1.0),
@@ -463,10 +550,11 @@ pub(super) fn tile(ui: &mut Ui, rect: Rect, id: Id, art: Art, label: &str, picke
             icon.widget(picked, mix(s.on_surface_variant, s.on_secondary_container, on), side).paint_at(ui, art_rect);
         }
     }
-    let mut job = TypeRole::TitleSmall.style().job(label, content);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(card.width() - 16.0);
-    let g = crate::typography::layout(ui.painter(), job);
     ui.painter().galley(pos2(card.center().x - g.size().x / 2.0, top + side + gap), g, content);
+    if let Some(hg) = hint_g {
+        let hint_col = mix(s.on_surface_variant, s.on_secondary_container, on * 0.75);
+        ui.painter().galley(pos2(card.center().x, top + side + gap + label_h + 4.0), hg, hint_col);
+    }
     if badge > 0.01 {
         let c = pos2(card.right() - 20.0, card.top() + 20.0);
         let r = 12.0 * badge.max(0.0);
@@ -498,7 +586,8 @@ fn grid(ui: &mut Ui, n: usize, min_w: f32, max_w: f32, h: f32, gap: f32) -> Vec<
         .collect()
 }
 
-/// Step 1: the sources, several at once. True when one is picked.
+/// Step 1: the sources, several at once, plus an optional Home Server / Device
+/// pairing shortcut underneath. True when one is picked.
 fn sources(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> bool {
     let st = &mut pages.first_run;
     let rects = slide.part(ui, 1, |ui| grid(ui, Source::ALL.len(), 136.0, 164.0, 136.0, 12.0));
@@ -518,19 +607,62 @@ fn sources(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState,
     if changed {
         write_choices(st, state, out);
     }
-    !st.choices.picks.is_empty()
+    ui.add_space(16.0);
+    let ru = i18n::locale() == i18n::Locale::Ru;
+    let nearby_n = state.mesh.nearby.len();
+    let srv_label = if nearby_n > 0 {
+        if ru {
+            format!("Домашний сервер или телефон (рядом: {nearby_n})")
+        } else {
+            format!("Home server or phone ({nearby_n} nearby)")
+        }
+    } else if ru {
+        "Подключить к домашнему серверу или телефону".to_owned()
+    } else {
+        "Connect to a home server or phone".to_owned()
+    };
+    slide.part(ui, 6, |ui| {
+        let w = ui.available_width();
+        let (row, _) = ui.allocate_exact_size(vec2(w, Size::S.height()), Sense::hover());
+        let btn = Button::new(srv_label)
+            .icon(if st.home_server { Icon::Check } else { Icon::DeveloperBoard })
+            .style(if st.home_server { Style::Filled } else { Style::Tonal })
+            .selected(st.home_server)
+            .size(Size::S)
+            .id_salt("first-run-home-server");
+        let bw = btn.natural_width(ui).min(w);
+        let at = Rect::from_center_size(row.center(), vec2(bw, Size::S.height()));
+        if ui.put(at, btn).clicked() {
+            st.home_server = !st.home_server;
+        }
+    });
+    !st.choices.picks.is_empty() || st.home_server
 }
 
-/// Step 2: keep the music on the computer, or only listen. True when
+/// Step 2: keep the music on the computer, or only listen (stream-only). True when
 /// answered.
 fn keep(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> bool {
     let st = &mut pages.first_run;
-    let rects = slide.part(ui, 1, |ui| grid(ui, 2, 200.0, 260.0, 152.0, 12.0));
+    let rects = slide.part(ui, 1, |ui| grid(ui, 2, 220.0, 260.0, 168.0, 12.0));
     let f = i18n::first_run();
-    let options = [(Keep::Files, Icon::Download, f.keep_yes), (Keep::Listen, Icon::GraphicEq, f.keep_no)];
-    for (i, ((k, icon, label), r)) in options.iter().zip(&rects).enumerate() {
+    let ru = i18n::locale() == i18n::Locale::Ru;
+    let options = [
+        (
+            Keep::Listen,
+            Icon::GraphicEq,
+            f.keep_no,
+            if ru { "Слушать онлайн без сохранения файлов" } else { "Stream online without saving files" },
+        ),
+        (
+            Keep::Files,
+            Icon::Download,
+            f.keep_yes,
+            if ru { "Лайки сохраняются на диск для офлайна" } else { "Liked tracks download for offline playback" },
+        ),
+    ];
+    for (i, ((k, icon, label, hint), r)) in options.iter().zip(&rects).enumerate() {
         let picked = st.choices.keep == Some(*k);
-        if slide.part(ui, 2 + i, |ui| tile(ui, *r, Id::new(("first-run-keep", *k)), Art::Icon(*icon), label, picked)) && !picked {
+        if slide.part(ui, 2 + i, |ui| tile_with_hint(ui, *r, Id::new(("first-run-keep", *k)), Art::Icon(*icon), label, hint, picked)) && !picked {
             st.choices.keep = Some(*k);
             write_choices(st, state, out);
         }
@@ -539,15 +671,23 @@ fn keep(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, ou
 }
 
 /// Step 3: what was picked, one card each, with the sign-in of
-/// Настройки → «Сервисы» or the folder picker.
+/// Настройки → «Сервисы», the folder picker, or Home Server / Device pairing.
 fn connect(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     let picks: Vec<Source> = pages.first_run.choices.picks.iter().filter(|s| *s != Source::LocalOnly).collect();
+    let show_server = pages.first_run.home_server;
     for (i, src) in picks.iter().enumerate() {
         if i > 0 {
             ui.add_space(12.0);
         }
         slide.part(ui, 1 + i, |ui| connect_card(ui, *src, state, pages, out));
     }
+    if show_server {
+        if !picks.is_empty() {
+            ui.add_space(12.0);
+        }
+        slide.part(ui, 1 + picks.len(), |ui| home_server_card(ui, state, pages, out));
+    }
+    super::mesh_ui::overlays(ui, state, &mut pages.mesh, out);
 }
 
 fn connect_card(ui: &mut Ui, src: Source, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
@@ -680,12 +820,32 @@ fn service_card(ui: &mut Ui, service: Service, state: &ViewState, pages: &mut Pa
         ui.add_space(8.0);
         settings::spotify_steps(ui, &state.prefs, pages, registered && !busy, out);
     }
-    // Signed in means Premium: the sound is one more consent away.
-    if service == Service::Spotify && name.is_some() && acc.is_some_and(|a| !a.audio) {
-        ui.add_space(4.0);
-        if ui.add(Button::new(tabs.enable_sound).icon(Icon::VolumeUp).style(Style::Tonal).enabled(!busy).id_salt("first-run-sp-sound")).clicked() {
-            out.push(Command::StreamLogin { service, input: LoginInput::Playback });
-        }
+    // Signed in means Premium: offer sound activation (if needed) and one-click
+    // Spotify library import right inside onboarding.
+    if service == Service::Spotify && name.is_some() {
+        let need_audio = acc.is_some_and(|a| !a.audio);
+        ui.add_space(6.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), Size::S.height()),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if need_audio
+                    && ui
+                        .add(Button::new(tabs.enable_sound).icon(Icon::VolumeUp).style(Style::Filled).enabled(!busy).id_salt("first-run-sp-sound"))
+                        .clicked()
+                {
+                    out.push(Command::StreamLogin { service, input: LoginInput::Playback });
+                }
+                let import_lbl = if i18n::locale() == i18n::Locale::Ru { "Импортировать медиатеку" } else { "Import Spotify library" };
+                if ui
+                    .add(Button::new(import_lbl).icon(Icon::Download).style(Style::Tonal).enabled(!busy && enabled).id_salt("first-run-sp-import"))
+                    .clicked()
+                {
+                    out.push(Command::ImportFromService(Service::Spotify));
+                }
+            },
+        );
         ui.add_space(4.0);
     }
 }
@@ -801,6 +961,93 @@ fn folder_card(ui: &mut Ui, prefs: &Prefs, pages: &mut PageState, out: &mut Vec<
     });
 }
 
+/// Home Server / Device pairing card shown on Step 3 when requested.
+fn home_server_card(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let ru = i18n::locale() == i18n::Locale::Ru;
+    let m = &state.mesh;
+    let title = if ru { "Домашний сервер и устройства" } else { "Home server & devices" };
+    egui::Frame::new()
+        .fill(s.surface_container_low)
+        .corner_radius(egui::CornerRadius::same(shape::LARGE as u8))
+        .inner_margin(egui::Margin::symmetric(16, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let mut open_add: Option<Rect> = None;
+            card_head(ui, Art::Icon(Icon::DeveloperBoard), title, |ui| {
+                if !m.nodes.is_empty() {
+                    let lbl = if ru {
+                        format!("Подключено: {}", m.nodes.len())
+                    } else {
+                        format!("Connected: {}", m.nodes.len())
+                    };
+                    signed_in(ui, &lbl);
+                } else if !m.enabled {
+                    let btn_lbl = if ru { "Включить Межсеть" } else { "Enable sync" };
+                    if ui.add(Button::new(btn_lbl).icon(Icon::DeveloperBoard).style(Style::Tonal).id_salt("first-run-mesh-enable")).clicked() {
+                        out.push(Command::MeshSetEnabled(true));
+                    }
+                } else {
+                    let btn_lbl = if ru { "Показать QR / код" } else { "Show QR / code" };
+                    let r = ui.add(
+                        Button::new(btn_lbl)
+                            .icon(Icon::Add)
+                            .style(Style::Tonal)
+                            .enabled(m.can_pair())
+                            .id_salt("first-run-mesh-open"),
+                    );
+                    if r.clicked() {
+                        open_add = Some(r.rect);
+                    }
+                }
+            });
+            if let Some(from) = open_add {
+                super::add_device::open(ui.ctx(), m, &mut pages.mesh, Some(from), super::add_device::AddTab::Connect, out);
+            }
+            if !m.nearby.is_empty() {
+                let mut pair_pick: Option<(String, Rect)> = None;
+                for d in &m.nearby {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), Size::S.height()),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_space(56.0);
+                            ui.label(TypeRole::BodyMedium.style().rich(&d.name, s.on_surface));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let b = ui.add(
+                                    Button::new(i18n::settings_tabs().connect)
+                                        .style(Style::Filled)
+                                        .size(Size::Xs)
+                                        .enabled(m.can_pair())
+                                        .id_salt(("first-run-nearby", &d.id)),
+                                );
+                                if b.clicked() {
+                                    pair_pick = Some((d.id.clone(), b.rect));
+                                }
+                            });
+                        },
+                    );
+                }
+                if let Some((id, from)) = pair_pick {
+                    super::add_device::open_pair(ui.ctx(), m, &mut pages.mesh, Some(from), &id, out);
+                }
+            } else if m.nodes.is_empty() {
+                let hint = if !m.enabled {
+                    if ru { "Включи Межсеть, чтобы получить QR-код и связать устройства" } else { "Enable sync to show a QR code and pair devices" }
+                } else if !m.can_pair() {
+                    if ru { "Подготавливаем подключение устройств…" } else { "Preparing device pairing…" }
+                } else if ru {
+                    "Отсканируй QR с телефона или открой nikgob на другом устройстве в одной сети"
+                } else {
+                    "Scan the QR from your phone or open nikgob on another device on the same network"
+                };
+                ui.add(egui::Label::new(TypeRole::BodySmall.style().rich_para(hint, s.on_surface_variant)).wrap());
+            }
+        });
+}
+
 /// Step 4: the looks of «Вид текста», live; a click picks the preset
 /// (the same patch as Настройки → «Тексты»).
 fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>) {
@@ -880,9 +1127,16 @@ fn more(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, ou
         });
     });
     slide.part(ui, 2, |ui| {
+        ui.add_space(6.0);
         let st = &mut pages.first_run;
-        setting_row(ui, SettingId::UserName.label(), 240.0, |ui| {
-            let field = TextField::new(&mut st.name, i18n::settings_tabs().name_hint).width(ui.available_width()).id_salt("first-run-name").show(ui);
+        let bg = Theme::get(ui.ctx()).scheme.surface;
+        setting_row(ui, SettingId::UserName.label(), 260.0, |ui| {
+            let field = TextField::new(&mut st.name, i18n::settings_tabs().name_hint)
+                .leading_icon(Icon::Person)
+                .background(bg)
+                .width(ui.available_width())
+                .id_salt("first-run-name")
+                .show(ui);
             let name = nikgob_view::user_name(&st.name);
             if (field.submitted || field.response.lost_focus()) && !name.is_empty() && name != p.user_name {
                 out.push(Command::SetPref(PrefPatch::UserName(name)));
@@ -1069,6 +1323,12 @@ mod tests {
         assert_eq!(Step::path(&picks(&[Source::YouTube])), [Step::Sources, Step::Keep, Step::Connect, Step::Lyrics, Step::More]);
         assert_eq!(Step::path(&picks(&[Source::Folder])), [Step::Sources, Step::Connect, Step::Lyrics, Step::More], "a folder keeps files");
         assert_eq!(Step::path(&picks(&[Source::LocalOnly])), [Step::Sources, Step::Lyrics, Step::More]);
+        let mut s = State { home_server: true, ..Default::default() };
+        assert_eq!(step_path(&s), [Step::Sources, Step::Connect, Step::Lyrics, Step::More], "home server alone jumps straight to Connect");
+        s.choices = picks(&[Source::Spotify]);
+        assert_eq!(step_path(&s), [Step::Sources, Step::Keep, Step::Connect, Step::Lyrics, Step::More], "home server + Spotify keeps Keep step");
+        s.choices = picks(&[Source::LocalOnly]);
+        assert_eq!(step_path(&s), [Step::Sources, Step::Connect, Step::Lyrics, Step::More], "home server + LocalOnly skips Keep");
     }
 
     #[test]

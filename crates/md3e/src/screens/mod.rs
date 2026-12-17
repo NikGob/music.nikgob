@@ -660,6 +660,7 @@ impl Md3eUi {
         let covered = covered || viz_covers;
         // Shown again only if the page lays out and asks for it.
         self.stage.visible = false;
+        self.pages.wants_bass = false;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(s.surface))
@@ -877,6 +878,7 @@ impl Md3eUi {
         // lyrics.
         match lyrics_ui::take_request(ctx) {
             Some(lyrics_ui::Request::Settings) => self.pages.open_setting_group(lyrics_ui::SETTINGS),
+            Some(lyrics_ui::Request::SourcesSettings) => self.pages.open_setting_group(lyrics_ui::SOURCES_SETTINGS),
             Some(lyrics_ui::Request::Page) => self.pages.pending_nav = Some(Route::Lyrics),
             None => {}
         }

@@ -142,27 +142,25 @@ fn download_sources(ui: &mut Ui, state: &ViewState, p: &mut Prefs, saved: &Prefs
         let draw = |ui: &mut Ui| {
             dimmed(ui, needs_setup, |ui| {
                 row_note(ui, Id::DownloadSource(*key), note, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let up = ui.add(IconButton::new(Icon::ExpandLess).size(Size::Xs).enabled(n > 0).tooltip(st.up).id_salt(("src-up", key.as_str())));
-                        if up.clicked() && n > 0 {
-                            moved = order.iter().position(|o| o.key == shown[n - 1]).map(|to| (at, to));
-                            lift_next = Some(*key);
-                        }
-                        let down = ui.add(
-                            IconButton::new(Icon::ExpandMore)
-                                .size(Size::Xs)
-                                .enabled(n + 1 < shown.len())
-                                .tooltip(st.down)
-                                .id_salt(("src-down", key.as_str())),
-                        );
-                        if down.clicked() && n + 1 < shown.len() {
-                            moved = order.iter().position(|o| o.key == shown[n + 1]).map(|to| (at, to));
-                            lift_next = Some(*key);
-                        }
-                        ui.add_space(8.0);
-                        let _ = ui.add(Switch::new(&mut on).enabled(!needs_setup).id_salt(("src-on", key.as_str())));
-                    });
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let up = ui.add(IconButton::new(Icon::ExpandLess).size(Size::Xs).enabled(n > 0).tooltip(st.up).id_salt(("src-up", key.as_str())));
+                    if up.clicked() && n > 0 {
+                        moved = order.iter().position(|o| o.key == shown[n - 1]).map(|to| (at, to));
+                        lift_next = Some(*key);
+                    }
+                    let down = ui.add(
+                        IconButton::new(Icon::ExpandMore)
+                            .size(Size::Xs)
+                            .enabled(n + 1 < shown.len())
+                            .tooltip(st.down)
+                            .id_salt(("src-down", key.as_str())),
+                    );
+                    if down.clicked() && n + 1 < shown.len() {
+                        moved = order.iter().position(|o| o.key == shown[n + 1]).map(|to| (at, to));
+                        lift_next = Some(*key);
+                    }
+                    ui.add_space(8.0);
+                    let _ = ui.add(Switch::new(&mut on).enabled(!needs_setup).id_salt(("src-on", key.as_str())));
                 })
             })
         };
@@ -195,7 +193,8 @@ fn download_sources(ui: &mut Ui, state: &ViewState, p: &mut Prefs, saved: &Prefs
 /// page's, on a dragged list item's container with its shadow, moved by
 /// `shift`. The page keeps its place for it as for any row.
 fn lifted_row(ui: &mut Ui, shift: TSTransform, lift: f32, draw: impl FnOnce(&mut Ui)) {
-    let s = Theme::get(ui.ctx()).scheme;
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
     let layer = egui::LayerId::new(ui.layer_id().order, egui::Id::new("src-lifted-layer"));
     ui.ctx().set_sublayer(ui.layer_id(), layer);
     ui.scope_builder(egui::UiBuilder::new().layer_id(layer), |ui| {
@@ -208,10 +207,16 @@ fn lifted_row(ui: &mut Ui, shift: TSTransform, lift: f32, draw: impl FnOnce(&mut
             // It reaches past the column's edges as the highlight does: only
             // the scroll area's vertical clip applies (its shadow too).
             let mut painter = ui.painter().clone();
-            painter.set_clip_rect(egui::Rect::from_x_y_ranges(r.expand(24.0).x_range(), ui.clip_rect().y_range()));
-            let mut sh = crate::Elevation::Level4.shadow();
-            sh.color = sh.color.gamma_multiply(lift);
-            painter.set(shadow, sh.as_shape(r, crate::tokens::shape::LARGE));
+            painter.set_clip_rect(egui::Rect::from_x_y_ranges(r.expand(36.0).x_range(), ui.clip_rect().y_range()));
+            let shadow_shapes: Vec<egui::Shape> = crate::Elevation::Level4
+                .shadow_layers(theme.dark)
+                .into_iter()
+                .filter_map(|mut sh| {
+                    sh.color = sh.color.gamma_multiply(lift);
+                    (sh.color.a() > 0).then(|| egui::Shape::from(sh.as_shape(r, crate::tokens::shape::LARGE)))
+                })
+                .collect();
+            painter.set(shadow, egui::Shape::Vec(shadow_shapes));
             let fill = s.surface_container_high.gamma_multiply(lift);
             let layer = s.on_surface.gamma_multiply(0.16 * lift);
             painter.set(

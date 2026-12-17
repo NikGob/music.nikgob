@@ -1,0 +1,26 @@
+# Run nikgobd on a Linux homelab / NAS / Proxmox host.
+# Unpack nikgobd-<version>-linux-<arch>.tar.gz, adjust paths below, then:
+#   docker compose up -d --build
+services:
+  nikgobd:
+    build: .
+    container_name: nikgobd
+    restart: unless-stopped
+    # Host networking lets mDNS (UDP 5353) auto-discover devices on your LAN.
+    # If you prefer bridge networking, comment out network_mode and uncomment ports.
+    network_mode: host
+    # ports:
+    #   - "47210:47210/tcp"
+    #   - "47220:47220/udp"
+    environment:
+      NIKGOBD_DATA_DIR: /data
+      NIKGOBD_LIBRARY_DIR: /music
+      NIKGOBD_NAME: "Home Server"
+      NIKGOBD_LOG: info
+    volumes:
+      - ./nikgobd.toml:/etc/nikgobd/nikgobd.toml:ro
+      - ./data:/data
+      - ./music:/music
+    # Uncomment to pass local audio hardware to the container:
+    # devices:
+    #   - /dev/snd:/dev/snd

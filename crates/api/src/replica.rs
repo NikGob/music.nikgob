@@ -168,7 +168,30 @@ pub async fn check(State(sh): State<Arc<Shared>>, Extension(caller): Extension<C
                 held.push(Held { hash: hash.clone(), verified_ms: at });
                 continue;
             }
-            let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(u64::MAX);
+            let meta = std::fs::metadata(&file).ok();
+            let size = meta.as_ref().map_or(u64::MAX, std::fs::Metadata::len);
+            let mtime = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64);
+            let stamp_key = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()).to_string_lossy().into_owned();
+            if !ask.rehash
+                && let Some(mtime) = mtime
+                && let Ok(Some((s, m, h))) = shared.lib.file_stamp(&stamp_key)
+                && s == size
+                && m == mtime
+            {
+                if h == *hash {
+                    let now = nikgob_library::now_ms();
+                    shared.lib.note_replica(hash, &me, Some(now)).map_err(db)?;
+                    held.push(Held { hash: hash.clone(), verified_ms: now });
+                } else {
+                    log::warn!("replica: {} is not the file {hash} any more", file.display());
+                    shared.lib.note_replica(hash, &me, None).map_err(db)?;
+                }
+                continue;
+            }
             // Not read this time is not absent: told apart, its row kept.
             if size > budget && read_any {
                 deferred.push(hash.clone());
@@ -177,14 +200,20 @@ pub async fn check(State(sh): State<Arc<Shared>>, Extension(caller): Extension<C
             budget = budget.saturating_sub(size);
             read_any = true;
             match blake3_of(&file) {
-                Ok(sum) if sum == *hash => {
-                    let now = nikgob_library::now_ms();
-                    shared.lib.note_replica(hash, &me, Some(now)).map_err(db)?;
-                    held.push(Held { hash: hash.clone(), verified_ms: now });
-                }
-                Ok(_) => {
-                    log::warn!("replica: {} is not the file {hash} any more", file.display());
-                    shared.lib.note_replica(hash, &me, None).map_err(db)?;
+                Ok(sum) => {
+                    if let Some(mtime) = mtime
+                        && let Err(e) = shared.lib.put_file_stamp(&stamp_key, size, mtime, &sum)
+                    {
+                        log::debug!("replica: the hash of {} not noted: {e}", file.display());
+                    }
+                    if sum == *hash {
+                        let now = nikgob_library::now_ms();
+                        shared.lib.note_replica(hash, &me, Some(now)).map_err(db)?;
+                        held.push(Held { hash: hash.clone(), verified_ms: now });
+                    } else {
+                        log::warn!("replica: {} is not the file {hash} any more", file.display());
+                        shared.lib.note_replica(hash, &me, None).map_err(db)?;
+                    }
                 }
                 Err(e) => log::warn!("replica: {} not read: {e}", file.display()),
             }
@@ -349,6 +378,70 @@ mod tests {
         let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
         assert!(a.held.is_empty(), "read again: not that file any more");
         assert_eq!(library.replica_verified(&hash, &me).unwrap(), None);
+        drop(rt);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_reuses_file_stamp_without_rehashing_and_rehashes_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let masters = dir.path().join(".musiclib").join("masters");
+        std::fs::create_dir_all(&masters).unwrap();
+        let library = Library::open_in_memory().unwrap();
+        let a = library.upsert_artist(&Artist::new("Кино")).unwrap();
+        let t = library.upsert_track(&Track::new("Звезда", ArtistCredit::single("Кино", Some(a.id)))).unwrap();
+        let song = b"0123456789abcdef".to_vec();
+        let expected_hash = blake3::hash(&song).to_hex().to_string();
+        // Write same-length different bytes to prove `rehash: false` trusts a
+        // matching `(size, mtime)` file_stamp instead of re-reading the file.
+        let path = masters.join("track.flac");
+        std::fs::write(&path, b"fedcba9876543210").unwrap();
+        library
+            .put_master(&Master {
+                track_id: t.id,
+                codec: Codec::Flac,
+                file_hash: expected_hash.clone(),
+                size_bytes: song.len() as u64,
+                origin: None,
+                file_path: Some(path.to_string_lossy().into_owned()),
+                replicas: Vec::new(),
+            })
+            .unwrap();
+        let real = std::fs::canonicalize(&path).unwrap();
+        let meta = std::fs::metadata(&real).unwrap();
+        let mtime = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        library.put_file_stamp(&real.to_string_lossy(), meta.len(), mtime, &expected_hash).unwrap();
+
+        let prefs = nikgob_view::Prefs { library_dir: dir.path().to_owned(), masters_dir: masters, ..nikgob_view::Prefs::default() };
+        let rt = nikgob_runtime::Runtime::start(
+            nikgob_runtime::RuntimeConfig {
+                library: library.clone(),
+                library_dir: dir.path().to_owned(),
+                prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+                streams: Vec::new(),
+            },
+            Box::new(nikgob_runtime::NullPlayback),
+            Arc::new(|| {}),
+        );
+        let ctx = crate::ApiContext { runtime: rt.handle(), library: library.clone(), wake: crate::Wake::new(), media_roots: Vec::new() };
+        let local = crate::LocalApi::new(Arc::new(Shared::new(ctx)));
+        let pi = caller(&format!("mesh:{PI}"), ApiActor::Owner);
+        let check = |rehash: bool| {
+            let ask = CheckAsk { hashes: vec![expected_hash.clone()], rehash };
+            axum::http::Request::post("/v1/replica/check").body(Body::from(serde_json::to_vec(&ask).unwrap())).unwrap()
+        };
+
+        let r = local.call(pi.clone(), check(false)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
+        assert_eq!(a.held.len(), 1, "unchanged (size, mtime) stamp reused without hashing");
+
+        let r = local.call(pi, check(true)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
+        assert!(a.held.is_empty(), "explicit rehash reads disk and catches mismatch");
         drop(rt);
     }
 }

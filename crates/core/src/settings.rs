@@ -49,9 +49,13 @@ pub enum CloudProvider {
     Rclone,
 }
 
+/// Default cloud backup upload cap in decimal kbps (10 Mbps ≈ 1.25 MB/s) so
+/// background FLAC uploads do not saturate a home connection; `0` = unlimited.
+pub const CLOUD_UPLOAD_KBPS_DEFAULT: u32 = 10_000;
+
 /// Cloud backup configuration for lossless FLAC masters (`[cloud]` in `settings.toml`).
 /// OAuth secrets and refresh tokens live only here — never in `prefs.json` or logs.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CloudBackupSettings {
     /// Automatically sync verified FLAC masters to the configured cloud target.
@@ -68,6 +72,20 @@ pub struct CloudBackupSettings {
     pub rclone_remote: String,
     /// Upload bandwidth limit in decimal kbps (`0` = unlimited).
     pub upload_kbps: u32,
+}
+
+impl Default for CloudBackupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: CloudProvider::GDrive,
+            gdrive_client_id: None,
+            gdrive_client_secret: None,
+            gdrive_refresh_token: None,
+            rclone_remote: String::new(),
+            upload_kbps: CLOUD_UPLOAD_KBPS_DEFAULT,
+        }
+    }
 }
 
 impl fmt::Debug for CloudBackupSettings {
@@ -812,5 +830,14 @@ username = \"me\"
         assert_eq!(partial.api.port, API_PORT);
         assert_eq!(partial.api.tokens[0].preset, ApiPreset::Control);
         assert_eq!(partial.api.tokens[0].actor, ApiActor::Owner);
+    }
+
+    #[test]
+    fn cloud_upload_limit_has_safe_default_and_allows_unlimited() {
+        assert_eq!(CloudBackupSettings::default().upload_kbps, CLOUD_UPLOAD_KBPS_DEFAULT);
+        let omitted: Settings = toml::from_str("[cloud]\nenabled = true\n").unwrap();
+        assert_eq!(omitted.cloud.upload_kbps, CLOUD_UPLOAD_KBPS_DEFAULT);
+        let unlimited: Settings = toml::from_str("[cloud]\nupload_kbps = 0\n").unwrap();
+        assert_eq!(unlimited.cloud.upload_kbps, 0);
     }
 }

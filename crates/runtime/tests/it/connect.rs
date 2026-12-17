@@ -387,3 +387,123 @@ fn forgetting_the_target_brings_this_zone_back_paused() {
     assert_eq!(rt.state().player.status, Status::Paused, "parked, not resumed");
     assert_eq!(rt.state().player.current.as_ref().map(|c| c.id), Some(t[0]));
 }
+
+/// While attached as a remote (`RemoteHow::Attached`), «Вернуть сюда»
+/// (`OutputTransfer { node_id: None }`) transfers playback from that device
+/// back to this one (and restores local volume), while «Играть там»
+/// (`OutputTransfer { node_id: Some(same_node) }`) pushes this device's parked
+/// queue onto that device instead of acting as a no-op.
+#[test]
+fn attached_remote_transfers_back_here_and_pushes_parked_queue_there() {
+    let (lib, t) = library(3);
+    let rt = crate::common::TestRuntime::start(config(lib), Box::new(NullPlayback), Arc::new(|| {}));
+    let h = rt.handle();
+    let jobs = service(&h);
+    device(&h, &rt, "phone-node", "Phone");
+
+    // Local PC sets volume 0.8 and plays track 0, then attaches as remote to Phone.
+    rt.send(Command::SetVolume(0.8));
+    rt.send(Command::PlayTracks { tracks: vec![t[0]], start: 0, context: "библиотеки".into() });
+    wait("playing locally", || rt.state().player.status == Status::Playing && (rt.state().player.volume - 0.8).abs() < 1e-3);
+
+    rt.send(Command::OutputAttach { node_id: "phone-node".into() });
+    wait("attached to phone", || rt.state().target.as_ref().is_some_and(|tg| tg.node_id == "phone-node"));
+    let sess = session_of(&jobs, "phone-node").unwrap();
+
+    // Phone reports a different volume (0.3) and track 1 playing.
+    let phone_state = ZoneState {
+        status: ZoneStatus::Playing,
+        position_ms: 15_000,
+        rate: 1.0,
+        speed: 1.0,
+        volume: 0.3,
+        current: Some(zone_track(t[1], "T1")),
+        current_entry: Some(1),
+        ..ZoneState::default()
+    };
+    h.send(Command::ConnectReport(Box::new(ConnectReport::State {
+        sess,
+        node: "phone-node".into(),
+        state: Box::new(phone_state),
+        at: Instant::now(),
+    })));
+    wait("mirroring phone", || (rt.state().player.volume - 0.3).abs() < 1e-3 && rt.state().player.current.as_ref().map(|c| c.id) == Some(t[1]));
+
+    // «Играть там» while attached to Phone moves PC's parked queue (`from: None`)
+    // to `Some("phone-node")` rather than silently returning Ok(()).
+    rt.send(Command::OutputTransfer { node_id: Some("phone-node".into()) });
+    let push_seq = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let found = jobs.lock().unwrap().iter().find_map(|j| match j {
+                ConnectJob::Move { seq, from: None, to: Some(n), .. } if n == "phone-node" => Some(*seq),
+                _ => None,
+            });
+            if let Some(seq) = found {
+                break seq;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for move from local parked queue to attached node");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    // Complete that push as failed (NothingDone) so we remain attached and test «Вернуть сюда».
+    h.send(Command::ConnectReport(Box::new(ConnectReport::Moved {
+        seq: push_seq,
+        to: Some("phone-node".into()),
+        result: Err(ConnectFail::NothingDone("test".into())),
+    })));
+
+    // «Вернуть сюда» sends Move { from: Some("phone-node"), to: None }.
+    rt.send(Command::OutputTransfer { node_id: None });
+    wait("move back requested", || !pulls_from(&jobs, "phone-node").is_empty());
+    let back_seq = pulls_from(&jobs, "phone-node")[0];
+
+    // Service loads Phone's snapshot locally on PC and reports Moved { to: None, Ok }.
+    let snap = ZoneSnapshot { tracks: vec![t[1], t[2]], index: Some(0), position_ms: 15_000, ..ZoneSnapshot::default() };
+    let (r, slot) = reply();
+    rt.send(Command::ApiLoad { snapshot: Box::new(snap), from: Some("phone-node".into()), reply: r });
+    let _ = answer(&slot);
+    let loaded = ZoneLoaded { previous: None, skipped: Vec::new(), loaded: 2 };
+    h.send(Command::ConnectReport(Box::new(ConnectReport::Moved { seq: back_seq, to: None, result: Ok(loaded) })));
+
+    wait("returned to PC with local volume restored", || {
+        let st = rt.state();
+        st.target.is_none()
+            && st.player.status == Status::Playing
+            && st.player.current.as_ref().map(|c| c.id) == Some(t[1])
+            && (st.player.volume - 0.8).abs() < 1e-3
+    });
+}
+
+/// Clicking «Вернуть сюда» (`OutputTransfer { node_id: None }`) when the target
+/// device has gone offline detaches back to this device immediately instead of
+/// hanging or leaving the remote stuck.
+#[test]
+fn transfer_back_from_offline_target_detaches_cleanly() {
+    let (lib, t) = library(1);
+    let rt = crate::common::TestRuntime::start(config(lib), Box::new(NullPlayback), Arc::new(|| {}));
+    let h = rt.handle();
+    let jobs = service(&h);
+    device(&h, &rt, "phone-node", "Phone");
+
+    rt.send(Command::PlayTracks { tracks: t.clone(), start: 0, context: "библиотеки".into() });
+    wait("playing", || rt.state().player.status == Status::Playing);
+    rt.send(Command::OutputAttach { node_id: "phone-node".into() });
+    wait("attached", || rt.state().target.is_some());
+
+    // Phone goes offline.
+    let off = MeshNodeView { id: "phone-node".into(), name: "Phone".into(), kind: MeshKind::Phone, online: false, ..MeshNodeView::default() };
+    h.send(Command::MeshUpdate(Box::new(MeshSnapshot {
+        running: true,
+        paired: true,
+        nodes: vec![MeshSnapshotNode { view: off, cert: String::new() }],
+        ..MeshSnapshot::default()
+    })));
+    wait("offline", || rt.state().mesh.node("phone-node").is_some_and(|n| !n.online));
+
+    rt.send(Command::OutputTransfer { node_id: None });
+    wait("detached back to PC", || rt.state().target.is_none());
+    assert!(pulls_from(&jobs, "phone-node").is_empty(), "must not dispatch a doomed Move to an offline peer");
+    assert_eq!(rt.state().player.status, Status::Paused);
+    assert_eq!(rt.state().player.current.as_ref().map(|c| c.id), Some(t[0]));
+}

@@ -12,6 +12,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use nikgob_core::settings::Settings;
+use nikgob_core::streaming::StreamService;
 use nikgob_library::Library;
 use nikgob_runtime::{NullPlayback, Playback, Runtime, RuntimeConfig, RuntimeOptions, StreamSchedule};
 use nikgob_view::Prefs;
@@ -52,10 +53,24 @@ impl Host {
             Settings::default()
         });
         apply_api(&mut settings, cfg, &paths.settings);
-        let prefs = prefs_for(&paths, cfg, nikgob_audio::output_device_names().unwrap_or_else(|e| {
+        if let Some(id) = &cfg.spotify_client_id
+            && settings.streaming.spotify_client_id.as_deref() != Some(id.as_str())
+        {
+            settings.streaming.spotify_client_id = Some(id.clone());
+            if let Err(e) = settings.save(&paths.settings) {
+                log::warn!("cannot save Spotify client id to {}: {e}", paths.settings.display());
+            }
+        }
+        let mut prefs = prefs_for(&paths, cfg, nikgob_audio::output_device_names().unwrap_or_else(|e| {
             log::warn!("audio devices: {e}");
             Vec::new()
         }));
+        prefs.spotify_personal_app = settings.streaming.spotify_client_id.is_some();
+        if !paths.prefs.exists() && paths.data.join("spotify").join("state.json").exists() {
+            prefs.spotify_enabled = true;
+            prefs.library_only_downloaded = false;
+        }
+        let streams = real_streams(&paths.data, settings.streaming.spotify_client_id.clone());
         log::info!("music in {}", prefs.library_dir.display());
         log::info!(
             "output: {}",
@@ -72,7 +87,7 @@ impl Host {
             backend = Box::new(NullPlayback);
             links = None;
         } else {
-            match nikgob_playback::Engine::start(prefs.output_device.clone(), Vec::new(), nikgob_playback::LivePlayers::default()) {
+            match nikgob_playback::Engine::start(prefs.output_device.clone(), streams.clone(), nikgob_playback::LivePlayers::default()) {
                 Ok((engine, l)) => {
                     backend = Box::new(engine);
                     links = Some(l);
@@ -96,8 +111,7 @@ impl Host {
                 // Playback only: no Inbox, no downloads, no lyrics lookups,
                 // nothing that moves files.
                 import: None,
-                // Local songs only in this version.
-                streams: Vec::new(),
+                streams,
             },
             backend,
             wake.callback(),
@@ -108,6 +122,7 @@ impl Host {
                 // user data goes between devices by the sync.
                 userdata_export: false,
                 initial_network_offline: false,
+                ..RuntimeOptions::default()
             },
         );
         if let Some(l) = &links {
@@ -133,6 +148,20 @@ impl Host {
     pub fn shutdown(self) {
         self.runtime.shutdown();
     }
+}
+
+/// Builds the Spotify service for headless operation (lazy restore, no
+/// desktop Soloist capture, encrypted librespot audio cache under `data_dir`).
+pub fn build_spotify(data_dir: &Path, client_id: Option<String>) -> Arc<nikgob_spotify::Spotify> {
+    let mut sp = nikgob_spotify::SpotifyConfig::new(data_dir.join("spotify"));
+    sp.personal_client_id = client_id;
+    sp.lazy_start = true;
+    let cache = data_dir.join("cache").join("streams").join("spotify");
+    nikgob_spotify::Spotify::new(sp).with_audio_cache(cache)
+}
+
+fn real_streams(data_dir: &Path, spotify_client_id: Option<String>) -> Vec<Arc<dyn StreamService>> {
+    vec![build_spotify(data_dir, spotify_client_id)]
 }
 
 /// The config's API switch, address and port over `[api]` of settings.toml,

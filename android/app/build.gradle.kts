@@ -51,8 +51,8 @@ android {
         // API 26+ guarantees native AAudio (cpal ndk backend) and notification channels.
         minSdk = 26
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.1.8"
+        versionCode = 5
+        versionName = "0.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -101,8 +101,9 @@ android {
 
     packaging {
         jniLibs {
-            // Keep Rust's native shared library uncompressed for fast direct mmap loading.
-            useLegacyPackaging = false
+            // Compress libnikgob_android.so inside the sideloaded APK (~60% smaller download);
+            // Android extracts the 16 KB ELF-aligned .so on install (100% compatible with Android 15+ 16 KB devices).
+            useLegacyPackaging = true
         }
     }
 }
@@ -112,6 +113,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.games:games-activity:3.0.5")
     implementation("androidx.media:media:1.7.0")
+    implementation("androidx.browser:browser:1.8.0")
     implementation("org.rustls:rustls-platform-verifier")
 }
 
@@ -138,6 +140,14 @@ fun registerCargoNdkTask(name: String, release: Boolean) = tasks.register<Exec>(
         if (File(defaultLlvm, "libclang.dll").exists()) {
             environment("LIBCLANG_PATH", defaultLlvm.absolutePath)
         }
+    }
+    val existingArm64Flags = System.getenv("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS") ?: ""
+    if (!existingArm64Flags.contains("max-page-size=16384")) {
+        val pageFlags = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
+        environment(
+            "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS",
+            if (existingArm64Flags.isBlank()) pageFlags else "$existingArm64Flags $pageFlags",
+        )
     }
     val args = mutableListOf("ndk", "-P", "26")
     for (abi in rustAbiTargets) {

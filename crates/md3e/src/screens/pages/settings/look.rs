@@ -346,23 +346,27 @@ fn home_sections(ui: &mut Ui, p: &mut Prefs) {
         let mut lines: Vec<Rect> = Vec::with_capacity(n);
         for (i, sec) in order.iter_mut().enumerate() {
             let line = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.add_space(16.0);
-                    let (name, _) = ui.allocate_exact_size(vec2(label_w.max(120.0), 40.0), Sense::hover());
-                    let color = if sec.on { s.on_surface } else { s.on_surface_variant };
-                    ui.painter().text(name.left_center(), egui::Align2::LEFT_CENTER, sec.key.label(), TypeRole::BodyLarge.font_id(), color);
-                    let up = IconButton::new(Icon::ExpandLess).size(Size::Xs).enabled(i > 0).tooltip(st.up);
-                    if ui.add(up.id_salt(("set-home-up", sec.key))).clicked() && i > 0 {
-                        moved = Some((i, i - 1));
-                    }
-                    let down = IconButton::new(Icon::ExpandMore).size(Size::Xs).enabled(i + 1 < n).tooltip(st.down);
-                    if ui.add(down.id_salt(("set-home-down", sec.key))).clicked() && i + 1 < n {
-                        moved = Some((i, i + 1));
-                    }
-                    ui.add_space(8.0);
-                    ui.add(Switch::new(&mut sec.on).id_salt(("set-home-on", sec.key)));
-                })
+                .allocate_ui_with_layout(
+                    vec2(full, 40.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_space(16.0);
+                        let (name, _) = ui.allocate_exact_size(vec2(label_w.max(120.0), 40.0), Sense::hover());
+                        let color = if sec.on { s.on_surface } else { s.on_surface_variant };
+                        ui.painter().text(name.left_center(), egui::Align2::LEFT_CENTER, sec.key.label(), TypeRole::BodyLarge.font_id(), color);
+                        let up = IconButton::new(Icon::ExpandLess).size(Size::Xs).enabled(i > 0).tooltip(st.up);
+                        if ui.add(up.id_salt(("set-home-up", sec.key))).clicked() && i > 0 {
+                            moved = Some((i, i - 1));
+                        }
+                        let down = IconButton::new(Icon::ExpandMore).size(Size::Xs).enabled(i + 1 < n).tooltip(st.down);
+                        if ui.add(down.id_salt(("set-home-down", sec.key))).clicked() && i + 1 < n {
+                            moved = Some((i, i + 1));
+                        }
+                        ui.add_space(8.0);
+                        ui.add(Switch::new(&mut sec.on).id_salt(("set-home-on", sec.key)));
+                    },
+                )
                 .response
                 .rect;
             lines.push(line);

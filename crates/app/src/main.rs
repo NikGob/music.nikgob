@@ -49,7 +49,7 @@ use std::time::{Duration, Instant};
 
 use fastframe_shell::{Closed, Headless, Resident, Shell, Waker};
 use nikgob_md3e::screens::Md3eUi;
-use nikgob_runtime::{NullPlayback, Playback, Runtime, RuntimeConfig, StreamSchedule};
+use nikgob_runtime::{NullPlayback, Playback, Runtime, RuntimeConfig, RuntimeOptions, StreamSchedule};
 use nikgob_view::{Command, Prefs};
 
 /// Where things live on disk.
@@ -641,19 +641,37 @@ impl eframe::App for Window {
                 a.update_bass_only();
                 mobile_bass = a.bass_energy();
             }
-        } else if core.ui.wants_levels() {
-            let bass = if let Some(slot) = &core.analyzer
-                && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
-            {
-                a.update();
-                a.copy_bands_into(&mut core.bands_buf);
-                Some(a.bass_energy())
-            } else {
-                None
+        } else {
+            let (wants_bands, wants_bass) = {
+                let state = core.runtime.state();
+                (core.ui.wants_bands(&state), core.ui.wants_bass(&state))
             };
-            if let Some(bass) = bass {
-                core.ui.set_levels(bass);
-                core.ui.set_bands(&core.bands_buf);
+            if wants_bands {
+                let bass = if let Some(slot) = &core.analyzer
+                    && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+                {
+                    a.update();
+                    a.copy_bands_into(&mut core.bands_buf);
+                    Some(a.bass_energy())
+                } else {
+                    None
+                };
+                if let Some(bass) = bass {
+                    core.ui.set_levels(bass);
+                    core.ui.set_bands(&core.bands_buf);
+                }
+            } else if wants_bass {
+                let bass = if let Some(slot) = &core.analyzer
+                    && let Some(a) = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+                {
+                    a.update_bass_only();
+                    Some(a.bass_energy())
+                } else {
+                    None
+                };
+                if let Some(bass) = bass {
+                    core.ui.set_levels(bass);
+                }
             }
         }
         drop(levels);
@@ -1147,7 +1165,7 @@ fn main() -> eframe::Result {
     // `--sweep` / `--sweep-baseline`: the settings sweep drives the window.
     #[cfg(feature = "dev")]
     let sweep_shot = sweep::shot(&prefs);
-    let runtime = Runtime::start_scheduled(
+    let runtime = Runtime::start_with(
         RuntimeConfig {
             library,
             library_dir: prefs.library_dir.clone(),
@@ -1160,7 +1178,14 @@ fn main() -> eframe::Result {
         backend,
         Arc::new(runtime_wake),
         schedule,
+        RuntimeOptions {
+            autostart: at_sign_in && !beside,
+            ..RuntimeOptions::default()
+        },
     );
+    if start_hidden {
+        runtime.send(Command::WindowState { visible: false, focused: false });
+    }
     // It listens only once switched on in Settings → Межсеть; a settings
     // sweep never starts it.
     let api = if sweeping {
@@ -1280,7 +1305,7 @@ fn main() -> eframe::Result {
         // Screenshot runs get their own size and leave the real one alone.
         copied: 0,
         update_applied: 0,
-        window: None,
+        window: start_hidden.then_some((false, false)),
         autostart: autostart::Keeper::new(autostart_system),
         proto_nikgob: links::Keeper::new("nikgob", proto_nikgob_sys),
         proto_spotify: links::Keeper::new("spotify", proto_spotify_sys),

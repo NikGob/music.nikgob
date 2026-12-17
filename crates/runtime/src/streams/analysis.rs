@@ -107,6 +107,19 @@ const FREE_TRIED_MAX: usize = 4096;
 /// Maximum entries kept in each per-session deduplication set (`played`,
 /// `skip`, `previewed`).
 const SESSION_SET_MAX: usize = 4096;
+/// Previews analyzed since the last recs rebuild before scheduling an early
+/// rebuild (prevents rebuilding the full snapshot + home page on every single
+/// preview).
+const PREVIEW_RECS_BATCH: u32 = 10;
+
+fn preview_recs_delay(gap: Duration, recs_debounce: Duration, count: u32) -> Duration {
+    if count >= PREVIEW_RECS_BATCH {
+        gap
+    } else {
+        gap.saturating_mul(15).max(recs_debounce.saturating_mul(20))
+    }
+}
+
 /// The next step after a song Deezer has no preview of.
 const FREE_MISS_GAP: Duration = Duration::from_secs(3);
 
@@ -255,6 +268,8 @@ pub(crate) struct StreamAnalysis {
     recount: bool,
     /// Why the last step did not start a track (logged once per change).
     held: Option<&'static str>,
+    /// Analyzed previews accumulated since the last recs snapshot build.
+    pub(crate) previews_since_recs: u32,
 }
 
 impl StreamAnalysis {
@@ -1262,10 +1277,18 @@ impl Worker {
             Outcome::Stored(stored) => {
                 log::info!("stream analysis: {} analysed ({:?}, stored: {stored})", d.track, d.origin);
                 self.publish_analysis_counts();
-                // A new song placed by its sound: the next build takes it,
-                // and the radio playing looks at it again if it queued it.
+                // A new song placed by its sound: a playing radio hears it right
+                // away, while full recs/home rebuilds coalesce across previews
+                // instead of firing every ~25 s.
                 if d.origin == Origin::Preview {
-                    self.recs_dirty(gap);
+                    self.streaming.analysis.previews_since_recs =
+                        self.streaming.analysis.previews_since_recs.saturating_add(1);
+                    let delay = preview_recs_delay(
+                        gap,
+                        self.streaming.schedule.recs_debounce,
+                        self.streaming.analysis.previews_since_recs,
+                    );
+                    self.recs_dirty(delay);
                     self.radio_preview_heard(d.track);
                 }
                 if mine {
@@ -1501,5 +1524,14 @@ mod tests {
         let (bytes, truncated) = run(vec![3u8; 1024], None, 1024);
         assert_eq!(bytes.len(), 1024);
         assert!(truncated);
+    }
+
+    #[test]
+    fn preview_recs_delay_coalesces_until_batch_threshold() {
+        let gap = Duration::from_secs(20);
+        let debounce = Duration::from_secs(3);
+        assert_eq!(preview_recs_delay(gap, debounce, 1), Duration::from_secs(300));
+        assert_eq!(preview_recs_delay(gap, debounce, PREVIEW_RECS_BATCH - 1), Duration::from_secs(300));
+        assert_eq!(preview_recs_delay(gap, debounce, PREVIEW_RECS_BATCH), gap);
     }
 }

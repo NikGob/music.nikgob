@@ -45,6 +45,9 @@ pub(super) struct Timing {
     pub(super) xs: Vec<(f32, f32)>,
     /// First syllable of each whitespace-delimited word.
     pub(super) words: Vec<usize>,
+    /// Total flattened glyph advance of the galley this timing was built from,
+    /// used to map scale-invariant front coordinates onto scaled galleys.
+    pub(super) span_x: f32,
     /// The way the light goes along the line.
     pub(super) front: Front,
 }
@@ -203,10 +206,13 @@ impl Timing {
     }
 
     /// The timing of `l` laid out as `g` at text `size`, for `look` at
-    /// `pace`: «Плавность» is how closely the front keeps to the times,
+    /// `pace`: «Плавность» is how closely the front keeps to the times
+    /// (for Karaoke; Wave and Focus already smooth through [`smooth_window`]
+    /// and stay on the vocal beat via [`Ease::on_beat`]),
     /// «Скорость подсветки» how wide the karaoke edge is.
     pub(super) fn of(l: &LyricLine, g: &Galley, look: Look, pace: Pace, size: f32) -> Option<Self> {
-        Self::build(l, g, look, pace.edge(size), Ease::of(pace.smooth))
+        let ease = if look.style == Style::Karaoke { Ease::of(pace.smooth) } else { Ease::on_beat(pace.smooth) };
+        Self::build(l, g, look, pace.edge(size), ease)
     }
 
     pub(super) fn build(l: &LyricLine, g: &Galley, look: Look, edge: f32, ease: Ease) -> Option<Self> {
@@ -328,6 +334,7 @@ impl Timing {
             #[cfg(test)]
             xs,
             words,
+            span_x: x,
             front,
         })
     }
@@ -348,34 +355,66 @@ impl Timing {
         let height = (first..end).map(|i| jump_over(p - onset(i), speed, window)).sum::<f32>() / (end - first) as f32;
         (height, p - onset(end - 1))
     }
+
+    /// When the highlight finishes lighting the line's last letter under `look`
+    /// and `pace` (seconds). Used so a retiring line holds its highlight until
+    /// its trailing sweep finishes naturally at 1.0× playback speed.
+    pub(super) fn finish_time(&self, look: Look, pace: Pace) -> Option<f64> {
+        match look.style {
+            Style::Karaoke => self.front.runs.last().map(|r| r.times().1),
+            Style::Wave => {
+                let last = self.lit.iter().flatten().copied().fold(f32::NEG_INFINITY, f32::max);
+                last.is_finite().then(|| f64::from(last + pace.rise(Style::Wave) + smooth_window(look, pace) * 0.5))
+            }
+            Style::Focus => {
+                let last = if look.words() {
+                    self.units.iter().map(|u| u.end).fold(f32::NEG_INFINITY, f32::max)
+                } else {
+                    self.syllables.iter().map(|s| s.end).fold(f32::NEG_INFINITY, f32::max)
+                };
+                last.is_finite().then(|| f64::from(last))
+            }
+        }
+    }
 }
 
 const VOWELS: &str = "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœāăąēĕėęěīĭįıōŏőūŭůűųаеёиоуыэюяіїєўαεηιουωάέήίόύώϊϋ";
 
 /// Asymptotic duration cap (seconds) for a single consonant unit inside a
-/// sustained syllable: quick syllables flow proportionally, while long held
-/// notes spend their extra duration on the vowel nucleus.
-const CONSONANT_HOLD_CAP: f32 = 0.095;
+/// genuinely sustained syllable: normal syllables flow evenly, while long
+/// held notes spend their extra duration on the vowel nucleus.
+const CONSONANT_HOLD_CAP: f32 = 0.135;
 
 fn lower_char(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
-/// How much of its syllable's (or word's) time a letter takes: vowels,
-/// which carry a held sound, more than consonants; signs and marks little.
+/// Base weight for non-vowel characters: full letters weigh 1.0, while silent
+/// Cyrillic modifiers (`ь`, `ъ`) and punctuation stay slightly lighter
+/// without creating jarring speed jumps.
+fn non_vowel_weight(c: char) -> f32 {
+    if !c.is_alphanumeric() {
+        0.5
+    } else if matches!(lower_char(c), 'ь' | 'ъ') {
+        0.6
+    } else {
+        1.0
+    }
+}
+
+/// How much of a sustained syllable's time a letter takes: vowels, which
+/// carry a held sound, more than consonants; signs and marks slightly less.
 /// Letters that are syllables already (kana, hangul, hanzi) share evenly.
 #[cfg(test)]
 pub(super) fn letter_weight(c: char) -> f32 {
     if !c.is_alphanumeric() {
-        return 0.25;
+        return non_vowel_weight(c);
     }
     let lower = lower_char(c);
     if VOWELS.contains(lower) {
         2.5
-    } else if matches!(lower, 'ь' | 'ъ') {
-        0.25
     } else {
-        1.0
+        non_vowel_weight(c)
     }
 }
 
@@ -405,10 +444,21 @@ fn held_vowel_mask(chars: &[char]) -> Vec<bool> {
     vowels
 }
 
+/// How strongly (0..1) a piece of `dur` seconds with `alpha_count` letters
+/// shifts sustained duration onto its vowel nucleus: 0 for normal or quick
+/// singing (even flow across all letters), ramping smoothly in only on
+/// genuinely sustained syllables (`dur > 0.45 s` and `dur / alpha > 0.11 s`)
+/// up to full vowel hold on long notes (`>= 1.05 s`, `>= 0.25 s/letter`).
+fn vowel_hold_amount(dur: f32, alpha_count: usize) -> f32 {
+    let per_letter = dur / alpha_count.max(1) as f32;
+    smoothstep((dur - 0.45) / 0.60) * smoothstep((per_letter - 0.11) / 0.14)
+}
+
 /// Distributes `dur` seconds across `chars` of one timed syllable/piece:
-/// quick syllables share time by [`letter_weight`], while on long sustained
-/// syllables each consonant smoothly saturates toward [`CONSONANT_HOLD_CAP`]
-/// so the sustained hold flows onto the vowel(s).
+/// normal/short pieces share time smoothly and evenly across letters (no
+/// abrupt vowel/consonant speed whipsaw), while genuinely sustained notes
+/// smoothly ramp into vowel-holding where each consonant saturates toward
+/// [`CONSONANT_HOLD_CAP`] so the sustained hold flows onto the vowel(s).
 pub(super) fn syllable_letter_durations(chars: &[char], dur: f32) -> Vec<f32> {
     let n = chars.len();
     if n == 0 {
@@ -418,36 +468,43 @@ pub(super) fn syllable_letter_durations(chars: &[char], dur: f32) -> Vec<f32> {
         return vec![0.0; n];
     }
     let vowels = held_vowel_mask(chars);
-    let mut base = Vec::with_capacity(n);
+    let mut even_w = Vec::with_capacity(n);
+    let mut total_even = 0.0f32;
+    let mut alpha_count = 0usize;
     let (mut w_vowel, mut w_non) = (0.0f32, 0.0f32);
     for (&c, &is_v) in chars.iter().zip(&vowels) {
-        let w = if is_v {
-            2.5
-        } else if !c.is_alphanumeric() || matches!(lower_char(c), 'ь' | 'ъ') {
-            0.25
-        } else {
-            1.0
-        };
-        if is_v {
-            w_vowel += w;
-        } else {
-            w_non += w;
+        if c.is_alphanumeric() {
+            alpha_count += 1;
         }
-        base.push(w);
+        let w_e = if is_v { 1.0 } else { non_vowel_weight(c) };
+        total_even += w_e;
+        even_w.push(w_e);
+        if is_v {
+            w_vowel += 2.5;
+        } else {
+            w_non += w_e;
+        }
     }
-    let total_w = (w_vowel + w_non).max(f32::EPSILON);
-    if w_vowel <= 0.0 || w_non <= 0.0 {
-        return base.into_iter().map(|w| dur * w / total_w).collect();
+    let total_even = total_even.max(f32::EPSILON);
+    let hold = vowel_hold_amount(dur, alpha_count);
+    if hold <= 0.0 || w_vowel <= 0.0 || w_non <= 0.0 {
+        return even_w.into_iter().map(|w| dur * w / total_even).collect();
     }
-    let t_lin = dur / total_w;
+    let total_held = (w_vowel + w_non).max(f32::EPSILON);
+    let t_lin = dur / total_held;
     let ratio = t_lin / CONSONANT_HOLD_CAP;
     let r2 = ratio * ratio;
     let t_non_unit = t_lin / (1.0 + r2 * r2).sqrt().sqrt();
     let non_total = (t_non_unit * w_non).min(dur);
     let t_vowel_unit = (dur - non_total).max(0.0) / w_vowel;
-    base.into_iter()
+    even_w
+        .into_iter()
         .zip(&vowels)
-        .map(|(w, &is_v)| w * if is_v { t_vowel_unit } else { t_non_unit })
+        .map(|(w_e, &is_v)| {
+            let d_even = dur * w_e / total_even;
+            let d_held = if is_v { 2.5 * t_vowel_unit } else { w_e * t_non_unit };
+            d_even + (d_held - d_even) * hold
+        })
         .collect()
 }
 
@@ -715,12 +772,21 @@ pub(super) fn held_envelope(end: f32, pos: f32) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 /// `pos` is where the line is sung up to: the position while it is
-/// current, and after that on as it fades ([`sung_pos`]), so nothing in it
+/// current, and after that on as it fades ([`RetireState`]), so nothing in it
 /// jumps when it stops being current; it only goes back with `hold`: how
 /// far (0..1) its sung pieces are lit (and its wave pieces up), 1 while it
-/// is current and down with its focus after that. `timing` is the line's
-/// for `look` ([`Timing::of`]).
+/// is current and eased down after its highlight completes. `timing` is the
+/// line's for `look` ([`Timing::of`]).
 pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, timing: &Timing, pos: Duration,
+    focus: f32, hold: f32, size: f32, look: Look, base: Color32, lit: Color32, prefs: &Prefs, fade: Option<Fade>)
+{
+    timed_line_scaled(painter, g, line, timing, 1.0, pos, focus, hold, size, look, base, lit, prefs, fade);
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Like [`timed_line`], mapping `timing`'s front coordinates by `scale_x` onto
+/// a scaled copy `g` of the galley `timing` was built from.
+pub(super) fn timed_line_scaled(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, timing: &Timing, scale_x: f32, pos: Duration,
     focus: f32, hold: f32, size: f32, look: Look, base: Color32, lit: Color32, prefs: &Prefs, fade: Option<Fade>)
 {
     let style = look.style;
@@ -734,16 +800,20 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
     // the step ([`Front`]); a piece never lights at once.
     let sweeping = style == Style::Karaoke;
     let front = &timing.front;
+    let feather = front.edge * scale_x;
     let at = pos.as_secs_f64();
     let theme = Theme::get(painter.ctx());
     let glow_color = crate::lerp_color(lit, theme.scheme.primary, 0.3);
     let ppp = super::super::stage::ppp(painter.ctx());
     let hold = hold.clamp(0.0, 1.0);
     // Karaoke: the sung words float up as the light comes to them
-    // («Подъём спетого»), a whole number of pixels once lit, and go down
-    // with the line's hold. Reduced motion keeps them on the line.
+    // («Подъём спетого»), easing onto whole physical pixels only as the line
+    // settles at rest so size and hold transitions never jump by 1 px.
     let float_up = if sweeping && !theme.reduced_motion {
-        (KARAOKE_RISE * size * prefs.lyrics_lift.clamp(0.0, 1.0) * ppp).round() / ppp * hold
+        let raw = KARAOKE_RISE * size * prefs.lyrics_lift.clamp(0.0, 1.0) * hold;
+        let snapped = (raw * ppp).round() / ppp;
+        let rest_snap = smoothstep((focus - 0.92) / 0.08) * smoothstep((hold - 0.92) / 0.08);
+        raw + (snapped - raw) * rest_snap
     } else {
         0.0
     };
@@ -827,7 +897,7 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
         }
         // A glyph of the line the front goes along: in `ahead` until its
         // run's front comes to it and in `behind` once the front is past.
-        let head = run.1;
+        let head = if run.1.is_finite() { run.1 * scale_x } else { run.1 };
         // Lit, it has floated up by the whole `float_up`; under the front's
         // soft edge by as much as the light at its middle.
         let swept = |ahead: Color32, behind: Color32| {
@@ -836,7 +906,7 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
             } else if head == f32::NEG_INFINITY {
                 Ink::solid(ahead, lift)
             } else {
-                Ink { lift, base: ahead, lit: behind, head, feather: front.edge, rise: float_up, grow: 0.0 }
+                Ink { lift, base: ahead, lit: behind, head, feather, rise: float_up, grow: 0.0 }
             }
         };
         let ink = match on {
@@ -871,11 +941,11 @@ pub(super) fn timed_line(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, t
         painter.galley(pos, g, fallback);
     };
     if prefs.lyrics_glow && glows.iter().any(|i| i.lit.a() > 0) {
-        let g = inked(g, |k| glows[k]);
+        let g = inked(g, |k| glows.get(k).copied().unwrap_or_else(|| Ink::solid(Color32::TRANSPARENT, 0.0)));
         let radius = GLOW_RADIUS_PX / ppp.max(0.5);
         put(line.min, glow_galley(&g, None, radius), glow_color);
     }
-    put(line.min, inked(g, |k| inks[k]), lit);
+    put(line.min, inked(g, |k| inks.get(k).copied().unwrap_or_else(|| Ink::solid(lit, 0.0))), lit);
 }
 
 /// When the piece glyph `k` lights with under `look` ([`Timing::lit`]) is

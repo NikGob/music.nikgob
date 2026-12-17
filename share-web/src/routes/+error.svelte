@@ -1,23 +1,34 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import Icon from '$lib/components/Icon.svelte';
+	import LangToggle from '$lib/components/LangToggle.svelte';
 	import { FLOWER_PATH } from '$lib/components/logo-paths';
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
+	import { useLocale } from '$lib/locale.svelte';
+
+	const i18n = useLocale();
 
 	const heading = $derived.by(() => {
 		switch (page.status) {
 			case 404:
-				return 'Карточка не найдена';
+				return i18n.t.errorNotFound;
 			case 429:
-				return 'Слишком много запросов';
+				return i18n.t.errorTooManyRequests;
 			default:
-				return 'Что-то пошло не так';
+				return i18n.t.errorGeneric;
 		}
 	});
 
 	const detail = $derived.by(() => {
 		const message = page.error?.message?.trim() ?? '';
-		if (!message || message === heading || message === 'Not Found' || message === 'Internal Error') {
+		if (
+			!message ||
+			message === heading ||
+			message === 'Not Found' ||
+			message === 'Internal Error' ||
+			message === 'Карточка не найдена' ||
+			message === 'Card not found'
+		) {
 			return '';
 		}
 		return message;
@@ -32,7 +43,10 @@
 
 <main class="page">
 	<section class="card">
-		<div class="corner"><ThemeToggle /></div>
+		<div class="corner">
+			<LangToggle />
+			<ThemeToggle />
+		</div>
 		<div class="badge" aria-hidden="true">
 			<svg viewBox="0 0 108 108" class="flower">
 				<path d={FLOWER_PATH} transform="translate(54 54) scale(1.85) translate(-54 -53.3)" />
@@ -45,7 +59,7 @@
 		{/if}
 		<a class="btn btn-filled state press cta" href="/">
 			<Icon name="home" size={20} />
-			На главную
+			{i18n.t.goHome}
 		</a>
 	</section>
 </main>
@@ -79,6 +93,8 @@
 		position: absolute;
 		inset-block-start: 14px;
 		inset-inline-end: 14px;
+		display: inline-flex;
+		gap: 8px;
 	}
 
 	.badge {

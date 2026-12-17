@@ -27,6 +27,7 @@ pub mod replaced;
 pub mod same_audio;
 pub mod sanitize;
 pub mod spectrum;
+pub mod spotify;
 mod store;
 pub mod tags;
 pub mod trash;
@@ -48,6 +49,12 @@ pub use repair::{
 };
 pub use retag::TagChanges;
 pub use spectrum::{SpectrumReport, Verdict};
+pub use spotify::{
+    SpotifyAlbumEntry, SpotifyArtistEntry, SpotifyImportReport, SpotifyLibraryExport,
+    SpotifyPlaylistEntry, SpotifyTrackEntry, import_followed_artists, import_saved_albums,
+    import_spotify_account, import_spotify_export, parse_follow_json, parse_playlists_json,
+    parse_spotify_uri, parse_your_library, read_spotify_export_dir,
+};
 pub use trash::{
     PurgeReport, RestoreReport, TRASH_DAYS, delete_track_to_trash, purge_deleted_tracks, purge_track,
     restore_track, trash_file, trash_purge, trash_touches,

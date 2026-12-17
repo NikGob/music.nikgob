@@ -297,6 +297,10 @@ impl PlatformHooks for AndroidHooks {
         call_string(jni_str!("copyToClipboard"), text);
     }
 
+    fn on_open_url(&mut self, _ctx: &eframe::egui::Context, url: &str) {
+        call_string(jni_str!("openExternalUrl"), url);
+    }
+
     fn on_install_update(&mut self, req: &nikgob_mobile::host::InstallUpdateRequest) {
         let path = req
             .file_path

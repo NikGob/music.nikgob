@@ -52,6 +52,8 @@ pub const DEFAULT_MAX_ACTIVE_SEEDS: usize = 3;
 
 /// Per-torrent connected peer cap (librqbit defaults to 128).
 const PEER_LIMIT: usize = 24;
+/// Tighter peer cap when DHT is disabled (e.g. Data Saver / low-bandwidth mode).
+const PEER_LIMIT_CALM: usize = 10;
 /// Maximum concurrent incoming TCP handshakes awaiting info-hash matching.
 const MAX_PENDING_INCOMING_HANDSHAKE_CHECKS: usize = 32;
 /// Tracker announce interval applied to added torrents (30 minutes).
@@ -144,6 +146,45 @@ impl Default for NetOptions {
             listen: true,
             upnp: true,
             local_discovery: false,
+        }
+    }
+}
+
+impl NetOptions {
+    /// Completely offline networking (no DHT, no listener, no UPnP, no LSD).
+    pub const fn offline() -> Self {
+        Self {
+            dht: false,
+            listen: false,
+            upnp: false,
+            local_discovery: false,
+        }
+    }
+
+    /// Data-saver networking: trackers-only TCP with zero DHT UDP swarm,
+    /// zero UPnP multicast, and no incoming listener port.
+    pub const fn low_bandwidth() -> Self {
+        Self::offline()
+    }
+
+    /// Selects calm networking options for the user's current preferences.
+    pub const fn for_session(offline: bool, low_bandwidth: bool, no_seed: bool) -> Self {
+        if offline || low_bandwidth {
+            Self::low_bandwidth()
+        } else if no_seed {
+            Self {
+                dht: true,
+                listen: false,
+                upnp: false,
+                local_discovery: false,
+            }
+        } else {
+            Self {
+                dht: true,
+                listen: true,
+                upnp: true,
+                local_discovery: false,
+            }
         }
     }
 }
@@ -339,6 +380,14 @@ fn upnp_enabled(cfg: &TorrentConfig, net: NetOptions) -> bool {
     net.upnp && !cfg.no_seed
 }
 
+fn listen_enabled(cfg: &TorrentConfig, net: NetOptions) -> bool {
+    net.listen && !cfg.no_seed
+}
+
+fn peer_limit_for(net: NetOptions) -> usize {
+    if net.dht { PEER_LIMIT } else { PEER_LIMIT_CALM }
+}
+
 fn session_activity(session: &Session) -> (SessionActivity, bool) {
     session.with_torrents(|it| {
         let mut non_paused = 0usize;
@@ -383,7 +432,7 @@ async fn start_session(cfg: &TorrentConfig, net: NetOptions) -> Result<Arc<Sessi
         }),
         ..Default::default()
     });
-    let listen = net.listen.then(|| ListenerOptions {
+    let listen = listen_enabled(cfg, net).then(|| ListenerOptions {
         mode: ListenerMode::TcpOnly,
         enable_upnp_port_forwarding: upnp_enabled(cfg, net),
         max_pending_incoming_handshake_checks: MAX_PENDING_INCOMING_HANDSHAKE_CHECKS,
@@ -397,7 +446,7 @@ async fn start_session(cfg: &TorrentConfig, net: NetOptions) -> Result<Arc<Sessi
             folder: Some(cfg.state_dir.join("session")),
         }),
         ratelimits: limits(cfg),
-        peer_limit: Some(PEER_LIMIT),
+        peer_limit: Some(peer_limit_for(net)),
         disable_local_service_discovery: !net.local_discovery,
         ..Default::default()
     };
@@ -1192,6 +1241,24 @@ mod tests {
     }
 
     #[test]
+    fn net_options_for_session_disables_dht_and_listen_when_calm() {
+        let off = NetOptions::for_session(true, false, false);
+        assert!(!off.dht && !off.listen && !off.upnp && !off.local_discovery);
+        assert_eq!(peer_limit_for(off), PEER_LIMIT_CALM);
+
+        let saver = NetOptions::for_session(false, true, false);
+        assert!(!saver.dht && !saver.listen && !saver.upnp && !saver.local_discovery);
+        assert_eq!(peer_limit_for(saver), PEER_LIMIT_CALM);
+
+        let noseed = NetOptions::for_session(false, false, true);
+        assert!(noseed.dht && !noseed.listen && !noseed.upnp && !noseed.local_discovery);
+        assert_eq!(peer_limit_for(noseed), PEER_LIMIT);
+
+        let full = NetOptions::for_session(false, false, false);
+        assert!(full.dht && full.listen && full.upnp && !full.local_discovery);
+    }
+
+    #[test]
     fn upnp_disabled_when_no_seed_is_enabled() {
         let net = NetOptions::default();
         let mut cfg = TorrentConfig {
@@ -1206,9 +1273,12 @@ mod tests {
             upload_limit_kbps: 0,
         };
         assert!(!upnp_enabled(&cfg, net));
+        assert!(!listen_enabled(&cfg, net));
         cfg.no_seed = false;
         assert!(upnp_enabled(&cfg, net));
+        assert!(listen_enabled(&cfg, net));
         assert!(!upnp_enabled(&cfg, NetOptions { upnp: false, ..net }));
+        assert!(!listen_enabled(&cfg, NetOptions { listen: false, ..net }));
     }
 
     #[test]

@@ -20,12 +20,17 @@ use crate::{Icon, Theme, TypeRole, tokens::Elevation};
 
 pub const MIN_WIDTH: f32 = 280.0;
 pub const MAX_WIDTH: f32 = 560.0;
+/// Misclick safety cooldown for destructive confirmation dialogs (seconds).
+pub const DESTRUCTIVE_COOLDOWN_S: f32 = 2.0;
 
 /// A text button at the bottom of a dialog.
 #[derive(Clone, Debug)]
 pub struct DialogAction {
     pub label: String,
     pub enabled: bool,
+    /// Seconds after the dialog opens before this action becomes clickable
+    /// (`0.0` = immediately enabled).
+    pub cooldown_secs: f32,
 }
 
 impl DialogAction {
@@ -33,12 +38,36 @@ impl DialogAction {
         Self {
             label: label.into(),
             enabled: true,
+            cooldown_secs: 0.0,
         }
     }
 
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+
+    /// Keeps this action disabled for `secs` seconds after the dialog opens,
+    /// displaying remaining whole seconds like `Удалить (2)` / `Удалить (1)`.
+    pub fn cooldown(mut self, secs: f32) -> Self {
+        self.cooldown_secs = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+        self
+    }
+}
+
+/// Computes remaining cooldown seconds (`0.0` once ready) and the button label
+/// to display (`"Label (2)"`, `"Label (1)"`, then `"Label"`).
+pub(crate) fn cooldown_state(label: &str, cooldown_secs: f32, elapsed: f32) -> (f32, String) {
+    if cooldown_secs <= 0.0 || !cooldown_secs.is_finite() {
+        return (0.0, label.to_owned());
+    }
+    let elapsed = if elapsed.is_finite() { elapsed.max(0.0) } else { 0.0 };
+    let rem = (cooldown_secs - elapsed).max(0.0);
+    if rem > 0.0 {
+        let whole = rem.ceil() as u32;
+        (rem, format!("{label} ({whole})"))
+    } else {
+        (0.0, label.to_owned())
     }
 }
 
@@ -124,6 +153,27 @@ impl Dialog {
         let theme = Theme::get(ctx);
         let (s, motion) = (theme.scheme, theme.motion);
         let was_open = *open;
+        let cooldown_key = self.id.with("cooldown-open");
+        let has_cooldown = self.actions.iter().any(|a| a.cooldown_secs > 0.0);
+        let cooldown_elapsed = if has_cooldown && was_open {
+            let now = super::anim::now(ctx);
+            let pass = ctx.cumulative_pass_nr();
+            let opened_at = ctx.data_mut(|d| {
+                let prev = d.get_temp::<(f64, u64)>(cooldown_key);
+                let opened = match prev {
+                    Some((t0, last_pass)) if pass <= last_pass.saturating_add(2) && now >= t0 => t0,
+                    _ => now,
+                };
+                d.insert_temp(cooldown_key, (opened, pass));
+                opened
+            });
+            (now - opened_at).max(0.0) as f32
+        } else {
+            if !was_open {
+                ctx.data_mut(|d| d.remove::<(f64, u64)>(cooldown_key));
+            }
+            0.0
+        };
         let layer = LayerId::new(Order::Tooltip, self.id.with("dialog"));
         let pres = common::presence(
             ctx,
@@ -156,7 +206,7 @@ impl Dialog {
             inner_margin: Margin::same(24),
             outer_margin: Margin::ZERO,
             corner_radius: egui::CornerRadius::same(radius as u8),
-            shadow: if glass { egui::Shadow::NONE } else { Elevation::Level3.shadow() },
+            shadow: if glass { egui::Shadow::NONE } else { Elevation::Level3.shadow_for(theme.dark) },
             fill: if glass { egui::Color32::TRANSPARENT } else { s.surface_container_high },
             stroke: Stroke::NONE,
         };
@@ -169,6 +219,7 @@ impl Dialog {
         let ime = crate::ime_bottom(ctx);
         let center = egui::pos2(screen.center().x, screen.top() + (screen.height() - ime).max(200.0) * 0.5);
         let mut clicked = None;
+        let mut cooldown_wait: Option<f32> = None;
         let actions = self.actions;
         let area = Area::new(self.id.with("dialog"))
             .fade_in(false)
@@ -220,14 +271,19 @@ impl Dialog {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 for (i, a) in actions.iter().enumerate().rev() {
+                                    let (rem, display_label) = cooldown_state(&a.label, a.cooldown_secs, cooldown_elapsed);
+                                    if was_open && rem > 0.0 {
+                                        cooldown_wait = Some(cooldown_wait.map_or(rem, |w| w.min(rem)));
+                                    }
+                                    let effective_enabled = a.enabled && rem <= 0.0;
                                     let r = ui.add(
-                                        Button::new(&a.label)
+                                        Button::new(&display_label)
                                             .style(Style::Text)
                                             .size(Size::S)
-                                            .enabled(a.enabled)
+                                            .enabled(effective_enabled)
                                             .id_salt(("dialog-action", i)),
                                     );
-                                    if r.clicked() && a.enabled {
+                                    if r.clicked() && effective_enabled {
                                         clicked = Some(i);
                                     }
                                 }
@@ -262,6 +318,11 @@ impl Dialog {
             }
             if out.action.is_some() || out.dismissed {
                 *open = false;
+                if has_cooldown {
+                    ctx.data_mut(|d| d.remove::<(f64, u64)>(cooldown_key));
+                }
+            } else if let Some(rem) = cooldown_wait {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f32(rem.clamp(0.016, 0.1)));
             }
         }
         out
@@ -425,4 +486,100 @@ pub(crate) fn scrim(ctx: &Context, id: Id, alpha: f32) -> egui::Response {
             resp
         })
         .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_state_counts_down_whole_seconds_then_enables() {
+        assert_eq!(cooldown_state("Удалить", 0.0, 0.0), (0.0, "Удалить".to_owned()));
+        let (rem, label) = cooldown_state("Удалить", 2.0, 0.0);
+        assert!((rem - 2.0).abs() < 1e-6);
+        assert_eq!(label, "Удалить (2)");
+
+        let (rem, label) = cooldown_state("Удалить", 2.0, 0.5);
+        assert!((rem - 1.5).abs() < 1e-6);
+        assert_eq!(label, "Удалить (2)");
+
+        let (rem, label) = cooldown_state("Удалить", 2.0, 1.0);
+        assert!((rem - 1.0).abs() < 1e-6);
+        assert_eq!(label, "Удалить (1)");
+
+        let (rem, label) = cooldown_state("Удалить", 2.0, 1.99);
+        assert!(rem > 0.0 && rem < 0.02);
+        assert_eq!(label, "Удалить (1)");
+
+        assert_eq!(cooldown_state("Удалить", 2.0, 2.0), (0.0, "Удалить".to_owned()));
+        assert_eq!(cooldown_state("Удалить", 2.0, 5.0), (0.0, "Удалить".to_owned()));
+        assert_eq!(cooldown_state("Delete", f32::NAN, 0.0), (0.0, "Delete".to_owned()));
+    }
+
+    #[test]
+    fn dialog_cooldown_tracks_open_time_and_resets_after_close() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let texts_at = |t: f64, open: &mut bool| -> Vec<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0))),
+                time: Some(t),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = Dialog::new("test-cooldown", "Delete?")
+                    .action("Cancel")
+                    .action_with(DialogAction::new("Delete").cooldown(2.0))
+                    .show(ui.ctx(), open);
+            });
+            out.textures_delta.clear();
+            let mut texts = Vec::new();
+            for s in &out.shapes {
+                collect_texts(&s.shape, &mut texts);
+            }
+            texts
+        };
+
+        let mut open = true;
+        // Frame 1 seeds entrance presence at 0; frame 2 runs the centered Area's
+        // initial sizing pass; frame 3 paints the dialog with the cooldown active.
+        let _ = texts_at(10.0, &mut open);
+        let _ = texts_at(10.05, &mut open);
+        let t0 = texts_at(10.10, &mut open);
+        assert!(t0.iter().any(|s| s == "Delete (2)"), "initial cooldown: {t0:?}");
+
+        let t1 = texts_at(11.2, &mut open);
+        assert!(t1.iter().any(|s| s == "Delete (1)"), "mid cooldown: {t1:?}");
+
+        let t2 = texts_at(12.1, &mut open);
+        assert!(t2.iter().any(|s| s == "Delete"), "cooldown elapsed: {t2:?}");
+        assert!(!t2.iter().any(|s| s.starts_with("Delete (")), "no countdown once ready: {t2:?}");
+
+        // Closing and reopening starts a fresh 2s cooldown.
+        open = false;
+        let _ = texts_at(12.2, &mut open);
+        let _ = texts_at(13.0, &mut open);
+        open = true;
+        let _ = texts_at(13.1, &mut open);
+        let _ = texts_at(13.15, &mut open);
+        let reopened = texts_at(13.20, &mut open);
+        assert!(reopened.iter().any(|s| s == "Delete (2)"), "fresh cooldown after reopen: {reopened:?}");
+    }
 }

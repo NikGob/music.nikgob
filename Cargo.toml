@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.2.0"
 authors = ["NikGob <https://github.com/NikGob>"]
 edition = "2024"
 rust-version = "1.98"
@@ -181,8 +181,92 @@ opt-level = 0
 opt-level = 0
 
 [profile.release]
+opt-level = "s"
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
+
+# Keep hot audio decoding, resampling, FFT, alignment, and fingerprinting crates
+# at full speed while the rest of the workspace optimises for binary size.
+[profile.release.package.nikgob-audio]
+opt-level = 3
+
+[profile.release.package.nikgob-recs]
+opt-level = 3
+
+[profile.release.package.nikgob-align]
+opt-level = 3
+
+[profile.release.package.nikgob-import]
+opt-level = 3
+
+[profile.release.package.symphonia-bundle-flac]
+opt-level = 3
+
+[profile.release.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.release.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.release.package.symphonia-codec-alac]
+opt-level = 3
+
+[profile.release.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.release.package.ropus]
+opt-level = 3
+
+[profile.release.package.rubato]
+opt-level = 3
+
+[profile.release.package.rustfft]
+opt-level = 3
+
+[profile.release.package.realfft]
+opt-level = 3
+
+[profile.release.package.flacenc]
+opt-level = 3
+
+[profile.release.package.rusty-chromaprint]
+opt-level = 3
+
+# Keep hot UI rendering, tessellation, spring physics, text shaping, and scroll
+# crates at full speed so release builds maintain smooth frame pacing.
+[profile.release.package.nikgob-md3e]
+opt-level = 3
+
+[profile.release.package.nikgob-shapes]
+opt-level = 3
+
+[profile.release.package.nikgob-motion]
+opt-level = 3
+
+[profile.release.package.epaint]
+opt-level = 3
+
+[profile.release.package.egui]
+opt-level = 3
+
+[profile.release.package.egui_glow]
+opt-level = 3
+
+[profile.release.package.emath]
+opt-level = 3
+
+[profile.release.package.ecolor]
+opt-level = 3
+
+[profile.release.package.eframe]
+opt-level = 3
+
+[profile.release.package.fastframe-scroll]
+opt-level = 3
+
+[profile.release.package.fastframe-text]
+opt-level = 3
 
 # The egui/winit forks fastframe's apps build against (see fastframe README).
 [patch.crates-io]

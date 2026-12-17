@@ -12,13 +12,14 @@ use nikgob_motion::Spring;
 /// Standard logical scroll distance per discrete mouse wheel detent (`LineDelta = ±1.0`).
 pub const NOTCH_DP: f32 = 115.0;
 /// Stiffness bounds for critically damped glide spring:
-/// `smoothness = 0.0` → crisp ~110 ms settle; `1.0` → velvety ~300 ms glide.
-const STIFFNESS_CRISP: f32 = 900.0;
-const STIFFNESS_SILKY: f32 = 140.0;
+/// `smoothness = 0.0` → crisp ~150 ms settle; `0.5` → balanced ~202 stiffness;
+/// `1.0` → velvety ~360 ms glide.
+const STIFFNESS_CRISP: f32 = 480.0;
+const STIFFNESS_SILKY: f32 = 85.0;
 /// Consecutive same-direction notches arriving within this window build gentle flick speed.
 const FLICK_WINDOW_S: f64 = 0.14;
 /// Maximum consecutive flick boost multiplier.
-const FLICK_MAX_BOOST: f32 = 1.72;
+const FLICK_MAX_BOOST: f32 = 1.38;
 /// Position residual below which an axis snaps cleanly to rest.
 const SETTLE_POS: f32 = 0.25;
 /// Velocity residual (dp/s) below which an axis snaps cleanly to rest.
@@ -29,7 +30,7 @@ const SETTLE_VEL: f32 = 8.0;
 pub struct ScrollTuning {
     /// Whether discrete mouse-wheel notches glide with a spring (`false` = instant steps).
     pub smooth: bool,
-    /// Spring softness in `0.0..=1.0` (`0.0` crisp, `0.5` balanced, `1.0` velvety).
+    /// Spring softness in `0.0..=1.0` (`0.0` crisp, `0.2` default, `1.0` velvety).
     pub smoothness: f32,
     /// Step multiplier in `0.5..=2.0` (`1.0` = `NOTCH_DP`).
     pub speed: f32,
@@ -39,13 +40,13 @@ pub struct ScrollTuning {
 
 impl Default for ScrollTuning {
     fn default() -> Self {
-        Self { smooth: true, smoothness: 0.5, speed: 1.0, flick: true }
+        Self { smooth: true, smoothness: 0.2, speed: 1.0, flick: true }
     }
 }
 
 impl ScrollTuning {
     pub fn from_prefs(p: &nikgob_view::Prefs) -> Self {
-        let smoothness = if p.scroll_smoothness.is_finite() { p.scroll_smoothness.clamp(0.0, 1.0) } else { 0.5 };
+        let smoothness = if p.scroll_smoothness.is_finite() { p.scroll_smoothness.clamp(0.0, 1.0) } else { 0.2 };
         let speed = if p.scroll_speed.is_finite() { p.scroll_speed.clamp(0.5, 2.0) } else { 1.0 };
         Self { smooth: p.smooth_scroll, smoothness, speed, flick: p.scroll_flick }
     }
@@ -90,15 +91,15 @@ impl Axis {
         }
         let dir = delta_dp.signum();
         let rem = self.target - self.pos;
-        // Instant crisp direction reversal: drop opposite residual momentum.
+        // Crisp direction reversal: drop opposite target travel and damp residual velocity.
         if (rem != 0.0 && rem.signum() != dir) || (self.vel != 0.0 && self.vel.signum() != dir) {
             self.target = self.pos;
-            self.vel = 0.0;
+            self.vel *= 0.25;
             self.streak = 0;
         }
         let boost = if allow_boost && self.last_dir == dir && (now - self.last_notch_t) <= FLICK_WINDOW_S {
             self.streak = self.streak.saturating_add(1).min(4);
-            (1.0 + 0.18 * f32::from(self.streak)).min(FLICK_MAX_BOOST)
+            (1.0 + 0.10 * f32::from(self.streak)).min(FLICK_MAX_BOOST)
         } else {
             self.streak = 0;
             1.0
@@ -113,8 +114,16 @@ impl Axis {
             self.clear();
             return 0.0;
         }
+        let eff_spring = if self.streak > 0 {
+            Spring::new(
+                spring.damping_ratio,
+                spring.stiffness / (1.0 + 0.10 * f32::from(self.streak)),
+            )
+        } else {
+            spring
+        };
         let rel = self.pos - self.target;
-        let (next_rel, next_vel) = spring.solve(rel, self.vel, dt);
+        let (next_rel, next_vel) = eff_spring.solve(rel, self.vel, dt);
         let next_pos = self.target + next_rel;
         let delta = next_pos - self.pos;
         self.pos = next_pos;
@@ -142,7 +151,9 @@ struct WheelGlide {
     /// Unsmoothed `Line` delta observed on the current frame (before spring).
     raw_line: Vec2,
     /// Frame number we last stepped on (prevents double-stepping across layout passes).
-    last_frame: u64,
+    last_frame: Option<u64>,
+    /// Input timestamp we last observed (for true elapsed `dt` instead of `stable_dt`).
+    last_time: Option<f64>,
     /// Pending programmatic impulses (keyboard PageUp/PageDown/Home/End, shelf chevrons).
     pending_impulse: Vec2,
 }
@@ -157,7 +168,8 @@ impl Default for WheelGlide {
             y: Axis::default(),
             injected: Vec2::ZERO,
             raw_line: Vec2::ZERO,
-            last_frame: 0,
+            last_frame: None,
+            last_time: None,
             pending_impulse: Vec2::ZERO,
         }
     }
@@ -192,6 +204,8 @@ pub fn disable(ctx: &Context) {
             st.y.clear();
             st.injected = Vec2::ZERO;
             st.raw_line = Vec2::ZERO;
+            st.last_frame = None;
+            st.last_time = None;
             st.pending_impulse = Vec2::ZERO;
             d.insert_temp(key(), st);
         }
@@ -375,7 +389,7 @@ pub fn begin_frame(ctx: &Context, chrome_consumed: bool) {
 
     let frame_nr = ctx.cumulative_frame_nr();
     let reduced = crate::Theme::get(ctx).reduced_motion;
-    let (now, dt, focused, pressed, events) = ctx.input(|i| {
+    let (now, focused, pressed, events) = ctx.input(|i| {
         let focused = i.viewport().focused != Some(false);
         let pressed = i.pointer.any_pressed();
         let wheels: Vec<(MouseWheelUnit, Vec2, egui::Modifiers)> = i
@@ -387,13 +401,7 @@ pub fn begin_frame(ctx: &Context, chrome_consumed: bool) {
                 _ => None,
             })
             .collect();
-        (
-            i.time,
-            i.stable_dt.clamp(1.0 / 240.0, 0.05),
-            focused,
-            pressed,
-            wheels,
-        )
+        (i.time, focused, pressed, wheels)
     });
 
     let mut direct = Vec2::ZERO;
@@ -403,10 +411,21 @@ pub fn begin_frame(ctx: &Context, chrome_consumed: bool) {
 
     ctx.data_mut(|d| {
         let st = d.get_temp_mut_or_default::<WheelGlide>(key());
-        if st.last_frame == frame_nr {
+        if st.last_frame == Some(frame_nr) {
             return;
         }
-        st.last_frame = frame_nr;
+        st.last_frame = Some(frame_nr);
+        let was_idle = !st.x.active() && !st.y.active();
+        let raw_dt = st.last_time.map_or(0.0, |prev| (now - prev).max(0.0));
+        st.last_time = Some(now);
+        // True elapsed frame delta: skip stepping when `dt <= 0` (e.g. snapped
+        // redraws at the same timestamp) and cap idle-wakeup onset to one 60 Hz
+        // step so the first notch after an idle pause never lurches forward.
+        let dt = if was_idle {
+            raw_dt.min(1.0 / 60.0) as f32
+        } else {
+            raw_dt.min(0.05) as f32
+        };
         st.injected = Vec2::ZERO;
         st.raw_line = Vec2::ZERO;
 
@@ -502,7 +521,11 @@ pub fn begin_frame(ctx: &Context, chrome_consumed: bool) {
             }
         }
 
-        spring_step = vec2(st.x.step(dt, spring), st.y.step(dt, spring));
+        spring_step = if dt > 0.0 {
+            vec2(st.x.step(dt, spring), st.y.step(dt, spring))
+        } else {
+            Vec2::ZERO
+        };
         st.injected = direct + spring_step;
         st.raw_line = raw_line;
         keep_running = st.x.active() || st.y.active();
@@ -513,7 +536,7 @@ pub fn begin_frame(ctx: &Context, chrome_consumed: bool) {
         ctx.input_mut(|i| i.smooth_scroll_delta += total);
         crate::report_scroll_delta(ctx, total.x.abs().max(total.y.abs()));
     }
-    if keep_running {
+    if keep_running || total != Vec2::ZERO {
         ctx.request_repaint();
     }
 }
@@ -747,5 +770,58 @@ mod tests {
         };
         assert!(measure_first_4(0.0) > measure_first_4(0.5));
         assert!(measure_first_4(0.5) > measure_first_4(1.0));
+    }
+
+    #[test]
+    fn default_stiffness_matches_tuning_and_direct_step_requests_repaint() {
+        let def = ScrollTuning::default();
+        assert!((def.smoothness - 0.2).abs() < 1e-6);
+        let k = def.spring().stiffness;
+        assert!((k - 339.5).abs() < 1.0, "default 20% stiffness should be ~339.5, got {k}");
+        let k_mid = ScrollTuning { smoothness: 0.5, ..def }.spring().stiffness;
+        assert!((k_mid - 202.0).abs() < 1.0, "50% midpoint stiffness should be ~202, got {k_mid}");
+
+        // Direct/instant step (`keep_running == false`, `total != Vec2::ZERO`) must
+        // request a repaint so ScrollArea renders the applied offset on the next frame.
+        let ctx = Context::default();
+        set_tuning(&ctx, ScrollTuning { smooth: false, smoothness: 0.2, speed: 1.0, flick: true });
+        run_step(&ctx, 0.0, Vec::new(), false);
+        let mut out = ctx.run_ui(
+            RawInput {
+                time: Some(1.0 / 60.0),
+                predicted_dt: 1.0 / 60.0,
+                events: vec![wheel_line(-1.0)],
+                ..Default::default()
+            },
+            |ui| {
+                configure(ui.ctx());
+                begin_frame(ui.ctx(), false);
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            std::time::Duration::ZERO,
+            "direct scroll delta must request an immediate repaint"
+        );
+    }
+
+    #[test]
+    fn zero_dt_frame_skips_stepping_and_preserves_full_glide() {
+        let ctx = Context::default();
+        run_step(&ctx, 0.0, Vec::new(), false);
+        let d1 = run_step(&ctx, 1.0 / 60.0, vec![wheel_line(-1.0)], false);
+        assert!(d1.y < 0.0);
+        // Same timestamp (`dt == 0.0`) must not fabricate a synthetic spring step.
+        let dup = run_step(&ctx, 1.0 / 60.0, Vec::new(), false);
+        assert_eq!(dup, Vec2::ZERO, "zero-dt frame must skip stepping");
+        assert!(is_gliding(&ctx), "glide must remain active across zero-dt frame");
+
+        let mut total = d1.y;
+        for f in 2..=60 {
+            total += run_step(&ctx, f as f64 / 60.0, Vec::new(), false).y;
+        }
+        assert!((total + NOTCH_DP).abs() < 0.5, "total distance {total} should match -{NOTCH_DP}");
+        assert!(!is_gliding(&ctx));
     }
 }

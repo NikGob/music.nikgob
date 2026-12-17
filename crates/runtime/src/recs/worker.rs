@@ -217,10 +217,14 @@ impl Worker {
     /// Every tick: a build when one is due, the discovery job.
     pub(crate) fn recs_tick(&mut self) {
         self.recs_flush_weights(false);
+        if self.autostart_deferred {
+            return;
+        }
         let now = Instant::now();
         let every = self.streaming.schedule.recs_every;
         let (day, utc_offset_min) = local_day();
         let (_, _, daylist) = daylist_key(recs_now(), utc_offset_min);
+        let idle = self.streams_idle();
         let r = &self.recs;
         let grown = {
             let (len, built) = (self.analysis.index().read().len(), r.built_index_len);
@@ -235,19 +239,23 @@ impl Worker {
             return;
         }
         let rested = r.urgent || r.built_at.is_none_or(|t| t.elapsed() >= (r.build_took * REST).min(MAX_REST));
-        if !r.building && rested && (r.due.is_some_and(|d| now >= d) || stale) {
+        if !r.building && rested && (r.urgent || !idle) && (r.due.is_some_and(|d| now >= d) || stale) {
             self.recs_build();
         }
         if self.background_recs() {
             let downloaded_only = self.state.read().prefs.mixes_downloaded_only;
-            if !downloaded_only {
-                self.discover_tick();
+            if !idle {
+                if !downloaded_only {
+                    self.discover_tick();
+                }
+                self.suggest_tick();
+                if !downloaded_only {
+                    self.graph_tick();
+                }
             }
-            self.suggest_tick();
-            if !downloaded_only {
-                self.graph_tick();
+            if !idle || self.wave_waits() {
+                self.niche_tick();
             }
-            self.niche_tick();
         }
     }
 
@@ -257,7 +265,7 @@ impl Worker {
     /// app's; a test's builds keep to its ticks), and not while a game is in
     /// front.
     pub(crate) fn recs_first_build(&mut self) {
-        if self.prefs_path.is_none() || self.recs.built_at.is_some() || self.recs.building || crate::quiet::busy() {
+        if self.autostart_deferred || self.prefs_path.is_none() || self.recs.built_at.is_some() || self.recs.building || crate::quiet::busy() {
             return;
         }
         log::info!("recs: the run's first build, before the first tick");
@@ -278,6 +286,7 @@ impl Worker {
     }
 
     fn recs_build(&mut self) {
+        self.streaming.analysis.previews_since_recs = 0;
         // The last pass's finds, before the run's first build takes them.
         self.discover_load();
         let (day, utc_offset_min) = local_day();

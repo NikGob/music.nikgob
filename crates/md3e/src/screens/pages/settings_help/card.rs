@@ -276,7 +276,7 @@ pub fn item<R>(ui: &mut Ui, id: SettingId, label: &str, add: impl FnOnce(&mut Ui
             // may reach past the page's left edge, so only the vertical clip
             // of the scroll area applies.
             let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), rect.y_range());
-            let r = row.expand2(vec2(12.0, 7.0));
+            let r = Rect::from_min_max(pos2(row.left() - 12.0, row.top() - 11.0), pos2(row.right() + 12.0, row.bottom() + 7.0));
             let clip = ui.clip_rect();
             let mut painter = ui.painter().clone();
             painter.set_clip_rect(Rect::from_x_y_ranges(r.x_range(), clip.y_range()));

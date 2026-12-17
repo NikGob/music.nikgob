@@ -725,3 +725,28 @@ fn parses_m3u8_playlists_with_extinf_and_service_urls() {
     assert_eq!(p.items[2].artist, "Daft Punk");
     assert_eq!(p.items[2].title, "Voyager");
 }
+
+#[test]
+fn reads_spotify_saved_albums_and_followed_artists_from_export() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("YourLibrary.json"),
+        r#"{
+            "tracks": [{"artist": "Daft Punk", "album": "Discovery", "track": "One More Time", "uri": "spotify:track:0DiWol3AO6WpXZgp0goxAV"}],
+            "albums": [{"artist": "Daft Punk", "album": "Discovery", "uri": "spotify:album:2noRn2Aes5aoNVsU6iWThc"}],
+            "artists": [{"name": "Daft Punk", "uri": "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi"}]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Follow.json"),
+        r#"{"userIsFollowing": ["Daft Punk", "Justice"]}"#,
+    )
+    .unwrap();
+
+    let data = read_export(dir.path(), true, Locale::En).unwrap();
+    assert_eq!(data.likes.len(), 1);
+    assert_eq!(data.albums.len(), 1);
+    assert_eq!(data.albums[0].title, "Discovery");
+    assert_eq!(data.artists.len(), 2);
+}

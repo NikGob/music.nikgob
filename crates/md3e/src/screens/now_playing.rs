@@ -760,8 +760,13 @@ fn volume_pop(ui: &mut Ui, area: Rect, state: &ViewState, chrome: &mut Chrome, s
             // container.
             np_glass(&theme, pill).paint(pui.painter());
         } else {
+            let rim = if theme.dark {
+                s.on_surface.gamma_multiply(0.10)
+            } else {
+                s.outline_variant.gamma_multiply(0.35)
+            };
             paint::shadow(pui.painter(), pill, radii, crate::tokens::Elevation::Level3);
-            paint::container(pui.painter(), pill, radii, s.surface_container_high, Stroke::NONE);
+            paint::container(pui.painter(), pill, radii, s.surface_container_high, Stroke::new(1.0, rim));
         }
         let inner = pill.shrink2(vec2(12.0, 8.0));
         let mut row = pui.new_child(

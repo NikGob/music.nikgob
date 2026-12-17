@@ -211,8 +211,29 @@ impl Md3eUi {
         self.synthetic_levels = on;
     }
 
-    /// Whether the ambient glow is on screen and wants audio levels (Now
-    /// Playing, the visualizer, the pane's lyrics, the settings' stage).
+    /// Whether a full-spectrum consumer (visualizer, or Now Playing's ring /
+    /// reactive background shapes) is visible and needs 64-band FFT analysis.
+    pub fn wants_bands(&self, state: &ViewState) -> bool {
+        let ring_on = state.prefs.ring && state.prefs.cover_shape != nikgob_view::CoverShape::Original;
+        let np_bands = ring_on || state.prefs.bg_shapes != nikgob_view::BgShapes::Off;
+        let np_open = self.now_playing || self.chrome.np_covering || self.np_anim.target() > 0.5;
+        self.chrome.visualizer || ((np_open || self.stage.visible) && np_bands)
+    }
+
+    /// Whether an ambient glow, lyrics pulse, or reactive card (Now Playing,
+    /// the visualizer, the pane's lyrics, the settings' stage, or the
+    /// «Любимые» heart while playing on Home) wants lightweight bass energy.
+    pub fn wants_bass(&self, _state: &ViewState) -> bool {
+        self.now_playing
+            || self.chrome.np_covering
+            || self.np_anim.target() > 0.5
+            || self.chrome.visualizer
+            || self.pane == Some(PaneTab::Lyrics)
+            || self.stage.visible
+            || self.pages.wants_bass
+    }
+
+    /// Whether any audio level consumer is currently visible.
     pub fn wants_levels(&self) -> bool {
         self.now_playing
             || self.chrome.np_covering
@@ -220,6 +241,7 @@ impl Md3eUi {
             || self.chrome.visualizer
             || self.pane == Some(PaneTab::Lyrics)
             || self.stage.visible
+            || self.pages.wants_bass
     }
 
     /// The latest bass energy (0..1) for the ambient glow.
@@ -422,5 +444,49 @@ impl Md3eUi {
         self.navigate(ctx, route.clone(), out);
         self.to_section_root(&route, state, arrived);
         self.pages.scroll_to(route, 0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wants_bands_vs_wants_bass_avoids_fft_on_home_and_lyrics_pane() {
+        let mut ui = Md3eUi::new();
+        let mut state = ViewState::default();
+        assert!(!ui.wants_bands(&state));
+        assert!(!ui.wants_bass(&state));
+
+        // Home «Любимые» heart only needs bass, never a full 4096-pt FFT.
+        ui.pages.wants_bass = true;
+        assert!(!ui.wants_bands(&state));
+        assert!(ui.wants_bass(&state));
+        ui.pages.wants_bass = false;
+
+        // Lyrics side pane only needs bass, never full spectrum bands.
+        ui.pane = Some(PaneTab::Lyrics);
+        assert!(!ui.wants_bands(&state));
+        assert!(ui.wants_bass(&state));
+        ui.pane = None;
+
+        // Now Playing with ring/shapes off only needs bass for ambient glow.
+        ui.now_playing = true;
+        state.prefs.ring = false;
+        state.prefs.bg_shapes = nikgob_view::BgShapes::Off;
+        assert!(!ui.wants_bands(&state));
+        assert!(ui.wants_bass(&state));
+
+        // Enabling ring on a shaped cover requests full spectrum bands.
+        state.prefs.ring = true;
+        state.prefs.cover_shape = nikgob_view::CoverShape::Circle;
+        assert!(ui.wants_bands(&state));
+        assert!(ui.wants_bass(&state));
+        ui.now_playing = false;
+
+        // Visualizer always requests full spectrum bands.
+        ui.chrome.visualizer = true;
+        assert!(ui.wants_bands(&state));
+        assert!(ui.wants_bass(&state));
     }
 }

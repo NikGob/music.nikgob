@@ -72,9 +72,14 @@ pub fn floating_toolbar<R>(
         bg
     } else {
         let (bg, _) = colors(color, &theme.scheme);
+        let rim = if theme.dark {
+            theme.scheme.on_surface.gamma_multiply(0.10)
+        } else {
+            theme.scheme.outline_variant.gamma_multiply(0.35)
+        };
         let radii = Radii::all(shape::FULL);
         paint::shadow(ui.painter(), rect, radii, Elevation::Level3);
-        paint::container(ui.painter(), rect, radii, bg, Stroke::NONE);
+        paint::container(ui.painter(), rect, radii, bg, Stroke::new(1.0, rim));
         // Swallow clicks and drags on the pill itself so content beneath does not get them.
         ui.interact(rect, ui.id().with("toolbar-bg"), egui::Sense::click_and_drag())
     };

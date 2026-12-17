@@ -1,28 +1,35 @@
 <script lang="ts">
 	import GithubMark from '$lib/components/GithubMark.svelte';
+	import LangToggle from '$lib/components/LangToggle.svelte';
 	import Logo from '$lib/components/Logo.svelte';
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 	import { GITHUB_URL, themeCss } from '$lib/components/theme';
+	import { useLocale } from '$lib/locale.svelte';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
+	const i18n = useLocale();
 	const styleTag = $derived(`<style>${themeCss(data.theme)}</style>`);
 </script>
 
 <svelte:head>
 	<title>music.nikgob</title>
-	<meta name="description" content="music.nikgob" />
+	<meta name="description" content={i18n.t.homeDescription} />
 	<meta name="theme-color" content={data.theme.dark.primary} />
 	<meta property="og:type" content="website" />
 	<meta property="og:site_name" content="music.nikgob" />
 	<meta property="og:title" content="music.nikgob" />
+	<meta property="og:description" content={i18n.t.homeDescription} />
 	<!-- values are validated as #rrggbb in themeCss -->
 	{@html styleTag}
 </svelte:head>
 
 <main class="page">
 	<section class="card">
-		<div class="corner"><ThemeToggle /></div>
+		<div class="corner">
+			<LangToggle />
+			<ThemeToggle />
+		</div>
 		<div class="mark"><Logo size={88} /></div>
 		<h1 class="title">music.nikgob</h1>
 		<a class="btn btn-filled state press cta" href={GITHUB_URL} target="_blank" rel="noopener noreferrer">
@@ -61,6 +68,8 @@
 		position: absolute;
 		inset-block-start: 14px;
 		inset-inline-end: 14px;
+		display: inline-flex;
+		gap: 8px;
 	}
 
 	.mark {

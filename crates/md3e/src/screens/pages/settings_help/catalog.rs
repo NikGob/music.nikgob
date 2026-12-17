@@ -211,54 +211,59 @@ impl SettingId {
     pub fn level(self) -> Level {
         use SettingId::*;
         match self {
-            // Музыка.
-            OutputDevice | Gapless | Crossfade | Normalization | Equalizer | TrackSpeed | Autoplay | ListShuffle(_) | DislikeButton
-            | DislikeSkips | Marks | SoundNeural | MixCardsWave
-            // Тексты: the animation and its step, the size and the lead, each
-            // effect's switch, what lights up by itself.
-            | LyricsStyle | LyricsUnit | LyricsScale | LyricsLead | LyricsCascade | LyricsGlow | LyricsSoftEdges | LyricsGap
-            | LyricsCountdown | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsLinesAuto | LyricsStreams
-            // Вид: the theme, each part of the track screen and which kind.
-            | Language | Theme | Scheme | Contrast | DesignStyle | GlassVariant | ReduceTransparency | CoverShape | ShapeRange | ShapePick | CoverSpin | CoverPulse | Ring
-            | Ambient | BgShapes | ProgressWave | NpVolume | HomeSections | HiddenMixes | AlbumDate | LikedAlbumsPlace
-            | UiScale | RailCompact | ReducedMotion | SmoothScroll | ScrollSmoothness
-            // Сервисы: the accounts, their sound and their playlists.
-            | SpotifyEnabled | Spotify | SpotifyPlayback | ImportSpotify | YouTubeEnabled | YouTube | ImportYouTube
-            | SoundCloudEnabled | SoundCloud | ImportSoundCloud | DeezerEnabled | DiscordRpc | ScrobbleListenbrainz
-            | ScrobbleLastfm | LastfmSecret | LastfmAuth | PushLikes
-            // Загрузки.
-            | DownloadSource(_) | LikeDownload | UpgradeBar | UpgradeEvery | Soulseek | Prowlarr
-            // Система.
-            | UserName | Autostart | AutostartHidden | DownloadToasts | LibraryDir | Inbox | Trash | Preset(_)
-            // Межсеть: this device, the devices, the API's switch and the
-            // tokens (a token is what every client needs).
-            | ApiEnabled | ApiTokens | MeshDevices | MeshNearby | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | LowBandwidth | AppUpdates => Level::Simple,
+            // Музыка: core audio output, playback feel, volume boost, EQ, recs & offline toggle.
+            OutputDevice | Gapless | Crossfade | Normalization | VolumeBoost | Equalizer | TrackSpeed | Autoplay
+            | MixesDownloadedOnly | DislikeButton | Marks
+            // Тексты: preset, core highlight look/step/size/sync, search/save, voice models.
+            | LyricsStyle | LyricsUnit | LyricsScale | LyricsLead | LyricsGlow
+            | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels
+            // Вид: language, theme, palette, track-screen preset + core toggles, bitrate, scale, sidebar.
+            | Language | Theme | Scheme | CoverShape | Ambient | BgShapes | ShowBitrate | NpVolume
+            | HiddenMixes | UiScale | RailCompact | ReducedMotion
+            // Сервисы: streaming accounts, Spotify audio & import, archive import & stream cache.
+            | SpotifyEnabled | Spotify | SpotifyPlayback | ImportSpotify
+            | YouTubeEnabled | YouTube | ImportYouTube
+            | SoundCloudEnabled | SoundCloud | ImportSoundCloud
+            | DeezerEnabled | ImportFiles | StreamCache
+            // Загрузки: sources preset (expandable), like-download mode, upgrade cadence, seeding & speed cap.
+            | LikeDownload | UpgradeEvery | NoSeed | DownloadLimit
+            // Межсеть: devices/phone connect, Data Saver, updates.
+            | MeshEnabled | MeshDevices | MeshNearby | LowBandwidth | AppUpdates
+            // Система: greeting name, autostart, performance preset, notifications, library folder & trash.
+            | UserName | Autostart | AutostartHidden | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
             LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId | LastfmKey | ListenbrainzToken
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
             | DislikeInRecs | DemoProfile | FirstRun => Level::Dev,
-            KeepTimbre | NormalizationMode | VolumeBoost | AutoplayWorld | SearchPlay | ShuffleRadio | RadioNoRepeat | RadioSource | MixesDownloadedOnly | RadioNewShare
-            | NewShareBy(_) | MixesWithNew | RadioExplore | RadioUnheard | GraphUse | DislikeSkipEverywhere | SoundDevice
+            KeepTimbre | NormalizationMode | AutoplayWorld | SearchPlay | ListShuffle(_) | ShuffleRadio | RadioNoRepeat
+            | RadioSource | RadioNewShare | NewShareBy(_) | MixesWithNew | RadioExplore | RadioUnheard | GraphUse
+            | SoundNeural | SoundDevice | MixCardsWave | DislikeSkips | DislikeSkipEverywhere
             // Songs of albums: how an album only some songs of which are the
             // user's shows.
             | AlbumOpens | AlbumVersions
-            // How strong, how fast, how long.
-            | LyricsSmooth | LightSpeed | WaveJump | JumpSpeed | LyricsLift | LyricsDim | LyricsSoftDepth | LyricsSoftStrength
-            | LyricsSoftFade | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsReturn | CoverDir | CoverSpinSpeed
-            | CoverPulseStrength | RingStyle | AmbientStrength | BgCount | BgSize
-            | BgOpacity | BgSpeed | BgReact | BgColors | BgHue | NpVolumeHold | TapWait | ToastTime
+            // Fine-grained lyrics & visual tuning.
+            | LyricsSmooth | LightSpeed | WaveJump | JumpSpeed | LyricsLift | LyricsDim | LyricsCascade
+            | LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade | LyricsGap
+            | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown | LyricsReturn
+            | Contrast | DesignStyle | GlassVariant | ReduceTransparency | ShapeRange | ShapePick | CoverSpin
+            | CoverDir | CoverSpinSpeed | CoverPulse | CoverPulseStrength | Ring | RingStyle | AmbientStrength
+            | BgCount | BgSize | BgOpacity | BgSpeed | BgReact | BgColors | BgHue | ProgressWave | NpVolumeHold
+            | TapWait | ToastTime
             // Rare cases, gestures, parts of the window and of Главная.
-            | WaveFallback | LyricsCheck | LyricsKeepMisfits | LyricsStreamKeep | LyricsRecognize | CoverPauseMorph | CoverClickPause
-            | ShowBitrate | ScrollSpeed | ScrollFlick
+            | WaveFallback | LyricsCheck | LyricsKeepMisfits | LyricsLinesAuto | LyricsStreams | LyricsStreamKeep
+            | LyricsRecognize | CoverPauseMorph | CoverClickPause | SmoothScroll | ScrollSmoothness
+            | ScrollSpeed | ScrollFlick | HomeSections | AlbumDate | LikedAlbumsPlace
             | DblClickShape | NpMotion | MixesProfiles | MixesEverything | MixesMoods | MixesOnRepeat | BackgroundCards
             | ProfileNames | Tooltips | PaneLyrics | PaneInfo | TrackMenu | AlbumLike | SingleLike
             | PlayerButton(_) | NavRoot
-            // Technical.
-            | LyricsModels | SpotifyPersonal | SpotifySoloist | YouTubeCookies | SoundCloudToken | PlaylistSync
-            | ImportFiles | ImportSavedSongs | StreamCache | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
-            | SoulseekShare | NoSeed | SeedLimit | SeedDays | SeedRatio | DownloadLimit | UploadLimit | SoulseekUpload
+            // Integrations, technical & power-user rows.
+            | SpotifyPersonal | SpotifySoloist | YouTubeCookies | SoundCloudToken | DiscordRpc | ScrobbleListenbrainz
+            | ScrobbleLastfm | LastfmSecret | LastfmAuth | PushLikes | PlaylistSync | ImportSavedSongs
+            | DownloadSource(_) | UpgradeBar | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
+            | Soulseek | SoulseekShare | Prowlarr | SeedLimit | SeedDays | SeedRatio | UploadLimit | SoulseekUpload
             | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate | LyricsDeep | LyricsWordsAll
             | ProtocolNikgob | ProtocolSpotify
-            | MastersDir | ExportData | ApiAccess | ApiPort | MeshEnabled | MeshKeepMasters | CloudBackupLimit
+            | Inbox | MastersDir | ExportData | ApiEnabled | ApiAccess | ApiPort | ApiTokens | MeshKeepMasters
+            | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit
             | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews => Level::Deep,
         }
     }

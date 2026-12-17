@@ -137,8 +137,49 @@ jobs:
             releases/music.nikgob-*-linux-x86_64.tar.gz
             releases/music.nikgob-*-x86_64.pkg.tar.zst
 
+  linux-x86_64-daemon:
+    name: Linux x86_64 headless daemon (Server)
+    needs: resolve-meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve-meta.outputs.ref }}
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl libarchive-tools xz-utils llvm
+
+      - name: Install Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.0
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Install cargo-zigbuild
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x64-daemon
+
+      - name: Build nikgobd x86_64 tarball
+        run: CARGO_BUILD_JOBS=4 bash ./scripts/release-linux-daemon.sh x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64-daemon
+          path: releases/nikgobd-*-linux-x86_64.tar.gz
+
   linux-aarch64-daemon:
-    name: Linux aarch64 headless daemon (Raspberry Pi)
+    name: Linux aarch64 headless daemon (Raspberry Pi / ARM64)
     needs: resolve-meta
     runs-on: ubuntu-latest
     steps:
@@ -171,7 +212,7 @@ jobs:
           key: release-linux-arm64
 
       - name: Build nikgobd aarch64 tarball
-        run: CARGO_BUILD_JOBS=4 ./scripts/release-linux-arm64.sh
+        run: CARGO_BUILD_JOBS=4 bash ./scripts/release-linux-daemon.sh aarch64
 
       - uses: actions/upload-artifact@v4
         with:
@@ -179,7 +220,7 @@ jobs:
           path: releases/nikgobd-*-linux-aarch64.tar.gz
 
   nixos-x86_64:
-    name: NixOS x86_64 closure
+    name: NixOS x86_64 package
     needs: resolve-meta
     runs-on: ubuntu-latest
     steps:
@@ -210,8 +251,8 @@ jobs:
           name: ${{ secrets.CACHIX_NAME }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
-      - name: Build NixOS closure archive
-        run: ./scripts/release-nixos.sh
+      - name: Build lean NixOS package archive
+        run: bash ./scripts/release-nixos.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -261,8 +302,13 @@ jobs:
             echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
             exit 1
           fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" >/dev/null
+          # Avoid `yes | ...` under `pipefail` (SIGPIPE exit 141 when sdkmanager closes stdin).
+          (yes || true) | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" </dev/null >/dev/null
+          if [ ! -d "$SDK_ROOT/ndk/27.2.12479018" ]; then
+            echo "::error::Android NDK 27.2.12479018 not found after sdkmanager install"
+            exit 1
+          fi
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
@@ -336,7 +382,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [resolve-meta, windows-x86_64, linux-x86_64, linux-aarch64-daemon, nixos-x86_64, android-arm64, tv-webos-ipk]
+    needs: [resolve-meta, windows-x86_64, linux-x86_64, linux-x86_64-daemon, linux-aarch64-daemon, nixos-x86_64, android-arm64, tv-webos-ipk]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

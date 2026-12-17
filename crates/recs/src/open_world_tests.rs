@@ -492,6 +492,35 @@ fn picks_not_queued_are_forgotten() {
     assert_eq!(served, vec![&picks[0].item, &picks[2].item]);
 }
 
+/// Unplayed stream picks dropped by `forget` (e.g. tail rebuild after skip
+/// or chip switch) also release their works from `stream_works` so they are
+/// not permanently blacklisted from an «Только новое» wave, while works
+/// recorded externally via `note_stream_works` stay blocked.
+#[test]
+fn forgotten_stream_picks_release_their_works() {
+    let model = listener();
+    let (ok, no) = (|_: usize| true, |_: usize| false);
+    let none = |_: &StreamTrack| Vec::new();
+    let ctx = WaveContext { model: &model, ok: &ok, genre: None, background: &no, artist_tracks: &none, index: None, learned: None };
+    let song = |k: usize, title: &str, artist: &str| {
+        let mut track = StreamTrack::new(RemoteId::new(Service::Youtube, format!("fw{k}")), title);
+        track.artists.push(ArtistRef::new(None, artist));
+        OpenCandidate { key: crate::stream_song_key(&track), track, vector: None, embedding: None, lane: None, near: vec![0], weight: 1.0 - k as f32 * 0.1 }
+    };
+    let pool = vec![song(0, "Sora", "Artist A"), song(1, "Umi", "Artist B"), song(2, "Kaze", "Artist C")];
+    let mut radio = RadioState::new(RadioSeed::Wave(crate::wave::WaveSeed::plain(1.0)));
+    radio.attune(Session::default(), None);
+    // An externally noted work stays blocked even after forgetting wave picks.
+    radio.note_stream_works([crate::discover::stream_work_key(&pool[2].track)]);
+    let first = radio.extend_wave(&ctx, &pool, 2, 1);
+    assert_eq!(first.len(), 2);
+    let items: Vec<Item> = first.iter().map(|p| p.item.clone()).collect();
+    radio.forget(&items);
+    let again = radio.extend_wave(&ctx, &pool, 3, 1);
+    assert_eq!(again.len(), 2, "forgotten stream tracks must be pickable again: {again:?}");
+    assert!(again.iter().all(|p| p.item != Item::Stream(pool[2].track.id.clone())), "externally noted work must remain blocked");
+}
+
 /// The wave goes on from the queue as the runtime tells it: a song
 /// passed over (waiting for its service) still ahead keeps its artist
 /// out of the next pick, though in the served order it came before the

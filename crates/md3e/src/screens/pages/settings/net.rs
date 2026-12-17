@@ -25,8 +25,8 @@ use super::services::copy_button;
 use crate::{
     Icon, Theme, TypeRole,
     components::{
-        Button, Dialog, DialogAction, ListItem, LoadingIndicator, MenuItem, Position, Size, SplitButton, Style, Switch,
-        TextField, anim,
+        Button, Dialog, DialogAction, FilterChip, ListItem, LoadingIndicator, MenuItem, Position, Size, SplitButton,
+        Style, Switch, TextField, anim,
     },
 };
 
@@ -169,74 +169,37 @@ fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, 
     let (status_text, is_error) = cloud_status_line(cloud);
     let status_note = if is_error { Note::Error(&status_text) } else { Note::Value(&status_text) };
     row_note(ui, Id::CloudBackupAccount, Some(status_note), |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            match cloud.provider {
-                CloudProvider::GDrive => match &cloud.phase {
-                    CloudBackupPhase::SigningIn => {
-                        ui.add(LoadingIndicator::new().size(20.0));
-                        if ui
-                            .add(Button::new(i18n::common().cancel).style(Style::Outlined).size(Size::S).id_salt("cloud-gdrive-cancel"))
-                            .clicked()
-                        {
-                            out.push(Command::CloudBackupGDriveCancelSignIn);
-                        }
+        ui.spacing_mut().item_spacing.x = 8.0;
+        match cloud.provider {
+            CloudProvider::GDrive => match &cloud.phase {
+                CloudBackupPhase::SigningIn => {
+                    ui.add(LoadingIndicator::new().size(20.0));
+                    if ui
+                        .add(Button::new(i18n::common().cancel).style(Style::Outlined).size(Size::S).id_salt("cloud-gdrive-cancel"))
+                        .clicked()
+                    {
+                        out.push(Command::CloudBackupGDriveCancelSignIn);
                     }
-                    _ if !cloud.gdrive_connected => {
-                        if ui
-                            .add(
-                                Button::new(t.cloud_setup_btn)
-                                    .style(Style::Tonal)
-                                    .size(Size::S)
-                                    .enabled(cloud.configurable)
-                                    .id_salt("cloud-gdrive-setup"),
-                            )
-                            .clicked()
-                        {
-                            mem.cloud_dialog = Some(CloudGDriveDialog {
-                                client_id: cloud.gdrive_client_id.clone(),
-                                client_secret: String::new(),
-                                focus: true,
-                            });
-                        }
+                }
+                _ if !cloud.gdrive_connected => {
+                    if ui
+                        .add(
+                            Button::new(t.cloud_setup_btn)
+                                .style(Style::Tonal)
+                                .size(Size::S)
+                                .enabled(cloud.configurable)
+                                .id_salt("cloud-gdrive-setup"),
+                        )
+                        .clicked()
+                    {
+                        mem.cloud_dialog = Some(CloudGDriveDialog {
+                            client_id: cloud.gdrive_client_id.clone(),
+                            client_secret: String::new(),
+                            focus: true,
+                        });
                     }
-                    _ => {
-                        if cloud.is_busy() {
-                            ui.add(LoadingIndicator::new().size(20.0));
-                            if ui
-                                .add(Button::new(t.cloud_stop).style(Style::Outlined).size(Size::S).id_salt("cloud-stop"))
-                                .clicked()
-                            {
-                                out.push(Command::CloudBackupCancel);
-                            }
-                        } else if ui
-                            .add(Button::new(t.cloud_sync_now).style(Style::Tonal).size(Size::S).id_salt("cloud-sync"))
-                            .clicked()
-                        {
-                            out.push(Command::CloudBackupSyncNow);
-                        }
-                        if ui
-                            .add(Button::new(t.cloud_disconnect).style(Style::Text).size(Size::S).id_salt("cloud-gdrive-disconnect"))
-                            .clicked()
-                        {
-                            out.push(Command::CloudBackupGDriveDisconnect);
-                        }
-                    }
-                },
-                CloudProvider::Rclone => {
-                    if mem.cloud_rclone_from.as_deref() != Some(cloud.rclone_remote.as_str()) && !mem.cloud_rclone_focus {
-                        mem.cloud_rclone_draft = cloud.rclone_remote.clone();
-                        mem.cloud_rclone_from = Some(cloud.rclone_remote.clone());
-                    }
-                    let f = TextField::new(&mut mem.cloud_rclone_draft, "")
-                        .placeholder(t.cloud_rclone_placeholder)
-                        .width(210.0)
-                        .id_salt("cloud-rclone-remote")
-                        .show(ui);
-                    mem.cloud_rclone_focus = f.response.has_focus();
-                    if (f.submitted || f.response.lost_focus()) && mem.cloud_rclone_draft.trim() != cloud.rclone_remote {
-                        out.push(Command::CloudBackupSetRcloneRemote(mem.cloud_rclone_draft.trim().to_owned()));
-                    }
+                }
+                _ => {
                     if cloud.is_busy() {
                         ui.add(LoadingIndicator::new().size(20.0));
                         if ui
@@ -246,20 +209,55 @@ fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, 
                             out.push(Command::CloudBackupCancel);
                         }
                     } else if ui
-                        .add(
-                            Button::new(t.cloud_sync_now)
-                                .style(Style::Tonal)
-                                .size(Size::S)
-                                .enabled(cloud.configurable && !cloud.rclone_remote.trim().is_empty())
-                                .id_salt("cloud-sync"),
-                        )
+                        .add(Button::new(t.cloud_sync_now).style(Style::Tonal).size(Size::S).id_salt("cloud-sync"))
                         .clicked()
                     {
                         out.push(Command::CloudBackupSyncNow);
                     }
+                    if ui
+                        .add(Button::new(t.cloud_disconnect).style(Style::Text).size(Size::S).id_salt("cloud-gdrive-disconnect"))
+                        .clicked()
+                    {
+                        out.push(Command::CloudBackupGDriveDisconnect);
+                    }
+                }
+            },
+            CloudProvider::Rclone => {
+                if mem.cloud_rclone_from.as_deref() != Some(cloud.rclone_remote.as_str()) && !mem.cloud_rclone_focus {
+                    mem.cloud_rclone_draft = cloud.rclone_remote.clone();
+                    mem.cloud_rclone_from = Some(cloud.rclone_remote.clone());
+                }
+                let f = TextField::new(&mut mem.cloud_rclone_draft, "")
+                    .placeholder(t.cloud_rclone_placeholder)
+                    .width(210.0)
+                    .id_salt("cloud-rclone-remote")
+                    .show(ui);
+                mem.cloud_rclone_focus = f.response.has_focus();
+                if (f.submitted || f.response.lost_focus()) && mem.cloud_rclone_draft.trim() != cloud.rclone_remote {
+                    out.push(Command::CloudBackupSetRcloneRemote(mem.cloud_rclone_draft.trim().to_owned()));
+                }
+                if cloud.is_busy() {
+                    ui.add(LoadingIndicator::new().size(20.0));
+                    if ui
+                        .add(Button::new(t.cloud_stop).style(Style::Outlined).size(Size::S).id_salt("cloud-stop"))
+                        .clicked()
+                    {
+                        out.push(Command::CloudBackupCancel);
+                    }
+                } else if ui
+                    .add(
+                        Button::new(t.cloud_sync_now)
+                            .style(Style::Tonal)
+                            .size(Size::S)
+                            .enabled(cloud.configurable && !cloud.rclone_remote.trim().is_empty())
+                            .id_salt("cloud-sync"),
+                    )
+                    .clicked()
+                {
+                    out.push(Command::CloudBackupSyncNow);
                 }
             }
-        });
+        }
     });
 
     child(ui, !cloud.enabled, |ui| {
@@ -267,16 +265,15 @@ fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, 
             mem.cloud_limit_draft = cloud.upload_kbps.to_string();
             mem.cloud_limit_from = Some(cloud.upload_kbps);
         }
-        let limit_note = if cloud.upload_kbps == 0 {
-            t.cloud_unlimited.to_owned()
-        } else {
-            format!("{}{}", cloud.upload_kbps, t.cloud_kbps_suffix)
-        };
+        let limit_note = format_cloud_limit(cloud.upload_kbps, i18n::locale());
         row_note(ui, Id::CloudBackupLimit, Some(Note::Value(&limit_note)), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 let parsed = mem.cloud_limit_draft.trim().parse::<u32>().ok();
-                let mut field = TextField::new(&mut mem.cloud_limit_draft, "").width(112.0).id_salt("cloud-limit-field");
+                let mut field = TextField::new(&mut mem.cloud_limit_draft, "")
+                    .placeholder("0 = ∞")
+                    .width(96.0)
+                    .id_salt("cloud-limit-field");
                 if parsed.is_none() {
                     field = field.error("0+");
                 }
@@ -288,17 +285,52 @@ fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, 
                 {
                     out.push(Command::CloudBackupSetUploadLimit(v));
                 }
-                if cloud.upload_kbps != 0
+                const PRESETS_KBPS: [(u32, &str); 4] = [
+                    (5_000, "5M"),
+                    (nikgob_core::settings::CLOUD_UPLOAD_KBPS_DEFAULT, "10M"),
+                    (25_000, "25M"),
+                    (0, "∞"),
+                ];
+                for (kbps, label) in PRESETS_KBPS {
+                    let selected = cloud.upload_kbps == kbps;
+                    if ui
+                        .add(FilterChip::new(label, selected).id_salt(("cloud-limit-preset", kbps)))
+                        .clicked()
+                        && !selected
+                    {
+                        out.push(Command::CloudBackupSetUploadLimit(kbps));
+                        mem.cloud_limit_draft = kbps.to_string();
+                    }
+                }
+                let default_kbps = nikgob_core::settings::CLOUD_UPLOAD_KBPS_DEFAULT;
+                if cloud.upload_kbps != default_kbps
                     && ui
                         .add(Button::new(i18n::common().reset).style(Style::Text).size(Size::S).id_salt("cloud-limit-reset"))
                         .clicked()
                 {
-                    out.push(Command::CloudBackupSetUploadLimit(0));
-                    mem.cloud_limit_draft = "0".to_owned();
+                    out.push(Command::CloudBackupSetUploadLimit(default_kbps));
+                    mem.cloud_limit_draft = default_kbps.to_string();
                 }
             });
         });
     });
+}
+
+fn format_cloud_limit(kbps: u32, loc: i18n::Locale) -> String {
+    let t = i18n::settings_tabs_in(loc);
+    if kbps == 0 {
+        return t.cloud_unlimited.to_owned();
+    }
+    if kbps >= 800 {
+        let mb_s = f64::from(kbps) / 8000.0;
+        let unit = match loc {
+            i18n::Locale::Ru => "МБ/с",
+            i18n::Locale::En => "MB/s",
+        };
+        format!("{kbps}{} (~{mb_s:.1} {unit})", t.cloud_kbps_suffix)
+    } else {
+        format!("{kbps}{}", t.cloud_kbps_suffix)
+    }
 }
 
 fn cloud_status_line(cloud: &CloudBackupView) -> (String, bool) {
@@ -481,27 +513,25 @@ fn enabled_row(ui: &mut Ui, api: &ApiView, on: bool, mem: &mut NetState, now: f6
     let listening = on && api.enabled && api.listening.is_some();
     let opening = on && api.configurable && api.listening.is_none() && api.error.is_none();
     row_note(ui, Id::ApiEnabled, note, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
-            let mut v = on;
-            ui.add(Switch::new(&mut v).enabled(api.configurable).id_salt(("set-switch", Id::ApiEnabled)));
-            if v != on {
-                mem.enabled_sent = Some((v, now));
-                out.push(Command::SetApiEnabled(v));
-            }
-            if opening {
-                ui.add(LoadingIndicator::new().size(20.0));
-            }
-            let docs = Button::new(i18n::settings_tabs().open_docs)
-                .icon(Icon::OpenInNew)
-                .style(Style::Outlined)
-                .size(Size::S)
-                .enabled(listening)
-                .id_salt("api-open-docs");
-            if ui.add(docs).clicked() {
-                super::open_url(&format!("http://{}:{}/docs/", local_host(api), api.port));
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let mut v = on;
+        ui.add(Switch::new(&mut v).enabled(api.configurable).id_salt(("set-switch", Id::ApiEnabled)));
+        if v != on {
+            mem.enabled_sent = Some((v, now));
+            out.push(Command::SetApiEnabled(v));
+        }
+        if opening {
+            ui.add(LoadingIndicator::new().size(20.0));
+        }
+        let docs = Button::new(i18n::settings_tabs().open_docs)
+            .icon(Icon::OpenInNew)
+            .style(Style::Outlined)
+            .size(Size::S)
+            .enabled(listening)
+            .id_salt("api-open-docs");
+        if ui.add(docs).clicked() {
+            super::open_url(&format!("http://{}:{}/docs/", local_host(api), api.port));
+        }
     });
 }
 
@@ -533,28 +563,26 @@ fn port_row(ui: &mut Ui, api: &ApiView, mem: &mut NetState, out: &mut Vec<Comman
         mem.port_from = Some(api.port);
     }
     row(ui, Id::ApiPort, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let valid = port_of(&mem.port_draft);
-            let mut field = TextField::new(&mut mem.port_draft, "").width(112.0).id_salt("api-port-field");
-            if valid.is_none() {
-                field = field.error("1024–65535");
-            }
-            let f = field.show(ui);
-            mem.port_focus = f.response.has_focus();
-            if (f.submitted || f.response.lost_focus())
-                && let Some(p) = valid
-                && p != api.port
-            {
-                out.push(Command::SetApiPort(p));
-            }
-            if api.port != nikgob_view::API_PORT
-                && ui.add(Button::new(i18n::common().reset).style(Style::Text).size(Size::S).id_salt("api-port-reset")).clicked()
-            {
-                out.push(Command::SetApiPort(nikgob_view::API_PORT));
-                mem.port_draft = nikgob_view::API_PORT.to_string();
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let valid = port_of(&mem.port_draft);
+        let mut field = TextField::new(&mut mem.port_draft, "").width(112.0).id_salt("api-port-field");
+        if valid.is_none() {
+            field = field.error("1024–65535");
+        }
+        let f = field.show(ui);
+        mem.port_focus = f.response.has_focus();
+        if (f.submitted || f.response.lost_focus())
+            && let Some(p) = valid
+            && p != api.port
+        {
+            out.push(Command::SetApiPort(p));
+        }
+        if api.port != nikgob_view::API_PORT
+            && ui.add(Button::new(i18n::common().reset).style(Style::Text).size(Size::S).id_salt("api-port-reset")).clicked()
+        {
+            out.push(Command::SetApiPort(nikgob_view::API_PORT));
+            mem.port_draft = nikgob_view::API_PORT.to_string();
+        }
     });
 }
 
@@ -930,6 +958,16 @@ mod tests {
         assert_eq!(port_of("80"), None);
         assert_eq!(port_of("70000"), None);
         assert_eq!(port_of("abc"), None);
+    }
+
+    #[test]
+    fn cloud_limit_formats_with_approx_mbs_and_unlimited() {
+        assert_eq!(format_cloud_limit(0, i18n::Locale::Ru), "Без лимита");
+        assert_eq!(format_cloud_limit(0, i18n::Locale::En), "Unlimited");
+        assert_eq!(format_cloud_limit(500, i18n::Locale::En), "500 kbps");
+        assert_eq!(format_cloud_limit(10_000, i18n::Locale::Ru), "10000 Кбит/с (~1.2 МБ/с)");
+        assert_eq!(format_cloud_limit(10_000, i18n::Locale::En), "10000 kbps (~1.2 MB/s)");
+        assert_eq!(format_cloud_limit(25_000, i18n::Locale::En), "25000 kbps (~3.1 MB/s)");
     }
 
     #[test]

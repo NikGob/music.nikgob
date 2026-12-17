@@ -420,6 +420,11 @@ pub(crate) fn plays_what_was_sent(dest: &ZoneSnapshot, sent: &ZoneSnapshot) -> b
 /// started again: a failure after the pause leaves the source paused.
 async fn transfer(ctx: &Ctx, from: Option<&str>, to: Option<&str>) -> Result<ZoneLoaded, ConnectFail> {
     let mut snapshot = ctx.snapshot(from).await.map_err(ConnectFail::NothingDone)?;
+    // Returning to this device from a peer whose queue is empty: leave this
+    // device's parked queue intact instead of overwriting it with nothing.
+    if from.is_some() && to.is_none() && snapshot.tracks.is_empty() {
+        return Ok(ZoneLoaded { previous: None, skipped: Vec::new(), loaded: 0 });
+    }
     if !snapshot.paused {
         let asked = Instant::now();
         ctx.run(from, &[RemoteCommand::Pause]).await.map_err(ConnectFail::NothingDone)?;

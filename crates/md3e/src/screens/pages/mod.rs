@@ -414,6 +414,8 @@ pub struct PageState {
     settings_memory: settings::Memory,
     /// Latest bass level for the ambient glow (set by the host each frame).
     pub levels_bass: f32,
+    /// True when a visible page widget (e.g. «Любимые» heart) needs live bass levels this frame.
+    pub(crate) wants_bass: bool,
     /// Ask the shell to open a pane tab (e.g. "Источник и качество").
     pub open_pane: Option<PaneTab>,
     /// A page asked to go back (its ← button).
@@ -1035,6 +1037,7 @@ pub fn page(
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let mut nav = None;
+    pages.wants_bass = false;
     let id = format!("{route:?}");
     // The track menus of the page leave out what leads back to it.
     set_here(ui.ctx(), Here::of(route));

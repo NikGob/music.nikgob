@@ -1,10 +1,13 @@
 <script lang="ts">
+	import { useLocale } from '$lib/locale.svelte';
 	import GithubMark from './GithubMark.svelte';
 	import NikGobMark from './NikGobMark.svelte';
 	import { GITHUB_URL } from './theme';
+
+	const i18n = useLocale();
 </script>
 
-<footer class="site-footer" aria-label="Ссылки автора и проекта">
+<footer class="site-footer" aria-label={i18n.t.footerAria}>
 	<div class="pill-bar">
 		<a
 			class="footer-item state press"
@@ -21,7 +24,7 @@
 			href={GITHUB_URL}
 			target="_blank"
 			rel="noopener noreferrer"
-			aria-label="GitHub проекта music.nikgob"
+			aria-label={i18n.t.footerGithubAria}
 		>
 			<GithubMark size={16} />
 			<span>GitHub</span>

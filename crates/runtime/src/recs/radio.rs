@@ -409,9 +409,11 @@ fn origin_of(state: &Engine, autoplay: bool) -> EventOrigin {
 }
 
 impl Worker {
-    /// Radio must stay strictly on local files (offline or downloaded-only).
-    fn radio_local_only(&self) -> bool {
-        self.effective_offline() || self.only_downloaded()
+    /// Radio and wave must stay strictly on local files when offline or when
+    /// «Миксы только из скачанного» is on. The library page's
+    /// `library_only_downloaded` switch filters library lists only.
+    pub(super) fn radio_local_only(&self) -> bool {
+        self.effective_offline() || self.state.read().prefs.mixes_downloaded_only
     }
 
     /// Prefs snapshot for radio filtering with `mixes_downloaded_only` forced
@@ -1280,12 +1282,46 @@ impl Worker {
             self.publish_player();
             return;
         }
+        let waiting_refill = {
+            let Some(run) = self.recs.radio.run.as_mut() else { return };
+            // A wave with no picks left waits while its filter is topped up (both
+            // on startup and mid-stream; it gives up once the top-up brings nothing
+            // or the post-refill pick still yields nothing, see
+            // [`Worker::wave_refill_ended`]).
+            let local_only = prefs.mixes_downloaded_only;
+            if !local_only && ids.is_empty() && is_wave(&run.state.seed) {
+                if run.refill.is_none()
+                    && let Some(token) = refill
+                {
+                    log::info!("wave: nothing new of its filter yet, it waits for the top-up of {token}");
+                    run.refill = Some(Refill::default());
+                }
+                if run.refill.as_ref().is_some_and(|r| !r.done) {
+                    run.want = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if waiting_refill {
+            self.niche_tick();
+            self.publish_player();
+            return;
+        }
+        let upcoming_empty = self.queue.upcoming().is_empty();
         let Some(run) = self.recs.radio.run.as_mut() else { return };
         let mut went_dry = false;
         if is_wave(&run.state.seed) && run.queue_gen.is_some() {
             let dry = ids.is_empty();
-            went_dry = dry && run.wave_dry.is_none();
+            went_dry = dry && upcoming_empty && (run.wave_dry.is_none() || run.resume);
             run.wave_dry = dry.then(|| snap.as_ref().map(Arc::downgrade)).flatten();
+            run.refill = None;
+            if dry {
+                run.want = false;
+            }
         }
         if went_dry {
             log::info!("wave: its filter has nothing left");
@@ -1314,23 +1350,6 @@ impl Worker {
             self.radio_stops_waiting();
             self.publish_player();
             return;
-        }
-        // A wave with nothing yet waits while its filter is topped up
-        // (once; it ends when the top-up brings nothing, see
-        // [`Worker::wave_refill_ended`]).
-        let local_only = prefs.mixes_downloaded_only;
-        if !local_only && run.queue_gen.is_none() && ids.is_empty() && is_wave(&run.state.seed) {
-            if run.refill.is_none()
-                && let Some(token) = refill
-            {
-                log::info!("wave: nothing new of its filter yet, it waits for the top-up of {token}");
-                run.refill = Some(Refill::default());
-            }
-            if run.refill.as_ref().is_some_and(|r| !r.done) {
-                run.want = true;
-                self.publish_player();
-                return;
-            }
         }
         match run.queue_gen {
             None if ids.is_empty() => {
@@ -1422,13 +1441,25 @@ impl Worker {
     }
 
     pub(crate) fn radio_ran_out(&mut self) {
-        if self.radio_alive()
-            && let Some(run) = self.recs.radio.run.as_mut()
-        {
+        if !self.radio_alive() {
+            return;
+        }
+        let (waiting_refill, should_extend) = {
+            let Some(run) = self.recs.radio.run.as_mut() else { return };
             run.resume = true;
-            if !run.extending {
-                self.radio_extend();
+            if run.refill.as_ref().is_some_and(|f| !f.done) {
+                run.want = true;
+                (true, false)
+            } else {
+                (false, !run.extending)
             }
+        };
+        if waiting_refill {
+            self.status = v::Status::Buffering;
+            self.niche_tick();
+            self.publish_player();
+        } else if should_extend {
+            self.radio_extend();
         }
     }
 

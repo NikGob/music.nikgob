@@ -94,7 +94,7 @@ impl TagEditorUi {
                 inner_margin: Margin::same(margin),
                 outer_margin: Margin::ZERO,
                 corner_radius: egui::CornerRadius::same(radius),
-                shadow: shadow.shadow(),
+                shadow: shadow.shadow_for(theme.dark),
                 fill: bg,
                 stroke: Stroke::NONE,
             };

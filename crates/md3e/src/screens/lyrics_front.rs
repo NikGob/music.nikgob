@@ -71,6 +71,14 @@ impl Ease {
         Ease { late: LATE * s, guess: GUESS * s, window: WINDOW.0 + (WINDOW.1 - WINDOW.0) * s }
     }
 
+    /// `smooth` without lagging behind piece boundaries (`late = 0`,
+    /// `window = 0`): keeps every piece on its vocal beat while still
+    /// allowing symmetric letter-mark smoothing inside each piece.
+    pub(super) fn on_beat(smooth: f32) -> Self {
+        let s = smooth.clamp(0.0, 1.0);
+        Ease { late: 0.0, guess: GUESS * s, window: 0.0 }
+    }
+
     /// The times themselves: no tolerance and no averaging.
     #[cfg(test)]
     pub(super) const EXACT: Ease = Ease { late: 0.0, guess: 0.0, window: 0.0 };
@@ -157,7 +165,7 @@ pub(super) fn runs(pieces: &[Piece], marks: &[(f32, f32)], edge: f32, ease: Ease
             let (width, time) = (f64::from(p.to - p.from), f64::from(p.end - p.start));
             let out_s = if width > 0.0 && time > 0.0 { half * time / width } else { f64::from(OUT.1) };
             let at = f64::from(p.end.max(p.start)) + out_s.clamp(f64::from(OUT.0), f64::from(OUT.1));
-            gates.push(Gate { x: f64::from(p.to) + half, a: at, b: at });
+            gates.push(Gate { x: f64::from(p.to) + half, a: at, b: at + late });
         } else if let Some(g) = gates.last_mut() {
             g.b = g.a;
         }
@@ -169,17 +177,28 @@ pub(super) fn runs(pieces: &[Piece], marks: &[(f32, f32)], edge: f32, ease: Ease
 }
 
 impl Run {
-    /// The run through `gates` (the first and the last are points),
-    /// averaged over `window` seconds.
+    /// The run through `gates` (the first is a point; the last is a point or
+    /// exit interval), averaged over `window` seconds.
     fn through(gates: &mut [Gate], window: f64) -> Self {
         // Times and places both rise: a gate before the one ahead of it (a
         // timing slip) waits for it.
+        if let Some(first) = gates.first_mut() {
+            first.b = first.b.max(first.a);
+        }
         for k in 1..gates.len() {
             let before = gates[k - 1];
             let g = &mut gates[k];
             g.x = g.x.max(before.x);
             g.a = g.a.max(before.a);
             g.b = g.b.max(g.a);
+        }
+        // Upper bounds also never exceed a later gate's upper bound (for
+        // example when `half == 0` pins the final gate to `end` while earlier
+        // gates carry `late`), so `taut` never bends past a later gate and
+        // snaps trailing letters.
+        for k in (0..gates.len().saturating_sub(1)).rev() {
+            let after = gates[k + 1];
+            gates[k].b = gates[k].b.min(after.b);
         }
         let t0 = gates.first().map_or(0.0, |g| g.a);
         let way = taut(gates);
@@ -315,10 +334,10 @@ impl Run {
 }
 
 /// The straightest way through `gates` in order, from the first (a point)
-/// to the last (a point), as its bends (seconds, px). From each bend it
-/// goes straight for as long as one line passes every gate ahead within its
-/// span; where the next gate needs it later (or sooner) than the line
-/// allows, it bends at the gate that held the line back, at that gate's
+/// to the last (a point or exit interval), as its bends (seconds, px). From
+/// each bend it goes straight for as long as one line passes every gate ahead
+/// within its span; where the next gate needs it later (or sooner) than the
+/// line allows, it bends at the gate that held the line back, at that gate's
 /// latest (or earliest) moment.
 fn taut(gates: &[Gate]) -> Vec<(f64, f64)> {
     let n = gates.len();
@@ -351,7 +370,14 @@ fn taut(gates: &[Gate]) -> Vec<(f64, f64)> {
                 (latest, latest_at) = (hi, k);
             }
         }
-        let (k, t) = bend.unwrap_or((n - 1, gates[n - 1].a));
+        let (k, t) = bend.unwrap_or_else(|| {
+            let dx_end = place(n - 1) - x0;
+            let last = gates[n - 1];
+            let t_lo = (at + soonest * dx_end).clamp(last.a, last.b);
+            let t_hi = (at + latest * dx_end).clamp(t_lo, last.b);
+            let want = (at + (last.a - gates[from].a).max(0.0)).clamp(t_lo, t_hi);
+            (n - 1, want)
+        });
         out.push((t, gates[k].x));
         (at, from) = (t, k);
     }
@@ -596,5 +622,69 @@ mod tests {
         // Two gates at one place (a pause inside a word): it stays there.
         let pause = taut(&[g(0.0, 0.0, 0.0), g(10.0, 1.0, 1.0), g(10.0, 2.0, 2.0), g(20.0, 3.0, 3.0)]);
         assert_eq!(pause, [(0.0, 0.0), (1.0, 10.0), (2.0, 10.0), (3.0, 20.0)]);
+    }
+
+    /// On-beat ease keeps piece starts and ends exact with zero lag while
+    /// still smoothing internal letter marks symmetrically, including on the
+    /// final letter.
+    #[test]
+    fn on_beat_ease_keeps_piece_boundaries_exact_and_last_letter_smooth() {
+        let marks = [(10.0, 1.08), (20.0, 1.16), (40.0, 1.45), (50.0, 1.70), (70.0, 2.08), (80.0, 2.16)];
+        let pieces = [
+            Piece { start: 1.0, end: 1.24, from: 0.0, to: 30.0, marks: 0..2 },
+            Piece { start: 1.24, end: 1.96, from: 30.0, to: 60.0, marks: 2..4 },
+            Piece { start: 1.96, end: 2.24, from: 60.0, to: 90.0, marks: 4..6 },
+        ];
+        for smooth in [0.0, 0.45, 1.0] {
+            let ease = Ease::on_beat(smooth);
+            assert_eq!((ease.late, ease.window), (0.0, 0.0));
+            let run = runs(&pieces, &marks, 0.0, ease).0.remove(0);
+            for p in &pieces {
+                assert!((run.left(p.from) - p.start).abs() < 1e-4, "smooth {smooth}: start lag");
+                assert!((run.reached(p.to) - p.end).abs() < 1e-4, "smooth {smooth}: end lag");
+            }
+            // Last piece (1.96..2.24, 30 px): its three letters are spaced evenly
+            // without any trailing compression or snap.
+            let t0 = run.left(60.0);
+            let t1 = run.left(70.0);
+            let t2 = run.left(80.0);
+            assert!((t0 - 1.96).abs() < 1e-4, "smooth {smooth}: {t0}");
+            assert!(t1 > t0 + 0.05 && t2 > t1 + 0.05 && 2.24 - t2 > 0.05, "smooth {smooth}: {t0}, {t1}, {t2}");
+        }
+    }
+
+    /// When `edge == 0` pins the final gate to `end` on a short trailing piece
+    /// (`dur < late`), earlier gates' upper bounds clamp monotonically to `end`
+    /// so trailing letters never reverse or snap past the piece's end.
+    #[test]
+    fn short_final_piece_with_zero_edge_never_snaps_trailing_gates() {
+        let marks = [(55.0, 1.53)];
+        let pieces = [
+            Piece { start: 1.0, end: 1.5, from: 0.0, to: 50.0, marks: 0..0 },
+            Piece { start: 1.5, end: 1.56, from: 50.0, to: 60.0, marks: 0..1 },
+        ];
+        let run = runs(&pieces, &marks, 0.0, Ease::of(1.0)).0.remove(0);
+        assert!(run.reached(60.0) <= 1.56 + 1e-4, "must finish on time: {}", run.reached(60.0));
+        assert!(run.left(50.0) <= run.left(55.0) + 1e-4 && run.left(55.0) <= run.reached(60.0) + 1e-4);
+    }
+
+    /// When `edge > 0` and the final feather exit `out_s` is shorter than `late`,
+    /// the exit gate keeps its `[at, at + late]` allowance instead of pinching the
+    /// final piece's upper bound down and snapping the trailing half-feather.
+    #[test]
+    fn final_exit_feather_keeps_positive_slope_when_out_shorter_than_late() {
+        // Fast final piece after a slow one: pushes the front late into the
+        // last piece while `out_s` (~0.04 s) is much smaller than `late` (0.14 s).
+        let pieces = [
+            piece(1.0, 2.0, 0.0, 20.0),
+            piece(2.0, 2.12, 20.0, 90.0),
+        ];
+        let ease = Ease::of(1.0);
+        let run = one(&pieces, 14.0, ease);
+        let t_to = run.reached(90.0);
+        let t_exit = run.reached(97.0);
+        assert!(t_to >= 2.12 - 1e-4 && t_to <= 2.12 + ease.late + 1e-4, "t_to={t_to}");
+        assert!(t_exit > t_to + 0.005, "exit feather must not collapse to zero time: {t_to} -> {t_exit}");
+        assert!(run.times().1 <= 2.12 + f64::from(OUT.1 + ease.late + ease.window) + 1e-3);
     }
 }

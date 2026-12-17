@@ -7,12 +7,14 @@
 //! Running from a Cargo `target\` build folder is detected and safely opens the
 //! GitHub release page instead so development builds are never clobbered.
 
+#[cfg(target_os = "windows")]
 use std::path::Path;
 
 use nikgob_view::InstallUpdateRequest;
 
 /// Outcome returned to the desktop shell loop (`main.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub enum ApplyOutcome {
     /// Detached swapper spawned; the app should quit cleanly now so the binary unlocks.
     QuitToApply,

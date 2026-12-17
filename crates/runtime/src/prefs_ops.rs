@@ -180,7 +180,11 @@ impl Worker {
         self.discord_sync_prefs();
         self.align_settings();
         self.sound_neural_prefs();
-        self.resume_online_torrents();
+        if self.effective_offline() {
+            self.quiet_torrents_if_not_downloading();
+        } else {
+            self.resume_online_torrents();
+        }
         self.update_import_network();
         let previews = {
             let s = self.state.read();
@@ -269,6 +273,8 @@ impl Worker {
         }
         if old.low_bandwidth && !p.low_bandwidth {
             self.resume_online_torrents();
+        } else if !old.low_bandwidth && p.low_bandwidth {
+            self.quiet_torrents_if_not_downloading();
         }
         if old.gapless != p.gapless || old.low_bandwidth != p.low_bandwidth {
             self.preload_next();

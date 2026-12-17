@@ -432,6 +432,9 @@ impl Worker {
     /// Asks the builder for the whole page (`full`) or for the
     /// recommendations' parts on the page as it is.
     pub(crate) fn ask_home(&mut self, full: bool) {
+        if self.autostart_deferred {
+            return;
+        }
         let mut visit = self.visit();
         visit.again_more = self.home_build.more.again;
         let job = Job {

@@ -49,7 +49,7 @@ const fn default_true() -> bool {
 }
 
 const fn default_scroll_smoothness() -> f32 {
-    0.5
+    0.2
 }
 
 const fn default_scroll_speed() -> f32 {
@@ -82,7 +82,7 @@ pub struct Prefs {
     /// Smooth mouse-wheel gliding on desktop (independent of `reduced_motion`).
     #[serde(default = "default_true")]
     pub smooth_scroll: bool,
-    /// Glide softness for desktop wheel scrolling (`0.0` crisp .. `1.0` velvety).
+    /// Glide softness for desktop wheel scrolling (`0.0` crisp .. `1.0` velvety, default `0.2`).
     #[serde(default = "default_scroll_smoothness")]
     pub scroll_smoothness: f32,
     /// Mouse-wheel scroll step multiplier (`0.5`..=`2.0`, default `1.0`).

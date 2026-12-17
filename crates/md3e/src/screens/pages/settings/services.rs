@@ -105,29 +105,36 @@ fn spotify(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
     group(ui, "Spotify");
     switch(ui, Id::SpotifyEnabled, &mut p.spotify_enabled);
     let steps_shown = rows::shown(ui.ctx(), Id::SpotifyPersonal);
+    let inline_steps_key = egui::Id::new("set-sp-simple-steps");
+    let mut inline_steps = !steps_shown && ui.ctx().data(|d| d.get_temp::<bool>(inline_steps_key)).unwrap_or(false);
     dimmed(ui, !p.spotify_enabled, |ui| {
         let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
         let signed = logged_in(acc);
         row_note(ui, Id::Spotify, account_note(acc), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if busy {
-                    ui.add(LoadingIndicator::new().size(32.0));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if busy {
+                ui.add(LoadingIndicator::new().size(32.0));
+            }
+            if signed {
+                if ui.add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("sp-logout")).clicked() {
+                    out.push(Command::StreamLogout(Service::Spotify));
                 }
-                if signed {
-                    if ui.add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("sp-logout")).clicked() {
-                        out.push(Command::StreamLogout(Service::Spotify));
-                    }
-                } else if !busy
-                    && !steps_shown
-                    && ui
-                        .add(Button::new(st.connect).icon(Icon::Login).style(Style::Filled).enabled(registered).id_salt("sp-connect"))
-                        .clicked()
-                {
-                    // The steps are a row of «Подробно»: this visit opens it.
-                    pages.open_setting(Id::SpotifyPersonal);
-                }
-            });
+            } else if !busy
+                && !steps_shown
+                && ui
+                    .add(
+                        Button::new(st.connect)
+                            .icon(Icon::Login)
+                            .style(Style::Filled)
+                            .selected(inline_steps)
+                            .enabled(registered)
+                            .id_salt("sp-connect"),
+                    )
+                    .clicked()
+            {
+                inline_steps = !inline_steps;
+                ui.ctx().data_mut(|d| d.insert_temp(inline_steps_key, inline_steps));
+            }
         });
         if let Some(a) = acc {
             login_prompt(ui, a, out);
@@ -136,8 +143,20 @@ fn spotify(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
             refused_line(ui, a, !busy, out);
         }
         if !signed {
-            setup_steps(ui, p, pages, registered && !busy, out);
+            if steps_shown {
+                setup_steps(ui, p, pages, registered && !busy, out);
+            } else if inline_steps {
+                ui.add_space(4.0);
+                Card::outlined().id_salt("sp-simple-setup-card").show(ui, |ui| {
+                    ui.set_width(ui.available_width().min(620.0));
+                    spotify_steps(ui, p, pages, registered && !busy, out);
+                });
+                ui.add_space(8.0);
+            }
             return;
+        }
+        if inline_steps {
+            ui.ctx().data_mut(|d| d.remove::<bool>(inline_steps_key));
         }
         // Signed in means Premium: the sound is one more consent away, or on.
         pages.sp_client_id.clear();
@@ -456,7 +475,8 @@ pub(crate) fn numbered(ui: &mut Ui, n: u32, line: f32, add: impl FnOnce(&mut Ui)
 pub(crate) fn paused_line(ui: &mut Ui, a: &AccountView) {
     let s = Theme::get(ui.ctx()).scheme;
     if let Some(hm) = &a.paused_until_hm {
-        ui.horizontal(|ui| {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
             Icon::HourglassEmpty.widget(false, s.on_surface_variant, 18.0).ui(ui);
             ui.add(
                 egui::Label::new(
@@ -476,7 +496,8 @@ pub(crate) fn paused_line(ui: &mut Ui, a: &AccountView) {
 fn refused_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command>) {
     let s = Theme::get(ui.ctx()).scheme;
     let Some(hm) = &a.audio_refused_until_hm else { return };
-    ui.horizontal(|ui| {
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(w, Size::S.height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         Icon::Error.widget(false, s.error, 18.0).ui(ui);
         let text = i18n::settings_tabs::fmt_no_audio_until_in(i18n::locale(), &a.service.display_name(), hm);
         ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(text, s.error)).wrap());
@@ -496,7 +517,8 @@ fn refused_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command>)
 fn reconnect_line(ui: &mut Ui, a: &AccountView, can: bool, out: &mut Vec<Command>) {
     let s = Theme::get(ui.ctx()).scheme;
     let Some(note) = &a.suggestions_note else { return };
-    ui.horizontal(|ui| {
+    let w = ui.available_width();
+    ui.allocate_ui_with_layout(vec2(w, Size::S.height()), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         Icon::Info.widget(false, s.on_surface_variant, 18.0).ui(ui);
         ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(note, s.on_surface_variant)).wrap());
         if ui
@@ -703,42 +725,40 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
     }
     if p.scrobble_lastfm || p.lastfm_session_configured || p.lastfm_auth_pending {
         row_note(ui, Id::LastfmAuth, lfm_note, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if p.lastfm_session_configured {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if p.lastfm_session_configured {
+                if ui
+                    .add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("lfm-logout"))
+                    .clicked()
+                {
+                    out.push(Command::LastfmLogout);
+                }
+                if has_lfm_creds
+                    && ui
+                        .add(Button::new(st.remove_keys).style(Style::Text).size(Size::S).id_salt("lfm-clear-creds"))
+                        .clicked()
+                {
+                    clear_lfm_creds(p, pages, out);
+                }
+            } else {
+                let can_auth = p.lastfm_configured && p.lastfm_secret_configured;
+                if p.lastfm_auth_pending {
                     if ui
-                        .add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("lfm-logout"))
+                        .add(Button::new(st.lfm_confirm_signin).icon(Icon::Check).style(Style::Filled).id_salt("lfm-auth-finish"))
                         .clicked()
                     {
-                        out.push(Command::LastfmLogout);
-                    }
-                    if has_lfm_creds
-                        && ui
-                            .add(Button::new(st.remove_keys).style(Style::Text).size(Size::S).id_salt("lfm-clear-creds"))
-                            .clicked()
-                    {
-                        clear_lfm_creds(p, pages, out);
-                    }
-                } else {
-                    let can_auth = p.lastfm_configured && p.lastfm_secret_configured;
-                    if p.lastfm_auth_pending {
-                        if ui
-                            .add(Button::new(st.lfm_confirm_signin).icon(Icon::Check).style(Style::Filled).id_salt("lfm-auth-finish"))
-                            .clicked()
-                        {
-                            out.push(Command::LastfmAuthFinish);
-                        }
-                    }
-                    let start_lbl = if p.lastfm_auth_pending { st.lfm_open_again } else { st.lfm_signin };
-                    let btn_style = if p.lastfm_auth_pending { Style::Text } else { Style::Filled };
-                    if ui
-                        .add(Button::new(start_lbl).icon(Icon::Login).style(btn_style).enabled(can_auth).id_salt("lfm-auth-start"))
-                        .clicked()
-                    {
-                        out.push(Command::LastfmAuthStart);
+                        out.push(Command::LastfmAuthFinish);
                     }
                 }
-            });
+                let start_lbl = if p.lastfm_auth_pending { st.lfm_open_again } else { st.lfm_signin };
+                let btn_style = if p.lastfm_auth_pending { Style::Text } else { Style::Filled };
+                if ui
+                    .add(Button::new(start_lbl).icon(Icon::Login).style(btn_style).enabled(can_auth).id_salt("lfm-auth-start"))
+                    .clicked()
+                {
+                    out.push(Command::LastfmAuthStart);
+                }
+            }
         });
 
         if !p.lastfm_session_configured {
@@ -807,42 +827,40 @@ fn youtube(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState,
     dimmed(ui, !p.youtube_enabled, |ui| {
         let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
         row_note(ui, Id::YouTube, account_note(acc), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if busy {
-                    ui.add(LoadingIndicator::new().size(32.0));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if busy {
+                ui.add(LoadingIndicator::new().size(32.0));
+            }
+            if logged_in(acc) {
+                if ui.add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("yt-logout")).clicked() {
+                    out.push(Command::StreamLogout(Service::Youtube));
                 }
-                if logged_in(acc) {
-                    if ui.add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("yt-logout")).clicked() {
-                        out.push(Command::StreamLogout(Service::Youtube));
-                    }
-                } else if !busy {
-                    // The Google window first (lined up with the other
-                    // controls), the cookies form as the smaller fallback
-                    // («Подробно»).
-                    if ui
-                        .add(Button::new(st.login_google).icon(Icon::Login).style(Style::Filled).enabled(registered).id_salt("yt-login"))
+            } else if !busy {
+                // The Google window first (lined up with the other
+                // controls), the cookies form as the smaller fallback
+                // («Подробно»).
+                if ui
+                    .add(Button::new(st.login_google).icon(Icon::Login).style(Style::Filled).enabled(registered).id_salt("yt-login"))
+                    .clicked()
+                {
+                    pages.yt_form = false;
+                    out.push(Command::StreamLogin { service: Service::Youtube, input: LoginInput::Browser });
+                }
+                if fallback
+                    && ui
+                        .add(
+                            Button::new(st.paste_cookies)
+                                .style(Style::Text)
+                                .size(Size::S)
+                                .selected(pages.yt_form)
+                                .enabled(registered)
+                                .id_salt("yt-cookies-open"),
+                        )
                         .clicked()
-                    {
-                        pages.yt_form = false;
-                        out.push(Command::StreamLogin { service: Service::Youtube, input: LoginInput::Browser });
-                    }
-                    if fallback
-                        && ui
-                            .add(
-                                Button::new(st.paste_cookies)
-                                    .style(Style::Text)
-                                    .size(Size::S)
-                                    .selected(pages.yt_form)
-                                    .enabled(registered)
-                                    .id_salt("yt-cookies-open"),
-                            )
-                            .clicked()
-                    {
-                        pages.yt_form = !pages.yt_form;
-                    }
+                {
+                    pages.yt_form = !pages.yt_form;
                 }
-            });
+            }
         });
         if let Some(a) = acc {
             login_prompt(ui, a, out);
@@ -873,45 +891,43 @@ fn soundcloud(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageSta
     dimmed(ui, !p.soundcloud_enabled, |ui| {
         let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
         row_note(ui, Id::SoundCloud, account_note(acc), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if busy {
-                    ui.add(LoadingIndicator::new().size(32.0));
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if busy {
+                ui.add(LoadingIndicator::new().size(32.0));
+            }
+            if logged_in(acc) {
+                if ui.add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("sc-logout")).clicked() {
+                    out.push(Command::StreamLogout(Service::Soundcloud));
                 }
-                if logged_in(acc) {
-                    if ui.add(Button::new(st.logout).icon(Icon::Logout).style(Style::Outlined).id_salt("sc-logout")).clicked() {
-                        out.push(Command::StreamLogout(Service::Soundcloud));
-                    }
-                } else if !busy {
-                    if ui
+            } else if !busy {
+                if ui
+                    .add(
+                        Button::new(st.login)
+                            .icon(Icon::Login)
+                            .style(Style::Filled)
+                            .enabled(registered && p.soundcloud_enabled)
+                            .id_salt("sc-login"),
+                    )
+                    .clicked()
+                {
+                    pages.sc_form = false;
+                    out.push(Command::StreamLogin { service: Service::Soundcloud, input: LoginInput::Browser });
+                }
+                if fallback
+                    && ui
                         .add(
-                            Button::new(st.login)
-                                .icon(Icon::Login)
-                                .style(Style::Filled)
+                            Button::new(st.paste_token)
+                                .style(Style::Text)
+                                .size(Size::S)
+                                .selected(pages.sc_form)
                                 .enabled(registered && p.soundcloud_enabled)
-                                .id_salt("sc-login"),
+                                .id_salt("sc-token-open"),
                         )
                         .clicked()
-                    {
-                        pages.sc_form = false;
-                        out.push(Command::StreamLogin { service: Service::Soundcloud, input: LoginInput::Browser });
-                    }
-                    if fallback
-                        && ui
-                            .add(
-                                Button::new(st.paste_token)
-                                    .style(Style::Text)
-                                    .size(Size::S)
-                                    .selected(pages.sc_form)
-                                    .enabled(registered && p.soundcloud_enabled)
-                                    .id_salt("sc-token-open"),
-                            )
-                            .clicked()
-                    {
-                        pages.sc_form = !pages.sc_form;
-                    }
+                {
+                    pages.sc_form = !pages.sc_form;
                 }
-            });
+            }
         });
         if let Some(a) = acc {
             login_prompt(ui, a, out);
@@ -937,13 +953,21 @@ fn soundcloud(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageSta
 /// SoundCloud's token login: the field (its ⓘ beside it with `help`) and
 /// «Войти» — Настройки' and the first run's.
 pub(crate) fn token_fields(ui: &mut Ui, pages: &mut PageState, can: bool, help: bool, out: &mut Vec<Command>) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        TextField::new(&mut pages.sc_token, "oauth_token").password(true).width(ui.available_width().min(420.0)).id_salt("sc-token").show(ui);
-        if help {
-            settings_help::help_button(ui, Id::SoundCloudToken);
-        }
-    });
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), crate::components::textfield::HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            TextField::new(&mut pages.sc_token, "oauth_token")
+                .password(true)
+                .width(ui.available_width().min(420.0))
+                .id_salt("sc-token")
+                .show(ui);
+            if help {
+                settings_help::help_button(ui, Id::SoundCloudToken);
+            }
+        },
+    );
     ui.add_space(8.0);
     let text = pages.sc_token.trim().to_owned();
     if ui.add(Button::new(i18n::settings_tabs().login).style(Style::Filled).enabled(can && !text.is_empty()).id_salt("sc-token-login")).clicked() {
@@ -1031,22 +1055,20 @@ fn imports(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     let exp = i18n::export_import();
     group(ui, t.g_import_history);
     row(ui, Id::ImportFiles, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            if ui.add(Button::new(t.folder_btn).icon(Icon::Folder).style(Style::Tonal).id_salt("import-dir")).clicked() {
-                super::super::dialogs::folder(|d| d.set_title(t.import_dir_title), Command::PreviewExportFiles, out);
-            }
-            if ui.add(Button::new(exp.pick_file_btn).icon(Icon::UploadFile).style(Style::Outlined).id_salt("import-zip")).clicked() {
-                super::super::dialogs::file(
-                    |d| {
-                        d.set_title(exp.pick_file_title)
-                            .add_filter(exp.pick_file_filter, &["zip", "json", "csv", "html", "htm", "m3u", "m3u8"])
-                    },
-                    Command::PreviewExportFiles,
-                    out,
-                );
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if ui.add(Button::new(t.folder_btn).icon(Icon::Folder).style(Style::Tonal).id_salt("import-dir")).clicked() {
+            super::super::dialogs::folder(|d| d.set_title(t.import_dir_title), Command::PreviewExportFiles, out);
+        }
+        if ui.add(Button::new(exp.pick_file_btn).icon(Icon::UploadFile).style(Style::Outlined).id_salt("import-zip")).clicked() {
+            super::super::dialogs::file(
+                |d| {
+                    d.set_title(exp.pick_file_title)
+                        .add_filter(exp.pick_file_filter, &["zip", "json", "csv", "html", "htm", "m3u", "m3u8"])
+                },
+                Command::PreviewExportFiles,
+                out,
+            );
+        }
     });
     switch(ui, Id::ImportSavedSongs, &mut p.import_saved_songs);
 }

@@ -78,12 +78,15 @@ struct MaybeUsefulNode {
 }
 
 fn make_rate_limiter() -> RateLimiter {
-    // TODO: move to configuration, i'm lazy.
+    // Keep DHT UDP traffic gentle on weak home routers and VPNs (upstream
+    // defaulted to 250 qps, which floods NAT tables during bootstrap/lookup).
     let dht_queries_per_second = std::env::var("DHT_QUERIES_PER_SECOND")
-        .map(|v| v.parse().expect("couldn't parse DHT_QUERIES_PER_SECOND"))
-        .unwrap_or(250usize);
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(20usize);
 
-    let per_100_ms = dht_queries_per_second / 10;
+    let per_100_ms = (dht_queries_per_second / 10).max(1);
 
     RateLimiter::builder()
         .initial(per_100_ms)
@@ -209,9 +212,9 @@ impl RequestPeersStream {
         let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
             let (node_tx, node_rx) = unbounded_channel();
             let rp = Arc::new(RecursiveRequest {
-                max_depth: 4,
+                max_depth: 3,
                 info_hash,
-                useful_nodes_limit: 256,
+                useful_nodes_limit: 64,
                 request: Request::GetPeers(info_hash),
                 dht,
                 useful_nodes: RwLock::new(Vec::new()),
@@ -1098,7 +1101,7 @@ impl DhtWorker {
             &self.dht.routing_table_v6
         };
         let mut futs = FuturesUnordered::new();
-        let mut interval = tokio::time::interval(INACTIVITY_TIMEOUT / 4);
+        let mut interval = tokio::time::interval(INACTIVITY_TIMEOUT);
         let (tx, mut rx) = unbounded_channel();
         let looper = async {
             let mut iteration = 0;
@@ -1113,6 +1116,9 @@ impl DhtWorker {
                     ) {
                         found += 1;
                         tx.send((node.id(), node.addr())).unwrap();
+                        if found >= 16 {
+                            break;
+                        }
                     }
                 }
                 trace!("iteration {}, pinging {} nodes", iteration, found);

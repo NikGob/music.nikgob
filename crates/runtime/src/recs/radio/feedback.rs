@@ -221,29 +221,37 @@ impl Worker {
     /// The user's «Дальше» found nothing queued: true when the radio is
     /// picking what plays next (playback waits for it, buffering).
     pub(crate) fn radio_holds(&mut self) -> bool {
-        if self.effective_offline() {
+        if self.effective_offline() || !self.radio_alive() {
             return false;
         }
-        self.radio_alive() && self.recs.radio.run.as_ref().is_some_and(|r| r.resume && (r.extending || r.want))
+        let Some(r) = self.recs.radio.run.as_mut() else { return false };
+        if r.refill.as_ref().is_some_and(|f| !f.done) {
+            r.resume = true;
+            return true;
+        }
+        r.resume && (r.extending || r.want)
     }
 
     /// The top-up of the wave's filter `token` ended with `found` songs
     /// (found now, or kept from a top-up of it lately): a wave waiting for
-    /// its filters' top-ups (nothing to play yet; each pick of a wave of
-    /// every scene asks for the cluster it is in) picks again from its pool
-    /// with them (the pool is built again:
-    /// [`super::niche::NicheState::topped_gen`] moved), or ends when there
-    /// are none and none of its filters is still to be topped up.
+    /// its filters' top-ups (either before its first track or mid-stream; each
+    /// pick of a wave of every scene asks for the cluster it is in) picks again
+    /// from its pool with them (the pool is built again:
+    /// [`super::niche::NicheState::topped_gen`] moved), or reports exhaustion
+    /// when there are none and none of its filters is still to be topped up.
     pub(crate) fn wave_refill_ended(&mut self, run_id: u64, token: &str, found: usize) {
         let Some(run) = self.recs.radio.run.as_mut().filter(|r| r.id == run_id) else { return };
         let Some(refill) = run.refill.as_mut().filter(|r| !r.done) else { return };
         if !refill.empty.iter().any(|t| t == token) {
             refill.empty.push(token.to_owned());
         }
+        let started = run.queue_gen.is_some();
         if found > 0 {
             refill.done = true;
+            run.wave_dry = None;
+            let want = run.want;
             log::info!("wave: the top-up of {token} brought {found} songs");
-            if run.want {
+            if want {
                 self.radio_extend();
             }
             return;
@@ -253,6 +261,21 @@ impl Worker {
             return;
         }
         log::info!("wave: its top-ups brought nothing");
+        if started {
+            let snap = self.snapshot();
+            let upcoming_empty = self.queue.upcoming().is_empty();
+            if let Some(run) = self.recs.radio.run.as_mut().filter(|r| r.id == run_id) {
+                run.want = false;
+                run.refill = None;
+                run.wave_dry = snap.as_ref().map(Arc::downgrade);
+            }
+            if upcoming_empty {
+                self.toast_nothing_to_play();
+            }
+            self.radio_stops_waiting();
+            self.publish_player();
+            return;
+        }
         self.recs.radio.run = None;
         self.session_saved.mark_dirty();
         self.recs.radio.wave_pool = None;

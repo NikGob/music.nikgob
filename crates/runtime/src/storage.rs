@@ -75,6 +75,9 @@ impl Worker {
 
     /// Once a second: starts a count when one is due.
     pub(crate) fn storage_poll(&mut self) {
+        if self.autostart_deferred {
+            return;
+        }
         let now = Instant::now();
         if !self.storage.due(now) {
             return;

@@ -16,10 +16,14 @@
 //! stderr, which the app copies into its own log, and exits when its stdin
 //! closes (the app closed it, or the app is gone).
 
-use std::io::{BufRead as _, Write as _};
+#[cfg(windows)]
+use std::io::BufRead as _;
+use std::io::Write as _;
 use std::path::PathBuf;
 
-use nikgob_sc_widget::protocol::{Command, Event, FLAG};
+#[cfg(windows)]
+use nikgob_sc_widget::protocol::Command;
+use nikgob_sc_widget::protocol::{Event, FLAG};
 
 /// The host run, if this is one: its exit code.
 pub fn child_main() -> Option<i32> {
@@ -51,6 +55,7 @@ fn say(line: &str) {
 }
 
 /// Reads the app's commands; `on_line` gets each, `on_end` once stdin closes.
+#[cfg(windows)]
 fn read_stdin(on_line: impl Fn(Command) + Send + 'static, on_end: impl FnOnce() + Send + 'static) {
     let _ = std::thread::Builder::new().name("stdin".into()).spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {

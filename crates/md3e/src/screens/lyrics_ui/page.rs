@@ -8,7 +8,7 @@
 //! the text ([`super::editor::page`]) until it is saved or given up.
 
 use egui::{Align, Layout, Ui, vec2};
-use nikgob_view::{Command, LyricsAvail, Route, ViewState};
+use nikgob_view::{Command, Route, ViewState};
 
 use crate::components::{Button, ConnectedGroup, ListItem, Size, Style, segmented_list};
 use crate::{Icon, Theme, TypeRole};
@@ -85,13 +85,18 @@ fn sources_side(ui: &mut Ui, w: f32, state: &ViewState, out: &mut Vec<Command>) 
             let state = super::source_state(l, o.source);
             let item = ListItem::new(super::source_name(l, o.source))
                 .selected(l.picked && l.source == Some(o.source))
-                .enabled(matches!(o.state, LyricsAvail::Ready(_)))
+                .enabled(super::source_action(o.state).is_some())
                 .id_salt(("lyrics-page-src", o.source.key()));
             if state.is_empty() { item } else { item.supporting(super::capital(&state)) }
         })
         .into_iter()
         .enumerate()
         .for_each(|(i, r)| {
+            if i > 0
+                && let Some(tip) = super::source_tooltip(l.sources[i - 1].state)
+            {
+                crate::components::tooltip::tooltip(r.response.clone(), tip, None);
+            }
             if r.response.clicked() {
                 picked = Some(i);
             }
@@ -99,9 +104,13 @@ fn sources_side(ui: &mut Ui, w: f32, state: &ViewState, out: &mut Vec<Command>) 
         match picked {
             Some(0) if l.picked => out.push(Command::PickLyricsSource(track, None)),
             Some(i) if i > 0 => {
-                let src = l.sources[i - 1].source;
-                if !(l.picked && l.source == Some(src)) {
-                    out.push(Command::PickLyricsSource(track, Some(src)));
+                let o = &l.sources[i - 1];
+                match super::source_action(o.state) {
+                    Some(super::SourceAction::Pick) if !(l.picked && l.source == Some(o.source)) => {
+                        out.push(Command::PickLyricsSource(track, Some(o.source)));
+                    }
+                    Some(super::SourceAction::OpenSettings) => super::open_sources_settings(ui.ctx()),
+                    _ => {}
                 }
             }
             _ => {}

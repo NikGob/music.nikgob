@@ -52,6 +52,22 @@ pub enum Lane {
     Interactive,
 }
 
+/// Percent-encodes a single URL path segment (RFC 3986 unreserved characters
+/// pass through unchanged, so base-62 Spotify IDs are untouched while legacy
+/// usernames with spaces, `#`, `?`, `/`, or `%` are safely encoded).
+fn encode_path_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// The path without ids (a user's, of any length, too) and the query, for
 /// the log ("/albums/{id}/tracks").
 fn endpoint_name(path: &str) -> String {
@@ -312,9 +328,6 @@ impl ApiClient {
     /// when `rejected` (the token a 401 refused) is still the current one.
     async fn access_token(&self, rejected: Option<&str>) -> Result<String> {
         let _serial = self.refreshing.lock().await;
-        if let Some(left) = self.cooldown_left() {
-            return Err(ApiError::RateLimited { retry_after: Some(left) });
-        }
         let (generation, current) = {
             let grant = lock(&self.grant);
             let generation = self.generation.load(Ordering::SeqCst);
@@ -324,6 +337,9 @@ impl ApiClient {
         let force = rejected.is_some_and(|t| t == current.access_token);
         if !force && !current.needs_refresh() {
             return Ok(current.access_token);
+        }
+        if let Some(left) = self.cooldown_left() {
+            return Err(ApiError::RateLimited { retry_after: Some(left) });
         }
         match auth::refresh(
             &self.http,
@@ -425,6 +441,9 @@ impl ApiClient {
         };
         let started = Instant::now();
         let mut attempt = 0u32;
+        let mut refreshed = false;
+        let mut retried_server = false;
+        let mut rate_limit_hits = 0u32;
         loop {
             attempt += 1;
             let queued = Instant::now();
@@ -492,7 +511,8 @@ impl ApiClient {
                 }
             };
             let status = response.status();
-            if status == StatusCode::UNAUTHORIZED && attempt == 1 {
+            if status == StatusCode::UNAUTHORIZED && !refreshed {
+                refreshed = true;
                 log::debug!(
                     "spotify: {method} {endpoint} -> 401 in {} ms, refreshing the token",
                     sent.elapsed().as_millis()
@@ -502,6 +522,7 @@ impl ApiClient {
                 continue;
             }
             if status == StatusCode::TOO_MANY_REQUESTS {
+                rate_limit_hits += 1;
                 let wait = response
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
@@ -521,14 +542,15 @@ impl ApiClient {
                     wait.as_secs()
                 );
                 self.extend_cooldown(wait);
-                if wait > max_wait || attempt > retries {
+                if wait > max_wait || rate_limit_hits > retries {
                     return Err(ApiError::RateLimited {
                         retry_after: Some(wait),
                     });
                 }
                 continue;
             }
-            if status.is_server_error() && method == Method::GET && attempt == 1 {
+            if status.is_server_error() && method == Method::GET && !retried_server {
+                retried_server = true;
                 log::info!(
                     "spotify: {method} {endpoint} -> {} in {} ms, retrying",
                     status.as_u16(),
@@ -626,7 +648,7 @@ impl ApiClient {
     }
 
     pub async fn track(&self, id: &str) -> Result<Track> {
-        self.get(&format!("/tracks/{id}"), &[]).await
+        self.get(&format!("/tracks/{}", encode_path_segment(id)), &[]).await
     }
 
     /// Up to 50 tracks in one request. Development Mode removed the batch
@@ -650,19 +672,19 @@ impl ApiClient {
     }
 
     pub async fn album(&self, id: &str) -> Result<Album> {
-        self.get(&format!("/albums/{id}"), &[]).await
+        self.get(&format!("/albums/{}", encode_path_segment(id)), &[]).await
     }
 
     pub async fn album_tracks(&self, id: &str, offset: u32) -> Result<Page<Track>> {
         self.get(
-            &format!("/albums/{id}/tracks"),
+            &format!("/albums/{}/tracks", encode_path_segment(id)),
             &[("limit", PAGE.to_string()), ("offset", offset.to_string())],
         )
         .await
     }
 
     pub async fn artist(&self, id: &str) -> Result<Artist> {
-        self.get(&format!("/artists/{id}"), &[]).await
+        self.get(&format!("/artists/{}", encode_path_segment(id)), &[]).await
     }
 
     /// Development Mode apps get at most 10 albums per page.
@@ -672,7 +694,7 @@ impl ApiClient {
 
     pub async fn artist_albums(&self, id: &str, offset: u32) -> Result<Page<Album>> {
         self.get(
-            &format!("/artists/{id}/albums"),
+            &format!("/artists/{}/albums", encode_path_segment(id)),
             &[
                 ("include_groups", "album,single,compilation".to_string()),
                 ("limit", self.artist_albums_limit().to_string()),
@@ -685,19 +707,23 @@ impl ApiClient {
     // ---- playlists -------------------------------------------------------
 
     pub async fn playlist(&self, id: &str) -> Result<Playlist> {
-        self.get(&format!("/playlists/{id}"), &[]).await
+        self.get(&format!("/playlists/{}", encode_path_segment(id)), &[]).await
     }
 
     /// Only the snapshot id of a playlist (a few bytes instead of the list).
     pub async fn playlist_snapshot(&self, id: &str) -> Result<Option<String>> {
         let s: Snapshot = self
-            .get(&format!("/playlists/{id}"), &[("fields", "snapshot_id".to_string())])
+            .get(
+                &format!("/playlists/{}", encode_path_segment(id)),
+                &[("fields", "snapshot_id".to_string())],
+            )
             .await?;
         Ok(s.snapshot_id)
     }
 
     /// `/playlists/{id}/items`, or `/tracks` where this app lacks `/items`.
     fn items_path(&self, id: &str) -> String {
+        let id = encode_path_segment(id);
         if self.legacy_items.load(Ordering::Relaxed) {
             format!("/playlists/{id}/tracks")
         } else {
@@ -714,7 +740,9 @@ impl ApiClient {
         ];
         match self.get(&self.items_path(id), &query).await {
             Err(e) if e.status() == Some(404) && !self.legacy_items.load(Ordering::Relaxed) => {
-                let r = self.get(&format!("/playlists/{id}/tracks"), &query).await;
+                let r = self
+                    .get(&format!("/playlists/{}/tracks", encode_path_segment(id)), &query)
+                    .await;
                 if r.is_ok() {
                     self.learn(&self.legacy_items);
                 }
@@ -741,7 +769,7 @@ impl ApiClient {
             Err(e) if e.is_refusal() && !user_id.is_empty() => {
                 self.write(
                     Method::POST,
-                    &format!("/users/{user_id}/playlists"),
+                    &format!("/users/{}/playlists", encode_path_segment(user_id)),
                     &[],
                     Some(&body),
                 )
@@ -761,13 +789,16 @@ impl ApiClient {
             .await
         {
             Err(e) if e.status() == Some(404) && !self.legacy_items.load(Ordering::Relaxed) => {
-                self.write(
-                    Method::POST,
-                    &format!("/playlists/{id}/tracks"),
-                    &[],
-                    Some(&body),
-                )
-                .await?
+                let r = self
+                    .write(
+                        Method::POST,
+                        &format!("/playlists/{}/tracks", encode_path_segment(id)),
+                        &[],
+                        Some(&body),
+                    )
+                    .await?;
+                self.learn(&self.legacy_items);
+                r
             }
             other => other?,
         };
@@ -778,10 +809,11 @@ impl ApiClient {
     pub async fn remove_items(&self, id: &str, uris: &[String]) -> Result<Option<String>> {
         let entries: Vec<Value> = uris.iter().map(|u| json!({ "uri": u })).collect();
         let legacy = self.legacy_items.load(Ordering::Relaxed);
+        let enc_id = encode_path_segment(id);
         let first = if legacy {
             self.write(
                 Method::DELETE,
-                &format!("/playlists/{id}/tracks"),
+                &format!("/playlists/{enc_id}/tracks"),
                 &[],
                 Some(&json!({ "tracks": entries })),
             )
@@ -789,7 +821,7 @@ impl ApiClient {
         } else {
             self.write(
                 Method::DELETE,
-                &format!("/playlists/{id}/items"),
+                &format!("/playlists/{enc_id}/items"),
                 &[],
                 Some(&json!({ "items": entries })),
             )
@@ -797,13 +829,16 @@ impl ApiClient {
         };
         let value = match first {
             Err(e) if e.status() == Some(404) && !legacy => {
-                self.write(
-                    Method::DELETE,
-                    &format!("/playlists/{id}/tracks"),
-                    &[],
-                    Some(&json!({ "tracks": entries })),
-                )
-                .await?
+                let r = self
+                    .write(
+                        Method::DELETE,
+                        &format!("/playlists/{enc_id}/tracks"),
+                        &[],
+                        Some(&json!({ "tracks": entries })),
+                    )
+                    .await?;
+                self.learn(&self.legacy_items);
+                r
             }
             other => other?,
         };
@@ -818,6 +853,28 @@ impl ApiClient {
             &[("limit", PAGE.to_string()), ("offset", offset.to_string())],
         )
         .await
+    }
+
+    pub async fn saved_albums(&self, offset: u32) -> Result<Page<SavedAlbum>> {
+        self.get(
+            "/me/albums",
+            &[("limit", PAGE.to_string()), ("offset", offset.to_string())],
+        )
+        .await
+    }
+
+    /// Followed artists (`GET /me/following?type=artist`), cursor-paged.
+    /// Needs the `user-follow-read` scope.
+    pub async fn followed_artists(&self, after: Option<&str>) -> Result<FollowedArtistsPage> {
+        let mut query = vec![
+            ("type", "artist".to_owned()),
+            ("limit", PAGE.to_string()),
+        ];
+        if let Some(cursor) = after.filter(|c| !c.is_empty()) {
+            query.push(("after", cursor.to_owned()));
+        }
+        let env: FollowedArtistsEnvelope = self.get("/me/following", &query).await?;
+        Ok(env.artists)
     }
 
     /// Saves or removes tracks by id, [`SAVE_CHUNK`] per request.
@@ -1167,5 +1224,75 @@ mod tests {
         let e = c.track("x").await.unwrap_err();
         assert!(!e.is_premium_refusal());
         assert_eq!(told.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn path_segment_encoding_preserves_ids_and_escapes_special_chars() {
+        assert_eq!(encode_path_segment("0DiWol3AO6WpXZgp0goxAV"), "0DiWol3AO6WpXZgp0goxAV");
+        assert_eq!(encode_path_segment("user name/1?a#b%c"), "user%20name%2F1%3Fa%23b%25c");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rate_limit_then_401_still_refreshes_token() {
+        use wiremock::matchers::header;
+        let server = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        struct Flow(Arc<AtomicUsize>);
+        impl Respond for Flow {
+            fn respond(&self, _: &Request) -> ResponseTemplate {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(429).insert_header("Retry-After", "0")
+                } else {
+                    ResponseTemplate::new(401)
+                }
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/me"))
+            .and(header("Authorization", "Bearer access"))
+            .respond_with(Flow(calls.clone()))
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "fresh", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/me"))
+            .and(header("Authorization", "Bearer fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"id":"u"}"#))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        assert_eq!(c.me().await.unwrap().id, "u");
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playlist_writes_learn_legacy_items_endpoint() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/playlists/pl1/items"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/playlists/pl1/tracks"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"snapshot_id":"s1"}"#))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        assert_eq!(c.add_items("pl1", &["spotify:track:a".into()]).await.unwrap().as_deref(), Some("s1"));
+        assert!(c.probes().legacy_items);
+        assert_eq!(c.add_items("pl1", &["spotify:track:b".into()]).await.unwrap().as_deref(), Some("s1"));
+        server.verify().await;
     }
 }

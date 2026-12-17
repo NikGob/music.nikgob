@@ -388,15 +388,20 @@ impl<'a> TextField<'a> {
             painter.galley(pos, galley, label_color);
         }
 
-        // Editor.
+        // Editor: size the child rect to the font's actual row height centred on
+        // `cy`, matching `SearchBar::header` so `TextEdit::singleline` (which
+        // paints glyphs from the top of its allocated rect and clamps to
+        // `interact_size.y`) sits optically dead-centre beside the 24 dp icons.
+        let font = TypeRole::BodyLarge.font_id();
+        let row_h = ui.ctx().fonts_mut(|f| f.row_height(&font));
         let cy = if inner_label && !self.label.is_empty() {
             rect.center().y + 8.0
         } else {
             rect.center().y
         };
         let text_rect = Rect::from_min_max(
-            pos2(text_left, cy - 12.0),
-            pos2(text_right.max(text_left + 8.0), cy + 12.0),
+            pos2(text_left, cy - row_h * 0.5),
+            pos2(text_right.max(text_left + 8.0), cy + row_h * 0.5),
         );
         let placeholder = self.placeholder.clone();
         let enabled = self.enabled;
@@ -405,7 +410,12 @@ impl<'a> TextField<'a> {
         let text = self.text;
         // A child Ui: the field's space is already allocated, so the editor
         // must not move the parent's cursor again.
-        let mut child = ui.new_child(UiBuilder::new().max_rect(text_rect));
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(text_rect)
+                .layout(egui::Layout::left_to_right(Align::Center)),
+        );
+        child.spacing_mut().interact_size.y = row_h;
         let edit = {
             let ui = &mut child;
             {
@@ -413,9 +423,10 @@ impl<'a> TextField<'a> {
                     .id(edit_id)
                     .frame(Frame::NONE)
                     .margin(Margin::ZERO)
-                    .font(TypeRole::BodyLarge.font_id())
+                    .font(font)
                     .text_color(text_color)
                     .desired_width(text_rect.width())
+                    .min_size(vec2(text_rect.width(), row_h))
                     .vertical_align(Align::Center)
                     .interactive(enabled)
                     .password(password);

@@ -13,7 +13,7 @@ use crate::{
     Icon, Theme, TypeRole,
     components::{
         Button, DialogAction, LoadingIndicator, Menu, MenuItem, Size, SnackbarHost, SnackbarItem, Style, TextInputDialog,
-        dialog::TextInputResult,
+        dialog::{DESTRUCTIVE_COOLDOWN_S, TextInputResult},
     },
 };
 
@@ -456,7 +456,7 @@ impl PageState {
                 .icon(Icon::Delete)
                 .supporting(text)
                 .action(i18n::common().cancel)
-                .action(i18n::pages().delete_btn)
+                .action_with(DialogAction::new(i18n::pages().delete_btn).cooldown(DESTRUCTIVE_COOLDOWN_S))
                 .show(ctx, &mut open);
             if r.action == Some(1) {
                 out.push(Command::DeletePlaylist(id));
@@ -526,7 +526,10 @@ impl PageState {
                 i18n::pages::fill(i18n::pages().trash_note_off, &title)
             })
             .action(i18n::common().cancel)
-            .action(if trash { i18n::pages().delete_btn } else { i18n::pages().purge_forever_field })
+            .action_with(
+                DialogAction::new(if trash { i18n::pages().delete_btn } else { i18n::pages().purge_forever_field })
+                    .cooldown(DESTRUCTIVE_COOLDOWN_S),
+            )
             .show(ctx, &mut open);
             if r.action == Some(1) {
                 match what {
@@ -544,7 +547,7 @@ impl PageState {
                 .icon(Icon::Delete)
                 .supporting(i18n::pages::fill(i18n::pages().purge_note, &title))
                 .action(i18n::common().cancel)
-                .action(i18n::pages().purge_forever_field)
+                .action_with(DialogAction::new(i18n::pages().purge_forever_field).cooldown(DESTRUCTIVE_COOLDOWN_S))
                 .show(ctx, &mut open);
             if r.action == Some(1) {
                 out.push(match what {
@@ -563,7 +566,7 @@ impl PageState {
                 .icon(Icon::Delete)
                 .supporting(i18n::pages::fill_count(i18n::pages().empty_trash_forever, &i18n::tracks_count(n)))
                 .action(i18n::common().cancel)
-                .action(i18n::pages().clear_trash_btn)
+                .action_with(DialogAction::new(i18n::pages().clear_trash_btn).cooldown(DESTRUCTIVE_COOLDOWN_S))
                 .show(ctx, &mut open);
             if r.action == Some(1) {
                 out.push(Command::EmptyTrash);
@@ -580,7 +583,7 @@ impl PageState {
                 .icon(Icon::Delete)
                 .supporting(i18n::pages().clean_seeding_body)
                 .action(i18n::common().cancel)
-                .action(i18n::pages().clear_trash_btn)
+                .action_with(DialogAction::new(i18n::pages().clear_trash_btn).cooldown(DESTRUCTIVE_COOLDOWN_S))
                 .show(ctx, &mut open);
             if r.action == Some(1) {
                 out.push(Command::CleanSeeding);

@@ -24,6 +24,8 @@ use crate::components::{Menu, MenuItem, anim};
 enum Row {
     Auto,
     Source(nikgob_view::LyricsSource),
+    /// A paused source: clicking opens lyrics settings.
+    PausedSource,
     /// «Искать текст заново».
     Search,
     /// See the text so.
@@ -106,14 +108,22 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
             m.item(auto, Row::Auto);
             m.split();
             for o in &l.sources {
+                let action = super::source_action(o.state);
                 let mut item = MenuItem::new(super::source_name(l, o.source))
-                    .enabled(matches!(o.state, LyricsAvail::Ready(_)))
+                    .enabled(action.is_some())
                     .selected(l.picked && l.source == Some(o.source));
                 let state = super::source_state(l, o.source);
                 if !state.is_empty() {
                     item = item.shortcut(state);
                 }
-                m.item(item, Row::Source(o.source));
+                if let Some(tip) = super::source_tooltip(o.state) {
+                    item = item.tooltip(tip);
+                }
+                let row = match action {
+                    Some(super::SourceAction::OpenSettings) => Row::PausedSource,
+                    _ => Row::Source(o.source),
+                };
+                m.item(item, row);
             }
         }
         // Every source asked again (not while one still answers).
@@ -180,6 +190,10 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
             if let Some(track) = l.track {
                 out.push(Command::PickLyricsSource(track, Some(*source)));
             }
+            false
+        }
+        Some(Row::PausedSource) => {
+            super::open_sources_settings(&ctx);
             false
         }
         Some(Row::Search) => {

@@ -215,6 +215,7 @@ impl PhoneHost {
                 cfg.spotify_browser,
             )
         });
+        prefs.first_run = first_run_at_start(&prefs, &library, &streams, &settings.streaming);
         let (backend, links): (Box<dyn Playback>, _) = if cfg.no_audio {
             (Box::new(NullPlayback), None)
         } else {
@@ -273,6 +274,7 @@ impl PhoneHost {
                 background_compute: false,
                 userdata_export: false,
                 initial_network_offline: cfg.network_offline,
+                ..RuntimeOptions::default()
             },
         );
         if let Some(l) = &links {
@@ -559,6 +561,28 @@ fn read_prefs(path: &Path) -> Prefs {
             log::warn!("{}: {e}; using first-start prefs", path.display());
             Prefs::first_start()
         })
+}
+
+/// Decides whether mobile first-run onboarding should show at startup: pending
+/// in prefs (new install), and either already started before quitting midway or
+/// no evidence the phone player was used before (tracks, history, sign-in, or
+/// saved streaming secrets).
+fn first_run_at_start(
+    prefs: &Prefs,
+    library: &nikgob_library::Library,
+    streams: &[Arc<dyn StreamService>],
+    secrets: &nikgob_core::settings::StreamingSettings,
+) -> bool {
+    if !prefs.first_run {
+        return false;
+    }
+    let tracks = library.count_tracks(nikgob_library::TrackFilter::All).unwrap_or(0);
+    let events = library.count_events().unwrap_or(0);
+    let signed_in = streams.iter().any(|s| s.account().is_logged_in());
+    let stored = secrets.youtube_cookies.as_deref().is_some_and(|c| !c.trim().is_empty())
+        || secrets.spotify_client_id.as_deref().is_some_and(|c| !c.trim().is_empty());
+    let used = tracks > 0 || events > 0 || signed_in || stored;
+    nikgob_view::first_run::due(true, prefs.first_run_started, used)
 }
 
 fn import_setup(

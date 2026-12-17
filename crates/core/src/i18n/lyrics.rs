@@ -30,6 +30,7 @@ pub struct LyricsStrings {
     pub state_missing: &'static str,
     pub state_failed: &'static str,
     pub state_paused: &'static str,
+    pub state_paused_hint: &'static str,
     pub state_mismatch: &'static str,
     // How the shown text is seen (segmented choices).
     pub show_word: &'static str,
@@ -98,6 +99,7 @@ pub static RU: LyricsStrings = LyricsStrings {
     state_missing: "нет текста",
     state_failed: "не отвечает",
     state_paused: "на паузе",
+    state_paused_hint: "Временно на паузе из-за ограничений или ошибок · Нажмите для настроек",
     state_mismatch: "текст другой песни или версии",
     show_word: "По словам",
     show_line: "По строкам",
@@ -160,6 +162,7 @@ pub static EN: LyricsStrings = LyricsStrings {
     state_missing: "no lyrics",
     state_failed: "failed",
     state_paused: "paused",
+    state_paused_hint: "Temporarily paused after rate limits or errors · Click for settings",
     state_mismatch: "lyrics for a different song or version",
     show_word: "Word sync",
     show_line: "Line sync",
@@ -305,8 +308,10 @@ mod tests {
         let ru = lyrics_in(Locale::Ru);
         assert_eq!(ru.state_failed, "не отвечает");
         assert_eq!(ru.state_paused, "на паузе");
+        assert!(!ru.state_paused_hint.is_empty());
         let en = lyrics_in(Locale::En);
         assert_eq!(en.state_failed, "failed");
         assert_eq!(en.state_paused, "paused");
+        assert!(!en.state_paused_hint.is_empty());
     }
 }

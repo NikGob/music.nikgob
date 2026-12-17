@@ -414,7 +414,8 @@ impl QueueSheet {
                 Stroke::NONE,
             );
             // The head: context title, track count & total duration, and Shuffle / Save / Clear actions.
-            let title = state.queue.radio.as_ref().map_or_else(|| state.player.cached_context().0, |r| r.header_text.as_str());
+            let raw_title = state.queue.radio.as_ref().map_or_else(|| state.player.cached_context().0, |r| r.header_text.as_str());
+            let (title, kind_prefix) = compact_queue_title(raw_title);
             let mut total_count: u64 = 0;
             let mut total_dur = Duration::ZERO;
             for tr in state
@@ -431,7 +432,7 @@ impl QueueSheet {
                 }
             }
             let loc = state.prefs.resolved_locale();
-            let sub = if total_count == 0 {
+            let count_dur = if total_count == 0 {
                 String::new()
             } else if total_dur >= Duration::from_secs(60) {
                 format!("{} • {}", text::tracks_in(loc, total_count), text::total_in(loc, total_dur))
@@ -439,6 +440,11 @@ impl QueueSheet {
                 format!("{} • {}", text::tracks_in(loc, total_count), text::duration(total_dur))
             } else {
                 text::tracks_in(loc, total_count)
+            };
+            let sub = match (kind_prefix, count_dur.is_empty()) {
+                (Some(k), false) => format!("{k} • {count_dur}"),
+                (Some(k), true) => k.to_owned(),
+                (None, _) => count_dur,
             };
             let btn_w = HEAD_BUTTON;
             let btn_y = head.center().y - btn_w * 0.5;
@@ -471,7 +477,9 @@ impl QueueSheet {
             if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked() && !suppress_clicks {
                 out.push(Command::ClearQueue);
             }
-            let list = Rect::from_min_max(pos2(rect.left(), head.bottom()), pos2(rect.right(), screen.bottom()));
+            let bottom_inset = nikgob_md3e::components::sheet::bottom_inset(ctx);
+            let list_bottom = (screen.bottom() - bottom_inset).max(head.bottom() + 1.0);
+            let list = Rect::from_min_max(pos2(rect.left(), head.bottom()), pos2(rect.right(), list_bottom));
             // A fresh open with played history above the current track
             // starts with the current row cleanly at the viewport's top.
             if self.focus_current {
@@ -497,7 +505,7 @@ impl QueueSheet {
                 if !suppress_clicks {
                     menu = menu.take().or(row_menu);
                 }
-                ui.add_space(24.0 + nikgob_md3e::components::sheet::bottom_inset(ui.ctx()));
+                ui.add_space(16.0);
             });
             // While a press on the list body is still watching for the axis
             // it commits to, the list is pinned to where it was pressed;
@@ -843,6 +851,28 @@ impl QueueSheet {
         }
         menu
     }
+}
+
+/// Extracts the album/playlist/artist name from verbose playback context
+/// headers (e.g. `Играет из альбома «Selected Ambient Works»`) so narrow
+/// mobile Queue headers show the actual title instead of truncating the prefix.
+fn compact_queue_title(raw: &str) -> (&str, Option<&'static str>) {
+    for (prefix, close, kind) in [
+        ("Играет из альбома «", '»', "Альбом"),
+        ("Играет из плейлиста «", '»', "Плейлист"),
+        ("Playing from album “", '”', "Album"),
+        ("Playing from album \"", '"', "Album"),
+        ("Playing from playlist “", '”', "Playlist"),
+        ("Playing from playlist \"", '"', "Playlist"),
+    ] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            let trimmed = rest.strip_suffix(close).unwrap_or(rest).trim();
+            if !trimmed.is_empty() {
+                return (trimmed, Some(kind));
+            }
+        }
+    }
+    (raw, None)
 }
 
 #[cfg(test)]

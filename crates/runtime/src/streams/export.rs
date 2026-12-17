@@ -180,6 +180,10 @@ pub(crate) struct ExportPlaylist {
 pub(crate) struct ExportData {
     pub(crate) plays: Vec<Play>,
     pub(crate) likes: Vec<Item>,
+    /// Saved albums from Spotify `YourLibrary.json`.
+    pub(crate) albums: Vec<nikgob_import::SpotifyAlbumEntry>,
+    /// Followed artists from Spotify `YourLibrary.json` and `Follow.json`.
+    pub(crate) artists: Vec<nikgob_import::SpotifyArtistEntry>,
     /// Songs saved in the service's library (YouTube Music's «music library
     /// songs»): no likes, what the user keeps there teaches the taste only.
     /// Liked ones are in [`Self::likes`] alone.
@@ -195,7 +199,12 @@ pub(crate) struct ExportData {
 
 impl ExportData {
     pub(crate) fn is_empty(&self) -> bool {
-        self.plays.is_empty() && self.likes.is_empty() && self.saved.is_empty() && self.playlists.is_empty()
+        self.plays.is_empty()
+            && self.likes.is_empty()
+            && self.albums.is_empty()
+            && self.artists.is_empty()
+            && self.saved.is_empty()
+            && self.playlists.is_empty()
     }
 }
 
@@ -204,6 +213,7 @@ enum Kind {
     Extended,
     OldHistory,
     Library,
+    SpotifyFollow,
     SpotifyPlaylists,
     /// A JSON under a YouTube folder: a watch history if its content says so.
     YoutubeJson,
@@ -245,6 +255,9 @@ fn kind_of(path: &str) -> Option<Kind> {
         }
         if base == "yourlibrary" {
             return Some(Kind::Library);
+        }
+        if base == "follow" {
+            return Some(Kind::SpotifyFollow);
         }
         if in_youtube || base == "watch-history" || base == "история просмотра" {
             return Some(Kind::YoutubeJson);
@@ -418,6 +431,26 @@ pub(crate) fn read_export(path: &Path, saved: bool, loc: Locale) -> Result<Expor
     };
     out.likes.retain(&mut unique_item);
     out.saved.retain(&mut unique_item);
+    let mut seen_album_ids = HashSet::new();
+    let mut seen_album_named = HashSet::new();
+    out.albums.retain(|a| match &a.id {
+        Some(id) => seen_album_ids.insert(id.clone()),
+        None => seen_album_named.insert((fold(&a.artist), fold(&a.title))),
+    });
+    let mut merged_artists: Vec<nikgob_import::SpotifyArtistEntry> = Vec::new();
+    let mut artist_index: HashMap<String, usize> = HashMap::new();
+    for a in std::mem::take(&mut out.artists) {
+        let key = fold(&a.name);
+        if let Some(&idx) = artist_index.get(&key) {
+            if merged_artists[idx].id.is_none() && a.id.is_some() {
+                merged_artists[idx].id = a.id;
+            }
+        } else {
+            artist_index.insert(key, merged_artists.len());
+            merged_artists.push(a);
+        }
+    }
+    out.artists = merged_artists;
     Ok(out)
 }
 
@@ -748,7 +781,16 @@ fn apply_json(kind: Kind, json: &Value, out: &mut ExportData) -> bool {
                     .flatten()
                     .filter_map(library_track),
             );
+            let parsed = nikgob_import::parse_your_library(json);
+            out.albums.extend(parsed.albums);
+            out.artists.extend(parsed.artists);
             true
+        }
+        Kind::SpotifyFollow => {
+            let artists = nikgob_import::parse_follow_json(json);
+            let found = !artists.is_empty();
+            out.artists.extend(artists);
+            found
         }
         Kind::SpotifyPlaylists => match json.get("playlists").and_then(Value::as_array) {
             Some(list) => {
@@ -781,13 +823,10 @@ fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
 }
 
-/// `spotify:track:ID` → `ID` (local files and episodes have none).
+/// `spotify:track:ID` or `https://open.spotify.com/track/ID` → `ID`
+/// (local files and episodes have none).
 fn spotify_id(uri: Option<&str>) -> Option<String> {
-    uri?.trim()
-        .strip_prefix("spotify:track:")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    nikgob_import::parse_spotify_uri(uri?, "track")
 }
 
 /// ISO-8601 (`2019-08-12T14:19:43Z`, fractions allowed) or the account
@@ -881,14 +920,17 @@ fn spotify_playlist(v: &Value) -> Option<ExportPlaylist> {
         .into_iter()
         .flatten()
         .filter_map(|i| {
-            let t = i.get("track").filter(|t| t.is_object())?;
-            Some(Item::new(
-                Service::Spotify,
-                spotify_id(str_of(t, "trackUri")),
-                str_of(t, "trackName")?,
-                str_of(t, "artistName").unwrap_or_default(),
-                str_of(t, "albumName"),
-            ))
+            let t = i
+                .get("track")
+                .or_else(|| i.get("item"))
+                .filter(|t| t.is_object())?;
+            let title = str_of(t, "trackName").or_else(|| str_of(t, "name"))?;
+            let artist = str_of(t, "artistName")
+                .or_else(|| str_of(t, "artist"))
+                .unwrap_or_default();
+            let album = str_of(t, "albumName").or_else(|| str_of(t, "album"));
+            let uri = str_of(t, "trackUri").or_else(|| str_of(t, "uri"));
+            Some(Item::new(Service::Spotify, spotify_id(uri), title, artist, album))
         })
         .collect();
     if items.is_empty() {
@@ -897,11 +939,7 @@ fn spotify_playlist(v: &Value) -> Option<ExportPlaylist> {
     Some(ExportPlaylist {
         service: Service::Spotify,
         name: name.to_owned(),
-        remote: str_of(v, "uri")
-            .and_then(|u| u.strip_prefix("spotify:playlist:"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned),
+        remote: str_of(v, "uri").and_then(|u| nikgob_import::parse_spotify_uri(u, "playlist")),
         items,
         explicit_music: false,
     })
@@ -1317,14 +1355,8 @@ fn split_artist_title(s: &str) -> (String, String) {
 }
 
 fn spotify_track_url_id(line: &str) -> Option<String> {
-    if let Some(id) = line.strip_prefix("spotify:track:") {
-        let id = id.trim();
-        return (!id.is_empty()).then(|| id.to_owned());
-    }
-    let idx = line.find("spotify.com/track/")?;
-    let rest = &line[idx + "spotify.com/track/".len()..];
-    let id = rest.split(['?', '#', '/']).next()?.trim();
-    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())).then(|| id.to_owned())
+    nikgob_import::parse_spotify_uri(line, "track")
+        .filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 fn youtube_url_video_id(line: &str) -> Option<String> {
