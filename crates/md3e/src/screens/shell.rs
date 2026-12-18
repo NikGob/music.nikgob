@@ -71,7 +71,9 @@ pub(crate) fn looks_like_music_url(raw: &str) -> bool {
             let mut segs = path.split('/').filter(|s| !s.is_empty());
             matches!(
                 (segs.next(), segs.next(), segs.next()),
-                (Some(a), Some(_), None) if !matches!(a, "api" | "_app" | "static" | "assets")
+                (Some("tv"), None, None)
+                    | (Some("pl"), None, None)
+                    | (Some(_), Some(_), None) if !matches!(path.trim_matches('/').split('/').next(), Some("api" | "_app" | "static" | "assets"))
             )
         }
         _ => false,
@@ -103,6 +105,8 @@ mod url_tests {
             "https://music.nikgob.com/p/pl123456",
             "https://music.nikgob.com/mzlff/odnopolyarnosti",
             "https://music.nikgob.com/nyan-mp3/digital-castle",
+            "https://music.nikgob.com/tv?code=482917",
+            "nikgob://tv-pair?code=482917",
             "\"https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\"",
         ] {
             assert!(looks_like_music_url(url), "expected URL to match: {url}");

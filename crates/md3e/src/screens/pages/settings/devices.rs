@@ -315,6 +315,18 @@ fn actions(ui: &mut Ui, state: &ViewState, on: bool, shared: &mut MeshUi, out: &
         if r.clicked() {
             add_device::open(ui.ctx(), m, shared, Some(r.rect), AddTab::Connect, out);
         }
+        if ui
+            .add(
+                Button::new(i18n::mesh().connect_tv)
+                    .icon(Icon::Tv)
+                    .style(Style::Outlined)
+                    .size(Size::S)
+                    .id_salt("mesh-connect-tv"),
+            )
+            .clicked()
+        {
+            crate::screens::tv_pair_dialog::request_open(ui.ctx());
+        }
         if m.device_count() >= 2 {
             map = ui.add(Button::new(st.network_map).style(Style::Outlined).size(Size::S).id_salt("mesh-open-map")).clicked();
         }

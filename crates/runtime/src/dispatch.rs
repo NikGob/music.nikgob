@@ -899,6 +899,8 @@ impl Worker {
             Command::CloudBackupSyncNow => self.cloud_backup_sync_now(),
             Command::CloudBackupCancel => self.cloud_backup_cancel(),
             Command::CloudBackupRestore { hash } => self.cloud_backup_restore(hash),
+            Command::ApproveTvPair { code, remote, target_host } => self.approve_tv_pair(code, remote, target_host),
+            Command::ClearTvPair => self.clear_tv_pair(),
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }
     }

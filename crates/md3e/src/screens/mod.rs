@@ -34,6 +34,7 @@ pub(crate) mod stage;
 pub mod sweep;
 mod tag_editor;
 mod theme;
+pub mod tv_pair_dialog;
 mod update_banner;
 mod visualizer;
 mod zoom;
@@ -165,6 +166,7 @@ pub struct Md3eUi {
     stage: stage::StageUi,
     /// «Найти песню…» over everything.
     find_song: find_song::FindSongUi,
+    tv_pair: tv_pair_dialog::TvPairDialog,
     system_reduced_motion: bool,
     /// The window can hide to the tray and come back (not on Wayland).
     window_can_hide: bool,
@@ -231,6 +233,7 @@ impl Md3eUi {
             chrome: chrome::Chrome::default(),
             stage: stage::StageUi::default(),
             find_song: find_song::FindSongUi::default(),
+            tv_pair: tv_pair_dialog::TvPairDialog::default(),
             system_reduced_motion: false,
             window_can_hide: true,
             fullscreen: fullscreen::Fullscreen::default(),
@@ -784,6 +787,7 @@ impl Md3eUi {
         pages::mesh_overlays_elsewhere(root, state, &mut self.pages, out);
         self.chrome.overlays(ctx, state, out);
         self.find_song.show(ctx, state, out);
+        self.tv_pair.show(ctx, state, out);
         lyrics_ui::overlays(ctx, state, out);
         // «К исполнителю» of a track with several artists: which one.
         if let Some(route) = artist_links::chooser(ctx) {

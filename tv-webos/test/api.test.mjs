@@ -177,3 +177,32 @@ test('SSE listens to named state events, ignores malformed data and closes on di
   assert.ok(stream.closed);
   stop();
 });
+
+test('Quick Connect pairing helpers start, poll, format code and build TV URL', async () => {
+  const { startPairing, pollPairing, pairUrl, formatCode } = api;
+  assert.equal(formatCode('482917'), '482 917');
+  assert.equal(pairUrl('482 917'), 'https://music.nikgob.com/tv?code=482917');
+
+  const calls = [];
+  const answers = [
+    Response.json({ code: '482917', pair_id: 'pid_123', poll_secret: 'sec_456', expires_in: 300 }, { status: 201 }),
+    Response.json({ status: 'pending', expires_in: 295 }),
+    Response.json({ status: 'approved', host: 'http://192.168.1.10:47210', token: 'nk_ok', slot: 'pc', remote: false }),
+    Response.json({ status: 'expired' }, { status: 404 })
+  ];
+  const req = async (url, opts) => { calls.push({ url, ...opts }); return answers.shift(); };
+
+  const started = await startPairing('LG OLED', req, undefined, 'https://relay.test');
+  assert.equal(started.code, '482917');
+  assert.equal(calls[0].method, 'POST');
+  assert.equal(calls[0].url, 'https://relay.test/api/tv-pair/start');
+  assert.deepEqual(JSON.parse(calls[0].body), { device: 'LG OLED' });
+
+  const p1 = await pollPairing('pid_123', 'sec_456', req, undefined, 'https://relay.test');
+  assert.equal(p1.status, 'pending');
+  const p2 = await pollPairing('pid_123', 'sec_456', req, undefined, 'https://relay.test');
+  assert.equal(p2.status, 'approved');
+  assert.equal(p2.host, 'http://192.168.1.10:47210');
+  const p3 = await pollPairing('pid_123', 'sec_456', req, undefined, 'https://relay.test');
+  assert.equal(p3.status, 'expired');
+});

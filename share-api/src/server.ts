@@ -26,9 +26,14 @@ import {
 	shareCreateLimiter,
 	SlidingWindowLimiter,
 	trackResolveLimiter,
+	tvPairApproveLimiter,
+	tvPairInfoLimiter,
+	tvPairPollLimiter,
+	tvPairStartLimiter,
 	viewCountLimiter
 } from './ratelimit.js';
 import { validatePrettySlug } from './slug.js';
+import { defaultTvPairStore, MAX_TV_PAIR_BODY_BYTES, TvPairStore } from './tv-pair.js';
 import { validateCardId, validatePlaylistPayload, validateSharePayload } from './validate.js';
 
 const PORT = Number(process.env.PORT || 3000);
@@ -46,9 +51,22 @@ export interface ApiRuntimeConfig {
 	playlistHourlyLimiter?: SlidingWindowLimiter;
 	playlistGlobalDailyLimiter?: SlidingWindowLimiter;
 	viewCountLimiter?: SlidingWindowLimiter;
+	tvPairStore?: TvPairStore;
+	tvPairStartLimiter?: SlidingWindowLimiter;
+	tvPairInfoLimiter?: SlidingWindowLimiter;
+	tvPairApproveLimiter?: SlidingWindowLimiter;
+	tvPairPollLimiter?: SlidingWindowLimiter;
 	powReplayGuard?: PowReplayGuard | null;
 	powBits?: number;
 }
+
+const TV_PAIR_CORS_HEADERS: Record<string, string> = {
+	'Access-Control-Allow-Origin': '*',
+	'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+	'Access-Control-Allow-Headers': 'Content-Type',
+	'Access-Control-Max-Age': '600',
+	'Cache-Control': 'no-store'
+};
 
 function constantTimeEquals(a: string, b: string): boolean {
 	const ba = Buffer.from(a, 'utf8');
@@ -259,6 +277,11 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 	const plHourlyLim = config?.playlistHourlyLimiter ?? playlistHourlyLimiter;
 	const plDailyLim = config?.playlistGlobalDailyLimiter ?? playlistGlobalDailyLimiter;
 	const viewLim = config?.viewCountLimiter ?? viewCountLimiter;
+	const tvPair = config?.tvPairStore ?? defaultTvPairStore;
+	const tvStartLim = config?.tvPairStartLimiter ?? tvPairStartLimiter;
+	const tvInfoLim = config?.tvPairInfoLimiter ?? tvPairInfoLimiter;
+	const tvApproveLim = config?.tvPairApproveLimiter ?? tvPairApproveLimiter;
+	const tvPollLim = config?.tvPairPollLimiter ?? tvPairPollLimiter;
 	const replayGuard = config?.powReplayGuard === undefined ? defaultPowReplayGuard : config.powReplayGuard;
 
 	return async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -270,6 +293,161 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 		if ((path === '/api/health' || path === '/health') && method === 'GET') {
 			await ping();
 			sendJson(res, 200, { ok: true, service: 'music-api.nikgob', db: 'mongodb' });
+			return;
+		}
+
+		// Ephemeral in-memory TV Quick Connect pairing relay (ZERO MongoDB writes)
+		if (path.startsWith('/api/tv-pair/')) {
+			if (method === 'OPTIONS') {
+				res.writeHead(204, TV_PAIR_CORS_HEADERS);
+				res.end();
+				return;
+			}
+
+			const ip = clientIp(req);
+
+			if (path === '/api/tv-pair/start' && method === 'POST') {
+				const lim = tvStartLim.check(ip);
+				if (!lim.allowed) {
+					sendJson(
+						res,
+						429,
+						{ error: 'Too many requests' },
+						{ ...TV_PAIR_CORS_HEADERS, 'Retry-After': String(lim.retryAfterSec) }
+					);
+					return;
+				}
+				const body = await readBody(req, MAX_TV_PAIR_BODY_BYTES);
+				if (!body.ok) {
+					sendJson(res, body.status, { error: body.error }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				let parsed: unknown = undefined;
+				if (body.text.trim().length > 0) {
+					try {
+						parsed = JSON.parse(body.text);
+					} catch {
+						sendJson(res, 400, { error: 'Invalid JSON' }, TV_PAIR_CORS_HEADERS);
+						return;
+					}
+				}
+				const result = tvPair.start(parsed);
+				if (!result.ok) {
+					sendJson(res, result.status, { error: result.error }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				sendJson(
+					res,
+					201,
+					{
+						code: result.code,
+						pair_id: result.pair_id,
+						poll_secret: result.poll_secret,
+						expires_in: result.expires_in
+					},
+					TV_PAIR_CORS_HEADERS
+				);
+				return;
+			}
+
+			if (path === '/api/tv-pair/info' && method === 'GET') {
+				const lim = tvInfoLim.check(ip);
+				if (!lim.allowed) {
+					sendJson(
+						res,
+						429,
+						{ error: 'Too many requests' },
+						{ ...TV_PAIR_CORS_HEADERS, 'Retry-After': String(lim.retryAfterSec) }
+					);
+					return;
+				}
+				const result = tvPair.info(url.searchParams.get('code'));
+				if (!result.ok) {
+					sendJson(res, result.status, { error: result.error }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				sendJson(
+					res,
+					200,
+					{ valid: result.valid, device: result.device, expires_in: result.expires_in },
+					TV_PAIR_CORS_HEADERS
+				);
+				return;
+			}
+
+			if (path === '/api/tv-pair/approve' && method === 'POST') {
+				const lim = tvApproveLim.check(ip);
+				if (!lim.allowed) {
+					sendJson(
+						res,
+						429,
+						{ error: 'Too many requests' },
+						{ ...TV_PAIR_CORS_HEADERS, 'Retry-After': String(lim.retryAfterSec) }
+					);
+					return;
+				}
+				const body = await readBody(req, MAX_TV_PAIR_BODY_BYTES);
+				if (!body.ok) {
+					sendJson(res, body.status, { error: body.error }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(body.text);
+				} catch {
+					sendJson(res, 400, { error: 'Invalid JSON' }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				const result = tvPair.approve(parsed);
+				if (!result.ok) {
+					sendJson(res, result.status, { error: result.error }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				sendJson(res, 200, { ok: true }, TV_PAIR_CORS_HEADERS);
+				return;
+			}
+
+			if (path === '/api/tv-pair/poll' && method === 'GET') {
+				const lim = tvPollLim.check(ip);
+				if (!lim.allowed) {
+					sendJson(
+						res,
+						429,
+						{ error: 'Too many requests' },
+						{ ...TV_PAIR_CORS_HEADERS, 'Retry-After': String(lim.retryAfterSec) }
+					);
+					return;
+				}
+				const result = tvPair.poll(url.searchParams.get('id'), url.searchParams.get('secret'));
+				if (!result.ok) {
+					if (result.status === 404) {
+						sendJson(res, 404, result.body, TV_PAIR_CORS_HEADERS);
+					} else {
+						sendJson(res, result.status, { error: result.error }, TV_PAIR_CORS_HEADERS);
+					}
+					return;
+				}
+				if (result.status === 'pending') {
+					sendJson(res, 200, { status: 'pending', expires_in: result.expires_in }, TV_PAIR_CORS_HEADERS);
+					return;
+				}
+				sendJson(
+					res,
+					200,
+					{
+						status: 'approved',
+						host: result.host,
+						token: result.token,
+						label: result.label,
+						slot: result.slot,
+						remote: result.remote
+					},
+					TV_PAIR_CORS_HEADERS
+				);
+				return;
+			}
+
+			sendJson(res, 404, { error: 'Not found' }, TV_PAIR_CORS_HEADERS);
 			return;
 		}
 

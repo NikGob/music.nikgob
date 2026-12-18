@@ -800,4 +800,15 @@ pub enum Command {
     CloudBackupSyncNow,
     CloudBackupCancel,
     CloudBackupRestore { hash: String },
+
+    // Quick Connect TV pairing
+    /// Approves a 6-digit TV pairing code via the relay, preparing LAN API access
+    /// and minting an isolated Guest token for the TV.
+    ApproveTvPair {
+        code: String,
+        remote: bool,
+        target_host: Option<String>,
+    },
+    /// Resets [`ViewState::tv_pair`] status and clears [`ViewState::pending_tv_pair_code`].
+    ClearTvPair,
 }

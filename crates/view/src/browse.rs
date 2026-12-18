@@ -468,6 +468,11 @@ pub struct ViewState {
     pub install_update: Option<InstallUpdateRequest>,
     /// Cloud backup state for lossless FLAC masters ([`CloudBackupView`]).
     pub cloud_backup: CloudBackupView,
+    /// Quick Connect TV pairing state ([`TvPairState`]).
+    pub tv_pair: TvPairState,
+    /// Pre-filled 6-digit TV pairing code arrived via `nikgob://tv-pair?code=...`
+    /// or `https://music.nikgob.com/tv?code=...`.
+    pub pending_tv_pair_code: Option<String>,
 }
 
 impl ViewState {

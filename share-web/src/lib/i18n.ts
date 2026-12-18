@@ -47,6 +47,16 @@ export interface Messages {
 	readonly errorTrackNotInAlbum: string;
 	readonly errorTrackNotInPlaylist: string;
 	readonly goHome: string;
+	readonly tvTitle: string;
+	readonly tvDescription: string;
+	readonly tvCodeLabel: string;
+	readonly tvOpenApp: string;
+	readonly tvOpeningToast: string;
+	readonly tvCopyCode: string;
+	readonly tvCodeCopied: string;
+	readonly tvManualHintPrefix: string;
+	readonly tvNoCodeHint: string;
+	readonly tvInvalidCodeHint: string;
 }
 
 export const MESSAGES: Record<Locale, Messages> = {
@@ -89,7 +99,17 @@ export const MESSAGES: Record<Locale, Messages> = {
 		errorTrackNotFound: 'Трек не найден',
 		errorTrackNotInAlbum: 'Трек не найден в альбоме',
 		errorTrackNotInPlaylist: 'Трек не найден в плейлисте',
-		goHome: 'На главную'
+		goHome: 'На главную',
+		tvTitle: 'Подключение телевизора',
+		tvDescription: 'Подключи телевизор к music.nikgob по коду или QR',
+		tvCodeLabel: 'Код подключения',
+		tvOpenApp: 'Открыть в music.nikgob',
+		tvOpeningToast: 'Открываем music.nikgob…',
+		tvCopyCode: 'Скопировать код',
+		tvCodeCopied: 'Код скопирован',
+		tvManualHintPrefix: 'Откройте music.nikgob → Устройства → Подключить телевизор и введите код',
+		tvNoCodeHint: 'Отсканируйте QR-код на экране телевизора или откройте music.nikgob → Устройства → Подключить телевизор',
+		tvInvalidCodeHint: 'Код в ссылке неполный. Отсканируйте QR-код на телевизоре ещё раз или введите 6 цифр вручную в music.nikgob.'
 	},
 	en: {
 		homeDescription: 'Share music across streaming services and open it in music.nikgob',
@@ -130,7 +150,17 @@ export const MESSAGES: Record<Locale, Messages> = {
 		errorTrackNotFound: 'Track not found',
 		errorTrackNotInAlbum: 'Track not found in album',
 		errorTrackNotInPlaylist: 'Track not found in playlist',
-		goHome: 'Go home'
+		goHome: 'Go home',
+		tvTitle: 'Connect TV',
+		tvDescription: 'Connect your TV to music.nikgob using a code or QR',
+		tvCodeLabel: 'Pairing code',
+		tvOpenApp: 'Open in music.nikgob',
+		tvOpeningToast: 'Opening music.nikgob…',
+		tvCopyCode: 'Copy code',
+		tvCodeCopied: 'Code copied',
+		tvManualHintPrefix: 'Open music.nikgob → Devices → Connect TV and enter code',
+		tvNoCodeHint: 'Scan the QR code on your TV screen or open music.nikgob → Devices → Connect TV',
+		tvInvalidCodeHint: 'The code in this link is incomplete. Scan the QR code on your TV again or enter the 6 digits manually in music.nikgob.'
 	}
 };
 

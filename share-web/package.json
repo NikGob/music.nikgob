@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
-    "test": "node --test test/services.test.mjs test/theme.test.mjs test/random-themes.test.mjs test/app-launch.test.mjs test/i18n.test.mjs test/stateless-playlist.test.mjs"
+    "test": "node --test test/services.test.mjs test/theme.test.mjs test/random-themes.test.mjs test/app-launch.test.mjs test/i18n.test.mjs test/stateless-playlist.test.mjs test/tv-pair.test.mjs"
   },
   "devDependencies": {
     "@sveltejs/adapter-vercel": "^5.7.2",

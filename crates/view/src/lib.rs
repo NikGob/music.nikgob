@@ -30,6 +30,7 @@ mod stats;
 mod storage;
 mod streams;
 mod transfer;
+mod tv_pair;
 mod update;
 
 pub use nikgob_core::i18n::{
@@ -59,6 +60,7 @@ pub use stats::*;
 pub use storage::*;
 pub use streams::*;
 pub use transfer::*;
+pub use tv_pair::*;
 pub use update::*;
 
 /// A cover image on disk plus the palette seed computed at import.

@@ -864,6 +864,107 @@ fn playlist_missing_action(
     }
 }
 
+const CHIP_ROW_H: f32 = 48.0;
+const CHIP_GAP: f32 = 8.0;
+
+/// Hit rectangles relative to the strip. Each 32 dp visual is centred in a
+/// full touch row, including when a long translation needs a second row.
+fn download_chip_rects(width: f32, filter_w: Option<f32>, action_w: f32) -> (Option<Rect>, Rect) {
+    let available = (width - 32.0).max(0.0);
+    let centred = |w: f32, y| {
+        let w = w.min(available);
+        Rect::from_min_size(pos2((width - w) * 0.5, y), vec2(w, CHIP_ROW_H))
+    };
+    let Some(filter_w) = filter_w else {
+        return (None, centred(action_w, 0.0));
+    };
+    let span = filter_w + CHIP_GAP + action_w;
+    if span > available {
+        return (Some(centred(filter_w, 0.0)), centred(action_w, CHIP_ROW_H));
+    }
+    let left = (width - span) * 0.5;
+    let filter = Rect::from_min_size(pos2(left, 0.0), vec2(filter_w, CHIP_ROW_H));
+    let action = Rect::from_min_size(pos2(filter.right() + CHIP_GAP, 0.0), vec2(action_w, CHIP_ROW_H));
+    (Some(filter), action)
+}
+
+fn download_chips(
+    ui: &mut Ui,
+    id: PlaylistId,
+    only_downloaded: bool,
+    action: MissingAction,
+    download_all: bool,
+) -> (bool, bool) {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let width = ui.available_width();
+    let m = mobile();
+    let (icon, label, n) = match action {
+        MissingAction::Download(n) => {
+            (Icon::Download, if download_all { m.download_all } else { m.download_missing }, n)
+        }
+        MissingAction::Confirm(n) => (Icon::Check, m.confirm_downloads, n),
+        MissingAction::InWishlist(n) => (Icon::HourglassEmpty, m.in_wishlist, n),
+    };
+    // Keep the 12 dp label at its natural tracking so a single missing track
+    // and the full filter label can share a row on a 390 dp phone.
+    let mut style = TypeRole::LabelMedium.style();
+    style.tracking = 0.0;
+    // Two 8 dp insets, plus a 16 dp icon and 4 dp gap on each occupied side.
+    const ACTION_PAD: f32 = 36.0;
+    const FILTER_PAD: f32 = ACTION_PAD + 20.0;
+    let filter = only_downloaded.then(|| {
+        text::line(ui, i18n::home_recs().only_downloaded, style, s.on_secondary_container, width - 32.0 - FILTER_PAD)
+    });
+    let label = text::line(ui, format!("{label} ({n})"), style, s.primary, width - 32.0 - ACTION_PAD);
+    let (filter_rect, action_rect) =
+        download_chip_rects(width, filter.as_ref().map(|g| g.size().x + FILTER_PAD), label.size().x + ACTION_PAD);
+    let (strip, _) = ui.allocate_exact_size(vec2(width, action_rect.bottom()), Sense::hover());
+    let draw = |hit: Rect, key: Id, glyph: Icon, text: std::sync::Arc<egui::Galley>, selected: bool| {
+        let hit = hit.translate(strip.min.to_vec2());
+        let resp = ui.interact(hit, key, Sense::click());
+        resp.widget_info(|| {
+            if selected {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, true, text.text())
+            } else {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text.text())
+            }
+        });
+        let visual = hit.shrink2(vec2(0.0, 8.0));
+        let (bg, ink, stroke, radius) = if selected {
+            (s.secondary_container, s.on_secondary_container, Stroke::NONE, 16.0)
+        } else {
+            (s.surface_container_low, s.primary, Stroke::new(1.0, s.outline_variant), 12.0)
+        };
+        let radii = Radii::all(radius);
+        paint::container(ui.painter(), visual, radii, bg, stroke);
+        let opacity = if resp.is_pointer_button_down_on() {
+            0.10
+        } else if resp.hovered() {
+            0.08
+        } else {
+            0.0
+        };
+        let layer = anim::fraction(ui.ctx(), key.with("layer"), opacity, theme.motion.fast_effects);
+        paint::state_layer(ui.painter(), visual, radii, ink, layer);
+        if resp.has_focus() {
+            paint::focus_ring(ui.painter(), visual, radii, s.secondary);
+        }
+        let cy = visual.center().y;
+        let slot = |x| Rect::from_center_size(pos2(x, cy), vec2(16.0, 16.0));
+        glyph.widget(true, ink, 16.0).paint_at(ui, slot(visual.left() + 16.0));
+        ui.painter().galley(pos2(visual.left() + 28.0, cy - text.size().y * 0.5), text, ink);
+        if selected {
+            Icon::Close.widget(false, ink, 16.0).paint_at(ui, slot(visual.right() - 16.0));
+        }
+        resp.clicked()
+    };
+    let clear = filter_rect
+        .zip(filter)
+        .is_some_and(|(rect, text)| draw(rect, Id::new(("pl-dl-only-chip", id)), Icon::DownloadDone, text, true));
+    (clear, draw(action_rect, Id::new(("pl-dl-missing", id)), icon, label, false))
+}
+
 pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
     let d = state.playlist.as_ref().filter(|d| d.card.id == id);
     let mut inner = PageOut::default();
@@ -940,74 +1041,23 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         }
         let more_resp = circle(ui, more, Id::new(("pl-util", id, "more")), Icon::MoreVert, false, s.surface_container_high, s.on_surface, UTIL_ICON, true);
 
-        // If Library's «Only downloaded» filter is active while online and this
-        // playlist contains streaming tracks, surface a clear 1-tap toggle so
-        // users know why Play/Shuffle filters to downloaded tracks.
-        if state.prefs.library_only_downloaded && !state.network_offline && has_missing {
-            ui.add_space(10.0);
-            let chip_h = 40.0;
-            let (chip_row, _) = ui.allocate_exact_size(vec2(width, chip_h), Sense::hover());
-            let chip_rect = Rect::from_min_size(pos2(chip_row.left() + 16.0, chip_row.top()), vec2((width - 32.0).max(120.0), chip_h));
-            let label = format!("{} · {}", nikgob_core::i18n::home_recs().only_downloaded, mobile().downloaded);
-            if pill_button(ui, chip_rect, Id::new(("pl-dl-only-chip", id)), Icon::DownloadDone, &label, s.secondary_container, s.on_secondary_container, true) {
+        if has_missing && let Some(action) = playlist_missing_action(&d.tracks, &state.downloads.wishlist.items) {
+            let only_downloaded = state.prefs.library_only_downloaded && !state.network_offline;
+            let download_all = local_count == 0 && action == MissingAction::Download(d.tracks.len());
+            let (clear, picked) = download_chips(ui, id, only_downloaded, action, download_all);
+            if clear {
                 out.push(Command::SetPref(nikgob_view::PrefPatch::LibraryOnlyDownloaded(false)));
             }
-        }
-
-        // When the playlist has tracks without local files, inspect wishlist state
-        // so the user clearly sees whether missing tracks can be queued, need
-        // confirmation, or are already waiting in «Хочу скачать».
-        if has_missing && let Some(action) = playlist_missing_action(&d.tracks, &state.downloads.wishlist.items) {
-            ui.add_space(10.0);
-            let dl_h = 48.0;
-            let (dl_row, _) = ui.allocate_exact_size(vec2(width, dl_h), Sense::hover());
-            let dl_rect = Rect::from_min_size(pos2(dl_row.left() + 16.0, dl_row.top()), vec2((width - 32.0).max(120.0), dl_h));
-            match action {
-                MissingAction::Download(n) => {
-                    let label = if local_count > 0 || n < d.tracks.len() - local_count {
-                        format!("{} ({n})", mobile().download_missing)
-                    } else {
-                        // Nothing of it is on the phone: «Скачать все (12)», not the
-                        // «докачать» of a partly kept playlist.
-                        format!("{} ({n})", mobile().download_all)
-                    };
-                    if pill_button(ui, dl_rect, Id::new(("pl-dl-missing", id)), Icon::Download, &label, s.surface_container_high, s.primary, true) {
-                        out.push(Command::DownloadTracks(missing_ids()));
-                    }
-                }
-                MissingAction::Confirm(n) => {
-                    let label = format!("{} ({n})", mobile().confirm_downloads);
-                    if pill_button(
-                        ui,
-                        dl_rect,
-                        Id::new(("pl-dl-missing", id)),
-                        Icon::Download,
-                        &label,
-                        s.primary_container,
-                        s.on_primary_container,
-                        true,
-                    ) {
-                        inner.nav = Some(Route::Downloads(nikgob_view::DownloadsTab::Confirm));
-                    }
-                }
-                MissingAction::InWishlist(n) => {
-                    let label = format!("{} ({n})", mobile().in_wishlist);
-                    if pill_button(
-                        ui,
-                        dl_rect,
-                        Id::new(("pl-dl-missing", id)),
-                        Icon::HourglassEmpty,
-                        &label,
-                        s.secondary_container,
-                        s.on_secondary_container,
-                        true,
-                    ) {
-                        inner.nav = Some(Route::Downloads(nikgob_view::DownloadsTab::Wishlist));
-                    }
+            if picked {
+                match action {
+                    MissingAction::Download(_) => out.push(Command::DownloadTracks(missing_ids())),
+                    MissingAction::Confirm(_) => inner.nav = Some(Route::Downloads(nikgob_view::DownloadsTab::Confirm)),
+                    MissingAction::InWishlist(_) => inner.nav = Some(Route::Downloads(nikgob_view::DownloadsTab::Wishlist)),
                 }
             }
+        } else {
+            ui.add_space(12.0);
         }
-        ui.add_space(12.0);
 
         if !Menu::attach_idle(&more_resp, ("pl-menu", id)) {
             let can_toggle_pin = state.mesh.paired && favorites_profile;
@@ -1709,6 +1759,45 @@ mod tests {
     }
 
     #[test]
+    fn download_chips_centre_and_wrap_only_past_the_phone_margins() {
+        let (filter, action) = download_chip_rects(390.0, Some(150.0), 200.0);
+        let filter = filter.unwrap();
+        assert_eq!((filter.left(), action.right()), (16.0, 374.0));
+        assert_eq!(action.left() - filter.right(), 8.0);
+        assert_eq!(action.bottom(), 48.0);
+
+        let (filter, action) = download_chip_rects(390.0, Some(150.0), 201.0);
+        let filter = filter.unwrap();
+        assert_eq!((filter.center().x, action.center().x), (195.0, 195.0));
+        assert_eq!(filter.bottom(), action.top());
+        assert_eq!(action.bottom(), 96.0);
+
+        let (filter, action) = download_chip_rects(320.0, None, 400.0);
+        assert!(filter.is_none());
+        assert_eq!((action.left(), action.width(), action.bottom()), (16.0, 288.0, 48.0));
+    }
+
+    #[test]
+    fn one_missing_track_and_the_filter_share_a_phone_row() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        let mut height = 0.0;
+        let mut rendered = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(390.0);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let top = ui.next_widget_position().y;
+            assert_eq!(download_chips(ui, LIKED_PLAYLIST, true, MissingAction::Download(1), false), (false, false));
+            height = ui.next_widget_position().y - top;
+        });
+        rendered.textures_delta.clear();
+        assert_eq!(height, 48.0);
+    }
+
+    #[test]
     fn playlist_missing_action_reflects_wishlist_status() {
         let mk_track = |n: u128, has_local: bool| nikgob_view::TrackRow {
             id: TrackId(Uuid::from_u128(n)),
@@ -1756,7 +1845,7 @@ mod tests {
         let t1 = mk_track(1, true);
         let t2 = mk_track(2, false);
         let t3 = mk_track(3, false);
-        assert_eq!(playlist_missing_action(&[t1.clone()], &[]), None);
+        assert_eq!(playlist_missing_action(std::slice::from_ref(&t1), &[]), None);
         assert_eq!(playlist_missing_action(&[t1.clone(), t2.clone(), t3.clone()], &[]), Some(MissingAction::Download(2)));
         assert_eq!(
             playlist_missing_action(&[t1.clone(), t2.clone(), t3.clone()], &[mk_wish(t2.id, WishlistStatus::Searching)]),

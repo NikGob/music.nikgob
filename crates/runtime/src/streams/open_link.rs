@@ -52,6 +52,11 @@ pub enum ParsedLink {
         links: Vec<(Service, String)>,
         tracks: Vec<ShareCardTrack>,
     },
+    /// Quick Connect TV pairing deep link (`nikgob://tv-pair?code=482917` or
+    /// `https://music.nikgob.com/tv?code=482917`).
+    TvPair {
+        code: String,
+    },
 }
 
 /// Decodes `%XX` and `+` sequences in a query parameter value.
@@ -239,6 +244,13 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
             let decoded = percent_decode(inner);
             return parse_music_url_depth(&decoded, share_base, depth + 1);
         }
+        if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("tv-pair") || s.eq_ignore_ascii_case("tv")) {
+            let raw_code = query_param(query_part, "code")
+                .map(percent_decode)
+                .or_else(|| segs.get(1).map(|s| percent_decode(s)))?;
+            let code = crate::tv_pair::normalize_code(&raw_code)?;
+            return Some(ParsedLink::TvPair { code });
+        }
         if segs.len() >= 2 {
             let id = segs[1];
             match segs[0].to_ascii_lowercase().as_str() {
@@ -280,8 +292,13 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
     let path_only = path_only.trim_matches('/');
     let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
 
-    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>`, `/<artist>/<slug>`, and `/pl?d=...` / `/pl#...`).
+    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>`, `/<artist>/<slug>`, `/pl?d=...`, and `/tv?code=...`).
     if matches!(host.as_str(), "music.nikgob.com" | "music-api.nikgob.com") {
+        if segs == ["tv"] {
+            let raw_code = query_param(query, "code").map(percent_decode)?;
+            let code = crate::tv_pair::normalize_code(&raw_code)?;
+            return Some(ParsedLink::TvPair { code });
+        }
         if segs == ["pl"] {
             return parse_stateless_playlist_url(query, fragment);
         }
@@ -574,6 +591,9 @@ impl Worker {
                     links,
                     tracks,
                 });
+            }
+            ParsedLink::TvPair { code } => {
+                self.open_tv_pair_code(code);
             }
         }
     }
@@ -1846,5 +1866,32 @@ mod tests {
                 api_url: "https://music-api.nikgob.com/api/card-by-slug?slug=pl/legacy-song".into(),
             })
         );
+    }
+
+    #[test]
+    fn parses_tv_pair_deep_links_and_web_urls() {
+        assert_eq!(
+            parse_music_url("nikgob://tv-pair?code=482917"),
+            Some(ParsedLink::TvPair { code: "482917".into() })
+        );
+        assert_eq!(
+            parse_music_url("nikgob://tv-pair?code=482%20917"),
+            Some(ParsedLink::TvPair { code: "482917".into() })
+        );
+        assert_eq!(
+            parse_music_url("nikgob://tv-pair/482-917"),
+            Some(ParsedLink::TvPair { code: "482917".into() })
+        );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/tv?code=482917"),
+            Some(ParsedLink::TvPair { code: "482917".into() })
+        );
+        assert_eq!(
+            parse_music_url("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Ftv%3Fcode%3D482917"),
+            Some(ParsedLink::TvPair { code: "482917".into() })
+        );
+        assert_eq!(parse_music_url("nikgob://tv-pair?code=12345"), None);
+        assert_eq!(parse_music_url("https://music.nikgob.com/tv?code=abcdef"), None);
+        assert_eq!(parse_music_url("https://music.nikgob.com/tv"), None);
     }
 }

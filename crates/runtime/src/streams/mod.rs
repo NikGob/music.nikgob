@@ -34,6 +34,7 @@ pub(crate) mod resolve;
 mod schedule;
 mod search;
 mod share;
+pub(crate) use share::DEFAULT_SHARE_API;
 mod songs;
 mod sync;
 mod tracklist;

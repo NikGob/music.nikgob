@@ -45,7 +45,16 @@
     no_audio: ['Аудиовыход недоступен', 'Audio output unavailable'],
     nothing_to_play: ['Очередь пуста', 'Queue is empty'], rate_limited: ['Слишком много запросов. Повторите позже.', 'Too many requests. Try again shortly.'],
     startGuest: ['Начните воспроизведение из медиатеки в гостевом режиме', 'Start Guest playback from the library'],
-    choose: ['Выбрать', 'Select'], edit: ['Ввод', 'Edit'], again: ['Введите токен для нового адреса', 'Enter a token for the new host']
+    choose: ['Выбрать', 'Select'], edit: ['Ввод', 'Edit'], again: ['Введите токен для нового адреса', 'Enter a token for the new host'],
+    pairScan: ['Наведите камеру телефона', 'Scan with your phone camera'],
+    pairWaiting: ['Ожидание подключения', 'Waiting for connection'],
+    pairConnecting: ['Подключаемся…', 'Connecting…'],
+    pairRefreshing: ['Обновляем код…', 'Refreshing code…'],
+    pairOffline: ['Не удалось получить код', 'Could not get a code'],
+    pairNewCode: ['Новый код', 'New code'],
+    pairManual: ['Ввести вручную', 'Enter manually'],
+    pairByCode: ['Подключить по коду / QR', 'Connect with code / QR'],
+    pairPress: ['Нажать', 'Confirm']
   };
   root.translate = (key, lang) => Object.prototype.hasOwnProperty.call(strings, key) ?
     strings[key][lang === 'en' ? 1 : 0] : '';

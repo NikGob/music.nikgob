@@ -1171,6 +1171,12 @@ impl Settings {
         if let Some(e) = &m.error {
             parts::error(ui, &e.text_in(nikgob_core::i18n::locale()));
         }
+        // Quick Connect TV pairing row (works independently of Mesh pairing state).
+        let mesh_i18n = nikgob_core::i18n::mesh_in(loc);
+        group_title(ui, mesh_i18n.kind_tv);
+        if category_row(ui, "set-connect-tv", (0, 1), Icon::Tv, mesh_i18n.connect_tv, mesh_i18n.tv_pair_mobile_sub) {
+            nikgob_md3e::screens::tv_pair_dialog::request_open(ui.ctx());
+        }
         if !m.enabled {
             return;
         }

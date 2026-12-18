@@ -45,6 +45,9 @@ test('bridge handles file-origin preflight, REST, media ranges and restricted ro
   assert.equal((await fetch(base+'/v1/state',{headers:{Origin:'https://example.org'}})).status,403);
   assert.equal((await fetch(base+'/v1/playlists',{method:'POST',headers})).status,404);
   assert.equal((await fetch(base+'/scripts/preview.mjs')).status,404);
+  const qrAsset=await fetch(base+'/js/qr.js');
+  assert.equal(qrAsset.status,200);
+  assert.equal(qrAsset.headers.get('content-type'),'text/javascript');
   assert.equal(calls.length,2);
   for (const kind of ['albums','artists','tracks']) {
     const route='/v1/'+kind+'?offset=6&limit=6&local_only=1';

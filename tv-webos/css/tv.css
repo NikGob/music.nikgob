@@ -45,13 +45,84 @@ main { height:836px; padding-top:30px }
 footer { position:absolute; bottom:40px; right:94px; left:94px; height:50px; color:var(--soft); font-size:25px }
 footer b { flex:1 }
 footer span { display:flex; align-items:center; color:#e7e5f1; margin-right:42px }
-.setup footer span { margin-right:0; font-weight:bold }
+.setup footer span,.pair footer span { margin-right:0; font-weight:bold }
 footer i { width:20px; height:20px; margin-right:14px; border-radius:50% }
 .c0 { background:#fc667a }.c1 { background:#6ce4ac }.c2 { background:#ffd26e }.c3 { background:#85aaff }
 #connection { color:#ffcb86 }
 #toast { position:absolute; z-index:5; bottom:120px; left:50%; transform:translateX(-50%); padding:22px 40px; border-radius:22px; background:#fff0d6; color:#281c13; width:max-content; max-width:1420px; text-align:center }
 .center { height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center }
 .center h2 { margin-bottom:44px }
+#tv.pair {
+  --pair-spring:350ms cubic-bezier(.42,1.67,.21,.9);
+  --pair-lilac:#d7c3ff;
+  background:
+    radial-gradient(ellipse 55% 85% at 14% 48%,rgba(124,82,163,.58),transparent 82%),
+    radial-gradient(ellipse 47% 65% at 79% 4%,rgba(140,67,98,.37),transparent 85%),
+    radial-gradient(ellipse 44% 42% at 70% 91%,rgba(95,65,136,.24),transparent 90%),#141017;
+}
+/* Offset the odd-height QR by half a pixel to align its grid with the canvas. */
+.pair main { display:flex; align-items:center; justify-content:center; padding:0 0 1px }
+.pair-panel {
+  width:1660px; padding:64px; display:flex; align-items:center; border-radius:64px;
+  background:radial-gradient(ellipse 65% 120% at 5% 10%,#50395c,transparent 90%),
+    linear-gradient(125deg,#33283e,#29212e 72%,#30232f);
+  box-shadow:inset 0 2px 0 rgba(255,235,255,.1),0 20px 52px rgba(13,6,18,.32);
+}
+/* 45 modules including the quiet zone, at 13 logical pixels per module. */
+.qr-card {
+  flex:none; width:585px; height:585px; border-radius:36px; overflow:hidden;
+  background:#ffffff; display:grid; place-items:center;
+  box-shadow:0 0 0 12px rgba(239,217,255,.15),0 8px 20px rgba(15,6,23,.32),0 28px 56px rgba(12,5,20,.46);
+}
+.qr-card svg[role=img] { width:100%; height:100%; stroke:none; stroke-width:0; display:block }
+.qr-card svg[aria-hidden] { width:132px; height:132px; color:#796b85 }
+.qr-loading { width:84px; height:84px; border-radius:50%; border:7px solid #e6e3f2; border-top-color:#5b468b; animation:spin .9s linear infinite }
+.pair-info-col { margin-left:100px; display:flex; flex-direction:column; align-items:flex-start }
+.pair-info-col h1 { font-size:56px; line-height:1.2; letter-spacing:-1.6px; color:#fff6ff }
+.pair-steps,.pair-steps li,.pair-status,.pair-actions,.pair-code,.pair-group { display:flex; align-items:center }
+.pair-steps { list-style:none; margin:24px 0 44px; padding:0; font-size:29px; color:#ebdeef }
+.pair-steps li+li { margin-left:32px }
+.pair-steps b {
+  width:48px; line-height:48px; text-align:center; margin-right:14px; border-radius:24px;
+  background:#564066; color:#f3e5ff; font-size:27px;
+}
+.pair-code { font-size:124px; line-height:1; font-weight:750; font-variant-numeric:tabular-nums; color:#fffaff }
+.pair-group+.pair-group { margin-left:44px }
+.pair-digit {
+  display:flex; align-items:center; justify-content:center; width:126px; height:164px; border-radius:28px;
+  background:linear-gradient(165deg,#594766,#44364e);
+  box-shadow:inset 0 2px 0 rgba(255,239,255,.18),0 4px 0 #382a41,0 10px 18px rgba(10,4,14,.2);
+}
+.pair-digit+.pair-digit { margin-left:10px }
+.pair-code[aria-hidden] .pair-digit { color:#bfafca; font-size:80px }
+.pair-status {
+  margin-top:32px; padding:0 26px; height:60px; border-radius:30px; font-size:29px;
+  color:#e9dfed; background:#1f1925; font-variant-numeric:tabular-nums;
+}
+.pulse-dot { position:relative; margin-right:18px; width:16px; height:16px; border-radius:50%; background:#7ae8b2 }
+.pulse-dot:before { content:""; position:absolute; width:100%; height:100%; border-radius:50%; background:inherit; animation:pulse 2.4s ease-in-out infinite }
+.pair-status.offline { color:#ffdac5; background:#392629 }
+.pair-status.offline .pulse-dot { background:#ffaa7a }
+.pair-actions { margin-top:52px }
+.pair-actions button,.pair .language {
+  color:#f5eafa; background:#473a50; border-radius:48px;
+  transition:transform var(--pair-spring),background-color 150ms cubic-bezier(.31,.94,.34,1);
+}
+.pair-actions button { height:84px; padding:0 40px; font-size:30px; font-weight:600 }
+.pair-actions button+button { margin-left:36px }
+.pair-actions button.primary { color:#321c4a; background:var(--pair-lilac) }
+.pair-actions button:hover,.pair-actions button:focus,.pair .language:hover,.pair .language:focus { background:#5a4a65 }
+.pair-actions button.primary:hover,.pair-actions button.primary:focus { background:#e4d6ff }
+.pair-actions button:focus,.pair .language:focus {
+  transform:scale(1.05);
+  box-shadow:0 0 0 5px #1a1021,0 0 0 11px #fff,0 12px 28px rgba(10,4,14,.4);
+}
+.pair-actions button:active { transform:scale(.97) }
+.pair-entry { width:100%; height:68px; margin-bottom:20px; background:#3a2f63; color:#efe9ff; font-size:28px; font-weight:600 }
+.pair-entry:hover { background:#493c7a }
+.pair-entry:focus { background:#594a91 }
+@keyframes pulse { 0%,100% { transform:scale(1.3); opacity:.32 } 50% { transform:scale(2); opacity:.08 } }
+@keyframes spin { to { transform:rotate(360deg) } }
 .setup main { display:flex; align-items:center; justify-content:space-between; padding:26px 52px 0 0 }
 .poster { width:795px; text-align:center }
 .poster p { white-space:normal; width:620px; margin:34px auto 0; font-size:30px; color:#d5cee9; line-height:1.42 }
@@ -69,18 +140,18 @@ footer i { width:20px; height:20px; margin-right:14px; border-radius:50% }
 .art i+i { color:#e2caff; font-size:78px; left:24px; top:455px; right:auto }
 .art i+i+i { font-size:46px; top:126px; left:57px }
 .form { width:824px }
-.form p { margin:16px 0 34px; font-size:28px }
-.slots button,.modes button { flex:auto; padding:0 16px; height:70px; font-size:27px }
+.form p { margin:12px 0 22px; font-size:28px }
+.slots button,.modes button { flex:auto; padding:0 16px; height:66px; font-size:27px }
 .slots button+button,.modes button+button,.actions button+button { margin-left:20px }
-label { display:block; font-size:26px; color:#d9d7e5; margin-top:26px }
-label span { position:relative; display:block; margin-top:12px }
-label svg { position:absolute; top:26px; left:26px; z-index:2; color:var(--accent) }
-input { width:100%; height:86px; border:2px solid #575569; border-radius:20px; padding-left:86px; color:white; font-size:34px; background:#1b1b27 }
+label { display:block; font-size:25px; color:#d9d7e5; margin-top:18px }
+label span { position:relative; display:block; margin-top:10px }
+label svg { position:absolute; top:22px; left:26px; z-index:2; color:var(--accent) }
+input { width:100%; height:78px; border:2px solid #575569; border-radius:20px; padding-left:86px; color:white; font-size:32px; background:#1b1b27 }
 input::placeholder { color:#9391a8 }
 input:not([readonly]) { border-color:var(--accent); background:#37304d }
-.modes { margin-top:36px }
-.actions { margin-top:34px }
-.actions .primary { flex:1; height:88px }
+.modes { margin-top:24px }
+.actions { margin-top:24px }
+.actions .primary { flex:1; height:80px }
 .hero { height:338px; border-radius:44px; padding:42px 64px; position:relative; overflow:hidden; background:linear-gradient(115deg,#342758,#5b468b 60%,#bb90b9) }
 .hero .art { position:absolute; right:90px; top:-125px; transform:rotate(12deg) }
 .hero h1 { margin:18px 0 32px; font-size:76px }
@@ -168,4 +239,9 @@ input:not([readonly]) { border-color:var(--accent); background:#37304d }
 aside { position:absolute; right:0; top:0; width:965px; height:100%; padding:56px; z-index:4; background:#171721; box-shadow:-1920px 0 0 1920px #070710b8 }
 aside .section { margin:0 0 44px }
 aside .row { height:96px }
-@media (prefers-reduced-motion:reduce) { button,#tv { transition:none } }
+@media (prefers-reduced-motion:reduce) {
+  button,#tv { transition:none }
+  .pulse-dot:before,.qr-loading { animation:none }
+  .pair-actions button,.pair .language { transition:none }
+  .pair-actions button:focus,.pair-actions button:active,.pair .language:focus { transform:none }
+}

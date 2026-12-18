@@ -8,7 +8,9 @@
 		| 'moon'
 		| 'expand'
 		| 'chevron'
-		| 'home';
+		| 'home'
+		| 'tv'
+		| 'copy';
 </script>
 
 <script lang="ts">
@@ -50,6 +52,12 @@
 		<path d="M9.5 6l6 6-6 6" />
 	{:else if name === 'home'}
 		<path d="M4 10.5L12 4l8 6.5V19a1 1 0 0 1-1 1h-4.5v-5.5h-5V20H5a1 1 0 0 1-1-1z" />
+	{:else if name === 'tv'}
+		<rect x="2.5" y="4.5" width="19" height="13" rx="2.5" />
+		<path d="M8.5 20.5h7" />
+	{:else if name === 'copy'}
+		<rect x="9" y="9" width="11" height="11" rx="2" />
+		<path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1" />
 	{/if}
 </svg>
 

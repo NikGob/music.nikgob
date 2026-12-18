@@ -2,6 +2,8 @@
   'use strict';
   const enc = encodeURIComponent;
   const kinds = ['track', 'album', 'artist', 'playlist'];
+  const PAIR_API_BASE = 'https://music-api.nikgob.com';
+  const PAIR_WEB_BASE = 'https://music.nikgob.com/tv';
   class ApiError extends Error {
     constructor(code, status = 0, message = code) {
       super(message);
@@ -175,7 +177,60 @@
       return () => { closed = true; clearTimeout(timer); source.close(); };
     }
   }
-  const api = { Api, ApiError, stateOf, origin };
+  async function pairJson(url, body, request = fetch, controller = new AbortController()) {
+    const options = {
+      method: body !== undefined ? 'POST' : 'GET',
+      signal: controller.signal,
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer'
+    };
+    if (body !== undefined) {
+      options.headers = { 'Content-Type': 'application/json' };
+      options.body = JSON.stringify(body);
+    }
+    const timer = setTimeout(() => controller.abort(), 9000);
+    try {
+      const response = await request(url, options);
+      const data = await response.json().catch(() => null);
+      return { status: response.status, ok: response.ok, data };
+    } catch (_) {
+      throw new ApiError(controller.signal.aborted ? 'timeout' : 'network');
+    } finally { clearTimeout(timer); }
+  }
+
+  async function startPairing(device = 'LG webOS TV', request = fetch, controller, base = PAIR_API_BASE) {
+    const { ok, status, data } = await pairJson(base + '/api/tv-pair/start', { device }, request, controller);
+    if (!ok) throw new ApiError(status === 429 ? 'rate_limited' : 'network', status, data && data.error);
+    if (!data || !/^\d{6}$/.test(String(data.code || '')) || !data.pair_id || !data.poll_secret)
+      throw new ApiError('invalid', status);
+    return {
+      code: String(data.code),
+      pair_id: String(data.pair_id),
+      poll_secret: String(data.poll_secret),
+      expires_in: Number.isFinite(data.expires_in) ? data.expires_in : 300
+    };
+  }
+
+  async function pollPairing(pairId, pollSecret, request = fetch, controller, base = PAIR_API_BASE) {
+    const url = base + '/api/tv-pair/poll?id=' + enc(pairId) + '&secret=' + enc(pollSecret);
+    const { ok, status, data } = await pairJson(url, undefined, request, controller);
+    if (status === 404) return { status: 'expired' };
+    if (!ok) throw new ApiError(status === 429 ? 'rate_limited' : 'network', status, data && data.error);
+    if (!data || !data.status) throw new ApiError('invalid', status);
+    return data;
+  }
+
+  function pairUrl(code) {
+    return PAIR_WEB_BASE + '?code=' + enc(String(code).replace(/[\s-]+/g, ''));
+  }
+
+  function formatCode(code) {
+    const clean = String(code || '').replace(/[\s-]+/g, '');
+    return clean.length === 6 ? clean.slice(0, 3) + ' ' + clean.slice(3) : clean;
+  }
+
+  const api = { Api, ApiError, stateOf, origin, PAIR_API_BASE, PAIR_WEB_BASE, startPairing, pollPairing, pairUrl, formatCode };
   if (typeof module !== 'undefined') module.exports = api;
   else root.TVApi = api;
 })(globalThis);

@@ -23,7 +23,9 @@
     lock: 'M5 10H19V21H5ZM8 10V7a4 4 0 0 1 8 0V10M12 15V17',
     mute: 'M3 9H7L13 4V20L7 15H3ZM17 9L23 15M23 9L17 15',
     repeat: 'M3 11V9Q3 6 6 6H21L17 2M21 13V15Q21 18 18 18H3L7 22',
-    stop: 'M5 5H19V19H5Z'
+    stop: 'M5 5H19V19H5Z',
+    qr: 'M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H17V17H14ZM18 18H21V21H18ZM14 20H16M20 14V16',
+    refresh: 'M20 12A8 8 0 1 1 17.6 6.3M20 4V9H15'
   };
   const icon = key => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[key] + '"/></svg>';
   const button = (cmd, label, cls = '', title = '') => '<button data-do="' + esc(cmd) + '" class="' + cls +
@@ -36,7 +38,7 @@
   try { prefs = JSON.parse(localStorage.getItem('tv1')) || {}; } catch (_) {}
   let lang = prefs.lang === 'en' ? 'en' : 'ru', slot = prefs.slot || 'pc';
   let api, player, remote = false, session = false, view, history = [], draft, searchLang;
-  let revision = 0, connecting, timer, idle, queuePage, queueRevision = 0, queueRows;
+  let revision = 0, connecting, pairState = null, timer, idle, queuePage, queueRevision = 0, queueRows;
   let lyrics = [], lastLine, lastWord, shownId, lyricPage = 0, previewTimer;
   let picks = [], page, rows = [], pending = false;
   const t = key => translate(key, lang);
@@ -83,18 +85,32 @@
     if (e.target.matches && e.target.matches('.cover img')) e.target.remove();
   }, true);
 
+  function hasSavedHost() {
+    return ['pc', 'pi', 'phone'].some(k => prefs[k] && prefs[k].host && prefs[k].token &&
+      prefs[k].host.trim() && prefs[k].token.trim());
+  }
+  function stopPairing() {
+    if (!pairState) return;
+    clearTimeout(pairState.pollTimer);
+    clearInterval(pairState.tickTimer);
+    if (pairState.controller) pairState.controller.abort();
+    pairState = null;
+  }
+
   function chrome() {
     document.documentElement.lang = lang;
     const setup = view.type === 'setup';
+    const pair = view.type === 'pair';
+    const preAuth = setup || pair;
     const brand = '<div class="brand"><img src="assets/mark.svg" alt="">music<span>.nikgob</span></div>';
     const badge = '<span class="guest">' + icon('guest') + t('guest') + '</span>';
-    $('header').innerHTML = brand + (setup ? badge + button('lang', icon('lang') +
+    $('header').innerHTML = brand + (preAuth ? badge + button('lang', icon('lang') +
       (lang === 'ru' ? 'Русский' : 'English'), 'language') :
       '<nav>' + ['home', 'library', 'search', 'now'].map(key => button(key,
         (key === 'search' ? icon('search') : '') + t(key), view.type === key ? 'selected' : '')).join('') +
       '</nav>' + badge + button('setup', icon('settings'), 'circle', t('settings')));
-    $('footer').innerHTML = setup ?
-      '<span>← ↑ ↓ →</span> &nbsp; ' + t('choose') + '　 <span>OK</span> &nbsp; ' + t('edit') +
+    $('footer').innerHTML = preAuth ?
+      '<span>← ↑ ↓ →</span> &nbsp; ' + t('choose') + '　 <span>OK</span> &nbsp; ' + t(pair ? 'pairPress' : 'edit') +
       '<b></b>↩ &nbsp;' + t('back') :
       ['home','search','queue','settings'].map((key,i) => '<span><i class="c' + i + '"></i>' + t(key) + '</span>').join('') +
       '<b></b><span id="connection">' + (player && player.offline ? t('offline') : '') +
@@ -123,6 +139,7 @@
 
   function render() {
     ++revision;
+    stopPairing();
     clearTimeout(previewTimer);
     lyrics = [];
     queueRows = rows = picks = [];
@@ -135,11 +152,152 @@
     chrome();
     main.innerHTML = '';
     switch (view.type) {
+      case 'pair': renderPair(); break;
       case 'setup': setup(); break;
       case 'home': renderHome(); break;
       case 'search': keyboard(); break;
       case 'library': library(); break;
       case 'now': now(); break;
+    }
+  }
+
+  function updatePairCountdown() {
+    if (!pairState || !pairState.expiresAt || pairState.connecting) return;
+    const leftMs = Math.max(0, pairState.expiresAt - Date.now());
+    const statusText = $('#pairStatusText');
+    if (statusText) statusText.textContent = t('pairWaiting') + ' · ' + time(leftMs);
+    if (leftMs === 0) {
+      const rev = pairState.rev;
+      startPairSession(rev);
+    }
+  }
+
+  function renderPair() {
+    const group = '<span class="pair-group" aria-hidden="true">' +
+      '<span class="pair-digit">·</span>'.repeat(3) + '</span>';
+    const keyboardIcon = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+      '<rect x="2" y="5" width="20" height="14" rx="3"/>' +
+      '<path d="M6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M9 15h6"/></svg>';
+    main.innerHTML = '<section class="pair-panel"><div class="qr-card" id="pairQr"></div>' +
+      '<div class="pair-info-col"><h1 id="pairTitle"></h1>' +
+      '<ol class="pair-steps"><li><b>1</b><span id="pairScan"></span></li>' +
+      '<li><b>2</b><span id="pairConfirm"></span></li></ol>' +
+      '<div class="pair-code" id="pairCode" role="img">' + group + ' ' + group + '</div>' +
+      '<div class="pair-status" id="pairStatus"><i class="pulse-dot"></i><span id="pairStatusText"></span></div>' +
+      '<div class="pair-actions">' +
+      button('pairRefresh', icon('refresh') + '<span></span>', 'primary') +
+      button('pairManual', keyboardIcon + '<span></span>') + '</div></div></section>';
+    refreshPairLabels(true);
+    startPairSession(revision);
+  }
+
+  function refreshPairLabels(initial = false) {
+    if (!initial) chrome();
+    const ru = lang === 'ru';
+    $('#pairTitle').textContent = ru ? 'Подключение телевизора' : 'Connect your TV';
+    $('#pairScan').textContent = ru ? t('pairScan') : 'Point your phone camera';
+    $('#pairConfirm').textContent = ru ? 'Подтвердите вход' : 'Confirm sign-in';
+    $('[data-do=pairRefresh] span').textContent = t('pairNewCode');
+    $('[data-do=pairManual] span').textContent = t('pairManual');
+    if (pairState && pairState.connecting) $('#pairStatusText').textContent = t('pairConnecting');
+    else if (pairState && pairState.expiresAt) updatePairCountdown();
+    else $('#pairStatusText').textContent = t($('#pairStatus').classList.contains('offline') ? 'pairOffline' : 'pairRefreshing');
+    focus(initial ? view.focus || 'pairRefresh' : 'lang');
+  }
+
+  async function startPairSession(rev) {
+    stopPairing();
+    if (rev !== revision || !view || view.type !== 'pair') return;
+    const ctrl = new AbortController();
+    const st = { rev, controller: ctrl, pollTimer: null, tickTimer: null, expiresAt: 0, connecting: false };
+    pairState = st;
+    const statusBox = $('#pairStatus');
+    const statusText = $('#pairStatusText');
+    const qrBox = $('#pairQr');
+    const codeEl = $('#pairCode');
+    const digits = codeEl.querySelectorAll('.pair-digit');
+    // Retire both representations of the old session before awaiting a new one.
+    codeEl.setAttribute('aria-hidden', 'true');
+    codeEl.removeAttribute('aria-label');
+    digits.forEach(el => { el.textContent = '·'; });
+    qrBox.innerHTML = '<div class="qr-loading"></div>';
+    statusBox.classList.remove('offline');
+    statusText.textContent = t('pairRefreshing');
+    try {
+      const data = await TVApi.startPairing('LG webOS TV', fetch, ctrl);
+      if (pairState !== st || rev !== revision) return;
+      qrBox.innerHTML = TVQr.renderSvg(TVApi.pairUrl(data.code));
+      digits.forEach((el, i) => { el.textContent = data.code[i]; });
+      codeEl.setAttribute('aria-label', TVApi.formatCode(data.code));
+      codeEl.removeAttribute('aria-hidden');
+      st.code = data.code;
+      st.pairId = data.pair_id;
+      st.pollSecret = data.poll_secret;
+      st.expiresAt = Date.now() + data.expires_in * 1000;
+      updatePairCountdown();
+      st.tickTimer = setInterval(updatePairCountdown, 1000);
+      st.pollTimer = setTimeout(() => pollPairOnce(st), 2000);
+    } catch (_) {
+      if (pairState !== st || rev !== revision) return;
+      qrBox.innerHTML = icon('qr');
+      statusBox.classList.add('offline');
+      statusText.textContent = t('pairOffline');
+    }
+  }
+
+  async function pollPairOnce(st) {
+    if (pairState !== st || st.rev !== revision || st.connecting) return;
+    if (st.expiresAt && Date.now() >= st.expiresAt) return startPairSession(st.rev);
+    const ctrl = new AbortController();
+    st.controller = ctrl;
+    try {
+      const res = await TVApi.pollPairing(st.pairId, st.pollSecret, fetch, ctrl);
+      if (pairState !== st || st.rev !== revision) return;
+      if (res.status === 'expired') return startPairSession(st.rev);
+      if (res.status === 'approved') return completePairing(st, res);
+      if (Number.isFinite(res.expires_in) && res.expires_in > 0) {
+        st.expiresAt = Math.min(st.expiresAt, Date.now() + res.expires_in * 1000);
+      }
+      st.pollTimer = setTimeout(() => pollPairOnce(st), 2000);
+    } catch (_) {
+      if (pairState !== st || st.rev !== revision) return;
+      st.pollTimer = setTimeout(() => pollPairOnce(st), 3000);
+    }
+  }
+
+  async function completePairing(st, res) {
+    st.connecting = true;
+    clearTimeout(st.pollTimer);
+    clearInterval(st.tickTimer);
+    const statusText = $('#pairStatusText');
+    if (statusText) statusText.textContent = t('pairConnecting');
+    const attempt = new AbortController();
+    st.controller = attempt;
+    const targetSlot = ['pc', 'pi', 'phone'].includes(res.slot) ? res.slot : 'pc';
+    const isRemote = Boolean(res.remote);
+    try {
+      const client = new TVApi.Api(res.host, res.token);
+      const state = await client.connect(isRemote, attempt);
+      if (pairState !== st || st.rev !== revision) return;
+      stopPairing();
+      if (player) player.close();
+      api = client;
+      slot = targetSlot;
+      remote = isRemote;
+      prefs[slot] = { host: res.host, token: res.token, remote: isRemote, label: res.label || '' };
+      prefs.slot = slot;
+      save();
+      draft = null;
+      session = false;
+      player = new TVPlayer.Player(api, remote, changed, fail);
+      if (remote) player.follow(state);
+      home();
+    } catch (e) {
+      if (pairState !== st || st.rev !== revision) return;
+      draft = { host: res.host || '', token: res.token || '', remote: isRemote };
+      slot = targetSlot;
+      fail(e);
+      startPairSession(st.rev);
     }
   }
 
@@ -155,7 +313,8 @@
       '<input readonly autocomplete="off" spellcheck="false" data-do="' + key + '" type="' +
       (key === 'token' ? 'password' : 'text') + '" placeholder="' + hint + '" maxlength="128"></span></label>';
     main.innerHTML = '<section class="poster">' + vinyl() + '<p>' + t('privacy') + '</p></section>' +
-      '<section class="form"><h1>' + t('connect') + '</h1><p>' + t('intro') + '</p><div class="slots">' +
+      '<section class="form"><h1>' + t('connect') + '</h1><p>' + t('intro') + '</p>' +
+      button('pair', icon('qr') + t('pairByCode'), 'pair-entry') + '<div class="slots">' +
       ['pc','pi','phone'].map(k => button('slot-' + k, icon(k) + t(k) + (prefs[k] ? ' •' : ''),
         k === slot ? 'selected' : '')).join('') + '</div>' + field('host', 'tv', '192.168.1.10:47210') +
       field('token', 'lock', 'nk_…') + '<div class="modes">' +
@@ -642,12 +801,23 @@
       }
       return;
     }
+    if (view.type === 'pair') {
+      if (cmd === 'lang') {
+        lang = lang === 'ru' ? 'en' : 'ru';
+        save();
+        return refreshPairLabels();
+      }
+      if (cmd === 'pairRefresh') return startPairSession(revision);
+      if (cmd === 'pairManual') return go({ type: 'setup' });
+      return;
+    }
     if (view.type === 'setup') {
       if (connecting) {
         cancelConnect();
         if (cmd === 'connect') return;
       }
       readDraft();
+      if (cmd === 'pair') return go({ type: 'pair' });
       if (key === 'slot') return chooseSlot(arg);
       if (cmd === 'lang') {
         lang = lang === 'ru' ? 'en' : 'ru';
@@ -792,7 +962,7 @@
       if (el && el.tagName === 'INPUT') edit(el);
       else if (active && scope().contains(el)) el.click();
     } else if (cmd === 'back') back();
-    else if (view.type !== 'setup') {
+    else if (view.type !== 'setup' && view.type !== 'pair') {
       const shortcut = {red:'home', green:'search', yellow:'queue', blue:'setup'};
       if (shortcut[cmd]) act(shortcut[cmd]);
       else if (cmd === 'pageDown' || cmd === 'pageUp') {
@@ -805,13 +975,20 @@
     }
   });
   window.addEventListener('resize', resize);
-  window.addEventListener('pagehide', () => { if (player) player.close(); });
+  window.addEventListener('pagehide', () => { stopPairing(); if (player) player.close(); });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden && player && !remote && player.audio) player.control('pause');
     if (!document.hidden) wake();
   });
   resize();
   setInterval(tick, 100);
-  go({type:'setup'}, true);
-  if (prefs[slot] && draft.host && draft.token && draft.host.trim() && draft.token.trim()) connect();
+  if (!hasSavedHost()) {
+    go({ type: 'pair' }, true);
+  } else {
+    if (!prefs[slot] || !prefs[slot].host || !prefs[slot].token) {
+      slot = ['pc', 'pi', 'phone'].find(k => prefs[k] && prefs[k].host && prefs[k].token) || slot;
+    }
+    go({ type: 'setup' }, true);
+    if (prefs[slot] && draft.host && draft.token && draft.host.trim() && draft.token.trim()) connect();
+  }
 })();

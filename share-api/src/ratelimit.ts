@@ -222,3 +222,9 @@ export const playlistGlobalDailyLimiter = new SlidingWindowLimiter(
 	envPositiveInt('PLAYLIST_DAILY_CAP', 500),
 	24 * 60 * 60 * 1000
 );
+
+// Ephemeral in-memory TV Quick Connect pairing limits (`/api/tv-pair/*`)
+export const tvPairStartLimiter = new SlidingWindowLimiter(15, 10 * 60 * 1000);
+export const tvPairInfoLimiter = new SlidingWindowLimiter(30, 5 * 60 * 1000);
+export const tvPairApproveLimiter = new SlidingWindowLimiter(15, 10 * 60 * 1000);
+export const tvPairPollLimiter = new SlidingWindowLimiter(240, 5 * 60 * 1000);

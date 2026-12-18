@@ -64,6 +64,7 @@ mod library_ops;
 mod playback;
 mod prefs_ops;
 mod scrobble;
+mod tv_pair;
 mod update;
 #[cfg(test)]
 mod perf;
@@ -423,6 +424,8 @@ struct Worker {
     /// Monotonic generation bumped on every user playback/route intent so stale
     /// asynchronous sonic-route or open-link resolutions never hijack newer choices.
     play_intent_gen: u64,
+    /// Monotonic generation for Quick Connect TV pairing requests.
+    tv_pair_gen: u64,
 }
 
 /// Work a background thread hands back to the worker's loop: what it is
@@ -714,6 +717,7 @@ impl Worker {
             updater,
             cloud: cloud_backup::CloudBackupKeep::default(),
             play_intent_gen: 0,
+            tv_pair_gen: 0,
         }
     }
 

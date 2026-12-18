@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 const root = fileURLToPath(new URL('../', import.meta.url));
 export const files = ['index.html', 'appinfo.json', 'css/tv.css', 'assets/mark.svg',
   'assets/icon.png', 'assets/large.png', 'fonts/CarmelUIHebrew-Regular.woff2',
-  ...['i18n','api','player','nav','app'].map(n => 'js/' + n + '.js')];
+  ...['i18n','qr','api','player','nav','app'].map(n => 'js/' + n + '.js')];
 
 function tar(entries) {
   const buffers = [];

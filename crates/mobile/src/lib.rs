@@ -36,6 +36,7 @@ mod search;
 mod settings;
 mod sheets;
 mod text;
+mod tv_pair;
 mod update_banner;
 #[cfg(feature = "host")]
 pub mod web_images;
@@ -165,6 +166,7 @@ pub struct MobileUi {
     output: output::OutputSheet,
     sleep: sheets::SleepSheet,
     lyrics_sheet: sheets::LyricsSheet,
+    tv_pair: tv_pair::TvPairSheet,
     settings: settings::Settings,
     onboarding: onboarding::Onboarding,
     worlds: worlds::Worlds,
@@ -197,6 +199,7 @@ impl MobileUi {
             output: output::OutputSheet::default(),
             sleep: sheets::SleepSheet::default(),
             lyrics_sheet: sheets::LyricsSheet::default(),
+            tv_pair: tv_pair::TvPairSheet::default(),
             settings: settings::Settings::default(),
             onboarding: onboarding::Onboarding::default(),
             worlds: worlds::Worlds::default(),
@@ -239,6 +242,7 @@ impl MobileUi {
     /// page or return from another tab to Главная.
     pub fn can_go_back(&self) -> bool {
         self.settings.has_dialog()
+            || self.tv_pair.is_open()
             || self.library.has_overlay()
             || self.lyrics_sheet.is_open()
             || self.sleep.is_open()
@@ -290,6 +294,9 @@ impl MobileUi {
         }
         if self.settings.has_dialog() {
             self.settings.close_dialog();
+            true
+        } else if self.tv_pair.is_open() {
+            self.tv_pair.close(out);
             true
         } else if self.library.has_overlay() {
             self.library.close_overlay();
@@ -676,6 +683,7 @@ impl MobileUi {
             && !self.output.is_open()
             && !self.sleep.is_open()
             && !self.lyrics_sheet.is_open()
+            && !self.tv_pair.is_open()
             && !self.settings.has_dialog()
             && !self.library.has_overlay()
             && !self.shell.has_overlay(&ctx)
@@ -712,6 +720,7 @@ impl MobileUi {
                 || self.output.is_open()
                 || self.sleep.is_open()
                 || self.lyrics_sheet.is_open()
+                || self.tv_pair.is_open()
                 || self.settings.has_dialog()
                 || self.library.has_overlay()
                 || self.shell.has_overlay(&ctx)
@@ -792,6 +801,7 @@ impl MobileUi {
             || self.output.is_open()
             || self.sleep.is_open()
             || self.lyrics_sheet.is_open()
+            || self.tv_pair.is_open()
             || self.settings.has_dialog()
             || self.library.has_overlay()
             || self.shell.has_overlay(&ctx)
@@ -872,6 +882,7 @@ impl MobileUi {
             self.go(Route::Devices, now, out);
         }
         self.sleep.show(&ctx, state, out);
+        self.tv_pair.show(&ctx, state, out);
         if self.lyrics_sheet.show(&ctx, state, out) {
             self.player.close(now, state);
             self.select(Tab::Settings, now, out);

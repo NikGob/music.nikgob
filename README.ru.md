@@ -9,7 +9,7 @@
 Автор — **[NikGob](https://github.com/NikGob)**
 
 [![English](https://img.shields.io/badge/README-English-2b6cb0?style=for-the-badge)](README.md)
-[![Version](https://img.shields.io/badge/version-0.2.2-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
+[![Version](https://img.shields.io/badge/version-0.2.3-d97706?style=for-the-badge)](https://github.com/NikGob/music.nikgob/releases)
 [![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-4b5563?style=for-the-badge)](LICENSE.md)
 
 <br />
@@ -21,7 +21,7 @@
 ---
 
 > [!WARNING]
-> **Ранняя версия (`v0.2.2`) — продукт сырой и требует обкатки**
+> **Ранняя версия (`v0.2.3`) — продукт сырой и требует обкатки**
 >
 > Это плеер, который делался для себя и теперь открыт для тестирования. Сейчас в нём много мест, требующих тестирования и доводки:
 > - **Spotify и SoundCloud** работают, но **очень мало тестировались вживую** на разных типах подписок, региональных ограничениях, лимитах запросов и переключении между устройствами.
@@ -83,13 +83,13 @@
 ## Установка и сборка
 
 ### Готовые сборки
-Скачать актуальную версию `v0.2.2` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
-- **Windows (`x86_64`)**: `music.nikgob-0.2.2.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
-- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.2-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
-- **Linux (`x86_64`)**: архив `music.nikgob-0.2.2-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.2.2-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: `music.nikgob-0.2.2-nixos-x86_64.tar.gz` — лёгкий готовый архив (~30 МБ без компиляции Rust: `install.sh` подтягивает стандартные зависимости nixpkgs с `cache.nixos.org`), либо сборка из `flake.nix` (включая `nikgobd`).
-- **Linux-сервер без окна (`x86_64` и `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.2-linux-x86_64.tar.gz` и `nikgobd-0.2.2-linux-aarch64.tar.gz` — автономный консольный демон (без GUI-зависимостей) с пользовательским и системным юнитами `systemd` и Docker/Compose.
-- **LG webOS TV**: `music.nikgob-0.2.2-webos.ipk` — лёгкий клиент для домашней сети.
+Скачать актуальную версию `v0.2.3` можно в разделе [**Releases**](https://github.com/NikGob/music.nikgob/releases):
+- **Windows (`x86_64`)**: `music.nikgob-0.2.3.exe` — один портативный файл без установщика (статическая линковка CRT; системный WebView2 нужен только для входа в YouTube Music / SoundCloud).
+- **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.3-android-arm64.apk` — ставится вручную (разрешите установку из неизвестных источников).
+- **Linux (`x86_64`)**: архив `music.nikgob-0.2.3-linux-x86_64.tar.gz` и пакет Arch `music.nikgob-0.2.3-1-x86_64.pkg.tar.zst`.
+- **NixOS (`x86_64`)**: `music.nikgob-0.2.3-nixos-x86_64.tar.gz` — лёгкий готовый архив (~30 МБ без компиляции Rust: `install.sh` подтягивает стандартные зависимости nixpkgs с `cache.nixos.org`), либо сборка из `flake.nix` (включая `nikgobd`).
+- **Linux-сервер без окна (`x86_64` и `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.3-linux-x86_64.tar.gz` и `nikgobd-0.2.3-linux-aarch64.tar.gz` — автономный консольный демон (без GUI-зависимостей) с пользовательским и системным юнитами `systemd` и Docker/Compose.
+- **LG webOS TV**: `music.nikgob-0.2.3-webos.ipk` — лёгкий клиент для домашней сети.
 
 ### Сборка из исходников
 
@@ -108,10 +108,10 @@ cargo run --release -p nikgob-mobile --bin nikgob-phone
 
 **Скрипты упаковки релизов:**
 ```powershell
-# Чистый релизный .exe -> releases\music.nikgob-0.2.2.exe
+# Чистый релизный .exe -> releases\music.nikgob-0.2.3.exe
 .\scripts\release.ps1
 
-# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.2.2-dev.exe
+# Сборка с дев-инструментами и демо-профилем -> releases\music.nikgob-0.2.3-dev.exe
 .\scripts\release.ps1 -Dev
 ```
 ```bash

@@ -223,7 +223,7 @@ impl Worker {
     }
 
     /// [`Self::api_edit`] with the failure in words instead of a toast.
-    fn api_save(&mut self, edit: impl FnOnce(&mut ApiSettings) -> bool) -> Result<bool, &'static str> {
+    pub(crate) fn api_save(&mut self, edit: impl FnOnce(&mut ApiSettings) -> bool) -> Result<bool, &'static str> {
         let s = activity_in(self.locale());
         let Some(path) = self.settings_path.clone() else {
             return Err(s.no_settings_place);
