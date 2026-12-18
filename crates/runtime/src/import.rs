@@ -41,7 +41,7 @@ impl Internal {
             Self::Stream(m) => format!("a streaming answer ({})", m.turn_name()),
             Self::Analysis(_) => "the sound analysis".into(),
             Self::Recs(m) => format!("the recommendations ({})", m.turn_name()),
-            Self::LyricsFetched(..) | Self::LyricsEmbedded(..) | Self::Align(_) => "lyrics".into(),
+            Self::LyricsFetched(..) | Self::CaptionLanguagesLoaded(..) | Self::LyricsEmbedded(..) | Self::Align(_) => "lyrics".into(),
             other => format!("a background answer ({:?})", std::mem::discriminant(other)),
         }
     }
@@ -57,6 +57,7 @@ pub(crate) enum Internal {
         error: Option<String>,
     },
     LyricsFetched(TrackId, LyricsSource, Result<Option<crate::lyrics::Text>, String>),
+    CaptionLanguagesLoaded(TrackId, Vec<v::CaptionTrackInfo>),
     LyricsEmbedded(TrackId, Result<String, String>),
     /// From the lyrics aligner's thread.
     Align(crate::align::Msg),
@@ -196,6 +197,49 @@ fn parked_in(loc: nikgob_core::i18n::Locale) -> String {
 /// What versions before the summaries were translated wrote for
 /// [`parked_in`]; only read, never written.
 const LEGACY_PARKED: &str = "ждут подтверждения";
+
+/// Collapses whitespace/newlines and truncates an import failure reason to a
+/// single concise line for toasts and history entries.
+fn concise_error_line(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        let c = if ch.is_whitespace() { ' ' } else { ch };
+        if c == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Formats a user-facing import failure toast that names the concrete failing
+/// file/reason instead of a cryptic `"Import: added 0 · errors 1"`.
+fn format_import_error_toast(
+    import_label: &str,
+    summary: &str,
+    imported: usize,
+    failed: usize,
+    last_error: Option<&str>,
+) -> String {
+    let detail = last_error
+        .map(|e| concise_error_line(e, 140))
+        .filter(|s| !s.is_empty());
+    match detail {
+        Some(detail) if imported == 0 && failed == 1 => format!("{import_label}: {detail}"),
+        Some(detail) => format!("{import_label}: {summary} — {detail}"),
+        None => format!("{import_label}: {summary}"),
+    }
+}
 
 /// "История" newest first: the torrents, imports and service imports are
 /// kept apart and each part is spliced in on its own.
@@ -1042,6 +1086,7 @@ impl Worker {
             }
             Internal::Enrich(ev) => self.enrich_event(ev),
             Internal::LyricsFetched(track, source, got) => self.lyrics_fetched(track, source, got),
+            Internal::CaptionLanguagesLoaded(track, langs) => self.caption_languages_loaded(track, langs),
             Internal::LyricsEmbedded(track, result) => self.lyrics_embedded(track, result),
             Internal::Align(m) => self.align_msg(m),
             Internal::Sharing(p) => self.share_polled(p),
@@ -1163,10 +1208,13 @@ impl Worker {
                 left_out,
                 cancelled,
             } => {
-                let (title, wrong) = svc
+                let (title, wrong, last_error) = svc
                     .jobs
                     .remove(&job.0)
-                    .map_or_else(|| (StoredLine::ImportTitle.encode(), Vec::new()), |p| (p.title, p.wrong));
+                    .map_or_else(
+                        || (StoredLine::ImportTitle.encode(), Vec::new(), None),
+                        |p| (p.title, p.wrong, p.last_error),
+                    );
                 let summary = if cancelled {
                     StoredLine::Cancelled
                 } else if upgrade_job {
@@ -1174,8 +1222,16 @@ impl Worker {
                 } else {
                     StoredLine::ImportSummary { imported, duplicates, left_out, failed, pending }
                 };
-                let error = (failed > 0 || !wrong.is_empty())
-                    .then(|| StoredLine::FailedWords { failed, wrong: wrong.clone() }.encode());
+                let error = if !wrong.is_empty() {
+                    Some(StoredLine::FailedWords { failed, wrong: wrong.clone() }.encode())
+                } else if failed > 0 {
+                    last_error
+                        .as_deref()
+                        .map(|e| concise_error_line(e, 240))
+                        .or_else(|| Some(StoredLine::FailedWords { failed, wrong: Vec::new() }.encode()))
+                } else {
+                    None
+                };
                 let summary = summary.encode();
                 if let Err(e) = self.lib.log_job("import", &title, &summary, error.as_deref()) {
                     log::warn!("job log: {e}");
@@ -1196,7 +1252,7 @@ impl Worker {
                 });
                 svc.history.truncate(100);
                 let job_kind = svc.job_kinds.remove(&job.0).unwrap_or(ImportJobKind::Background);
-                finished = Some((summary, cancelled, failed > 0, svc.wish_jobs.remove(&job.0), job_kind));
+                finished = Some((summary, cancelled, imported, failed, last_error, svc.wish_jobs.remove(&job.0), job_kind));
             }
             ImportEvent::TorrentFound(path) => {
                 // Only auto-start torrents dropped into Inbox; stray `.torrent`
@@ -1217,7 +1273,7 @@ impl Worker {
         if let Some(w) = parked_for {
             self.wish_parked(w);
         }
-        if let Some((summary, cancelled, has_failed, wishlist, job_kind)) = finished {
+        if let Some((summary, cancelled, imported, failed, last_error, wishlist, job_kind)) = finished {
             match wishlist {
                 // Cancelled: the item does not go on by itself (it can be
                 // brought back from the toast).
@@ -1230,8 +1286,15 @@ impl Worker {
             let loc = self.locale();
             let import = nikgob_core::i18n::errors_in(loc).import;
             let summary = nikgob_core::i18n::status::job_line_words_in(loc, &summary);
-            if has_failed {
-                self.toast_err(format!("{import}: {summary}"), None);
+            if failed > 0 {
+                let msg = format_import_error_toast(import, &summary, imported, failed, last_error.as_deref());
+                let history_label = nikgob_core::i18n::downloads_in(loc).tab_history;
+                self.toast_open(
+                    nikgob_view::ToastKind::Error,
+                    msg,
+                    history_label,
+                    nikgob_view::Link::Route(nikgob_view::Route::Downloads(nikgob_view::DownloadsTab::History)),
+                );
             } else {
                 let show_toast = match job_kind {
                     ImportJobKind::Manual => wishlist.is_none() || self.state.read().prefs.download_toasts,
@@ -2030,5 +2093,33 @@ mod tests {
         assert_eq!(shown.error.as_deref(), Some("Раздача: Album"));
         // A wishlist's note keeps its codes: they are notes there.
         assert_eq!(nikgob_core::i18n::status::line_words_in(Locale::En, "searching"), "Searching…");
+    }
+
+    #[test]
+    fn import_error_toast_surfaces_concrete_reason() {
+        assert_eq!(
+            format_import_error_toast(
+                "Import",
+                "added 0 · errors 1",
+                0,
+                1,
+                Some("song.mp3: unsupported codec\n   details"),
+            ),
+            "Import: song.mp3: unsupported codec details"
+        );
+        assert_eq!(
+            format_import_error_toast(
+                "Импорт",
+                "добавлено 2 · ошибок 1",
+                2,
+                1,
+                Some("bad.flac: corrupted header"),
+            ),
+            "Импорт: добавлено 2 · ошибок 1 — bad.flac: corrupted header"
+        );
+        assert_eq!(
+            format_import_error_toast("Import", "added 0 · errors 1", 0, 1, None),
+            "Import: added 0 · errors 1"
+        );
     }
 }

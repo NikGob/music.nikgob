@@ -12,6 +12,7 @@
 //! Only `wght` is varied. `opsz` stays at the font's default (14), so large
 //! display text is not optically adjusted.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use egui::{
@@ -23,6 +24,11 @@ use egui::{
 
 /// Roboto Flex variable font (SIL OFL, see `assets/fonts/OFL.txt`).
 static ROBOTO_FLEX: &[u8] = include_bytes!("../../../assets/fonts/RobotoFlex-VF.ttf");
+/// Cleanroom Hebrew UI font paired with Roboto Flex for consistent Hebrew lyrics & titles.
+static CARMEL_HEBREW: &[u8] = include_bytes!("../../../assets/fonts/CarmelUIHebrew-Regular.ttf");
+
+/// Font data key for the bundled Hebrew fallback face.
+pub const HEBREW_FONT_KEY: &str = "carmel-ui-hebrew";
 
 /// The weights registered as families.
 pub const WEIGHTS: [u16; 4] = [400, 500, 600, 700];
@@ -54,25 +60,195 @@ pub fn install_fonts(defs: &mut FontDefinitions) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    defs.font_data
+        .insert(HEBREW_FONT_KEY.to_owned(), Arc::new(FontData::from_static(CARMEL_HEBREW)));
     for weight in WEIGHTS {
         let key = font_key(weight);
         let mut data = FontData::from_static(ROBOTO_FLEX);
         data.tweak.coords = VariationCoords::new([(b"wght", f32::from(weight))]);
         defs.font_data.insert(key.clone(), Arc::new(data));
 
-        let mut stack = vec![key.clone()];
+        let mut stack = vec![key.clone(), HEBREW_FONT_KEY.to_owned()];
         stack.extend(
             fallbacks
                 .iter()
-                .filter(|f| !f.starts_with("roboto-flex-"))
+                .filter(|f| !f.starts_with("roboto-flex-") && f.as_str() != HEBREW_FONT_KEY)
                 .cloned(),
         );
         defs.families
             .insert(FontFamily::Name(key.clone().into()), stack);
     }
     let proportional = defs.families.entry(FontFamily::Proportional).or_default();
-    proportional.retain(|f| !f.starts_with("roboto-flex-"));
+    proportional.retain(|f| !f.starts_with("roboto-flex-") && f.as_str() != HEBREW_FONT_KEY);
+    proportional.insert(0, HEBREW_FONT_KEY.to_owned());
     proportional.insert(0, font_key(400));
+}
+
+/// Fast-path check for Hebrew/Arabic or explicit RTL directional codepoints.
+pub fn has_rtl(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x0590..=0x05FF
+                | 0x0600..=0x06FF
+                | 0x0750..=0x077F
+                | 0x08A0..=0x08FF
+                | 0xFB1D..=0xFDFF
+                | 0xFE70..=0xFEFF
+                | 0x200F
+                | 0x202B
+                | 0x202E
+                | 0x2067
+        )
+    })
+}
+
+/// Returns true when the text's first paragraph resolves to an RTL base level.
+pub fn is_rtl_paragraph(text: &str) -> bool {
+    if !has_rtl(text) {
+        return false;
+    }
+    let info = unicode_bidi::BidiInfo::new(text, None);
+    info.paragraphs.first().is_some_and(|p| p.level.is_rtl())
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670
+    )
+}
+
+/// Coarse script/face bucket matching how `epaint::text::segment_into_runs`
+/// splits an RTL run across bundled faces (`RobotoFlex` vs `CarmelUIHebrew` vs
+/// other fallbacks). Within each contiguous bucket, `epaint`'s `harfrust`
+/// shaper already reverses glyphs right-to-left; across buckets on the same
+/// line, `epaint` lays runs out left-to-right in logical order.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RtlRunBucket {
+    Hebrew,
+    Arabic,
+    Other,
+}
+
+fn rtl_run_bucket(c: char) -> RtlRunBucket {
+    match c as u32 {
+        0x0590..=0x05FF | 0xFB1D..=0xFB4F => RtlRunBucket::Hebrew,
+        0x0600..=0x06FF
+        | 0x0750..=0x077F
+        | 0x08A0..=0x08FF
+        | 0xFB50..=0xFDFF
+        | 0xFE70..=0xFEFF => RtlRunBucket::Arabic,
+        _ => RtlRunBucket::Other,
+    }
+}
+
+/// Reorders bidirectional runs into visual left-to-right order for `epaint`,
+/// preserving logical character order inside each contiguous same-script RTL
+/// sub-run so `epaint`'s native `harfrust` RTL shaper does not double-reverse
+/// letters while multi-word and mixed-script RTL lines still read in true
+/// visual word order.
+pub fn bidi_visual_runs(text: &str) -> Cow<'_, str> {
+    if !has_rtl(text) {
+        return Cow::Borrowed(text);
+    }
+    let info = unicode_bidi::BidiInfo::new(text, None);
+    let mut out = String::with_capacity(text.len());
+    for (pi, para) in info.paragraphs.iter().enumerate() {
+        if pi > 0 {
+            out.push('\n');
+        }
+        let mut line = para.range.clone();
+        while line.end > line.start && matches!(text.as_bytes()[line.end - 1], b'\n' | b'\r') {
+            line.end -= 1;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (levels, runs) = info.visual_runs(para, line);
+        for run in runs {
+            let rtl = levels[run.start].is_rtl();
+            let slice = &text[run];
+            if !rtl {
+                out.push_str(slice);
+            } else {
+                let mut chunks: Vec<&str> = Vec::new();
+                let mut start = 0usize;
+                let mut prev_bucket: Option<RtlRunBucket> = None;
+                for (idx, ch) in slice.char_indices() {
+                    let bucket = rtl_run_bucket(ch);
+                    if let Some(pb) = prev_bucket
+                        && pb != bucket
+                    {
+                        chunks.push(&slice[start..idx]);
+                        start = idx;
+                    }
+                    prev_bucket = Some(bucket);
+                }
+                if start < slice.len() {
+                    chunks.push(&slice[start..]);
+                }
+                for chunk in chunks.into_iter().rev() {
+                    out.push_str(chunk);
+                }
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Post-pass row reorderer for text already extracted from `epaint`'s
+/// `Row::glyphs` (where `harfrust` has already reversed glyphs inside each
+/// RTL sub-run). Reversing each RTL run as grapheme clusters restores logical
+/// character order inside every RTL word while flipping word order to visual
+/// right-to-left for the second `epaint` shaping pass.
+///
+/// Do NOT call this directly on raw logical UTF-8 passed into `epaint` (that
+/// would double-reverse RTL letters); use [`bidi_visual_runs`] instead.
+pub fn bidi_visual(text: &str) -> Cow<'_, str> {
+    if !has_rtl(text) {
+        return Cow::Borrowed(text);
+    }
+    let info = unicode_bidi::BidiInfo::new(text, None);
+    let mut out = String::with_capacity(text.len());
+    for (pi, para) in info.paragraphs.iter().enumerate() {
+        if pi > 0 {
+            out.push('\n');
+        }
+        let mut line = para.range.clone();
+        while line.end > line.start && matches!(text.as_bytes()[line.end - 1], b'\n' | b'\r') {
+            line.end -= 1;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let (levels, runs) = info.visual_runs(para, line);
+        for run in runs {
+            let rtl = levels[run.start].is_rtl();
+            let slice = &text[run];
+            if !rtl {
+                out.push_str(slice);
+            } else {
+                // Group each base character with any trailing combining marks so
+                // reversing the run keeps marks attached to their base letter.
+                let mut clusters: Vec<&str> = Vec::new();
+                let mut start = 0usize;
+                for (idx, ch) in slice.char_indices() {
+                    if idx > start && !is_combining_mark(ch) {
+                        clusters.push(&slice[start..idx]);
+                        start = idx;
+                    }
+                }
+                if start < slice.len() {
+                    clusters.push(&slice[start..]);
+                }
+                for cluster in clusters.into_iter().rev() {
+                    out.push_str(cluster);
+                }
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// One entry of the type scale: size, line height and tracking in points
@@ -123,8 +299,10 @@ impl TypeStyle {
     /// splits the extra evenly. Only the first row gets it: wrapping
     /// paragraphs use [`Self::text_format`] / [`Self::rich_para`].
     pub fn job(&self, text: impl Into<String>, color: Color32) -> LayoutJob {
+        let raw = text.into();
+        let visual = bidi_visual_runs(&raw).into_owned();
         let mut job = LayoutJob::single_section(
-            text.into(),
+            visual,
             TextFormat {
                 line_height: None,
                 valign: Align::Center,
@@ -491,7 +669,8 @@ mod tests {
         for weight in WEIGHTS {
             let stack = &defs.families[&family(weight)];
             assert_eq!(stack[0], font_key(weight));
-            assert_eq!(stack.len(), 1 + before.len());
+            assert_eq!(stack[1], HEBREW_FONT_KEY);
+            assert_eq!(stack.len(), 2 + before.len());
             let data = &defs.font_data[&font_key(weight)];
             assert_eq!(
                 data.tweak.coords,
@@ -500,7 +679,61 @@ mod tests {
         }
         let prop = &defs.families[&FontFamily::Proportional];
         assert_eq!(prop[0], "roboto-flex-400");
-        assert_eq!(prop.len(), 1 + before.len());
+        assert_eq!(prop[1], HEBREW_FONT_KEY);
+        assert_eq!(prop.len(), 2 + before.len());
+    }
+
+    #[test]
+    fn bidi_visual_runs_preserves_word_letters_and_reorders_words_for_epaint() {
+        assert_eq!(bidi_visual_runs("Hello Привет"), "Hello Привет");
+        assert!(!has_rtl("Hello Привет"));
+        assert!(has_rtl("שלום"));
+        assert!(is_rtl_paragraph("שלום עולם"));
+        assert!(!is_rtl_paragraph("Playing from \"שלום\""));
+        // Single Hebrew word stays in logical UTF-8 so epaint shapes it RTL once.
+        assert_eq!(bidi_visual_runs("זדיין"), "זדיין");
+        assert_eq!(bidi_visual_runs("Playing from \"זדיין\""), "Playing from \"זדיין\"");
+        // Multi-word and mixed RTL reorder words visually while keeping letters logical.
+        assert_eq!(bidi_visual_runs("שלום עולם"), "עולם שלום");
+        assert_eq!(
+            bidi_visual_runs("Группа крови — שלום עולם"),
+            "Группа крови — עולם שלום"
+        );
+        assert_eq!(bidi_visual_runs("שלום 2026"), "2026 שלום");
+        // Combining niqqud stays intact in logical order for harfrust GPOS shaping.
+        assert_eq!(
+            bidi_visual_runs("\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}"),
+            "\u{05D1}\u{05BC}\u{05B0}\u{05E8}\u{05B5}\u{05D0}"
+        );
+        // Post-layout row helper (used after epaint's first pass) reverses clusters cleanly.
+        assert_eq!(bidi_visual("ןיידז"), "זדיין");
+        assert_eq!(bidi_visual("םולש םלוע"), "עולם שלום");
+    }
+
+    #[test]
+    fn hebrew_job_shapes_visual_rtl_without_double_reversal() {
+        let ctx = egui::Context::default();
+        let mut defs = FontDefinitions::default();
+        install_fonts(&mut defs);
+        ctx.set_fonts(defs);
+        let style = TypeRole::BodyLarge.style();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let shaped = |input: &str| -> String {
+                let g = layout(ui.painter(), style.job(input, Color32::WHITE));
+                g.rows[0].row.glyphs.iter().map(|gl| gl.chr).collect()
+            };
+            // Visual left-to-right glyph sequence reads right-to-left as the logical Hebrew.
+            assert_eq!(shaped("זדיין"), "ןיידז");
+            assert_eq!(shaped("שלום עולם"), "םלוע םולש");
+            assert_eq!(
+                shaped("Группа крови — שלום עולם"),
+                "Группа крови — םלוע םולש"
+            );
+            assert_eq!(shaped("Playing from \"זדיין\""), "Playing from \"ןיידז\"");
+            assert_eq!(shaped("שלום 2026"), "2026 םולש");
+            assert_eq!(shaped("שלום, עולם!"), "!םלוע ,םולש");
+        });
+        out.textures_delta.clear();
     }
 
     #[test]

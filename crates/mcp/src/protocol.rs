@@ -301,19 +301,31 @@ mod tests {
         assert_eq!(n(ask(&McpServer::new(Api("read")), "tools/list", json!({})).await), 10);
         assert_eq!(n(ask(&McpServer::new(Api("control")), "tools/list", json!({})).await), 15);
         assert_eq!(n(ask(&McpServer::with_preset(Down, ApiPreset::Full), "tools/list", json!({})).await), 22);
-        // A Guest token (even with Full preset) never sees Library or Destructive tools.
+        // A Guest token (even with Full preset) never sees Library, Destructive, or owner-only tools.
         let guest = McpServer::with_caller(Down, ApiPreset::Full, ApiActor::Guest);
         let guest_list = ask(&guest, "tools/list", json!({})).await;
-        assert_eq!(n(guest_list.clone()), 15);
+        assert_eq!(n(guest_list.clone()), 7);
         let guest_names: Vec<&str> = guest_list["result"]["tools"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert!(!guest_names.contains(&"library_trash"));
-        assert!(!guest_names.contains(&"library_feedback"));
-        assert!(!guest_names.contains(&"mesh_pin_items"));
+        for blocked in [
+            "library_trash",
+            "library_feedback",
+            "mesh_pin_items",
+            "stats_query",
+            "downloads_inspect",
+            "mesh_status",
+            "outputs_list",
+            "discover_search",
+            "discover_identify_by_clue",
+            "output_select",
+            "target_switch",
+        ] {
+            assert!(!guest_names.contains(&blocked), "guest must not see {blocked}");
+        }
         let denied = ask(&guest, "tools/call", json!({"name": "library_feedback", "arguments": {"action": "like", "kind": "track", "id": "t"}})).await;
         assert_eq!(denied["result"]["isError"], true);
         // The player is not running: everything is listed, each call says why it fails.

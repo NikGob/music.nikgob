@@ -518,6 +518,27 @@ mod tests {
         ready(ModelId::AlignerEn);
         assert_eq!(a.usable(ModelId::AlignerEn), ModelId::AlignerEn);
     }
+
+    #[test]
+    fn roformer_step_disables_overlap_in_background_or_tight_vram() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Aligner::new(Catalog::new(dir.path()), Device::Gpu, 1);
+        a.set_deep(Deep::CHOSEN);
+        assert!(a.spare_card());
+        // Unknown VRAM on GPU: conservatively disables overlap until sufficient VRAM is confirmed.
+        assert_eq!(a.roformer_step(None), ROFORMER_CHUNK);
+        // Tight 8 GB GPU (~6 GB free): uses non-overlapping step (2x fewer chunks).
+        assert_eq!(a.roformer_step(Some(6_000 << 20)), ROFORMER_CHUNK);
+        // Ample VRAM foreground: uses half-chunk overlap.
+        assert_eq!(a.roformer_step(Some(ROFORMER_OVERLAP_CARD)), ROFORMER_CHUNK / 2);
+        // Background pass: always non-overlapping even with ample VRAM.
+        a.set_background(true);
+        assert_eq!(a.roformer_step(Some(12_000 << 20)), ROFORMER_CHUNK);
+        // CPU foreground pass does not depend on GPU VRAM telemetry.
+        let mut cpu = Aligner::new(Catalog::new(dir.path()), Device::Cpu, 1);
+        cpu.set_deep(Deep::CHOSEN);
+        assert_eq!(cpu.roformer_step(None), ROFORMER_CHUNK / 2);
+    }
 }
 
 /// RMS of `x` (at `rate`) every tenth of a second.
@@ -668,6 +689,10 @@ impl<T> OneLoaded<T> {
 /// (5.4 GB measured), with room
 /// left for what is drawn meanwhile.
 const ROFORMER_CARD: u64 = 5_800 << 20;
+/// Free VRAM required before enabling 2× overlapping RoFormer chunks in
+/// foreground mode; below this (e.g. tight 8 GB GPUs) or in background mode
+/// we use non-overlapping chunks (`ROFORMER_CHUNK`) for 2× lower GPU load.
+const ROFORMER_OVERLAP_CARD: u64 = ROFORMER_CARD + (1_500 << 20);
 
 /// The loaded models, kept modest (a whole-library pass runs for hours in
 /// the background): one aligner at a time, the separator only while it
@@ -688,11 +713,14 @@ pub struct Aligner {
     /// Deep mode's separator loads only when the card has room for it
     /// ([`Self::set_spare_card`]).
     spare_card: bool,
+    /// Whether the current job is a background pass (prefers non-overlapping
+    /// separation steps to keep GPU pressure gentle).
+    background: bool,
 }
 
 impl Aligner {
     pub fn new(catalog: Catalog, device: Device, threads: usize) -> Self {
-        Self { catalog, device, threads, separator: None, ctc: OneLoaded::default(), vocabs: HashMap::new(), whisper: None, tuning: Tuning::default(), deep: Deep::OFF, spare_card: true }
+        Self { catalog, device, threads, separator: None, ctc: OneLoaded::default(), vocabs: HashMap::new(), whisper: None, tuning: Tuning::default(), deep: Deep::OFF, spare_card: true, background: false }
     }
 
     /// How the timing pass places words from now on.
@@ -715,10 +743,27 @@ impl Aligner {
     }
 
     /// Whether deep mode's separator gives way when the card lacks the
-    /// memory it takes (on by default; off for a timing asked for by hand,
-    /// which may take the card over for its minute).
+    /// memory it takes (on by default so DirectML never spills into slow
+    /// WDDM shared system memory).
     pub fn set_spare_card(&mut self, spare: bool) {
         self.spare_card = spare;
+    }
+
+    /// Current `spare_card` setting.
+    pub fn spare_card(&self) -> bool {
+        self.spare_card
+    }
+
+    /// Marks whether the current job is running in the background pass.
+    pub fn set_background(&mut self, background: bool) {
+        self.background = background;
+    }
+
+    fn roformer_step(&self, free_vram: Option<u64>) -> usize {
+        let allow_overlap = self.deep.overlap
+            && !self.background
+            && (self.device != Device::Gpu || free_vram.is_some_and(|free| free >= ROFORMER_OVERLAP_CARD));
+        if allow_overlap { ROFORMER_CHUNK / 2 } else { ROFORMER_CHUNK }
     }
 
     /// Deep mode's separator fits the card next to what the other programs
@@ -806,7 +851,7 @@ impl Aligner {
             let mix = decoded.resampled(separate::RATE)?;
             let mut voice = None;
             if self.deep.separates(main) && self.catalog.ready(ModelId::SeparatorDeep) && self.roformer_fits() {
-                match self.separate_deep(mix.clone(), progress) {
+                match self.separate_deep(&mix, progress) {
                     Ok(v) => {
                         voice = Some(v);
                         deep_separated = true;
@@ -849,12 +894,12 @@ impl Aligner {
 
     /// The voice by deep mode's separator (Mel-Band RoFormer), loaded for
     /// this separation only.
-    fn separate_deep(&mut self, mix: audio::Audio, progress: &mut dyn FnMut(Stage) -> bool) -> Result<audio::Audio, Error> {
+    fn separate_deep(&mut self, mix: &audio::Audio, progress: &mut dyn FnMut(Stage) -> bool) -> Result<audio::Audio, Error> {
         let file = self.catalog.file(ModelId::SeparatorDeep, ModelId::SeparatorDeep.model_file());
         let mut model = Model::load(&file, self.device, self.threads)?;
-        let step = if self.deep.overlap { ROFORMER_CHUNK / 2 } else { ROFORMER_CHUNK };
+        let step = self.roformer_step(crate::engine::card_free());
         // This export gives the voice's spectrum, not a mask.
-        separate::vocals_roformer(&mut model, mix, step, false, &mut |f| progress(Stage::Separate(f)))
+        separate::vocals_roformer_ref(&mut model, mix, step, false, &mut |f| progress(Stage::Separate(f)))
     }
 
     /// Aligner `id`'s letters.

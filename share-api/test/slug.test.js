@@ -66,15 +66,17 @@ describe('buildBaseSlug', () => {
 		assert.equal(buildBaseSlug('track', 'API', 'Song', 'AbC123'), 'api-music/song');
 		assert.equal(buildBaseSlug('album', 'Static', 'Song', 'AbC123'), 'static-music/song');
 		assert.equal(buildBaseSlug('track', 'Robots', 'Song', 'AbC123'), 'robots-music/song');
+		assert.equal(buildBaseSlug('track', 'PL', 'Song', 'AbC123'), 'pl-music/song');
 	});
 });
 
 describe('validatePrettySlug', () => {
-	it('accepts lowercase two segment slugs', () => {
+	it('accepts lowercase two segment slugs including existing /pl/<slug> cards', () => {
 		assert.equal(validatePrettySlug('daft-punk/one-more-time'), true);
 		assert.equal(validatePrettySlug('ab/b'), true);
 		assert.equal(validatePrettySlug('playlist/my-mix'), true);
 		assert.equal(validatePrettySlug('track/song'), true);
+		assert.equal(validatePrettySlug('pl/legacy-song'), true);
 	});
 
 	it('rejects reserved route prefixes', () => {

@@ -29,6 +29,7 @@ test('bridge handles file-origin preflight, REST, media ranges and restricted ro
     'Access-Control-Request-Method':'GET','Access-Control-Request-Headers':'authorization'}});
   assert.equal(preflight.status,204);
   assert.match(preflight.headers.get('access-control-allow-headers'),/Authorization/);
+  assert.match(preflight.headers.get('access-control-allow-methods'),/PUT/);
   assert.equal(calls.length,0);
   const token=await fetch(base+'/v1/token',{headers});
   assert.equal(token.headers.get('access-control-allow-origin'),'null');
@@ -45,4 +46,19 @@ test('bridge handles file-origin preflight, REST, media ranges and restricted ro
   assert.equal((await fetch(base+'/v1/playlists',{method:'POST',headers})).status,404);
   assert.equal((await fetch(base+'/scripts/preview.mjs')).status,404);
   assert.equal(calls.length,2);
+  for (const kind of ['albums','artists','tracks']) {
+    const route='/v1/'+kind+'?offset=6&limit=6&local_only=1';
+    assert.equal((await fetch(base+route,{headers})).status,200);
+    assert.equal(calls.at(-1).url,route);
+  }
+  for (const action of ['volume','mode']) {
+    const route='/v1/player/'+action;
+    assert.equal((await fetch(base+route,{method:'PUT',body:'{}',headers})).status,200);
+    assert.equal(calls.at(-1).method,'PUT');
+    assert.equal(calls.at(-1).url,route);
+    assert.equal((await fetch(base+route,{method:'POST',headers})).status,404);
+  }
+  for (const route of ['/v1/player/play','/v1/tracks','/v1/player/other'])
+    assert.equal((await fetch(base+route,{method:'PUT',headers})).status,404);
+  assert.equal(calls.length,7);
 });

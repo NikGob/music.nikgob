@@ -743,6 +743,32 @@ impl LyricsSheet {
                             out.push(Command::SearchLyricsAgain(track));
                             close_now = true;
                         }
+                        if l.caption_langs.len() > 1 {
+                            ui.add_space(10.0);
+                            section_label(ui, li.caption_language);
+                            let cn = l.caption_langs.len();
+                            for (ci, info) in l.caption_langs.iter().enumerate() {
+                                let selected = l.source == Some(nikgob_view::LyricsSource::YoutubeCaptions)
+                                    && l.caption_lang.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&info.lang));
+                                let label = phone::lyrics_caption_lang_label(info);
+                                if sheet_row(
+                                    ui,
+                                    Id::new(("phone-lyr-cap", ci)),
+                                    ci,
+                                    cn,
+                                    &label,
+                                    None,
+                                    selected.then_some(Icon::Check),
+                                    selected,
+                                    true,
+                                    false,
+                                ) && !suppress_clicks
+                                {
+                                    out.push(Command::PickCaptionLanguage(track, info.lang.clone()));
+                                    close_now = true;
+                                }
+                            }
+                        }
                     }
 
                     // Sync mode & actions section.

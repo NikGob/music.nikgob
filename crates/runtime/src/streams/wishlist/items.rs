@@ -565,6 +565,33 @@ impl Worker {
         self.refresh_stream_page();
     }
 
+    /// `Command::DownloadPlaylist`: every track of a library playlist (or
+    /// «Любимые») without a real local file → «Хочу скачать».
+    pub(crate) fn download_playlist(&mut self, id: nikgob_core::model::PlaylistId) {
+        let rows: Vec<nikgob_library::TrackRow> = if id == nikgob_view::LIKED_PLAYLIST {
+            self.lib.liked_tracks(0, u32::MAX).unwrap_or_default()
+        } else {
+            self.lib
+                .playlist_entries(id, 0, u32::MAX)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| e.track)
+                .collect()
+        };
+        if rows.is_empty() {
+            let msg = nikgob_core::i18n::errors_in(self.locale()).nothing_to_download;
+            self.toast_info(msg, None);
+            return;
+        }
+        let missing: Vec<TrackId> = rows.iter().filter(|t| !has_real_file(t)).map(|t| t.id).collect();
+        if missing.is_empty() {
+            let msg = nikgob_core::i18n::errors_in(self.locale()).everything_downloaded;
+            self.toast_info(msg, None);
+            return;
+        }
+        self.download_tracks(&missing);
+    }
+
     /// `Command::DownloadRelease`, «Скачать недостающие»: of an album only
     /// some songs of which are the user's, their songs without a file, a
     /// track item each (never the album: the songs the user did not choose

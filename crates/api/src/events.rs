@@ -94,6 +94,8 @@ struct Feed {
     sent_at: Option<tokio::time::Instant>,
     /// `event: zone` (`?zone=1`) instead of `event: state`.
     zone: bool,
+    /// Scrub owner-only markers (such as `liked`) for Guest callers.
+    guest: bool,
 }
 
 async fn closed(rx: &mut watch::Receiver<bool>) {
@@ -135,7 +137,11 @@ async fn next_event(mut f: Feed) -> Option<(Result<Event, Infallible>, Feed)> {
         } else {
             let (state, revision) = {
                 let st = f.client.0.rt.state();
-                (PlayerState::of(&st, nikgob_library::now_ms()), st.revision)
+                let mut s = PlayerState::of(&st, nikgob_library::now_ms());
+                if f.guest {
+                    s = s.for_actor(nikgob_view::ApiActor::Guest);
+                }
+                (s, st.revision)
             };
             let send = f.known.news(&state) || f.first;
             ("state", send.then(|| serde_json::to_string(&state).unwrap_or_default()), revision)
@@ -166,6 +172,10 @@ pub async fn events(
     RawQuery(raw): RawQuery,
 ) -> Response {
     let zone = query_value(raw.as_deref(), "zone").is_some_and(|v| v == "1" || v == "true");
+    let guest = caller.actor == nikgob_view::ApiActor::Guest;
+    if zone && guest {
+        return ApiError::of(axum::http::StatusCode::FORBIDDEN, "forbidden", "Zone stream is not available in guest mode").into_response();
+    }
     if sh.sse_clients.fetch_add(1, Ordering::AcqRel) >= MAX_CLIENTS {
         sh.sse_clients.fetch_sub(1, Ordering::AcqRel);
         return ApiError::rate_limited().into_response();
@@ -179,6 +189,7 @@ pub async fn events(
         first: true,
         sent_at: None,
         zone,
+        guest,
     };
     let stream = futures_util::stream::unfold(feed, next_event);
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keepalive")).into_response()

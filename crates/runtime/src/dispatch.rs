@@ -93,6 +93,7 @@ impl Worker {
             // The app opens and resets the developer profile itself.
             Command::DevProfile(_) => {}
             Command::PickLyricsSource(t, src) => self.pick_lyrics_source(t, src),
+            Command::PickCaptionLanguage(t, lang) => self.pick_caption_language(t, lang),
             Command::SearchLyricsAgain(t) => self.search_lyrics_again(t),
             Command::CraftLyrics { track, source, target, deep } => self.craft_lyrics(track, source, target, deep),
             Command::ClearCraft => self.clear_craft(),
@@ -775,6 +776,7 @@ impl Worker {
             | Command::DownloadStream { .. }
             | Command::DownloadStreamAlbum(_)
             | Command::DownloadTracks(_)
+            | Command::DownloadPlaylist(_)
             | Command::DownloadRelease(_)
             | Command::DownloadWholeRelease(_)
             | Command::FollowStreamPlaylist(_)
@@ -886,6 +888,7 @@ impl Worker {
             Command::StartUpdateDownload => self.start_update_download(),
             Command::InstallReadyUpdate => self.install_ready_update(),
             Command::DismissUpdate { skip_version } => self.dismiss_update(skip_version),
+            Command::UpdateInstallFailed(reason) => self.update_install_failed(reason),
             Command::CloudBackupSetEnabled(on) => self.cloud_set_enabled(on),
             Command::CloudBackupSetProvider(p) => self.cloud_set_provider(p),
             Command::CloudBackupGDriveSignIn { client_id, client_secret } => self.cloud_gdrive_sign_in(client_id, client_secret),
@@ -1002,6 +1005,7 @@ pub(crate) fn guest_blocked(c: &Command) -> bool {
             | Command::DropOwnLyrics(_)
             | Command::RestoreOwnLyrics(_)
             | Command::DownloadTracks(_)
+            | Command::DownloadPlaylist(_)
             | Command::DownloadRelease(_)
             | Command::DownloadWholeRelease(_)
             | Command::DownloadStream { .. }
@@ -1025,6 +1029,25 @@ pub(crate) fn guest_blocked(c: &Command) -> bool {
             | Command::ImportExportFiles(_)
             | Command::CommitExportFiles { .. }
             | Command::PurgeLossless { .. }
+            | Command::PlayWave { .. }
+            | Command::PlayMix { .. }
+            | Command::StartRadio { .. }
+            | Command::PlayBlend { .. }
+            | Command::SetWave(_)
+            | Command::OtherVibe
+            | Command::PlayMixNext { .. }
+            | Command::EnqueueMix { .. }
+            | Command::RefreshMix { .. }
+            | Command::SetTrackSpeed { .. }
+            | Command::ResetTrackSpeed(_)
+            | Command::SetPref(_)
+            | Command::SetPrefs(_)
+            | Command::SetOutputDevice(_)
+            | Command::LoadDiscography(_)
+    ) || matches!(
+        c,
+        Command::PlayPlaylist { id, .. } | Command::PlayPlaylistNext(id) | Command::EnqueuePlaylist(id)
+            if *id == LIKED_PLAYLIST
     )
 }
 
@@ -1046,9 +1069,22 @@ mod guest_tests {
         assert!(guest_blocked(&Command::EmptyTrash));
         assert!(guest_blocked(&Command::Dislike { track: t, dislike: true, sure: true, relike: false }));
         assert!(guest_blocked(&Command::DownloadTracks(vec![t])));
+        assert!(guest_blocked(&Command::DownloadPlaylist(p)));
         assert!(guest_blocked(&Command::SaveTrackFromYoutube(t)));
         assert!(guest_blocked(&Command::SaveReleaseFromYoutube(r)));
         assert!(guest_blocked(&Command::SaveOwnLyrics { track: t, lines: Vec::new(), timed: false }));
+        assert!(guest_blocked(&Command::PlayWave { preset: None }));
+        assert!(guest_blocked(&Command::PlayMix { id: nikgob_view::MixId::Daily }));
+        assert!(guest_blocked(&Command::PlayPlaylist { id: LIKED_PLAYLIST, start: None, shuffle: false }));
+        assert!(guest_blocked(&Command::PlayPlaylistNext(LIKED_PLAYLIST)));
+        assert!(guest_blocked(&Command::EnqueuePlaylist(LIKED_PLAYLIST)));
+        assert!(guest_blocked(&Command::SetTrackSpeed { track: t, variant: nikgob_view::SpeedVariant::Fast }));
+        assert!(guest_blocked(&Command::SetOutputDevice(None)));
+        assert!(guest_blocked(&Command::SetPref(nikgob_view::PrefPatch::Edit {
+            before: Box::new(nikgob_view::Prefs::default()),
+            after: Box::new(nikgob_view::Prefs::default()),
+        })));
+        assert!(!guest_blocked(&Command::PlayPlaylist { id: p, start: None, shuffle: false }));
 
         assert!(!guest_blocked(&Command::TogglePlay));
         assert!(!guest_blocked(&Command::Next));

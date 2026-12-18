@@ -2,8 +2,8 @@
 	import { slide } from 'svelte/transition';
 	import { prefersReducedMotion } from 'svelte/motion';
 	import { useLocale } from '$lib/locale.svelte';
-	import { formatDuration, kindRoutePrefix } from '$lib/services';
-	import type { ShareCard } from '$lib/types';
+	import { formatDuration, kindRoutePrefix, SERVICES } from '$lib/services';
+	import type { ServiceLinks, ShareCard } from '$lib/types';
 	import Icon from './Icon.svelte';
 	import { sameName } from './theme';
 
@@ -16,6 +16,16 @@
 	let pending = $state<number | null>(null);
 
 	const prefix = $derived(kindRoutePrefix(card.kind));
+	const isPlaylist = $derived(card.kind === 'playlist');
+
+	function directLink(links?: ServiceLinks): string | null {
+		if (!links) return null;
+		for (const svc of SERVICES) {
+			const url = links[svc.key];
+			if (url) return url;
+		}
+		return null;
+	}
 
 	function showArtist(artist: string): boolean {
 		if (!artist.trim()) return false;
@@ -59,33 +69,72 @@
 			{#each card.tracks as track (track.index)}
 				{@const duration = formatDuration(track.duration_ms)}
 				{@const busy = pending === track.index}
+				{@const externalHref = isPlaylist ? directLink(track.links) : null}
 				<li>
-					<a
-						class={['track', 'state', { busy }]}
-						href="/{prefix}/{card.id}/track/{track.index}"
-						data-sveltekit-preload-data="off"
-						data-sveltekit-reload
-						aria-busy={busy}
-						onclick={(e) => onTrackClick(e, track.index)}
-					>
-						<span class="num">{track.index}</span>
-						<span class="text">
-							<span class="title">{track.title}</span>
-							{#if showArtist(track.artist)}
-								<span class="artist">{track.artist}</span>
-							{/if}
-						</span>
-						{#if duration}
-							<span class="time">{duration}</span>
+					{#if isPlaylist}
+						{#if externalHref}
+							<a
+								class="track state"
+								href={externalHref}
+								target="_blank"
+								rel="noopener noreferrer"
+							>
+								<span class="num">{track.index}</span>
+								<span class="text">
+									<span class="title" dir="auto">{track.title}</span>
+									{#if showArtist(track.artist)}
+										<span class="artist" dir="auto">{track.artist}</span>
+									{/if}
+								</span>
+								{#if duration}
+									<span class="time">{duration}</span>
+								{/if}
+								<span class="end">
+									<Icon name="chevron" size={20} />
+								</span>
+							</a>
+						{:else}
+							<div class="track track-static">
+								<span class="num">{track.index}</span>
+								<span class="text">
+									<span class="title" dir="auto">{track.title}</span>
+									{#if showArtist(track.artist)}
+										<span class="artist" dir="auto">{track.artist}</span>
+									{/if}
+								</span>
+								{#if duration}
+									<span class="time">{duration}</span>
+								{/if}
+							</div>
 						{/if}
-						<span class="end">
-							{#if busy}
-								<span class="spinner keep-motion" role="progressbar" aria-label={i18n.t.loadingAria}></span>
-							{:else}
-								<Icon name="chevron" size={20} />
+					{:else}
+						<a
+							class={['track', 'state', { busy }]}
+							href="/{prefix}/{card.id}/track/{track.index}"
+							data-sveltekit-preload-data="off"
+							data-sveltekit-reload
+							aria-busy={busy}
+							onclick={(e) => onTrackClick(e, track.index)}
+						>
+							<span class="num">{track.index}</span>
+							<span class="text">
+								<span class="title" dir="auto">{track.title}</span>
+								{#if showArtist(track.artist)}
+									<span class="artist" dir="auto">{track.artist}</span>
+								{/if}
+							</span>
+							{#if duration}
+								<span class="time">{duration}</span>
 							{/if}
-						</span>
-					</a>
+							<span class="end">
+								{#if busy}
+									<span class="spinner keep-motion" role="progressbar" aria-label={i18n.t.loadingAria}></span>
+								{:else}
+									<Icon name="chevron" size={20} />
+								{/if}
+							</span>
+						</a>
+					{/if}
 				</li>
 			{/each}
 		</ol>
@@ -154,6 +203,11 @@
 	.track.busy {
 		background: var(--md-secondary-container);
 		color: var(--md-on-secondary-container);
+	}
+
+	.track-static {
+		cursor: default;
+		padding-inline-end: 14px;
 	}
 
 	.num {

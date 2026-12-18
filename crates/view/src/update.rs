@@ -39,6 +39,18 @@ pub enum UpdateStatus {
     Error(String),
 }
 
+impl UpdateStatus {
+    /// Returns download completion percentage (`0..=100`) when downloading with a known total size.
+    pub fn download_percent(&self) -> Option<u8> {
+        match self {
+            Self::Downloading { received, total: Some(total), .. } if *total > 0 => {
+                Some((*received).saturating_mul(100).checked_div(*total).unwrap_or(0).min(100) as u8)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Snapshot published in [`crate::ViewState::update`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateView {
@@ -83,4 +95,41 @@ pub struct InstallUpdateRequest {
     pub version: String,
     pub file_path: Option<PathBuf>,
     pub fallback_url: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_percent_computes_clamped_percentage() {
+        assert_eq!(
+            UpdateStatus::Downloading {
+                version: "0.2.2".into(),
+                received: 50,
+                total: Some(100),
+            }
+            .download_percent(),
+            Some(50)
+        );
+        assert_eq!(
+            UpdateStatus::Downloading {
+                version: "0.2.2".into(),
+                received: 250,
+                total: Some(100),
+            }
+            .download_percent(),
+            Some(100)
+        );
+        assert_eq!(
+            UpdateStatus::Downloading {
+                version: "0.2.2".into(),
+                received: 50,
+                total: None,
+            }
+            .download_percent(),
+            None
+        );
+        assert_eq!(UpdateStatus::Idle.download_percent(), None);
+    }
 }

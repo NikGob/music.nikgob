@@ -13,7 +13,7 @@ import {
 } from '@material/material-color-utilities';
 import sharp from 'sharp';
 import type { M3Palette, M3ThemeTokens } from './types.js';
-import { isPrivateOrUnsafeHost, isPrivateOrUnsafeIp } from './validate.js';
+import { isAllowedMusicCdnHost, isPrivateOrUnsafeHost, isPrivateOrUnsafeIp } from './validate.js';
 
 export const BASELINE_SEED_ARGB = 0xff6750a4;
 export const MONOCHROME_SEED_ARGB = 0xff777777;
@@ -111,7 +111,7 @@ async function resolveSafePublicIp(hostname: string): Promise<{ address: string;
 	}
 }
 
-async function fetchCoverOncePinned(
+export async function fetchCoverOncePinned(
 	parsed: URL,
 	pinned: { address: string; family: 4 | 6 },
 	timeoutMs: number
@@ -119,11 +119,17 @@ async function fetchCoverOncePinned(
 	return await new Promise((resolve) => {
 		const mod = parsed.protocol === 'https:' ? https : http;
 		let settled = false;
+		let activeRes: http.IncomingMessage | null = null;
 		const finish = (val: { kind: 'ok'; buf: Buffer } | { kind: 'redirect'; location: string } | { kind: 'fail' }) => {
 			if (settled) return;
 			settled = true;
 			clearTimeout(timer);
 			resolve(val);
+		};
+		const abortStream = (res: http.IncomingMessage) => {
+			res.on('error', () => {});
+			res.destroy();
+			req.destroy();
 		};
 
 		const req = mod.request(
@@ -150,26 +156,28 @@ async function fetchCoverOncePinned(
 				}
 			},
 			(res) => {
+				activeRes = res;
 				const status = res.statusCode ?? 0;
 				if (status >= 300 && status < 400 && typeof res.headers.location === 'string') {
-					res.resume();
-					finish({ kind: 'redirect', location: res.headers.location });
+					const location = res.headers.location;
+					abortStream(res);
+					finish({ kind: 'redirect', location });
 					return;
 				}
 				if (status < 200 || status >= 300) {
-					res.resume();
+					abortStream(res);
 					finish({ kind: 'fail' });
 					return;
 				}
 				const ct = String(res.headers['content-type'] || '').toLowerCase();
-				if (ct && !ct.startsWith('image/')) {
-					res.resume();
+				if (ct && (!ct.startsWith('image/') || ct.startsWith('image/svg'))) {
+					abortStream(res);
 					finish({ kind: 'fail' });
 					return;
 				}
 				const cl = Number(res.headers['content-length'] || '0');
-				if (cl > MAX_COVER_BYTES) {
-					res.resume();
+				if (Number.isFinite(cl) && cl > MAX_COVER_BYTES) {
+					abortStream(res);
 					finish({ kind: 'fail' });
 					return;
 				}
@@ -178,7 +186,7 @@ async function fetchCoverOncePinned(
 				res.on('data', (chunk: Buffer) => {
 					total += chunk.byteLength;
 					if (total > MAX_COVER_BYTES) {
-						req.destroy();
+						abortStream(res);
 						finish({ kind: 'fail' });
 						return;
 					}
@@ -190,6 +198,10 @@ async function fetchCoverOncePinned(
 		);
 
 		const timer = setTimeout(() => {
+			if (activeRes) {
+				activeRes.on('error', () => {});
+				activeRes.destroy();
+			}
 			req.destroy();
 			finish({ kind: 'fail' });
 		}, timeoutMs);
@@ -199,8 +211,12 @@ async function fetchCoverOncePinned(
 	});
 }
 
-export async function extractSeedFromCoverUrl(coverUrl: string | null): Promise<number> {
+export async function extractSeedFromCoverUrl(
+	coverUrl: string | null,
+	opts?: { requireAllowedCdn?: boolean }
+): Promise<number> {
 	if (!coverUrl) return BASELINE_SEED_ARGB;
+	const requireAllowedCdn = Boolean(opts?.requireAllowedCdn);
 	let currentUrl = coverUrl;
 	const deadline = Date.now() + COVER_TIMEOUT_MS;
 
@@ -216,6 +232,7 @@ export async function extractSeedFromCoverUrl(coverUrl: string | null): Promise<
 		}
 		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return BASELINE_SEED_ARGB;
 		if (parsed.username || parsed.password) return BASELINE_SEED_ARGB;
+		if (requireAllowedCdn && !isAllowedMusicCdnHost(parsed.hostname)) return BASELINE_SEED_ARGB;
 
 		const pinned = await resolveSafePublicIp(parsed.hostname);
 		if (!pinned) return BASELINE_SEED_ARGB;
@@ -225,11 +242,17 @@ export async function extractSeedFromCoverUrl(coverUrl: string | null): Promise<
 			return await extractSeedFromBuffer(res.buf);
 		}
 		if (res.kind === 'redirect') {
+			if (hop >= MAX_REDIRECTS) return BASELINE_SEED_ARGB;
+			let nextParsed: URL;
 			try {
-				currentUrl = new URL(res.location, parsed).toString();
+				nextParsed = new URL(res.location, parsed);
 			} catch {
 				return BASELINE_SEED_ARGB;
 			}
+			if (nextParsed.protocol !== 'https:' && nextParsed.protocol !== 'http:') return BASELINE_SEED_ARGB;
+			if (nextParsed.username || nextParsed.password) return BASELINE_SEED_ARGB;
+			if (requireAllowedCdn && !isAllowedMusicCdnHost(nextParsed.hostname)) return BASELINE_SEED_ARGB;
+			currentUrl = nextParsed.toString();
 			continue;
 		}
 		return BASELINE_SEED_ARGB;

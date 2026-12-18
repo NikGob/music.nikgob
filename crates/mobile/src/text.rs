@@ -66,10 +66,32 @@ pub fn paint_marquee_clipped(
 /// `text` in at most `rows` lines centred on x = 0 (paint it at the
 /// centre's x), cut with «…».
 pub fn centred(ui: &Ui, text: impl Into<String>, style: TypeStyle, color: Color32, max_w: f32, rows: usize) -> Arc<Galley> {
-    let mut job = egui::text::LayoutJob::single_section(text.into(), style.text_format(color));
+    let raw = text.into();
+    let rtl = nikgob_md3e::typography::has_rtl(&raw);
+    let max_rows = rows.max(1);
+    let mut job = egui::text::LayoutJob::single_section(raw, style.text_format(color));
     job.halign = Align::Center;
-    job.wrap = TextWrapping { max_width: max_w.max(1.0), max_rows: rows.max(1), break_anywhere: false, overflow_character: Some('…') };
-    nikgob_md3e::typography::layout(ui.painter(), job)
+    job.wrap = TextWrapping { max_width: max_w.max(1.0), max_rows, break_anywhere: false, overflow_character: Some('…') };
+    let galley = nikgob_md3e::typography::layout(ui.painter(), job);
+    if !rtl {
+        return galley;
+    }
+    // Pass 1 wrapped in logical order and epaint's harfrust reversed glyphs
+    // inside each RTL sub-run; `bidi_visual` flips word order to visual RTL
+    // while restoring logical letters inside words for pass 2.
+    let reordered = galley
+        .rows
+        .iter()
+        .map(|r| {
+            let row_text: String = r.row.glyphs.iter().map(|gl| gl.chr).collect();
+            nikgob_md3e::typography::bidi_visual(&row_text).into_owned()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut vjob = egui::text::LayoutJob::single_section(reordered, style.text_format(color));
+    vjob.halign = Align::Center;
+    vjob.wrap = TextWrapping { max_width: f32::INFINITY, max_rows, break_anywhere: false, overflow_character: Some('…') };
+    nikgob_md3e::typography::layout(ui.painter(), vjob)
 }
 
 /// «3:42», «1:02:05».
@@ -137,5 +159,24 @@ mod tests {
         assert_eq!(marquee_offset(5.0, 100.0), 100.0);
         let back = marquee_offset(6.4, 100.0);
         assert!(back < 100.0, "back={back}");
+    }
+
+    #[test]
+    fn centred_hebrew_shapes_visual_rtl_without_double_reversal() {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut defs);
+        ctx.set_fonts(defs);
+        let style = TypeStyle::new(16.0, 24.0, 400, 0.0);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let shaped = |input: &str| -> String {
+                let g = centred(ui, input, style, Color32::WHITE, 400.0, 2);
+                g.rows[0].row.glyphs.iter().map(|gl| gl.chr).collect()
+            };
+            assert_eq!(shaped("זדיין"), "ןיידז");
+            assert_eq!(shaped("שלום עולם"), "םלוע םולש");
+            assert_eq!(shaped("Группа крови — שלום עולם"), "Группа крови — םלוע םולש");
+        });
+        out.textures_delta.clear();
     }
 }

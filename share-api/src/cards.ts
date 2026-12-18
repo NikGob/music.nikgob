@@ -1,34 +1,138 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { pickAppOpenUrl, SERVICES } from './services.js';
-import type { CardPageData, ParentBreadcrumb, ShareCard } from './types.js';
+import type { CardPageData, ParentBreadcrumb, ServiceKey, ServiceLinks, ShareCard } from './types.js';
 import {
+	deleteExpiredPlaylistByDedupKey,
 	enrichCardAtomic,
 	findCardByDedupKey,
 	findCardById,
 	findCardBySlug,
+	findPlaylistByDedupKey,
+	findPlaylistById,
 	insertCard,
+	insertSharedPlaylist,
 	linkChildTrackCard,
+	recordPlaylistView,
 	recordView,
 	slugExists
 } from './db.js';
 import { normalizeText, resolveCardMetadata } from './resolver.js';
 import { buildBaseSlug, validatePrettySlug } from './slug.js';
 import { BASELINE_SEED_ARGB, buildM3Theme, extractSeedFromCoverUrl } from './theme.js';
-import type { SharePayloadInput } from './validate.js';
+import {
+	hasVerifiedCatalogAnchor,
+	sanitizeMusicCdnCoverUrl,
+	type PlaylistPayloadInput,
+	type SharePayloadInput
+} from './validate.js';
 
 const ID_ALPHABET = '0123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
 const REENRICH_COOLDOWN_MS = 15 * 60 * 1000;
+const PLAYLIST_VIEW_WRITE_COOLDOWN_MS = 60 * 1000;
+const MAX_PLAYLIST_VIEW_COOLDOWN_ENTRIES = 10_000;
 const inflightEnrichments = new Map<string, Promise<void>>();
+const playlistViewWriteCooldown = new Map<string, number>();
+
+export function resetPlaylistViewThrottle(): void {
+	playlistViewWriteCooldown.clear();
+}
+
+function shouldRecordPlaylistViewNow(playlistId: string, nowMs = Date.now()): boolean {
+	const prev = playlistViewWriteCooldown.get(playlistId);
+	if (prev !== undefined && nowMs - prev < PLAYLIST_VIEW_WRITE_COOLDOWN_MS) {
+		return false;
+	}
+	if (playlistViewWriteCooldown.size >= MAX_PLAYLIST_VIEW_COOLDOWN_ENTRIES) {
+		let pruned = 0;
+		for (const [k, ts] of playlistViewWriteCooldown) {
+			if (nowMs - ts >= PLAYLIST_VIEW_WRITE_COOLDOWN_MS) {
+				playlistViewWriteCooldown.delete(k);
+			}
+			if (++pruned >= 128) break;
+		}
+		if (playlistViewWriteCooldown.size >= MAX_PLAYLIST_VIEW_COOLDOWN_ENTRIES) {
+			const oldest = playlistViewWriteCooldown.keys().next().value;
+			if (oldest !== undefined) playlistViewWriteCooldown.delete(oldest);
+		}
+	}
+	playlistViewWriteCooldown.set(playlistId, nowMs);
+	return true;
+}
+
+function isDuplicateKeyError(err: unknown): boolean {
+	if (!err || typeof err !== 'object') return false;
+	const e = err as { code?: unknown; message?: unknown };
+	if (e.code === 11000) return true;
+	return typeof e.message === 'string' && /E11000|duplicate key/i.test(e.message);
+}
+
+export class CatalogVerificationError extends Error {
+	readonly status = 422;
+	constructor(message = 'Could not verify track or album in any supported music catalog') {
+		super(message);
+		this.name = 'CatalogVerificationError';
+	}
+}
+
+export class PlaylistIsolationError extends Error {
+	readonly status = 400;
+	constructor(message = 'Custom playlists must use /api/playlist-share or stateless /pl links') {
+		super(message);
+		this.name = 'PlaylistIsolationError';
+	}
+}
+
+export interface CardStoreDeps {
+	findCardById: typeof findCardById;
+	findCardBySlug: typeof findCardBySlug;
+	findCardByDedupKey: typeof findCardByDedupKey;
+	slugExists: typeof slugExists;
+	insertCard: typeof insertCard;
+	enrichCardAtomic: typeof enrichCardAtomic;
+	linkChildTrackCard: typeof linkChildTrackCard;
+	recordView: typeof recordView;
+	findPlaylistById: typeof findPlaylistById;
+	findPlaylistByDedupKey: typeof findPlaylistByDedupKey;
+	deleteExpiredPlaylistByDedupKey?: typeof deleteExpiredPlaylistByDedupKey;
+	insertSharedPlaylist: typeof insertSharedPlaylist;
+	recordPlaylistView: typeof recordPlaylistView;
+	resolveCardMetadata: typeof resolveCardMetadata;
+	extractSeedFromCoverUrl: typeof extractSeedFromCoverUrl;
+}
+
+export const defaultCardDeps: CardStoreDeps = {
+	findCardById,
+	findCardBySlug,
+	findCardByDedupKey,
+	slugExists,
+	insertCard,
+	enrichCardAtomic,
+	linkChildTrackCard,
+	recordView,
+	findPlaylistById,
+	findPlaylistByDedupKey,
+	deleteExpiredPlaylistByDedupKey,
+	insertSharedPlaylist,
+	recordPlaylistView,
+	resolveCardMetadata,
+	extractSeedFromCoverUrl
+};
 
 export function getPublicOrigin(): string {
 	return (process.env.PUBLIC_ORIGIN || 'https://music.nikgob.com').replace(/\/+$/, '');
 }
 
-export function cardCanonicalUrl(card: Pick<ShareCard, 'slug'>): string {
+export function cardCanonicalUrl(card: Pick<ShareCard, 'slug' | 'id' | 'ephemeral'>): string {
+	if (card.ephemeral || card.slug.startsWith('p/')) {
+		return `${getPublicOrigin()}/p/${card.id}`;
+	}
 	return `${getPublicOrigin()}/${card.slug}`;
 }
 
-export function cardShortUrl(card: Pick<ShareCard, 'id'>): string {
+export function cardShortUrl(card: Pick<ShareCard, 'id' | 'ephemeral' | 'kind'>): string {
+	if (card.ephemeral) {
+		return `${getPublicOrigin()}/p/${card.id}`;
+	}
 	return `${getPublicOrigin()}/s/${card.id}`;
 }
 
@@ -45,22 +149,23 @@ async function allocateUniqueSlug(
 	kind: ShareCard['kind'],
 	artist: string,
 	title: string,
-	id: string
+	id: string,
+	deps: Pick<CardStoreDeps, 'slugExists'> = defaultCardDeps
 ): Promise<string> {
 	const base = buildBaseSlug(kind, artist, title, id);
-	if (!(await slugExists(base))) return base;
+	if (!(await deps.slugExists(base))) return base;
 
 	if (kind === 'album') {
 		const withAlbum = `${base}-album`;
-		if (!(await slugExists(withAlbum))) return withAlbum;
+		if (!(await deps.slugExists(withAlbum))) return withAlbum;
 	} else if (kind === 'track') {
 		const withTrack = `${base}-track`;
-		if (!(await slugExists(withTrack))) return withTrack;
+		if (!(await deps.slugExists(withTrack))) return withTrack;
 	}
 
 	for (let n = 2; n <= 20; n++) {
 		const cand = `${base}-${n}`;
-		if (!(await slugExists(cand))) return cand;
+		if (!(await deps.slugExists(cand))) return cand;
 	}
 	return `${base}-${id.toLowerCase()}`;
 }
@@ -84,7 +189,19 @@ export function normalizeUrlForDedup(raw: string): string {
 	}
 }
 
-export function computeDedupKey(input: SharePayloadInput): string {
+function canonicalLinksEntries(links?: ServiceLinks): Array<[string, string]> {
+	if (!links) return [];
+	return (Object.entries(links) as Array<[string, string | undefined]>)
+		.filter((pair): pair is [string, string] => Boolean(pair[1]))
+		.map(([k, v]) => [k, normalizeUrlForDedup(v)] as [string, string])
+		.sort(([a], [b]) => a.localeCompare(b));
+}
+
+export function computeDedupKey(
+	input: Pick<SharePayloadInput, 'kind' | 'title' | 'artist' | 'duration_ms' | 'isrc' | 'links' | 'tracks'> & {
+		cover_url?: string | null;
+	}
+): string {
 	const primaryRaw =
 		input.links.spotify ||
 		input.links.youtube_music ||
@@ -96,15 +213,20 @@ export function computeDedupKey(input: SharePayloadInput): string {
 	const primaryLink = primaryRaw ? normalizeUrlForDedup(primaryRaw) : '';
 
 	if (input.kind === 'playlist') {
-		const trackSig = input.tracks
-			.slice(0, 100)
-			.map((t) => `${normalizeText(t.artist)}:${normalizeText(t.title)}`)
-			.join('|');
-		// Include tracklist signature so re-sharing a modified synced playlist creates a fresh snapshot.
-		const raw = primaryLink
-			? `playlist:url:${primaryLink}:${input.tracks.length}:${trackSig}`
-			: `playlist:meta:${normalizeText(input.title)}:${normalizeText(input.artist)}:${input.tracks.length}:${trackSig}`;
-		return createHash('sha256').update(raw).digest('hex').slice(0, 32);
+		const canonical = {
+			title: normalizeText(input.title) || input.title.trim(),
+			artist: normalizeText(input.artist) || input.artist.trim(),
+			cover: input.cover_url ? normalizeUrlForDedup(input.cover_url) : '',
+			links: canonicalLinksEntries(input.links),
+			tracks: input.tracks.slice(0, 200).map((t) => ({
+				artist: normalizeText(t.artist) || t.artist.trim(),
+				title: normalizeText(t.title) || t.title.trim(),
+				duration: t.duration_ms ? Math.round(t.duration_ms / 1000) : 0,
+				isrc: t.isrc ? t.isrc.trim().toUpperCase() : '',
+				links: canonicalLinksEntries(t.links)
+			}))
+		};
+		return createHash('sha256').update(`playlist:v2:${JSON.stringify(canonical)}`).digest('hex').slice(0, 32);
 	}
 
 	if (primaryLink) {
@@ -119,22 +241,45 @@ export function computeDedupKey(input: SharePayloadInput): string {
 	return createHash('sha256').update(fallback).digest('hex').slice(0, 32);
 }
 
+export function computePlaylistDedupKey(input: PlaylistPayloadInput): string {
+	return computeDedupKey({
+		kind: 'playlist',
+		title: input.title,
+		artist: input.artist,
+		duration_ms: null,
+		isrc: null,
+		cover_url: input.cover_url,
+		links: input.links,
+		tracks: input.tracks
+	});
+}
+
 function isCardIncomplete(card: ShareCard): boolean {
 	if (card.cover_url && card.seed_argb === BASELINE_SEED_ARGB) return true;
 	if (card.kind === 'playlist') return false;
 	return !card.cover_url || !card.links.spotify || !card.links.youtube_music || !card.links.apple_music || !card.links.yandex_music;
 }
 
-function scheduleBackgroundEnrichment(cardId: string, input: SharePayloadInput): Promise<void> {
+function scheduleBackgroundEnrichment(
+	cardId: string,
+	input: SharePayloadInput,
+	deps: CardStoreDeps = defaultCardDeps,
+	trusted = false
+): Promise<void> {
 	const existing = inflightEnrichments.get(cardId);
 	if (existing) return existing;
 
 	const task = (async () => {
 		try {
-			const resolved = await resolveCardMetadata(input);
+			const resolved = await deps.resolveCardMetadata(input);
 			const coverUrl = resolved.cover_url || input.cover_url;
-			const seedArgb = coverUrl ? await extractSeedFromCoverUrl(coverUrl) : BASELINE_SEED_ARGB;
-			await enrichCardAtomic(cardId, {
+			// Keep strict CDN allowlist on any cover that was not supplied by a trusted caller
+			// or freshly returned by an upstream provider (resolver echoes `input.cover_url`).
+			const requireAllowedCdn = !trusted || !resolved.cover_from_provider;
+			const seedArgb = coverUrl
+				? await deps.extractSeedFromCoverUrl(coverUrl, { requireAllowedCdn })
+				: BASELINE_SEED_ARGB;
+			await deps.enrichCardAtomic(cardId, {
 				links: resolved.links,
 				tracksIfEmpty: resolved.tracks,
 				coverUrlIfMissing: coverUrl,
@@ -163,23 +308,38 @@ export async function awaitPendingEnrichment(cardId: string, maxWaitMs = 5500): 
 	return true;
 }
 
-export async function repairCardSeedIfNeeded(card: ShareCard): Promise<ShareCard> {
+export async function repairCardSeedIfNeeded(
+	card: ShareCard,
+	deps: Pick<CardStoreDeps, 'extractSeedFromCoverUrl' | 'enrichCardAtomic'> = defaultCardDeps
+): Promise<ShareCard> {
 	if (!card.cover_url || card.seed_argb !== BASELINE_SEED_ARGB) return card;
-	const seedArgb = await extractSeedFromCoverUrl(card.cover_url);
+	if (card.ephemeral) return card;
+	const seedArgb = await deps.extractSeedFromCoverUrl(card.cover_url, { requireAllowedCdn: true });
 	if (seedArgb === BASELINE_SEED_ARGB) return card;
-	const updated = await enrichCardAtomic(card.id, {
+	const updated = await deps.enrichCardAtomic(card.id, {
 		seedArgbIfBaseline: seedArgb,
 		baselineSeedArgb: BASELINE_SEED_ARGB
 	});
 	return updated ?? { ...card, seed_argb: seedArgb };
 }
 
+/**
+ * Tier 1: Canonical real-catalog `track` and `album` cards in `cards`.
+ * Requires at least one verified catalog URL (Spotify/Deezer/Apple/YTM/SoundCloud/Yandex)
+ * or ISRC — either supplied directly or verified via upstream catalog resolution —
+ * BEFORE persisting to MongoDB or allocating a pretty `/<artist>/<slug>`.
+ */
 export async function createOrGetShareCard(
 	input: SharePayloadInput,
-	opts?: { trusted?: boolean; awaitEnrichment?: boolean }
+	opts?: { trusted?: boolean; awaitEnrichment?: boolean; deps?: CardStoreDeps }
 ): Promise<{ card: ShareCard; cached: boolean }> {
+	if (input.kind === 'playlist') {
+		throw new PlaylistIsolationError();
+	}
+
+	const deps = opts?.deps ?? defaultCardDeps;
 	const dedupKey = computeDedupKey(input);
-	const found = await findCardByDedupKey(dedupKey);
+	const found = await deps.findCardByDedupKey(dedupKey);
 	if (found) {
 		let card = found.card;
 		const trusted = Boolean(opts?.trusted);
@@ -187,7 +347,7 @@ export async function createOrGetShareCard(
 		// Only merge caller-provided links when the request is authenticated; never let anonymous
 		// callers inject arbitrary links into an existing shared card.
 		if (trusted) {
-			const updated = await enrichCardAtomic(card.id, {
+			const updated = await deps.enrichCardAtomic(card.id, {
 				links: input.links,
 				tracksIfEmpty: input.tracks,
 				coverUrlIfMissing: !card.cover_url ? input.cover_url : undefined
@@ -195,54 +355,94 @@ export async function createOrGetShareCard(
 			if (updated) card = updated;
 		}
 
-		// Retry upstream enrichment for incomplete cards after cooldown in the background so
-		// POST /api/share responds immediately while missing platforms/colors backfill seamlessly.
 		if (isCardIncomplete(card) && Date.now() - found.resolvedAt >= REENRICH_COOLDOWN_MS) {
-			const p = scheduleBackgroundEnrichment(card.id, {
-				kind: card.kind,
-				title: card.title,
-				artist: card.artist,
-				album: card.album,
-				duration_ms: card.duration_ms,
-				isrc: card.isrc,
-				cover_url: card.cover_url,
-				links: card.links,
-				tracks: card.tracks
-			});
+			const p = scheduleBackgroundEnrichment(
+				card.id,
+				{
+					kind: card.kind,
+					title: card.title,
+					artist: card.artist,
+					album: card.album,
+					duration_ms: card.duration_ms,
+					isrc: card.isrc,
+					cover_url: card.cover_url,
+					links: card.links,
+					tracks: card.tracks
+				},
+				deps,
+				trusted
+			);
 			if (opts?.awaitEnrichment) {
 				await p;
-				card = (await findCardById(card.id)) ?? card;
+				card = (await deps.findCardById(card.id)) ?? card;
 			}
 		}
 
 		return { card, cached: true };
 	}
 
-	const canRespondImmediately = !opts?.awaitEnrichment && Boolean(input.title.trim());
+	const trusted = Boolean(opts?.trusted);
+	const hasCallerCatalogAnchor = hasVerifiedCatalogAnchor(input.links, input.isrc, input.kind);
+	// Fast unverified path is ONLY permitted for trusted (API-key authenticated) callers.
+	// Public untrusted callers MUST pass upstream catalog verification before persisting to `cards`.
+	const canRespondImmediately =
+		trusted && !opts?.awaitEnrichment && hasCallerCatalogAnchor && Boolean(input.title.trim());
 
 	let title = input.title.trim();
 	let artist = input.artist.trim();
 	let album = input.album;
 	let duration_ms = input.duration_ms;
 	let isrc = input.isrc;
-	let cover_url = input.cover_url;
+	let cover_url = trusted ? input.cover_url : sanitizeMusicCdnCoverUrl(input.cover_url);
 	let links = input.links;
-	let tracks = input.tracks;
+	let tracks = trusted ? input.tracks : [];
 	let seedArgb = BASELINE_SEED_ARGB;
+	let effectiveDedupKey = dedupKey;
 
 	if (!canRespondImmediately) {
-		const resolved = await resolveCardMetadata(input);
+		// For untrusted callers, strip client-supplied album tracklists and non-CDN covers before
+		// resolution so arbitrary playlists cannot masquerade as catalog albums.
+		const resolveInput: SharePayloadInput = trusted
+			? input
+			: {
+					...input,
+					cover_url,
+					tracks: []
+				};
+		const resolved = await deps.resolveCardMetadata(resolveInput);
+		const verifiedLinks = !trusted && resolved.provider_links ? resolved.provider_links : resolved.links;
+		if (
+			(!trusted && resolved.verified === false) ||
+			!hasVerifiedCatalogAnchor(verifiedLinks, resolved.isrc, input.kind)
+		) {
+			throw new CatalogVerificationError();
+		}
 		title = resolved.title;
 		artist = resolved.artist;
 		album = resolved.album;
 		duration_ms = resolved.duration_ms;
 		isrc = resolved.isrc;
-		cover_url = resolved.cover_url;
-		links = resolved.links;
+		cover_url = trusted || resolved.cover_from_provider ? resolved.cover_url : sanitizeMusicCdnCoverUrl(resolved.cover_url);
+		links = verifiedLinks;
 		tracks = resolved.tracks;
-		seedArgb = await extractSeedFromCoverUrl(cover_url);
+		seedArgb = await deps.extractSeedFromCoverUrl(cover_url, {
+			requireAllowedCdn: !trusted || !resolved.cover_from_provider
+		});
 
-		const raceExisting = await findCardByDedupKey(dedupKey);
+		// Recompute dedup key using the verified catalog link/ISRC so title-only lookups
+		// deduplicate cleanly against link-based catalog cards.
+		effectiveDedupKey = computeDedupKey({
+			kind: input.kind,
+			title,
+			artist,
+			duration_ms,
+			isrc,
+			links,
+			tracks
+		});
+		const raceExisting =
+			(await deps.findCardByDedupKey(effectiveDedupKey)) ??
+			(effectiveDedupKey !== dedupKey ? await deps.findCardByDedupKey(dedupKey) : null);
 		if (raceExisting) {
 			return { card: raceExisting.card, cached: true };
 		}
@@ -250,11 +450,11 @@ export async function createOrGetShareCard(
 
 	let id = generateId(8);
 	for (let attempt = 0; attempt < 5; attempt++) {
-		if (!(await findCardById(id))) break;
+		if (!(await deps.findCardById(id))) break;
 		id = generateId(9);
 	}
 
-	const slug = await allocateUniqueSlug(input.kind, artist, title, id);
+	const slug = await allocateUniqueSlug(input.kind, artist, title, id, deps);
 	const baseCard: ShareCard = {
 		id,
 		slug,
@@ -273,53 +473,194 @@ export async function createOrGetShareCard(
 
 	let saved: ShareCard;
 	try {
-		saved = await insertCard(baseCard, dedupKey, { resolved: !canRespondImmediately });
+		saved = await deps.insertCard(baseCard, effectiveDedupKey, { resolved: !canRespondImmediately });
 	} catch {
-		const raced = await findCardByDedupKey(dedupKey);
+		const raced = await deps.findCardByDedupKey(effectiveDedupKey);
 		if (raced) return { card: raced.card, cached: true };
 		const uniqueSlug = `${slug}-${id.toLowerCase()}`;
-		saved = await insertCard({ ...baseCard, slug: uniqueSlug }, dedupKey, { resolved: !canRespondImmediately });
+		saved = await deps.insertCard({ ...baseCard, slug: uniqueSlug }, effectiveDedupKey, {
+			resolved: !canRespondImmediately
+		});
 	}
 
 	if (canRespondImmediately) {
-		scheduleBackgroundEnrichment(saved.id, input);
+		scheduleBackgroundEnrichment(saved.id, input, deps, trusted);
 	}
 
 	return { card: saved, cached: false };
 }
 
+/**
+ * Tier 2: Isolated ephemeral custom playlists stored in `shared_playlists` with a
+ * 60-day TTL index and random short IDs only (`/p/<id>`).
+ * - Never writes to `cards` and never allocates a `/playlist/<slug>` global slug.
+ * - Strictly enforces music-CDN hostname allowlist before extracting cover color seed.
+ * - Performs ZERO upstream scraping.
+ */
+export async function createOrGetSharedPlaylist(
+	input: PlaylistPayloadInput,
+	opts?: { deps?: CardStoreDeps }
+): Promise<{ card: ShareCard; cached: boolean }> {
+	const deps = opts?.deps ?? defaultCardDeps;
+	const dedupKey = computePlaylistDedupKey(input);
+	const existing = await deps.findPlaylistByDedupKey(dedupKey);
+	if (existing) {
+		return { card: existing, cached: true };
+	}
+
+	// Enforce strict music-CDN allowlist on cover_url even if caller bypassed validatePlaylistPayload.
+	const safeCoverUrl = sanitizeMusicCdnCoverUrl(input.cover_url);
+	const seedArgb = safeCoverUrl
+		? await deps.extractSeedFromCoverUrl(safeCoverUrl, { requireAllowedCdn: true })
+		: BASELINE_SEED_ARGB;
+
+	let id = generateId(10);
+	for (let attempt = 0; attempt < 5; attempt++) {
+		if (!(await deps.findPlaylistById(id)) && !(await deps.findCardById(id))) break;
+		id = generateId(11);
+	}
+
+	const baseCard: ShareCard = {
+		id,
+		slug: `p/${id}`,
+		kind: 'playlist',
+		title: input.title,
+		artist: input.artist,
+		album: null,
+		duration_ms: null,
+		isrc: null,
+		cover_url: safeCoverUrl,
+		seed_argb: seedArgb,
+		links: input.links,
+		tracks: input.tracks,
+		created_at: Date.now(),
+		ephemeral: true
+	};
+
+	try {
+		const saved = await deps.insertSharedPlaylist(baseCard, dedupKey);
+		return { card: saved, cached: false };
+	} catch (err) {
+		const raced = await deps.findPlaylistByDedupKey(dedupKey);
+		if (raced) return { card: raced, cached: true };
+		// Handle MongoDB TTL-monitor lag where an expired doc still owns the unique `dedup_key`.
+		if (isDuplicateKeyError(err)) {
+			if (deps.deleteExpiredPlaylistByDedupKey) {
+				await deps.deleteExpiredPlaylistByDedupKey(dedupKey);
+			}
+			try {
+				const retried = await deps.insertSharedPlaylist(baseCard, dedupKey);
+				return { card: retried, cached: false };
+			} catch {
+				const racedAgain = await deps.findPlaylistByDedupKey(dedupKey);
+				if (racedAgain) return { card: racedAgain, cached: true };
+			}
+		}
+		throw new Error('Failed to save shared playlist');
+	}
+}
+
+const DIRECT_LINK_PRIORITY: readonly ServiceKey[] = [
+	'spotify',
+	'youtube_music',
+	'apple_music',
+	'deezer',
+	'soundcloud',
+	'yandex_music',
+	'vk_music'
+];
+
+export function pickDirectTrackLink(links?: ServiceLinks): string | null {
+	if (!links) return null;
+	for (const key of DIRECT_LINK_PRIORITY) {
+		const url = links[key];
+		if (url) return url;
+	}
+	return null;
+}
+
+export type ChildTrackResolution =
+	| { mode: 'card'; child: ShareCard; parent: ShareCard }
+	| { mode: 'external'; url: string; parent: ShareCard };
+
+/**
+ * Resolves a track clicked inside an album or playlist.
+ * - For playlists (both isolated `shared_playlists` and any legacy playlist in `cards`):
+ *   STRICTLY READ-ONLY — ZERO DB writes, ZERO `trusted: true` child-card creation, ZERO scraping!
+ *   Returns an existing canonical card if already persisted, otherwise the track's direct known link.
+ * - For canonical catalog albums: resolves verified catalog tracks (never bypassing catalog verification).
+ */
 export async function resolveChildTrackCard(
 	parentId: string,
-	trackIndex: number
-): Promise<{ child: ShareCard; parent: ShareCard } | null> {
-	const parent = await findCardById(parentId);
+	trackIndex: number,
+	deps: CardStoreDeps = defaultCardDeps
+): Promise<ChildTrackResolution | null> {
+	const parent = (await deps.findCardById(parentId)) ?? (await deps.findPlaylistById(parentId));
 	if (!parent || parent.kind === 'track') return null;
 	const item = parent.tracks.find((t) => t.index === trackIndex);
 	if (!item) return null;
 
+	// Tier 2 anti-amplification guard: NEVER create/scrape/persist child cards for playlists.
+	if (parent.kind === 'playlist' || parent.ephemeral) {
+		if (item.card_id) {
+			const existingChild = await deps.findCardById(item.card_id);
+			if (existingChild) return { mode: 'card', child: existingChild, parent };
+		}
+		if (hasVerifiedCatalogAnchor(item.links ?? {}, item.isrc ?? null, 'track')) {
+			const dedupKey = computeDedupKey({
+				kind: 'track',
+				title: item.title,
+				artist: item.artist,
+				duration_ms: item.duration_ms ?? null,
+				isrc: item.isrc ?? null,
+				links: item.links ?? {},
+				tracks: []
+			});
+			const existing = await deps.findCardByDedupKey(dedupKey);
+			if (existing) return { mode: 'card', child: existing.card, parent };
+		}
+		const directUrl = pickDirectTrackLink(item.links);
+		if (directUrl) {
+			return { mode: 'external', url: directUrl, parent };
+		}
+		return null;
+	}
+
+	// Tier 1 catalog album track resolution:
 	if (item.card_id) {
-		const existingChild = await findCardById(item.card_id);
-		if (existingChild) return { child: existingChild, parent };
+		const existingChild = await deps.findCardById(item.card_id);
+		if (existingChild) return { mode: 'card', child: existingChild, parent };
 	}
 
 	const input: SharePayloadInput = {
 		kind: 'track',
 		title: item.title,
 		artist: item.artist || parent.artist,
-		album: parent.kind === 'album' ? parent.title : null,
+		album: parent.title,
 		duration_ms: item.duration_ms ?? null,
 		isrc: item.isrc ?? null,
-		cover_url: parent.kind === 'album' ? parent.cover_url : null,
+		cover_url: parent.cover_url,
 		links: item.links ?? {},
 		tracks: []
 	};
 
-	const { card: child } = await createOrGetShareCard(input, { trusted: true, awaitEnrichment: true });
+	let child: ShareCard;
+	try {
+		const created = await createOrGetShareCard(input, { trusted: false, awaitEnrichment: true, deps });
+		child = created.card;
+	} catch (err) {
+		if (err instanceof CatalogVerificationError) {
+			const directUrl = pickDirectTrackLink(item.links);
+			if (directUrl) return { mode: 'external', url: directUrl, parent };
+			return null;
+		}
+		throw err;
+	}
 
 	let finalChild = child;
-	if (!child.cover_url && parent.kind === 'album' && parent.cover_url) {
+	if (!child.cover_url && parent.cover_url) {
 		const seed = parent.seed_argb || BASELINE_SEED_ARGB;
-		const updated = await enrichCardAtomic(child.id, {
+		const updated = await deps.enrichCardAtomic(child.id, {
 			coverUrlIfMissing: parent.cover_url,
 			seedArgbIfBaseline: seed,
 			baselineSeedArgb: BASELINE_SEED_ARGB
@@ -327,8 +668,8 @@ export async function resolveChildTrackCard(
 		if (updated) finalChild = updated;
 	}
 
-	await linkChildTrackCard(parent.id, trackIndex, finalChild.id);
-	return { child: finalChild, parent };
+	await deps.linkChildTrackCard(parent.id, trackIndex, finalChild.id);
+	return { mode: 'card', child: finalChild, parent };
 }
 
 function buildOgDescription(card: ShareCard): string {
@@ -352,25 +693,39 @@ function buildOgDescription(card: ShareCard): string {
 export async function buildCardPageData(
 	card: ShareCard,
 	fromParam: string | null,
-	countView: boolean
+	countView: boolean,
+	deps: Pick<CardStoreDeps, 'findCardById' | 'findCardBySlug' | 'findPlaylistById' | 'recordView' | 'recordPlaylistView'> = defaultCardDeps
 ): Promise<CardPageData> {
-	if (countView) recordView(card.id);
+	if (countView) {
+		if (card.ephemeral) {
+			const nowMs = Date.now();
+			const notExpired = card.expires_at == null || card.expires_at > nowMs;
+			if (notExpired && shouldRecordPlaylistViewNow(card.id, nowMs)) {
+				deps.recordPlaylistView(card.id);
+			}
+		} else {
+			deps.recordView(card.id);
+		}
+	}
 
 	let parent: ParentBreadcrumb | null = null;
 	if (fromParam) {
 		let pCard: ShareCard | null = null;
 		const shortMatch = /^(a|p)\/([a-zA-Z0-9_-]{6,20})$/.exec(fromParam);
 		if (shortMatch) {
-			pCard = await findCardById(shortMatch[2]);
+			pCard =
+				shortMatch[1] === 'p'
+					? (await deps.findPlaylistById(shortMatch[2])) ?? (await deps.findCardById(shortMatch[2]))
+					: await deps.findCardById(shortMatch[2]);
 		} else if (validatePrettySlug(fromParam.toLowerCase())) {
-			pCard = await findCardBySlug(fromParam.toLowerCase());
+			pCard = await deps.findCardBySlug(fromParam.toLowerCase());
 		}
 		if (pCard && (pCard.kind === 'album' || pCard.kind === 'playlist')) {
 			parent = {
 				id: pCard.id,
 				kind: pCard.kind,
 				title: pCard.title,
-				href: `/${pCard.slug}`
+				href: pCard.ephemeral || pCard.slug.startsWith('p/') ? `/p/${pCard.id}` : `/${pCard.slug}`
 			};
 		}
 	}

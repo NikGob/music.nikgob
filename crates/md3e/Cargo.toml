@@ -24,6 +24,7 @@ egui_glow = { version = "0.36.1", default-features = false }
 material-colors.workspace = true
 fastframe-icons.workspace = true
 log.workspace = true
+unicode-bidi.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 jpeg-decoder = { version = "0.3", default-features = false }
 # The invite's QR in «Добавить устройство» (modules only, drawn here).

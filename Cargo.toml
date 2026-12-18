@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 authors = ["NikGob <https://github.com/NikGob>"]
 edition = "2024"
 rust-version = "1.98"
@@ -26,6 +26,7 @@ eframe = { version = "0.36.1", default-features = false, features = ["glow", "de
 egui_extras = { version = "0.36.1", default-features = false, features = ["svg"] }
 material-colors = "0.4"
 log = "0.4"
+unicode-bidi = "0.3.18"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 # fastframe: pinned revision, update deliberately.

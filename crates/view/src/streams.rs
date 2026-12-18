@@ -14,7 +14,7 @@ pub use nikgob_core::model::{
 };
 pub use nikgob_core::source::SourceKey;
 pub use nikgob_core::streaming::{
-    Account, EntityKind, LoginInput, LoginPrompt, PlaylistSyncMode, RemoteId, Service, SoloistAction,
+    Account, CaptionTrackInfo, EntityKind, LoginInput, LoginPrompt, PlaylistSyncMode, RemoteId, Service, SoloistAction,
     SoloistPhase, SoloistStatus, TrackKind,
 };
 

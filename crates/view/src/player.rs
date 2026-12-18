@@ -292,6 +292,10 @@ pub struct LyricsView {
     /// the computer is one kept in its artist's folder, and «Сохранить
     /// текст» keeps what «Что сохранять» says.
     pub stream: bool,
+    /// Available subtitle/caption languages when the track has YouTube captions.
+    pub caption_langs: Vec<CaptionTrackInfo>,
+    /// Currently selected/loaded YouTube caption language code, if any.
+    pub caption_lang: Option<String>,
 }
 
 /// Where a shown text is kept.

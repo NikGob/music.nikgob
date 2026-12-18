@@ -43,16 +43,15 @@
       this.rights = [];
     }
 
-    async json(path, body) {
+    async json(path, body, method, controller = new AbortController()) {
       const headers = { Authorization: 'Bearer ' + this.token };
-      const controller = new AbortController();
       const options = { headers, signal: controller.signal, credentials: 'omit',
         redirect: 'error', cache: 'no-store', referrerPolicy: 'same-origin' };
       if (body !== undefined) {
         headers['Content-Type'] = 'application/json';
-        options.method = 'POST';
+        options.method = method || 'POST';
         options.body = JSON.stringify(body);
-      }
+      } else if (method) options.method = method;
       const timer = setTimeout(() => controller.abort(), 9000);
       try {
         const response = await this.request(this.base + '/v1/' + path, options);
@@ -66,14 +65,14 @@
       } finally { clearTimeout(timer); }
     }
 
-    async connect(remote) {
+    async connect(remote, controller) {
       this.rights = [];
-      const info = await this.json('token');
+      const info = await this.json('token', undefined, 'GET', controller);
       if (info.actor !== 'guest' || !Array.isArray(info.rights) || info.rights.includes('library'))
         throw new ApiError('guestOnly');
       if (!info.rights.includes('read') || !info.rights.includes(remote ? 'player' : 'media'))
         throw new ApiError(remote ? 'needPlayer' : 'needMedia');
-      const state = stateOf(await this.json('state'));
+      const state = stateOf(await this.json('state', undefined, 'GET', controller));
       this.rights = info.rights;
       return state;
     }
@@ -91,6 +90,20 @@
       return m && this.rights.includes('media') ? this.tokenUrl('media/albums/' + m[1] + '/cover') : '';
     }
     playlists() { return this.json('playlists').then(list); }
+    async browse(kind, offset = 0, limit = 6, localOnly = false) {
+      if (!kinds.includes(kind) || !Number.isSafeInteger(offset) || offset < 0 ||
+          !Number.isSafeInteger(limit) || limit < 1) throw new ApiError('bad_request');
+      if (kind === 'playlist') {
+        const all = await this.playlists();
+        return { items: all.slice(offset, offset + limit), more: offset + limit < all.length, total: all.length };
+      }
+      const key = kind + 's';
+      const data = await this.json(key + '?offset=' + offset + '&limit=' + limit +
+        (localOnly ? '&local_only=1' : '') + '&sort=' + (kind === 'artist' ? 'name' : 'added'));
+      const items = list(data[key]);
+      if (!Number.isSafeInteger(data.total) || data.total < 0) throw new ApiError('invalid');
+      return { items, more: items.length > 0 && offset + items.length < data.total, total: data.total };
+    }
     track(id) { return this.json('tracks/' + enc(id)); }
     lyrics(id) { return this.json('tracks/' + enc(id) + '/lyrics'); }
     queue() { return this.json('queue'); }
@@ -121,10 +134,19 @@
       return { items, more: offset + items.length < total, total };
     }
 
+    async volume(body) {
+      if (!this.rights.includes('volume')) throw new ApiError('needVolume');
+      return stateOf(await this.json('player/volume', body, 'PUT'));
+    }
+    async mode(body) {
+      if (!this.rights.includes('player')) throw new ApiError('needPlayer');
+      return stateOf(await this.json('player/mode', body, 'PUT'));
+    }
     async command(action, body = {}) {
       if (!this.rights.includes('player')) throw new ApiError('needPlayer');
       if (!['play', 'resume', 'pause', 'toggle', 'seek', 'previous', 'next'].includes(action))
         throw new ApiError('bad_request');
+      if (action === 'play' && !kinds.includes(body.kind)) throw new ApiError('bad_request');
       return stateOf(await this.json('player/' + action, body));
     }
 

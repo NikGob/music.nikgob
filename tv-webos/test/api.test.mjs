@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import api from '../js/api.js';
 
 const {Api, origin, stateOf} = api;
@@ -27,7 +28,7 @@ test('host parsing, default port, IPv6 and invalid inputs', () => {
 test('Guest verification precedes state, bearer headers stay out of REST URLs', async () => {
   const {client,calls} = mock(guest,state,{state,matched:null});
   assert.deepEqual(await client.connect(false),state);
-  await client.command('play',{kind:'part',id:'2'});
+  await client.command('play',{kind:'album',id:'2',shuffle:true});
   assert.deepEqual(calls.map(x=>new URL(x.url).pathname),['/v1/token','/v1/state','/v1/player/play']);
   for(const c of calls) {
     assert.equal(c.headers.Authorization,'Bearer nk_A+&?');
@@ -36,8 +37,19 @@ test('Guest verification precedes state, bearer headers stay out of REST URLs', 
   }
   assert.equal(calls[2].method,'POST');
   assert.equal(calls[2].headers['Content-Type'],'application/json');
-  assert.deepEqual(JSON.parse(calls[2].body),{kind:'part',id:'2'});
+  assert.deepEqual(JSON.parse(calls[2].body),{kind:'album',id:'2',shuffle:true});
   await assert.rejects(client.command('stop'),{code:'bad_request'});
+});
+
+test('cancelling startup aborts the active request and leaves rights empty', async () => {
+  const controller=new AbortController();
+  const client=new Api('localhost','fake',async (_,options)=>{
+    assert.equal(options.signal,controller.signal);
+    controller.abort();
+    throw new Error('aborted');
+  });
+  await assert.rejects(client.connect(true,controller));
+  assert.deepEqual(client.rights,[]);
 });
 
 test('fail closed on non-guest, unexpected rights or insufficient preset', async () => {
@@ -83,11 +95,53 @@ test('search limits, escaping, album pages, playlist and artist totals', async (
   await assert.rejects(client.search(' ','album'),{code:'bad_request'});
   await assert.rejects(client.search('x','artist',250),{code:'bad_request'});
   assert.deepEqual(await client.detail('album','a',2,1),{items:[3],more:false,total:3});
-  assert.deepEqual(await client.detail('playlist','liked',6),{items:[4],more:false,total:7});
+  assert.deepEqual(await client.detail('playlist','mix',6),{items:[4],more:false,total:7});
   assert.equal((await client.detail('artist','b')).more,true);
   await client.lyrics('abc');
   assert.deepEqual(calls.slice(1).map(x=>x.url.split('/v1/')[1]),
-    ['albums/a','playlists/liked?offset=6&limit=6','artists/b?offset=0&limit=6','tracks/abc/lyrics']);
+    ['albums/a','playlists/mix?offset=6&limit=6','artists/b?offset=0&limit=6','tracks/abc/lyrics']);
+});
+
+test('catalog paging uses local files only for TV audio, with no search offset cap', async () => {
+  const {client,calls}=mock({albums:[1,2],offset:300,total:303},{artists:[3],offset:0,total:1},
+    {tracks:[4],offset:0,total:72},[5,6,7],{tracks:[]});
+  assert.deepEqual(await client.browse('album',300,2,true),{items:[1,2],more:true,total:303});
+  assert.deepEqual(await client.browse('artist',0,6,false),{items:[3],more:false,total:1});
+  assert.deepEqual(await client.browse('track',0,48,true),{items:[4],more:true,total:72});
+  assert.deepEqual(await client.browse('playlist',2,2,true),{items:[7],more:false,total:3});
+  assert.deepEqual(calls.map(x=>x.url.split('/v1/')[1]),[
+    'albums?offset=300&limit=2&local_only=1&sort=added','artists?offset=0&limit=6&sort=name',
+    'tracks?offset=0&limit=48&local_only=1&sort=added','playlists']);
+  await assert.rejects(client.browse('track'),{code:'invalid'});
+  await assert.rejects(client.browse('album',-1),{code:'bad_request'});
+});
+
+test('volume and mode use PUT, decode state and check independent rights before sending', async () => {
+  const {client,calls}=mock({state},{state},{state});
+  client.rights=['volume'];
+  await assert.rejects(client.mode({repeat:'one'}),{code:'needPlayer'});
+  assert.deepEqual(await client.volume({delta:-0.08}),state);
+  assert.deepEqual(await client.volume({muted:true}),state);
+  client.rights=['player'];
+  await assert.rejects(client.volume({volume:0.5}),{code:'needVolume'});
+  assert.deepEqual(await client.mode({shuffle:true,repeat:'one'}),state);
+  assert.deepEqual(calls.map(c=>[c.method,new URL(c.url).pathname,JSON.parse(c.body)]),[
+    ['PUT','/v1/player/volume',{delta:-0.08}],['PUT','/v1/player/volume',{muted:true}],
+    ['PUT','/v1/player/mode',{shuffle:true,repeat:'one'}]]);
+});
+
+test('guest UI and playback use only catalog sources', async () => {
+  const {client,calls}=mock();
+  client.rights=['player'];
+  for(const kind of ['wave','part','liked']) {
+    await assert.rejects(client.command('play',{kind}),{code:'bad_request'});
+    await assert.rejects(client.browse(kind),{code:'bad_request'});
+  }
+  assert.equal(calls.length,0);
+  for(const file of ['app','i18n','api','player']) {
+    const source=readFileSync(new URL('../js/'+file+'.js',import.meta.url),'utf8');
+    assert.doesNotMatch(source,/\b(wave|parts?|cycle|liked)\b|Моя волна|Микс из любимого/i);
+  }
 });
 
 test('state envelopes and backend, non-JSON and network errors', async () => {

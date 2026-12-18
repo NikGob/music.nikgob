@@ -231,6 +231,20 @@ pub(crate) fn source_name(l: &LyricsView, source: LyricsSource) -> &'static str 
     if source == LyricsSource::File && l.stream { nikgob_core::i18n::lyrics().kept } else { name(source) }
 }
 
+/// Short label for one YouTube caption language option (`"English"` or `"English (авто)"`).
+pub(crate) fn caption_lang_label(info: &nikgob_view::CaptionTrackInfo) -> String {
+    let base = if info.name.trim().is_empty() {
+        info.lang.as_str()
+    } else {
+        info.name.trim()
+    };
+    if info.auto_generated {
+        format!("{base} ({})", nikgob_core::i18n::lyrics().caption_auto)
+    } else {
+        base.to_owned()
+    }
+}
+
 /// «Текст с Genius»: where the shown text came from, in plain words. How
 /// it lights up is said only when it does not (a still text makes one
 /// wonder); a text the player heard itself says so, so it is taken as a
@@ -243,6 +257,13 @@ pub(crate) fn chip_label(l: &LyricsView) -> String {
         Some(LyricsSource::Recognized) => t.from_recognized.to_owned(),
         Some(LyricsSource::File) if l.stream => t.kept.to_owned(),
         Some(LyricsSource::File) => t.from_file.to_owned(),
+        Some(LyricsSource::YoutubeCaptions) => {
+            let label = LyricsSource::YoutubeCaptions.label_in(loc);
+            match l.caption_lang.as_deref().filter(|_| l.caption_langs.len() > 1) {
+                Some(lang) => format!("{label} · {}", lang.to_uppercase()),
+                None => label.to_owned(),
+            }
+        }
         Some(src) => nikgob_core::i18n::lyrics::fmt_from_source_in(loc, src.label_in(loc)),
         None if l.loading || l.sources.iter().any(|o| o.state == LyricsAvail::Loading) => return t.searching.to_owned(),
         None => return t.no_text.to_owned(),
@@ -928,6 +949,28 @@ mod tests {
         assert_eq!(source_name(&state.lyrics, LyricsSource::Genius), "Genius");
         state.lyrics.stream = false;
         assert_eq!(source_name(&state.lyrics, LyricsSource::File), "Файл трека");
+    }
+
+    #[test]
+    fn stream_sources_and_caption_language_labels() {
+        let mut l = LyricsView {
+            lines: vec![nikgob_view::LyricLine::new(std::time::Duration::from_secs(1), "Hello")],
+            source: Some(LyricsSource::Spotify),
+            ..Default::default()
+        };
+        assert_eq!(chip_label(&l), "Текст с Spotify");
+        l.source = Some(LyricsSource::YoutubeMusic);
+        assert_eq!(chip_label(&l), "Текст с YouTube Music");
+        l.source = Some(LyricsSource::YoutubeCaptions);
+        assert_eq!(chip_label(&l), "Субтитры YouTube");
+        l.caption_lang = Some("en".into());
+        l.caption_langs = vec![
+            nikgob_view::CaptionTrackInfo { lang: "en".into(), name: "English".into(), auto_generated: false },
+            nikgob_view::CaptionTrackInfo { lang: "ru".into(), name: "Russian".into(), auto_generated: true },
+        ];
+        assert_eq!(chip_label(&l), "Субтитры YouTube · EN");
+        assert_eq!(caption_lang_label(&l.caption_langs[0]), "English");
+        assert_eq!(caption_lang_label(&l.caption_langs[1]), "Russian (авто)");
     }
 
     #[test]

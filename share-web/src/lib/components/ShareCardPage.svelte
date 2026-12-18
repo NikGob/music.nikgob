@@ -101,7 +101,7 @@
 		<nav class="crumbs" aria-label={i18n.t.backAria}>
 			<a class="crumb state press" href={data.parent.href}>
 				<Icon name="arrow-back" size={18} />
-				<span class="crumb-text">{parentLabel}</span>
+				<span class="crumb-text" dir="auto">{parentLabel}</span>
 			</a>
 		</nav>
 	{/if}
@@ -130,15 +130,15 @@
 					{/key}
 				</div>
 				<div class="titles">
-					<h1 class="title">{card.title}</h1>
+					<h1 class="title" dir="auto">{card.title}</h1>
 					{#if artist}
-						<p class="artist">{artist}</p>
+						<p class="artist" dir="auto">{artist}</p>
 					{/if}
 					{#if meta.length > 0}
 						<p class="meta">
 							{#each meta as part, i (i)}
 								{#if i > 0}<span class="dot" aria-hidden="true">·</span>{/if}
-								<span>{part}</span>
+								<span dir="auto">{part}</span>
 							{/each}
 						</p>
 					{/if}

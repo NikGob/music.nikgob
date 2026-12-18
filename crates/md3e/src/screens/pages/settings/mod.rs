@@ -346,7 +346,7 @@ pub(super) fn page(
             settings_help::TAB_LOOK => look::show(ui, &mut p, out),
             settings_help::TAB_SERVICES => services::show(ui, state, &mut p, pages, out),
             settings_help::TAB_DOWNLOADS => downloads::show(ui, state, &mut p, pages, out),
-            settings_help::TAB_NET => net::show(ui, state, &mut p, pages, out),
+            settings_help::TAB_NET => net::show(ui, state, pages, out),
             _ => system::show(ui, state, &mut p, pages, out),
         }
         // Beside the stage the ⓘ cards have no sample of their own.

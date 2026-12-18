@@ -74,10 +74,23 @@ pub fn runtime_loaded() -> bool {
     RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
+/// Combines DXGI per-process local VRAM `budget` (`Budget - CurrentUsage`)
+/// with adapter-wide `dedicated` VRAM and optional PDH `pdh_used` across all
+/// processes. When PDH telemetry is unavailable, falls back to the DXGI
+/// `budget` rather than discarding the measurement.
+#[cfg(any(windows, test))]
+fn combine_vram_free(dedicated: u64, budget: u64, pdh_used: Option<u64>) -> u64 {
+    match pdh_used {
+        Some(used) => dedicated.saturating_sub(used).min(budget),
+        None => budget,
+    }
+}
+
 /// How much of the card's own memory is free: its size less what every
 /// program holds there now (Windows' counter of the adapter), and no more
-/// than Windows budgets this process; `None` where that is not known. The
-/// first adapter, which is DirectML's.
+/// than Windows budgets this process; falls back to the DXGI budget when PDH
+/// counters are unavailable, and `None` only when DXGI itself cannot be read.
+/// The first adapter, which is DirectML's.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 pub fn card_free() -> Option<u64> {
@@ -98,20 +111,22 @@ pub fn card_free() -> Option<u64> {
         let luid = desc.AdapterLuid;
         let path = HSTRING::from(format!(r"\GPU Adapter Memory(luid_0x{:08x}_0x{:08x}_phys_0)\Dedicated Usage", luid.HighPart, luid.LowPart));
         let mut query = PDH_HQUERY::default();
-        if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
-            return None;
-        }
-        let mut counter = PDH_HCOUNTER::default();
-        let mut value = PDH_FMT_COUNTERVALUE::default();
-        let read = PdhAddEnglishCounterW(query, &path, 0, &mut counter) == 0
-            && PdhCollectQueryData(query) == 0
-            && PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value) == 0;
-        PdhCloseQuery(query);
-        if !read {
-            return None;
-        }
-        let used = u64::try_from(value.Anonymous.largeValue).ok()?;
-        Some((desc.DedicatedVideoMemory as u64).saturating_sub(used).min(budget))
+        let pdh_used = if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) == 0 {
+            let mut counter = PDH_HCOUNTER::default();
+            let mut value = PDH_FMT_COUNTERVALUE::default();
+            let read = PdhAddEnglishCounterW(query, &path, 0, &mut counter) == 0
+                && PdhCollectQueryData(query) == 0
+                && PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, None, &mut value) == 0;
+            PdhCloseQuery(query);
+            if read {
+                u64::try_from(value.Anonymous.largeValue).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Some(combine_vram_free(desc.DedicatedVideoMemory as u64, budget, pdh_used))
     }
 }
 
@@ -235,5 +250,19 @@ mod tests {
             err.contains(&missing2.path().display().to_string()) || !runtime_loaded(),
             "{err}"
         );
+    }
+
+    #[test]
+    fn vram_free_falls_back_to_dxgi_budget_when_pdh_fails() {
+        let dedicated = 8_000 << 20;
+        let budget = 6_500 << 20;
+        // PDH unavailable -> falls back to DXGI budget rather than returning None.
+        assert_eq!(combine_vram_free(dedicated, budget, None), budget);
+        // PDH available and tighter than DXGI budget -> uses adapter-wide free VRAM.
+        assert_eq!(combine_vram_free(dedicated, budget, Some(3_000 << 20)), 5_000 << 20);
+        // PDH available with more adapter-wide free VRAM than DXGI budget -> capped at DXGI budget.
+        assert_eq!(combine_vram_free(dedicated, budget, Some(500 << 20)), budget);
+        // PDH usage exceeding dedicated capacity saturates cleanly to 0.
+        assert_eq!(combine_vram_free(dedicated, budget, Some(9_000 << 20)), 0);
     }
 }

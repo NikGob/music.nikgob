@@ -276,6 +276,10 @@ pub fn lyrics_source_state(l: &nikgob_view::LyricsView, source: nikgob_view::Lyr
     super::lyrics_ui::source_state(l, source)
 }
 
+pub fn lyrics_caption_lang_label(info: &nikgob_view::CaptionTrackInfo) -> String {
+    super::lyrics_ui::caption_lang_label(info)
+}
+
 pub fn lyrics_shows(state: &ViewState) -> Vec<(nikgob_view::LyricsSync, &'static str)> {
     super::lyrics_ui::shows(state)
 }

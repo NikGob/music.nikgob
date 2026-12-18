@@ -16,6 +16,9 @@ Copy of rustypipe 0.11.4 from crates.io (GPL-3.0, ThetaDev) with local patches:
      video-containing playlists.
    - Tolerate optional/empty shelf `contents` and missing `musicPlaylistShelfRenderer` on empty
      playlists without mistaking a trailing Suggestions `musicShelfRenderer` for playlist tracks.
+   - Default missing `GridRenderer.items` and `MusicCarouselShelf.contents` (`#[serde(default)]`)
+     so empty or trailing `music_saved_playlists` grid continuations deserialize cleanly instead of
+     failing with `missing field items`.
 
 Wired in through `[patch.crates-io]` in the workspace Cargo.toml. Drop this copy once upstream
 releases a fix.

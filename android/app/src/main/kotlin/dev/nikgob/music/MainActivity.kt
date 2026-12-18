@@ -37,7 +37,6 @@ import android.widget.ImageView
 import androidx.activity.OnBackPressedCallback
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -317,6 +316,7 @@ class MainActivity : GameActivity() {
         syncReducedMotion()
         syncConnectivityState(force = false)
         applyHighRefreshRateHint()
+        UpdateInstaller.onActivityResumed(this)
     }
 
     internal fun ensurePlaybackServiceStarted() {
@@ -712,26 +712,6 @@ class MainActivity : GameActivity() {
     }
 
     fun applyInstallUpdate(path: String, fallbackUrl: String) {
-        if (path.isNotEmpty()) {
-            val apk = File(path)
-            if (apk.isFile) {
-                try {
-                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apk)
-                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(uri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(intent)
-                    return
-                } catch (_: Throwable) {
-                }
-            }
-        }
-        if (fallbackUrl.startsWith("https://") || fallbackUrl.startsWith("http://")) {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(fallbackUrl)))
-            } catch (_: Throwable) {
-            }
-        }
+        UpdateInstaller.installOrOpen(this, path, fallbackUrl)
     }
 }

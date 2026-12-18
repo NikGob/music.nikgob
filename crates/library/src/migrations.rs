@@ -50,6 +50,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0036_replica.sql"),
     include_str!("../migrations/0037_replica_moves.sql"),
     include_str!("../migrations/0038_stats_daily.sql"),
+    include_str!("../migrations/0039_dedup_yt_history_stats.sql"),
 ];
 
 /// Number of migrations known to this build (= the schema version it produces).
@@ -200,6 +201,99 @@ mod tests {
         ]);
         drop((c, copy));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v39_deduplicates_yt_recent_and_repairs_midnight_spillover() {
+        let mut c = Connection::open_in_memory().unwrap();
+        let day: i64 = 20_804;
+        let day_start = day * 86_400_000;
+        let day_end = (day + 1) * 86_400_000;
+        {
+            let tx = c.transaction().unwrap();
+            for sql in &MIGRATIONS[..38] {
+                tx.execute_batch(sql).unwrap();
+            }
+            tx.pragma_update(None, "user_version", 38).unwrap();
+            // (a) Two legitimate repeat plays of `t_legit` on the same UTC day (noon-anchored).
+            // (b) Two distinct legacy `23:56..23:59 UTC` plays of `t_burst` on the same UTC day
+            //     plus an exact duplicate `(track_id, ts, type)` copy whose `complete` spilled
+            //     across UTC midnight — exact duplicates are removed, while both distinct plays survive.
+            // (c) A >1h (4,000,000 ms) spilled `complete` event for `t_long` on the same day.
+            tx.execute(
+                "INSERT INTO event(id, ts, track_id, type, position_ms, context, device, origin, context_id)
+                 VALUES ('legit_s1', ?1, 't_legit', 'start', 0, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('legit_c1', ?2, 't_legit', 'complete', 180000, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('legit_s2', ?3, 't_legit', 'start', 0, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('legit_c2', ?4, 't_legit', 'complete', 180000, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('burst_s1', ?5, 't_burst', 'start', 0, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('burst_c1', ?6, 't_burst', 'complete', 180000, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('burst_s1_dup', ?5, 't_burst', 'start', 0, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('burst_c1_dup', ?6, 't_burst', 'complete', 180000, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('burst_s2', ?7, 't_burst', 'start', 0, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('burst_c2', ?8, 't_burst', 'complete', 180000, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('long_s1', ?9, 't_long', 'start', 0, 'other', 'import', 'import', 'import:youtube_recent'),
+                        ('long_c1', ?10, 't_long', 'complete', 4000000, 'other', 'import', 'import', 'import:youtube_recent')",
+                rusqlite::params![
+                    day_start + 12 * 3_600_000,
+                    day_start + 12 * 3_600_000 + 180_000,
+                    day_start + 12 * 3_600_000 - 2_000,
+                    day_start + 12 * 3_600_000 - 2_000 + 180_000,
+                    day_end - 1_000,
+                    day_end + 179_000,
+                    day_end - 240_000, // 23:56:00 UTC (distinct same-day repeat in legacy window)
+                    day_end - 60_000,
+                    day_end - 1_000,
+                    day_end - 1_000 + 4_000_000,
+                ],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        migrate(&mut c).unwrap();
+        assert_eq!(user_version(&c).unwrap(), SCHEMA_VERSION);
+
+        let per_track: Vec<(String, i64, i64)> = c
+            .prepare(
+                "SELECT track_id,
+                        SUM(type = 'start'),
+                        SUM(type = 'complete')
+                   FROM event
+                  GROUP BY track_id
+                  ORDER BY track_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            per_track,
+            vec![
+                ("t_burst".to_owned(), 2, 2),
+                ("t_legit".to_owned(), 2, 2),
+                ("t_long".to_owned(), 1, 1),
+            ],
+            "exact duplicates are removed while all distinct repeat plays survive paired"
+        );
+
+        let spilled: i64 = c
+            .query_row("SELECT COUNT(*) FROM event WHERE ts / 86400000 <> ?1", [day], |r| r.get(0))
+            .unwrap();
+        assert_eq!(spilled, 0, "all complete events including >1h 4,000,000 ms pulled back to start day");
+
+        let days: Vec<(i64, i64, i64, i64)> = c
+            .prepare("SELECT day, plays, completes, listened_ms FROM stats_daily ORDER BY day")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            days,
+            vec![(day, 5, 5, 4 * 180_000 + 4_000_000)],
+            "stats_daily reflects 5 paired plays with zero spillover onto day+1"
+        );
     }
 
     /// A copy of a real library migrated, its rows counted before and after

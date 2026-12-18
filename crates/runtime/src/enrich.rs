@@ -186,6 +186,8 @@ pub(crate) async fn backfill_lyrics(
             }
         };
         for id in ids {
+            // Yield immediately while the playing/shown track has pending lyrics lookups.
+            crate::lyrics::wait_foreground_idle().await;
             let Some(row) = lib.get_track_row(id).ok().flatten() else {
                 let _ = lib.put_lyrics(id, None, None, false);
                 continue;

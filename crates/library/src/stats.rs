@@ -267,9 +267,16 @@ impl Library {
                     .collect::<rusqlite::Result<_>>()?;
             }
             {
+                // Exclude synthetic day-granularity imports (`import:youtube_recent`)
+                // whose timestamps carry no real hour-of-day.
                 let mut stmt = c.prepare_cached(
                     "SELECT ((ts / 1000 + ?3) % 86400 + 86400) % 86400 / 3600 AS h, COUNT(*)
-                       FROM event WHERE type = 'start' AND ts >= ?1 AND ts < ?2 AND coalesce(actor, 'owner') <> 'guest' GROUP BY h",
+                       FROM event
+                      WHERE type = 'start'
+                        AND ts >= ?1 AND ts < ?2
+                        AND coalesce(actor, 'owner') <> 'guest'
+                        AND coalesce(context_id, '') <> 'import:youtube_recent'
+                      GROUP BY h",
                 )?;
                 let rows = stmt.query_map(params![from_ms, to_ms, tz_offset_s], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
                 for row in rows {
@@ -405,6 +412,67 @@ impl Library {
             )?;
             let days: Vec<DailyStat> = stmt
                 .query_map(params![from_day, to_day], |r| {
+                    Ok(DailyStat {
+                        day: r.get(0)?,
+                        plays: u(r.get(1)?),
+                        completes: u(r.get(2)?),
+                        skips: u(r.get(3)?),
+                        early_skips: u(r.get(4)?),
+                        listened_ms: r.get::<_, i64>(5)?.max(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut sum = DailyRollupSummary::default();
+            for d in &days {
+                sum.total_plays = sum.total_plays.saturating_add(d.plays);
+                sum.total_completes = sum.total_completes.saturating_add(d.completes);
+                sum.total_skips = sum.total_skips.saturating_add(d.skips);
+                sum.total_early_skips = sum.total_early_skips.saturating_add(d.early_skips);
+                sum.total_listened_ms = sum.total_listened_ms.saturating_add(d.listened_ms);
+                if d.plays > 0 || d.completes > 0 || d.skips > 0 {
+                    sum.active_days += 1;
+                }
+            }
+            sum.days = days;
+            Ok(sum)
+        })
+    }
+
+    /// Aggregates daily listening counters over local-timezone days
+    /// `[from_day, to_day]` (inclusive, where `day = floor((ts + tz_offset_ms) / 86_400_000)`),
+    /// matching [`Self::listening_report`]'s local-day boundaries and using
+    /// current `track.duration_ms` values.
+    pub fn stats_daily_local(&self, from_day: i64, to_day: i64, tz_offset_s: i64) -> Result<DailyRollupSummary> {
+        let tz_ms = tz_offset_s.saturating_mul(1000);
+        let from_ms = from_day.saturating_mul(86_400_000).saturating_sub(tz_ms);
+        let to_ms = to_day.saturating_add(1).saturating_mul(86_400_000).saturating_sub(tz_ms);
+        self.read(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT CASE
+                            WHEN (e.ts + ?3) >= 0 THEN (e.ts + ?3) / 86400000
+                            ELSE ((e.ts + ?3) - 86399999) / 86400000
+                        END AS day,
+                        coalesce(SUM(e.type = 'start'), 0) AS plays,
+                        coalesce(SUM(e.type = 'complete'), 0) AS completes,
+                        coalesce(SUM(e.type = 'skip'), 0) AS skips,
+                        coalesce(SUM(e.type = 'skip' AND coalesce(e.position_ms, 0) < ?4), 0) AS early_skips,
+                        coalesce(SUM(
+                            CASE
+                                WHEN e.type = 'complete' THEN MAX(0, coalesce(t.duration_ms, e.position_ms, 0))
+                                WHEN e.type = 'skip' THEN MAX(0, coalesce(e.position_ms, 0))
+                                ELSE 0
+                            END
+                        ), 0) AS listened_ms
+                   FROM event e
+                   LEFT JOIN track t ON t.id = e.track_id
+                  WHERE e.ts >= ?1 AND e.ts < ?2
+                    AND coalesce(e.actor, 'owner') <> 'guest'
+                    AND e.type IN ('start', 'complete', 'skip')
+                  GROUP BY day
+                  ORDER BY day ASC",
+            )?;
+            let days: Vec<DailyStat> = stmt
+                .query_map(params![from_ms, to_ms, tz_ms, EARLY_SKIP_MS], |r| {
                     Ok(DailyStat {
                         day: r.get(0)?,
                         plays: u(r.get(1)?),
@@ -586,6 +654,41 @@ mod tests {
         let r = lib.listening_report(t0, t0 + DAY, 10, 3 * 3600).unwrap();
         assert_eq!(r.by_hour[3], 1);
         assert_eq!(r.by_hour[13], 1);
+    }
+
+    #[test]
+    fn youtube_recent_imports_are_excluded_from_by_hour_and_local_days_respect_tz() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.upsert_artist(&Artist::new("Кино")).unwrap();
+        let rel = lib.upsert_release(&Release::new("Группа крови", ArtistCredit::single("Кино", Some(a.id)))).unwrap();
+        let x = song(&lib, &a, &rel, "Группа крови", 200_000, Codec::Flac);
+        let d_utc = 20_000i64;
+        // Real play at 23:00 UTC on day 20_000 -> in UTC+2 that is 01:00 local on day 20_001!
+        let late_utc = d_utc * DAY + 23 * 3_600_000;
+        play(&lib, &x, late_utc, EventType::Complete, 200_000);
+        // Synthetic YouTube recent import at 12:00 UTC on day 20_000 -> must NOT enter by_hour.
+        let dev = DeviceId("import".into());
+        let mut yt_s = Event::new(x.id, EventType::Start, d_utc * DAY + 12 * 3_600_000, dev.clone());
+        yt_s.context_id = Some("import:youtube_recent".into());
+        lib.record_event_raw(&yt_s).unwrap();
+        let mut yt_c = Event::new(x.id, EventType::Complete, d_utc * DAY + 12 * 3_600_000 + 200_000, dev);
+        yt_c.position_ms = Some(200_000);
+        yt_c.context_id = Some("import:youtube_recent".into());
+        lib.record_event_raw(&yt_c).unwrap();
+
+        let rep = lib.listening_report(d_utc * DAY, (d_utc + 2) * DAY, 10, 2 * 3600).unwrap();
+        assert_eq!(rep.plays, 2, "both plays count in total plays");
+        assert_eq!(rep.listened_ms, 400_000, "both plays count in total listened_ms");
+        assert_eq!(rep.by_hour.iter().sum::<u32>(), 1, "only real play enters Listening rhythm");
+        assert_eq!(rep.by_hour[1], 1, "23:00 UTC + 2h = 01:00 local");
+
+        let local = lib.stats_daily_local(d_utc, d_utc + 2, 2 * 3600).unwrap();
+        assert_eq!(local.active_days, 2);
+        assert_eq!(local.days[0].day, d_utc);
+        assert_eq!(local.days[0].plays, 1);
+        assert_eq!(local.days[1].day, d_utc + 1);
+        assert_eq!(local.days[1].plays, 1);
+        assert_eq!(local.days[1].listened_ms, 200_000);
     }
 
     /// A guest's plays are kept on the device, but never read: not in the

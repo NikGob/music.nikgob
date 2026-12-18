@@ -21,28 +21,32 @@
     dim: 'M20 16A9 9 0 0 1 8 4A9.5 9.5 0 1 0 20 16Z',
     lang: 'M22 12a10 10 0 1 1 -20 0a10 10 0 1 1 20 0M2 12H22M12 2Q3 12 12 22Q21 12 12 2',
     lock: 'M5 10H19V21H5ZM8 10V7a4 4 0 0 1 8 0V10M12 15V17',
+    mute: 'M3 9H7L13 4V20L7 15H3ZM17 9L23 15M23 9L17 15',
+    repeat: 'M3 11V9Q3 6 6 6H21L17 2M21 13V15Q21 18 18 18H3L7 22',
     stop: 'M5 5H19V19H5Z'
   };
   const icon = key => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[key] + '"/></svg>';
   const button = (cmd, label, cls = '', title = '') => '<button data-do="' + esc(cmd) + '" class="' + cls +
     '"' + (title ? ' aria-label="' + esc(title) + '"' : '') + '>' + label + '</button>';
   const time = ms => Math.floor(ms / 60000) + ':' + String(Math.floor(ms / 1000) % 60).padStart(2, '0');
-  const PAGE = 6;
+  const PAGE = 6, BATCH = 48;
+  const kinds = ['album','playlist','artist','track'];
+  const activeDo = () => (document.activeElement && document.activeElement.dataset && document.activeElement.dataset.do) || '';
   let prefs = {};
   try { prefs = JSON.parse(localStorage.getItem('tv1')) || {}; } catch (_) {}
   let lang = prefs.lang === 'en' ? 'en' : 'ru', slot = prefs.slot || 'pc';
   let api, player, remote = false, session = false, view, history = [], draft, searchLang;
-  let revision = 0, attempt = 0, timer, idle, queuePage, queueRevision = 0, queueRows;
-  let lyrics = [], lastLine, shownId, lyricPage = 0, previewTimer;
-  let seed = [], playlists = [], picks = [], page, rows = [], pending = false;
+  let revision = 0, connecting, timer, idle, queuePage, queueRevision = 0, queueRows;
+  let lyrics = [], lastLine, lastWord, shownId, lyricPage = 0, previewTimer;
+  let picks = [], page, rows = [], pending = false;
   const t = key => translate(key, lang);
-  const name = item => item.id === 'liked' ? t('liked') : item.title || item.name;
+  const name = item => item.title || item.name;
   const artist = item => (item.artists || []).join(', ');
   const scope = () => drawer.hidden ? tv : drawer;
   function focus(cmd) {
-    const target = Array.from(scope().querySelectorAll('[data-do]')).find(el => el.dataset.do === cmd);
+    const nodes = Array.from(scope().querySelectorAll('[data-do]:enabled')).filter(el => el.offsetWidth);
+    const target = nodes.find(el => el.dataset.do === cmd) || nodes[0];
     if (target) target.focus({ preventScroll: true });
-    else if (scope().querySelector('button')) scope().querySelector('button').focus();
   }
   function toast(msg) {
     clearTimeout(timer);
@@ -58,10 +62,12 @@
   function resize() {
     tv.style.transform = 'scale(' + Math.min(innerWidth / 1920, innerHeight / 1080) + ')';
   }
+  let manualDim = false;
   function wake() {
+    manualDim = false;
     clearTimeout(idle);
     tv.classList.remove('dim');
-    if (view && view.type === 'now') idle = setTimeout(() => tv.classList.add('dim'), 90000);
+    if (view && view.type === 'now' && !view.full) idle = setTimeout(() => tv.classList.add('dim'), 180000);
   }
   function vinyl() {
     return '<div class="art"><div class="orbit"></div><div class="record"><div class="label">' +
@@ -97,7 +103,7 @@
 
   function go(next, replace = false) {
     if (view && !replace) {
-      view.focus = document.activeElement.dataset.do;
+      view.focus = activeDo();
       history.push(view);
       if (history.length > 10) history.shift();
     }
@@ -107,6 +113,8 @@
 
   function back() {
     if (!drawer.hidden) return closeQueue();
+    if (view.type === 'setup' && connecting) return cancelConnect();
+    if (view.type === 'now' && view.full) return toggleLyrics();
     if (history.length) return go(history.pop(), true);
     if (player && view.type !== 'home') return home();
     if (window.webOS && webOS.platformBack) webOS.platformBack();
@@ -114,7 +122,6 @@
   }
 
   function render() {
-    ++attempt;
     ++revision;
     clearTimeout(previewTimer);
     lyrics = [];
@@ -165,16 +172,25 @@
     draft.token = $('[data-do=token]').value.trim();
   }
 
+  function cancelConnect() {
+    if (connecting) connecting.abort();
+    connecting = null;
+    $('[data-do=connect]').textContent = t('test');
+    $('.form h1').textContent = t('connect');
+  }
+
   async function connect() {
     readDraft();
-    if (pending) return;
-    const id = ++attempt;
-    pending = true;
-    $('[data-do=connect]').textContent = t('checking');
+    if (connecting) return;
+    const attempt = new AbortController();
+    connecting = attempt;
+    $('.form h1').textContent = t('checking');
+    $('[data-do=connect]').textContent = t('cancel');
     try {
       const client = new TVApi.Api(draft.host, draft.token);
-      const state = await client.connect(draft.remote);
-      if (id !== attempt) return;
+      const state = await client.connect(draft.remote, attempt);
+      if (connecting !== attempt) return;
+      connecting = null;
       if (player) player.close();
       api = client;
       remote = draft.remote;
@@ -182,16 +198,13 @@
       prefs.slot = slot;
       save();
       draft = null;
-      seed = [];
-      playlists = [];
       session = false;
       player = new TVPlayer.Player(api, remote, changed, fail);
       if (remote) player.follow(state);
       home();
     } catch (e) {
-      if (id !== attempt) return;
-      pending = false;
-      $('[data-do=connect]').textContent = t('test');
+      if (connecting !== attempt) return;
+      cancelConnect();
       fail(e);
     }
   }
@@ -199,32 +212,6 @@
   function home() {
     history = [];
     go({ type: 'home', kind: 'album', offset: 0 }, true);
-  }
-  function unique(items, key) {
-    const seen = new Set();
-    return items.filter(item => {
-      const id = key(item);
-      if (!id || seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-  }
-  async function loadPicks() {
-    const client = api;
-    if (playlists.length || seed.length) return;
-    const all = await client.playlists();
-    const first = all.find(p => p.id === 'liked' && p.track_count) || all.find(p => p.track_count);
-    const tracks = first ? (await client.detail('playlist', first.id, 0, 48)).items : [];
-    if (client !== api) return;
-    playlists = all;
-    seed = tracks;
-  }
-  function collection(kind) {
-    if (kind === 'playlist') return playlists;
-    if (kind === 'artist') return unique(seed.flatMap(item => item.artists.map(n => ({name:n}))), x => x.name);
-    if (kind === 'album') return unique(seed.filter(x => x.album_id).map(x =>
-      ({id:x.album_id, title:x.album, artists:x.artists, cover:x.cover})), x => x.id);
-    return seed;
   }
   function tabs(kinds) {
     return '<div class="tabs">' + kinds.map(k =>
@@ -237,35 +224,32 @@
   }
   async function renderHome() {
     const id = revision;
-    main.innerHTML = '<div class="center">' + t('loading') + '</div>';
+    main.innerHTML = '<section class="hero">' + vinyl() + '<div class="kicker">' + icon('shuffle') +
+      t('catalog') + '</div><h1>' + t('mix') + '</h1>' +
+      button('mix', icon('play') + t('mixPlay'), 'primary') +
+      '</section><div class="section"><h2>' + t('pick') + '</h2>' + tabs(kinds) +
+      button('browse', icon('right'), 'circle', t('library')) + '</div><div class="cards">' + t('loading') + '</div>';
+    focus(view.focus || 'mix');
     try {
-      await loadPicks();
+      const result = await api.browse(view.kind, 0, 5, !remote);
       if (id !== revision) return;
-      if (!collection(view.kind).length && !view.manual) view.kind = 'playlist';
-      picks = collection(view.kind).slice(0, 5);
-      const mix = seed.some(x => x.local) && playlists.some(p => p.id === 'liked' && p.track_count);
-      main.innerHTML = '<section class="hero">' + vinyl() + '<div class="kicker">' + icon('shuffle') +
-        t('mixes') + '</div><h1>' + (remote ? t('wave') : mix ? t('mix') : t('pick')) + '</h1>' +
-        button('mix', icon('play') + (remote || !seed.length ? t(remote ? 'play' : 'search') : t('shuffle')), 'primary') +
-        (remote ? button('part', t('parts')[view.part || 0], 'part') + button('cycle', '›', 'circle', t('next')) : '') +
-        '</section><div class="section"><h2>' + t('pick') + '</h2>' + tabs(['album','playlist','artist']) +
-        button('browse', icon('right'), 'circle', t('library')) + '</div><div class="cards">' +
-        picks.map((x,i) => button('pick-' + i, cover(x) + '<strong>' + esc(name(x)) + '</strong>' +
-          '<small>' + esc(artist(x)) + '</small>', 'card')).join('') +
-        (!picks.length ? button('browse', t('search') + icon('right')) : '') + '</div>';
-      focus(view.focus || 'mix');
+      picks = result.items;
+      $('.cards').innerHTML = picks.map((x,i) => button('pick-' + i, cover(x) +
+        '<strong>' + esc(name(x)) + '</strong><small>' + esc(artist(x)) + '</small>', 'card')).join('') ||
+        '<p>' + t('empty') + '</p>';
+      if (view.focus && view.focus.startsWith('pick-') && activeDo() === 'home') focus(view.focus);
     } catch (e) { if (id === revision) loadingError(e); }
   }
   function browse(kind, query = '', detail = null) {
     go({type:'library', kind, query, detail, offset:0});
   }
   function openItem(item, kind) {
-    if (kind === 'artist' && !item.id) return browse('artist', item.name);
+    if (kind === 'track') return playList(picks, picks.indexOf(item));
     browse(kind, '', item);
   }
-  function pager(offset, more) {
+  function pager(offset, more, total) {
     return '<div class="pager">' + (offset ? button('prevPage', icon('left'), 'circle', t('previous')) : '') +
-      '<span>' + t('page') + ' ' + (1 + offset / PAGE) + '</span>' +
+      '<span>' + t('page') + ' ' + (1 + offset / PAGE) + (total ? ' / ' + Math.ceil(total / PAGE) : '') + '</span>' +
       (more ? button('nextPage', icon('right'), 'circle', t('next')) : '') + '</div>';
   }
   function row(item, index, prefix, isTrack, active) {
@@ -280,9 +264,7 @@
   async function fetchPage(v, offset, limit = PAGE) {
     if (v.detail) return api.detail(v.kind, v.detail.id, offset, limit);
     if (v.query) return api.search(v.query, v.kind, offset, limit);
-    await loadPicks();
-    const all = collection(v.kind);
-    return { items:all.slice(offset, offset + limit), more:offset + limit < all.length };
+    return api.browse(v.kind, offset, limit, !remote);
   }
 
   async function library() {
@@ -291,7 +273,7 @@
     rows = [];
     page = null;
     main.innerHTML = '<div class="section"><h2>' + esc(detail ? name(detail) : query || t('library')) +
-      '</h2>' + (detail ? '' : tabs(['track','album','artist','playlist'])) +
+      '</h2>' + (detail ? '' : tabs(kinds)) +
       button('filter', icon('search') + t('filter')) + '</div><div class="results">' + t('loading') + '</div>';
     focus('filter');
     try {
@@ -303,24 +285,26 @@
       $('.results').innerHTML = '<section class="preview"></section><section class="list">' +
         rows.map((item, i) => row(item, i, 'row-', isTrack, player.current && player.current.id === item.id)).join('') +
         (!rows.length ? '<h2>' + t('empty') + '</h2>' + button('search', t('search'), 'primary') : '') +
-        pager(offset, page.more) + '</section>';
-      const target = view.focus || (rows.length ? 'row-0' : 'filter');
-      if (!target.startsWith('row-')) preview(0);
-      focus(target);
+        pager(offset, page.more, page.total) + '</section>';
+      let target = view.focus || (rows.length ? 'row-0' : 'filter');
+      if (target.startsWith('row-') && !rows[Number(target.slice(4))]) target = rows.length ? 'row-0' : 'filter';
+      if (!target.startsWith('row-') || activeDo() !== 'filter') preview(0);
+      if (activeDo() === 'filter') focus(target);
     } catch (e) { if (id === revision) loadingError(e); }
   }
 
   function preview(i) {
-    const item = rows[i] || view.detail;
+    const item = view.detail || rows[i];
     if (!item || !$('.preview')) return;
     $('.preview').innerHTML = cover(item, 'big') + '<h2>' + esc(name(item)) + '</h2><p>' + esc(artist(item)) + '</p>' +
-      (view.detail && remote ? button('all', icon('play') + t('playAll'), 'primary') : '');
+      (view.detail ? '<div class="actions">' + button('all', icon('play') + t('play'), 'primary') +
+        button('shuffleAll', icon('shuffle') + t('shuffle')) + '</div>' : '');
   }
 
   function stepPage(step) {
     if (view.type !== 'library' || !page || (step > 0 ? !page.more : !view.offset)) return;
     view.offset += step * PAGE;
-    view.focus = step > 0 ? 'row-0' : 'row-5';
+    view.focus = step > 0 ? 'row-0' : 'row-' + (PAGE - 1);
     render();
   }
 
@@ -344,43 +328,65 @@
     go({ type:'search', kind, query });
   }
 
+  function continuation(v, offset) {
+    return consumed => fetchPage(v, offset + consumed, BATCH);
+  }
   function startRows(i) {
-    const v = Object.assign({}, view);
-    if (!remote && !rows[i].local) return fail({ code: 'noFile' });
-    let offset = v.offset + rows.length;
-    const more = page.more ? async () => {
-      const result = await fetchPage(v, offset, 24);
-      offset += result.items.length;
-      return result;
-    } : null;
+    const more = page.more ? continuation(Object.assign({}, view), view.offset + rows.length) : null;
     playList(rows, i, more);
   }
 
-  function playList(items, i, more) {
-    if (remote) return hostPlay('track', items[i].id);
+  function playList(items, i, more, shuffle = false) {
+    if (remote) return hostPlay('track', items[i].id, shuffle);
+    if (!items[i] || !items[i].local) return fail({code:'noFile'});
     session = true;
-    player.start(items, i, more);
+    player.start(items, i, more, shuffle);
     openNow();
   }
-  async function hostPlay(kind, id) {
+  async function hostPlay(kind, id, shuffle = false) {
     const p = player;
     const rev = revision;
-    const ok = await p.send('play', {kind, id});
+    const ok = await p.send('play', {kind, id, shuffle});
     if (ok && p === player) {
       session = true;
       if (rev === revision) openNow();
     }
   }
-  function mix() {
-    if (remote) return hostPlay('wave');
-    if (!seed.length) return search();
-    const tracks = seed.filter(x => x.local);
-    if (!tracks.length) return fail({code:'noFile'});
-    for (let i = tracks.length - 1; i > 0; --i) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [tracks[i], tracks[j]] = [tracks[j], tracks[i]];
-    }
-    playList(tracks, 0);
+
+  async function playCollection(shuffle) {
+    if (remote) return hostPlay(view.kind, view.detail.id, shuffle);
+    if (pending) return;
+    pending = true;
+    const rev = revision;
+    const v = Object.assign({}, view);
+    let offset = 0;
+    try {
+      // A playlist may start with a whole page of tracks unavailable on TV.
+      for (;;) {
+        const batch = await fetchPage(v, offset, BATCH);
+        if (rev !== revision) return;
+        offset += batch.items.length;
+        const tracks = batch.items.filter(x => x.local);
+        if (tracks.length) return playList(tracks, 0, batch.more ? continuation(v, offset) : null, shuffle);
+        if (!batch.more || !batch.items.length) return fail({code:'noFile'});
+      }
+    } catch (e) { if (rev === revision) fail(e); }
+    finally { if (rev === revision) pending = false; }
+  }
+
+  async function mix() {
+    if (pending) return;
+    pending = true;
+    const rev = revision;
+    try {
+      const result = await api.browse('track', 0, BATCH, !remote);
+      if (rev !== revision) return;
+      const tracks = result.items.filter(x => remote || x.local);
+      if (!tracks.length) return toast(t('empty'));
+      if (remote) return hostPlay('track', tracks[Math.floor(Math.random() * tracks.length)].id, true);
+      playList(tracks, 0, null, true);
+    } catch (e) { if (rev === revision) fail(e); }
+    finally { if (rev === revision) pending = false; }
   }
 
   function openNow() {
@@ -389,23 +395,54 @@
   }
   function now() {
     shownId = undefined;
+    tv.classList.toggle('full', !!view.full);
     main.innerHTML = '<div class="stage"><div class="sleeve"></div><section class="info">' +
       '<div class="kicker" id="status"></div><h1 id="title"></h1><p id="artist"></p>' +
-      '<div id="lyrics"></div></section></div><div class="timeline"><span id="elapsed"></span>' +
+      '<div id="lyrics"></div></section></div><div class="extras"><p id="upNext"></p>' +
+      button('fullscreen', t(view.full ? 'compact' : 'fullscreen')) +
+      button('dim', icon('dim') + t('dim')) + '</div><div class="timeline"><span id="elapsed"></span>' +
       '<div class="bar"><div></div></div><span id="duration"></span></div><div class="transport">' +
-      button('queue', icon('queue') + t('queue')) +
+      button('queue', icon('queue') + t('queue')) + button('shuffle', icon('shuffle'), 'circle', t('shuffle')) +
+      button('repeat', icon('repeat') + '<span></span>', 'repeat', t('repeat')) +
       ['previous','rewind','toggle','forward','next'].map(k => button(k,
         k === 'rewind' ? '−10' : k === 'forward' ? '+10' : icon(k === 'toggle' ? 'play' : k),
         k === 'toggle' ? 'primary circle' : 'circle', t(k))).join('') +
-      button('dim', icon('dim') + t('dim')) + '</div>';
+      button('volDown', '−', 'circle', t('volDown')) + button('mute', '', 'volume', t('mute')) +
+      button('volUp', '+', 'circle', t('volUp')) + '</div>';
     changed();
     focus('toggle');
+  }
+
+  function toggleLyrics() {
+    view.full = !view.full;
+    tv.classList.toggle('full', view.full);
+    $('[data-do=fullscreen]').textContent = t(view.full ? 'compact' : 'fullscreen');
+    wake();
+    if (view.plain && view.plain.length) plainLyrics();
+    lastLine = null;
+    tick();
+    focus('fullscreen');
+  }
+  function updateControls() {
+    const next = player.next;
+    $('#upNext').textContent = next ? t('upNext') + ': ' + name(next) + (artist(next) ? ' · ' + artist(next) : '') : '';
+    const shuffle = $('[data-do=shuffle]'), repeat = $('[data-do=repeat]'), mute = $('[data-do=mute]');
+    shuffle.classList.toggle('selected', player.shuffle);
+    shuffle.setAttribute('aria-pressed', String(player.shuffle));
+    repeat.classList.toggle('selected', player.repeat !== 'off');
+    repeat.querySelector('span').textContent = t(player.repeat);
+    repeat.setAttribute('aria-label', t('repeat') + ': ' + t(player.repeat));
+    mute.classList.toggle('selected', player.muted);
+    mute.setAttribute('aria-label', t(player.muted ? 'unmute' : 'mute'));
+    mute.innerHTML = icon(player.muted ? 'mute' : 'remote') +
+      (Number.isFinite(player.volume) ? Math.round(player.volume * 100) + '%' : '');
   }
   function changed() {
     if (remote && (player.offline || player.status === 'stopped')) session = false;
     if ($('#connection')) $('#connection').textContent = player.offline ? t('offline') : '';
     if (!drawer.hidden && !remote) showQueue(false);
     if (!view || view.type !== 'now') return;
+    updateControls();
     const track = player.current;
     const playing = ['playing','buffering'].includes(player.status);
     const toggle = $('[data-do=toggle]');
@@ -418,6 +455,8 @@
       lyrics = [];
       lastLine = null;
       lyricPage = 0;
+      view.plain = null;
+      if (activeDo().startsWith('lyric')) focus('fullscreen');
       $('#title').textContent = track ? track.title : t('stopped');
       $('#artist').textContent = track ? artist(track) : '';
       $('#lyrics').textContent = track ? t('loading') : '';
@@ -438,19 +477,91 @@
     try {
       const data = await api.lyrics(id);
       if (!current()) return;
-      lyrics = data.lines.filter(l => !l.background);
+      const lines = (data.lines || []).filter(l => !l.background);
+      lyrics = data.timing === 'none' ? [] : lines;
       if (!lyrics.length) {
-        if (data.plain) {
-          const plain = data.plain.split(/\r?\n/).filter(Boolean);
-          view.plain = plain;
+        const plain = data.plain ? data.plain.split(/\r?\n/) : lines.map(l => l.text);
+        view.plain = plain.filter(line => line && line.trim());
+        if (view.plain.length) {
           plainLyrics();
         } else $('#lyrics').textContent = t(data.instrumental ? 'instrumental' : 'noLyrics');
       } else tick();
     } catch (_) { if (current()) $('#lyrics').textContent = t('noLyrics'); }
   }
   function plainLyrics() {
-    const next = view.plain.length > 3 ? button('lyricPage', '↓', 'circle', t('next')) : '';
-    $('#lyrics').innerHTML = '<div>' + view.plain.slice(lyricPage, lyricPage + 3).map(esc).join('<br>') + '</div>' + next;
+    const area = $('#lyrics');
+    area.innerHTML = '<div class="verses"><div></div></div><div class="lyricPager">' +
+      button('lyricPrev', '↑', 'circle', t('previous')) + '<span></span>' +
+      button('lyricNext', '↓', 'circle', t('next')) + '</div>';
+    $('.verses>div').innerHTML = view.plain.map(line => '<div dir="auto">' + esc(line) + '</div>').join('');
+    showLyricPage(lyricPage);
+  }
+
+  function showLyricPage(index) {
+    // The viewport holds exactly five visual lines, even for one long paragraph.
+    const verses = $('.verses'), text = verses.firstChild;
+    const pages = Math.ceil(text.offsetHeight / verses.clientHeight);
+    lyricPage = Math.max(0, Math.min(index, pages - 1));
+    text.style.transform = 'translateY(-' + lyricPage * verses.clientHeight + 'px)';
+    $('.lyricPager span').textContent = (lyricPage + 1) + ' / ' + pages;
+    const prev = $('[data-do=lyricPrev]'), next = $('[data-do=lyricNext]');
+    const active = activeDo();
+    prev.disabled = !lyricPage;
+    next.disabled = lyricPage === pages - 1;
+    if (active === 'lyricPrev' && prev.disabled) focus('lyricNext');
+    if (active === 'lyricNext' && next.disabled) focus('lyricPrev');
+  }
+
+  function karaoke(line) {
+    if (!line.words || !line.words.length) return esc(line.text) || '♪';
+    // Preserve punctuation and spacing when the source provides separate syllables.
+    let cursor = 0, html = '';
+    for (const word of line.words) {
+      const start = line.text.indexOf(word.text, cursor);
+      if (start < 0) return line.words.map(w => '<span>' + esc(w.text) + '</span>').join(' ');
+      html += esc(line.text.slice(cursor, start)) + '<span>' + esc(word.text) + '</span>';
+      cursor = start + word.text.length;
+    }
+    return html + esc(line.text.slice(cursor));
+  }
+
+  function syncedLyrics(index, pos) {
+    const area = $('#lyrics');
+    const current = lyrics[index];
+    const anchor = index < 0 ? TVPlayer.lineAt(lyrics, pos, true) : index;
+    const key = index < 0 ? 'gap-' + anchor : index;
+    if (key !== lastLine) {
+      lastLine = key;
+      lastWord = null;
+      if (player.status === 'playing' && !manualDim) wake();
+      const start = Math.max(0, Math.min(anchor - 2, lyrics.length - 5));
+      area.innerHTML = lyrics.slice(start, start + 5).map((line, i) => {
+        const distance = Math.abs(start + i - index);
+        const cls = !distance ? 'current' : distance === 1 ? 'near' : 'far';
+        return '<div dir="auto" class="' + cls + '">' +
+          (distance ? esc(line.text) || '♪' : karaoke(line)) + '</div>';
+      }).join('');
+      // Let the active line wrap, dropping distant context first when needed.
+      let first = start, last = start + area.children.length - 1;
+      while (area.scrollHeight > area.clientHeight && first < last) {
+        if (anchor - first > last - anchor) {
+          area.firstChild.remove();
+          first++;
+        } else {
+          area.lastChild.remove();
+          last--;
+        }
+      }
+      if (area.scrollHeight > area.clientHeight) area.firstChild.classList.add('long');
+    }
+    if (!current || !current.words || !current.words.length) return;
+    const word = TVPlayer.wordAt(current.words, pos);
+    const keyWord = word < 0 ? 'gap-' + TVPlayer.wordAt(current.words, pos, true) : word;
+    if (keyWord === lastWord) return;
+    lastWord = keyWord;
+    area.querySelectorAll('.current span').forEach((span, i) => {
+      span.className = i === word ? 'singing' : current.words[i].start_ms <= pos ? 'sung' : '';
+    });
   }
   function tick() {
     if (!view || view.type !== 'now' || document.hidden) return;
@@ -460,12 +571,7 @@
     if (total.textContent !== time(duration)) total.textContent = time(duration);
     $('.bar div').style.transform = 'scaleX(' + (duration ? Math.min(1, pos / duration) : 0) + ')';
     if (!lyrics.length) return;
-    const index = TVPlayer.lineAt(lyrics, pos);
-    if (index === lastLine) return;
-    lastLine = index;
-    const line = i => lyrics[i] ? esc(lyrics[i].text) || '♪' : '';
-    $('#lyrics').innerHTML = index < 0 ? '♪' :
-      '<div>' + line(index - 1) + '</div><strong>' + line(index) + '</strong><div>' + line(index + 1) + '</div>';
+    syncedLyrics(TVPlayer.lineAt(lyrics, pos), pos);
   }
 
   let returnTo;
@@ -479,7 +585,7 @@
   async function showQueue(reset = true) {
     const serial = ++queueRevision;
     if (reset) {
-      returnTo = document.activeElement.dataset.do;
+      returnTo = activeDo();
       drawer.hidden = false;
       drawer.innerHTML = button('close', t('close'));
       focus('close');
@@ -500,17 +606,18 @@
   let queueIndex;
   function renderQueue(current) {
     queueIndex = current;
-    const active = document.activeElement.dataset.do;
+    const active = activeDo();
     const slice = queueRows.slice(queuePage, queuePage + PAGE);
     drawer.innerHTML = '<div class="section"><h2>' + t('queue') + '</h2>' + button('close', '×', 'circle', t('close')) +
       '</div>' + slice.map((x, i) => row(remote ? x.track : x, i + queuePage, 'queue-', true, i + queuePage === current)).join('') +
-      (!slice.length ? '<h2>' + t('empty') + '</h2>' : '') + pager(queuePage, queuePage + PAGE < queueRows.length);
+      (!slice.length ? '<h2>' + t('empty') + '</h2>' : '') + pager(queuePage, queuePage + PAGE < queueRows.length, queueRows.length);
     focus(active && active.startsWith('queue-') && drawer.querySelector('[data-do="' + active + '"]') ?
       active : slice.length ? 'queue-' + (current >= queuePage && current < queuePage + PAGE ? current : queuePage) : 'close');
   }
 
   function transport(cmd) {
     if (!player) return;
+    if (['volUp','volDown','mute','shuffle','repeat'].includes(cmd)) return player.control(cmd);
     if (remote && cmd === 'toggle' && player.status === 'playing') cmd = 'pause';
     if (remote && !session && !['pause','stop'].includes(cmd)) return fail({code:'startGuest'});
     if (!player.current && !remote) return toast(t('nothing_to_play'));
@@ -536,7 +643,10 @@
       return;
     }
     if (view.type === 'setup') {
-      if (pending) return;
+      if (connecting) {
+        cancelConnect();
+        if (cmd === 'connect') return;
+      }
       readDraft();
       if (key === 'slot') return chooseSlot(arg);
       if (cmd === 'lang') {
@@ -554,7 +664,6 @@
           player.close();
           player = api = null;
           history = [];
-          seed = playlists = [];
         }
         view.focus = 'host';
         return chooseSlot(slot);
@@ -564,7 +673,6 @@
 
     if (key === 'kind') {
       view.kind = arg;
-      view.manual = true;
       view.offset = 0;
       view.focus = cmd;
       return render();
@@ -572,30 +680,28 @@
     switch (cmd) {
       case 'retry': render(); break;
       case 'home': home(); break;
-      case 'library': browse('playlist'); break;
+      case 'library': browse(view.kind || 'album'); break;
       case 'search': search(); break;
       case 'setup': draft = null; go({type:'setup'}); break;
       case 'now': openNow(); break;
       case 'queue': showQueue(); break;
-      case 'dim': tv.classList.add('dim'); break;
+      case 'dim': manualDim = true; tv.classList.add('dim'); break;
       case 'mix': mix(); break;
-      case 'part': hostPlay('part', String(view.part || 0)); break;
-      case 'cycle': view.part = ((view.part || 0) + 1) % 4; view.focus = cmd; render(); break;
-      case 'browse': picks.length ? browse(view.kind) : search(view.kind); break;
+      case 'browse': browse(view.kind); break;
       case 'filter': search(view.kind, view.query); break;
-      case 'all': hostPlay(view.kind, view.detail.id); break;
+      case 'all': case 'shuffleAll': playCollection(cmd === 'shuffleAll'); break;
       case 'prevPage': stepPage(-1); break;
       case 'nextPage': stepPage(1); break;
-      case 'lyricPage':
-        lyricPage = lyricPage + 3 >= view.plain.length ? 0 : lyricPage + 3;
-        plainLyrics(); focus(cmd); break;
+      case 'fullscreen': toggleLyrics(); break;
+      case 'lyricPrev': case 'lyricNext':
+        showLyricPage(lyricPage + (cmd === 'lyricNext' ? 1 : -1)); break;
       case 'find':
         if (view.query.trim()) browse(view.kind, view.query.trim());
         else toast(t('query'));
         break;
       case 'layout': searchLang = searchLang === 'ru' ? 'en' : 'ru'; view.focus = cmd; render(); break;
       case 'clear': view.query = ''; showQuery(); break;
-      case 'delete': view.query = view.query.slice(0, -1); showQuery(); break;
+      case 'delete': view.query = Array.from(view.query).slice(0, -1).join(''); showQuery(); break;
       case 'space': view.query = (view.query + ' ').slice(0, 60); showQuery(); break;
       default:
         if (key === 'key') { view.query = (view.query + cmd.slice(4)).slice(0, 60); showQuery(); }
@@ -610,7 +716,7 @@
   function edit(el) {
     el.blur();
     el.readOnly = false;
-    el.focus();
+    el.focus({ preventScroll: true });
     el.click();
   }
   document.addEventListener('focusin', e => {
@@ -619,8 +725,8 @@
       clearTimeout(previewTimer);
       const i = Number(cmd.slice(4));
       if (!$('.preview').firstChild) preview(i);
-      else previewTimer = setTimeout(() => {
-        if (document.activeElement === e.target) preview(i);
+      else if (!view.detail) previewTimer = setTimeout(() => {
+        if (activeDo() === cmd) preview(i);
       }, 120);
     }
   });
@@ -628,11 +734,7 @@
     if (e.target.tagName === 'INPUT') e.target.readOnly = true;
   });
   document.addEventListener('input', e => {
-    if (pending) {
-      ++attempt;
-      pending = false;
-      $('[data-do=connect]').textContent = t('test');
-    }
+    if (connecting) cancelConnect();
     if (e.target.dataset.do === 'host' && prefs[slot] && draft.host === prefs[slot].host &&
         $('[data-do=token]').value === prefs[slot].token) {
       $('[data-do=token]').value = '';
@@ -643,15 +745,18 @@
     wake();
     const el = e.target.closest('[data-do]');
     if (!el || !scope().contains(el)) return;
-    if (el.tagName === 'INPUT') el.readOnly = false;
+    if (el.tagName === 'INPUT') {
+      if (connecting) cancelConnect();
+      el.readOnly = false;
+    }
     else act(el.dataset.do);
   });
   document.addEventListener('keydown', e => {
-    const cmd = TVNav.action(e);
+    const cmd = TVNav.action(e, drawer.hidden && view.type === 'search' ? view.query : undefined);
     const el = document.activeElement;
     const dim = tv.classList.contains('dim');
     wake();
-    if (el.tagName === 'INPUT' && !el.readOnly) {
+    if (el && el.tagName === 'INPUT' && !el.readOnly) {
       if (cmd === 'ok' || e.keyCode === 461 || e.keyCode === 27 || cmd === 'up' || cmd === 'down') {
         e.preventDefault();
         el.readOnly = true;
@@ -664,22 +769,38 @@
     if (!cmd) return;
     e.preventDefault();
     if (dim && ['ok','back','left','right','up','down'].includes(cmd)) return;
+    if (cmd === 'delete' || cmd === 'space') return act(cmd);
+    const active = activeDo();
     if (['left','right','up','down'].includes(cmd)) {
-      const row = (el.dataset.do || '').startsWith('row-');
-      if (row && cmd === 'down' && el.dataset.do === 'row-' + (rows.length - 1) && page.more)
-        return stepPage(1);
-      if (row && cmd === 'up' && el.dataset.do === 'row-0' && view.offset) return stepPage(-1);
+      if (drawer.hidden && view.type === 'home' && active === 'mix' && cmd === 'down')
+        return focus('kind-' + view.kind);
+      if (drawer.hidden && view.type === 'now') {
+        if (active === 'toggle' && cmd === 'up') return focus('fullscreen');
+        if (active === 'fullscreen' && cmd === 'down') return focus('toggle');
+        if (active === 'fullscreen' && cmd === 'up' && $('.lyricPager button:enabled'))
+          return focus($('.lyricPager button:enabled').dataset.do);
+      }
+      if (drawer.hidden && view.type === 'library' && page) {
+        const target = TVNav.libraryTarget(active, cmd, rows.length, view.offset, page.more, view.detail);
+        if (target === 'pageUp' || target === 'pageDown') return stepPage(target === 'pageUp' ? -1 : 1);
+        if (target) return focus(target);
+      }
       return TVNav.move(scope(), cmd);
     }
-    if (e.repeat && !['forward','rewind'].includes(cmd)) return;
+    if (e.repeat && !['forward','rewind','volUp','volDown'].includes(cmd)) return;
     if (cmd === 'ok') {
-      if (el.tagName === 'INPUT') edit(el);
-      else if (scope().contains(el)) el.click();
+      if (el && el.tagName === 'INPUT') edit(el);
+      else if (active && scope().contains(el)) el.click();
     } else if (cmd === 'back') back();
     else if (view.type !== 'setup') {
       const shortcut = {red:'home', green:'search', yellow:'queue', blue:'setup'};
       if (shortcut[cmd]) act(shortcut[cmd]);
-      else if (cmd === 'pageDown' || cmd === 'pageUp') stepPage(cmd === 'pageDown' ? 1 : -1);
+      else if (cmd === 'pageDown' || cmd === 'pageUp') {
+        const step = cmd === 'pageDown' ? 1 : -1;
+        if (drawer.hidden) stepPage(step);
+        else if (queuePage + step * PAGE >= 0 && queuePage + step * PAGE < queueRows.length)
+          act(step > 0 ? 'nextPage' : 'prevPage');
+      }
       else transport(cmd);
     }
   });
@@ -690,6 +811,7 @@
     if (!document.hidden) wake();
   });
   resize();
-  setInterval(tick, 200);
+  setInterval(tick, 100);
   go({type:'setup'}, true);
+  if (prefs[slot] && draft.host && draft.token && draft.host.trim() && draft.token.trim()) connect();
 })();

@@ -91,9 +91,11 @@ fn row_artists(r: &nikgob_library::TrackRow) -> Vec<String> {
 )]
 pub async fn lyrics_search(
     State(sh): State<Arc<Shared>>,
+    Extension(caller): Extension<Caller>,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<LyricsSearchAnswer>, ApiError> {
     let raw = raw.as_deref();
+    let guest = caller.actor == nikgob_view::ApiActor::Guest;
     let q = query_value(raw, "q")
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -118,7 +120,7 @@ pub async fn lyrics_search(
                     album: r.album.clone(),
                     album_id: r.release_id.map(|id| id.to_string()),
                     duration_ms: r.duration_ms.map(i64::from),
-                    liked: r.liked,
+                    liked: if guest { false } else { r.liked },
                     local: r.has_local,
                     source: h.source,
                     snippet: h.snippet,

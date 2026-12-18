@@ -165,6 +165,31 @@ fn on_card(ui: &mut Ui, inner: Rect, state: &ViewState, out: &mut Vec<Command>) 
                 }
             }
         });
+        if l.caption_langs.len() > 1 {
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                ui.label(
+                    TypeRole::LabelMedium
+                        .style()
+                        .rich(nikgob_core::i18n::lyrics().caption_language, s.on_surface_variant),
+                );
+                for info in &l.caption_langs {
+                    let on = l.source == Some(nikgob_view::LyricsSource::YoutubeCaptions)
+                        && l.caption_lang.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&info.lang));
+                    if ui
+                        .add(
+                            FilterChip::new(super::caption_lang_label(info), on)
+                                .id_salt(("lyrics-dialog-cap", &info.lang)),
+                        )
+                        .clicked()
+                        && !on
+                    {
+                        out.push(Command::PickCaptionLanguage(track, info.lang.clone()));
+                    }
+                }
+            });
+        }
         // The checked chip says where the text is from; no caption repeats it.
         ui.add_space(16.0);
     }

@@ -431,11 +431,23 @@ impl Outline {
         }
         let s = Theme::get(ui.ctx()).scheme;
         let rect = self.rect;
-        let texture = uri
-            .and_then(|u| crate::covers::texture(ui.ctx(), u, rect.size(), 1.0))
-            .map(|t| t.id);
+        let (texture, uv) = match uri.and_then(|u| crate::covers::texture(ui.ctx(), u, rect.size(), 1.0)) {
+            Some(t) => {
+                let (tw, th) = (t.size.x.max(1.0), t.size.y.max(1.0));
+                let target = rect.width() / rect.height().max(1.0);
+                let aspect = tw / th;
+                let uv = if aspect > target {
+                    let f = target / aspect;
+                    Rect::from_min_max(pos2((1.0 - f) * 0.5, 0.0), pos2((1.0 + f) * 0.5, 1.0))
+                } else {
+                    let f = aspect / target;
+                    Rect::from_min_max(pos2(0.0, (1.0 - f) * 0.5), pos2(1.0, (1.0 + f) * 0.5))
+                };
+                (Some(t.id), uv)
+            }
+            None => (None, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+        };
         let opts = shape_paint::FillOptions::for_ppp(crate::screens::stage::ppp(ui.ctx()));
-        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         let tint = Color32::WHITE.gamma_multiply(alpha);
         let fill = s.secondary_container.gamma_multiply(alpha);
         let mesh: Mesh = match (&self.kind, texture) {

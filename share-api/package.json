@@ -7,7 +7,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "check": "tsc --noEmit -p tsconfig.json",
-    "test": "npm run build && node --test test/slug.test.js test/validate.test.js test/ratelimit.test.js test/services.test.js test/resolver.test.js test/theme.test.js test/cards.test.js"
+    "test": "npm run build && node --test test/slug.test.js test/validate.test.js test/ratelimit.test.js test/pow.test.js test/services.test.js test/resolver.test.js test/theme.test.js test/cards.test.js test/security.test.js"
   },
   "dependencies": {
     "@material/material-color-utilities": "^0.3.0",

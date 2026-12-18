@@ -367,6 +367,32 @@ struct PlayerAnswer {
     playability_status: Option<Playability>,
     streaming_data: Option<StreamingData>,
     video_details: Option<VideoDetails>,
+    captions: Option<RawCaptions>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCaptions {
+    player_captions_tracklist_renderer: Option<RawCaptionTracklist>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCaptionTracklist {
+    #[serde(default)]
+    caption_tracks: Vec<RawCaptionEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawCaptionEntry {
+    base_url: Option<String>,
+    name: Option<serde_json::Value>,
+    language_code: Option<String>,
+    kind: Option<String>,
+    vss_id: Option<String>,
+    #[serde(default)]
+    is_translatable: bool,
 }
 
 #[derive(Deserialize)]
@@ -419,8 +445,11 @@ pub(crate) enum PlayerError {
     Other(StreamError),
 }
 
-/// Audio formats and the video length from a player answer.
-pub(crate) fn parse_player(json: &str) -> Result<(Vec<Format>, Option<Duration>), PlayerError> {
+/// Audio formats, video length, and caption tracks parsed from a player response.
+pub(crate) type ParsedPlayer = (Vec<Format>, Option<Duration>, Vec<crate::captions::RawCaptionTrack>);
+
+/// Audio formats, video length, and caption tracks from a player answer.
+pub(crate) fn parse_player_full(json: &str) -> Result<ParsedPlayer, PlayerError> {
     let a: PlayerAnswer = serde_json::from_str(json)
         .map_err(|e| PlayerError::Other(StreamError::Parse(format!("player: {e}"))))?;
     match a.playability_status {
@@ -468,7 +497,42 @@ pub(crate) fn parse_player(json: &str) -> Result<(Vec<Format>, Option<Duration>)
             })
         })
         .collect();
-    Ok((formats, duration))
+    let captions = a
+        .captions
+        .and_then(|c| c.player_captions_tracklist_renderer)
+        .map(|r| r.caption_tracks)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| {
+            let base_url = c.base_url.filter(|u| !u.is_empty())?;
+            let language_code = c.language_code.filter(|l| !l.is_empty())?;
+            let raw_name = c.name.as_ref().and_then(crate::innertube::text).unwrap_or_else(|| language_code.clone());
+            let vss_id = c.vss_id.unwrap_or_default();
+            let auto_generated = c.kind.as_deref() == Some("asr")
+                || vss_id.starts_with("a.")
+                || raw_name.ends_with(" (auto-generated)");
+            let name = raw_name
+                .strip_suffix(" (auto-generated)")
+                .unwrap_or(&raw_name)
+                .trim()
+                .to_owned();
+            Some(crate::captions::RawCaptionTrack {
+                base_url,
+                name: if name.is_empty() { language_code.clone() } else { name },
+                language_code,
+                auto_generated,
+                vss_id,
+                is_translatable: c.is_translatable,
+            })
+        })
+        .collect();
+    Ok((formats, duration, captions))
+}
+
+/// Audio formats and the video length from a player answer.
+#[cfg(test)]
+pub(crate) fn parse_player(json: &str) -> Result<(Vec<Format>, Option<Duration>), PlayerError> {
+    parse_player_full(json).map(|(f, d, _)| (f, d))
 }
 
 /// What a refused player answer means. The request asks for English, so
@@ -495,14 +559,14 @@ pub(crate) fn playability_error(status: &str, reason: &str) -> PlayerError {
 }
 
 
-/// One player request of `route`: the audio formats and the video length.
+/// One player request of `route`: the audio formats, video length, and caption tracks.
 async fn ask_route(
     http: &reqwest::Client,
     route: Route,
     id: &str,
     gl: &str,
     visitor_data: &str,
-) -> Result<(Vec<Format>, Option<Duration>), PlayerError> {
+) -> Result<ParsedPlayer, PlayerError> {
     let (client, name, version, ua) = route.client.request(gl, visitor_data);
     let body = json!({
         "context": { "client": client },
@@ -532,7 +596,7 @@ async fn ask_route(
         return Err(PlayerError::Other(StreamError::Http { status }));
     }
     let text = resp.text().await.map_err(network)?;
-    parse_player(&text)
+    parse_player_full(&text)
 }
 
 /// Whether the last kilobyte of `url` answers: the URLs of some clients
@@ -578,8 +642,15 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Asks route `i` of [`ROUTES`] for `id`, with fresh visitor data once if
-/// the player suspects a bot.
-async fn answer(rp: &RustyPipe, http: &reqwest::Client, id: &str, gl: &str, i: usize) -> Answer {
+/// the player suspects a bot. Memoizes any discovered caption tracks into `captions`.
+async fn answer(
+    rp: &RustyPipe,
+    http: &reqwest::Client,
+    id: &str,
+    gl: &str,
+    i: usize,
+    captions: &crate::memo::Memo<Vec<crate::captions::RawCaptionTrack>>,
+) -> Answer {
     let route = ROUTES[i];
     let mut fresh = false;
     loop {
@@ -600,7 +671,10 @@ async fn answer(rp: &RustyPipe, http: &reqwest::Client, id: &str, gl: &str, i: u
             }
         };
         match ask_route(http, route, id, gl, &vd).await {
-            Ok((formats, duration)) => {
+            Ok((formats, duration, cap_tracks)) => {
+                if !cap_tracks.is_empty() {
+                    captions.put(id, cap_tracks);
+                }
                 let Some(f) = pick(&formats) else {
                     return Answer::NoFormats;
                 };
@@ -662,6 +736,7 @@ async fn rustypipe_stream(
     id: &str,
     login_only: bool,
     first_err: &StreamError,
+    captions: &crate::memo::Memo<Vec<crate::captions::RawCaptionTrack>>,
 ) -> Result<Resolved, StreamError> {
     let player = rustypipe_player(rp, id, login_only).await.map_err(|e| {
         log::info!("youtube: {id}: RustyPipe player: {e}");
@@ -672,6 +747,21 @@ async fn rustypipe_stream(
             _ => first_err.clone(),
         }
     })?;
+    let rp_caps: Vec<_> = player
+        .subtitles
+        .iter()
+        .map(|s| crate::captions::RawCaptionTrack {
+            base_url: s.url.clone(),
+            name: s.lang_name.clone(),
+            language_code: s.lang.clone(),
+            auto_generated: s.auto_generated,
+            vss_id: if s.auto_generated { format!("a.{}", s.lang) } else { format!(".{}", s.lang) },
+            is_translatable: false,
+        })
+        .collect();
+    if !rp_caps.is_empty() {
+        captions.put(id, rp_caps);
+    }
     let formats: Vec<Format> = player
         .audio_streams
         .iter()
@@ -719,7 +809,8 @@ async fn rustypipe_stream(
 
 /// The best audio stream of a video: through [`ROUTES`], then RustyPipe's
 /// player, all within [`RESOLVE_BUDGET`]. `signed_in`: the user's login is
-/// there (the only way past the age gate).
+/// there (the only way past the age gate). Also memoizes any caption tracks
+/// returned by `/youtubei/v1/player` into `captions`.
 pub(crate) async fn resolve(
     rp: &RustyPipe,
     http: &reqwest::Client,
@@ -727,9 +818,10 @@ pub(crate) async fn resolve(
     id: &str,
     gl: &str,
     signed_in: bool,
+    captions: &crate::memo::Memo<Vec<crate::captions::RawCaptionTrack>>,
 ) -> Result<Resolved, StreamError> {
     let deadline = Instant::now() + RESOLVE_BUDGET;
-    let first_err = match run_chain(chain, id, deadline, |i| answer(rp, http, id, gl, i)).await {
+    let first_err = match run_chain(chain, id, deadline, |i| answer(rp, http, id, gl, i, captions)).await {
         Ok(r) => return Ok(r),
         Err(e) => e,
     };
@@ -747,7 +839,7 @@ pub(crate) async fn resolve(
         return Err(first_err);
     }
     log::info!("youtube: {id}: no route gave a stream ({first_err}), trying RustyPipe's player");
-    match tokio::time::timeout(left, no_panic(rustypipe_stream(rp, http, id, login_only, &first_err))).await {
+    match tokio::time::timeout(left, no_panic(rustypipe_stream(rp, http, id, login_only, &first_err, captions))).await {
         Ok(Ok(r)) => r,
         Ok(Err(panic)) => {
             log::info!("youtube: {id}: RustyPipe's player failed: {panic}");
@@ -758,6 +850,100 @@ pub(crate) async fn resolve(
             Err(first_err)
         }
     }
+}
+
+/// Fetches only caption tracks for `id` via `/youtubei/v1/player` (with
+/// RustyPipe fallback for age-gated videos when signed in), memoizing the
+/// result into `captions`.
+pub(crate) async fn fetch_captions_list(
+    rp: &RustyPipe,
+    http: &reqwest::Client,
+    chain: &Chain,
+    id: &str,
+    gl: &str,
+    signed_in: bool,
+    captions: &crate::memo::Memo<Vec<crate::captions::RawCaptionTrack>>,
+) -> Result<Vec<crate::captions::RawCaptionTrack>, StreamError> {
+    let deadline = Instant::now() + RESOLVE_BUDGET;
+    let mut err: Option<StreamError> = None;
+    let mut saw_empty = false;
+    let mut skip_clients: Vec<Client> = Vec::new();
+    for i in chain.order() {
+        let route = ROUTES[i];
+        if skip_clients.contains(&route.client) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut fresh = false;
+        loop {
+            let vd = match tokio::time::timeout(PLAYER_TIMEOUT, no_panic(rp.query().get_visitor_data(fresh))).await {
+                Ok(Ok(Ok(vd))) => vd,
+                _ => String::new(),
+            };
+            match ask_route(http, route, id, gl, &vd).await {
+                Ok((_, _, tracks)) => {
+                    chain.worked(i);
+                    if !tracks.is_empty() {
+                        captions.put(id, tracks.clone());
+                        return Ok(tracks);
+                    }
+                    // Empty captions on one client type are not conclusive: try
+                    // remaining client types before caching an empty list.
+                    saw_empty = true;
+                    skip_clients.push(route.client);
+                    break;
+                }
+                Err(PlayerError::Bot) if !fresh => {
+                    if !vd.is_empty() {
+                        rp.query().remove_visitor_data(&vd);
+                    }
+                    fresh = true;
+                }
+                Err(PlayerError::Other(e @ StreamError::RateLimited { .. })) => return Err(e),
+                Err(PlayerError::Bot) => return Err(StreamError::RateLimited { retry_after: None }),
+                Err(PlayerError::Other(e @ (StreamError::AgeRestricted | StreamError::RegionBlocked))) => {
+                    err = Some(e);
+                    skip_clients.clear();
+                    break;
+                }
+                Err(PlayerError::Other(e)) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        if matches!(err, Some(StreamError::AgeRestricted | StreamError::RegionBlocked)) {
+            break;
+        }
+    }
+    if matches!(err, Some(StreamError::AgeRestricted)) && signed_in {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !left.is_zero()
+            && let Ok(Ok(Ok(player))) = tokio::time::timeout(left, no_panic(rustypipe_player(rp, id, true))).await
+        {
+            let tracks: Vec<_> = player
+                .subtitles
+                .iter()
+                .map(|s| crate::captions::RawCaptionTrack {
+                    base_url: s.url.clone(),
+                    name: s.lang_name.clone(),
+                    language_code: s.lang.clone(),
+                    auto_generated: s.auto_generated,
+                    vss_id: if s.auto_generated { format!("a.{}", s.lang) } else { format!(".{}", s.lang) },
+                    is_translatable: false,
+                })
+                .collect();
+            captions.put(id, tracks.clone());
+            return Ok(tracks);
+        }
+    }
+    if saw_empty {
+        captions.put(id, Vec::new());
+        return Ok(Vec::new());
+    }
+    Err(err.unwrap_or(StreamError::Unavailable))
 }
 
 #[cfg(test)]
@@ -1020,9 +1206,10 @@ mod tests {
             .build()
             .unwrap();
         let chain = Chain::default();
+        let captions = crate::memo::Memo::new(Duration::from_secs(60), 16);
         for id in ["cGmkwjw5oF0", "kPkft7RLX9s", "IN28bAkcqQk", "x3Yl4a5Eaj4", "feFFauF1GWk", "aZY3gguR2uM"] {
             let started = Instant::now();
-            let r = rt.block_on(resolve(&rp, &http, &chain, id, "RU", false)).unwrap();
+            let r = rt.block_on(resolve(&rp, &http, &chain, id, "RU", false, &captions)).unwrap();
             let route = ROUTES[r.route.expect("one of ours")];
             let tail = rt.block_on(tail_answers(&http, &r.url, r.len));
             println!(
@@ -1037,7 +1224,7 @@ mod tests {
         }
         // Every route, asked directly.
         for (i, route) in ROUTES.iter().enumerate() {
-            let a = rt.block_on(super::answer(&rp, &http, "cGmkwjw5oF0", "RU", i));
+            let a = rt.block_on(super::answer(&rp, &http, "cGmkwjw5oF0", "RU", i, &captions));
             let said = match a {
                 Answer::Stream(r) => format!("a stream, itag {}", r.itag),
                 other => format!("{other:?}"),
@@ -1046,10 +1233,51 @@ mod tests {
         }
         let started = Instant::now();
         let e = rt
-            .block_on(resolve(&rp, &http, &chain, "tRAmPLYjbGg", "RU", false))
+            .block_on(resolve(&rp, &http, &chain, "tRAmPLYjbGg", "RU", false, &captions))
             .unwrap_err();
         println!("tRAmPLYjbGg: {e} in {} ms", started.elapsed().as_millis());
         assert_eq!(e, StreamError::AgeRestricted);
         assert!(started.elapsed() < RESOLVE_BUDGET);
+    }
+
+    #[test]
+    fn parses_caption_tracks_from_player_answer() {
+        let json = json!({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"lengthSeconds": "200"},
+            "streamingData": {"adaptiveFormats": [raw(251, "audio/webm; codecs=\"opus\"", 160_000)]},
+            "captions": {
+                "playerCaptionsTracklistRenderer": {
+                    "captionTracks": [
+                        {
+                            "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=en",
+                            "name": {"simpleText": "English"},
+                            "vssId": ".en",
+                            "languageCode": "en",
+                            "isTranslatable": true
+                        },
+                        {
+                            "baseUrl": "https://www.youtube.com/api/timedtext?v=abc&lang=ru&kind=asr",
+                            "name": {"runs": [{"text": "Russian (auto-generated)"}]},
+                            "vssId": "a.ru",
+                            "languageCode": "ru",
+                            "kind": "asr",
+                            "isTranslatable": true
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let (formats, duration, caps) = parse_player_full(&json).unwrap();
+        assert_eq!(formats.len(), 1);
+        assert_eq!(duration, Some(Duration::from_secs(200)));
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].language_code, "en");
+        assert_eq!(caps[0].name, "English");
+        assert!(!caps[0].auto_generated);
+        assert_eq!(caps[1].language_code, "ru");
+        assert_eq!(caps[1].name, "Russian");
+        assert!(caps[1].auto_generated);
     }
 }

@@ -1,4 +1,62 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nikgob_core::streaming::{StreamError, StreamLyrics, StreamService};
+
 use super::*;
+
+/// Streaming service handles and remote track IDs available for a track's
+/// direct lyrics / timed-captions lookup.
+#[derive(Clone, Default)]
+pub(crate) struct StreamTargets {
+    pub(crate) youtube: Option<(Arc<dyn StreamService>, String)>,
+    pub(crate) spotify: Option<(Arc<dyn StreamService>, String)>,
+    /// Explicit caption language code to prefer when asking YouTube captions.
+    pub(crate) caption_lang: Option<String>,
+    /// Generation guard `(shared_latest_gen, this_request_gen)` for YouTube captions.
+    /// When `shared_latest_gen != this_request_gen`, a newer language pick superseded
+    /// this request and it must not write to SQLite or overwrite live state.
+    pub(crate) caption_guard: Option<(Arc<AtomicU64>, u64)>,
+}
+
+impl StreamTargets {
+    pub(crate) fn caption_gen(&self) -> u64 {
+        self.caption_guard.as_ref().map_or(0, |(_, g)| *g)
+    }
+}
+
+fn stream_to_meta_err(e: StreamError) -> MetadataError {
+    match e {
+        StreamError::RateLimited { retry_after } => MetadataError::RateLimited(retry_after),
+        StreamError::Http { status } => MetadataError::Status {
+            status,
+            body: format!("stream HTTP {status}"),
+        },
+        StreamError::NotLoggedIn => MetadataError::Network("not signed in".into()),
+        StreamError::Parse(m) => MetadataError::Parse(m),
+        StreamError::Network(m) => MetadataError::Network(m),
+        other => MetadataError::Network(other.to_string()),
+    }
+}
+
+pub(crate) fn text_from_stream(sl: StreamLyrics) -> Option<Text> {
+    if !sl.lines.is_empty() {
+        Some(Text {
+            lines: sl.lines,
+            plain: None,
+            weak: sl.weak,
+            language: sl.language,
+            fetch_gen: 0,
+        })
+    } else if let Some(p) = sl.plain.as_deref() {
+        Text::from_plain(p).map(|mut t| {
+            t.language = sl.language;
+            t
+        })
+    } else {
+        None
+    }
+}
 
 /// Dedicated timeout for Genius: search + optional album check + HTML fetch + transient retries.
 pub(super) const GENIUS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -81,13 +139,26 @@ async fn find_lyricsplus(meta: &Metadata, lib: &Library, row: &TrackRow) -> Resu
 /// parsed lines, keyed by the track's id (a retag keeps it). Network
 /// failures are returned and nothing is stored; a miss leaves a stored
 /// text alone.
+#[cfg(test)]
 pub(super) async fn fetch_online(
     meta: Metadata,
     lib: Library,
     row: TrackRow,
     source: LyricsSource,
 ) -> Result<Option<Text>, MetadataError> {
+    fetch_online_with_streams(meta, lib, row, source, StreamTargets::default()).await
+}
+
+pub(super) async fn fetch_online_with_streams(
+    meta: Metadata,
+    lib: Library,
+    row: TrackRow,
+    source: LyricsSource,
+    streams: StreamTargets,
+) -> Result<Option<Text>, MetadataError> {
     let duration = row.duration_ms.map(|ms| Duration::from_millis(ms.into()));
+    let caption_guard = streams.caption_guard.clone();
+    let caption_gen = streams.caption_gen();
     let lookup = async {
         Ok::<_, MetadataError>(match source {
             LyricsSource::LyricsPlus => find_lyricsplus(&meta, &lib, &row).await?,
@@ -98,7 +169,31 @@ pub(super) async fn fetch_online(
                     .await?
                     .and_then(Text::from_lines)
             }
+            LyricsSource::Spotify => match streams.spotify {
+                Some((svc, id)) => match svc.lyrics(&id).await {
+                    Ok(got) => got.and_then(text_from_stream),
+                    Err(StreamError::Unavailable) => None,
+                    Err(e) => return Err(stream_to_meta_err(e)),
+                },
+                None => None,
+            },
             LyricsSource::BetterLyrics => meta.betterlyrics.find(&row.artist, &row.title).await?.and_then(Text::from_lines),
+            LyricsSource::YoutubeMusic => match streams.youtube {
+                Some((svc, id)) => match svc.lyrics(&id).await {
+                    Ok(got) => got.and_then(text_from_stream),
+                    Err(StreamError::Unavailable) => None,
+                    Err(e) => return Err(stream_to_meta_err(e)),
+                },
+                None => None,
+            },
+            LyricsSource::YoutubeCaptions => match streams.youtube {
+                Some((svc, id)) => match svc.captions(&id, streams.caption_lang.as_deref()).await {
+                    Ok(got) => got.and_then(text_from_stream),
+                    Err(StreamError::Unavailable) => None,
+                    Err(e) => return Err(stream_to_meta_err(e)),
+                },
+                None => None,
+            },
             LyricsSource::Genius => {
                 let artists = genius_artists(&row);
                 let artists: Vec<&str> = artists.iter().map(String::as_str).collect();
@@ -107,9 +202,20 @@ pub(super) async fn fetch_online(
             LyricsSource::Own | LyricsSource::File | LyricsSource::Lrclib | LyricsSource::Recognized => None,
         })
     };
-    let text = tokio::time::timeout(lookup_timeout(source), lookup)
+    let mut text = tokio::time::timeout(lookup_timeout(source), lookup)
         .await
         .unwrap_or_else(|_| Err(MetadataError::Network("timeout".into())))?;
+    // Discard superseded YouTube caption responses before writing to SQLite.
+    if source == LyricsSource::YoutubeCaptions {
+        if let Some((ref cur, expected)) = caption_guard
+            && cur.load(Ordering::Acquire) != expected
+        {
+            return Ok(None);
+        }
+        if let Some(t) = text.as_mut() {
+            t.fetch_gen = caption_gen;
+        }
+    }
     // A miss never takes the place of a text found earlier (a search
     // asked again): the text is kept.
     let kept = text.is_none() && matches!(lib.lyrics_text(row.id, source.key()), Ok(Some((Some(_), _))));
@@ -138,7 +244,13 @@ pub(crate) fn lookup_row(mut row: TrackRow) -> TrackRow {
 /// One source's lookup of `row` (LRCLIB through its own cache), noted in
 /// the sources' pauses ([`nikgob_metadata::pause`]): refusals in a row make
 /// the source sit out, logged once when the pause starts.
-pub(super) async fn ask_source(meta: Metadata, lib: Library, row: TrackRow, source: LyricsSource) -> Result<Option<Text>, MetadataError> {
+pub(super) async fn ask_source(
+    meta: Metadata,
+    lib: Library,
+    row: TrackRow,
+    source: LyricsSource,
+    streams: StreamTargets,
+) -> Result<Option<Text>, MetadataError> {
     let row = lookup_row(row);
     let pauses = meta.lyrics_pauses.clone();
     if sitting_out(&meta, source) {
@@ -149,7 +261,7 @@ pub(super) async fn ask_source(meta: Metadata, lib: Library, row: TrackRow, sour
         crate::enrich::fetch_and_store(&meta.lrclib, &lib, &row).await
             .map(|st| Text::from_lrc(st.synced.as_deref(), st.plain.as_deref()))
     } else {
-        fetch_online(meta, lib.clone(), row, source).await
+        fetch_online_with_streams(meta, lib.clone(), row, source, streams).await
     };
     if let Some(client) = mirrors {
         keep_mirrors(&client, &lib);
@@ -284,9 +396,12 @@ pub(crate) fn stored_lines(body: &str) -> Option<Text> {
     }
     let s: Stored = serde_json::from_str(body).ok()?;
     if s.lines.is_empty() {
-        return s.plain.as_deref().and_then(Text::from_plain);
+        return s.plain.as_deref().and_then(Text::from_plain).map(|mut t| {
+            t.language = s.language;
+            t
+        });
     }
-    Text::from_lines(s.lines).map(|t| Text { weak: s.weak, ..t })
+    Text::from_lines(s.lines).map(|t| Text { weak: s.weak, language: s.language, ..t })
 }
 
 /// Reads only files and caches; expired misses become pending lookups
@@ -376,6 +491,23 @@ pub(super) fn cached_lyrics_at(
             _ => need.push(source),
         }
     }
+    // Cached lyrics/captions previously pulled from streaming services (queued
+    // for lookup only when `Worker::load_lyrics` attaches live stream targets).
+    for source in [LyricsSource::Spotify, LyricsSource::YoutubeMusic, LyricsSource::YoutubeCaptions] {
+        match lib.lyrics_text(track, source.key()).ok().flatten() {
+            Some((Some(body), _)) => {
+                let text = stored_lines(&body);
+                if source == LyricsSource::YoutubeCaptions
+                    && let Some(lang) = text.as_ref().and_then(|t| t.language.clone())
+                {
+                    tl.caption_lang = Some(lang);
+                }
+                tl.insert(source, text);
+            }
+            Some((None, at)) if miss_holds(source, at, now) => tl.insert(source, None),
+            _ => {}
+        }
+    }
     // Heard in the recording earlier (never looked up online).
     if let Some((Some(body), _)) = lib.lyrics_text(track, LyricsSource::Recognized.key()).ok().flatten() {
         tl.insert(LyricsSource::Recognized, stored_lines(&body));
@@ -418,7 +550,8 @@ pub(crate) async fn fetch_track_lyrics(meta: Metadata, lib: Library, row: TrackR
         let sources = next_asked(&mut tl, &meta);
         if sources.is_empty() { break }
         for source in sources {
-            let result = ask_source(meta.clone(), lib.clone(), row.clone(), source).await;
+            wait_foreground_idle().await;
+            let result = ask_source(meta.clone(), lib.clone(), row.clone(), source, StreamTargets::default()).await;
             match result {
                 Ok(text) => tl.found(source, text),
                 Err(e) => {

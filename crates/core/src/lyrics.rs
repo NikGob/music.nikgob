@@ -61,7 +61,13 @@ pub enum LyricsSource {
     File,
     LyricsPlus,
     LrcRed,
+    /// Spotify's own `color-lyrics` (timed or plain, via librespot spclient).
+    Spotify,
     BetterLyrics,
+    /// YouTube Music official lyrics (timed or plain).
+    YoutubeMusic,
+    /// Timed subtitles/captions from the YouTube video itself.
+    YoutubeCaptions,
     /// lrclib.net.
     Lrclib,
     /// genius.com (plain text).
@@ -71,8 +77,19 @@ pub enum LyricsSource {
 }
 
 impl LyricsSource {
-    pub const ALL: [Self; 8] =
-        [Self::Own, Self::File, Self::LyricsPlus, Self::LrcRed, Self::BetterLyrics, Self::Lrclib, Self::Genius, Self::Recognized];
+    pub const ALL: [Self; 11] = [
+        Self::Own,
+        Self::File,
+        Self::LyricsPlus,
+        Self::LrcRed,
+        Self::Spotify,
+        Self::BetterLyrics,
+        Self::YoutubeMusic,
+        Self::YoutubeCaptions,
+        Self::Lrclib,
+        Self::Genius,
+        Self::Recognized,
+    ];
 
     /// Stable key for storage.
     pub fn key(self) -> &'static str {
@@ -82,7 +99,10 @@ impl LyricsSource {
             Self::Lrclib => "lrclib",
             Self::LyricsPlus => "lyricsplus",
             Self::LrcRed => "lrcred",
+            Self::Spotify => "spotify",
             Self::BetterLyrics => "betterlyrics",
+            Self::YoutubeMusic => "youtube_music",
+            Self::YoutubeCaptions => "youtube_captions",
             Self::Genius => "genius",
             Self::Recognized => "recognized",
         }
@@ -90,6 +110,12 @@ impl LyricsSource {
 
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|s| s.key() == key)
+    }
+
+    /// Whether this source comes from a connected streaming service rather
+    /// than a generic metadata lyrics provider.
+    pub const fn is_stream(self) -> bool {
+        matches!(self, Self::Spotify | Self::YoutubeMusic | Self::YoutubeCaptions)
     }
 
     /// Short name for the UI in `loc`.
@@ -101,7 +127,10 @@ impl LyricsSource {
             Self::Lrclib => "LRCLIB",
             Self::LyricsPlus => "LyricsPlus",
             Self::LrcRed => "lrc.red",
+            Self::Spotify => "Spotify",
             Self::BetterLyrics => "Better Lyrics",
+            Self::YoutubeMusic => "YouTube Music",
+            Self::YoutubeCaptions => lyrics_in(loc).src_youtube_captions,
             Self::Genius => "Genius",
             Self::Recognized => lyrics_in(loc).src_recognized,
         }
@@ -323,5 +352,21 @@ mod tests {
         assert!(LyricsSync::Line < LyricsSync::Word);
         assert!(LyricsSync::Word < LyricsSync::Syllable);
         assert_eq!(LyricsSync::Syllable.label(), "по слогам");
+    }
+
+    #[test]
+    fn lyrics_source_keys_and_labels_roundtrip() {
+        for src in LyricsSource::ALL {
+            assert_eq!(LyricsSource::from_key(src.key()), Some(src), "{src:?}");
+            assert!(!src.label_in(crate::i18n::Locale::Ru).is_empty());
+            assert!(!src.label_in(crate::i18n::Locale::En).is_empty());
+        }
+        assert_eq!(LyricsSource::from_key("spotify"), Some(LyricsSource::Spotify));
+        assert_eq!(LyricsSource::from_key("youtube_music"), Some(LyricsSource::YoutubeMusic));
+        assert_eq!(LyricsSource::from_key("youtube_captions"), Some(LyricsSource::YoutubeCaptions));
+        assert!(LyricsSource::Spotify.is_stream());
+        assert!(LyricsSource::YoutubeMusic.is_stream());
+        assert!(LyricsSource::YoutubeCaptions.is_stream());
+        assert!(!LyricsSource::Lrclib.is_stream());
     }
 }

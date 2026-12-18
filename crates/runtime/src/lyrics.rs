@@ -23,11 +23,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use nikgob_core::lyrics::{LyricLine, LyricsSource, LyricsSync};
-use nikgob_core::model::TrackId;
+use nikgob_core::model::{SourceKind, TrackId};
+use nikgob_core::streaming::Service;
 use nikgob_library::{Library, TrackRow, now_ms};
 use nikgob_metadata::{Metadata, MetadataError};
 use nikgob_view::{self as v};
@@ -92,18 +94,81 @@ fn touch(order: &mut VecDeque<TrackId>, track: TrackId) {
     order.push_back(track);
 }
 
+/// Sentinel error string used internally when a superseded caption lookup finishes.
+const STALE_CAPTION_ERR: &str = "__stale_caption__";
+
+/// Tracks in-flight foreground lyrics lookups so background lyrics backfill
+/// immediately yields whenever the currently playing/shown track is searching.
+struct ForegroundGate {
+    active: AtomicUsize,
+    idle: tokio::sync::Notify,
+}
+
+fn foreground_gate() -> &'static ForegroundGate {
+    static GATE: OnceLock<ForegroundGate> = OnceLock::new();
+    GATE.get_or_init(|| ForegroundGate {
+        active: AtomicUsize::new(0),
+        idle: tokio::sync::Notify::new(),
+    })
+}
+
+/// RAII guard marking one active foreground track lyrics lookup.
+pub(crate) struct ForegroundGuard(());
+
+impl ForegroundGuard {
+    pub(crate) fn enter() -> Self {
+        foreground_gate().active.fetch_add(1, Ordering::AcqRel);
+        Self(())
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        let gate = foreground_gate();
+        if gate.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            gate.idle.notify_waiters();
+        }
+    }
+}
+
+/// Waits until all foreground lyrics lookups have settled before background
+/// enrichment issues another request.
+pub(crate) async fn wait_foreground_idle() {
+    let gate = foreground_gate();
+    loop {
+        let notified = gate.idle.notified();
+        if gate.active.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// One source's text.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Text {
     pub(crate) lines: Vec<LyricLine>,
     pub(crate) plain: Option<String>,
     /// Its line times are less trustworthy than another source's of the
-    /// same sync (a QQ Music text without its generated words).
+    /// same sync (a QQ Music text without its generated words, or YouTube ASR).
     pub(crate) weak: bool,
+    /// BCP-47 language code when known (e.g. YouTube captions).
+    pub(crate) language: Option<String>,
+    /// Monotonic fetch generation for race-free caption language switching (not persisted).
+    pub(crate) fetch_gen: u64,
 }
 
-/// How a weak or a plain text is cached (a plain list of lines is a normal
-/// one).
+impl PartialEq for Text {
+    fn eq(&self, other: &Self) -> bool {
+        self.lines == other.lines
+            && self.plain == other.plain
+            && self.weak == other.weak
+            && self.language == other.language
+    }
+}
+
+/// How a weak, language-tagged, or plain text is cached (a plain list of lines
+/// is a normal one).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Stored {
     lines: Vec<LyricLine>,
@@ -111,6 +176,8 @@ struct Stored {
     weak: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plain: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    language: Option<String>,
 }
 
 /// Line times one shift this far off belong to another take of the song
@@ -187,7 +254,7 @@ impl Text {
         let plain = plain
             .filter(|p| lines.is_empty() && !p.trim().is_empty())
             .map(str::to_owned);
-        (!lines.is_empty() || plain.is_some()).then_some(Self { lines, plain, weak: false })
+        (!lines.is_empty() || plain.is_some()).then_some(Self { lines, plain, weak: false, language: None, fetch_gen: 0 })
     }
 
     pub(crate) fn from_ttml(xml: &str) -> Option<Self> {
@@ -199,18 +266,24 @@ impl Text {
             .map_err(|e| log::debug!("bad TTML: {e}"))
             .ok()?
             .lines;
-        (!lines.is_empty()).then_some(Self { lines, plain: None, weak: false })
+        (!lines.is_empty()).then_some(Self { lines, plain: None, weak: false, language: None, fetch_gen: 0 })
     }
 
     pub(crate) fn from_lines(lines: Vec<LyricLine>) -> Option<Self> {
-        (!lines.is_empty()).then_some(Self { lines, plain: None, weak: false })
+        (!lines.is_empty()).then_some(Self { lines, plain: None, weak: false, language: None, fetch_gen: 0 })
     }
 
     /// A plain text; the zero-width spaces of texts cached before the
     /// Genius parser dropped them are left out.
     pub(crate) fn from_plain(text: &str) -> Option<Self> {
         let text = text.replace(['\u{200b}', '\u{feff}'], "");
-        (!text.trim().is_empty()).then(|| Self { lines: Vec::new(), plain: Some(text.trim().to_owned()), weak: false })
+        (!text.trim().is_empty()).then(|| Self {
+            lines: Vec::new(),
+            plain: Some(text.trim().to_owned()),
+            weak: false,
+            language: None,
+            fetch_gen: 0,
+        })
     }
 
     /// The text less its credits lines ([`nikgob_core::lyrics::drop_credits`]);
@@ -225,8 +298,14 @@ impl Text {
 
     /// The cached body of an online text (see [`stored_lines`]).
     pub(crate) fn body(&self) -> Option<String> {
-        if self.weak || (self.lines.is_empty() && self.plain.is_some()) {
-            serde_json::to_string(&Stored { lines: self.lines.clone(), weak: self.weak, plain: self.plain.clone() }).ok()
+        if self.weak || self.language.is_some() || (self.lines.is_empty() && self.plain.is_some()) {
+            serde_json::to_string(&Stored {
+                lines: self.lines.clone(),
+                weak: self.weak,
+                plain: self.plain.clone(),
+                language: self.language.clone(),
+            })
+            .ok()
         } else {
             serde_json::to_string(&self.lines).ok()
         }
@@ -314,6 +393,21 @@ pub(crate) struct TrackLyrics {
     pub(crate) checking: Option<Vec<String>>,
     /// Genius may be asked (the setting).
     pub(crate) genius: bool,
+    /// Streaming lyrics & captions may be asked (`Prefs::lyrics_from_streams`).
+    pub(crate) from_streams: bool,
+    /// Track has a usable YouTube video id & enabled YouTube service.
+    pub(crate) has_youtube: bool,
+    /// Track has a usable Spotify track id & connected Spotify service.
+    pub(crate) has_spotify: bool,
+    /// Available subtitle/caption languages for a YouTube video.
+    pub(crate) caption_langs: Vec<v::CaptionTrackInfo>,
+    /// Currently loaded or user-selected YouTube caption language code.
+    pub(crate) caption_lang: Option<String>,
+    /// Monotonic generation for YouTube caption lookups so superseded responses
+    /// never overwrite newer language selections on disk or in memory.
+    pub(crate) caption_gen: Arc<AtomicU64>,
+    /// Number of in-flight YouTube caption lookups for this track.
+    pub(crate) caption_outstanding: usize,
     /// Which made timing is shown.
     pub(crate) show: Shown,
     /// Where the audio to make timing from is.
@@ -334,6 +428,14 @@ pub(crate) struct TrackLyrics {
 }
 
 impl TrackLyrics {
+    pub(crate) fn bump_caption_gen(&mut self) -> u64 {
+        self.caption_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    pub(crate) fn current_caption_gen(&self) -> u64 {
+        self.caption_gen.load(Ordering::Acquire)
+    }
+
     /// About how many bytes the entry takes (see [`memory`]).
     fn approx_bytes(&self) -> usize {
         let texts: usize = self.texts.values().map(|t| lines_bytes(&t.lines) + t.plain.as_ref().map_or(0, String::len)).sum();
@@ -390,10 +492,14 @@ impl TrackLyrics {
     }
 
     /// `source`'s timing is a found one of a clip's text that the check has
-    /// not heard in the video yet (see [`Self::clip`]).
+    /// not heard in the video yet (see [`Self::clip`]). YouTube captions come
+    /// from the video's own timeline and are already synced to the clip.
     pub(crate) fn unverified(&self, source: LyricsSource) -> bool {
         self.clip
-            && !matches!(source, LyricsSource::Own | LyricsSource::File | LyricsSource::Recognized)
+            && !matches!(
+                source,
+                LyricsSource::Own | LyricsSource::File | LyricsSource::YoutubeCaptions | LyricsSource::Recognized
+            )
             && self.texts.get(&source).is_some_and(|t| t.sync() > LyricsSync::Plain)
             && !self.aligned(source).is_some_and(|a| a.fits)
     }
@@ -410,9 +516,14 @@ impl TrackLyrics {
     fn rank(&self, source: LyricsSource) -> Option<(bool, u8, u8, u8)> {
         let text = self.texts.get(&source)?;
         let (lines, made) = self.shown(source);
-        let sync = LyricsSync::of(&lines).unwrap_or(LyricsSync::Plain);
+        let sync = if self.unverified(source) && !made {
+            LyricsSync::Plain
+        } else {
+            LyricsSync::of(&lines).unwrap_or(LyricsSync::Plain)
+        };
         let tier = match (source, sync, made) {
             (LyricsSource::Recognized, ..) => 0,
+            (_, LyricsSync::Syllable | LyricsSync::Word | LyricsSync::Line, false) if text.weak => 3,
             (_, LyricsSync::Syllable, false) => 7,
             (_, LyricsSync::Word, false) => 6,
             (_, LyricsSync::Syllable | LyricsSync::Word, true) => 5,
@@ -422,14 +533,17 @@ impl TrackLyrics {
         };
         let covered = self.aligned(source).filter(|a| a.fits).map_or(10, |a| (a.covered * 10.0).round() as u8);
         let order = match source {
-            LyricsSource::Own => 7,
-            LyricsSource::Recognized => 0,
-            LyricsSource::Genius => 1,
-            LyricsSource::File => 2,
+            LyricsSource::Own => 10,
+            LyricsSource::LyricsPlus => 9,
+            LyricsSource::LrcRed => 8,
+            LyricsSource::Spotify => 7,
+            LyricsSource::BetterLyrics => 6,
+            LyricsSource::YoutubeMusic => 5,
+            LyricsSource::YoutubeCaptions => 4,
             LyricsSource::Lrclib => 3,
-            LyricsSource::BetterLyrics => 4,
-            LyricsSource::LrcRed => 5,
-            LyricsSource::LyricsPlus => 6,
+            LyricsSource::File => 2,
+            LyricsSource::Genius => 1,
+            LyricsSource::Recognized => 0,
         };
         Some((!self.misfit(source), tier, covered, order))
     }
@@ -629,17 +743,57 @@ impl TrackLyrics {
         Vec::new()
     }
 
-    fn next_online(&mut self) -> Vec<LyricsSource> {
-        let primary = [LyricsSource::LyricsPlus, LyricsSource::LrcRed];
-        if primary.iter().any(|s| self.pending.contains(s)) {
-            return primary.into_iter().filter(|s| self.pending.contains(s)).collect();
+    /// Queues streaming lyrics/captions lookups for connected services whose
+    /// result is neither cached nor a fresh miss yet.
+    pub(crate) fn queue_stream_sources(&mut self) {
+        if !self.from_streams {
+            return;
         }
-        if primary.iter().any(|s| self.texts.contains_key(s)) {
+        let mut add = |s: LyricsSource| {
+            if !self.texts.contains_key(&s) && !self.missing.contains(&s) {
+                self.pending.insert(s);
+            }
+        };
+        if self.has_spotify {
+            add(LyricsSource::Spotify);
+        }
+        if self.has_youtube {
+            add(LyricsSource::YoutubeMusic);
+            add(LyricsSource::YoutubeCaptions);
+        }
+    }
+
+    fn next_online(&mut self) -> Vec<LyricsSource> {
+        let mut primary = Vec::new();
+        for s in [LyricsSource::LyricsPlus, LyricsSource::LrcRed, LyricsSource::Spotify] {
+            if self.pending.contains(&s) {
+                primary.push(s);
+            }
+        }
+        // For a YouTube clip, fetch video captions right away since their
+        // timestamps match the video's exact intro/cut.
+        if self.clip && self.pending.contains(&LyricsSource::YoutubeCaptions) {
+            primary.push(LyricsSource::YoutubeCaptions);
+        }
+        if !primary.is_empty() {
+            return primary;
+        }
+        let primary_hit = [LyricsSource::LyricsPlus, LyricsSource::LrcRed, LyricsSource::Spotify]
+            .into_iter()
+            .any(|s| self.texts.contains_key(&s));
+        if primary_hit {
             self.pending.remove(&LyricsSource::BetterLyrics);
         }
-        if self.pending.contains(&LyricsSource::BetterLyrics) {
-            vec![LyricsSource::BetterLyrics]
-        } else if self.pending.contains(&LyricsSource::Lrclib) {
+        let mut secondary = Vec::new();
+        for s in [LyricsSource::BetterLyrics, LyricsSource::YoutubeMusic, LyricsSource::YoutubeCaptions] {
+            if self.pending.contains(&s) {
+                secondary.push(s);
+            }
+        }
+        if !secondary.is_empty() {
+            return secondary;
+        }
+        if self.pending.contains(&LyricsSource::Lrclib) {
             vec![LyricsSource::Lrclib]
         } else {
             Vec::new()
@@ -739,6 +893,8 @@ impl TrackLyrics {
             savable,
             shows: source.map(|s| self.shows(s)).unwrap_or_default(),
             stream: self.place != Place::File,
+            caption_langs: if self.from_streams { self.caption_langs.clone() } else { Vec::new() },
+            caption_lang: if self.from_streams { self.caption_lang.clone() } else { None },
         }
     }
 
@@ -840,7 +996,21 @@ impl TrackLyrics {
     /// when it is on and worth asking). The texts found earlier stay shown
     /// until a source answers with a new one ([`Self::found`]).
     pub(crate) fn search_again(&mut self) {
-        let online = [LyricsSource::LyricsPlus, LyricsSource::LrcRed, LyricsSource::BetterLyrics, LyricsSource::Lrclib];
+        let mut online = vec![
+            LyricsSource::LyricsPlus,
+            LyricsSource::LrcRed,
+            LyricsSource::BetterLyrics,
+            LyricsSource::Lrclib,
+        ];
+        if self.from_streams {
+            if self.has_spotify {
+                online.push(LyricsSource::Spotify);
+            }
+            if self.has_youtube {
+                online.push(LyricsSource::YoutubeMusic);
+                online.push(LyricsSource::YoutubeCaptions);
+            }
+        }
         for source in online.into_iter().chain(self.genius.then_some(LyricsSource::Genius)) {
             self.missing.remove(&source);
             self.failed_sources.remove(&source);
@@ -864,6 +1034,11 @@ impl TrackLyrics {
         };
         match text {
             Some(t) => {
+                if source == LyricsSource::YoutubeCaptions
+                    && let Some(lang) = t.language.clone()
+                {
+                    self.caption_lang = Some(lang);
+                }
                 self.missing.remove(&source);
                 self.texts.insert(source, t);
             }
@@ -871,7 +1046,6 @@ impl TrackLyrics {
                 self.missing.insert(source);
             }
         }
-
     }
 }
 
@@ -985,6 +1159,125 @@ impl Worker {
         }
     }
 
+    /// Resolves usable YouTube / Spotify stream handles and remote IDs for
+    /// `track` (active source first, then any linked non-trashed stream copy).
+    pub(crate) fn lyrics_stream_targets(&self, track: TrackId, caption_lang: Option<String>) -> fetch::StreamTargets {
+        if !self.state.read().prefs.lyrics_from_streams {
+            return fetch::StreamTargets::default();
+        }
+        let mut yt_id: Option<String> = None;
+        let mut sp_id: Option<String> = None;
+        if let Ok(Some(active)) = self.lib.active_source(track) {
+            match active.kind {
+                SourceKind::Youtube if !active.locator.is_empty() => yt_id = Some(active.locator),
+                SourceKind::Spotify if !active.locator.is_empty() => sp_id = Some(active.locator),
+                _ => {}
+            }
+        }
+        if yt_id.is_none() || sp_id.is_none() {
+            let mut copies = self.lib.sources_of_track(track).unwrap_or_default();
+            copies.retain(|s| s.trashed_at.is_none() && s.available && !s.locator.is_empty());
+            copies.sort_by_key(|s| std::cmp::Reverse(s.quality_score));
+            for s in copies {
+                match s.kind {
+                    SourceKind::Youtube if yt_id.is_none() => yt_id = Some(s.locator),
+                    SourceKind::Spotify if sp_id.is_none() => sp_id = Some(s.locator),
+                    _ => {}
+                }
+            }
+        }
+        let youtube = yt_id.and_then(|id| self.service(Service::Youtube).map(|svc| (svc, id)));
+        let spotify = sp_id.and_then(|id| self.service(Service::Spotify).map(|svc| (svc, id)));
+        fetch::StreamTargets { youtube, spotify, caption_lang, caption_guard: None }
+    }
+
+    fn maybe_load_caption_languages(&mut self, track: TrackId) {
+        if self.effective_offline() || self.state.read().prefs.low_bandwidth {
+            return;
+        }
+        let targets = self.lyrics_stream_targets(track, None);
+        let Some((yt, video_id)) = targets.youtube else { return };
+        let Some(svc) = self.import.as_mut() else { return };
+        if svc.lyrics_cache.get(&track).is_some_and(|tl| !tl.caption_langs.is_empty()) {
+            return;
+        }
+        let tx = svc.internal();
+        svc.spawn(async move {
+            if let Ok(langs) = yt.caption_languages(&video_id).await
+                && !langs.is_empty()
+            {
+                let _ = tx.send(Internal::CaptionLanguagesLoaded(track, langs));
+            }
+        });
+    }
+
+    pub(crate) fn caption_languages_loaded(&mut self, track: TrackId, langs: Vec<v::CaptionTrackInfo>) {
+        let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else {
+            return;
+        };
+        if tl.caption_langs == langs {
+            return;
+        }
+        tl.caption_langs = langs;
+        let view = tl.view(track);
+        self.publish(|s| {
+            if s.lyrics.track == Some(track) {
+                s.lyrics = view;
+            }
+        });
+    }
+
+    /// `Command::PickCaptionLanguage`: fetches YouTube captions for `track` in
+    /// `lang`, caches them under [`LyricsSource::YoutubeCaptions`], and picks it.
+    pub(crate) fn pick_caption_language(&mut self, track: TrackId, lang: String) {
+        let lang = lang.trim().to_owned();
+        if lang.is_empty() || self.effective_offline() {
+            return;
+        }
+        let mut targets = self.lyrics_stream_targets(track, Some(lang));
+        if targets.youtube.is_none() {
+            return;
+        }
+        let Some(row) = self.lib.get_track_row(track).ok().flatten() else { return };
+        if let Err(e) = self.lib.set_lyrics_pick(track, Some(LyricsSource::YoutubeCaptions.key())) {
+            log::warn!("saving lyrics pick: {e}");
+        }
+        let Some(svc) = self.import.as_mut() else { return };
+        let Some(meta) = svc.metadata() else { return };
+        let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
+        let my_gen = tl.bump_caption_gen();
+        tl.caption_outstanding = tl.caption_outstanding.saturating_add(1);
+        let guard_counter = tl.caption_gen.clone();
+        targets.caption_guard = Some((guard_counter.clone(), my_gen));
+        tl.pick = Some(LyricsSource::YoutubeCaptions);
+        tl.missing.remove(&LyricsSource::YoutubeCaptions);
+        tl.failed_sources.remove(&LyricsSource::YoutubeCaptions);
+        tl.paused_sources.remove(&LyricsSource::YoutubeCaptions);
+        tl.pending.insert(LyricsSource::YoutubeCaptions);
+        let view = tl.view(track);
+        let (meta, lib, tx) = (meta.clone(), self.lib.clone(), svc.internal());
+        svc.lyrics_asking.insert((track, LyricsSource::YoutubeCaptions));
+        svc.spawn(async move {
+            let _fg = ForegroundGuard::enter();
+            let got = ask_source(meta, lib, row, LyricsSource::YoutubeCaptions, targets).await;
+            let payload = if guard_counter.load(Ordering::Acquire) != my_gen {
+                Err(STALE_CAPTION_ERR.to_owned())
+            } else {
+                got.map_err(|e| e.to_string())
+            };
+            let _ = tx.send(Internal::LyricsFetched(
+                track,
+                LyricsSource::YoutubeCaptions,
+                payload,
+            ));
+        });
+        self.publish(|s| {
+            if s.lyrics.track == Some(track) {
+                s.lyrics = view;
+            }
+        });
+    }
+
     /// Shows the track's lyrics, starting lookups for the sources not known yet.
     pub(crate) fn load_lyrics(
         &mut self,
@@ -1017,17 +1310,28 @@ impl Worker {
             if let Some(svc) = self.import.as_mut() {
                 touch(&mut svc.lyrics_order, track);
             }
+            if !offline && self.state.read().prefs.lyrics_from_streams {
+                self.maybe_load_caption_languages(track);
+            }
             self.publish(|s| s.lyrics = view);
             self.embed_lyrics(track);
             self.check_if_playing(track);
             return;
         }
-        let genius = self.state.read().prefs.lyrics_genius;
+        let (genius, from_streams) = {
+            let p = self.state.read();
+            (p.prefs.lyrics_genius, p.prefs.lyrics_from_streams)
+        };
         let kept = if path.is_none() { self.kept_text(track) } else { None };
         let mut tl = cached_lyrics(&self.lib, track, path.as_deref(), tags, genius, kept.as_deref());
+        let targets = self.lyrics_stream_targets(track, tl.caption_lang.clone());
         tl.show = Shown::of(&self.state.read().prefs);
         tl.place = self.lyrics_place(track);
         tl.clip = self.clip_audio(track).is_some();
+        tl.from_streams = from_streams;
+        tl.has_youtube = targets.youtube.is_some();
+        tl.has_spotify = targets.spotify.is_some();
+        tl.queue_stream_sources();
         if offline {
             tl.pending.clear();
         } else {
@@ -1041,6 +1345,9 @@ impl Worker {
         }
         if !offline {
             self.start_lyrics_lookups(track, false);
+            if tl.has_youtube {
+                self.maybe_load_caption_languages(track);
+            }
         }
         let view = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).unwrap_or(&tl).view(track);
         self.publish(|s| s.lyrics = view);
@@ -1074,13 +1381,21 @@ impl Worker {
         if self.effective_offline() {
             return;
         }
+        let from_streams = self.state.read().prefs.lyrics_from_streams;
+        let targets = self.lyrics_stream_targets(track, None);
         let Some(svc) = self.import.as_mut() else { return };
         if svc.metadata().is_none() {
             return;
         }
         let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
+        tl.from_streams = from_streams;
+        tl.has_youtube = targets.youtube.is_some();
+        tl.has_spotify = targets.spotify.is_some();
         tl.search_again();
         self.start_lyrics_lookups(track, true);
+        if targets.youtube.is_some() {
+            self.maybe_load_caption_languages(track);
+        }
         let Some(view) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track)).map(|tl| tl.view(track)) else { return };
         self.publish(|s| {
             if s.lyrics.track == Some(track) {
@@ -1109,22 +1424,56 @@ impl Worker {
             }
             return;
         };
+        let caption_lang = self
+            .import
+            .as_ref()
+            .and_then(|s| s.lyrics_cache.get(&track))
+            .and_then(|tl| tl.caption_lang.clone());
+        let streams = self.lyrics_stream_targets(track, caption_lang);
+        let low_bandwidth = self.state.read().prefs.low_bandwidth;
         let Some(svc) = self.import.as_mut() else { return };
         let Some(meta) = svc.metadata() else { return };
-        let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
-        if self.state.read().prefs.low_bandwidth {
-            tl.limit_online(requested);
-        }
-        let sources = next_asked(tl, &meta);
+        let sources = {
+            let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
+            if low_bandwidth {
+                tl.limit_online(requested);
+            }
+            next_asked(tl, &meta)
+        };
         for source in sources {
             // Already on its way: its answer asks for the next ones.
             if !svc.lyrics_asking.insert((track, source)) {
                 continue;
             }
-            let (meta, lib, row, tx) = (meta.clone(), self.lib.clone(), row.clone(), svc.internal());
+            let mut src_streams = streams.clone();
+            let caption_guard = if source == LyricsSource::YoutubeCaptions
+                && let Some(tl) = svc.lyrics_cache.get_mut(&track)
+            {
+                let my_gen = tl.bump_caption_gen();
+                tl.caption_outstanding = tl.caption_outstanding.saturating_add(1);
+                let pair = (tl.caption_gen.clone(), my_gen);
+                src_streams.caption_guard = Some(pair.clone());
+                Some(pair)
+            } else {
+                None
+            };
+            let (meta, lib, row, tx) = (
+                meta.clone(),
+                self.lib.clone(),
+                row.clone(),
+                svc.internal(),
+            );
             svc.spawn(async move {
-                let got = ask_source(meta, lib, row, source).await;
-                let _ = tx.send(Internal::LyricsFetched(track, source, got.map_err(|e| e.to_string())));
+                let _fg = ForegroundGuard::enter();
+                let got = ask_source(meta, lib, row, source, src_streams).await;
+                let payload = if let Some((ref counter, my_gen)) = caption_guard
+                    && counter.load(Ordering::Acquire) != my_gen
+                {
+                    Err(STALE_CAPTION_ERR.to_owned())
+                } else {
+                    got.map_err(|e| e.to_string())
+                };
+                let _ = tx.send(Internal::LyricsFetched(track, source, payload));
             });
         }
     }
@@ -1178,6 +1527,23 @@ impl Worker {
 
     pub(crate) fn lyrics_fetched(&mut self, track: TrackId, source: LyricsSource, got: Result<Option<Text>, String>) {
         let Some(svc) = &mut self.import else { return };
+        if source == LyricsSource::YoutubeCaptions {
+            let stale = if let Some(tl) = svc.lyrics_cache.get_mut(&track) {
+                tl.caption_outstanding = tl.caption_outstanding.saturating_sub(1);
+                matches!(&got, Err(e) if e == STALE_CAPTION_ERR)
+                    || tl.caption_outstanding > 0
+                    || matches!(&got, Ok(Some(t)) if t.fetch_gen != 0 && t.fetch_gen != tl.current_caption_gen())
+            } else {
+                svc.lyrics_asking.remove(&(track, source));
+                return;
+            };
+            if stale {
+                if svc.lyrics_cache.get(&track).is_none_or(|tl| tl.caption_outstanding == 0) {
+                    svc.lyrics_asking.remove(&(track, source));
+                }
+                return;
+            }
+        }
         svc.lyrics_asking.remove(&(track, source));
         let Some(tl) = svc.lyrics_cache.get_mut(&track) else { return };
         match got {
@@ -1188,10 +1554,16 @@ impl Worker {
                 tl.mark_failed(source);
             }
         }
+        if source == LyricsSource::YoutubeCaptions {
+            tl.caption_lang = tl.texts.get(&LyricsSource::YoutubeCaptions).and_then(|t| t.language.clone());
+        }
         // A skip may have made the fallback requests obsolete while the
         // first pair was in flight. A later visit can resume from disk.
         if self.state.read().lyrics.track == Some(track) || self.queue.current().is_some_and(|e| e.track == track) {
             self.start_lyrics_lookups(track, false);
+            if source == LyricsSource::YoutubeCaptions {
+                self.maybe_load_caption_languages(track);
+            }
         } else if !tl.pending.is_empty() {
             tl.pending.clear();
             tl.failed = true;
@@ -1210,23 +1582,50 @@ impl Worker {
     /// The lyrics settings changed: what is shown follows, and the playing
     /// song is checked for what is newly wanted.
     pub(crate) fn lyrics_prefs_changed(&mut self) {
-        let show = Shown::of(&self.state.read().prefs);
-        let genius = self.state.read().prefs.lyrics_genius;
-        let shown = self.state.read().lyrics.track;
+        let (show, genius, from_streams, shown) = {
+            let s = self.state.read();
+            (Shown::of(&s.prefs), s.prefs.lyrics_genius, s.prefs.lyrics_from_streams, s.lyrics.track)
+        };
         let tracks: Vec<TrackId> = self.import.as_ref().map(|s| s.lyrics_cache.keys().copied().collect()).unwrap_or_default();
-        let places: Vec<(TrackId, Place)> = tracks.into_iter().map(|t| (t, self.lyrics_place(t))).collect();
+        let places: Vec<(TrackId, Place)> = tracks.iter().copied().map(|t| (t, self.lyrics_place(t))).collect();
+        let targets: Vec<(TrackId, bool, bool)> = tracks
+            .iter()
+            .copied()
+            .map(|t| {
+                let st = self.lyrics_stream_targets(t, None);
+                (t, st.youtube.is_some(), st.spotify.is_some())
+            })
+            .collect();
         let Some(svc) = self.import.as_mut() else { return };
         for tl in svc.lyrics_cache.values_mut() {
             tl.show = show;
             tl.genius = genius;
+            tl.from_streams = from_streams;
             if !genius {
                 tl.failed_sources.remove(&LyricsSource::Genius);
                 tl.paused_sources.remove(&LyricsSource::Genius);
+            }
+            if !from_streams {
+                tl.caption_langs.clear();
+                for src in [LyricsSource::Spotify, LyricsSource::YoutubeMusic, LyricsSource::YoutubeCaptions] {
+                    tl.pending.remove(&src);
+                    tl.failed_sources.remove(&src);
+                    tl.paused_sources.remove(&src);
+                }
             }
         }
         for (t, place) in places {
             if let Some(tl) = svc.lyrics_cache.get_mut(&t) {
                 tl.place = place;
+            }
+        }
+        for (t, has_yt, has_sp) in targets {
+            if let Some(tl) = svc.lyrics_cache.get_mut(&t) {
+                tl.has_youtube = has_yt;
+                tl.has_spotify = has_sp;
+                if from_streams {
+                    tl.queue_stream_sources();
+                }
             }
         }
         if let Some(track) = shown
@@ -1238,8 +1637,12 @@ impl Worker {
                 }
             });
         }
-        // Genius just turned on: the shown song asks it when it is wanted.
+        // Genius or streaming lyrics just turned on: ask what is newly wanted.
         if let Some(track) = shown {
+            if from_streams {
+                self.start_lyrics_lookups(track, false);
+                self.maybe_load_caption_languages(track);
+            }
             self.start_lyrics_lookups_again(track);
         }
         if let Some(track) = self.queue.current().map(|e| e.track) {

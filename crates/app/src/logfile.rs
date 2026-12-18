@@ -1,6 +1,7 @@
-//! The log goes to `nikgob.log` in the app's data dir (the demo's own dir
-//! in demo mode): a windowed exe has no stderr, and a log file is what the
-//! user can send when something is slow or broken.
+//! The log goes to `logs/nikgob.log` (under XDG state dir on Linux when
+//! available, otherwise under the app's data dir; the demo's or developer
+//! profile's own `logs/` dir in those modes): a windowed exe has no stderr,
+//! and a log file is what the user can send when something is slow or broken.
 //!
 //! Default level `info` for the player's own crates and `warn` for every
 //! other crate (symphonia's stream notes, librqbit's and librespot's
@@ -36,6 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 pub const FILE: &str = "nikgob.log";
+/// Subdirectory holding `nikgob.log`, `nikgob.log.1`, and `crash.log`.
+pub const SUBDIR: &str = "logs";
 /// The panics' file, next to the log.
 pub const CRASH: &str = "crash.log";
 /// Size at which the log starts over (the old one becomes `nikgob.log.1`).
@@ -63,33 +66,84 @@ const HEX_RUN: usize = 32;
 /// How much of such an id stays, to tell two apart.
 const HEX_KEPT: usize = 6;
 
-/// Where the log lives: next to the library (the demo's dir in demo mode,
-/// the developer profile's in the profile).
+/// Picks `<state_dir>/logs` when the platform provides a dedicated state
+/// directory (Linux `$XDG_STATE_HOME/music.nikgob/logs`), otherwise
+/// `<data_dir>/logs` (Windows/macOS).
+fn log_dir_for(state_dir: Option<&Path>, data_dir: &Path) -> PathBuf {
+    state_dir.unwrap_or(data_dir).join(SUBDIR)
+}
+
+/// Legacy pre-`logs/` directory where earlier versions wrote `nikgob.log`
+/// directly alongside `library.sqlite`, used to migrate old logs on startup.
+fn legacy_dir() -> Option<PathBuf> {
+    #[cfg(feature = "dev")]
+    {
+        if crate::profile::requested() {
+            return Some(crate::profile::dir());
+        }
+        if let Some(dir) = std::env::var_os("NIKGOB_DATA") {
+            return Some(PathBuf::from(dir));
+        }
+        if std::env::var_os("NIKGOB_DEMO").is_some() {
+            return Some(std::env::temp_dir().join("nikgob-demo"));
+        }
+    }
+    directories::ProjectDirs::from("dev", "nikgob", "music.nikgob").map(|d| d.data_dir().to_owned())
+}
+
+/// Where the log lives: a dedicated `logs/` folder (`$XDG_STATE_HOME/music.nikgob/logs`
+/// on Linux, `<data_dir>/logs` on Windows/macOS, and `<dir>/logs` in demo or
+/// developer profile mode).
 pub fn dir() -> PathBuf {
     #[cfg(feature = "dev")]
     {
         if crate::profile::requested() {
-            return crate::profile::dir();
+            return crate::profile::dir().join(SUBDIR);
         }
         if let Some(dir) = std::env::var_os("NIKGOB_DATA") {
-            return PathBuf::from(dir);
+            return PathBuf::from(dir).join(SUBDIR);
         }
         if std::env::var_os("NIKGOB_DEMO").is_some() {
-            return std::env::temp_dir().join("nikgob-demo");
+            return std::env::temp_dir().join("nikgob-demo").join(SUBDIR);
         }
     }
     directories::ProjectDirs::from("dev", "nikgob", "music.nikgob")
-        .map_or_else(|| PathBuf::from("."), |d| d.data_dir().to_owned())
+        .map_or_else(|| PathBuf::from(SUBDIR), |d| log_dir_for(d.state_dir(), d.data_dir()))
 }
 
-/// Installs the logger, after scrubbing the files already there. Without a
-/// writable file the log goes to stderr.
+/// Moves pre-upgrade log files out of `legacy_dir` into `target_dir` without
+/// overwriting any log already present in `target_dir`.
+fn migrate_legacy_logs(legacy_dir: &Path, target_dir: &Path) {
+    if legacy_dir == target_dir {
+        return;
+    }
+    for name in [FILE.to_owned(), format!("{FILE}.1"), CRASH.to_owned()] {
+        let src = legacy_dir.join(&name);
+        let dst = target_dir.join(&name);
+        if !src.is_file() || dst.exists() {
+            continue;
+        }
+        if std::fs::create_dir_all(target_dir).is_err() {
+            return;
+        }
+        if std::fs::rename(&src, &dst).is_err() && std::fs::copy(&src, &dst).is_ok() {
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+}
+
+/// Installs the logger, after migrating and scrubbing any existing log files.
+/// Without a writable file the log goes to stderr.
 pub fn init() {
     let mut builder =
         env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(FILTER));
     builder.format_timestamp_millis();
-    scrub_files(&dir(), homes());
-    if let Some(w) = Rotating::open(&dir()) {
+    let log_dir = dir();
+    if let Some(old) = legacy_dir() {
+        migrate_legacy_logs(&old, &log_dir);
+    }
+    scrub_files(&log_dir, homes());
+    if let Some(w) = Rotating::open(&log_dir) {
         builder.target(env_logger::Target::Pipe(Box::new(w)));
     }
     let logger = Quiet::new(builder.build());
@@ -100,7 +154,7 @@ pub fn init() {
     log::info!(
         "music.nikgob {} started, log at {}",
         env!("CARGO_PKG_VERSION"),
-        dir().join(FILE).display()
+        log_dir.join(FILE).display()
     );
 }
 
@@ -870,5 +924,36 @@ mod tests {
         assert!(!scrub_file(&dir.join(FILE), &home()).unwrap(), "a scrubbed file is not written again");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3, "nothing is left beside the files");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_dir_uses_dedicated_logs_subdir_and_prefers_state_dir() {
+        let data = Path::new("/home/user/.local/share/music.nikgob");
+        let state = Path::new("/home/user/.local/state/music.nikgob");
+        assert_eq!(log_dir_for(Some(state), data), state.join(SUBDIR));
+        assert_eq!(log_dir_for(None, data), data.join(SUBDIR));
+        assert_eq!(dir().file_name().and_then(|n| n.to_str()), Some(SUBDIR));
+    }
+
+    #[test]
+    fn legacy_logs_migrate_into_logs_folder_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("data");
+        let target = root.path().join("state").join(SUBDIR);
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join(FILE), "old main log").unwrap();
+        std::fs::write(legacy.join(format!("{FILE}.1")), "old rotated log").unwrap();
+        std::fs::write(legacy.join(CRASH), "old crash log").unwrap();
+        // Pre-populate rotated log in target to ensure migration never clobbers it.
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join(format!("{FILE}.1")), "existing rotated log").unwrap();
+
+        migrate_legacy_logs(&legacy, &target);
+
+        assert!(!legacy.join(FILE).exists());
+        assert!(!legacy.join(CRASH).exists());
+        assert_eq!(std::fs::read_to_string(target.join(FILE)).unwrap(), "old main log");
+        assert_eq!(std::fs::read_to_string(target.join(CRASH)).unwrap(), "old crash log");
+        assert_eq!(std::fs::read_to_string(target.join(format!("{FILE}.1"))).unwrap(), "existing rotated log");
     }
 }

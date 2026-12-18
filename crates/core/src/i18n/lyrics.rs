@@ -11,7 +11,11 @@ pub struct LyricsStrings {
     // Source names (`LyricsSource::label_in` reads these).
     pub src_own: &'static str,
     pub src_file: &'static str,
+    pub src_youtube_captions: &'static str,
     pub src_recognized: &'static str,
+    // Caption language picker.
+    pub caption_language: &'static str,
+    pub caption_auto: &'static str,
     // Sync kind names (`LyricsSync::label_in` reads these).
     pub sync_plain: &'static str,
     pub sync_line: &'static str,
@@ -82,7 +86,10 @@ pub static RU: LyricsStrings = LyricsStrings {
     gpu: "Видеокарта",
     src_own: "Свой текст",
     src_file: "Файл",
+    src_youtube_captions: "Субтитры YouTube",
     src_recognized: "Распознан",
+    caption_language: "Язык субтитров",
+    caption_auto: "авто",
     sync_plain: "без синхронизации",
     sync_line: "по строкам",
     sync_word: "по словам",
@@ -145,7 +152,10 @@ pub static EN: LyricsStrings = LyricsStrings {
     gpu: "GPU",
     src_own: "Your lyrics",
     src_file: "File",
+    src_youtube_captions: "YouTube Captions",
     src_recognized: "Recognized",
+    caption_language: "Caption language",
+    caption_auto: "auto",
     sync_plain: "no sync",
     sync_line: "Line sync",
     sync_word: "Word sync",

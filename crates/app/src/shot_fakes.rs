@@ -105,6 +105,8 @@
 //!   lost; `fake:remote:duck` — the Pi's sound lowered for a while;
 //!   `fake:remote:attached` — reached by an attach (the Pi's own music,
 //!   ⇄ on this computer and the Pi).
+//! - `fake:update` — an available GitHub Release (`0.2.2`) so the floating
+//!   update banner shows on the main shell and stays deferred on Now Playing.
 
 use nikgob_core::streaming::{FakeService, PlaylistSyncMode, RemoteId, Service};
 use nikgob_view::{
@@ -167,6 +169,8 @@ pub struct Fakes {
     remote_duck: bool,
     /// `fake:remote:attached`.
     remote_attached: bool,
+    /// `fake:update`: available update banner (`v0.2.2`).
+    update: bool,
 }
 
 impl Fakes {
@@ -240,6 +244,7 @@ impl Fakes {
                 self.remote.get_or_insert(nikgob_view::RemoteLink::Live);
                 self.remote_attached = true;
             }
+            "update" => self.update = true,
             c if c.starts_with("craft:") => self.craft = Some(c["craft:".len()..].to_owned()),
             c if c.starts_with("lyrics-home:") => self.lyrics_home = Some(c["lyrics-home:".len()..].to_owned()),
             c if c.starts_with("chip:") => self.chip = Some(c["chip:".len()..].to_owned()),
@@ -287,6 +292,7 @@ impl Fakes {
             || self.mesh_api
             || self.mesh_forget
             || self.remote.is_some()
+            || self.update
     }
 
     /// `state` with the fakes laid over it.
@@ -528,6 +534,21 @@ impl Fakes {
                 mesh(&mut s, MeshFake::Paired, 0.0);
             }
             remote(&mut s, link, self.remote_duck, self.remote_attached);
+        }
+        if self.update {
+            s.update.dismissed_for_session = false;
+            s.update.skipped_version = None;
+            s.update.status = nikgob_view::UpdateStatus::Available(nikgob_view::ReleaseOffer {
+                version: "0.2.2".to_owned(),
+                tag: "v0.2.2".to_owned(),
+                notes: "Субтитры и тексты из YouTube/Spotify, обновлённое расположение баннера обновлений и аккуратные хитбоксы бокового меню и истории поиска.".to_owned(),
+                html_url: "https://github.com/NikGob/music.nikgob/releases/tag/v0.2.2".to_owned(),
+                asset_name: Some("nikgob-0.2.2-windows-x86_64.exe".to_owned()),
+                asset_url: Some("https://github.com/NikGob/music.nikgob/releases/download/v0.2.2/nikgob-0.2.2-windows-x86_64.exe".to_owned()),
+                asset_size: Some(28_400_000),
+                sha256: None,
+                can_auto_install: true,
+            });
         }
         s
     }

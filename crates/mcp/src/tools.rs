@@ -221,10 +221,28 @@ pub fn visible(tool: &ToolDef, preset: Option<ApiPreset>) -> bool {
     visible_for(tool, preset, None)
 }
 
+/// Owner-only Read/Control tools hidden from Guest callers (owner stats,
+/// downloads, mesh topology, streaming service discovery, outputs/target
+/// switching).
+const GUEST_BLOCKED_TOOLS: &[&str] = &[
+    "stats_query",
+    "downloads_inspect",
+    "mesh_status",
+    "outputs_list",
+    "discover_search",
+    "discover_identify_by_clue",
+    "output_select",
+    "target_switch",
+];
+
 /// Whether a session of `(preset, actor)` sees `tool`. A Guest actor never
-/// sees `Library` or `Destructive` tools regardless of preset.
+/// sees `Library`, `Destructive`, or owner-only analytics/mesh/output tools
+/// regardless of preset.
 pub fn visible_for(tool: &ToolDef, preset: Option<ApiPreset>, actor: Option<ApiActor>) -> bool {
     let actor = actor.unwrap_or(ApiActor::Owner);
+    if actor == ApiActor::Guest && GUEST_BLOCKED_TOOLS.contains(&tool.name) {
+        return false;
+    }
     match preset {
         Some(p) => tool.contour.allowed_for(p, actor),
         None => actor != ApiActor::Guest || !matches!(tool.contour, Contour::Library | Contour::Destructive),
@@ -1215,15 +1233,30 @@ mod tests {
         assert!(!control.contains(&"mesh_pin_items".to_owned()));
         assert_eq!(names(Some(ApiPreset::Full)).len(), 22);
         assert_eq!(names(None).len(), 22, "unknown: everything, the API decides");
-        // Guest actors never see Library or Destructive tools even with Full preset.
+        // Guest actors never see Library, Destructive, or owner-only tools even with Full preset.
         let guest: Vec<String> = list_for(Some(ApiPreset::Full), Some(ApiActor::Guest))
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_owned())
             .collect();
-        assert_eq!(guest.len(), 15);
-        assert!(!guest.contains(&"library_feedback".to_owned()));
-        assert!(!guest.contains(&"mesh_pin_items".to_owned()));
-        assert!(!guest.contains(&"library_trash".to_owned()));
+        assert_eq!(guest.len(), 7);
+        for blocked in [
+            "library_feedback",
+            "mesh_pin_items",
+            "library_trash",
+            "stats_query",
+            "downloads_inspect",
+            "mesh_status",
+            "outputs_list",
+            "discover_search",
+            "discover_identify_by_clue",
+            "output_select",
+            "target_switch",
+        ] {
+            assert!(!guest.contains(&blocked.to_owned()), "guest must not see {blocked}");
+        }
+        assert!(guest.contains(&"status_get".to_owned()));
+        assert!(guest.contains(&"library_search".to_owned()));
+        assert!(guest.contains(&"player_play".to_owned()));
         let trash = list(Some(ApiPreset::Full)).into_iter().find(|t| t["name"] == "library_trash").unwrap();
         assert_eq!(trash["annotations"]["destructiveHint"], true);
         assert_eq!(trash["annotations"]["readOnlyHint"], false);

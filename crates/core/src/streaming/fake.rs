@@ -40,8 +40,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::{
-    Account, AlbumRef, ArtistRef, AudioStream, BoxFuture, EntityKind, LikedHead, LoginInput,
-    Played, RemoteId, SearchKind, Service, StreamAlbum, StreamArtist, StreamError, StreamPlaylist,
+    Account, AlbumRef, ArtistRef, AudioStream, BoxFuture, CaptionTrackInfo, EntityKind, LikedHead, LoginInput,
+    Played, RemoteId, SearchKind, Service, StreamAlbum, StreamArtist, StreamError, StreamLyrics, StreamPlaylist,
     StreamSearch, StreamService, StreamTrack, SuggestedArtist, SuggestedTrack, SuggestionFeed, SuggestionKind,
     SoloistAction, SoloistPhase, SoloistStatus, Suggestions, TrackKind, StreamQuality, format, only_kind, rank_weight,
 };
@@ -606,6 +606,10 @@ struct State {
     /// Unlikes answer success and change nothing
     /// ([`FakeService::ignoring_unlikes`]).
     deaf_unlikes: bool,
+    /// Official lyrics fixtures keyed by remote track id.
+    lyrics: HashMap<String, StreamLyrics>,
+    /// Timed caption fixtures keyed by remote video id: `(info, lyrics)`.
+    captions: HashMap<String, Vec<(CaptionTrackInfo, StreamLyrics)>>,
 }
 
 /// Deterministic fake of a streaming service (feature `fake`).
@@ -681,6 +685,8 @@ impl FakeService {
                 no_top_scope: false,
                 soloist: None,
                 deaf_unlikes: false,
+                lyrics: HashMap::new(),
+                captions: HashMap::new(),
             }),
         }
     }
@@ -755,6 +761,16 @@ impl FakeService {
             audio: false,
         };
         self
+    }
+
+    /// Registers official lyrics for `track_id` in tests.
+    pub fn set_lyrics(&self, track_id: impl Into<String>, lyrics: StreamLyrics) {
+        self.lock().lyrics.insert(track_id.into(), lyrics);
+    }
+
+    /// Registers timed caption tracks for `video_id` in tests.
+    pub fn set_captions(&self, video_id: impl Into<String>, captions: Vec<(CaptionTrackInfo, StreamLyrics)>) {
+        self.lock().captions.insert(video_id.into(), captions);
     }
 
     /// Logged out, and a login finds no Premium (Spotify is not connected
@@ -1776,6 +1792,43 @@ impl StreamService for FakeService {
             SoloistAction::Disable => s.phase = SoloistPhase::Off,
             SoloistAction::AnswerOffer => s.offer = false,
         }
+    }
+
+    fn lyrics(&self, track_id: &str) -> BoxFuture<'_, Result<Option<StreamLyrics>, StreamError>> {
+        let id = track_id.to_owned();
+        ready(self.gate("lyrics").map(|()| self.lock().lyrics.get(&id).cloned()))
+    }
+
+    fn captions(
+        &self,
+        track_id: &str,
+        lang: Option<&str>,
+    ) -> BoxFuture<'_, Result<Option<StreamLyrics>, StreamError>> {
+        let id = track_id.to_owned();
+        let lang = lang.map(str::to_owned);
+        ready(self.gate("captions").map(|()| {
+            let st = self.lock();
+            let list = st.captions.get(&id)?;
+            let picked = match lang.as_deref() {
+                Some(want) => list
+                    .iter()
+                    .find(|(info, _)| info.lang.eq_ignore_ascii_case(want))
+                    .or_else(|| list.first()),
+                None => list.iter().find(|(info, _)| !info.auto_generated).or_else(|| list.first()),
+            };
+            picked.map(|(_, l)| l.clone())
+        }))
+    }
+
+    fn caption_languages(&self, track_id: &str) -> BoxFuture<'_, Result<Vec<CaptionTrackInfo>, StreamError>> {
+        let id = track_id.to_owned();
+        ready(self.gate("caption_languages").map(|()| {
+            self.lock()
+                .captions
+                .get(&id)
+                .map(|list| list.iter().map(|(info, _)| info.clone()).collect())
+                .unwrap_or_default()
+        }))
     }
 
     fn web_url(&self, kind: EntityKind, id: &str) -> String {

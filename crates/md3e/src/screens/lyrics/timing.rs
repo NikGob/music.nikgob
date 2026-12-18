@@ -48,6 +48,9 @@ pub(super) struct Timing {
     /// Total flattened glyph advance of the galley this timing was built from,
     /// used to map scale-invariant front coordinates onto scaled galleys.
     pub(super) span_x: f32,
+    /// True when the line's paragraph resolves to right-to-left (Hebrew/Arabic),
+    /// so karaoke sweeps and glyph onset assignment run right-to-left per row.
+    pub(super) rtl: bool,
     /// The way the light goes along the line.
     pub(super) front: Front,
 }
@@ -239,27 +242,48 @@ impl Timing {
             });
             letters.extend(std::iter::repeat_n(i, n));
         }
+        let rtl = crate::typography::is_rtl_paragraph(&l.text);
+        let flat_glyphs: Vec<(char, f32)> = g
+            .rows
+            .iter()
+            .flat_map(|r| r.row.glyphs.iter().map(|gl| (gl.chr, gl.advance_width)))
+            .collect();
+        let total_glyphs = flat_glyphs.len();
+        // Reading/singing order of visual glyph indices: top-to-bottom across
+        // rows, and right-to-left within each row for RTL paragraphs.
+        let mut order: Vec<usize> = Vec::with_capacity(total_glyphs);
+        let mut row_start = 0usize;
+        for r in &g.rows {
+            let row_end = row_start + r.row.glyphs.len();
+            if rtl {
+                order.extend((row_start..row_end).rev());
+            } else {
+                order.extend(row_start..row_end);
+            }
+            row_start = row_end;
+        }
         let mut letters = letters.into_iter();
         let mut x = 0.0;
-        let mut glyphs = Vec::new();
-        let mut xs = Vec::new();
+        let mut glyphs_ord = Vec::with_capacity(total_glyphs);
+        let mut xs_ord = Vec::with_capacity(total_glyphs);
         let mut seen = vec![false; syllables.len()];
         let mut syllable_chars: Vec<Vec<char>> = vec![Vec::new(); syllables.len()];
-        for (k, gl) in g.rows.iter().flat_map(|r| &r.row.glyphs).enumerate() {
-            let syllable = if gl.chr.is_whitespace() { None } else { letters.next() };
+        for &vis_k in &order {
+            let (chr, adv) = flat_glyphs[vis_k];
+            let syllable = if chr.is_whitespace() { None } else { letters.next() };
             if let Some(i) = syllable {
                 if !seen[i] {
                     syllables[i].from = x;
-                    syllables[i].glyphs.0 = k;
+                    syllables[i].glyphs.0 = vis_k;
                     seen[i] = true;
                 }
-                syllables[i].to = x + gl.advance_width;
-                syllables[i].glyphs.1 = k + 1;
-                syllable_chars[i].push(gl.chr);
+                syllables[i].to = x + adv;
+                syllables[i].glyphs.1 = vis_k + 1;
+                syllable_chars[i].push(chr);
             }
-            glyphs.push(syllable);
-            xs.push((x, x + gl.advance_width));
-            x += gl.advance_width;
+            glyphs_ord.push(syllable);
+            xs_ord.push((x, x + adv));
+            x += adv;
         }
         // Each letter's own part of its syllable's time: vowels carry sustained
         // holds while consonants stay crisp and bounded (evenly by advance
@@ -275,9 +299,9 @@ impl Timing {
         };
         let mut pos_in_syllable = vec![0usize; syllables.len()];
         let mut elapsed = vec![0.0f32; syllables.len()];
-        let times: Vec<Option<(f32, f32)>> = glyphs
+        let times_ord: Vec<Option<(f32, f32)>> = glyphs_ord
             .iter()
-            .zip(&xs)
+            .zip(&xs_ord)
             .map(|(syllable, &(x0, x1))| {
                 let i = (*syllable)?;
                 let s = &syllables[i];
@@ -297,9 +321,9 @@ impl Timing {
                 Some((at, to))
             })
             .collect();
-        let glyph_units = written_units(g.rows.iter().flat_map(|r| &r.row.glyphs).map(|gl| gl.chr));
-        let mut spans: Vec<Option<Unit>> = vec![None; glyph_units.iter().flatten().max().map_or(0, |n| n + 1)];
-        for (u, t) in glyph_units.iter().zip(&times) {
+        let glyph_units_ord = written_units(order.iter().map(|&vis_k| flat_glyphs[vis_k].0));
+        let mut spans: Vec<Option<Unit>> = vec![None; glyph_units_ord.iter().flatten().max().map_or(0, |n| n + 1)];
+        for (u, t) in glyph_units_ord.iter().zip(&times_ord) {
             if let (Some(u), Some((a, b))) = (*u, *t) {
                 let span = spans[u].get_or_insert(Unit { start: a, end: b });
                 span.start = span.start.min(a);
@@ -322,19 +346,41 @@ impl Timing {
                 Unit { start: latest, end: last.end.max(latest) }
             })
             .collect();
-        let (front, lit) = Front::over(look, &syllables, &glyphs, &units, &glyph_units, &times, &xs, edge, ease);
+        let (front_ord, lit_ord) = Front::over(look, &syllables, &glyphs_ord, &units, &glyph_units_ord, &times_ord, &xs_ord, edge, ease);
+        // Scatter reading-order vectors back into visual glyph indices.
+        let mut glyphs = vec![None; total_glyphs];
+        let mut glyph_units = vec![None; total_glyphs];
+        let mut lit = vec![None; total_glyphs];
+        let mut front_of = vec![None; total_glyphs];
+        #[cfg(test)]
+        let mut letter_times = vec![None; total_glyphs];
+        #[cfg(test)]
+        let mut xs = vec![(0.0, 0.0); total_glyphs];
+        for (ord_i, &vis_k) in order.iter().enumerate() {
+            glyphs[vis_k] = glyphs_ord[ord_i];
+            glyph_units[vis_k] = glyph_units_ord[ord_i];
+            lit[vis_k] = lit_ord[ord_i];
+            front_of[vis_k] = front_ord.of[ord_i];
+            #[cfg(test)]
+            {
+                letter_times[vis_k] = times_ord[ord_i];
+                xs[vis_k] = xs_ord[ord_i];
+            }
+        }
+        let front = Front { runs: front_ord.runs, of: front_of, edge: front_ord.edge };
         Some(Self {
             syllables,
             glyphs,
             units,
             glyph_units,
             #[cfg(test)]
-            letter_times: times,
+            letter_times,
             lit,
             #[cfg(test)]
             xs,
             words,
             span_x: x,
+            rtl,
             front,
         })
     }
@@ -356,15 +402,26 @@ impl Timing {
         (height, p - onset(end - 1))
     }
 
+    fn tail_hold(&self, look: Look) -> f64 {
+        let last_dur = if look.words() {
+            self.units.last().map(|u| (u.end - u.start).max(0.0))
+        } else {
+            self.syllables.last().map(|s| (s.end - s.start).max(0.0))
+        };
+        last_dur.map_or(0.0, |d| final_tail_hold(d, look))
+    }
+
     /// When the highlight finishes lighting the line's last letter under `look`
     /// and `pace` (seconds). Used so a retiring line holds its highlight until
-    /// its trailing sweep finishes naturally at 1.0× playback speed.
+    /// its trailing sweep finishes naturally at 1.0× playback speed, with a
+    /// gentle perceptual tail-hold on fast/clipped final syllables.
     pub(super) fn finish_time(&self, look: Look, pace: Pace) -> Option<f64> {
+        let tail = self.tail_hold(look);
         match look.style {
-            Style::Karaoke => self.front.runs.last().map(|r| r.times().1),
+            Style::Karaoke => self.front.runs.last().map(|r| r.times().1 + tail),
             Style::Wave => {
                 let last = self.lit.iter().flatten().copied().fold(f32::NEG_INFINITY, f32::max);
-                last.is_finite().then(|| f64::from(last + pace.rise(Style::Wave) + smooth_window(look, pace) * 0.5))
+                last.is_finite().then(|| f64::from(last + pace.rise(Style::Wave) + smooth_window(look, pace) * 0.5) + tail)
             }
             Style::Focus => {
                 let last = if look.words() {
@@ -376,6 +433,26 @@ impl Timing {
             }
         }
     }
+}
+
+/// Upper duration (seconds) below which a line's final piece is treated as a
+/// fast/clipped ending and granted a gentle perceptual tail-hold before retirement.
+const FAST_END_CEIL: f32 = 0.22;
+/// Maximum perceptual tail-hold (seconds) added for an instant/clipped final piece.
+const FAST_END_HOLD: f64 = 0.14;
+
+/// Smooth perceptual tail-hold (seconds) for rapid/clipped line endings so the
+/// final syllable/word settles cleanly before retirement instead of cutting off
+/// mid-word; normal endings (`>= FAST_END_CEIL`) and Focus mode add zero delay.
+pub(super) fn final_tail_hold(last_dur: f32, look: Look) -> f64 {
+    if look.style == Style::Focus {
+        return 0.0;
+    }
+    let dur = last_dur.max(0.0);
+    if dur >= FAST_END_CEIL {
+        return 0.0;
+    }
+    FAST_END_HOLD * f64::from(smoothstep(1.0 - dur / FAST_END_CEIL))
 }
 
 const VOWELS: &str = "aeiouyàáâãäåæèéêëìíîïòóôõöøùúûüýÿœāăąēĕėęěīĭįıōŏőūŭůűųаеёиоуыэюяіїєўαεηιουωάέήίόύώϊϋ";
@@ -941,11 +1018,11 @@ pub(super) fn timed_line_scaled(painter: &egui::Painter, g: &Arc<Galley>, line: 
         painter.galley(pos, g, fallback);
     };
     if prefs.lyrics_glow && glows.iter().any(|i| i.lit.a() > 0) {
-        let g = inked(g, |k| glows.get(k).copied().unwrap_or_else(|| Ink::solid(Color32::TRANSPARENT, 0.0)));
+        let g = inked_dir(g, timing.rtl, |k| glows.get(k).copied().unwrap_or_else(|| Ink::solid(Color32::TRANSPARENT, 0.0)));
         let radius = GLOW_RADIUS_PX / ppp.max(0.5);
         put(line.min, glow_galley(&g, None, radius), glow_color);
     }
-    put(line.min, inked(g, |k| inks.get(k).copied().unwrap_or_else(|| Ink::solid(lit, 0.0))), lit);
+    put(line.min, inked_dir(g, timing.rtl, |k| inks.get(k).copied().unwrap_or_else(|| Ink::solid(lit, 0.0))), lit);
 }
 
 /// When the piece glyph `k` lights with under `look` ([`Timing::lit`]) is
@@ -1187,7 +1264,12 @@ impl Ink {
 /// renderer rounds to whole pixels (a front that stepped, slivers of a
 /// neighbour's ink in the wrong colour or height) and which cut glyphs that
 /// reach past their advance.
+#[cfg(test)]
 pub(super) fn inked(g: &Galley, ink: impl Fn(usize) -> Ink) -> Arc<Galley> {
+    inked_dir(g, false, ink)
+}
+
+pub(super) fn inked_dir(g: &Galley, rtl: bool, ink: impl Fn(usize) -> Ink) -> Arc<Galley> {
     let mut out = g.clone();
     let (mut k, mut x) = (0, 0.0);
     let mut bounds = Rect::NOTHING;
@@ -1197,6 +1279,8 @@ pub(super) fn inked(g: &Galley, ink: impl Fn(usize) -> Ink) -> Arc<Galley> {
         let src = &row.visuals.mesh;
         let mut mesh = egui::epaint::Mesh::with_texture(src.texture_id);
         let mut firsts = Vec::with_capacity(row.glyphs.len());
+        let row_offset = x;
+        let row_w: f32 = if rtl { row.glyphs.iter().map(|gl| gl.advance_width).sum() } else { 0.0 };
         for gl in &row.glyphs {
             firsts.push(mesh.vertices.len() as u32);
             // The line's run of advances at this glyph's x is `along` + x.
@@ -1209,7 +1293,11 @@ pub(super) fn inked(g: &Galley, ink: impl Fn(usize) -> Ink) -> Arc<Galley> {
             }
             let first = gl.first_vertex as usize;
             if let Some(q) = src.vertices.get(first..first + 4) {
-                ink_quad(&mut mesh, [q[0], q[1], q[2], q[3]], along, ink(i));
+                if rtl {
+                    ink_quad_rtl(&mut mesh, [q[0], q[1], q[2], q[3]], row_offset + row_w, ink(i));
+                } else {
+                    ink_quad(&mut mesh, [q[0], q[1], q[2], q[3]], along, ink(i));
+                }
             }
         }
         let mut new = (**row).clone();
@@ -1230,6 +1318,44 @@ pub(super) fn inked(g: &Galley, ink: impl Fn(usize) -> Ink) -> Arc<Galley> {
     out.num_vertices = vertices;
     out.num_indices = indices;
     Arc::new(out)
+}
+
+/// Right-to-left counterpart of [`ink_quad`]: visual x maps to reading coordinate
+/// `row_end_read - px`, sweeping karaoke light cleanly from right to left.
+fn ink_quad_rtl(mesh: &mut egui::epaint::Mesh, q: [egui::epaint::Vertex; 4], row_end_read: f32, ink: Ink) {
+    let (left, right) = (q[2].pos.x, q[3].pos.x);
+    let read_at = |px: f32| row_end_read - px;
+    let lift = if ink.rise == 0.0 { ink.lift } else { ink.lift + ink.rise * ink.light(read_at(0.5 * (left + right))) };
+    let foot = q[2].pos.lerp(q[3].pos, 0.5);
+    let mut cuts = [0.0f32; 4];
+    let mut n = 0;
+    if !ink.uniform() && right > left {
+        // Ascending t corresponds to descending read_x, so check `head` before `head - feather`.
+        for edge in [ink.head, ink.head - ink.feather] {
+            let t = (row_end_read - edge - left) / (right - left);
+            if t > cuts[n] && t < 1.0 {
+                n += 1;
+                cuts[n] = t;
+            }
+        }
+    }
+    n += 1;
+    cuts[n] = 1.0;
+    let point = |t: f32, top: bool, inward: f32| {
+        let (a, b) = if top { (q[0], q[1]) } else { (q[2], q[3]) };
+        let at = a.pos.lerp(b.pos, t);
+        let at = if ink.grow == 0.0 { at } else { foot + (at - foot) * (1.0 + ink.grow) };
+        egui::epaint::Vertex {
+            pos: at - vec2(0.0, lift),
+            uv: a.uv.lerp(b.uv, t),
+            color: ink.at(read_at(left + (right - left) * t) + inward),
+        }
+    };
+    for w in cuts[..=n].windows(2) {
+        let idx = mesh.vertices.len() as u32;
+        mesh.vertices.extend([point(w[0], true, -1e-3), point(w[1], true, 1e-3), point(w[0], false, -1e-3), point(w[1], false, 1e-3)]);
+        mesh.indices.extend([idx, idx + 1, idx + 2, idx + 2, idx + 1, idx + 3]);
+    }
 }
 
 /// One glyph's quad (left top, right top, left bottom, right bottom, as
@@ -1283,4 +1409,27 @@ pub(super) fn karaoke(painter: &egui::Painter, g: &Arc<Galley>, line: Rect, head
         return;
     }
     painter.galley(line.min, inked(g, |_| Ink { lift: 0.0, base, lit, head, feather, rise: 0.0, grow: 0.0 }), lit);
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn fast_clipped_line_endings_get_bounded_perceptual_tail_hold() {
+        let karaoke = Look { style: Style::Karaoke, by: By::Letters };
+        let wave = Look { style: Style::Wave, by: By::Words };
+        let focus = Look { style: Style::Focus, by: By::Words };
+
+        let instant = final_tail_hold(0.0, karaoke);
+        let clipped = final_tail_hold(0.06, karaoke);
+        let quick = final_tail_hold(0.14, wave);
+        assert!((instant - FAST_END_HOLD).abs() < 1e-6);
+        assert!(clipped > quick && quick > 0.0 && clipped < instant);
+
+        assert_eq!(final_tail_hold(0.22, karaoke), 0.0);
+        assert_eq!(final_tail_hold(0.25, wave), 0.0);
+        assert_eq!(final_tail_hold(0.0, focus), 0.0);
+        assert_eq!(final_tail_hold(0.06, focus), 0.0);
+    }
 }

@@ -210,45 +210,72 @@ pub fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec
     });
     ui.ctx().data_mut(|d| d.insert_temp(Filter::key(), f));
     let grouped = !matches!(f, Filter::Done | Filter::Dismissed);
-    // The grouping, and on the same line what starts the waiting items or
-    // searches again for the missed ones.
+    // The grouping, and what starts the waiting items or searches again for
+    // the missed ones. On narrow/phone widths stack into two rows so
+    // «Search again (N)» never collides with «By artist».
     if grouped || waiting > 0 || missed > 0 {
         ui.add_space(8.0);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            if grouped
-                && let (Some(i), _) =
-                    connected(ui, Id::new("wish-group"), &[d.by_album, d.by_artist], usize::from(artist_view), &[])
+        let phone = crate::is_phone(ui.ctx());
+        let narrow = phone || ui.available_width() < 460.0;
+        let show_actions = |ui: &mut Ui, out: &mut Vec<Command>| {
+            if waiting > 0
+                && ui
+                    .add(
+                        Button::new(nikgob_core::i18n::downloads::fmt_download_all_in(nikgob_core::i18n::locale(), waiting))
+                            .icon(Icon::Download)
+                            .style(Style::Filled)
+                            .id_salt("wish-all"),
+                    )
+                    .clicked()
             {
-                ui.ctx().data_mut(|d| d.insert_temp(Id::new("wish-by-artist"), i == 1));
+                out.push(Command::WishlistDownload(WishlistSelect::AllWaiting));
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if waiting > 0
-                    && ui
-                        .add(
-                            Button::new(nikgob_core::i18n::downloads::fmt_download_all_in(nikgob_core::i18n::locale(), waiting))
-                                .icon(Icon::Download)
-                                .style(Style::Filled)
-                                .id_salt("wish-all"),
-                        )
-                        .clicked()
-                {
-                    out.push(Command::WishlistDownload(WishlistSelect::AllWaiting));
+            if missed > 0
+                && ui
+                    .add(
+                        Button::new(nikgob_core::i18n::downloads::fmt_search_again_in(nikgob_core::i18n::locale(), missed))
+                            .icon(Icon::Refresh)
+                            .style(if waiting > 0 { Style::Tonal } else { Style::Filled })
+                            .id_salt("wish-retry-all"),
+                    )
+                    .clicked()
+            {
+                out.push(Command::WishlistRetryAll);
+            }
+        };
+        if narrow {
+            if grouped {
+                ui.horizontal(|ui| {
+                    if let (Some(i), _) =
+                        connected(ui, Id::new("wish-group"), &[d.by_album, d.by_artist], usize::from(artist_view), &[])
+                    {
+                        ui.ctx().data_mut(|d| d.insert_temp(Id::new("wish-by-artist"), i == 1));
+                    }
+                });
+            }
+            if waiting > 0 || missed > 0 {
+                if grouped {
+                    ui.add_space(8.0);
                 }
-                if missed > 0
-                    && ui
-                        .add(
-                            Button::new(nikgob_core::i18n::downloads::fmt_search_again_in(nikgob_core::i18n::locale(), missed))
-                                .icon(Icon::Refresh)
-                                .style(if waiting > 0 { Style::Tonal } else { Style::Filled })
-                                .id_salt("wish-retry-all"),
-                        )
-                        .clicked()
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    show_actions(ui, out);
+                });
+            }
+        } else {
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if grouped
+                    && let (Some(i), _) =
+                        connected(ui, Id::new("wish-group"), &[d.by_album, d.by_artist], usize::from(artist_view), &[])
                 {
-                    out.push(Command::WishlistRetryAll);
+                    ui.ctx().data_mut(|d| d.insert_temp(Id::new("wish-by-artist"), i == 1));
                 }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    show_actions(ui, out);
+                });
             });
-        });
+        }
     }
     ui.add_space(8.0);
 
@@ -472,44 +499,60 @@ fn item(ui: &mut Ui, r: &WishlistRow, under: Under, torrents: bool, pages: &mut 
                         // When YouTube can save the audio, offer it directly as
                         // the primary action with «Искать снова» in the menu.
                         let save = can_save;
-                        let main = if save {
-                            if compact { "YouTube" } else { d.save_from_youtube }
+                        if phone {
+                            // On narrow phone rows keep the trailing action compact
+                            // so track titles aren't truncated to 4–5 characters;
+                            // secondary options live in the adjacent ⋮ menu.
+                            let icon = if save { Icon::Download } else { Icon::Refresh };
+                            let tip = if save { d.save_from_youtube } else { d.search_again };
+                            if ui
+                                .add(
+                                    IconButton::new(icon)
+                                        .style(Style::Tonal)
+                                        .size(Size::S)
+                                        .tooltip(tip)
+                                        .id_salt(("wish-phone-act", id)),
+                                )
+                                .clicked()
+                            {
+                                out.push(if save { Command::WishlistSaveFromYoutube(id) } else { Command::WishlistRetry(id) });
+                            }
                         } else {
-                            d.search_again
-                        };
-                        let mut btn = SplitButton::new(("wish-split", id), main).size(Size::S).style(Style::Tonal);
-                        if save {
-                            btn = btn.icon(Icon::Download);
-                        }
-                        let mut split_acts = Vec::new();
-                        if !phone {
+                            let main = if save {
+                                if compact { "YouTube" } else { d.save_from_youtube }
+                            } else {
+                                d.search_again
+                            };
+                            let mut btn = SplitButton::new(("wish-split", id), main).size(Size::S).style(Style::Tonal);
+                            if save {
+                                btn = btn.icon(Icon::Download);
+                            }
+                            let mut split_acts = Vec::new();
                             btn = btn.item(MenuItem::new(d.own_torrent).icon(Icon::AttachFile));
                             split_acts.push(SplitPick::Torrent);
-                        }
-                        btn = btn.item(MenuItem::new(d.magnet_link).icon(Icon::Link));
-                        split_acts.push(SplitPick::Magnet);
-                        if !phone {
+                            btn = btn.item(MenuItem::new(d.magnet_link).icon(Icon::Link));
+                            split_acts.push(SplitPick::Magnet);
                             btn = btn.item(MenuItem::new(d.own_file).icon(Icon::UploadFile));
                             split_acts.push(SplitPick::File);
                             btn = btn.item(MenuItem::new(d.album_folder).icon(Icon::Folder));
                             split_acts.push(SplitPick::Folder);
+                            if save {
+                                btn = btn.item(MenuItem::new(d.search_again).icon(Icon::Refresh));
+                                split_acts.push(SplitPick::Retry);
+                            } else {
+                                btn = btn.item(MenuItem::new(d.save_from_youtube).icon(Icon::Download).enabled(can_save));
+                                split_acts.push(SplitPick::Youtube);
+                            }
+                            btn = btn
+                                .item(MenuItem::new(d.dont_download).icon(Icon::Block))
+                                .trigger_tooltip(d.other_ways);
+                            split_acts.push(SplitPick::Dismiss);
+                            let o = btn.show(ui);
+                            if o.main.clicked() {
+                                out.push(if save { Command::WishlistSaveFromYoutube(id) } else { Command::WishlistRetry(id) });
+                            }
+                            split = o.picked.and_then(|k| split_acts.get(k).copied());
                         }
-                        if save {
-                            btn = btn.item(MenuItem::new(d.search_again).icon(Icon::Refresh));
-                            split_acts.push(SplitPick::Retry);
-                        } else {
-                            btn = btn.item(MenuItem::new(d.save_from_youtube).icon(Icon::Download).enabled(can_save));
-                            split_acts.push(SplitPick::Youtube);
-                        }
-                        btn = btn
-                            .item(MenuItem::new(d.dont_download).icon(Icon::Block))
-                            .trigger_tooltip(d.other_ways);
-                        split_acts.push(SplitPick::Dismiss);
-                        let o = btn.show(ui);
-                        if o.main.clicked() {
-                            out.push(if save { Command::WishlistSaveFromYoutube(id) } else { Command::WishlistRetry(id) });
-                        }
-                        split = o.picked.and_then(|k| split_acts.get(k).copied());
                     }
                     St::Dismissed => {
                         let back = ui.add(Button::new(d.restore).style(Style::Text).size(Size::S).id_salt(("wish-restore", id)));
@@ -666,15 +709,25 @@ fn attach_pick(i: usize, r: &WishlistRow, pages: &mut PageState, out: &mut Vec<C
     }
 }
 
-/// «Сохранить с YouTube» right on the row.
+/// «Сохранить с YouTube» right on the row. On compact/phone widths renders a
+/// compact tonal icon button so long track titles remain readable.
 fn save_button(ui: &mut Ui, id: WishlistId, compact: bool, style: Style, out: &mut Vec<Command>) {
     let d = nikgob_core::i18n::downloads();
-    let label = if compact { "YouTube" } else { d.save_from_youtube };
-    if ui
-        .add(Button::new(label).icon(Icon::Download).style(style).size(Size::S).id_salt(("wish-yt", id)))
-        .on_hover_text(d.save_from_youtube_hint)
+    let clicked = if compact {
+        ui.add(
+            IconButton::new(Icon::Download)
+                .style(style)
+                .size(Size::S)
+                .tooltip(d.save_from_youtube)
+                .id_salt(("wish-yt", id)),
+        )
         .clicked()
-    {
+    } else {
+        ui.add(Button::new(d.save_from_youtube).icon(Icon::Download).style(style).size(Size::S).id_salt(("wish-yt", id)))
+            .on_hover_text(d.save_from_youtube_hint)
+            .clicked()
+    };
+    if clicked {
         out.push(Command::WishlistSaveFromYoutube(id));
     }
 }

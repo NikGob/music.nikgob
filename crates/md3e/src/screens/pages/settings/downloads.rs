@@ -21,6 +21,7 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     // Обычно · Всё · Свои: the one under the pointer tints the
     // sources it would switch and shows where their switches would go.
     let mut preview = preset::row(ui, v::presets::Area::Sources, p);
+    streaming_only_button(ui, p);
     let saved = p.clone();
     download_sources(ui, state, preview.as_mut().unwrap_or(&mut *p), &saved);
 
@@ -78,6 +79,43 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
         p.upload_limit_kbps = v;
     }
     soulseek_upload(ui, state, out);
+}
+
+/// Disables every download source and automatic download-on-like in one step.
+fn disable_all_download_sources(p: &mut Prefs) {
+    let mut order = p.source_order();
+    for entry in &mut order {
+        entry.on = false;
+    }
+    p.download_sources = order;
+    p.like_downloads = false;
+}
+
+/// One-click action under «Откуда качать» to switch to pure streaming without
+/// manually toggling every download source off.
+fn streaming_only_button(ui: &mut Ui, p: &mut Prefs) {
+    let any_active = p.source_order().iter().any(|s| s.on) || p.like_downloads;
+    let loc = rows::current_locale(ui.ctx());
+    let label = match (loc, any_active) {
+        (i18n::Locale::Ru, true) => "Только стриминг (выключить все)",
+        (i18n::Locale::Ru, false) => "Только стриминг (все выключены)",
+        (i18n::Locale::En, true) => "Streaming only (disable all)",
+        (i18n::Locale::En, false) => "Streaming only (all disabled)",
+    };
+    ui.add_space(4.0);
+    if ui
+        .add(
+            Button::new(label)
+                .style(Style::Outlined)
+                .size(Size::S)
+                .enabled(any_active)
+                .id_salt("set-sources-streaming-only"),
+        )
+        .clicked()
+    {
+        disable_all_download_sources(p);
+    }
+    ui.add_space(4.0);
 }
 
 /// «Откуда качать»: where «Хочу скачать» looks, in the
@@ -475,5 +513,14 @@ mod tests {
                 assert_eq!(sharing, 0, "{sent:?}");
             }
         }
+    }
+
+    #[test]
+    fn streaming_only_disables_all_sources_and_like_downloads() {
+        let mut p = nikgob_view::Prefs::first_start();
+        assert!(p.source_order().iter().any(|s| s.on));
+        super::disable_all_download_sources(&mut p);
+        assert!(p.source_order().iter().all(|s| !s.on));
+        assert!(!p.like_downloads);
     }
 }

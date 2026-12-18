@@ -171,9 +171,9 @@ pub(crate) struct RadioRun {
     /// each stood after, else before; [`SLOTS_MAX`] at most): the next
     /// picks take them in the queue's order.
     slots: Vec<(u64, bool)>,
-    /// A wave whose filter has nothing left (not even to play again) in
-    /// this snapshot: it is not asked again until the filter or the
-    /// snapshot changes.
+    /// A radio whose pool has nothing left (not even to play again) in this
+    /// snapshot: it is not asked again until its source/filter or the
+    /// snapshot changes (prevents 1 kHz spin loops on exhausted radios).
     wave_dry: Option<std::sync::Weak<super::Snapshot>>,
     /// A wave whose first picks found nothing waits for the top-ups of its
     /// filters instead of ending ([`Refill`]).
@@ -793,6 +793,9 @@ impl Worker {
             .map(|e| e.id)
             .collect();
         log::info!("radio «{}»: the source changed, {} upcoming go", run.title.title_in(v::Locale::Ru), drop.len());
+        if let Some(run) = self.recs.radio.run.as_mut() {
+            run.wave_dry = None;
+        }
         self.sleep_replacing(&drop);
         for id in drop {
             self.queue.remove(id);
@@ -1314,11 +1317,13 @@ impl Worker {
         let upcoming_empty = self.queue.upcoming().is_empty();
         let Some(run) = self.recs.radio.run.as_mut() else { return };
         let mut went_dry = false;
-        if is_wave(&run.state.seed) && run.queue_gen.is_some() {
+        if run.queue_gen.is_some() {
             let dry = ids.is_empty();
-            went_dry = dry && upcoming_empty && (run.wave_dry.is_none() || run.resume);
+            if is_wave(&run.state.seed) {
+                went_dry = dry && upcoming_empty && (run.wave_dry.is_none() || run.resume);
+                run.refill = None;
+            }
             run.wave_dry = dry.then(|| snap.as_ref().map(Arc::downgrade)).flatten();
-            run.refill = None;
             if dry {
                 run.want = false;
             }
@@ -1414,6 +1419,16 @@ impl Worker {
                 let came = !entries.is_empty();
                 if let Some(run) = self.recs.radio.run.as_mut() {
                     run.added.extend(entries);
+                    if !came {
+                        // Even when `ids` was non-empty, if every pick was
+                        // already in the queue nothing was added: mark dry for
+                        // this snapshot so `publish_player -> radio_top_up`
+                        // cannot spin.
+                        run.wave_dry = snap.as_ref().map(Arc::downgrade);
+                        run.want = false;
+                    } else {
+                        run.wave_dry = None;
+                    }
                 }
                 let waiting = self.playing.is_none() && matches!(self.status, v::Status::Stopped | v::Status::Buffering);
                 // «↻ Другой вайб»: its first pick is here, the song it was
@@ -1444,8 +1459,14 @@ impl Worker {
         if !self.radio_alive() {
             return;
         }
+        let snap = self.snapshot();
         let (waiting_refill, should_extend) = {
             let Some(run) = self.recs.radio.run.as_mut() else { return };
+            if let (Some(dry), Some(snap)) = (&run.wave_dry, &snap)
+                && std::sync::Weak::ptr_eq(dry, &Arc::downgrade(snap))
+            {
+                return;
+            }
             run.resume = true;
             if run.refill.as_ref().is_some_and(|f| !f.done) {
                 run.want = true;
@@ -1463,4 +1484,18 @@ impl Worker {
         }
     }
 
+}
+
+#[cfg(test)]
+mod dry_guard_tests {
+    use std::sync::{Arc, Weak};
+
+    #[test]
+    fn dry_snapshot_pointer_matches_until_snapshot_rebuilt() {
+        let s1 = Arc::new(1u8);
+        let dry: Option<Weak<u8>> = Some(Arc::downgrade(&s1));
+        assert!(dry.as_ref().is_some_and(|d| Weak::ptr_eq(d, &Arc::downgrade(&s1))));
+        let s2 = Arc::new(2u8);
+        assert!(!dry.as_ref().is_some_and(|d| Weak::ptr_eq(d, &Arc::downgrade(&s2))));
+    }
 }

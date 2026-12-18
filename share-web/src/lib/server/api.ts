@@ -61,6 +61,17 @@ export function fetchCardPage(
 	return fetchCardFromPath(fetchFn, `/api/card/${encodeURIComponent(id)}`, params);
 }
 
+export function fetchPlaylistPage(
+	fetchFn: typeof fetch,
+	id: string,
+	opts?: { view?: boolean; from?: string | null }
+): Promise<{ status: number; data: CardPageData | null }> {
+	const params = new URLSearchParams();
+	if (opts?.view) params.set('view', '1');
+	if (opts?.from) params.set('from', opts.from);
+	return fetchCardFromPath(fetchFn, `/api/playlist/${encodeURIComponent(id)}`, params);
+}
+
 export function fetchCardBySlug(
 	fetchFn: typeof fetch,
 	slug: string,
@@ -95,7 +106,11 @@ export async function loadShortCardRedirect(
 		throwForApiStatus(res.status, t.errorNotFound, locale);
 	}
 	const qs = from ? `?from=${encodeURIComponent(from)}` : '';
-	redirect(302, `/${res.data.card.slug}${qs}`);
+	const target =
+		res.data.card.ephemeral || res.data.card.slug.startsWith('p/')
+			? `/p/${res.data.card.id}${qs}`
+			: `/${res.data.card.slug}${qs}`;
+	redirect(302, target);
 }
 
 export async function resolveParentTrack(
@@ -103,7 +118,12 @@ export async function resolveParentTrack(
 	parentId: string,
 	trackIndex: number,
 	clientIp: string
-): Promise<{ status: number; redirectPath: string | null; parentKind: string | null }> {
+): Promise<{
+	status: number;
+	redirectPath: string | null;
+	externalUrl: string | null;
+	parentKind: string | null;
+}> {
 	const url = `${getApiOrigin()}/api/card/${encodeURIComponent(parentId)}/track/${trackIndex}`;
 	try {
 		const res = await fetchFn(url, {
@@ -111,16 +131,21 @@ export async function resolveParentTrack(
 			headers: internalHeaders(clientIp)
 		});
 		if (!res.ok) {
-			return { status: res.status, redirectPath: null, parentKind: null };
+			return { status: res.status, redirectPath: null, externalUrl: null, parentKind: null };
 		}
-		const payload = (await res.json()) as { redirectPath?: string; parentKind?: string };
+		const payload = (await res.json()) as {
+			redirectPath?: string;
+			externalUrl?: string;
+			parentKind?: string;
+		};
 		return {
 			status: 200,
 			redirectPath: payload.redirectPath ?? null,
+			externalUrl: payload.externalUrl ?? null,
 			parentKind: payload.parentKind ?? null
 		};
 	} catch {
-		return { status: 503, redirectPath: null, parentKind: null };
+		return { status: 503, redirectPath: null, externalUrl: null, parentKind: null };
 	}
 }
 
@@ -150,7 +175,13 @@ export async function handleChildTrackRedirect(
 	if (res.status >= 500) {
 		error(503, t.errorServiceUnavailable);
 	}
-	if (!res.redirectPath || res.parentKind !== expectedKind) {
+	if (res.parentKind !== expectedKind) {
+		error(404, missingTrack);
+	}
+	if (res.externalUrl && (res.externalUrl.startsWith('https://') || res.externalUrl.startsWith('http://'))) {
+		redirect(302, res.externalUrl);
+	}
+	if (!res.redirectPath) {
 		error(404, missingTrack);
 	}
 	redirect(302, res.redirectPath);

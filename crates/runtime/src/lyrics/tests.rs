@@ -13,7 +13,7 @@
             end: Duration::from_millis(1500),
             text: "a".into(),
         });
-        Text { lines: vec![l], plain: None, weak: false }
+        Text { lines: vec![l], plain: None, weak: false, language: None, fetch_gen: 0 }
     }
 
     #[test]
@@ -235,7 +235,7 @@ People pleasing planet"));
     #[test]
     fn better_lyrics_requires_two_confirmed_misses_and_lrclib_is_last() {
         let mut tl = TrackLyrics::default();
-        tl.pending.extend(LyricsSource::ALL.into_iter().filter(|s| *s != LyricsSource::File));
+        tl.pending.extend(LyricsSource::ALL.into_iter().filter(|s| *s != LyricsSource::File && !s.is_stream()));
         assert_eq!(tl.next_lookups(), [LyricsSource::LyricsPlus, LyricsSource::LrcRed]);
         tl.insert(LyricsSource::LyricsPlus, None);
         assert_eq!(tl.next_lookups(), [LyricsSource::LrcRed]);
@@ -1048,4 +1048,299 @@ People pleasing planet"));
             tl.view(id).sources.iter().find(|o| o.source == LyricsSource::Genius).map(|o| o.state),
             Some(v::LyricsAvail::Ready(LyricsSync::Plain))
         );
+    }
+
+    #[test]
+    fn clip_prefers_verified_youtube_captions_over_unverified_studio_lyrics() {
+        let mut tl = TrackLyrics { clip: true, ..TrackLyrics::default() };
+        let studio = Text::from_lrc(Some("[00:10.00]Studio intro timing"), None).unwrap();
+        let captions = Text {
+            lines: vec![line(51_000, "Clip native subtitle")],
+            plain: None,
+            weak: false,
+            language: Some("en".into()),
+            fetch_gen: 0,
+        };
+        tl.insert(LyricsSource::Lrclib, Some(studio));
+        tl.insert(LyricsSource::YoutubeCaptions, Some(captions));
+        tl.from_streams = true;
+
+        assert!(tl.unverified(LyricsSource::Lrclib));
+        assert!(!tl.unverified(LyricsSource::YoutubeCaptions));
+        let v = tl.view(TrackId::new());
+        assert_eq!(v.source, Some(LyricsSource::YoutubeCaptions));
+        assert_eq!(v.lines.len(), 1);
+        assert_eq!(v.lines[0].text, "Clip native subtitle");
+        assert_eq!(v.caption_lang.as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn stream_sources_ranking_and_wave_scheduling() {
+        // Ranking: Spotify > YoutubeMusic > YoutubeCaptions > Lrclib > weak ASR captions.
+        let mut tl = TrackLyrics::default();
+        let lrc = |s: &str| Text::from_lrc(Some(s), None).unwrap();
+        tl.insert(LyricsSource::Lrclib, Some(lrc("[00:01.00]lrclib")));
+        tl.insert(
+            LyricsSource::YoutubeCaptions,
+            Some(Text { lines: vec![line(1000, "asr")], plain: None, weak: true, language: Some("en".into()), fetch_gen: 0 }),
+        );
+        assert_eq!(tl.chosen(), Some(LyricsSource::Lrclib), "normal line sync beats weak ASR captions");
+
+        // Word-synced weak ASR captions must also lose to official line-synced lyrics.
+        let mut word_asr_line = line(1000, "hello world");
+        word_asr_line.words = vec![
+            nikgob_core::lyrics::LyricWord {
+                start: Duration::from_millis(1000),
+                end: Duration::from_millis(1500),
+                text: "hello ".into(),
+            },
+            nikgob_core::lyrics::LyricWord {
+                start: Duration::from_millis(1500),
+                end: Duration::from_millis(2000),
+                text: "world".into(),
+            },
+        ];
+        tl.insert(
+            LyricsSource::YoutubeCaptions,
+            Some(Text {
+                lines: vec![word_asr_line.clone()],
+                plain: None,
+                weak: true,
+                language: Some("en".into()),
+                fetch_gen: 0,
+            }),
+        );
+        assert_eq!(tl.chosen(), Some(LyricsSource::Lrclib), "official line sync must beat weak word-synced ASR");
+
+        tl.insert(LyricsSource::YoutubeMusic, Some(lrc("[00:01.00]ytm")));
+        assert_eq!(tl.chosen(), Some(LyricsSource::YoutubeMusic));
+
+        tl.insert(LyricsSource::Spotify, Some(lrc("[00:01.00]spotify")));
+        assert_eq!(tl.chosen(), Some(LyricsSource::Spotify));
+
+        // Non-weak (manual) word-synced captions still outrank line-synced sources.
+        tl.insert(
+            LyricsSource::YoutubeCaptions,
+            Some(Text {
+                lines: vec![word_asr_line],
+                plain: None,
+                weak: false,
+                language: Some("en".into()),
+                fetch_gen: 0,
+            }),
+        );
+        assert_eq!(tl.chosen(), Some(LyricsSource::YoutubeCaptions));
+
+        // Wave scheduling on a regular track vs clip.
+        let mut song = TrackLyrics {
+            from_streams: true,
+            has_spotify: true,
+            has_youtube: true,
+            ..TrackLyrics::default()
+        };
+        song.search_again();
+        assert_eq!(
+            song.next_lookups(),
+            vec![LyricsSource::LyricsPlus, LyricsSource::LrcRed, LyricsSource::Spotify]
+        );
+        song.found(LyricsSource::LyricsPlus, None);
+        song.found(LyricsSource::LrcRed, None);
+        song.found(LyricsSource::Spotify, None);
+        assert_eq!(
+            song.next_lookups(),
+            vec![LyricsSource::BetterLyrics, LyricsSource::YoutubeMusic, LyricsSource::YoutubeCaptions]
+        );
+
+        let mut clip = TrackLyrics {
+            clip: true,
+            from_streams: true,
+            has_youtube: true,
+            ..TrackLyrics::default()
+        };
+        clip.search_again();
+        assert_eq!(
+            clip.next_lookups(),
+            vec![LyricsSource::LyricsPlus, LyricsSource::LrcRed, LyricsSource::YoutubeCaptions]
+        );
+
+        // With `from_streams = false`, stream sources are not queued.
+        let mut disabled = TrackLyrics {
+            from_streams: false,
+            has_spotify: true,
+            has_youtube: true,
+            ..TrackLyrics::default()
+        };
+        disabled.search_again();
+        assert!(!disabled.pending.contains(&LyricsSource::Spotify));
+        assert!(!disabled.pending.contains(&LyricsSource::YoutubeMusic));
+        assert!(!disabled.pending.contains(&LyricsSource::YoutubeCaptions));
+    }
+
+    #[tokio::test]
+    async fn fetches_and_caches_spotify_ytm_and_youtube_captions_with_language() {
+        use std::sync::Arc;
+        use nikgob_core::model::{ArtistCredit, Track};
+        use nikgob_core::streaming::{CaptionTrackInfo, FakeService, Service, StreamLyrics, StreamService};
+        use nikgob_metadata::MetadataConfig;
+
+        let meta = Metadata::new(&MetadataConfig::new("tests@example.invalid")).unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let t = lib.upsert_track(&Track::new("One More Time", ArtistCredit::single("Daft Punk", None))).unwrap();
+        let row = lib.get_track_row(t.id).unwrap().unwrap();
+
+        let yt = Arc::new(FakeService::new(Service::Youtube));
+        yt.set_lyrics(
+            "yt123",
+            StreamLyrics {
+                lines: Vec::new(),
+                plain: Some("Official YTM plain lyrics".into()),
+                weak: false,
+                language: None,
+            },
+        );
+        yt.set_captions(
+            "yt123",
+            vec![
+                (
+                    CaptionTrackInfo { lang: "en".into(), name: "English".into(), auto_generated: false },
+                    StreamLyrics { lines: vec![line(2000, "English caption")], plain: None, weak: false, language: Some("en".into()) },
+                ),
+                (
+                    CaptionTrackInfo { lang: "ru".into(), name: "Russian".into(), auto_generated: false },
+                    StreamLyrics { lines: vec![line(2000, "Русские субтитры")], plain: None, weak: false, language: Some("ru".into()) },
+                ),
+            ],
+        );
+
+        let sp = Arc::new(FakeService::new(Service::Spotify));
+        sp.set_lyrics(
+            "sp123",
+            StreamLyrics {
+                lines: vec![line(1500, "Spotify synced line")],
+                plain: None,
+                weak: false,
+                language: Some("en".into()),
+            },
+        );
+
+        let targets = fetch::StreamTargets {
+            youtube: Some((yt.clone() as Arc<dyn StreamService>, "yt123".into())),
+            spotify: Some((sp.clone() as Arc<dyn StreamService>, "sp123".into())),
+            caption_lang: Some("ru".into()),
+            caption_guard: None,
+        };
+
+        let sp_got = fetch::fetch_online_with_streams(meta.clone(), lib.clone(), row.clone(), LyricsSource::Spotify, targets.clone())
+            .await
+            .unwrap()
+            .expect("spotify");
+        assert_eq!(sp_got.lines[0].text, "Spotify synced line");
+
+        let ytm_got = fetch::fetch_online_with_streams(meta.clone(), lib.clone(), row.clone(), LyricsSource::YoutubeMusic, targets.clone())
+            .await
+            .unwrap()
+            .expect("ytm");
+        assert_eq!(ytm_got.plain.as_deref(), Some("Official YTM plain lyrics"));
+
+        let cap_got = fetch::fetch_online_with_streams(meta, lib.clone(), row, LyricsSource::YoutubeCaptions, targets)
+            .await
+            .unwrap()
+            .expect("captions");
+        assert_eq!(cap_got.lines[0].text, "Русские субтитры");
+        assert_eq!(cap_got.language.as_deref(), Some("ru"));
+
+        // Rebuilding from SQLite restores all three offline, including caption language.
+        let reloaded = cached_lyrics(&lib, t.id, None, None, false, None);
+        assert_eq!(reloaded.texts[&LyricsSource::Spotify].lines[0].text, "Spotify synced line");
+        assert_eq!(reloaded.texts[&LyricsSource::YoutubeMusic].plain.as_deref(), Some("Official YTM plain lyrics"));
+        assert_eq!(reloaded.texts[&LyricsSource::YoutubeCaptions].lines[0].text, "Русские субтитры");
+        assert_eq!(reloaded.caption_lang.as_deref(), Some("ru"));
+    }
+
+    #[tokio::test]
+    async fn stale_caption_generation_skips_sqlite_overwrite_and_disabled_streams_hide_caption_langs() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use nikgob_core::model::{ArtistCredit, Track};
+        use nikgob_core::streaming::{CaptionTrackInfo, FakeService, Service, StreamLyrics, StreamService};
+        use nikgob_metadata::MetadataConfig;
+
+        let meta = Metadata::new(&MetadataConfig::new("tests@example.invalid")).unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let t = lib.upsert_track(&Track::new("Around the World", ArtistCredit::single("Daft Punk", None))).unwrap();
+        let row = lib.get_track_row(t.id).unwrap().unwrap();
+
+        let yt = Arc::new(FakeService::new(Service::Youtube));
+        yt.set_captions(
+            "yt999",
+            vec![
+                (
+                    CaptionTrackInfo { lang: "en".into(), name: "English".into(), auto_generated: false },
+                    StreamLyrics { lines: vec![line(2000, "English caption")], plain: None, weak: false, language: Some("en".into()) },
+                ),
+                (
+                    CaptionTrackInfo { lang: "ru".into(), name: "Russian".into(), auto_generated: false },
+                    StreamLyrics { lines: vec![line(2000, "Русские субтитры")], plain: None, weak: false, language: Some("ru".into()) },
+                ),
+            ],
+        );
+
+        let caption_gen = Arc::new(AtomicU64::new(2));
+        // Current gen=2 writes Russian into SQLite.
+        let cur_targets = fetch::StreamTargets {
+            youtube: Some((yt.clone() as Arc<dyn StreamService>, "yt999".into())),
+            spotify: None,
+            caption_lang: Some("ru".into()),
+            caption_guard: Some((caption_gen.clone(), 2)),
+        };
+        let ru = fetch::fetch_online_with_streams(meta.clone(), lib.clone(), row.clone(), LyricsSource::YoutubeCaptions, cur_targets)
+            .await
+            .unwrap()
+            .expect("ru captions");
+        assert_eq!(ru.language.as_deref(), Some("ru"));
+        assert_eq!(ru.fetch_gen, 2);
+
+        // Superseded gen=1 (English) finishing later must return Ok(None) and NOT overwrite SQLite.
+        let stale_targets = fetch::StreamTargets {
+            youtube: Some((yt as Arc<dyn StreamService>, "yt999".into())),
+            spotify: None,
+            caption_lang: Some("en".into()),
+            caption_guard: Some((caption_gen.clone(), 1)),
+        };
+        let stale = fetch::fetch_online_with_streams(meta, lib.clone(), row, LyricsSource::YoutubeCaptions, stale_targets)
+            .await
+            .unwrap();
+        assert!(stale.is_none());
+        let reloaded = cached_lyrics(&lib, t.id, None, None, false, None);
+        assert_eq!(reloaded.texts[&LyricsSource::YoutubeCaptions].lines[0].text, "Русские субтитры");
+        assert_eq!(reloaded.caption_lang.as_deref(), Some("ru"));
+
+        // Disabling `from_streams` hides caption language pickers from LyricsView.
+        let mut tl = TrackLyrics {
+            from_streams: false,
+            caption_langs: vec![
+                v::CaptionTrackInfo { lang: "en".into(), name: "English".into(), auto_generated: false },
+                v::CaptionTrackInfo { lang: "ru".into(), name: "Russian".into(), auto_generated: false },
+            ],
+            caption_lang: Some("ru".into()),
+            ..TrackLyrics::default()
+        };
+        let off_view = tl.view(t.id);
+        assert!(off_view.caption_langs.is_empty());
+        assert!(off_view.caption_lang.is_none());
+        tl.from_streams = true;
+        let on_view = tl.view(t.id);
+        assert_eq!(on_view.caption_langs.len(), 2);
+        assert_eq!(on_view.caption_lang.as_deref(), Some("ru"));
+        let _ = caption_gen.load(Ordering::Acquire);
+    }
+
+    #[tokio::test]
+    async fn foreground_guard_blocks_background_until_released() {
+        let guard = ForegroundGuard::enter();
+        let waited = tokio::time::timeout(Duration::from_millis(30), wait_foreground_idle()).await;
+        assert!(waited.is_err(), "background must yield while foreground lookup is active");
+        drop(guard);
+        let resumed = tokio::time::timeout(Duration::from_millis(200), wait_foreground_idle()).await;
+        assert!(resumed.is_ok(), "background resumes once foreground lookup completes");
     }

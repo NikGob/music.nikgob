@@ -5735,7 +5735,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nikgob"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "directories",
@@ -5789,7 +5789,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-align"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hound",
  "log",
@@ -5810,7 +5810,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-android"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "android-activity",
  "eframe",
@@ -5826,7 +5826,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-api"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "blake3",
@@ -5855,7 +5855,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-audio"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -5875,7 +5875,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-cloud-backup"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5897,7 +5897,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "blake3",
  "directories",
@@ -5914,7 +5914,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-deezer"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5927,7 +5927,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-import"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -5961,7 +5961,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-indexer-prowlarr"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5975,7 +5975,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-library"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "nikgob-core",
@@ -5988,7 +5988,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mcp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "env_logger",
  "log",
@@ -6001,7 +6001,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-md3e"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "egui",
  "egui_extras",
@@ -6018,11 +6018,12 @@ dependencies = [
  "qrcode",
  "rfd",
  "tempfile",
+ "unicode-bidi",
 ]
 
 [[package]]
 name = "nikgob-mesh"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "blake3",
@@ -6054,7 +6055,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-metadata"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "nikgob-core",
@@ -6071,7 +6072,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-mobile"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "directories",
  "eframe",
@@ -6106,11 +6107,11 @@ dependencies = [
 
 [[package]]
 name = "nikgob-motion"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "nikgob-playback"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
  "log",
@@ -6124,7 +6125,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-recs"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "bliss-audio",
  "nikgob-core",
@@ -6139,7 +6140,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-runtime"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "crossbeam-channel",
  "fastrand",
@@ -6178,7 +6179,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sc-widget"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "log",
  "nikgob-audio",
@@ -6187,14 +6188,14 @@ dependencies = [
 
 [[package]]
 name = "nikgob-shapes"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "nikgob-soloist"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "cpal",
  "flate2",
@@ -6219,7 +6220,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soulseek"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "env_logger",
@@ -6246,7 +6247,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-soundcloud"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "fastrand",
  "keyring-core",
@@ -6264,7 +6265,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-sources"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -6286,7 +6287,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-spotify"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.22.1",
  "keyring-core",
@@ -6316,7 +6317,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-torrent"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "librqbit",
  "librqbit-utp",
@@ -6331,7 +6332,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-view"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "nikgob-core",
  "serde",
@@ -6340,7 +6341,7 @@ dependencies = [
 
 [[package]]
 name = "nikgob-youtube"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "env_logger",
  "fastrand",
@@ -6360,7 +6361,7 @@ dependencies = [
 
 [[package]]
 name = "nikgobd"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "directories",
  "env_logger",

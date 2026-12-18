@@ -10,7 +10,7 @@
 use egui::{Align, Layout, Ui, vec2};
 use nikgob_view::{Command, Route, ViewState};
 
-use crate::components::{Button, ConnectedGroup, ListItem, Size, Style, segmented_list};
+use crate::components::{Button, ConnectedGroup, FilterChip, ListItem, Size, Style, segmented_list};
 use crate::{Icon, Theme, TypeRole};
 
 /// Wide enough for «По словам | По строкам | Без подсветки» in one row.
@@ -114,6 +114,32 @@ fn sources_side(ui: &mut Ui, w: f32, state: &ViewState, out: &mut Vec<Command>) 
                 }
             }
             _ => {}
+        }
+        if l.caption_langs.len() > 1 {
+            ui.add_space(12.0);
+            ui.label(
+                TypeRole::LabelMedium
+                    .style()
+                    .rich(nikgob_core::i18n::lyrics().caption_language, s.on_surface_variant),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                for info in &l.caption_langs {
+                    let on = l.source == Some(nikgob_view::LyricsSource::YoutubeCaptions)
+                        && l.caption_lang.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&info.lang));
+                    if ui
+                        .add(
+                            FilterChip::new(super::caption_lang_label(info), on)
+                                .id_salt(("lyrics-page-cap", &info.lang)),
+                        )
+                        .clicked()
+                        && !on
+                    {
+                        out.push(Command::PickCaptionLanguage(track, info.lang.clone()));
+                    }
+                }
+            });
         }
         ui.add_space(GAP);
     }

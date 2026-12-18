@@ -36,6 +36,9 @@ pub enum Command {
     PlayFromYoutube,
     /// Show this track's lyrics from another source; `None` = automatic.
     PickLyricsSource(TrackId, Option<LyricsSource>),
+    /// Fetch and switch to a specific YouTube caption language (`lang` BCP-47 code)
+    /// for `track`, caching it under [`LyricsSource::YoutubeCaptions`] and picking it.
+    PickCaptionLanguage(TrackId, String),
     /// Look this track's lyrics up online again, whatever was found or not
     /// found before (a text found earlier stays until a new one comes).
     SearchLyricsAgain(TrackId),
@@ -437,6 +440,8 @@ pub enum Command {
     DownloadStreamAlbum(RemoteId),
     /// Library tracks without a file → «Хочу скачать» (no like).
     DownloadTracks(Vec<TrackId>),
+    /// Missing tracks of a library playlist (including «Любимые») → «Хочу скачать».
+    DownloadPlaylist(PlaylistId),
     /// «Скачать недостающие» of a library album: of an album only some
     /// songs of which are the user's, their songs without a file (a track
     /// item each); of any other, its missing files (one album item of «Хочу
@@ -777,6 +782,8 @@ pub enum Command {
     InstallReadyUpdate,
     /// Hides the update prompt for this session or permanently skips that version.
     DismissUpdate { skip_version: bool },
+    /// Reported by the platform shell when applying a ready update failed.
+    UpdateInstallFailed(String),
 
     // Cloud backup of lossless FLAC masters (Google Drive / rclone)
     CloudBackupSetEnabled(bool),

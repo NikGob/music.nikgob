@@ -243,30 +243,27 @@ impl Settings {
         page
     }
 
-    /// Root mobile Settings: quick top controls + Streaming & Devices right up
-    /// front, followed by Playback/Look, Library/Storage, and About/Advanced
-    /// (with zero desktop-only settings leaking onto mobile).
+    /// Root mobile Settings: clean Appearance top group, dedicated Network & Mode
+    /// group, Streaming & Devices (no duplicate Services rows), Player, Storage,
+    /// and System/Updates (zero desktop-only settings or duplicate controls).
     fn root(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>) {
         let loc = state.prefs.resolved_locale();
         let m = mobile_in(loc);
         self.look(ui, state, out);
+        self.network_mode(ui, state, out);
 
-        // Spotify & Streaming right up front so users see Spotify on screen 1.
+        // Streaming & Devices right up front without duplicate rows for the same page.
         let streaming_group = match loc {
-            Locale::Ru => "Spotify и стриминг",
-            Locale::En => "Spotify & streaming",
+            Locale::Ru => "Стриминг и устройства",
+            Locale::En => "Streaming & devices",
         };
         group_title(ui, streaming_group);
-        let sp_sub = self.spotify_subtitle(state);
-        if category_row(ui, "set-cat-spotify", (0, 3), Icon::MusicNote, "Spotify", &sp_sub) {
-            self.sub = Some(SubPage::Services);
-        }
         let svc_sub = self.services_subtitle(state);
-        if category_row(ui, "set-cat-services", (1, 3), Icon::CloudDownload, m.cat_services, &svc_sub) {
+        if category_row(ui, "set-cat-services", (0, 2), Icon::CloudDownload, m.cat_services, &svc_sub) {
             self.sub = Some(SubPage::Services);
         }
         let mesh_sub = self.mesh_subtitle(state);
-        if category_row(ui, "set-cat-mesh", (2, 3), Icon::Sync, m.cat_mesh, &mesh_sub) {
+        if category_row(ui, "set-cat-mesh", (1, 2), Icon::Sync, m.cat_mesh, &mesh_sub) {
             self.sub = Some(SubPage::Mesh);
         }
 
@@ -298,64 +295,27 @@ impl Settings {
         nikgob_md3e::screens::brand::made_by(ui, body.x_range());
     }
 
-    fn spotify_subtitle(&self, state: &ViewState) -> String {
-        let loc = state.prefs.resolved_locale();
-        let Some(acc) = state.account(Service::Spotify) else {
-            return match loc {
-                Locale::Ru => "Войти · нужен Premium".to_owned(),
-                Locale::En => "Sign in · Premium required".to_owned(),
-            };
-        };
-        if !acc.registered {
-            return settings_tabs_in(loc).not_in_this_build.to_owned();
-        }
-        if acc.busy || matches!(acc.account, Account::LoggingIn(_)) {
-            return match loc {
-                Locale::Ru => "Ожидаем подтверждения…".to_owned(),
-                Locale::En => "Waiting for confirmation…".to_owned(),
-            };
-        }
-        match &acc.account {
-            Account::LoggedIn { name, audio, .. } => {
-                if !audio {
-                    match loc {
-                        Locale::Ru => format!("{name} · включить звук"),
-                        Locale::En => format!("{name} · enable audio"),
-                    }
-                } else {
-                    match loc {
-                        Locale::Ru => format!("Подключено · {name}"),
-                        Locale::En => format!("Connected · {name}"),
-                    }
-                }
-            }
-            Account::Failed(_) => match loc {
-                Locale::Ru => "Не удалось войти · повторить".to_owned(),
-                Locale::En => "Sign-in failed · retry".to_owned(),
-            },
-            _ => match loc {
-                Locale::Ru => "Войти · нужен Premium".to_owned(),
-                Locale::En => "Sign in · Premium required".to_owned(),
-            },
-        }
-    }
-
     fn services_subtitle(&self, state: &ViewState) -> String {
+        let loc = state.prefs.resolved_locale();
         let mut connected = Vec::new();
-        for service in [Service::Youtube, Service::Soundcloud] {
+        for service in [Service::Spotify, Service::Youtube, Service::Soundcloud] {
             if let Some(acc) = state.account(service)
-                && let Account::LoggedIn { name, .. } = &acc.account
+                && let Account::LoggedIn { name, audio, .. } = &acc.account
             {
-                connected.push(format!("{} · {name}", service.display_name()));
+                if service == Service::Spotify && !audio {
+                    connected.push(match loc {
+                        Locale::Ru => format!("Spotify · {name} (включить звук)"),
+                        Locale::En => format!("Spotify · {name} (enable audio)"),
+                    });
+                } else {
+                    connected.push(format!("{} · {name}", service.display_name()));
+                }
             }
         }
         if !connected.is_empty() {
             return connected.join(" · ");
         }
-        match state.prefs.resolved_locale() {
-            Locale::Ru => "YouTube Music, SoundCloud, Deezer".to_owned(),
-            Locale::En => "YouTube Music, SoundCloud, Deezer".to_owned(),
-        }
+        "Spotify, YouTube Music, SoundCloud, Deezer".to_owned()
     }
 
     fn system_subtitle(&self, state: &ViewState) -> String {
@@ -364,6 +324,13 @@ impl Settings {
         let ver = format!("v{}", state.update.current_version);
         match &state.update.status {
             UpdateStatus::Available(offer) => format!("{ver} → v{}", offer.version),
+            UpdateStatus::Downloading { version, received, total } => {
+                let pct = total
+                    .filter(|t| *t > 0)
+                    .map(|t| format!(" {}%", (received.saturating_mul(100) / t).min(100)))
+                    .unwrap_or_default();
+                format!("v{version} · {}{pct}", u.downloading)
+            }
             UpdateStatus::ReadyToInstall { version, .. } => format!("{ver} · {} v{version}", u.install_apk_btn),
             _ => match loc {
                 Locale::Ru => format!("{ver} · Обновления, первый запуск, расширенные"),
@@ -387,13 +354,12 @@ impl Settings {
         let p = &state.prefs;
         let loc = p.resolved_locale();
         let m = mobile_in(loc);
-        let labels = settings_row_labels_in(loc);
         group_title(ui, m.group_look);
         let lang_label = settings_in(loc).language_label;
-        if let Some(lang) = language_picker(ui, (0, 4), Icon::Tune, lang_label, p.language, loc) {
+        if let Some(lang) = language_picker(ui, (0, 2), Icon::Tune, lang_label, p.language, loc) {
             out.push(Command::SetPref(PrefPatch::Language(lang)));
         }
-        let (r, _) = group_row(ui, Id::new("set-theme-row"), 1, 4, Sense::hover());
+        let (r, _) = group_row(ui, Id::new("set-theme-row"), 1, 2, Sense::hover());
         // 48 dp tall touch targets inside the 56 dp row.
         let inner = r.shrink2(vec2(6.0, 4.0));
         let modes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
@@ -401,14 +367,26 @@ impl Settings {
         if let Some(i) = segmented_bar(ui, "set-theme", inner, &[m.theme_system, m.theme_dark, m.theme_light], at) {
             push_prefs(p, out, |n| n.theme = modes[i]);
         }
-        if let Some(on) = switch_sub(ui, "set-root-offline", (2, 4), Icon::DownloadDone, m.offline_mode, m.offline_mode_sub, p.offline_mode) {
+    }
+
+    fn network_mode(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
+        let p = &state.prefs;
+        let loc = p.resolved_locale();
+        let m = mobile_in(loc);
+        let labels = settings_row_labels_in(loc);
+        let net_group = match loc {
+            Locale::Ru => "Сеть и режим",
+            Locale::En => "Network & mode",
+        };
+        group_title(ui, net_group);
+        if let Some(on) = switch_sub(ui, "set-root-offline", (0, 2), Icon::DownloadDone, m.offline_mode, m.offline_mode_sub, p.offline_mode) {
             out.push(Command::SetPref(PrefPatch::OfflineMode(on)));
         }
         let low_bw_sub = match loc {
             Locale::Ru => "Без фоновых загрузок и синка",
             Locale::En => "Pauses background downloads and sync",
         };
-        if let Some(on) = switch_sub(ui, "set-root-low-bw", (3, 4), Icon::Sync, labels.low_bandwidth, low_bw_sub, p.low_bandwidth) {
+        if let Some(on) = switch_sub(ui, "set-root-low-bw", (1, 2), Icon::Sync, labels.low_bandwidth, low_bw_sub, p.low_bandwidth) {
             out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
         }
     }
@@ -542,6 +520,20 @@ impl Settings {
         }
         if let Some(on) = switch(ui, "set-lyrics-cascade", (5, 6), Icon::ViewList, m.lyrics_cascade, p.lyrics_cascade) {
             push_prefs(p, out, |n| n.lyrics_cascade = on);
+        }
+        let loc = p.resolved_locale();
+        let row_labels = settings_row_labels_in(loc);
+        let tab_labels = settings_tabs_in(loc);
+        group_title(ui, tab_labels.g_lyrics_search);
+        if let Some(on) = switch(
+            ui,
+            "set-lyrics-from-streams",
+            (0, 1),
+            Icon::Lyrics,
+            row_labels.lyrics_from_streams,
+            p.lyrics_from_streams,
+        ) {
+            out.push(Command::SetPref(PrefPatch::LyricsFromStreams(on)));
         }
     }
 
@@ -950,24 +942,25 @@ impl Settings {
     }
 
     /// Sub-screen: About, Updates & Mobile-only Advanced Controls (zero desktop
-    /// settings such as Discord Rich Presence, tray, or desktop folders).
+    /// settings and zero duplicates of Root's Language / Data Saver toggles).
     fn sub_system(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>, _page: &mut PageOut) {
         let p = &state.prefs;
         let loc = p.resolved_locale();
         let m = mobile_in(loc);
-        let labels = settings_row_labels_in(loc);
         let u = update_in(loc);
 
         group_title(ui, m.cat_system);
-        let lang_label = settings_in(loc).language_label;
-        if let Some(lang) = language_picker_with_id(ui, "set-sys-lang", (0, 3), Icon::Tune, lang_label, p.language, loc) {
-            out.push(Command::SetPref(PrefPatch::Language(lang)));
-        }
         let up = &state.update;
         let ver = format!("v{}", up.current_version);
         let (up_label, up_val, up_cmd) = match &up.status {
             UpdateStatus::Checking => (u.checking, ver, None),
-            UpdateStatus::Downloading { version, .. } => (u.downloading, format!("v{version}"), None),
+            UpdateStatus::Downloading { version, received, total } => {
+                let pct = total
+                    .filter(|t| *t > 0)
+                    .map(|t| format!(" {}%", (received.saturating_mul(100) / t).min(100)))
+                    .unwrap_or_default();
+                (u.downloading, format!("v{version}{pct}"), None)
+            }
             UpdateStatus::Available(offer) => (
                 if offer.can_auto_install { u.download_btn } else { u.open_release_btn },
                 format!("{ver} → v{}", offer.version),
@@ -982,7 +975,7 @@ impl Settings {
             UpdateStatus::Error(_) => (u.retry_btn, u.failed_prefix.to_owned(), Some(Command::CheckForUpdates { manual: true })),
             UpdateStatus::Idle => (u.check_now_btn, ver, Some(Command::CheckForUpdates { manual: true })),
         };
-        if link(ui, "set-sys-update", (1, 3), Icon::Download, up_label, Some(&up_val))
+        if link(ui, "set-sys-update", (0, 2), Icon::Download, up_label, Some(&up_val))
             && let Some(cmd) = up_cmd
         {
             out.push(cmd);
@@ -991,7 +984,7 @@ impl Settings {
             Locale::Ru => "Мастер первого запуска",
             Locale::En => "Run setup wizard again",
         };
-        if link(ui, "set-sys-onboarding", (2, 3), Icon::AutoAwesome, onb_label, None) {
+        if link(ui, "set-sys-onboarding", (1, 2), Icon::AutoAwesome, onb_label, None) {
             out.push(Command::SetPref(PrefPatch::FirstRun(true)));
         }
 
@@ -1008,7 +1001,7 @@ impl Settings {
             (Locale::En, true) => "Hide advanced options",
         };
         let adv_rows = if self.advanced_open {
-            if p.low_bandwidth { 3 } else { 7 }
+            if p.low_bandwidth { 2 } else { 6 }
         } else {
             1
         };
@@ -1018,9 +1011,6 @@ impl Settings {
         if self.advanced_open {
             if let Some(on) = switch(ui, "set-sys-reduced-motion", (1, adv_rows), Icon::Tune, m.reduced_motion, p.reduced_motion) {
                 push_prefs(p, out, |n| n.reduced_motion = on);
-            }
-            if let Some(on) = switch(ui, "set-sys-low-bw", (2, adv_rows), Icon::Sync, labels.low_bandwidth, p.low_bandwidth) {
-                out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
             }
             if !p.low_bandwidth {
                 let (bg_recs, bg_enrich, bg_up, bg_prev) = match loc {
@@ -1037,16 +1027,16 @@ impl Settings {
                         "Background track previews",
                     ),
                 };
-                if let Some(on) = switch(ui, "set-sys-bg-recs", (3, adv_rows), Icon::Radio, bg_recs, p.net_bg_recs) {
+                if let Some(on) = switch(ui, "set-sys-bg-recs", (2, adv_rows), Icon::Radio, bg_recs, p.net_bg_recs) {
                     out.push(Command::SetPref(PrefPatch::NetBgRecs(on)));
                 }
-                if let Some(on) = switch(ui, "set-sys-bg-enrich", (4, adv_rows), Icon::AutoAwesome, bg_enrich, p.net_bg_enrichment) {
+                if let Some(on) = switch(ui, "set-sys-bg-enrich", (3, adv_rows), Icon::AutoAwesome, bg_enrich, p.net_bg_enrichment) {
                     out.push(Command::SetPref(PrefPatch::NetBgEnrichment(on)));
                 }
-                if let Some(on) = switch(ui, "set-sys-bg-upgrades", (5, adv_rows), Icon::Download, bg_up, p.net_bg_upgrades) {
+                if let Some(on) = switch(ui, "set-sys-bg-upgrades", (4, adv_rows), Icon::Download, bg_up, p.net_bg_upgrades) {
                     out.push(Command::SetPref(PrefPatch::NetBgUpgrades(on)));
                 }
-                if let Some(on) = switch(ui, "set-sys-bg-previews", (6, adv_rows), Icon::PlayArrow, bg_prev, p.net_bg_previews) {
+                if let Some(on) = switch(ui, "set-sys-bg-previews", (5, adv_rows), Icon::PlayArrow, bg_prev, p.net_bg_previews) {
                     out.push(Command::SetPref(PrefPatch::NetBgPreviews(on)));
                 }
             }
@@ -1091,15 +1081,12 @@ impl Settings {
         let m = &state.mesh;
         let loc = state.prefs.resolved_locale();
         let st = &state.downloads.storage;
-        let has_flac_action = st.cleaning_lossless
-            || (state.prefs.phone_opus_only && (st.masters > 0 || st.lossless_bytes > 0));
-        let opus_extra_rows = 1 + usize::from(has_flac_action);
         group_title(ui, mobile().group_mesh);
         let show_profile = m.enabled && m.paired && !m.this.id.is_empty();
         let n = if !m.enabled {
             1
         } else if m.paired {
-            2 + if show_profile { 1 + opus_extra_rows } else { 0 } + m.nodes.len()
+            2 + usize::from(show_profile) + m.nodes.len()
         } else {
             2
         };
@@ -1151,7 +1138,6 @@ impl Settings {
                     }
                 }
                 row_i += 1;
-                row_i += self.opus_storage_rows(ui, state, out, row_i, n, Some((&m.this.id, m.this.profile)));
             }
             if m.paired {
                 for (k, node) in m.nodes.iter().enumerate() {
@@ -1858,10 +1844,6 @@ fn language_picker(ui: &mut Ui, pos: (usize, usize), icon: Icon, label: &str, cu
     language_picker_ids(ui, "set-lang-row", "set-lang-menu", pos, icon, label, current, loc)
 }
 
-fn language_picker_with_id(ui: &mut Ui, salt: &str, pos: (usize, usize), icon: Icon, label: &str, current: LangPref, loc: Locale) -> Option<LangPref> {
-    language_picker_ids(ui, (salt, "row"), (salt, "menu"), pos, icon, label, current, loc)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn language_picker_ids(
     ui: &mut Ui,
@@ -2324,6 +2306,61 @@ mod tests {
         );
         done.textures_delta.clear();
         assert!(ctx.read_response(Id::new("set-all")).is_none(), "full desktop settings link must be removed on mobile");
+        assert!(ctx.read_response(Id::new("set-sys-lang")).is_none(), "duplicate language picker must be removed from System");
+        assert!(ctx.read_response(Id::new("set-sys-low-bw")).is_none(), "duplicate data saver must be removed from System");
         assert!(ctx.read_response(Id::new("set-sys-onboarding")).is_some(), "onboarding restart link should be present");
+    }
+
+    #[test]
+    fn mobile_root_merges_services_and_system_shows_live_update_pct() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut settings = Settings::default();
+        let mut state = ViewState::default();
+        state.update.current_version = "0.2.1".into();
+        state.update.status = UpdateStatus::Downloading {
+            version: "0.2.2".into(),
+            received: 42,
+            total: Some(100),
+        };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 1200.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut out = Vec::new();
+        let mut done = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    settings.show(ui, frame, &state, &mut out);
+                });
+            },
+        );
+        done.textures_delta.clear();
+        assert!(ctx.read_response(Id::new("set-cat-spotify")).is_none(), "duplicate Spotify root row removed");
+        assert!(ctx.read_response(Id::new("set-cat-services")).is_some(), "single Services root row present");
+
+        settings.open_sub(SubPage::System);
+        let mut done = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.2), ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    settings.show(ui, frame, &state, &mut out);
+                });
+            },
+        );
+        done.textures_delta.clear();
+        let texts: Vec<String> = done
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(txt) => Some(txt.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t.contains("42%")), "System updates row should show live % progress: {texts:?}");
     }
 }

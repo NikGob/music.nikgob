@@ -940,6 +940,20 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
         }
         let more_resp = circle(ui, more, Id::new(("pl-util", id, "more")), Icon::MoreVert, false, s.surface_container_high, s.on_surface, UTIL_ICON, true);
 
+        // If Library's «Only downloaded» filter is active while online and this
+        // playlist contains streaming tracks, surface a clear 1-tap toggle so
+        // users know why Play/Shuffle filters to downloaded tracks.
+        if state.prefs.library_only_downloaded && !state.network_offline && has_missing {
+            ui.add_space(10.0);
+            let chip_h = 40.0;
+            let (chip_row, _) = ui.allocate_exact_size(vec2(width, chip_h), Sense::hover());
+            let chip_rect = Rect::from_min_size(pos2(chip_row.left() + 16.0, chip_row.top()), vec2((width - 32.0).max(120.0), chip_h));
+            let label = format!("{} · {}", nikgob_core::i18n::home_recs().only_downloaded, mobile().downloaded);
+            if pill_button(ui, chip_rect, Id::new(("pl-dl-only-chip", id)), Icon::DownloadDone, &label, s.secondary_container, s.on_secondary_container, true) {
+                out.push(Command::SetPref(nikgob_view::PrefPatch::LibraryOnlyDownloaded(false)));
+            }
+        }
+
         // When the playlist has tracks without local files, inspect wishlist state
         // so the user clearly sees whether missing tracks can be queued, need
         // confirmation, or are already waiting in «Хочу скачать».

@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+	hasVerifiedCatalogAnchor,
+	isAllowedMusicCdnHost,
 	isPrivateOrUnsafeHost,
 	isPrivateOrUnsafeIp,
+	isVerifiedCatalogUrl,
 	sanitizeCoverUrl,
+	sanitizeMusicCdnCoverUrl,
 	sanitizeProviderUrl,
 	validateCardId,
+	validatePlaylistPayload,
 	validateSharePayload
 } from '../dist/validate.js';
 
@@ -156,10 +161,14 @@ describe('validateSharePayload', () => {
 		}
 	});
 
-	it('rejects unknown kinds', () => {
+	it('rejects unknown kinds and rejects playlists on Tier 1 validateSharePayload', () => {
 		const result = validateSharePayload({ kind: 'video', title: 'Song' });
 		assert.equal(result.ok, false);
-		assert.equal(result.error, 'Invalid kind (expected track, album, or playlist)');
+		assert.equal(result.error, 'Invalid kind (expected track or album)');
+
+		const pl = validateSharePayload({ kind: 'playlist', title: 'Mix', tracks: [{ title: 'A' }] });
+		assert.equal(pl.ok, false);
+		assert.match(pl.error, /playlist-share/i);
 	});
 
 	it('defaults to a track and normalizes the kind casing', () => {
@@ -283,12 +292,119 @@ describe('validateSharePayload', () => {
 		});
 	});
 
-	it('caps the tracklist at two hundred entries', () => {
+	it('caps the album tracklist at two hundred entries', () => {
 		const tracks = Array.from({ length: 250 }, (_, i) => ({ title: `Track ${i + 1}` }));
-		const result = validateSharePayload({ kind: 'playlist', title: 'Mix', tracks });
+		const result = validateSharePayload({ kind: 'album', title: 'Double LP', tracks });
 		assert.equal(result.ok, true);
 		assert.equal(result.data.tracks.length, 200);
 		assert.equal(result.data.tracks[199].index, 200);
+	});
+});
+
+describe('music CDN cover allowlist', () => {
+	it('allows official music platform image CDNs', () => {
+		for (const host of [
+			'i.scdn.co',
+			'mosaic.scdn.co',
+			'image-cdn-ak.spotifycdn.com',
+			'e-cdns-images.dzcdn.net',
+			'is1-ssl.mzstatic.com',
+			'lh3.googleusercontent.com',
+			'i.ytimg.com',
+			'i1.sndcdn.com',
+			'avatars.yandex.net',
+			'coverartarchive.org',
+			'lastfm.freetls.fastly.net',
+			'resources.tidal.com',
+			'static.qobuz.com'
+		]) {
+			assert.equal(isAllowedMusicCdnHost(host), true, host);
+		}
+		assert.equal(
+			sanitizeMusicCdnCoverUrl('http://i.scdn.co/image/ab67616d0000b273'),
+			'https://i.scdn.co/image/ab67616d0000b273'
+		);
+	});
+
+	it('rejects arbitrary, spoofed, and private hosts', () => {
+		for (const host of [
+			'evil.example.com',
+			'i.scdn.co.evil.com',
+			'127.0.0.1',
+			'localhost',
+			'evil.fastly.net',
+			'phish.tidal.com'
+		]) {
+			assert.equal(isAllowedMusicCdnHost(host), false, host);
+		}
+		assert.equal(sanitizeMusicCdnCoverUrl('https://evil.example.com/a.jpg'), null);
+		assert.equal(sanitizeMusicCdnCoverUrl('https://user:pass@i.scdn.co/a.jpg'), null);
+	});
+});
+
+describe('catalog verification anchors', () => {
+	it('accepts concrete catalog URLs across major music platforms', () => {
+		assert.equal(isVerifiedCatalogUrl('spotify', 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT'), true);
+		assert.equal(isVerifiedCatalogUrl('spotify', 'https://open.spotify.com/album/2noRn2Aes5aoNVsU6iWThc'), true);
+		assert.equal(isVerifiedCatalogUrl('deezer', 'https://www.deezer.com/album/302127'), true);
+		assert.equal(isVerifiedCatalogUrl('apple_music', 'https://music.apple.com/us/album/discovery/697194953'), true);
+		assert.equal(isVerifiedCatalogUrl('youtube_music', 'https://music.youtube.com/watch?v=dQw4w9WgXcQ'), true);
+		assert.equal(isVerifiedCatalogUrl('soundcloud', 'https://soundcloud.com/daftpunk/one-more-time'), true);
+		assert.equal(isVerifiedCatalogUrl('yandex_music', 'https://music.yandex.ru/album/10030/track/109033'), true);
+	});
+
+	it('rejects bare homepages, vk search links, and invalid anchors', () => {
+		assert.equal(isVerifiedCatalogUrl('spotify', 'https://open.spotify.com/'), false);
+		assert.equal(isVerifiedCatalogUrl('spotify', 'https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M'), false);
+		assert.equal(isVerifiedCatalogUrl('youtube_music', 'https://music.youtube.com/'), false);
+		assert.equal(isVerifiedCatalogUrl('vk_music', 'https://vk.com/audio?q=test'), false);
+		assert.equal(hasVerifiedCatalogAnchor({ vk_music: 'https://vk.com/audio?q=test' }, null, 'track'), false);
+		assert.equal(hasVerifiedCatalogAnchor({}, 'USRC17607839', 'track'), true);
+		assert.equal(hasVerifiedCatalogAnchor({}, 'USRC17607839', 'album'), false);
+
+		// Enforce kind matching so tracks cannot anchor albums and YouTube user playlists cannot anchor albums.
+		assert.equal(
+			hasVerifiedCatalogAnchor({ spotify: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT' }, null, 'album'),
+			false
+		);
+		assert.equal(
+			hasVerifiedCatalogAnchor({ spotify: 'https://open.spotify.com/album/2noRn2Aes5aoNVsU6iWThc' }, null, 'track'),
+			false
+		);
+		assert.equal(
+			hasVerifiedCatalogAnchor({ youtube_music: 'https://music.youtube.com/playlist?list=PL1234567890abcdef' }, null, 'album'),
+			false
+		);
+		assert.equal(
+			hasVerifiedCatalogAnchor({ youtube_music: 'https://music.youtube.com/playlist?list=OLAK5uy_1234567890' }, null, 'album'),
+			true
+		);
+	});
+});
+
+describe('validatePlaylistPayload', () => {
+	it('validates custom playlists and enforces CDN cover allowlist', () => {
+		const ok = validatePlaylistPayload({
+			kind: 'playlist',
+			title: 'Night Mix',
+			cover_url: 'https://evil.example.com/x.jpg',
+			tracks: [{ title: 'Song 1', artist: 'Artist 1' }]
+		});
+		assert.equal(ok.ok, true);
+		assert.equal(ok.data.cover_url, null);
+		assert.equal(ok.data.tracks.length, 1);
+
+		const withCdn = validatePlaylistPayload({
+			title: 'Night Mix',
+			cover_url: 'https://i.scdn.co/image/ab67616d0000b273',
+			tracks: [{ title: 'Song 1', artist: 'Artist 1' }]
+		});
+		assert.equal(withCdn.ok, true);
+		assert.equal(withCdn.data.cover_url, 'https://i.scdn.co/image/ab67616d0000b273');
+
+		assert.equal(validatePlaylistPayload({ title: '', tracks: [{ title: 'A' }] }).ok, false);
+		assert.equal(validatePlaylistPayload({ title: 'Empty' }).ok, false);
+		assert.equal(validatePlaylistPayload({ kind: 'track', title: 'Wrong', tracks: [{ title: 'A' }] }).ok, false);
 	});
 });
 

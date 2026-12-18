@@ -1,22 +1,54 @@
 import { timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import {
 	awaitPendingEnrichment,
 	buildCardPageData,
 	cardCanonicalUrl,
 	cardShortUrl,
+	CatalogVerificationError,
 	createOrGetShareCard,
+	createOrGetSharedPlaylist,
+	defaultCardDeps,
+	PlaylistIsolationError,
 	repairCardSeedIfNeeded,
-	resolveChildTrackCard
+	resolveChildTrackCard,
+	type CardStoreDeps
 } from './cards.js';
-import { findCardById, findCardBySlug, initDb, pingDb } from './db.js';
-import { shareBurstLimiter, shareCreateLimiter, trackResolveLimiter } from './ratelimit.js';
+import { initDb, pingDb } from './db.js';
+import { defaultPowReplayGuard, getPowBits, verifyPowHeader, type PowReplayGuard } from './pow.js';
+import {
+	parseNormalizedIp,
+	playlistBurstLimiter,
+	playlistGlobalDailyLimiter,
+	playlistHourlyLimiter,
+	shareBurstLimiter,
+	shareCreateLimiter,
+	SlidingWindowLimiter,
+	trackResolveLimiter,
+	viewCountLimiter
+} from './ratelimit.js';
 import { validatePrettySlug } from './slug.js';
-import { validateCardId, validateSharePayload } from './validate.js';
+import { validateCardId, validatePlaylistPayload, validateSharePayload } from './validate.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const MAX_BODY_BYTES = 128 * 1024;
+export const MAX_BODY_BYTES = 128 * 1024;
+export const MAX_PLAYLIST_BODY_BYTES = 48 * 1024;
+
+export interface ApiRuntimeConfig {
+	deps?: CardStoreDeps;
+	pingDb?: () => Promise<void>;
+	shareBurstLimiter?: SlidingWindowLimiter;
+	shareCreateLimiter?: SlidingWindowLimiter;
+	trackResolveLimiter?: SlidingWindowLimiter;
+	playlistBurstLimiter?: SlidingWindowLimiter;
+	playlistHourlyLimiter?: SlidingWindowLimiter;
+	playlistGlobalDailyLimiter?: SlidingWindowLimiter;
+	viewCountLimiter?: SlidingWindowLimiter;
+	powReplayGuard?: PowReplayGuard | null;
+	powBits?: number;
+}
 
 function constantTimeEquals(a: string, b: string): boolean {
 	const ba = Buffer.from(a, 'utf8');
@@ -32,20 +64,65 @@ function isTrustedInternalWeb(req: IncomingMessage): boolean {
 	return supplied.length > 0 && constantTimeEquals(supplied, expected);
 }
 
-function clientIp(req: IncomingMessage): string {
-	// Only trust forwarded visitor IP from our authenticated Vercel SSR frontend;
-	// public clients strictly use Cloudflare's CF-Connecting-IP or socket peer address.
-	if (isTrustedInternalWeb(req)) {
-		const forwardedVisitor = typeof req.headers['x-client-ip'] === 'string' ? req.headers['x-client-ip'].trim() : '';
-		if (forwardedVisitor && forwardedVisitor.length <= 64 && forwardedVisitor !== 'unknown') {
-			return forwardedVisitor;
+function isLoopbackAddress(raw: string): boolean {
+	const cleaned = raw.trim().toLowerCase().replace(/^::ffff:/, '');
+	return cleaned === '::1' || cleaned === '0:0:0:0:0:0:0:1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(cleaned);
+}
+
+function isTrustedProxyPeer(rawRemoteAddress: string | undefined): boolean {
+	const trustEnv = process.env.TRUST_PROXY?.trim().toLowerCase();
+	if (trustEnv === '1' || trustEnv === 'true') return true;
+	if (!rawRemoteAddress) return false;
+	const normalizedPeer = parseNormalizedIp(rawRemoteAddress);
+	const extraList = process.env.TRUSTED_PROXY_IPS?.trim();
+	if (extraList && normalizedPeer) {
+		for (const entry of extraList.split(',')) {
+			const parsed = parseNormalizedIp(entry);
+			if (parsed && parsed === normalizedPeer) return true;
 		}
 	}
-	const cf = req.headers['cf-connecting-ip'];
-	if (typeof cf === 'string' && cf.trim()) return cf.trim();
-	const xff = req.headers['x-forwarded-for'];
-	if (typeof xff === 'string' && xff.trim()) return xff.split(',')[0].trim();
-	return req.socket.remoteAddress || 'unknown';
+	if (trustEnv === '0' || trustEnv === 'false') return false;
+	return isLoopbackAddress(rawRemoteAddress);
+}
+
+export function clientIp(req: IncomingMessage): string {
+	const socketRaw = req.socket?.remoteAddress || '';
+	const socketIp = parseNormalizedIp(socketRaw) ?? 'unknown';
+
+	// Authenticated internal SSR frontend (`X-Internal-Token`) may forward the visitor IP.
+	if (isTrustedInternalWeb(req)) {
+		const forwardedVisitor = typeof req.headers['x-client-ip'] === 'string' ? req.headers['x-client-ip'].trim() : '';
+		const parsedVisitor = parseNormalizedIp(forwardedVisitor);
+		if (parsedVisitor) return parsedVisitor;
+	}
+
+	// Only trust reverse-proxy headers when the direct TCP peer is loopback / configured trusted proxy
+	// (or `TRUST_PROXY=1`). Invalid forwarded strings fall back strictly to the normalized socket IP.
+	if (isTrustedProxyPeer(socketRaw)) {
+		const cf = req.headers['cf-connecting-ip'];
+		if (typeof cf === 'string') {
+			const parsedCf = parseNormalizedIp(cf);
+			if (parsedCf) return parsedCf;
+		}
+		const xff = req.headers['x-forwarded-for'];
+		if (typeof xff === 'string') {
+			const first = xff.split(',')[0] ?? '';
+			const parsedXff = parseNormalizedIp(first);
+			if (parsedXff) return parsedXff;
+		}
+	}
+
+	return socketIp;
+}
+
+function isTrustedShareApiKey(req: IncomingMessage): { requiredKey: string | undefined; trusted: boolean } {
+	const requiredKey = process.env.SHARE_API_KEY?.trim() || undefined;
+	const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+	const tok = typeof req.headers['x-share-token'] === 'string' ? req.headers['x-share-token'].trim() : '';
+	const trusted = Boolean(
+		requiredKey && ((auth && constantTimeEquals(auth, requiredKey)) || (tok && constantTimeEquals(tok, requiredKey)))
+	);
+	return { requiredKey, trusted };
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
@@ -60,9 +137,12 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
 	res.end(data);
 }
 
-async function readBody(req: IncomingMessage): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
+async function readBody(
+	req: IncomingMessage,
+	maxBytes: number
+): Promise<{ ok: true; text: string } | { ok: false; status: number; error: string }> {
 	const cl = Number(req.headers['content-length'] || '0');
-	if (cl > MAX_BODY_BYTES) return { ok: false, status: 413, error: 'Payload too large' };
+	if (cl > maxBytes) return { ok: false, status: 413, error: 'Payload too large' };
 
 	return await new Promise((resolve) => {
 		const chunks: Buffer[] = [];
@@ -71,7 +151,7 @@ async function readBody(req: IncomingMessage): Promise<{ ok: true; text: string 
 		req.on('data', (chunk: Buffer) => {
 			if (done) return;
 			total += chunk.byteLength;
-			if (total > MAX_BODY_BYTES) {
+			if (total > maxBytes) {
 				done = true;
 				resolve({ ok: false, status: 413, error: 'Payload too large' });
 				req.destroy();
@@ -94,10 +174,11 @@ async function readBody(req: IncomingMessage): Promise<{ ok: true; text: string 
 
 async function respondWithCard(
 	res: ServerResponse,
-	initialCard: Awaited<ReturnType<typeof findCardById>>,
+	initialCard: Awaited<ReturnType<CardStoreDeps['findCardById']>>,
 	fromParam: string | null,
 	countView: boolean,
-	fast: boolean
+	fast: boolean,
+	deps: CardStoreDeps
 ): Promise<void> {
 	if (!initialCard) {
 		sendJson(res, 404, { error: 'Not found' });
@@ -107,9 +188,9 @@ async function respondWithCard(
 	// Lightweight player lookup (`?fast=1`): return immediately if the card already
 	// has usable links/tracks and skip web-only M3E palette generation.
 	const hasPlayerPayload = Object.keys(card.links).length > 0 || card.tracks.length > 0;
-	if (!fast || !hasPlayerPayload) {
+	if (!card.ephemeral && (!fast || !hasPlayerPayload)) {
 		if (await awaitPendingEnrichment(card.id)) {
-			card = (await findCardById(card.id)) ?? card;
+			card = (await deps.findCardById(card.id)) ?? card;
 		}
 	}
 	if (fast) {
@@ -129,15 +210,17 @@ async function respondWithCard(
 				isrc: card.isrc,
 				cover_url: card.cover_url,
 				links: card.links,
-				tracks: card.tracks
+				tracks: card.tracks,
+				ephemeral: Boolean(card.ephemeral),
+				expires_at: card.expires_at ?? null
 			},
 			{ 'Cache-Control': 'no-store' }
 		);
 		return;
 	}
 
-	card = await repairCardSeedIfNeeded(card);
-	const pageData = await buildCardPageData(card, fromParam, countView);
+	card = await repairCardSeedIfNeeded(card, deps);
+	const pageData = await buildCardPageData(card, fromParam, countView, deps);
 	sendJson(
 		res,
 		200,
@@ -156,165 +239,325 @@ async function respondWithCard(
 			isrc: card.isrc,
 			cover_url: card.cover_url,
 			links: card.links,
-			tracks: card.tracks
+			tracks: card.tracks,
+			ephemeral: Boolean(card.ephemeral),
+			expires_at: card.expires_at ?? null
 		},
 		{
-			'Cache-Control': countView ? 'no-store' : 'public, max-age=300'
+			'Cache-Control': countView || card.ephemeral ? 'no-store' : 'public, max-age=300'
 		}
 	);
 }
 
-async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-	const method = (req.method || 'GET').toUpperCase();
-	const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-	const path = url.pathname;
+export function createApiHandler(config?: ApiRuntimeConfig) {
+	const deps = config?.deps ?? defaultCardDeps;
+	const ping = config?.pingDb ?? pingDb;
+	const burstLim = config?.shareBurstLimiter ?? shareBurstLimiter;
+	const createLim = config?.shareCreateLimiter ?? shareCreateLimiter;
+	const trackLim = config?.trackResolveLimiter ?? trackResolveLimiter;
+	const plBurstLim = config?.playlistBurstLimiter ?? playlistBurstLimiter;
+	const plHourlyLim = config?.playlistHourlyLimiter ?? playlistHourlyLimiter;
+	const plDailyLim = config?.playlistGlobalDailyLimiter ?? playlistGlobalDailyLimiter;
+	const viewLim = config?.viewCountLimiter ?? viewCountLimiter;
+	const replayGuard = config?.powReplayGuard === undefined ? defaultPowReplayGuard : config.powReplayGuard;
 
-	// Health check
-	if ((path === '/api/health' || path === '/health') && method === 'GET') {
-		await pingDb();
-		sendJson(res, 200, { ok: true, service: 'music-api.nikgob', db: 'mongodb' });
-		return;
-	}
+	return async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const method = (req.method || 'GET').toUpperCase();
+		const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+		const path = url.pathname;
 
-	// Create or fetch deduplicated share card
-	if (path === '/api/share' && method === 'POST') {
-		const requiredKey = process.env.SHARE_API_KEY?.trim();
-		const auth = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-		const tok = typeof req.headers['x-share-token'] === 'string' ? req.headers['x-share-token'].trim() : '';
-		const trusted = Boolean(
-			requiredKey && ((auth && constantTimeEquals(auth, requiredKey)) || (tok && constantTimeEquals(tok, requiredKey)))
-		);
-		if (requiredKey && !trusted) {
-			sendJson(res, 401, { error: 'Unauthorized' });
+		// Health check
+		if ((path === '/api/health' || path === '/health') && method === 'GET') {
+			await ping();
+			sendJson(res, 200, { ok: true, service: 'music-api.nikgob', db: 'mongodb' });
 			return;
 		}
 
-		const ip = clientIp(req);
-		const burst = shareBurstLimiter.check(ip);
-		if (!burst.allowed) {
-			sendJson(res, 429, { error: 'Too many requests' }, { 'Retry-After': String(burst.retryAfterSec) });
-			return;
-		}
-		const sustained = shareCreateLimiter.check(ip);
-		if (!sustained.allowed) {
-			sendJson(res, 429, { error: 'Rate limit exceeded' }, { 'Retry-After': String(sustained.retryAfterSec) });
+		// Tier 1: Create or fetch canonical catalog share card (`track` and `album` only)
+		if (path === '/api/share' && method === 'POST') {
+			const { requiredKey, trusted } = isTrustedShareApiKey(req);
+			if (requiredKey && !trusted) {
+				sendJson(res, 401, { error: 'Unauthorized' });
+				return;
+			}
+
+			const ip = clientIp(req);
+			const burst = burstLim.check(ip);
+			if (!burst.allowed) {
+				sendJson(res, 429, { error: 'Too many requests' }, { 'Retry-After': String(burst.retryAfterSec) });
+				return;
+			}
+			const sustained = createLim.check(ip);
+			if (!sustained.allowed) {
+				sendJson(res, 429, { error: 'Rate limit exceeded' }, { 'Retry-After': String(sustained.retryAfterSec) });
+				return;
+			}
+
+			const body = await readBody(req, MAX_BODY_BYTES);
+			if (!body.ok) {
+				sendJson(res, body.status, { error: body.error });
+				return;
+			}
+
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(body.text);
+			} catch {
+				sendJson(res, 400, { error: 'Invalid JSON' });
+				return;
+			}
+
+			const validated = validateSharePayload(parsed);
+			if (!validated.ok) {
+				sendJson(res, 400, { error: validated.error });
+				return;
+			}
+
+			try {
+				const { card, cached } = await createOrGetShareCard(validated.data, { trusted, deps });
+				sendJson(res, cached ? 200 : 201, {
+					id: card.id,
+					slug: card.slug,
+					kind: card.kind,
+					url: cardCanonicalUrl(card),
+					short_url: cardShortUrl(card),
+					title: card.title,
+					artist: card.artist,
+					album: card.album,
+					cover_url: card.cover_url,
+					seed_argb: card.seed_argb,
+					links: card.links,
+					tracks_count: card.tracks.length,
+					cached
+				});
+			} catch (err) {
+				if (err instanceof CatalogVerificationError) {
+					sendJson(res, err.status, { error: err.message });
+					return;
+				}
+				if (err instanceof PlaylistIsolationError) {
+					sendJson(res, err.status, { error: err.message });
+					return;
+				}
+				throw err;
+			}
 			return;
 		}
 
-		const body = await readBody(req);
-		if (!body.ok) {
-			sendJson(res, body.status, { error: body.error });
+		// Tier 2: Isolated ephemeral custom playlist sharing (48 KB max, IPv6 /64 + global daily cap, Hashcash PoW, TTL 60d)
+		if (path === '/api/playlist-share' && method === 'POST') {
+			const { requiredKey, trusted } = isTrustedShareApiKey(req);
+			if (requiredKey && !trusted) {
+				sendJson(res, 401, { error: 'Unauthorized' });
+				return;
+			}
+
+			const ip = clientIp(req);
+			const burst = plBurstLim.check(ip);
+			if (!burst.allowed) {
+				sendJson(res, 429, { error: 'Too many playlist requests' }, { 'Retry-After': String(burst.retryAfterSec) });
+				return;
+			}
+			const hourly = plHourlyLim.check(ip);
+			if (!hourly.allowed) {
+				sendJson(res, 429, { error: 'Playlist rate limit exceeded' }, { 'Retry-After': String(hourly.retryAfterSec) });
+				return;
+			}
+
+			const body = await readBody(req, MAX_PLAYLIST_BODY_BYTES);
+			if (!body.ok) {
+				sendJson(res, body.status, { error: body.error });
+				return;
+			}
+
+			// Verify Hashcash PoW header (`X-Share-PoW`) for public callers.
+			if (!trusted) {
+				const powBits = config?.powBits ?? getPowBits();
+				const powHeader = req.headers['x-share-pow'];
+				const powResult = verifyPowHeader(powHeader, body.text, {
+					requiredBits: powBits,
+					replayGuard
+				});
+				if (!powResult.ok) {
+					if (powResult.reason === 'capacity') {
+						sendJson(
+							res,
+							503,
+							{
+								error: 'PoW replay protection capacity temporarily full, retry shortly',
+								reason: powResult.reason
+							},
+							{ 'Retry-After': '60' }
+						);
+						return;
+					}
+					sendJson(res, 403, {
+						error: 'Invalid or missing X-Share-PoW proof-of-work',
+						reason: powResult.reason,
+						pow_bits: powBits
+					});
+					return;
+				}
+			}
+
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(body.text);
+			} catch {
+				sendJson(res, 400, { error: 'Invalid JSON' });
+				return;
+			}
+
+			const validated = validatePlaylistPayload(parsed);
+			if (!validated.ok) {
+				sendJson(res, 400, { error: validated.error });
+				return;
+			}
+
+			// Enforce global daily cap across all IPs only on valid, PoW-verified requests.
+			const daily = plDailyLim.check('global');
+			if (!daily.allowed) {
+				sendJson(
+					res,
+					429,
+					{ error: 'Daily playlist share capacity reached, use stateless /pl link instead' },
+					{ 'Retry-After': String(daily.retryAfterSec) }
+				);
+				return;
+			}
+
+			const { card, cached } = await createOrGetSharedPlaylist(validated.data, { deps });
+			sendJson(res, cached ? 200 : 201, {
+				id: card.id,
+				slug: card.slug,
+				kind: card.kind,
+				url: cardCanonicalUrl(card),
+				short_url: cardShortUrl(card),
+				title: card.title,
+				artist: card.artist,
+				cover_url: card.cover_url,
+				seed_argb: card.seed_argb,
+				links: card.links,
+				tracks_count: card.tracks.length,
+				ephemeral: true,
+				expires_at: card.expires_at ?? null,
+				cached
+			});
 			return;
 		}
 
-		let parsed: unknown;
-		try {
-			parsed = JSON.parse(body.text);
-		} catch {
-			sendJson(res, 400, { error: 'Invalid JSON' });
+		// Resolve child track from an album or playlist card: GET/POST /api/card/:id/track/:index
+		const trackMatch = /^\/api\/card\/([a-zA-Z0-9_-]{6,20})\/track\/(\d+)$/.exec(path);
+		if (trackMatch && (method === 'GET' || method === 'POST')) {
+			const parentId = trackMatch[1];
+			const trackIndex = Number.parseInt(trackMatch[2], 10);
+			if (!validateCardId(parentId) || !Number.isFinite(trackIndex) || trackIndex < 1 || trackIndex > 200) {
+				sendJson(res, 404, { error: 'Track not found' });
+				return;
+			}
+			const ip = clientIp(req);
+			const lim = trackLim.check(ip);
+			if (!lim.allowed) {
+				sendJson(res, 429, { error: 'Too many requests' }, { 'Retry-After': String(lim.retryAfterSec) });
+				return;
+			}
+			const resolved = await resolveChildTrackCard(parentId, trackIndex, deps);
+			if (!resolved) {
+				sendJson(res, 404, { error: 'Track not found in parent card' });
+				return;
+			}
+			if (resolved.mode === 'external') {
+				sendJson(res, 200, {
+					mode: 'external',
+					parentKind: resolved.parent.kind,
+					externalUrl: resolved.url,
+					url: resolved.url
+				});
+				return;
+			}
+			const fromRef =
+				resolved.parent.ephemeral || resolved.parent.slug.startsWith('p/')
+					? `p/${resolved.parent.id}`
+					: resolved.parent.slug;
+			sendJson(res, 200, {
+				mode: 'card',
+				id: resolved.child.id,
+				slug: resolved.child.slug,
+				parentKind: resolved.parent.kind,
+				redirectPath: `/${resolved.child.slug}?from=${encodeURIComponent(fromRef)}`,
+				url: cardCanonicalUrl(resolved.child)
+			});
 			return;
 		}
 
-		const validated = validateSharePayload(parsed);
-		if (!validated.ok) {
-			sendJson(res, 400, { error: validated.error });
+		// Fetch ephemeral custom playlist by short id: GET /api/playlist/:id
+		const playlistMatch = /^\/api\/playlist\/([a-zA-Z0-9_-]{6,20})$/.exec(path);
+		if (playlistMatch && method === 'GET') {
+			const id = playlistMatch[1];
+			if (!validateCardId(id)) {
+				sendJson(res, 400, { error: 'Invalid id' });
+				return;
+			}
+			const card = await deps.findPlaylistById(id);
+			const wantsView = url.searchParams.get('view') === '1';
+			const countView = wantsView && viewLim.check(clientIp(req)).allowed;
+			const fromParam = url.searchParams.get('from');
+			const fast = url.searchParams.get('fast') === '1';
+			await respondWithCard(res, card, fromParam, countView, fast, deps);
 			return;
 		}
 
-		const { card, cached } = await createOrGetShareCard(validated.data, { trusted });
-		sendJson(res, cached ? 200 : 201, {
-			id: card.id,
-			slug: card.slug,
-			kind: card.kind,
-			url: cardCanonicalUrl(card),
-			short_url: cardShortUrl(card),
-			title: card.title,
-			artist: card.artist,
-			album: card.album,
-			cover_url: card.cover_url,
-			seed_argb: card.seed_argb,
-			links: card.links,
-			tracks_count: card.tracks.length,
-			cached
-		});
-		return;
-	}
+		// Fetch canonical catalog card by pretty slug: GET /api/card-by-slug?slug=artist/title&view=1&from=...
+		if (path === '/api/card-by-slug' && method === 'GET') {
+			const slug = (url.searchParams.get('slug') || '').trim().toLowerCase();
+			if (!validatePrettySlug(slug)) {
+				sendJson(res, 400, { error: 'Invalid slug' });
+				return;
+			}
+			const card = await deps.findCardBySlug(slug);
+			const wantsView = url.searchParams.get('view') === '1';
+			const countView = wantsView && viewLim.check(clientIp(req)).allowed;
+			const fromParam = url.searchParams.get('from');
+			const fast = url.searchParams.get('fast') === '1';
+			await respondWithCard(res, card, fromParam, countView, fast, deps);
+			return;
+		}
 
-	// Resolve child track from an album or playlist card: GET/POST /api/card/:id/track/:index
-	const trackMatch = /^\/api\/card\/([a-zA-Z0-9_-]{6,20})\/track\/(\d+)$/.exec(path);
-	if (trackMatch && (method === 'GET' || method === 'POST')) {
-		const parentId = trackMatch[1];
-		const trackIndex = Number.parseInt(trackMatch[2], 10);
-		if (!validateCardId(parentId) || !Number.isFinite(trackIndex) || trackIndex < 1 || trackIndex > 200) {
-			sendJson(res, 404, { error: 'Track not found' });
+		// Fetch card by short id: GET /api/card/:id (checks `cards`, then isolated `shared_playlists` for /p/<id> player deep-links)
+		const cardMatch = /^\/api\/card\/([a-zA-Z0-9_-]{6,20})$/.exec(path);
+		if (cardMatch && method === 'GET') {
+			const id = cardMatch[1];
+			if (!validateCardId(id)) {
+				sendJson(res, 400, { error: 'Invalid id' });
+				return;
+			}
+			const card = (await deps.findCardById(id)) ?? (await deps.findPlaylistById(id));
+			const wantsView = url.searchParams.get('view') === '1';
+			const countView = wantsView && viewLim.check(clientIp(req)).allowed;
+			const fromParam = url.searchParams.get('from');
+			const fast = url.searchParams.get('fast') === '1';
+			await respondWithCard(res, card, fromParam, countView, fast, deps);
 			return;
 		}
-		const ip = clientIp(req);
-		const lim = trackResolveLimiter.check(ip);
-		if (!lim.allowed) {
-			sendJson(res, 429, { error: 'Too many requests' }, { 'Retry-After': String(lim.retryAfterSec) });
-			return;
-		}
-		const resolved = await resolveChildTrackCard(parentId, trackIndex);
-		if (!resolved) {
-			sendJson(res, 404, { error: 'Track not found in parent card' });
-			return;
-		}
-		sendJson(res, 200, {
-			id: resolved.child.id,
-			slug: resolved.child.slug,
-			parentKind: resolved.parent.kind,
-			redirectPath: `/${resolved.child.slug}?from=${encodeURIComponent(resolved.parent.slug)}`,
-			url: cardCanonicalUrl(resolved.child)
-		});
-		return;
-	}
 
-	// Fetch card by pretty slug: GET /api/card-by-slug?slug=artist/title&view=1&from=...
-	if (path === '/api/card-by-slug' && method === 'GET') {
-		const slug = (url.searchParams.get('slug') || '').trim().toLowerCase();
-		if (!validatePrettySlug(slug)) {
-			sendJson(res, 400, { error: 'Invalid slug' });
-			return;
-		}
-		const card = await findCardBySlug(slug);
-		const countView = url.searchParams.get('view') === '1';
-		const fromParam = url.searchParams.get('from');
-		const fast = url.searchParams.get('fast') === '1';
-		await respondWithCard(res, card, fromParam, countView, fast);
-		return;
-	}
-
-	// Fetch card strictly by short id: GET /api/card/:id
-	const cardMatch = /^\/api\/card\/([a-zA-Z0-9_-]{6,20})$/.exec(path);
-	if (cardMatch && method === 'GET') {
-		const id = cardMatch[1];
-		if (!validateCardId(id)) {
-			sendJson(res, 400, { error: 'Invalid id' });
-			return;
-		}
-		const card = await findCardById(id);
-		const countView = url.searchParams.get('view') === '1';
-		const fromParam = url.searchParams.get('from');
-		const fast = url.searchParams.get('fast') === '1';
-		await respondWithCard(res, card, fromParam, countView, fast);
-		return;
-	}
-
-	sendJson(res, 404, { error: 'Not found' });
+		sendJson(res, 404, { error: 'Not found' });
+	};
 }
 
-await initDb();
-
-const server = createServer((req, res) => {
-	handleRequest(req, res).catch((err) => {
-		console.error('Unhandled API error:', err);
-		if (!res.headersSent) {
-			sendJson(res, 500, { error: 'Internal server error' });
-		}
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+	await initDb();
+	const handleRequest = createApiHandler();
+	const server = createServer((req, res) => {
+		handleRequest(req, res).catch((err) => {
+			console.error('Unhandled API error:', err);
+			if (!res.headersSent) {
+				sendJson(res, 500, { error: 'Internal server error' });
+			}
+		});
 	});
-});
 
-server.listen(PORT, HOST, () => {
-	console.log(`music-api.nikgob listening on http://${HOST}:${PORT} (MongoDB)`);
-});
+	server.listen(PORT, HOST, () => {
+		console.log(`music-api.nikgob listening on http://${HOST}:${PORT} (MongoDB)`);
+	});
+}

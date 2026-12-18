@@ -52,6 +52,7 @@ test('reproducible Debian ar, valid tar checksums, manifest, PNG dimensions, str
   assert.equal(JSON.parse(data['./usr/palm/packages/'+id+'/packageinfo.json']).app,id);
   assert.equal(Object.keys(data).length,files.length+1);
   for(const file of files) assert.ok(data[root+file].length);
+  assert.equal(data[root+'fonts/CarmelUIHebrew-Regular.woff2'].toString('ascii',0,4),'wOF2');
   for(const [key,n] of [['icon',80],['largeIcon',130]]) {
     const png=data[root+info[key]];
     assert.equal(png.readUInt32BE(16),n);

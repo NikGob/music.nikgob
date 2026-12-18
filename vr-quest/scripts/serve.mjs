@@ -16,7 +16,14 @@ const upstream = values.upstream && new URL(origin(values.upstream))
 if (values.tls && !(values.cert && values.key)) throw Error('Use --tls --cert cert.pem --key key.pem')
 if (!Number.isInteger(port) || port<1 || port>65535) throw Error('Invalid port')
 
-const mime = {html:'text/html',css:'text/css',js:'text/javascript',svg:'image/svg+xml',webmanifest:'application/manifest+json'}
+const mime = {
+  html:'text/html; charset=utf-8',
+  css:'text/css; charset=utf-8',
+  js:'text/javascript; charset=utf-8',
+  svg:'image/svg+xml; charset=utf-8',
+  webmanifest:'application/manifest+json; charset=utf-8',
+  woff2:'font/woff2'
+}
 const root = new URL('../',import.meta.url)
 
 function reject(res,status) {
@@ -66,10 +73,10 @@ async function serve(req,res) {
   let path = req.url.split('?')[0]
   if (upstream && path.startsWith('/v1/')) return relay(req,res,path)
   if (path==='/') path='/index.html'
-  if (!/^\/(index\.html|style\.css|icon\.svg|manifest\.webmanifest|js\/[\w-]+\.js)$/.test(path)) return reject(res,404)
+  if (!/^\/(index\.html|style\.css|icon\.svg|manifest\.webmanifest|js\/[\w-]+\.js|fonts\/[\w-]+\.woff2)$/.test(path)) return reject(res,404)
   try {
     const file = await readFile(new URL(path.slice(1),root))
-    res.setHeader('Content-Type',mime[path.split('.').pop()]+'; charset=utf-8')
+    res.setHeader('Content-Type',mime[path.split('.').pop()])
     res.end(file)
   } catch { reject(res,404) }
 }

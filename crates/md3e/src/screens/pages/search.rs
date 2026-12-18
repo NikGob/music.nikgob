@@ -1199,6 +1199,8 @@ pub fn search_preview(
             let inner = frame.show(ui, |ui| {
                 let mut paint_inner = |ui: &mut Ui| {
                     ui.set_width((card_w - f32::from(pad.0) * 2.0).max(220.0));
+                    // A preview label belongs to its row's action.
+                    ui.style_mut().interaction.selectable_labels = false;
                     if q.is_empty() {
                         preview_history(ui, state, &mut res, out);
                         return;
@@ -1229,7 +1231,11 @@ pub fn search_preview(
                             if has_settings {
                                 preview_label(ui, i18n::nav().settings, false);
                                 for hit in setting_hits.iter().take(4) {
-                                    if super::settings::search::preview_row(ui, hit.id) {
+                                    // Isolate the setting's manual icon layout from the list cursor.
+                                    let row = egui::Frame::NONE
+                                        .inner_margin(egui::Margin::symmetric(PREVIEW_INSET, 4))
+                                        .show(ui, |ui| super::settings::search::preview_row(ui, hit.id));
+                                    if row.inner {
                                         res.open_setting = Some(hit.id);
                                     }
                                 }
@@ -1425,28 +1431,71 @@ pub fn search_preview(
     res
 }
 
+const PREVIEW_INSET: i8 = 8;
+const HISTORY_HEIGHT: f32 = 40.0;
+const HISTORY_GAP: f32 = 2.0;
+
+fn preview_bounds(row: Rect) -> Rect {
+    row.shrink2(vec2(f32::from(PREVIEW_INSET), 0.0))
+}
+
+fn preview_highlight(bounds: Rect) -> Rect {
+    bounds.shrink2(vec2(0.0, 4.0))
+}
+
+struct HistoryRow {
+    highlight: Rect,
+    query: Rect,
+    remove: Rect,
+}
+
+impl HistoryRow {
+    fn new(row: Rect) -> Self {
+        let bounds = preview_bounds(row);
+        let highlight = preview_highlight(bounds);
+        let remove = Rect::from_center_size(bounds.right_center() - vec2(20.0, 0.0), vec2(32.0, 32.0));
+        let mut query = bounds;
+        query.set_right(remove.left() - 6.0);
+        Self { highlight, query, remove }
+    }
+
+    fn on_remove(&self, pos: egui::Pos2) -> bool {
+        self.remove.center().distance(pos) <= self.remove.width() * 0.5
+    }
+}
+
+// egui can pick a nearby widget in a gap. Check the actual pointer against
+// the target, retaining keyboard/accessibility clicks without a pointer.
+fn preview_action(resp: egui::Response, contains: impl Fn(egui::Pos2) -> bool) -> (bool, bool) {
+    let inside = |p| resp.interact_rect.contains(p) && contains(p);
+    let hovered = resp.hover_pos().is_some_and(inside) && !crate::suppress_hover(&resp.ctx);
+    if hovered {
+        resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let clicked = resp.clicked() && resp.interact_pointer_pos().is_none_or(inside);
+    (hovered, clicked)
+}
+
 fn preview_history(ui: &mut Ui, state: &ViewState, res: &mut PreviewOut, out: &mut Vec<Command>) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let title = i18n::search().recent_searches;
     let clear_label = i18n::common().clear;
     let mut remove: Option<usize> = None;
-    let mut clear_all = false;
 
-    // Header row: label and «Очистить» aligned on the exact same vertical centerline.
-    let w = ui.available_width();
-    ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.add_space(8.0);
-        ui.label(TypeRole::LabelLarge.style().rich(title, s.on_surface_variant));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .add(Button::new(clear_label).style(Style::Text).size(Size::Xs).id_salt("search-hist-clear"))
-                .clicked()
-            {
-                clear_all = true;
-            }
-        });
-    });
+    // Reserve Clear first so a long title cannot push it out of a narrow dropdown.
+    // Clip the XS button's usual 48 dp target to the 32 dp header.
+    let (_, header) = ui.allocate_space(vec2(ui.available_width(), Size::Xs.height()));
+    let header = preview_bounds(header);
+    let mut actions = ui.new_child(UiBuilder::new().max_rect(header).layout(Layout::right_to_left(Align::Center)));
+    actions.shrink_clip_rect(header);
+    let clear = actions.add(Button::new(clear_label).style(Style::Text).size(Size::Xs).id_salt("search-hist-clear"));
+    let (_, clear_all) = preview_action(clear, |_| true);
+    let title = crate::components::text_line(
+        ui.painter(), title, TypeRole::LabelLarge.style(), s.on_surface_variant, actions.available_width(),
+    );
+    let at = header.left_center() - vec2(0.0, title.size().y * 0.5);
+    ui.painter().galley(at, title, s.on_surface_variant);
     ui.add_space(4.0);
 
     egui::ScrollArea::vertical()
@@ -1454,47 +1503,35 @@ fn preview_history(ui: &mut Ui, state: &ViewState, res: &mut PreviewOut, out: &m
         .max_height(320.0)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().item_spacing.y = HISTORY_GAP;
             for (idx, item) in state.prefs.search_history.iter().take(10).enumerate() {
-                let row_w = ui.available_width();
-                let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 44.0), Sense::click());
-                let remove_center = pos2(rect.right() - 22.0, rect.center().y);
-                let remove_slot = Rect::from_center_size(remove_center, vec2(32.0, 32.0));
-                let remove_resp = ui
-                    .interact(remove_slot, ui.id().with(("search-hist-rm", idx)), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let row_hovered =
-                    !crate::suppress_hover(ui.ctx()) && (resp.hovered() || remove_resp.hovered());
+                let (id, rect) = ui.allocate_space(vec2(ui.available_width(), HISTORY_HEIGHT));
+                let row = HistoryRow::new(rect);
+                let resp = ui.interact(row.query, id, Sense::click());
+                let remove_resp = ui.interact(row.remove, ui.id().with(("search-hist-rm", idx)), Sense::click());
+                let (row_hovered, picked) = preview_action(resp, |_| true);
+                let (remove_hovered, removed) = preview_action(remove_resp, |p| row.on_remove(p));
                 if row_hovered {
                     let fill = if theme.glass.is_some() {
                         row_hover(ui)
                     } else {
                         s.on_surface.gamma_multiply(crate::tokens::state::HOVER)
                     };
-                    paint::container(
-                        ui.painter(),
-                        rect,
-                        Radii::all(shape::MEDIUM),
-                        fill,
-                        Stroke::NONE,
-                    );
+                    paint::container(ui.painter(), row.highlight, Radii::all(shape::SMALL), fill, Stroke::NONE);
                 }
                 // Leading tonal circular badge with search icon (M3 docked search list item).
-                let badge_center = pos2(rect.left() + 24.0, rect.center().y);
+                let badge_center = row.highlight.left_center() + vec2(20.0, 0.0);
                 let badge_bg = if theme.glass.is_some() {
                     crate::glass::inner_fill(&theme, 0.9)
                 } else {
                     s.surface_container_highest
                 };
-                ui.painter().circle_filled(badge_center, 15.0, badge_bg);
+                ui.painter().circle_filled(badge_center, 14.0, badge_bg);
                 let icon_rect = Rect::from_center_size(badge_center, vec2(18.0, 18.0));
-                ui.put(icon_rect, Icon::Search.widget(false, s.on_surface_variant, 18.0));
+                Icon::Search.widget(false, s.on_surface_variant, 18.0).paint_at(ui, icon_rect);
 
                 // Query label vertically centered between leading badge and trailing remove button.
-                let text_rect = Rect::from_min_max(
-                    pos2(rect.left() + 50.0, rect.top()),
-                    pos2(rect.right() - 44.0, rect.bottom()),
-                );
+                let text_rect = Rect::from_min_max(pos2(badge_center.x + 24.0, rect.top()), row.query.max);
                 let mut tui = ui.new_child(
                     UiBuilder::new()
                         .max_rect(text_rect)
@@ -1504,22 +1541,18 @@ fn preview_history(ui: &mut Ui, state: &ViewState, res: &mut PreviewOut, out: &m
                 tui.add(egui::Label::new(TypeRole::BodyLarge.style().rich(item, s.on_surface)).truncate());
 
                 // Trailing remove action with M3 circular state layer.
-                if !crate::suppress_hover(ui.ctx()) && remove_resp.hovered() {
-                    paint::container(
-                        ui.painter(),
-                        remove_slot,
-                        Radii::all(shape::FULL),
-                        s.on_surface.gamma_multiply(crate::tokens::state::HOVER),
-                        Stroke::NONE,
-                    );
+                let remove_center = row.remove.center();
+                if remove_hovered {
+                    let fill = s.on_surface.gamma_multiply(crate::tokens::state::HOVER);
+                    ui.painter().circle_filled(remove_center, row.remove.width() * 0.5, fill);
                 }
                 let close_rect = Rect::from_center_size(remove_center, vec2(18.0, 18.0));
-                let close_color = if remove_resp.hovered() { s.on_surface } else { s.on_surface_variant };
-                ui.put(close_rect, Icon::Close.widget(false, close_color, 18.0));
+                let close_color = if remove_hovered { s.on_surface } else { s.on_surface_variant };
+                Icon::Close.widget(false, close_color, 18.0).paint_at(ui, close_rect);
 
-                if remove_resp.clicked() {
+                if removed {
                     remove = Some(idx);
-                } else if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                } else if picked {
                     res.pick_query = Some(item.clone());
                 }
             }
@@ -1536,23 +1569,30 @@ fn preview_history(ui: &mut Ui, state: &ViewState, res: &mut PreviewOut, out: &m
     }
 }
 
+// Reserve the whole row once. Painting icons with ui.put would move the
+// layout cursor back to the bottom of the icon and overlap the next row.
+fn preview_row(ui: &mut Ui, height: f32) -> (Rect, bool, bool) {
+    let (id, row) = ui.allocate_space(vec2(ui.available_width(), height));
+    let rect = preview_bounds(row);
+    let (hovered, clicked) = preview_action(ui.interact(rect, id, Sense::click()), |_| true);
+    if hovered {
+        paint::container(ui.painter(), preview_highlight(rect), Radii::all(shape::SMALL), row_hover(ui), Stroke::NONE);
+    }
+    (rect, hovered, clicked)
+}
+
 fn preview_url_row(ui: &mut Ui, url: &str, res: &mut PreviewOut) {
     let s = Theme::get(ui.ctx()).scheme;
     let title = i18n::search().open_link_in_player;
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 52.0), Sense::click());
-    let radii = Radii::all(shape::MEDIUM);
-    if resp.hovered() {
-        paint::container(ui.painter(), rect, radii, row_hover(ui), Stroke::NONE);
-    }
+    let (rect, _, clicked) = preview_row(ui, 52.0);
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(22.0, 22.0));
-    ui.put(icon_rect, Icon::OpenInNew.widget(false, s.primary, 22.0));
+    Icon::OpenInNew.widget(false, s.primary, 22.0).paint_at(ui, icon_rect);
     let inner = Rect::from_min_max(pos2(rect.left() + 48.0, rect.top() + 6.0), pos2(rect.right() - 68.0, rect.bottom() - 6.0));
     let mut tui = ui.new_child(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)).id_salt("prev-url"));
     tui.add(egui::Label::new(TypeRole::TitleSmall.emphasized().rich(title, s.primary)).truncate());
     tui.add(egui::Label::new(TypeRole::BodySmall.style().rich(url, s.on_surface_variant)).truncate());
     preview_keycap(ui, pos2(rect.right() - 34.0, rect.center().y), "Enter");
-    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+    if clicked {
         res.open_url = Some(url.to_owned());
     }
 }
@@ -1597,12 +1637,7 @@ fn preview_track_row(ui: &mut Ui, idx: usize, tr: &SearchTrack) -> bool {
             format!("pt-s-{idx}-{}", r.remote),
         ),
     };
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
-    let radii = Radii::all(shape::MEDIUM);
-    if resp.hovered() {
-        paint::container(ui.painter(), rect, radii, row_hover(ui), Stroke::NONE);
-    }
+    let (rect, hovered, clicked) = preview_row(ui, 48.0);
     let img_rect = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(36.0, 36.0));
     widgets::shape_image(ui, img.as_deref(), &widgets::initials(title), img_rect, MaterialShape::Square);
 
@@ -1621,11 +1656,11 @@ fn preview_track_row(ui: &mut Ui, idx: usize, tr: &SearchTrack) -> bool {
     tui.add(egui::Label::new(TypeRole::BodyMedium.emphasized().rich(title, s.on_surface)).truncate());
     tui.add(egui::Label::new(TypeRole::BodySmall.style().rich(sub, s.on_surface_variant)).truncate());
 
-    let play_col = if resp.hovered() { s.primary } else { s.on_surface_variant };
+    let play_col = if hovered { s.primary } else { s.on_surface_variant };
     let play_rect = Rect::from_center_size(pos2(rect.right() - 20.0, rect.center().y), vec2(20.0, 20.0));
-    ui.put(play_rect, Icon::PlayArrow.widget(resp.hovered(), play_col, 20.0));
+    Icon::PlayArrow.widget(hovered, play_col, 20.0).paint_at(ui, play_rect);
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    clicked
 }
 
 fn preview_entity_row(
@@ -1637,12 +1672,7 @@ fn preview_entity_row(
     shape_kind: MaterialShape,
 ) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
-    let radii = Radii::all(shape::MEDIUM);
-    if resp.hovered() {
-        paint::container(ui.painter(), rect, radii, row_hover(ui), Stroke::NONE);
-    }
+    let (rect, _, clicked) = preview_row(ui, 48.0);
     let img_rect = Rect::from_center_size(pos2(rect.left() + 26.0, rect.center().y), vec2(36.0, 36.0));
     widgets::shape_image(ui, img, &widgets::initials(title), img_rect, shape_kind);
 
@@ -1657,22 +1687,17 @@ fn preview_entity_row(
     tui.add(egui::Label::new(TypeRole::BodySmall.style().rich(sub, s.on_surface_variant)).truncate());
 
     let arrow_rect = Rect::from_center_size(pos2(rect.right() - 18.0, rect.center().y), vec2(18.0, 18.0));
-    ui.put(arrow_rect, Icon::ArrowForward.widget(false, s.on_surface_variant, 18.0));
+    Icon::ArrowForward.widget(false, s.on_surface_variant, 18.0).paint_at(ui, arrow_rect);
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    clicked
 }
 
 fn preview_all_results_footer(ui: &mut Ui, q: &str) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
     let label = i18n::search::fmt_all_results_for(q);
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
-    let radii = Radii::all(shape::MEDIUM);
-    if resp.hovered() {
-        paint::container(ui.painter(), rect, radii, row_hover(ui), Stroke::NONE);
-    }
+    let (rect, _, clicked) = preview_row(ui, 42.0);
     let icon_rect = Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(20.0, 20.0));
-    ui.put(icon_rect, Icon::Search.widget(false, s.primary, 20.0));
+    Icon::Search.widget(false, s.primary, 20.0).paint_at(ui, icon_rect);
 
     let text_rect = Rect::from_min_max(pos2(rect.left() + 44.0, rect.top()), pos2(rect.right() - 68.0, rect.bottom()));
     let mut tui = ui.new_child(
@@ -1684,7 +1709,7 @@ fn preview_all_results_footer(ui: &mut Ui, q: &str) -> bool {
     tui.add(egui::Label::new(TypeRole::TitleSmall.emphasized().rich(label, s.primary)).truncate());
     preview_keycap(ui, pos2(rect.right() - 32.0, rect.center().y), "Enter");
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    clicked
 }
 
 fn preview_keycap(ui: &mut Ui, center: egui::Pos2, key: &str) {
@@ -1702,4 +1727,72 @@ fn preview_keycap(ui: &mut Ui, center: egui::Pos2, key: &str) {
 fn row_hover(ui: &Ui) -> egui::Color32 {
     let theme = Theme::get(ui.ctx());
     if theme.glass.is_some() { crate::glass::inner_fill(&theme, 0.9) } else { theme.scheme.surface_container_highest }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_highlights_are_inset_and_separated() {
+        for (width, pad) in [(260.0, 12.0), (1024.0, 14.0)] {
+            let panel = Rect::from_min_size(pos2(14.0, 67.0), vec2(width, 180.0));
+            let slot = Rect::from_min_size(panel.min + vec2(pad, 48.0), vec2(width - 2.0 * pad, HISTORY_HEIGHT));
+            let row = HistoryRow::new(slot);
+            let next = HistoryRow::new(slot.translate(vec2(0.0, HISTORY_HEIGHT + HISTORY_GAP)));
+            assert!(panel.contains_rect(row.highlight));
+            assert_eq!(row.highlight.left() - panel.left(), pad + 8.0);
+            assert_eq!(panel.right() - row.highlight.right(), pad + 8.0);
+            assert_eq!(row.highlight.height(), 32.0);
+            assert_eq!(row.highlight.center(), slot.center());
+            assert_eq!(next.highlight.top() - row.highlight.bottom(), 10.0);
+            assert!(!row.query.intersects(next.query));
+            assert!(!row.remove.intersects(next.remove));
+        }
+    }
+
+    #[test]
+    fn history_remove_circle_is_inside_row_and_disjoint_from_query() {
+        let slot = Rect::from_min_size(pos2(24.0, 42.0), vec2(220.0, HISTORY_HEIGHT));
+        let row = HistoryRow::new(slot);
+        assert!(slot.contains_rect(row.query));
+        assert!(slot.shrink(4.0).contains_rect(row.remove));
+        assert_eq!(row.query.height(), 40.0);
+        assert_eq!(row.remove.size(), vec2(32.0, 32.0));
+        assert_eq!(row.remove.center(), slot.right_center() - vec2(28.0, 0.0));
+        assert!(!row.query.intersects(row.remove));
+        assert_eq!(row.remove.left() - row.query.right(), 6.0);
+        assert!(row.on_remove(row.remove.center()));
+        assert!(row.on_remove(row.remove.left_center()));
+        assert!(!row.on_remove(row.remove.min));
+        assert!(!row.on_remove(row.query.right_center()));
+    }
+
+    #[test]
+    fn painting_history_icons_preserves_row_stride_and_clear_target() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        let mut state = ViewState::default();
+        state.prefs.search_history = vec!["first".into(), "second".into()];
+        ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(400.0);
+            ui.style_mut().interaction.selectable_labels = false;
+            preview_history(ui, &state, &mut PreviewOut::default(), &mut Vec::new());
+        })
+        .drop_without_applying_deltas();
+
+        let targets = ctx.interactive_rects_last_pass();
+        let queries: Vec<_> = targets.iter().filter(|r| r.height() == 40.0).collect();
+        let clear = targets.iter().find(|r| r.height() == 32.0 && r.width() > 32.0).unwrap();
+        assert_eq!(queries.len(), 2);
+        assert!(clear.bottom() < queries[0].top());
+        assert_eq!(queries[1].top() - queries[0].bottom(), 2.0);
+        for query in queries {
+            let remove = Rect::from_min_size(query.max + vec2(6.0, -36.0), vec2(32.0, 32.0));
+            assert!(targets.contains(&remove));
+        }
+    }
 }

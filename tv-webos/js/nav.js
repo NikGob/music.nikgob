@@ -4,11 +4,33 @@
     37: 'left', 38: 'up', 39: 'right', 40: 'down', 13: 'ok', 461: 'back', 27: 'back', 8: 'back',
     415: 'play', 19: 'pause', 413: 'stop', 417: 'forward', 412: 'rewind', 10252: 'toggle',
     403: 'red', 404: 'green', 405: 'yellow', 406: 'blue', 33: 'pageUp', 34: 'pageDown',
-    176: 'next', 177: 'previous', 179: 'toggle', 32: 'toggle'
+    176: 'next', 177: 'previous', 179: 'toggle', 32: 'toggle',
+    447: 'volUp', 448: 'volDown', 449: 'mute'
   };
   const names = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
-    Enter: 'ok', Escape: 'back', Backspace: 'back', MediaPlayPause: 'toggle', MediaStop: 'stop' };
-  function action(event) { return codes[event.keyCode] || names[event.key]; }
+    Enter: 'ok', Escape: 'back', Backspace: 'back', ' ': 'toggle', MediaPlayPause: 'toggle', MediaStop: 'stop',
+    AudioVolumeUp: 'volUp', AudioVolumeDown: 'volDown', AudioVolumeMute: 'mute',
+    PageUp: 'pageUp', PageDown: 'pageDown', ChannelUp: 'pageUp', ChannelDown: 'pageDown' };
+  function action(event, searchQuery) {
+    if (typeof searchQuery === 'string') {
+      if (event.keyCode === 32 || event.key === ' ') return 'space';
+      if (searchQuery && (event.keyCode === 8 || event.key === 'Backspace')) return 'delete';
+    }
+    return codes[event.keyCode] || names[event.key];
+  }
+
+  // Return a focus target or a page command. Other directions use spatial navigation.
+  function libraryTarget(active, direction, count, previous, next, detail) {
+    const last = 'row-' + (count - 1);
+    if (active === last && direction === 'down' && (previous || next))
+      return next ? 'nextPage' : 'prevPage';
+    if (active === 'prevPage' || active === 'nextPage') {
+      if (direction === 'up' && count) return last;
+      if (direction === 'right' && next) return active === 'nextPage' ? 'pageDown' : 'nextPage';
+      if (direction === 'left' && previous) return active === 'prevPage' ? 'pageUp' : 'prevPage';
+    }
+    if (detail && active.startsWith('row-') && direction === 'left') return 'shuffleAll';
+  }
 
   const vectors = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] };
   // Prefer overlapping lanes, then the nearest edge and centre in DOM order.
@@ -41,10 +63,9 @@
     if (!nodes[next]) return false;
     const el = nodes[next];
     el.focus({ preventScroll: true });
-    el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
     return true;
   }
-  const nav = { action, neighbor, move };
+  const nav = { action, neighbor, move, libraryTarget };
   if (typeof module !== 'undefined') module.exports = nav;
   else root.TVNav = nav;
 })(globalThis);

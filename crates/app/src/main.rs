@@ -675,7 +675,7 @@ impl eframe::App for Window {
             }
         }
         drop(levels);
-        let (fps, theme_mode) = {
+        let (fps, theme_mode, pending_update) = {
             let lock = nikgob_md3e::prof::scope("state-lock");
             let state = core.runtime.state();
             drop(lock);
@@ -712,12 +712,14 @@ impl eframe::App for Window {
                 core.copied = c.id;
                 ui.ctx().copy_text(c.text.clone());
             }
-            if let Some(req) = state.install_update.as_ref().filter(|r| r.id != core.update_applied) {
-                core.update_applied = req.id;
-                if matches!(updater::apply(req), updater::ApplyOutcome::QuitToApply) {
-                    core.quit = true;
-                }
-            }
+            let pending_update = state
+                .install_update
+                .as_ref()
+                .filter(|r| r.id != core.update_applied)
+                .map(|r| {
+                    core.update_applied = r.id;
+                    r.clone()
+                });
             #[cfg(feature = "dev")]
             if let Some(s) = core.shot.as_mut() {
                 if s.frame(ui.ctx(), &mut core.ui, &state, &mut core.commands) {
@@ -738,8 +740,21 @@ impl eframe::App for Window {
                     });
                 }
             }
-            (state.prefs.fps_limit.max(15), state.prefs.theme)
+            (state.prefs.fps_limit.max(15), state.prefs.theme, pending_update)
         };
+        if let Some(req) = pending_update {
+            match updater::apply(&req) {
+                updater::ApplyOutcome::Restarting => {
+                    core.quit = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.ctx().request_repaint();
+                }
+                updater::ApplyOutcome::OpenedExternal => {}
+                updater::ApplyOutcome::Failed(reason) => {
+                    core.commands.push(Command::UpdateInstallFailed(reason));
+                }
+            }
+        }
         // Into DWM with the view state's lock let go.
         self.titlebar.sync(ui.ctx(), frame, theme_mode);
         send_commands(&core.runtime, &mut core.commands);
@@ -975,8 +990,7 @@ fn main() -> eframe::Result {
         // is thrown away and seeded again.
         let marker = dir.join(demo::VERSION);
         if data_dir_asked.is_none() && !marker.exists() {
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::create_dir_all(&dir);
+            reset_demo_dir(&dir);
             let _ = std::fs::write(&marker, b"");
         }
         paths.db = dir.join("library.sqlite");
@@ -1000,10 +1014,8 @@ fn main() -> eframe::Result {
     if sweeping {
         nikgob_playback::play_missing_files_silent();
     }
-    // Next to the library in use: a demo's crash stays in the demo's dir.
-    if let Some(dir) = paths.db.parent() {
-        log_panics(dir.to_owned());
-    }
+    // Inside the dedicated `logs/` folder (demo/profile keep their own `logs/`).
+    log_panics(logfile::dir());
     for sub in ["Music", "Inbox", "Downloads", "Trash"] {
         let _ = std::fs::create_dir_all(paths.root.join(sub));
     }
@@ -1376,6 +1388,26 @@ fn main() -> eframe::Result {
     })
 }
 
+/// Clears a stale demo directory before re-seeding while preserving `logs/`
+/// (which `logfile::init` has already opened).
+#[cfg(any(feature = "dev", test))]
+fn reset_demo_dir(dir: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name() == logfile::SUBDIR {
+                continue;
+            }
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(dir);
+}
+
 #[cfg(test)]
 mod prefs_tests {
     use super::*;
@@ -1723,5 +1755,25 @@ mod prefs_tests {
         PrefPatch::UserName("  Ник  ".into()).apply(&mut first);
         let kept = prefs_of(Some(&serde_json::to_vec(&first).unwrap()));
         assert_eq!((kept.user_name.as_str(), kept.name_prompt), ("Ник", false));
+    }
+
+    #[test]
+    fn demo_reset_preserves_logs_dir_and_clears_stale_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join(logfile::SUBDIR);
+        let log_file = logs.join(logfile::FILE);
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::write(&log_file, "startup log line\n").unwrap();
+        std::fs::write(dir.path().join("library.sqlite"), b"old-db").unwrap();
+        std::fs::write(dir.path().join("prefs.json"), b"{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("root").join("Music")).unwrap();
+        std::fs::write(dir.path().join("root").join("Music").join("old.mp3"), b"mp3").unwrap();
+
+        reset_demo_dir(dir.path());
+
+        assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "startup log line\n");
+        assert!(!dir.path().join("library.sqlite").exists());
+        assert!(!dir.path().join("prefs.json").exists());
+        assert!(!dir.path().join("root").exists());
     }
 }

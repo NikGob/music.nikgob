@@ -1,4 +1,12 @@
-:root { color-scheme:dark; font: 15px "Segoe UI", Arial, sans-serif; color:#f7faff; background:#070b1f; --mint:#84ffe1; }
+@font-face {
+  font-family: "Carmel UI Hebrew";
+  src: url("./fonts/CarmelUIHebrew-Regular.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0590-05FF;
+}
+:root { color-scheme:dark; font: 15px "Segoe UI", "Carmel UI Hebrew", Arial, sans-serif; color:#f7faff; background:#070b1f; --mint:#84ffe1; }
 * { box-sizing:border-box }
 body { margin:0; overflow:hidden; user-select:none }
 canvas { display:block; width:100vw; height:100dvh; outline:none; touch-action:none }

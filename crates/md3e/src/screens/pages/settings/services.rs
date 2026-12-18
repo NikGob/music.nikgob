@@ -62,17 +62,38 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     stream_cache(ui, state, p, out);
 }
 
-/// «Кэш стриминга»: its limit per service and «Очистить».
+/// «Кэш стриминга»: its limit per service, current disk usage, and «Очистить».
 fn stream_cache(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
     let st = i18n::settings_tabs();
+    let loc = rows::current_locale(ui.ctx());
     let used = state.stream_cache_bytes;
+    let usage = if used > 0 {
+        let sz = nikgob_view::size_in(loc, used);
+        match loc {
+            i18n::Locale::Ru => format!("Занято: {sz}"),
+            i18n::Locale::En => format!("Used: {sz}"),
+        }
+    } else {
+        match loc {
+            i18n::Locale::Ru => "Пусто".to_owned(),
+            i18n::Locale::En => "Empty".to_owned(),
+        }
+    };
     let limit = p.stream_cache_mb.min(4000) as f32;
     let clear = |ui: &mut Ui| {
         if ui.add(Button::new(i18n::common().clear).style(Style::Text).enabled(used > 0).id_salt("stream-cache-clear")).clicked() {
             out.push(Command::ClearStreamCache);
         }
     };
-    if let Some(v) = rows::slider_with(ui, Id::StreamCache, limit, Num::new(0.0, 4000.0, 100.0, 0, st.suffix_mb), 104.0, clear) {
+    if let Some(v) = rows::slider_note_with(
+        ui,
+        Id::StreamCache,
+        Some(Note::Value(&usage)),
+        limit,
+        Num::new(0.0, 4000.0, 100.0, 0, st.suffix_mb),
+        104.0,
+        clear,
+    ) {
         p.stream_cache_mb = v as u32;
     }
 }
@@ -667,34 +688,36 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
             ui.set_width(ui.available_width().min(640.0));
             ui.label(TypeRole::BodySmall.style().rich_para(st.lb_token_hint, s.on_surface_variant));
             ui.add_space(6.0);
-            let mut field = TextField::new(&mut pages.listenbrainz_token, st.token_label).password(true);
-            if p.listenbrainz_configured {
-                field = field.placeholder(st.saved);
-            }
-            field.width(ui.available_width().min(420.0)).id_salt("svc-lb-token").show(ui);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if ui
-                    .add(
-                        Button::new(i18n::common().save)
-                            .style(Style::Tonal)
-                            .size(Size::S)
-                            .enabled(!pages.listenbrainz_token.trim().is_empty())
-                            .id_salt("svc-lb-save"),
-                    )
-                    .clicked()
-                {
-                    out.push(Command::SetListenbrainzToken(std::mem::take(&mut pages.listenbrainz_token).trim().to_owned()));
+            rows::block(ui, Id::ListenbrainzToken, |ui| {
+                let mut field = TextField::new(&mut pages.listenbrainz_token, st.token_label).password(true);
+                if p.listenbrainz_configured {
+                    field = field.placeholder(st.saved);
                 }
-                if p.listenbrainz_configured
-                    && ui
-                        .add(Button::new(st.remove_token).style(Style::Text).size(Size::S).id_salt("svc-lb-clear"))
+                field.width(ui.available_width().min(420.0)).id_salt("svc-lb-token").show(ui);
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui
+                        .add(
+                            Button::new(i18n::common().save)
+                                .style(Style::Tonal)
+                                .size(Size::S)
+                                .enabled(!pages.listenbrainz_token.trim().is_empty())
+                                .id_salt("svc-lb-save"),
+                        )
                         .clicked()
-                {
-                    pages.listenbrainz_token.clear();
-                    out.push(Command::SetListenbrainzToken(String::new()));
-                }
+                    {
+                        out.push(Command::SetListenbrainzToken(std::mem::take(&mut pages.listenbrainz_token).trim().to_owned()));
+                    }
+                    if p.listenbrainz_configured
+                        && ui
+                            .add(Button::new(st.remove_token).style(Style::Text).size(Size::S).id_salt("svc-lb-clear"))
+                            .clicked()
+                    {
+                        pages.listenbrainz_token.clear();
+                        out.push(Command::SetListenbrainzToken(String::new()));
+                    }
+                });
             });
         });
         ui.add_space(6.0);
@@ -767,11 +790,13 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
                 ui.set_width(ui.available_width().min(640.0));
                 ui.label(TypeRole::BodySmall.style().rich_para(st.lfm_api_hint, s.on_surface_variant));
                 ui.add_space(6.0);
-                let mut key_field = TextField::new(&mut pages.lastfm_key, st.api_key_label).password(true);
-                if p.lastfm_configured {
-                    key_field = key_field.placeholder(st.saved);
-                }
-                key_field.width(ui.available_width().min(420.0)).id_salt("svc-lfm-key").show(ui);
+                rows::block(ui, Id::LastfmKey, |ui| {
+                    let mut key_field = TextField::new(&mut pages.lastfm_key, st.api_key_label).password(true);
+                    if p.lastfm_configured {
+                        key_field = key_field.placeholder(st.saved);
+                    }
+                    key_field.width(ui.available_width().min(420.0)).id_salt("svc-lfm-key").show(ui);
+                });
                 ui.add_space(6.0);
                 rows::block(ui, Id::LastfmSecret, |ui| {
                     let mut sec_field = TextField::new(&mut pages.lastfm_secret, "Shared Secret").password(true);
@@ -1048,11 +1073,16 @@ pub(crate) fn cookies_fields(ui: &mut Ui, p: &Prefs, pages: &mut PageState, can:
     });
 }
 
-/// «Импорт истории»: the export files (years of listening; where to get
-/// them is in the ⓘ) and the YouTube Music library's songs.
+/// «Импорт истории»: the export files (years of listening; with a brief inline
+/// format hint and full instructions in the ⓘ) and the YouTube Music library's songs.
 fn imports(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     let t = i18n::settings_tabs();
     let exp = i18n::export_import();
+    let loc = rows::current_locale(ui.ctx());
+    let hint = match loc {
+        i18n::Locale::Ru => "Подходит .zip или папка: Spotify («Расширенная история стриминга») и Google Takeout (YouTube / YouTube Music).",
+        i18n::Locale::En => "Accepts a .zip or folder: Spotify (“Extended streaming history”) and Google Takeout (YouTube / YouTube Music).",
+    };
     group(ui, t.g_import_history);
     row(ui, Id::ImportFiles, |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -1070,6 +1100,10 @@ fn imports(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
             );
         }
     });
+    if rows::shown(ui.ctx(), Id::ImportFiles) {
+        let s = Theme::get(ui.ctx()).scheme;
+        ui.add(egui::Label::new(TypeRole::BodySmall.style().rich_para(hint, s.on_surface_variant)).wrap());
+    }
     switch(ui, Id::ImportSavedSongs, &mut p.import_saved_songs);
 }
 

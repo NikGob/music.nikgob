@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nikgob_core::i18n::update_in;
-use nikgob_view::{InstallUpdateRequest, ReleaseOffer, UpdateStatus};
+use nikgob_view::{Command, InstallUpdateRequest, ReleaseOffer, ToastKind, UpdateStatus};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -42,6 +42,10 @@ pub(crate) struct Updater {
     etag: Option<String>,
     skipped_version: Option<String>,
     install_req_id: u64,
+    /// Last `(version, html_url)` sent to the platform installer so an explicit
+    /// "Open release" action on an install-error toast can open GitHub even
+    /// after `status` transitions to `UpdateStatus::Error`.
+    last_install_fallback: Option<(String, String)>,
     api_url: String,
     updates_dir: PathBuf,
 }
@@ -57,6 +61,7 @@ impl Updater {
             etag,
             skipped_version,
             install_req_id: 0,
+            last_install_fallback: None,
             api_url: DEFAULT_API_URL.to_owned(),
             updates_dir,
         }
@@ -125,6 +130,10 @@ impl PlatformKind {
 
     pub const fn can_auto_install(self) -> bool {
         matches!(self, Self::WindowsX64 | Self::AndroidArm64)
+    }
+
+    pub const fn auto_install_after_download(self) -> bool {
+        matches!(self, Self::AndroidArm64)
     }
 
     fn matches_asset(self, name: &str) -> bool {
@@ -332,6 +341,10 @@ async fn fetch_latest_release(
         .take(2_500)
         .collect::<String>();
 
+    let can_auto = can_auto_install_on(
+        platform,
+        std::env::current_exe().ok().as_deref(),
+    );
     let offer = ReleaseOffer {
         version,
         tag: rel.tag_name,
@@ -340,7 +353,7 @@ async fn fetch_latest_release(
         asset_name: matched.map(|a| a.name.clone()),
         asset_url: matched.map(|a| a.browser_download_url.clone()),
         asset_size: matched.map(|a| a.size),
-        can_auto_install: matched.is_some() && sha256.is_some() && platform.can_auto_install(),
+        can_auto_install: matched.is_some() && sha256.is_some() && can_auto,
         sha256,
     };
     Ok(CheckOutcome::Available { offer, etag: new_etag })
@@ -413,6 +426,35 @@ fn should_keep_existing_status(current: &UpdateStatus, incoming_version: &str) -
         }
         _ => false,
     }
+}
+
+/// Returns true when the running binary lives in an immutable NixOS `/nix/store/`
+/// path where in-place binary replacement cannot work.
+fn is_nixos_store_exe(exe: &Path) -> bool {
+    let normalized = exe.to_string_lossy().replace('\\', "/");
+    normalized.starts_with("/nix/store/")
+}
+
+fn can_auto_install_on(platform: PlatformKind, current_exe: Option<&Path>) -> bool {
+    if current_exe.is_some_and(is_nixos_store_exe) {
+        return false;
+    }
+    platform.can_auto_install()
+}
+
+/// Whether `request_platform_install` should pop the working "Applying update…"
+/// toast immediately. On Desktop (Windows), `updater::apply` runs synchronously
+/// on the next frame and either quits immediately (`Restarting`) or reports
+/// `UpdateInstallFailed`, so popping a sticky working toast beforehand causes
+/// false spinners when applying fails or opens an external URL.
+fn should_show_applying_toast(platform: PlatformKind, has_local_file: bool) -> bool {
+    has_local_file && matches!(platform, PlatformKind::AndroidArm64)
+}
+
+fn clear_applying_toasts(state: &mut nikgob_view::ViewState, applying_text: &str) {
+    state
+        .toasts
+        .retain(|t| !(t.kind == ToastKind::Working && t.text == applying_text));
 }
 
 impl Worker {
@@ -637,13 +679,17 @@ impl Worker {
                 match res {
                     Ok(path) => {
                         log::info!("updater: downloaded {} to {}", version, path.display());
+                        let auto_install = PlatformKind::current().auto_install_after_download();
                         w.publish(|s| {
                             s.update.status = UpdateStatus::ReadyToInstall {
                                 version: version.clone(),
-                                file_path: path,
+                                file_path: path.clone(),
                                 html_url: html_url.clone(),
                             };
                         });
+                        if auto_install {
+                            w.request_platform_install(version, Some(path), html_url);
+                        }
                     }
                     Err(err) => {
                         log::warn!("updater: download failed: {err}");
@@ -664,14 +710,44 @@ impl Worker {
                 Some((version, Some(file_path), html_url))
             }
             UpdateStatus::Available(offer) => Some((offer.version, None, offer.html_url)),
+            UpdateStatus::Error(_) => self
+                .updater
+                .last_install_fallback
+                .clone()
+                .map(|(version, html_url)| (version, None, html_url)),
             _ => None,
         };
         let Some((version, file_path, fallback_url)) = ready else { return };
         self.request_platform_install(version, file_path, fallback_url);
     }
 
+    pub(crate) fn update_install_failed(&mut self, reason: String) {
+        log::warn!("updater: platform install failed: {reason}");
+        let fallback = match self.state.read().update.status.clone() {
+            UpdateStatus::ReadyToInstall { version, html_url, .. } => Some((version, html_url)),
+            UpdateStatus::Available(offer) => Some((offer.version, offer.html_url)),
+            _ => self.updater.last_install_fallback.clone(),
+        };
+        if fallback.is_some() {
+            self.updater.last_install_fallback = fallback.clone();
+        }
+        let u = update_in(self.locale());
+        let applying = u.applying_toast;
+        let err_msg = format!("{}: {reason}", u.failed_prefix);
+        let action = fallback
+            .filter(|(_, url)| url.starts_with("https://") || url.starts_with("http://"))
+            .map(|_| (u.open_release_btn.to_owned(), Command::InstallReadyUpdate));
+        self.publish(|s| {
+            clear_applying_toasts(s, applying);
+            s.update.status = UpdateStatus::Error(reason);
+        });
+        self.push_toast(ToastKind::Error, err_msg, action, None, true);
+    }
+
     fn request_platform_install(&mut self, version: String, file_path: Option<PathBuf>, fallback_url: String) {
         self.updater.install_req_id = self.updater.install_req_id.wrapping_add(1).max(1);
+        self.updater.last_install_fallback = Some((version.clone(), fallback_url.clone()));
+        let show_applying = should_show_applying_toast(PlatformKind::current(), file_path.is_some());
         let req = InstallUpdateRequest {
             id: self.updater.install_req_id,
             version,
@@ -682,7 +758,9 @@ impl Worker {
         self.publish(|s| {
             s.install_update = Some(req);
         });
-        self.toast_work(applying, None);
+        if show_applying {
+            self.toast_work(applying, None);
+        }
     }
 }
 
@@ -994,5 +1072,65 @@ mod tests {
         assert!(!should_keep_existing_status(&downloading, "0.1.9"));
 
         assert!(!should_keep_existing_status(&UpdateStatus::Idle, "0.1.8"));
+    }
+
+    #[test]
+    fn auto_install_after_download_is_enabled_only_on_android() {
+        assert!(PlatformKind::AndroidArm64.auto_install_after_download());
+        assert!(!PlatformKind::WindowsX64.auto_install_after_download());
+        assert!(!PlatformKind::LinuxX64.auto_install_after_download());
+        assert!(!PlatformKind::LinuxArm64Daemon.auto_install_after_download());
+        assert!(!PlatformKind::Other.auto_install_after_download());
+    }
+
+    #[test]
+    fn nixos_store_exe_never_enables_auto_install() {
+        let nix = Path::new("/nix/store/123456-music.nikgob-0.2.1/bin/nikgob");
+        assert!(is_nixos_store_exe(nix));
+        assert!(!can_auto_install_on(PlatformKind::LinuxX64, Some(nix)));
+        assert!(!can_auto_install_on(PlatformKind::WindowsX64, Some(nix)));
+        assert!(can_auto_install_on(
+            PlatformKind::WindowsX64,
+            Some(Path::new(r"C:\Users\PC\Documents\GitHub\music.nikgob\target\release\nikgob.exe"))
+        ));
+        assert!(can_auto_install_on(PlatformKind::AndroidArm64, None));
+    }
+
+    #[test]
+    fn applying_toast_suppressed_on_desktop_and_external_open() {
+        assert!(!should_show_applying_toast(PlatformKind::WindowsX64, true));
+        assert!(!should_show_applying_toast(PlatformKind::WindowsX64, false));
+        assert!(!should_show_applying_toast(PlatformKind::LinuxX64, false));
+        assert!(!should_show_applying_toast(PlatformKind::AndroidArm64, false));
+        assert!(should_show_applying_toast(PlatformKind::AndroidArm64, true));
+    }
+
+    #[test]
+    fn clear_applying_toasts_removes_only_sticky_applying_toast() {
+        let mut st = nikgob_view::ViewState::default();
+        let applying = update_in(nikgob_core::i18n::Locale::Ru).applying_toast;
+        st.toasts.push(nikgob_view::Toast {
+            id: 1,
+            text: applying.to_owned(),
+            action: None,
+            open: None,
+            at: Instant::now(),
+            kind: ToastKind::Working,
+            long: false,
+            again: 0,
+        });
+        st.toasts.push(nikgob_view::Toast {
+            id: 2,
+            text: "Другое уведомление".to_owned(),
+            action: None,
+            open: None,
+            at: Instant::now(),
+            kind: ToastKind::Info,
+            long: false,
+            again: 0,
+        });
+        clear_applying_toasts(&mut st, applying);
+        assert_eq!(st.toasts.len(), 1);
+        assert_eq!(st.toasts[0].id, 2);
     }
 }

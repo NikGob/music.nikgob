@@ -45,6 +45,34 @@ pub fn width(expansion: f32) -> f32 {
     COLLAPSED_WIDTH + (EXPANDED_WIDTH - COLLAPSED_WIDTH) * expansion
 }
 
+struct ItemGeometry {
+    collapsed: Rect,
+    expanded: Rect,
+    indicator: Rect,
+    hit: Rect,
+}
+
+fn item_geometry(origin: egui::Pos2, label_width: f32, k: f32) -> ItemGeometry {
+    let center = origin + vec2(COLLAPSED_WIDTH * 0.5, 16.0);
+    let collapsed = Rect::from_center_size(center, vec2(56.0, 32.0));
+    // Include the label 4 dp below the pill, but leave the rail gutters inert.
+    let collapsed_hit = Rect::from_center_size(center + vec2(0.0, 12.0), vec2(72.0, 56.0));
+    let expanded = Rect::from_min_size(
+        origin + vec2(12.0, 0.0),
+        vec2(16.0 + 24.0 + 12.0 + label_width + 20.0, 56.0),
+    );
+    ItemGeometry {
+        collapsed,
+        expanded,
+        indicator: lerp_rect(collapsed, expanded, k),
+        hit: lerp_rect(collapsed_hit, expanded, k),
+    }
+}
+
+fn item_step(k: f32) -> f32 {
+    76.0 - 16.0 * k
+}
+
 impl NavRail<'_> {
     pub fn show(self, ui: &mut Ui) -> RailOutput {
         let ctx = ui.ctx().clone();
@@ -134,23 +162,14 @@ impl NavRail<'_> {
             let draw = |ui: &mut Ui, items: &[RailItem<'_>], selected: Option<usize>, y: &mut f32, group: &str| {
                 let mut clicked = None;
                 for (i, item) in items.iter().enumerate() {
-                    let item_h = 56.0 + 8.0 * (1.0 - k);
-                    let row = Rect::from_min_size(pos2(full.left(), *y), vec2(full.width(), item_h));
-                    // Indicator: 56×32 centred at the top (collapsed) → a pill 56
-                    // tall hugging icon and label (expanded).
-                    let ind_c = Rect::from_center_size(
-                        pos2(full.left() + COLLAPSED_WIDTH * 0.5, row.top() + 16.0),
-                        vec2(56.0, 32.0),
-                    );
                     let expanded = (k > 0.0).then(|| rail_label(ui, item.label, TypeRole::LabelLarge));
                     let label_w = expanded.as_ref().map_or(0.0, |g| g.size().x);
-                    let ind_e = Rect::from_min_size(
-                        pos2(full.left() + 12.0, row.top()),
-                        vec2(16.0 + 24.0 + 12.0 + label_w + 20.0, 56.0),
-                    );
-                    let ind = lerp_rect(ind_c, ind_e, k);
+                    let ItemGeometry { collapsed: ind_c, expanded: ind_e, indicator: ind, hit } =
+                        item_geometry(pos2(full.left(), *y), label_w, k);
                     let id = self.id.with((group, i));
-                    let resp = ui.interact(ind.union(row.shrink2(vec2(8.0, 0.0))), id, Sense::click());
+                    let resp = ui.interact(hit, id, Sense::click());
+                    // egui also considers nearby widgets in the empty margins.
+                    let hovered = resp.hover_pos().is_some_and(|p| hit.contains(p));
                     let is_sel = selected == Some(i);
                     let sel_k = anim::fraction(
                         ui.ctx(),
@@ -159,12 +178,9 @@ impl NavRail<'_> {
                         theme.motion.fast_spatial,
                     );
                     if sel_k > 0.001 {
-                        // The pill grows from its centre.
-                        let grown = Rect::from_center_size(
-                            ind.center(),
-                            vec2(ind.width() * sel_k.clamp(0.0, 1.2), ind.height()),
-                        );
+                        // Keep spring overshoot inside the indicator.
                         let ak = sel_k.clamp(0.0, 1.0);
+                        let grown = Rect::from_center_size(ind.center(), vec2(ind.width() * ak, ind.height()));
                         let stroke = if sel_stroke.is_empty() {
                             Stroke::NONE
                         } else {
@@ -182,9 +198,9 @@ impl NavRail<'_> {
                     let layer = anim::fraction(
                         ui.ctx(),
                         id.with("l"),
-                        if resp.is_pointer_button_down_on() {
+                        if hovered && resp.is_pointer_button_down_on() {
                             state::PRESSED
-                        } else if resp.hovered() {
+                        } else if hovered {
                             state::HOVER
                         } else {
                             0.0
@@ -213,19 +229,21 @@ impl NavRail<'_> {
                         let at = pos2(ind_e.left() + 52.0, ind_e.center().y - g.size().y * 0.5);
                         ui.painter().with_clip_rect(ind_e).galley(at, g, content.gamma_multiply(k));
                     }
-                    if resp.clicked() {
+                    if resp.clicked() && resp.interact_pointer_pos().is_none_or(|p| hit.contains(p)) {
                         clicked = Some(i);
                     }
-                    let resp = if k < 0.5 { resp.on_hover_text(item.label) } else { resp };
-                    let _ = resp;
-                    *y = row.bottom() + 4.0 + 8.0 * (1.0 - k);
+                    if k < 0.5 && hovered {
+                        resp.on_hover_text(item.label);
+                    }
+                    *y += item_step(k);
                 }
                 clicked
             };
 
             out.clicked = draw(ui, self.items, self.selected, &mut y, "item");
-            let bottom_h = self.bottom.len() as f32 * 68.0 + 16.0;
-            let mut by = full.bottom() - bottom_h;
+            // Keep the last destination anchored even when several share the bottom group.
+            let bottom_h = 84.0 + self.bottom.len().saturating_sub(1) as f32 * item_step(k);
+            let mut by = (full.bottom() - bottom_h).max(y);
             out.bottom_clicked = draw(ui, self.bottom, self.bottom_selected, &mut by, "bottom");
             out
         };
@@ -262,4 +280,44 @@ pub fn badge(ui: &Ui, left_center: egui::Pos2, n: u32, s: &crate::ColorScheme) {
         galley,
         fg,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapsed_target_wraps_pill_and_label_inside_rail() {
+        let origin = pos2(10.0, 40.0);
+        let item = item_geometry(origin, 0.0, 0.0);
+        let rail = Rect::from_min_size(origin, vec2(COLLAPSED_WIDTH, item_step(0.0)));
+        assert_eq!(item.indicator.size(), vec2(56.0, 32.0));
+        assert_eq!(item.indicator.center(), origin + vec2(48.0, 16.0));
+        assert_eq!(item.hit.size(), vec2(72.0, 56.0));
+        assert_eq!(item.hit.left() - rail.left(), 12.0);
+        assert_eq!(rail.right() - item.hit.right(), 12.0);
+        assert!(item.hit.contains_rect(item.indicator));
+        let label = Rect::from_min_size(origin + vec2(14.0, 36.0), vec2(68.0, 16.0));
+        assert!(item.hit.contains_rect(label));
+    }
+
+    #[test]
+    fn indicator_and_hit_interpolate_to_expanded_pill_without_overlap() {
+        let origin = pos2(8.0, 20.0);
+        for step in 0..=16 {
+            let k = step as f32 / 16.0;
+            let item = item_geometry(origin, 80.0, k);
+            assert_eq!(item.indicator.min, origin + vec2(20.0 - 8.0 * k, 0.0));
+            assert_eq!(item.indicator.size(), vec2(56.0 + 96.0 * k, 32.0 + 24.0 * k));
+            assert_eq!(item.hit.size(), vec2(72.0 + 80.0 * k, 56.0));
+            assert!(item.hit.contains_rect(item.indicator));
+            assert!(item.hit.right() < origin.x + width(k));
+            let next = item_geometry(origin + vec2(0.0, item_step(k)), 60.0, k);
+            assert!(!item.hit.intersects(next.hit));
+            assert_eq!(next.hit.top() - item.hit.bottom(), 20.0 - 16.0 * k);
+        }
+        let expanded = item_geometry(origin, 80.0, 1.0);
+        assert_eq!(expanded.hit, expanded.indicator);
+        assert_eq!(expanded.hit, Rect::from_min_size(origin + vec2(12.0, 0.0), vec2(152.0, 56.0)));
+    }
 }

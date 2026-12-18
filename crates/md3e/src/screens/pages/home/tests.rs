@@ -208,7 +208,7 @@ fn the_home_has_no_explanatory_lines() {
     for local_only in [false, true] {
         st.prefs.mixes_downloaded_only = local_only;
         let page = texts(&st, 1280.0);
-        assert!(page.contains("Миксы для тебя") && page.contains("Как к тебе обращаться?"), "titles stay ({local_only})");
+        assert!(page.contains("В ротации") && page.contains("Как к тебе обращаться?"), "titles stay ({local_only})");
         for q in quiet {
             assert!(!page.contains(q), "«{q}» on the home with «Только скачанное» {local_only}");
         }
@@ -336,7 +336,7 @@ fn the_mixes_are_one_row() {
     assert!(liked_playlist(&st).is_none());
     for width in [900.0, 1280.0, 1700.0] {
         let page = texts(&st, width);
-        assert!(!page.contains("Миксы дня") && page.contains("Миксы для тебя"), "{width}");
+        assert!(!page.contains("Миксы дня") && page.contains("В ротации"), "{width}");
         assert!(page.contains("Микс дня") && page.contains("Хип-хоп микс"), "{width}");
         assert!(!page.contains("Любимые"), "{width}");
     }
@@ -362,6 +362,25 @@ fn the_mixes_are_one_row() {
     let (liked_at, wave_at, mix_at) = (page.find("5 треков").unwrap(), page.rfind("Моя волна").unwrap(), page.find("На вечер").unwrap());
     assert!(liked_at < wave_at && wave_at < mix_at, "{page}");
     assert_eq!(page.matches("Моя волна").count(), 1, "only the card");
+
+    // Frequently played user playlists sit right after «Любимые» and before «Моя волна».
+    st.home.top_playlists = vec![nikgob_view::PlaylistCard {
+        id: nikgob_view::PlaylistId::new(),
+        name: "Ночной дрифт".into(),
+        cover: None,
+        covers: Vec::new(),
+        track_count: 14,
+        pinned: false,
+        cover_mode: Default::default(),
+        service: None,
+    }];
+    let page = texts(&st, 1280.0);
+    let (liked_at, pl_at, wave_at) = (
+        page.find("5 треков").unwrap(),
+        page.find("Ночной дрифт").unwrap(),
+        page.rfind("Моя волна").unwrap(),
+    );
+    assert!(liked_at < pl_at && pl_at < wave_at, "{page}");
 }
 
 /// «Слушать снова» and «Новое для тебя» stand in columns of two songs,

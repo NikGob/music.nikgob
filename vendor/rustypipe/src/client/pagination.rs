@@ -741,4 +741,21 @@ mod tests {
         );
         insta::assert_ron_snapshot!(format!("map_{name}"), paginator);
     }
+
+    #[test]
+    fn map_continuation_grid_without_items_field() {
+        for raw in [
+            r#"{"continuationContents":{"gridContinuation":{}}}"#,
+            r#"{"continuationContents":{"sectionListContinuation":{"contents":[{"gridRenderer":{}}]}}}"#,
+        ] {
+            let cont: response::MusicContinuation = serde_json::from_str(raw).unwrap();
+            let map_res: MapResult<Paginator<MusicItem>> =
+                cont.map_response(&MapRespCtx::test("")).unwrap();
+            let paginator: Paginator<MusicPlaylistItem> =
+                map_ytm_paginator(map_res.c, ContinuationEndpoint::MusicBrowse);
+            assert!(paginator.items.is_empty());
+            assert!(paginator.ctoken.is_none());
+            assert!(map_res.warnings.is_empty());
+        }
+    }
 }

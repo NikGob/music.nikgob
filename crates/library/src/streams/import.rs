@@ -166,6 +166,17 @@ fn fnv(seed: u64, bytes: &[u8]) -> u64 {
 /// the same on every run and every device.
 pub fn event_id(ts: UnixMs, track: TrackId, kind: EventType) -> EventId {
     let key = format!("{ts}|{track}|{}", kind.as_str());
+    hash_event_id(&key)
+}
+
+/// Deterministic UUIDv8 for the `ordinal`-th (1-based) daily-granularity
+/// imported event of `track` on UTC `day`.
+fn daily_event_id(day: i64, track: TrackId, kind: EventType, ordinal: usize) -> EventId {
+    let key = format!("daily|{day}|{track}|{}|{ordinal}", kind.as_str());
+    hash_event_id(&key)
+}
+
+fn hash_event_id(key: &str) -> EventId {
     let hi = fnv(0xcbf2_9ce4_8422_2325, key.as_bytes());
     let lo = fnv(0x6c62_272e_07bb_0142, key.as_bytes());
     let mut bytes = [0u8; 16];
@@ -288,6 +299,122 @@ impl Library {
                 )?;
                 if !known && insert_event(tx, e)? {
                     new += 1;
+                }
+            }
+            Ok(new)
+        })
+    }
+
+    /// Stores day-granularity imported plays (`(start, end)` pairs, e.g. from
+    /// YouTube Music `FEmusic_history`), matching exact existing `(track_id, ts)`
+    /// hits first and then subtracting remaining `(track_id, utc_day)`
+    /// multiplicity against both previously imported and local non-guest
+    /// `start` events on the same UTC day. New plays receive collision-free
+    /// daily-ordinal UUIDs so shifted synthetic timestamps never duplicate or
+    /// silently drop genuine repeat plays. Returns how many plays were newly
+    /// inserted.
+    pub fn import_daily_plays(&self, plays: &[(Event, Event)]) -> Result<usize> {
+        if plays.is_empty() {
+            return Ok(0);
+        }
+        const DAY_MS: i64 = 86_400_000;
+        struct DayState {
+            remaining_existing: usize,
+            next_ordinal: usize,
+            exact_ts_counts: std::collections::HashMap<i64, usize>,
+        }
+        self.write(|tx| {
+            let mut days: std::collections::HashMap<(TrackId, i64), DayState> =
+                std::collections::HashMap::new();
+            let mut ts_stmt = tx.prepare_cached(
+                "SELECT ts FROM event
+                  WHERE track_id = ?1
+                    AND type = 'start'
+                    AND ts >= ?2 AND ts < ?3
+                    AND coalesce(actor, 'owner') <> 'guest'",
+            )?;
+            for (start, _) in plays {
+                let day = start.ts.div_euclid(DAY_MS);
+                let key = (start.track_id, day);
+                if days.contains_key(&key) {
+                    continue;
+                }
+                let day_start = day.saturating_mul(DAY_MS);
+                let day_end = day_start.saturating_add(DAY_MS);
+                let mut exact_ts_counts: std::collections::HashMap<i64, usize> =
+                    std::collections::HashMap::new();
+                let mut total = 0usize;
+                let rows = ts_stmt.query_map(
+                    params![start.track_id.to_string(), day_start, day_end],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                for row in rows {
+                    let ts = row?;
+                    *exact_ts_counts.entry(ts).or_insert(0) += 1;
+                    total += 1;
+                }
+                days.insert(
+                    key,
+                    DayState {
+                        remaining_existing: total,
+                        next_ordinal: total,
+                        exact_ts_counts,
+                    },
+                );
+            }
+            drop(ts_stmt);
+
+            let mut skip = vec![false; plays.len()];
+            // Pass 1: match exact existing `(track_id, ts)` rows first so an
+            // already-stored timestamp consumes its own slot rather than
+            // skipping a genuine new repeat play earlier in the batch.
+            for (idx, (start, _)) in plays.iter().enumerate() {
+                let key = (start.track_id, start.ts.div_euclid(DAY_MS));
+                let state = days.get_mut(&key).expect("populated above");
+                if let Some(count) = state.exact_ts_counts.get_mut(&start.ts)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    state.remaining_existing = state.remaining_existing.saturating_sub(1);
+                    skip[idx] = true;
+                }
+            }
+
+            // Pass 2: subtract remaining daily multiplicity and insert genuine
+            // new plays with collision-free daily-ordinal UUIDs.
+            let mut id_taken_stmt =
+                tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE id = ?1 OR id = ?2)")?;
+            let mut new = 0usize;
+            for (idx, (start, end)) in plays.iter().enumerate() {
+                if skip[idx] {
+                    continue;
+                }
+                let day = start.ts.div_euclid(DAY_MS);
+                let key = (start.track_id, day);
+                let state = days.get_mut(&key).expect("populated above");
+                if state.remaining_existing > 0 {
+                    state.remaining_existing -= 1;
+                    continue;
+                }
+                let (start_id, end_id) = loop {
+                    state.next_ordinal += 1;
+                    let sid = daily_event_id(day, start.track_id, start.event_type, state.next_ordinal);
+                    let eid = daily_event_id(day, end.track_id, end.event_type, state.next_ordinal);
+                    let taken: bool = id_taken_stmt.query_row(
+                        params![sid.to_string(), eid.to_string()],
+                        |r| r.get(0),
+                    )?;
+                    if !taken {
+                        break (sid, eid);
+                    }
+                };
+                let mut start = start.clone();
+                start.id = start_id;
+                let mut end = end.clone();
+                end.id = end_id;
+                if insert_event(tx, &start)? {
+                    new += 1;
+                    let _ = insert_event(tx, &end)?;
                 }
             }
             Ok(new)
@@ -665,6 +792,89 @@ mod tests {
         other.id = EventId::new();
         assert_eq!(lib.import_events(&[other]).unwrap(), 0);
         assert_eq!(lib.count_events().unwrap(), 2);
+    }
+
+    #[test]
+    fn daily_plays_deduplicate_shifted_reimports_and_local_plays() {
+        let lib = lib();
+        let tracks = FakeService::spotify().tracks();
+        let a = lib.upsert_stream_track(&tracks[0]).unwrap();
+        let b = lib.upsert_stream_track(&tracks[1]).unwrap();
+        let day_start = 20_804i64 * 86_400_000;
+        let mk_pair = |track: TrackId, ts: i64, len: u32| {
+            let mut s = event(track, ts, EventType::Start);
+            s.context_id = Some("import:youtube_recent".into());
+            let mut c = event(track, ts + i64::from(len), EventType::Complete);
+            c.position_ms = Some(len);
+            c.context_id = Some("import:youtube_recent".into());
+            (s, c)
+        };
+        // First import on day: A twice, B once.
+        let first = [
+            mk_pair(a, day_start + 12 * 3_600_000, 180_000),
+            mk_pair(b, day_start + 12 * 3_600_000 - 1_000, 150_000),
+            mk_pair(a, day_start + 12 * 3_600_000 - 2_000, 180_000),
+        ];
+        assert_eq!(lib.import_daily_plays(&first).unwrap(), 3);
+        // Re-import on the same UTC day with all synthetic timestamps shifted by -5 s:
+        // zero duplicates must be inserted.
+        let shifted = [
+            mk_pair(a, day_start + 12 * 3_600_000 - 5_000, 180_000),
+            mk_pair(b, day_start + 12 * 3_600_000 - 6_000, 150_000),
+            mk_pair(a, day_start + 12 * 3_600_000 - 7_000, 180_000),
+        ];
+        assert_eq!(lib.import_daily_plays(&shifted).unwrap(), 0);
+        assert_eq!(lib.count_events().unwrap(), 6);
+
+        // Local play of B on the next UTC day prevents re-importing B on that day.
+        let next_day = day_start + 86_400_000;
+        let local = Event::new(b, EventType::Start, next_day + 3_600_000, nikgob_core::model::DeviceId("pc".into()));
+        lib.record_event_raw(&local).unwrap();
+        let next_import = [mk_pair(b, next_day + 12 * 3_600_000, 150_000)];
+        assert_eq!(lib.import_daily_plays(&next_import).unwrap(), 0);
+    }
+
+    #[test]
+    fn daily_plays_match_exact_timestamps_first_and_never_drop_repeat_plays() {
+        let lib = lib();
+        let tracks = FakeService::spotify().tracks();
+        let a = lib.upsert_stream_track(&tracks[0]).unwrap();
+        let day_start = 20_805i64 * 86_400_000;
+        let t0 = day_start + 12 * 3_600_000;
+        let t1 = t0 - 1_000;
+        let mk_pair = |track: TrackId, ts: i64, len: u32| {
+            let mut s = event(track, ts, EventType::Start);
+            s.context_id = Some("import:youtube_recent".into());
+            let mut c = event(track, ts + i64::from(len), EventType::Complete);
+            c.position_ms = Some(len);
+            c.context_id = Some("import:youtube_recent".into());
+            (s, c)
+        };
+
+        // Pre-existing play at `t1` stored under legacy `event_id(t1, ...)`.
+        let (old_s, old_c) = mk_pair(a, t1, 180_000);
+        assert_eq!(lib.import_events(&[old_s, old_c]).unwrap(), 2);
+
+        // User plays `a` a second time today; batch lists the new play at `t0`
+        // before the previously-stored timestamp `t1`. Matching exact `(track, ts)`
+        // first must consume `t1` and insert `t0` instead of skipping `t0` and
+        // silently dropping `t1` via UUID collision.
+        let batch = [mk_pair(a, t0, 180_000), mk_pair(a, t1, 180_000)];
+        assert_eq!(lib.import_daily_plays(&batch).unwrap(), 1);
+        assert_eq!(lib.count_events().unwrap(), 4);
+        assert_eq!(lib.import_daily_plays(&batch).unwrap(), 0, "re-import is idempotent");
+
+        // Even if a third play clamps onto the exact same synthetic timestamp `t1`
+        // (same caller-supplied `event_id`), daily-ordinal UUIDs avoid collisions
+        // so the third play is still persisted.
+        let clamped_repeat = [
+            mk_pair(a, t0, 180_000),
+            mk_pair(a, t1, 180_000),
+            mk_pair(a, t1, 180_000),
+        ];
+        assert_eq!(lib.import_daily_plays(&clamped_repeat).unwrap(), 1);
+        assert_eq!(lib.count_events().unwrap(), 6);
+        assert_eq!(lib.import_daily_plays(&clamped_repeat).unwrap(), 0);
     }
 
     #[test]

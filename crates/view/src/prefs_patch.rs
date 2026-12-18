@@ -116,6 +116,8 @@ pub enum PrefPatch {
     NetBgPreviews(bool),
     /// Center-align lyrics on mobile.
     LyricsAlignCenter(bool),
+    /// Pull lyrics and timed captions from YouTube / Spotify streams.
+    LyricsFromStreams(bool),
     /// Default sleep timer duration in minutes (5..=120).
     SleepDefaultMins(u16),
     /// Whether non-word-synced tracks fall back to calm focus mode.
@@ -248,6 +250,7 @@ impl PrefPatch {
             Self::NetBgUpgrades(on) => p.net_bg_upgrades = *on,
             Self::NetBgPreviews(on) => p.net_bg_previews = *on,
             Self::LyricsAlignCenter(on) => p.lyrics_align_center = *on,
+            Self::LyricsFromStreams(on) => p.lyrics_from_streams = *on,
             Self::SleepDefaultMins(mins) => p.sleep_default_mins = (*mins).clamp(5, 120),
             Self::WaveSyllablesOnly(on) => p.wave_syllables_only = *on,
             Self::LyricsStyle(style) => p.lyrics_style = (*style).min(2),

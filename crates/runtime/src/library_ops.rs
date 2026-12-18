@@ -199,7 +199,7 @@ impl Worker {
     pub(crate) fn playlist_tracks(&mut self, id: PlaylistId, start: Option<TrackId>) -> (Vec<TrackId>, String) {
         if id == LIKED_PLAYLIST {
             let liked_name = nikgob_core::i18n::nav_in(self.locale()).liked.to_owned();
-            if !self.only_downloaded() {
+            if !self.library_only_downloaded() && !self.effective_offline() {
                 let ids = self.lib.liked_track_ids().unwrap_or_default();
                 return (ids, liked_name);
             }
@@ -611,18 +611,17 @@ impl Worker {
         self.turn.lap("tracklist");
     }
 
-    /// «Только скачанное» is on, of the home or of the library, or the player is offline.
-    pub(crate) fn only_downloaded(&self) -> bool {
-        if self.effective_offline() {
-            return true;
-        }
-        let p = &self.state.read().prefs;
-        p.mixes_downloaded_only || p.library_only_downloaded
+    /// Library's own «Только скачанное» filter (kept separate from Home's
+    /// `mixes_downloaded_only` so toggling the Home chip never silently strips
+    /// streaming tracks from a playlist or artist queue).
+    pub(crate) fn library_only_downloaded(&self) -> bool {
+        self.state.read().prefs.library_only_downloaded
     }
 
     /// What a list of tracks (a playlist, an artist's songs) plays: all of
-    /// it; under «Только скачанное» only its songs with a file and `start`
-    /// (returning empty when none qualify, never falling back to streaming);
+    /// it; under Library's «Только скачанное» only its downloaded songs —
+    /// unless the user explicitly tapped a streaming track while online, in
+    /// which case the full list queues so the playlist isn't silently gutted;
     /// when offline, only tracks with local or disk-cached audio.
     pub(crate) fn playable(&self, rows: &[nikgob_library::TrackRow], start: Option<TrackId>) -> Vec<TrackId> {
         if self.effective_offline() {
@@ -632,12 +631,15 @@ impl Worker {
                 .map(|r| r.id)
                 .collect();
         }
-        if self.only_downloaded() {
-            return rows
-                .iter()
-                .filter(|r| r.is_downloaded() || Some(r.id) == start)
-                .map(|r| r.id)
-                .collect();
+        if self.library_only_downloaded() {
+            let tapped_stream = start.is_some_and(|s| rows.iter().any(|r| r.id == s && !r.is_downloaded()));
+            if !tapped_stream {
+                return rows
+                    .iter()
+                    .filter(|r| r.is_downloaded() || Some(r.id) == start)
+                    .map(|r| r.id)
+                    .collect();
+            }
         }
         rows.iter().map(|r| r.id).collect()
     }

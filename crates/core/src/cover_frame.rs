@@ -44,8 +44,11 @@ pub fn is_frame(width: u32, height: u32) -> bool {
 /// each at least [`MIN_BAR`] of the side.
 pub fn content(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u32)> {
     let (w, h) = (width as usize, height as usize);
-    if w == 0 || h == 0 || rgba.len() < w * h * 4 || squarish(width, height) {
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return None;
+    }
+    if squarish(width, height) {
+        return uniform_pillarbox(w, h, rgba);
     }
     let dark = |x: usize, y: usize| {
         let i = (y * w + x) * 4;
@@ -65,7 +68,7 @@ pub fn content(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u
     let (top, bottom) = if top >= min_v && bottom >= min_v { (top, bottom) } else { (0, 0) };
     let (left, right) = if left >= min_h && right >= min_h { (left, right) } else { (0, 0) };
     if top + bottom + left + right == 0 {
-        return None;
+        return uniform_pillarbox(w, h, rgba);
     }
     let (cw, ch) = (w - left - right, h - top - bottom);
     // What is left must still be a picture.
@@ -73,6 +76,71 @@ pub fn content(width: u32, height: u32, rgba: &[u8]) -> Option<(u32, u32, u32, u
         return None;
     }
     Some((left as u32, top as u32, cw as u32, ch as u32))
+}
+
+/// Detects symmetric uniform neutral dark/grey pillarbox sidebars (e.g. a
+/// vertical cover padded with `#3c3c3c` bars into a square or 16:9 canvas)
+/// that have sharp contrast against the centered artwork.
+fn uniform_pillarbox(w: usize, h: usize, rgba: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let col_avg = |x: usize| -> [u8; 3] {
+        let mut sum = [0u64; 3];
+        for y in 0..h {
+            let i = (y * w + x) * 4;
+            sum[0] += u64::from(rgba[i]);
+            sum[1] += u64::from(rgba[i + 1]);
+            sum[2] += u64::from(rgba[i + 2]);
+        }
+        [(sum[0] / h as u64) as u8, (sum[1] / h as u64) as u8, (sum[2] / h as u64) as u8]
+    };
+    let bg_l = col_avg(0);
+    let bg_r = col_avg(w - 1);
+    let max_diff = |a: [u8; 3], b: [u8; 3]| {
+        a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])).max(a[2].abs_diff(b[2]))
+    };
+    // Both sidebars must share one uniform neutral dark/mid-dark shade (<= 96).
+    if max_diff(bg_l, bg_r) > 12 {
+        return None;
+    }
+    let bg = [
+        ((u16::from(bg_l[0]) + u16::from(bg_r[0])) / 2) as u8,
+        ((u16::from(bg_l[1]) + u16::from(bg_r[1])) / 2) as u8,
+        ((u16::from(bg_l[2]) + u16::from(bg_r[2])) / 2) as u8,
+    ];
+    let hi = bg[0].max(bg[1]).max(bg[2]);
+    let lo = bg[0].min(bg[1]).min(bg[2]);
+    if hi > 96 || hi - lo > 14 {
+        return None;
+    }
+    let matches_bg = |x: usize, y: usize| {
+        let i = (y * w + x) * 4;
+        rgba[i].abs_diff(bg[0]) <= 14 && rgba[i + 1].abs_diff(bg[1]) <= 14 && rgba[i + 2].abs_diff(bg[2]) <= 14
+    };
+    let col_bar = |x: usize| (0..h).filter(|&y| matches_bg(x, y)).count() as f32 >= BAR_SHARE * h as f32;
+    let left = (0..w).take_while(|&x| col_bar(x)).count();
+    if left == w {
+        return None;
+    }
+    let right = (0..w).rev().take_while(|&x| col_bar(x)).count();
+    let min_bar = (0.12 * w as f32).ceil() as usize;
+    let max_asym = (0.08 * w as f32).ceil() as usize;
+    if left < min_bar || right < min_bar || left.abs_diff(right) > max_asym {
+        return None;
+    }
+    let cw = w.saturating_sub(left + right);
+    if cw * 4 < w {
+        return None;
+    }
+    // Require clear contrast on the artwork edges right inside the bars so
+    // genuinely dark-edged album covers are never falsely cropped.
+    let inner_l = col_avg(left.min(w - 1));
+    let inner_r = col_avg((w - right).saturating_sub(1));
+    if max_diff(inner_l, bg) < 40 && max_diff(inner_r, bg) < 40 {
+        return None;
+    }
+    Some((left as u32, 0, cw as u32, h as u32))
 }
 
 #[cfg(test)]
@@ -124,5 +192,20 @@ mod tests {
         assert!(!is_frame(604, 600));
         assert!(!is_frame(604, 800), "a booklet's scan");
         assert!(!is_frame(0, 0));
+    }
+
+    #[test]
+    fn square_vertical_art_with_grey_pillarboxes_is_cropped() {
+        let (w, h) = (400u32, 400u32);
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                let i = ((py * w + px) * 4) as usize;
+                let inside = (90..310).contains(&px);
+                let v = if inside { 245u8 } else { 60u8 };
+                out[i..i + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        assert_eq!(content(w, h, &out), Some((90, 0, 220, 400)));
     }
 }

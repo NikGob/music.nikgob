@@ -61,6 +61,7 @@
             // Core services, streaming, downloads & mesh.
             S::SpotifyEnabled, S::Spotify, S::SpotifyPlayback, S::ImportSpotify, S::ImportFiles, S::StreamCache,
             S::LikeDownload, S::NoSeed, S::DownloadLimit,
+            S::DownloadSource(v::SourceKey::Bandcamp),
             S::MeshEnabled, S::MeshDevices, S::LowBandwidth, S::AppUpdates,
             S::DownloadToasts, S::Trash,
         ] {
@@ -71,7 +72,7 @@
             S::LyricsSoftStrength, S::LyricsSoftFade, S::LyricsGapWavesAuto, S::LyricsGapWaves, S::LyricsGapHeight, S::LyricsGapSize, S::LyricsReturn, S::WaveFallback,
             S::CoverDir, S::CoverSpinSpeed, S::CoverPulseStrength, S::RingStyle,
             S::AmbientStrength, S::BgCount, S::NpVolumeHold, S::TapWait, S::ToastTime,
-            S::DiscordRpc, S::Prowlarr, S::Soulseek, S::ApiEnabled, S::SeedRatio, S::FpsLimit,
+            S::DiscordRpc, S::LastfmKey, S::ListenbrainzToken, S::Prowlarr, S::Soulseek, S::ApiEnabled, S::SeedRatio, S::FpsLimit, S::FirstRun,
         ] {
             assert_eq!(id.level(), Level::Deep, "{id:?}");
         }
@@ -134,14 +135,30 @@
             (S::AlbumVersions, TAB_MUSIC),
             (S::PlayerButton(v::PlayerButton::Sound), TAB_LOOK),
             (S::NavRoot, TAB_LOOK),
-            (S::ApiEnabled, TAB_NET),
-            (S::ApiTokens, TAB_NET),
+            (S::ApiEnabled, TAB_SYSTEM),
+            (S::ApiTokens, TAB_SYSTEM),
+            (S::AppUpdates, TAB_SYSTEM),
+            (S::LowBandwidth, TAB_SYSTEM),
+            (S::NetBgPreviews, TAB_SYSTEM),
+            (S::FirstRun, TAB_SYSTEM),
+            (S::LastfmKey, TAB_SERVICES),
+            (S::ListenbrainzToken, TAB_SERVICES),
             (S::MeshKeepMasters, TAB_NET),
             (S::MeshDevices, TAB_NET),
+            (S::CloudBackupEnabled, TAB_NET),
         ] {
             assert_eq!(id.tab(), tab, "{id:?}");
         }
+        assert_eq!(TABS[TAB_LYRICS], nikgob_core::i18n::settings_in(Locale::Ru).tab_lyrics);
         assert!(stage_tab(TAB_LYRICS) && stage_tab(TAB_LOOK) && !stage_tab(TAB_SYSTEM));
+    }
+
+    #[test]
+    fn all_contains_no_duplicate_setting_ids() {
+        let mut seen = std::collections::HashSet::new();
+        for &id in ALL {
+            assert!(seen.insert(id), "duplicate SettingId in ALL: {id:?}");
+        }
     }
 
     /// A link to a developer row in a handout build, or to its group, goes

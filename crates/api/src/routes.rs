@@ -37,7 +37,7 @@ impl Shared {
     /// commands start or end is the actor's in the history.
     async fn answer_by(&self, actor: nikgob_view::ApiActor, commands: Vec<Command>) -> Result<Json<StateAnswer>, ApiError> {
         self.run_by(Some(actor), commands).await?;
-        Ok(Json(StateAnswer { state: self.snapshot() }))
+        Ok(Json(StateAnswer { state: self.snapshot().for_actor(actor) }))
     }
 
     fn playing(&self) -> bool {
@@ -58,8 +58,8 @@ impl Shared {
     responses((status = 200, body = PlayerState), (status = 401, body = crate::error::ErrorBody)),
     security(("bearer" = []))
 )]
-pub async fn state(State(sh): State<Arc<Shared>>) -> Json<PlayerState> {
-    Json(sh.snapshot())
+pub async fn state(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>) -> Json<PlayerState> {
+    Json(sh.snapshot().for_actor(caller.actor))
 }
 
 /// `POST /v1/player/play`.
@@ -171,6 +171,25 @@ pub async fn play(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Ca
     let b: PlayBody = body(&bytes)?;
     let kind = b.kind.unwrap_or_default();
     let mode = b.mode.unwrap_or_default();
+    let guest = caller.actor == nikgob_view::ApiActor::Guest;
+    if guest {
+        if b.output.as_deref().map(str::trim).is_some_and(|o| !o.is_empty()) {
+            return Err(ApiError::of(axum::http::StatusCode::FORBIDDEN, "forbidden", "Switching output is not available in guest mode"));
+        }
+        if matches!(kind, Kind::Wave | Kind::Part | Kind::Liked)
+            || (kind == Kind::Playlist
+                && b.id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|id| id.eq_ignore_ascii_case("liked") || id == nikgob_view::LIKED_PLAYLIST.to_string()))
+        {
+            return Err(ApiError::of(
+                axum::http::StatusCode::FORBIDDEN,
+                "forbidden",
+                "Personal mixes and liked songs are not available in guest mode",
+            ));
+        }
+    }
     if matches!(kind, Kind::Wave | Kind::Part) && mode != Mode::Replace {
         return Err(play::wave_not_queued());
     }
@@ -199,6 +218,16 @@ pub async fn play(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Ca
             None => blocking(move || play::find(&lib, &query, kind)).await?,
         })
     };
+    if guest
+        && let Some(ref target) = found
+        && matches!(target.kind, Kind::Wave | Kind::Part | Kind::Liked)
+    {
+        return Err(ApiError::of(
+            axum::http::StatusCode::FORBIDDEN,
+            "forbidden",
+            "Personal mixes and liked songs are not available in guest mode",
+        ));
+    }
     // The device the music is to play on is the target before it starts.
     let output = match output {
         Some(OutputPlan { target: Some((node, attach)), commands }) => {
@@ -210,7 +239,7 @@ pub async fn play(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Ca
     };
     let Some(target) = found else {
         sh.run_by(Some(caller.actor), output.into_iter().chain([Command::Play]).collect()).await?;
-        return Ok(Json(PlayAnswer { matched: None, state: sh.snapshot() }));
+        return Ok(Json(PlayAnswer { matched: None, state: sh.snapshot().for_actor(caller.actor) }));
     };
     // The shuffle asked for (or the kind's default) is set before the new
     // list is made: `play::commands` puts `ApiShuffle` first.
@@ -219,7 +248,7 @@ pub async fn play(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Ca
     // listening events they start once events have an actor.
     log::debug!("api: play {:?} by a token of {:?}", target.kind, caller.actor);
     sh.run_by(Some(caller.actor), commands).await?;
-    Ok(Json(PlayAnswer { matched: Some(target.matched()), state: sh.snapshot() }))
+    Ok(Json(PlayAnswer { matched: Some(target.matched()), state: sh.snapshot().for_actor(caller.actor) }))
 }
 
 #[utoipa::path(post, path = "/v1/player/pause", tag = "player", responses((status = 200, body = StateAnswer)), security(("bearer" = [])))]
@@ -333,14 +362,14 @@ pub fn volume_commands_with_cap(now: f32, muted: bool, max_vol: f32, b: &VolumeB
     responses((status = 200, body = StateAnswer), (status = 400, body = crate::error::ErrorBody)),
     security(("bearer" = []))
 )]
-pub async fn volume(State(sh): State<Arc<Shared>>, bytes: Bytes) -> Result<Json<StateAnswer>, ApiError> {
+pub async fn volume(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>, bytes: Bytes) -> Result<Json<StateAnswer>, ApiError> {
     let b: VolumeBody = body(&bytes)?;
     let (now, muted, max_vol) = {
         let st = sh.rt.state();
         (st.player.volume, st.player.muted, st.prefs.volume_boost.max_volume())
     };
     let commands = volume_commands_with_cap(now, muted, max_vol, &b)?;
-    sh.answer(commands).await
+    sh.answer_by(caller.actor, commands).await
 }
 
 /// `PUT /v1/player/duck`.
@@ -579,10 +608,21 @@ fn in_queue(st: &ViewState, entry: u64) -> bool {
     q.current_entry == Some(entry) || q.prev.iter().chain(&q.next).any(|e| e.entry == entry)
 }
 
+impl QueueAnswer {
+    pub fn for_actor(mut self, actor: nikgob_view::ApiActor) -> Self {
+        if actor == nikgob_view::ApiActor::Guest {
+            for item in self.prev.iter_mut().chain(self.current.iter_mut()).chain(self.next.iter_mut()) {
+                item.track.liked = false;
+            }
+        }
+        self
+    }
+}
+
 impl Shared {
-    fn queue_now(&self) -> QueueAnswer {
+    fn queue_now(&self, actor: nikgob_view::ApiActor) -> QueueAnswer {
         let st = self.rt.state();
-        queue_of(&st)
+        queue_of(&st).for_actor(actor)
     }
 
     fn has_entry(&self, entry: u64) -> bool {
@@ -596,8 +636,8 @@ fn entry_of(s: &str) -> Result<u64, ApiError> {
 }
 
 #[utoipa::path(get, path = "/v1/queue", tag = "queue", responses((status = 200, body = QueueAnswer)), security(("bearer" = [])))]
-pub async fn queue(State(sh): State<Arc<Shared>>) -> Json<QueueAnswer> {
-    Json(sh.queue_now())
+pub async fn queue(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>) -> Json<QueueAnswer> {
+    Json(sh.queue_now(caller.actor))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, ToSchema)]
@@ -638,7 +678,7 @@ pub async fn queue_add(State(sh): State<Arc<Shared>>, Extension(caller): Extensi
         QueueMode::Enqueue => Command::Enqueue(ids),
     };
     sh.run_by(Some(caller.actor), vec![c]).await?;
-    Ok(Json(sh.queue_now()))
+    Ok(Json(sh.queue_now(caller.actor)))
 }
 
 #[utoipa::path(
@@ -671,7 +711,7 @@ pub async fn queue_remove(State(sh): State<Arc<Shared>>, Extension(caller): Exte
         return Err(ApiError::not_found("No such place in the queue"));
     }
     sh.run_by(Some(caller.actor), vec![Command::RemoveFromQueue(entry)]).await?;
-    Ok(Json(sh.queue_now()))
+    Ok(Json(sh.queue_now(caller.actor)))
 }
 
 /// `POST /v1/queue/move`.
@@ -700,13 +740,13 @@ pub async fn queue_move(State(sh): State<Arc<Shared>>, Extension(caller): Extens
         return Err(ApiError::not_found("No such place in the queue"));
     }
     sh.run_by(Some(caller.actor), vec![Command::MoveInQueue { entry, anchor, after: b.after.unwrap_or(true) }]).await?;
-    Ok(Json(sh.queue_now()))
+    Ok(Json(sh.queue_now(caller.actor)))
 }
 
 #[utoipa::path(delete, path = "/v1/queue", tag = "queue", responses((status = 200, body = QueueAnswer)), security(("bearer" = [])))]
 pub async fn queue_clear(State(sh): State<Arc<Shared>>, Extension(caller): Extension<Caller>) -> Result<Json<QueueAnswer>, ApiError> {
     sh.run_by(Some(caller.actor), vec![Command::ClearQueue]).await?;
-    Ok(Json(sh.queue_now()))
+    Ok(Json(sh.queue_now(caller.actor)))
 }
 
 #[cfg(test)]

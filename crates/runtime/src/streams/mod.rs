@@ -816,6 +816,7 @@ impl Worker {
             Command::DownloadStream { tracks } => self.download_stream(&tracks),
             Command::DownloadStreamAlbum(album) => self.with_album(album, pages::Then::Download),
             Command::DownloadTracks(tracks) => self.download_tracks(&tracks),
+            Command::DownloadPlaylist(playlist) => self.download_playlist(playlist),
             Command::DownloadRelease(release) => self.download_release(release),
             Command::DownloadWholeRelease(release) => self.download_whole_release(release),
             Command::FollowStreamPlaylist(playlist) => self.with_playlist(playlist, pages::Then::Follow),

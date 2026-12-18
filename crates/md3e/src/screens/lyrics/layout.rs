@@ -541,7 +541,19 @@ pub(super) fn fixed_breaks(painter: &egui::Painter, id: egui::Id, text: &str, wr
     let mut job = LayoutJob::single_section(text.to_owned(), style_at(big).text_format(Color32::WHITE));
     job.wrap.max_width = wrap;
     let g = crate::typography::layout(painter, job);
-    let forced = g.rows.iter().map(|r| r.row.glyphs.iter().map(|gl| gl.chr).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let rtl = crate::typography::has_rtl(text);
+    // `g.rows` wraps in logical order with epaint's harfrust having reversed
+    // glyphs inside each RTL sub-run; `bidi_visual(&row_text)` flips word order
+    // to visual RTL while restoring per-word letters to logical for `fixed_layout`.
+    let forced = g
+        .rows
+        .iter()
+        .map(|r| {
+            let row_text: String = r.row.glyphs.iter().map(|gl| gl.chr).collect();
+            if rtl { crate::typography::bidi_visual(&row_text).into_owned() } else { row_text }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let size = fixed_layout(painter, &forced, big).size();
     let b = Arc::new(Breaks { text: text.to_owned(), wrap, big, epoch, forced, height: size.y, width: size.x });
     ctx.data_mut(|d| d.insert_temp(id, b.clone()));
@@ -612,7 +624,22 @@ pub(super) fn cached_sub_galley(painter: &egui::Painter, id: egui::Id, text: &st
     }
     let mut job = LayoutJob::single_section(text.to_owned(), style_at(size).text_format(Color32::WHITE));
     job.wrap.max_width = wrap;
-    let galley = crate::typography::layout(painter, job);
+    let galley = if crate::typography::has_rtl(text) {
+        let initial = crate::typography::layout(painter, job);
+        let reordered = initial
+            .rows
+            .iter()
+            .map(|r| {
+                let row_text: String = r.row.glyphs.iter().map(|gl| gl.chr).collect();
+                crate::typography::bidi_visual(&row_text).into_owned()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let vjob = LayoutJob::single_section(reordered, style_at(size).text_format(Color32::WHITE));
+        crate::typography::layout(painter, vjob)
+    } else {
+        crate::typography::layout(painter, job)
+    };
     let entry = Arc::new(SubGalley { text: text.to_owned(), wrap: wrap_b, size: size_b, epoch, galley: galley.clone() });
     ctx.data_mut(|d| d.insert_temp(id, entry));
     galley

@@ -69,10 +69,31 @@ pub fn allows(preset: ApiPreset, right: Right) -> bool {
 }
 
 /// Whether `caller` has `right`: its preset's, but a guest never changes
-/// the library (a like of theirs would fetch files and write to the
-/// owner's services), whatever the preset.
+/// the library or switches outputs (a like of theirs would fetch files and
+/// write to the owner's services; output switching moves owner playback),
+/// whatever the preset.
 pub fn allowed(caller: &Caller, right: Right) -> bool {
-    allows(caller.preset, right) && !(caller.actor == ApiActor::Guest && right == Right::Library)
+    allows(caller.preset, right) && !(caller.actor == ApiActor::Guest && matches!(right, Right::Library | Right::Output))
+}
+
+/// Routes a guest caller may never access (owner listening stats, personal
+/// recommendations/mixes, liked songs, downloads, mesh devices, outputs,
+/// streaming service lookups, track speed/prefs, or queue/wave snapshots).
+pub fn guest_path_blocked(path: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    p == "/v1/stats"
+        || p.starts_with("/v1/stats/")
+        || p == "/v1/downloads"
+        || p.starts_with("/v1/downloads/")
+        || p == "/v1/mesh"
+        || p.starts_with("/v1/mesh/")
+        || p == "/v1/discover"
+        || p.starts_with("/v1/discover/")
+        || p == "/v1/outputs"
+        || p == "/v1/player/output"
+        || p == "/v1/player/speed"
+        || p == "/v1/player/snapshot"
+        || p.eq_ignore_ascii_case("/v1/playlists/liked")
 }
 
 /// The right a `/v1` request needs, by its method and path.
@@ -249,6 +270,9 @@ pub async fn guard(State(sh): State<Arc<Shared>>, mut req: Request, next: Next) 
     // certificate stands for the token; the rights and the rate are the
     // same.
     if let Some(crate::Trusted(caller)) = req.extensions_mut().remove::<crate::Trusted>() {
+        if caller.actor == ApiActor::Guest && guest_path_blocked(&path) {
+            return ApiError::of(axum::http::StatusCode::FORBIDDEN, "forbidden", "Not available in guest mode").into_response();
+        }
         let need = needed(req.method(), &path);
         if !allowed(&caller, need) {
             return ApiError::forbidden(need.key()).into_response();
@@ -267,6 +291,9 @@ pub async fn guard(State(sh): State<Arc<Shared>>, mut req: Request, next: Next) 
     let Some(caller) = secret.as_deref().and_then(|s| sh.caller(s)) else {
         return ApiError::unauthorized().into_response();
     };
+    if caller.actor == ApiActor::Guest && guest_path_blocked(&path) {
+        return ApiError::of(axum::http::StatusCode::FORBIDDEN, "forbidden", "Not available in guest mode").into_response();
+    }
     let need = needed(req.method(), &path);
     if !allowed(&caller, need) {
         return ApiError::forbidden(need.key()).into_response();
@@ -458,14 +485,39 @@ mod tests {
         let info = token_info(&c);
         assert_eq!((info.preset.as_str(), info.actor.as_str()), ("control", "agent"));
         assert!(info.rights.contains(&"player".to_owned()) && !info.rights.contains(&"library".to_owned()));
-        // A guest's full token drives the player but never the library.
+        // A guest's full token drives the player but never the library or outputs.
         let guest = Caller { token_id: "g".into(), name: "Гость".into(), preset: ApiPreset::Full, actor: ApiActor::Guest };
         assert!(allowed(&guest, Right::Player) && allowed(&guest, Right::Queue) && allowed(&guest, Right::Media));
         assert!(!allowed(&guest, Right::Library));
+        assert!(!allowed(&guest, Right::Output));
         assert!(!allowed(&guest, needed(&Method::POST, "/v1/library/feedback")));
         assert!(!token_info(&guest).rights.contains(&"library".to_owned()));
+        assert!(!token_info(&guest).rights.contains(&"output".to_owned()));
+        for blocked in [
+            "/v1/stats/listening",
+            "/v1/stats/forgotten",
+            "/v1/stats/health",
+            "/v1/stats/similar",
+            "/v1/downloads",
+            "/v1/downloads/sources",
+            "/v1/mesh",
+            "/v1/mesh/pins",
+            "/v1/discover/search",
+            "/v1/discover/identify",
+            "/v1/outputs",
+            "/v1/player/output",
+            "/v1/player/speed",
+            "/v1/player/snapshot",
+            "/v1/playlists/liked",
+        ] {
+            assert!(guest_path_blocked(blocked), "{blocked}");
+        }
+        for open in ["/v1/state", "/v1/albums", "/v1/artists", "/v1/tracks", "/v1/playlists", "/v1/search", "/v1/player/volume"] {
+            assert!(!guest_path_blocked(open), "{open}");
+        }
         let owner = Caller { actor: ApiActor::Owner, ..guest };
         assert!(allowed(&owner, Right::Library));
+        assert!(allowed(&owner, Right::Output));
         let lookups = Limiter::new(LOOKUPS_PER_S, LOOKUP_BURST);
         let t0 = Instant::now();
         assert_eq!((0..20).filter(|_| lookups.allow("a", t0)).count(), LOOKUP_BURST as usize);

@@ -295,6 +295,7 @@ pub enum PlaylistAct {
     Radio,
     Next,
     Queue,
+    Download,
     Share,
     Edit,
     Sync(nikgob_view::PlaylistSyncMode),
@@ -386,6 +387,22 @@ pub fn playlist_rows(o: PlaylistMenuOf<'_>) -> Vec<Row<PlaylistAct>> {
     rows
 }
 
+/// [`playlist_rows`] with «Скачать» when the playlist can queue missing tracks.
+pub fn playlist_rows_download(o: PlaylistMenuOf<'_>, can_download: bool) -> Vec<Row<PlaylistAct>> {
+    let mut rows = playlist_rows(o);
+    if can_download {
+        let at = rows
+            .iter()
+            .position(|r| matches!(r, Row::Item(PlaylistAct::Share, _)))
+            .map_or(rows.len(), |i| i + 1);
+        rows.insert(
+            at,
+            Row::Item(PlaylistAct::Download, MenuItem::new(i18n::menus().download).icon(Icon::Download)),
+        );
+    }
+    rows
+}
+
 /// The command of a playlist action that needs no dialog (not «Изменить»,
 /// «Связать с сервисом…» or «Удалить»).
 pub fn playlist_command(act: PlaylistAct, id: PlaylistId) -> Option<Command> {
@@ -395,6 +412,7 @@ pub fn playlist_command(act: PlaylistAct, id: PlaylistId) -> Option<Command> {
         PlaylistAct::Radio => Command::StartRadio { seed: nikgob_view::RadioSeed::Playlist(id) },
         PlaylistAct::Next => Command::PlayPlaylistNext(id),
         PlaylistAct::Queue => Command::EnqueuePlaylist(id),
+        PlaylistAct::Download => Command::DownloadPlaylist(id),
         PlaylistAct::Share => Command::Share(nikgob_view::ShareTarget::Playlist(id)),
         PlaylistAct::Sync(mode) => Command::SetPlaylistSync { playlist: id, mode },
         PlaylistAct::Edit | PlaylistAct::Link | PlaylistAct::Delete => return None,
@@ -428,14 +446,15 @@ pub fn playlist_menus(
     out: &mut Vec<Command>,
 ) {
     let editable = pages.is_some() && !p.pinned && p.id != LIKED_PLAYLIST;
+    let can_download = p.track_count > 0;
     let of = PlaylistMenuOf { editable, ..Default::default() };
     let mut act = None;
     if let Some(m) = more {
-        let (menu, acts) = menu_of(("playlist-more", m.id), playlist_rows(of));
+        let (menu, acts) = menu_of(("playlist-more", m.id), playlist_rows_download(of, can_download));
         act = menu.align_right(true).attach(m).and_then(|i| acts.get(i).copied());
     }
     if !Menu::context_idle(resp, ("playlist-menu", resp.id)) {
-        let (menu, acts) = menu_of(("playlist-menu", resp.id), playlist_rows(of));
+        let (menu, acts) = menu_of(("playlist-menu", resp.id), playlist_rows_download(of, can_download));
         act = act.or(menu.context_menu(resp).and_then(|i| acts.get(i).copied()));
     }
     let Some(act) = act else { return };
@@ -705,6 +724,21 @@ pub fn artist_apply(act: ArtistAct, a: &ArtistCard, marks: &nikgob_view::Dislike
         ArtistAct::Follow => Command::Like(LikeTarget::Artist(a.id), !a.liked),
         ArtistAct::Ban => super::super::ban_command(a.id, marks),
     });
+}
+
+#[cfg(test)]
+mod playlist_download_tests {
+    use super::*;
+
+    #[test]
+    fn playlist_download_menu_item_emits_download_playlist() {
+        let id = PlaylistId::new();
+        let with_dl = row_acts(&playlist_rows_download(PlaylistMenuOf::default(), true));
+        let without_dl = row_acts(&playlist_rows_download(PlaylistMenuOf::default(), false));
+        assert!(with_dl.contains(&PlaylistAct::Download));
+        assert!(!without_dl.contains(&PlaylistAct::Download));
+        assert_eq!(playlist_command(PlaylistAct::Download, id), Some(Command::DownloadPlaylist(id)));
+    }
 }
 
 /// Right-click menu of an artist (card or row): [`artist_rows`].

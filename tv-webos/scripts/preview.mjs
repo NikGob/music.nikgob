@@ -7,9 +7,10 @@ import { files } from './pack-ipk.mjs';
 const bind = process.env.BIND || '127.0.0.1';
 const port = Number(process.env.PORT || 8080);
 const address = 'http://' + bind + ':' + port;
-const allowed = /^\/v1\/(?:state|token|events|queue|search|playlists|(?:albums|artists|playlists)\/[\w-]+|tracks\/[\w-]+(?:\/lyrics)?|media\/(?:albums\/[\w-]+\/cover|tracks\/[\w-]+\/audio))$/;
+const allowed = /^\/v1\/(?:state|token|events|queue|search|albums|artists|tracks|playlists|(?:albums|artists|playlists)\/[\w-]+|tracks\/[\w-]+(?:\/lyrics)?|media\/(?:albums\/[\w-]+\/cover|tracks\/[\w-]+\/audio))$/;
+const settings = /^\/v1\/player\/(?:volume|mode)$/;
 const commands = /^\/v1\/(?:player\/(?:play|resume|pause|toggle|next|previous|seek)|queue\/\d+\/play)$/;
-const types = { html:'text/html', css:'text/css', js:'text/javascript', svg:'image/svg+xml', png:'image/png', json:'application/json' };
+const types = { html:'text/html', css:'text/css', js:'text/javascript', svg:'image/svg+xml', png:'image/png', json:'application/json', woff2:'font/woff2' };
 
 export function preview(host, tvOrigin) {
   const upstream = host && new URL(host);
@@ -23,9 +24,10 @@ export function preview(host, tvOrigin) {
       if (origin) res.setHeader('Access-Control-Allow-Origin',origin);
       res.setHeader('Vary','Origin');
       res.setHeader('Access-Control-Allow-Headers','Authorization, Content-Type, Range');
-      res.setHeader('Access-Control-Allow-Methods','GET, HEAD, POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods','GET, HEAD, POST, PUT, OPTIONS');
       if (req.method === 'OPTIONS') return fail(204);
-      if (!(req.method === 'POST' ? commands.test(path) : ['GET','HEAD'].includes(req.method) && allowed.test(path)))
+      if (!(req.method === 'POST' ? commands.test(path) : req.method === 'PUT' ? settings.test(path) :
+          ['GET','HEAD'].includes(req.method) && allowed.test(path)))
         return fail(404);
       const headers = {};
       for (const key of ['authorization','content-type','range','content-length','last-event-id'])

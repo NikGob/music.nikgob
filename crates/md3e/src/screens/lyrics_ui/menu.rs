@@ -24,6 +24,8 @@ use crate::components::{Menu, MenuItem, anim};
 enum Row {
     Auto,
     Source(nikgob_view::LyricsSource),
+    /// Pick a specific YouTube caption language.
+    CaptionLang(String),
     /// A paused source: clicking opens lyrics settings.
     PausedSource,
     /// «Искать текст заново».
@@ -126,6 +128,19 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
                 m.item(item, row);
             }
         }
+        if l.caption_langs.len() > 1 {
+            m.split();
+            m.label(nikgob_core::i18n::lyrics().caption_language);
+            for info in &l.caption_langs {
+                let selected = l.source == Some(nikgob_view::LyricsSource::YoutubeCaptions)
+                    && l.caption_lang.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&info.lang));
+                m.item(
+                    MenuItem::new(super::caption_lang_label(info)).selected(selected),
+                    Row::CaptionLang(info.lang.clone()),
+                );
+            }
+            m.split();
+        }
         // Every source asked again (not while one still answers).
         let searching = l.loading || l.sources.iter().any(|o| o.state == LyricsAvail::Loading);
         m.item(MenuItem::new(nikgob_core::i18n::lyrics().search_again).enabled(!searching), Row::Search);
@@ -189,6 +204,12 @@ pub(super) fn control(ui: &mut Ui, state: &ViewState, look: super::Variant, left
         Some(Row::Source(source)) => {
             if let Some(track) = l.track {
                 out.push(Command::PickLyricsSource(track, Some(*source)));
+            }
+            false
+        }
+        Some(Row::CaptionLang(lang)) => {
+            if let Some(track) = l.track {
+                out.push(Command::PickCaptionLanguage(track, lang.clone()));
             }
             false
         }

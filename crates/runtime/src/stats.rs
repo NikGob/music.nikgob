@@ -126,7 +126,8 @@ fn build_stats_view(
     let now_zoned = Zoned::now();
     let tz_offset_s = i64::from(now_zoned.offset().seconds());
     let now_ms = now_zoned.timestamp().as_millisecond();
-    let today_utc = now_ms.div_euclid(DAY_MS);
+    // Local day index matching `listening_report`'s local-midnight boundaries.
+    let today_local = now_ms.saturating_add(tz_offset_s.saturating_mul(1000)).div_euclid(DAY_MS);
     let to_ms = now_ms + 1;
 
     // Local start of today (midnight in user's timezone) as Unix ms.
@@ -135,7 +136,7 @@ fn build_stats_view(
         .at(0, 0, 0, 0)
         .to_zoned(now_zoned.time_zone().clone())
         .map(|z| z.timestamp().as_millisecond())
-        .unwrap_or_else(|_| today_utc * DAY_MS - tz_offset_s * 1000);
+        .unwrap_or_else(|_| today_local * DAY_MS - tz_offset_s * 1000);
 
     let from_ms = match period {
         v::StatsPeriod::Week => local_midnight_ms - 6 * DAY_MS,
@@ -147,27 +148,27 @@ fn build_stats_view(
     let report = lib
         .listening_report(from_ms, to_ms, TOP_LIMIT, tz_offset_s)
         .unwrap_or_default();
-    let all_daily = lib.stats_daily_summary(0, today_utc + 1).unwrap_or_default();
+    let all_daily = lib.stats_daily_local(0, today_local, tz_offset_s).unwrap_or_default();
     let forgotten = lib
         .forgotten_gems(now_ms - FORGOTTEN_DAYS * DAY_MS, 3, TOP_LIMIT)
         .unwrap_or_default();
     let health = lib.library_health(0).unwrap_or_default();
 
-    let (current_streak, best_streak) = compute_streaks(&all_daily.days, today_utc);
+    let (current_streak, best_streak) = compute_streaks(&all_daily.days, today_local);
 
     let period_from_day = match period {
-        v::StatsPeriod::Week => today_utc - 6,
-        v::StatsPeriod::Month => today_utc - 29,
-        v::StatsPeriod::Year => today_utc - 364,
-        v::StatsPeriod::AllTime => all_daily.days.first().map_or(today_utc, |d| d.day),
+        v::StatsPeriod::Week => today_local - 6,
+        v::StatsPeriod::Month => today_local - 29,
+        v::StatsPeriod::Year => today_local - 364,
+        v::StatsPeriod::AllTime => all_daily.days.first().map_or(today_local, |d| d.day),
     };
     let active_days = all_daily
         .days
         .iter()
-        .filter(|d| d.day >= period_from_day && d.day <= today_utc && (d.plays > 0 || d.completes > 0 || d.skips > 0))
+        .filter(|d| d.day >= period_from_day && d.day <= today_local && (d.plays > 0 || d.completes > 0 || d.skips > 0))
         .count() as u32;
 
-    let timeline = build_timeline(&all_daily.days, period, today_utc, loc);
+    let timeline = build_timeline(&all_daily.days, period, today_local, loc);
 
     let top_artists = report
         .top_artists

@@ -126,7 +126,7 @@ describe('computeDedupKey', () => {
 		assert.notEqual(computeDedupKey(payload({ duration_ms: 1000 })), computeDedupKey(payload({ duration_ms: 5000 })));
 	});
 
-	it('includes the tracklist signature for playlists', () => {
+	it('includes the full tracklist (up to 200 tracks), links, and ISRC in playlist dedup keys', () => {
 		const one = [{ index: 1, title: 'One More Time', artist: 'Daft Punk', card_id: null }];
 		const two = [{ index: 1, title: 'Aerodynamic', artist: 'Daft Punk', card_id: null }];
 		const first = computeDedupKey(payload({ kind: 'playlist', tracks: one }));
@@ -135,6 +135,41 @@ describe('computeDedupKey', () => {
 			first,
 			computeDedupKey(payload({ kind: 'playlist', tracks: [{ index: 1, title: 'One More Time', artist: 'Daft Punk', card_id: null }] }))
 		);
+
+		// Mutating track #150 (past index 100) must produce a different dedup key.
+		const make180 = (overrideIdx, patch) =>
+			Array.from({ length: 180 }, (_, i) => ({
+				index: i + 1,
+				title: `Song ${i + 1}`,
+				artist: 'Artist',
+				isrc: null,
+				links: undefined,
+				card_id: null,
+				...(i === overrideIdx ? patch : {})
+			}));
+		const base180 = computeDedupKey(payload({ kind: 'playlist', tracks: make180(-1, {}) }));
+		assert.notEqual(
+			base180,
+			computeDedupKey(payload({ kind: 'playlist', tracks: make180(149, { title: 'Different Tail Song' }) }))
+		);
+		assert.notEqual(
+			base180,
+			computeDedupKey(payload({ kind: 'playlist', tracks: make180(149, { isrc: 'USRC17607839' }) }))
+		);
+		const withCleanLink = computeDedupKey(
+			payload({
+				kind: 'playlist',
+				tracks: make180(149, { links: { spotify: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC' } })
+			})
+		);
+		const withTrackedLink = computeDedupKey(
+			payload({
+				kind: 'playlist',
+				tracks: make180(149, { links: { spotify: 'https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC?si=abc' } })
+			})
+		);
+		assert.notEqual(base180, withCleanLink);
+		assert.equal(withCleanLink, withTrackedLink);
 	});
 });
 

@@ -220,6 +220,10 @@ pub struct HomeView {
     /// The shortcuts at the top (six, eight on a wide window), or the
     /// recently added albums without a history.
     pub shortcuts: Vec<Shortcut>,
+    /// Frequently played user playlists surfaced at the start of «В ротации»
+    /// right after «Любимые».
+    #[serde(default)]
+    pub top_playlists: Vec<PlaylistCard>,
     /// The mixes, each row's by its key: «Миксы дня» ([`MixKey::Daily`], in
     /// their order) and «Миксы для тебя» — «Любимые» and the mix of the
     /// part of the day, the moments of the epoch in the order of now, then

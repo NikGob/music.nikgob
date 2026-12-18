@@ -440,6 +440,95 @@ pub(crate) fn build_with_catalog(
     (page, f.liked_order)
 }
 
+/// At most this many frequently played user playlists stand at the start of
+/// «В ротации» right after «Любимые».
+const TOP_PLAYLISTS_MAX: usize = 3;
+/// Minimum plays required before a user playlist surfaces in «В ротации».
+const TOP_PLAYLIST_MIN_PLAYS: u32 = 2;
+/// Recency half-life (7 days) for ranking frequently played playlists.
+const TOP_PLAYLIST_HALF_LIFE_MS: f64 = 7.0 * DAY_MS as f64;
+
+/// Frequently played live user playlists (excluding «Любимые»), ranked by
+/// recency-decayed plays plus total play count so active playlists appear at
+/// the start of «В ротации».
+pub(crate) fn top_playlists(lib: &Library, visit: &Visit) -> Vec<PlaylistSummary> {
+    let local_ok = if visit.local_only {
+        Some(lib.playlist_ids_with_local().unwrap_or_default())
+    } else {
+        None
+    };
+    let mut by_id: HashMap<PlaylistId, PlaylistSummary> = HashMap::new();
+    let mut by_key: HashMap<String, PlaylistId> = HashMap::new();
+    for p in lib.list_playlists().unwrap_or_default() {
+        let Some(id) = p.id else { continue };
+        if p.track_count == 0 {
+            continue;
+        }
+        if let Some(local) = &local_ok
+            && !local.contains(&id)
+        {
+            continue;
+        }
+        by_key.insert(id.to_string(), id);
+        by_id.insert(id, p);
+    }
+    if by_id.is_empty() {
+        return Vec::new();
+    }
+    let mut holding: HashMap<TrackId, Vec<PlaylistId>> = HashMap::new();
+    for p in lib.playlist_tracks().unwrap_or_default() {
+        if by_id.contains_key(&p.id) {
+            for t in p.tracks {
+                holding.entry(t).or_default().push(p.id);
+            }
+        }
+    }
+    let devices = crate::recs::Devices::read(lib);
+    let events = lib.listening_events().unwrap_or_default();
+    let mut stats: HashMap<PlaylistId, (f64, u32, UnixMs)> = HashMap::new();
+    for e in events.iter().filter(|e| e.event_type == EventType::Start) {
+        if devices.place(e, crate::recs::play_of(e)).is_none() {
+            continue;
+        }
+        let age = (visit.now - e.ts).max(0) as f64;
+        let weight = 0.5_f64.powf(age / TOP_PLAYLIST_HALF_LIFE_MS) + 0.15;
+        let mut credit = |pid: PlaylistId| {
+            let entry = stats.entry(pid).or_insert((0.0, 0, 0));
+            entry.0 += weight;
+            entry.1 += 1;
+            entry.2 = entry.2.max(e.ts);
+        };
+        if let Some(raw_id) = e.context_id.as_deref().and_then(|c| c.strip_prefix("playlist:")) {
+            if let Some(&pid) = by_key.get(raw_id) {
+                credit(pid);
+            }
+        } else if e.context == EventContext::Playlist
+            && e.context_id.is_none()
+            && let Some(pids) = holding.get(&e.track_id)
+        {
+            for &pid in pids {
+                credit(pid);
+            }
+        }
+    }
+    let mut ranked: Vec<(PlaylistId, f64, u32, UnixMs)> = stats
+        .into_iter()
+        .filter(|(_, (_, plays, _))| *plays >= TOP_PLAYLIST_MIN_PLAYS)
+        .map(|(id, (score, plays, last))| (id, score, plays, last))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.total_cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked
+        .into_iter()
+        .take(TOP_PLAYLISTS_MAX)
+        .filter_map(|(id, ..)| by_id.remove(&id))
+        .collect()
+}
+
 /// The places a shortcut can lead to, as the page shows them.
 struct Places<'a> {
     releases: HashMap<ReleaseId, &'a ReleaseRow>,

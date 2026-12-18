@@ -679,25 +679,38 @@ pub(crate) fn slider(ui: &mut Ui, id: Id, value: f32, num: Num) -> Option<f32> {
     slider_with(ui, id, value, num, 0.0, |_| {})
 }
 
+/// [`slider`] with more controls after it, `extra_w` wide («Очистить»).
+pub(crate) fn slider_with(ui: &mut Ui, id: Id, value: f32, num: Num, extra_w: f32, extra: impl FnOnce(&mut Ui)) -> Option<f32> {
+    slider_row(ui, id, None, value, num, extra_w, extra, true)
+}
+
+/// [`slider_with`] with a [`Note`] under the row's label (e.g. current cache usage).
+pub(crate) fn slider_note_with(
+    ui: &mut Ui,
+    id: Id,
+    note: Option<Note<'_>>,
+    value: f32,
+    num: Num,
+    extra_w: f32,
+    extra: impl FnOnce(&mut Ui),
+) -> Option<f32> {
+    slider_row(ui, id, note, value, num, extra_w, extra, true)
+}
+
 /// [`slider`] that gives its value only when let go (or clicked): for a
 /// value that moves the slider itself while it is dragged (the interface's
 /// scale).
 pub(crate) fn slider_on_release(ui: &mut Ui, id: Id, value: f32, num: Num) -> Option<f32> {
-    slider_row(ui, id, value, num, 0.0, |_| {}, false)
-}
-
-/// [`slider`] with more controls after it, `extra_w` wide («Очистить»).
-pub(crate) fn slider_with(ui: &mut Ui, id: Id, value: f32, num: Num, extra_w: f32, extra: impl FnOnce(&mut Ui)) -> Option<f32> {
-    slider_row(ui, id, value, num, extra_w, extra, true)
+    slider_row(ui, id, None, value, num, 0.0, |_| {}, false)
 }
 
 /// A slider row; `live`: its value while dragged too, else only once let go.
-fn slider_row(ui: &mut Ui, id: Id, value: f32, num: Num, extra_w: f32, extra: impl FnOnce(&mut Ui), live: bool) -> Option<f32> {
+fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num, extra_w: f32, extra: impl FnOnce(&mut Ui), live: bool) -> Option<f32> {
     let mut dragged = None;
     row_full(
         ui,
         id,
-        None,
+        note,
         |ui| {
             let s = Theme::get(ui.ctx()).scheme;
             ui.spacing_mut().item_spacing.x = 8.0;

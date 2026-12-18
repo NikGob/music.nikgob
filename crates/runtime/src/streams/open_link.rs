@@ -9,6 +9,7 @@
 //! 3. Graceful fallback (public Deezer API / cross-service search) if the target
 //!    service is disabled or not logged in.
 
+use std::io::{Cursor, Read};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,14 @@ pub enum ParsedLink {
     /// resolved via `GET <api_url>`.
     ShareCard {
         api_url: String,
+    },
+    /// Zero-DB stateless compressed playlist (`/pl?d=<token>` or `/pl#<token>`),
+    /// decoded offline with a hard 32 KB decompressed cap.
+    StatelessPlaylist {
+        title: String,
+        artist: String,
+        links: Vec<(Service, String)>,
+        tracks: Vec<ShareCardTrack>,
     },
 }
 
@@ -266,13 +275,16 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
     // 3. HTTP(S) URLs.
     let without_scheme = strip_http_scheme(clean)?;
     let (host, path_and_query) = split_host_and_path(without_scheme);
-    let (path_only, query) = path_and_query.split_once('?').unwrap_or((path_and_query, ""));
-    let query = query.split('#').next().unwrap_or(query);
-    let path_only = path_only.split('#').next().unwrap_or(path_only).trim_matches('/');
+    let (before_hash, fragment) = path_and_query.split_once('#').unwrap_or((path_and_query, ""));
+    let (path_only, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
+    let path_only = path_only.trim_matches('/');
     let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
 
-    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>` and pretty `/<artist>/<slug>`).
+    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>`, `/<artist>/<slug>`, and `/pl?d=...` / `/pl#...`).
     if matches!(host.as_str(), "music.nikgob.com" | "music-api.nikgob.com") {
+        if segs == ["pl"] {
+            return parse_stateless_playlist_url(query, fragment);
+        }
         if let Some(parsed) = parse_share_path(&segs, super::share::DEFAULT_SHARE_API) {
             return Some(parsed);
         }
@@ -291,6 +303,9 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
             }
         }
         let rel_segs: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        if rel_segs == ["pl"] {
+            return parse_stateless_playlist_url(query, fragment);
+        }
         let origin = base
             .trim()
             .split(['?', '#'])
@@ -545,6 +560,20 @@ impl Worker {
             }
             ParsedLink::ShareCard { api_url } => {
                 self.open_share_card(api_url);
+            }
+            ParsedLink::StatelessPlaylist {
+                title,
+                artist,
+                links,
+                tracks,
+            } => {
+                self.handle_share_card(ShareCardPayload {
+                    kind: "playlist".to_owned(),
+                    title,
+                    artist,
+                    links,
+                    tracks,
+                });
             }
         }
     }
@@ -995,10 +1024,15 @@ const SHARE_SERVICE_ORDER: [Service; 4] = [
     Service::Soundcloud,
 ];
 
-struct ShareCardTrack {
-    title: String,
-    artist: String,
-    links: Vec<(Service, String)>,
+const MAX_STATELESS_TOKEN_LEN: usize = 2800;
+const MAX_STATELESS_DECOMPRESSED_BYTES: usize = super::share::MAX_STATELESS_DECOMPRESSED_BYTES;
+const MAX_STATELESS_TRACKS: usize = 200;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShareCardTrack {
+    pub title: String,
+    pub artist: String,
+    pub links: Vec<(Service, String)>,
 }
 
 struct ShareCardPayload {
@@ -1007,6 +1041,319 @@ struct ShareCardPayload {
     artist: String,
     links: Vec<(Service, String)>,
     tracks: Vec<ShareCardTrack>,
+}
+
+fn b64url_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn base64url_decode(token: &str) -> Option<Vec<u8>> {
+    let trimmed = token.trim().trim_end_matches('=');
+    if trimmed.is_empty() || trimmed.len() > MAX_STATELESS_TOKEN_LEN {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = b64url_val(bytes[i])?;
+        let b = b64url_val(bytes[i + 1])?;
+        let c = b64url_val(bytes[i + 2])?;
+        let d = b64url_val(bytes[i + 3])?;
+        let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6) | (d as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match bytes.len() - i {
+        2 => {
+            let a = b64url_val(bytes[i])?;
+            let b = b64url_val(bytes[i + 1])?;
+            let n = ((a as u32) << 18) | ((b as u32) << 12);
+            out.push(((n >> 16) & 0xff) as u8);
+        }
+        3 => {
+            let a = b64url_val(bytes[i])?;
+            let b = b64url_val(bytes[i + 1])?;
+            let c = b64url_val(bytes[i + 2])?;
+            let n = ((a as u32) << 18) | ((b as u32) << 12) | ((c as u32) << 6);
+            out.push(((n >> 16) & 0xff) as u8);
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        0 => {}
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Inflates a raw-DEFLATE stream with a hard `max_bytes` decompressed cap to block zip bombs.
+fn inflate_raw_bounded(compressed: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    if compressed.is_empty() || compressed.len() > MAX_STATELESS_TOKEN_LEN {
+        return None;
+    }
+    let comp_len = u32::try_from(compressed.len()).ok()?;
+    let cd_offset = 31u32.checked_add(comp_len)?;
+
+    let mut zip_buf = Vec::with_capacity(31 + compressed.len() + 47 + 22);
+    // Local file header (30 bytes + 1-byte filename "p")
+    zip_buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+    zip_buf.extend_from_slice(&20u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&8u16.to_le_bytes()); // Deflated
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes()); // placeholder CRC-32
+    zip_buf.extend_from_slice(&comp_len.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(&1u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.push(b'p');
+    // Raw DEFLATE payload
+    zip_buf.extend_from_slice(compressed);
+    // Central directory header (46 bytes + 1-byte filename "p")
+    zip_buf.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+    zip_buf.extend_from_slice(&20u16.to_le_bytes());
+    zip_buf.extend_from_slice(&20u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&8u16.to_le_bytes()); // Deflated
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(&comp_len.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(&1u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.extend_from_slice(&0u32.to_le_bytes());
+    zip_buf.push(b'p');
+    // End of central directory record (22 bytes)
+    zip_buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+    zip_buf.extend_from_slice(&1u16.to_le_bytes());
+    zip_buf.extend_from_slice(&1u16.to_le_bytes());
+    zip_buf.extend_from_slice(&47u32.to_le_bytes());
+    zip_buf.extend_from_slice(&cd_offset.to_le_bytes());
+    zip_buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_buf)).ok()?;
+    let mut entry = archive.by_index(0).ok()?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match entry.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return None;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && e.to_string() == "Invalid checksum" => {
+                // Crc32Reader raises "Invalid checksum" only after the underlying raw-DEFLATE
+                // decoder returned Ok(0) (clean EOF), because our synthetic header carries crc32=0.
+                break;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn clean_stateless_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() { ' ' } else { ch };
+        if mapped.is_whitespace() {
+            if !prev_space && count < max_chars {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+        } else {
+            if count >= max_chars {
+                break;
+            }
+            out.push(mapped);
+            count += 1;
+            prev_space = false;
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+fn validate_stateless_service_url(expected: Service, raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    match parse_music_url_depth(trimmed, None, 2)? {
+        ParsedLink::Remote { service, .. } if service == expected => Some(trimmed.to_owned()),
+        ParsedLink::SoundCloudQuery { .. } if expected == Service::Soundcloud => Some(trimmed.to_owned()),
+        _ => None,
+    }
+}
+
+fn expand_stateless_track_ref(raw: &str) -> Vec<(Service, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Vec::new();
+    }
+    if let Some(id) = trimmed.strip_prefix("sp:") {
+        if (10..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return vec![(Service::Spotify, format!("https://open.spotify.com/track/{id}"))];
+        }
+        return Vec::new();
+    }
+    if let Some(id) = trimmed.strip_prefix("yt:") {
+        if (8..=16).contains(&id.len())
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return vec![(Service::Youtube, format!("https://music.youtube.com/watch?v={id}"))];
+        }
+        return Vec::new();
+    }
+    if let Some(id) = trimmed.strip_prefix("dz:") {
+        if (4..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()) {
+            return vec![(Service::Deezer, format!("https://www.deezer.com/track/{id}"))];
+        }
+        return Vec::new();
+    }
+    if trimmed.starts_with("isrc:") {
+        return Vec::new();
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        match parse_music_url_depth(trimmed, None, 2) {
+            Some(ParsedLink::Remote {
+                service,
+                kind: EntityKind::Track,
+                ..
+            }) => return vec![(service, trimmed.to_owned())],
+            Some(ParsedLink::SoundCloudQuery { is_set: false, .. }) => {
+                return vec![(Service::Soundcloud, trimmed.to_owned())];
+            }
+            _ => {}
+        }
+    }
+    Vec::new()
+}
+
+fn decode_stateless_playlist_token(token: &str) -> Option<ParsedLink> {
+    let compressed = base64url_decode(token)?;
+    let inflated = inflate_raw_bounded(&compressed, MAX_STATELESS_DECOMPRESSED_BYTES)?;
+    let root: serde_json::Value = serde_json::from_slice(&inflated).ok()?;
+    let obj = root.as_object()?;
+    if obj.get("v").and_then(|v| v.as_u64()) != Some(1) {
+        return None;
+    }
+    let title = clean_stateless_text(obj.get("n")?.as_str()?, 150);
+    if title.is_empty() {
+        return None;
+    }
+    let artist = obj
+        .get("a")
+        .and_then(|v| v.as_str())
+        .map(|s| clean_stateless_text(s, 120))
+        .unwrap_or_default();
+
+    let mut links = Vec::new();
+    if let Some(l_obj) = obj.get("l").and_then(|v| v.as_object()) {
+        const KEYS: [(&str, Service); 8] = [
+            ("sp", Service::Spotify),
+            ("spotify", Service::Spotify),
+            ("yt", Service::Youtube),
+            ("youtube_music", Service::Youtube),
+            ("dz", Service::Deezer),
+            ("deezer", Service::Deezer),
+            ("sc", Service::Soundcloud),
+            ("soundcloud", Service::Soundcloud),
+        ];
+        for (key, svc) in KEYS {
+            if !links.iter().any(|(s, _)| *s == svc)
+                && let Some(raw_url) = l_obj.get(key).and_then(|v| v.as_str())
+                && let Some(clean_url) = validate_stateless_service_url(svc, raw_url)
+            {
+                links.push((svc, clean_url));
+            }
+        }
+    }
+
+    let mut tracks = Vec::new();
+    if let Some(arr) = obj.get("t").and_then(|v| v.as_array()) {
+        for entry in arr.iter().take(MAX_STATELESS_TRACKS) {
+            let Some(row) = entry.as_array() else {
+                continue;
+            };
+            if row.len() < 2 {
+                continue;
+            }
+            let t_artist = row[0]
+                .as_str()
+                .map(|s| clean_stateless_text(s, 180))
+                .unwrap_or_default();
+            let t_title = row[1]
+                .as_str()
+                .map(|s| clean_stateless_text(s, 180))
+                .unwrap_or_default();
+            if t_title.is_empty() {
+                continue;
+            }
+            let t_links = row
+                .get(3)
+                .and_then(|v| v.as_str())
+                .map(expand_stateless_track_ref)
+                .unwrap_or_default();
+            tracks.push(ShareCardTrack {
+                title: t_title,
+                artist: t_artist,
+                links: t_links,
+            });
+        }
+    }
+
+    if tracks.is_empty() && links.is_empty() {
+        return None;
+    }
+
+    Some(ParsedLink::StatelessPlaylist {
+        title,
+        artist,
+        links,
+        tracks,
+    })
+}
+
+fn parse_stateless_playlist_url(query: &str, fragment: &str) -> Option<ParsedLink> {
+    if let Some(raw_d) = query_param(query, "d") {
+        let decoded = percent_decode(raw_d);
+        return decode_stateless_playlist_token(&decoded);
+    }
+    let frag = fragment.trim();
+    if !frag.is_empty() {
+        let stripped = frag.strip_prefix("d=").unwrap_or(frag);
+        let decoded = percent_decode(stripped);
+        return decode_stateless_playlist_token(&decoded);
+    }
+    None
 }
 
 fn parse_card_links(val: Option<&serde_json::Value>) -> Vec<(Service, String)> {
@@ -1404,6 +1751,100 @@ mod tests {
         assert_eq!(
             pick_card_service_url(&no_yt, &[Service::Youtube]).as_deref(),
             Some("https://www.deezer.com/track/3135556")
+        );
+    }
+
+    #[test]
+    fn parses_stateless_playlist_query_fragment_and_nikgob_wrapper() {
+        let payload = serde_json::json!({
+            "v": 1,
+            "n": "Night Drive",
+            "a": "Nik",
+            "l": { "sp": "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M" },
+            "t": [
+                ["Кино", "Группа крови", 280, "sp:4cOdK2wGLETKBW3PvgPWqT"],
+                ["Daft Punk", "Veridis Quo", 345, "yt:dQw4w9WgXcQ"],
+                ["Artist", "Deezer Song", 200, "dz:3135556"]
+            ]
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let compressed = crate::streams::share::deflate_raw(&raw).unwrap();
+        let token = crate::streams::share::base64url_encode_no_pad(&compressed);
+
+        let expected = ParsedLink::StatelessPlaylist {
+            title: "Night Drive".into(),
+            artist: "Nik".into(),
+            links: vec![(
+                Service::Spotify,
+                "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M".into(),
+            )],
+            tracks: vec![
+                ShareCardTrack {
+                    title: "Группа крови".into(),
+                    artist: "Кино".into(),
+                    links: vec![(
+                        Service::Spotify,
+                        "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".into(),
+                    )],
+                },
+                ShareCardTrack {
+                    title: "Veridis Quo".into(),
+                    artist: "Daft Punk".into(),
+                    links: vec![(
+                        Service::Youtube,
+                        "https://music.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                    )],
+                },
+                ShareCardTrack {
+                    title: "Deezer Song".into(),
+                    artist: "Artist".into(),
+                    links: vec![(
+                        Service::Deezer,
+                        "https://www.deezer.com/track/3135556".into(),
+                    )],
+                },
+            ],
+        };
+
+        assert_eq!(
+            parse_music_url(&format!("https://music.nikgob.com/pl?d={token}")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_music_url(&format!("https://music.nikgob.com/pl#{token}")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_music_url(&format!("https://music.nikgob.com/pl#d={token}")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_music_url(&format!(
+                "nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpl%3Fd%3D{token}"
+            )),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            parse_music_url(&format!(
+                "nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpl%23{token}"
+            )),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn rejects_stateless_playlist_zip_bomb_and_keeps_two_segment_pl_slugs() {
+        let bomb_json = format!(r#"{{"v":1,"n":"{}"}}"#, " ".repeat(100 * 1024));
+        let compressed = crate::streams::share::deflate_raw(bomb_json.as_bytes()).unwrap();
+        let token = crate::streams::share::base64url_encode_no_pad(&compressed);
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pl?d={token}")), None);
+        assert_eq!(parse_music_url("https://music.nikgob.com/pl?d=!!!invalid!!!"), None);
+        assert_eq!(parse_music_url("https://music.nikgob.com/pl"), None);
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com/pl/legacy-song"),
+            Some(ParsedLink::ShareCard {
+                api_url: "https://music-api.nikgob.com/api/card-by-slug?slug=pl/legacy-song".into(),
+            })
         );
     }
 }

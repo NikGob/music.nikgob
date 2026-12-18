@@ -266,6 +266,10 @@ pub struct Prefs {
     pub lyrics_models_auto: bool,
     /// «Искать на Genius».
     pub lyrics_genius: bool,
+    /// «Тексты и субтитры из стримингов»: pull lyrics and timed captions
+    /// directly from YouTube / YouTube Music and Spotify for linked tracks.
+    #[serde(default = "default_true")]
+    pub lyrics_from_streams: bool,
     /// «Подсветка для песен без файла»: timing may be made for a stream
     /// (the audio fetched for a while, then deleted).
     pub lyrics_streams: bool,
@@ -783,6 +787,7 @@ impl Default for Prefs {
             lyrics_deep: false,
             lyrics_models_auto: true,
             lyrics_genius: true,
+            lyrics_from_streams: true,
             lyrics_streams: true,
             lyrics_stream_keep: 0,
             lyrics_settings_seen: false,
@@ -1054,5 +1059,16 @@ mod tests {
         let fixed: Prefs = serde_json::from_str(r#"{"lyrics_gap_waves_auto":false,"lyrics_gap_waves":9.0}"#).unwrap();
         assert!(!fixed.lyrics_gap_waves_auto);
         assert_eq!(fixed.lyrics_gap_waves, 9.0);
+    }
+
+    #[test]
+    fn lyrics_from_streams_defaults_true_for_legacy_prefs() {
+        for p in [Prefs::default(), Prefs::first_start()] {
+            assert!(p.lyrics_from_streams);
+        }
+        let legacy: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(legacy.lyrics_from_streams);
+        let off: Prefs = serde_json::from_str(r#"{"lyrics_from_streams":false}"#).unwrap();
+        assert!(!off.lyrics_from_streams);
     }
 }

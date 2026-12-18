@@ -1512,15 +1512,56 @@ impl Worker {
     /// Recent plays from the API as events (minus the plays this app
     /// recorded itself); returns how many are new.
     fn store_recent(&mut self, recent: &[Played]) -> usize {
+        const DAY_MS: i64 = 86_400_000;
         let tracks: Vec<StreamTrack> = recent.iter().map(|p| p.track.clone()).collect();
         self.streaming.learn(&tracks);
         let Some(ids) = self.log_err(activity_in(self.locale()).history_err, self.lib.ensure_stream_tracks(&tracks)) else {
             return 0;
         };
+        let now = nikgob_library::now_ms();
         let device = DeviceId::from(IMPORT_DEVICE);
         let mut events = Vec::new();
+        let mut daily_pairs = Vec::new();
         for (p, &track) in recent.iter().zip(&ids) {
             let len = p.track.duration_ms.unwrap_or(0) as i64;
+            let kind = Some(p.track.id.service.source_kind());
+            let context_id = Some(format!("import:{}_recent", p.track.id.service.as_str()));
+            if p.track.id.service == Service::Youtube {
+                // YouTube Music history has day-only granularity. Clamp both
+                // Start and Complete inside the same UTC day and `<= now` so
+                // Complete never spills across UTC midnight or into the future,
+                // and deduplicate by `(track_id, utc_day)` multiset count.
+                let day_start = p.at_ms.div_euclid(DAY_MS).saturating_mul(DAY_MS);
+                let day_end = day_start.saturating_add(DAY_MS - 1);
+                let max_end = day_end.min(now).max(day_start);
+                let mut start_ts = p.at_ms.clamp(day_start, max_end);
+                let mut end_ts = start_ts.saturating_add(len.max(0));
+                if end_ts > max_end {
+                    end_ts = max_end;
+                    start_ts = end_ts.saturating_sub(len.max(0)).max(day_start);
+                }
+                let mk = |ts: UnixMs, t: EventType, pos: Option<u32>| Event {
+                    id: event_id(ts, track, t),
+                    ts,
+                    track_id: track,
+                    source_kind: kind,
+                    event_type: t,
+                    position_ms: pos,
+                    context: EventContext::Other,
+                    device: device.clone(),
+                    origin: Some(EventOrigin::Import),
+                    context_id: context_id.clone(),
+                    end_reason: None,
+                    attention: None,
+                    volume: None,
+                    actor: None,
+                };
+                daily_pairs.push((
+                    mk(start_ts, EventType::Start, Some(0)),
+                    mk(end_ts, EventType::Complete, u32::try_from(len.max(0)).ok()),
+                ));
+                continue;
+            }
             let own = self.lib.events_of_track(track, 50).unwrap_or_default();
             let same = own.iter().any(|e| {
                 e.event_type == EventType::Start
@@ -1530,7 +1571,6 @@ impl Worker {
             if same {
                 continue;
             }
-            let kind = Some(p.track.id.service.source_kind());
             for (ts, t, pos) in [
                 (p.at_ms, EventType::Start, Some(0)),
                 (p.at_ms + len, EventType::Complete, u32::try_from(len).ok()),
@@ -1545,7 +1585,7 @@ impl Worker {
                     context: EventContext::Other,
                     device: device.clone(),
                     origin: Some(EventOrigin::Import),
-                    context_id: Some(format!("import:{}_recent", p.track.id.service.as_str())),
+                    context_id: context_id.clone(),
                     end_reason: None,
                     attention: None,
                     volume: None,
@@ -1553,10 +1593,18 @@ impl Worker {
                 });
             }
         }
-        let (starts, ends): (Vec<Event>, Vec<Event>) =
-            events.into_iter().partition(|e| e.event_type == EventType::Start);
-        let new = self.log_err(activity_in(self.locale()).history_err, self.lib.import_events(&starts)).unwrap_or(0);
-        let _ = self.log_err(activity_in(self.locale()).history_err, self.lib.import_events(&ends));
+        let mut new = 0usize;
+        if !daily_pairs.is_empty() {
+            new += self
+                .log_err(activity_in(self.locale()).history_err, self.lib.import_daily_plays(&daily_pairs))
+                .unwrap_or(0);
+        }
+        if !events.is_empty() {
+            let (starts, ends): (Vec<Event>, Vec<Event>) =
+                events.into_iter().partition(|e| e.event_type == EventType::Start);
+            new += self.log_err(activity_in(self.locale()).history_err, self.lib.import_events(&starts)).unwrap_or(0);
+            let _ = self.log_err(activity_in(self.locale()).history_err, self.lib.import_events(&ends));
+        }
         new
     }
 

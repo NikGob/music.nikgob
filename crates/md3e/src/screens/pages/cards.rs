@@ -1258,7 +1258,93 @@ pub fn liked_playlist(
     let line = text(ui, &count, TypeRole::BodyMedium.style(), s.on_surface_variant, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0 + TITLE_LINE), line, s.on_surface_variant);
     // ⋮ and the right click: what a playlist's card offers.
-    let rows = || super::widgets::playlist_rows(super::widgets::PlaylistMenuOf::default());
+    let rows = || super::widgets::playlist_rows_download(super::widgets::PlaylistMenuOf::default(), p.track_count > 0);
+    let (menu, acts) = super::widgets::menu_of(id.with("ctx"), rows());
+    let mut picked = menu.context_menu(&resp).and_then(|i| acts.get(i).copied());
+    if let Some(m) = &more {
+        let (menu, acts) = super::widgets::menu_of(id.with("more-menu"), rows());
+        picked = picked.or(menu.align_right(true).attach(m).and_then(|i| acts.get(i).copied()));
+    }
+    let open = Menu::item_rects(ui.ctx(), id.with("more-menu")).is_some();
+    ui.ctx().data_mut(|d| d.insert_temp(id.with("more-open"), open));
+    if let Some(act) = picked {
+        out.extend(super::widgets::playlist_command(act, p.id));
+        return None;
+    }
+    if play {
+        if playing && status == Status::Playing {
+            out.push(Command::Pause);
+        } else {
+            out.push(Command::PlayPlaylist { id: p.id, start: None, shuffle: false });
+        }
+        return None;
+    }
+    let card = resp.clicked() && more.as_ref().is_none_or(|m| !m.clicked());
+    card.then_some(Route::Playlist(p.id))
+}
+
+/// A frequently played user playlist card in «В ротации», matching the size
+/// and interactions of [`liked_playlist`] and [`mix`].
+pub fn user_playlist(
+    ui: &mut Ui,
+    cell: Rect,
+    p: &PlaylistCard,
+    playing: bool,
+    status: Status,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let ct = crate::glass::surface::card(&theme, 0, false);
+    let id = ui.id().with(("home-user-playlist", p.id));
+    let cell = on_pixels(ui, cell);
+    let art = Rect::from_min_size(cell.min, vec2(cell.width(), cell.width()));
+    let resp = ui.interact(cell, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let menu_open = ui.ctx().data(|d| d.get_temp::<bool>(id.with("more-open"))).unwrap_or(false);
+    let (squish, layer, hover) = feedback(ui, id, &resp, 0.96);
+    let hover = hover || menu_open;
+    let r = ct.map_or(shape::LARGE, |c| c.radius);
+    let mut more: Option<Response> = None;
+    let play = scaled(ui, art.center(), squish, |ui| {
+        if let Some(c) = &p.cover {
+            cover_in(ui, art, Some(&c.uri()), Radii::all(r), Icon::QueueMusic, 1.0);
+        } else if p.covers.len() >= 4 {
+            let uris: Vec<String> = p.covers.iter().take(4).map(|c| c.uri()).collect();
+            mosaic(ui, art, &uris, r, 2.0, 1.0);
+        } else {
+            let uri = p.covers.first().map(|c| c.uri());
+            cover_in(ui, art, uri.as_deref(), Radii::all(r), Icon::QueueMusic, 1.0);
+        }
+        paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
+        let rim = ct
+            .filter(|c| c.cover_rim.width > 0.0 && c.cover_rim.color.a() > 0)
+            .map_or_else(|| egui::Stroke::new(1.0, s.outline_variant.gamma_multiply(0.22)), |c| c.cover_rim);
+        paint::container(ui.painter(), art, Radii::all(r), Color32::TRANSPARENT, rim);
+        let d = Size::M.height();
+        let slot = Rect::from_min_size(art.max - vec2(8.0 + d, 8.0 + d), vec2(d, d));
+        let display = p.display_name();
+        let tip = if playing { i18n::pages().pause.to_owned() } else { i18n::pages::fmt_play_quoted(display) };
+        let clicked = grow_button(ui, id.with("play"), hover || playing, slot, play_button(playing, Size::M, &tip, id.with("play-btn")))
+            .is_some_and(|r| r.clicked());
+        let m = Size::S.height();
+        let slot = Rect::from_min_size(pos2(art.right() - 8.0 - m, art.top() + 8.0), vec2(m, m));
+        more = more_button(ui, id, hover, slot);
+        clicked
+    });
+    let name_c = if playing {
+        crate::glass::surface::row(&theme, false).map_or(s.primary, |rt| rt.active_fg)
+    } else {
+        s.on_surface
+    };
+    let name = text(ui, p.display_name(), TypeRole::TitleMedium.style(), name_c, cell.width(), 1);
+    ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0), name, name_c);
+    let mut sub = i18n::tracks_count(u64::from(p.track_count));
+    if let Some(svc) = p.service {
+        sub = format!("{} · {sub}", svc.display_name());
+    }
+    let line = text(ui, &sub, TypeRole::BodyMedium.style(), s.on_surface_variant, cell.width(), 1);
+    ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0 + TITLE_LINE), line, s.on_surface_variant);
+    let rows = || super::widgets::playlist_rows_download(super::widgets::PlaylistMenuOf::default(), p.track_count > 0);
     let (menu, acts) = super::widgets::menu_of(id.with("ctx"), rows());
     let mut picked = menu.context_menu(&resp).and_then(|i| acts.get(i).copied());
     if let Some(m) = &more {
@@ -1684,12 +1770,10 @@ pub fn album(ui: &mut Ui, cell: Rect, title: &str, artist: &str, tail: &str, cov
     let play = scaled(ui, art.center(), squish, |ui| {
         cover_in(ui, art, cover.as_deref(), Radii::all(r), Icon::Album, 1.0);
         paint::state_layer(ui.painter(), art, Radii::all(r), s.on_surface, layer);
-        if let Some(c) = ct
-            && c.cover_rim.width > 0.0
-            && c.cover_rim.color.a() > 0
-        {
-            paint::container(ui.painter(), art, Radii::all(r), Color32::TRANSPARENT, c.cover_rim);
-        }
+        let rim = ct
+            .filter(|c| c.cover_rim.width > 0.0 && c.cover_rim.color.a() > 0)
+            .map_or_else(|| egui::Stroke::new(1.0, s.outline_variant.gamma_multiply(0.22)), |c| c.cover_rim);
+        paint::container(ui.painter(), art, Radii::all(r), Color32::TRANSPARENT, rim);
         let d = Size::M.height();
         let slot = Rect::from_min_size(art.max - vec2(8.0 + d, 8.0 + d), vec2(d, d));
         let clicked = grow_button(ui, id.with("play"), hover, slot, play_button(false, Size::M, &i18n::pages::fmt_play_quoted(title), id.with("play-btn")))

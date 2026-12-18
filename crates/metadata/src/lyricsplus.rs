@@ -24,7 +24,6 @@ use crate::{Http, MetadataError, Result};
 const DEFAULT_BASES: &[&str] = &[
     "https://lyricsplus.prjktla.my.id/",
     "https://lyricsplus.atomix.one/",
-    "https://lyricsplus-seven.vercel.app/",
 ];
 /// Leave room for mirror failover inside the runtime's 20-second deadline.
 const HOST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -121,7 +120,7 @@ impl LyricsPlus {
         match payload {
             Ok(payload) => Ok(Some(payload.text()?).filter(|t| !t.lines.is_empty() || t.plain.is_some())),
             Err(MetadataError::NotFound) => Ok(None),
-            Err(e) => Err(e),
+            Err(e) => Err(sanitize_error(e)),
         }
     }
 
@@ -223,12 +222,44 @@ fn record_failover_err(slot: &mut Option<MetadataError>, err: MetadataError) {
     }
 }
 
+fn sanitize_error(err: MetadataError) -> MetadataError {
+    match err {
+        MetadataError::Status { status, body } => MetadataError::Status {
+            status,
+            body: single_line_excerpt(&body, 120),
+        },
+        other => other,
+    }
+}
+
+fn single_line_excerpt(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in text.trim().chars() {
+        let c = if ch.is_whitespace() { ' ' } else { ch };
+        if c == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if out.chars().count() >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn is_failover_error(err: &MetadataError) -> bool {
     matches!(
         err,
         MetadataError::Network(_)
             | MetadataError::Status {
-                status: 500..=599,
+                status: 402 | 403 | 500..=599,
                 ..
             }
     )
@@ -799,5 +830,43 @@ mod tests {
             LyricsPlus::with_base_urls(test_http(), &[&primary.uri(), &mirror.uri()]).unwrap();
         assert_eq!(client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text, "Hi");
         assert_eq!(client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text, "Hi");
+    }
+
+    #[tokio::test]
+    async fn http_402_cools_down_host_and_sanitizes_multiline_body() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let dead = MockServer::start().await;
+        let mirror = MockServer::start().await;
+        let ok_body = serde_json::json!({
+            "type": "Line",
+            "lyrics": [{"time": 1000, "duration": 500, "text": "Ok"}]
+        });
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(
+                ResponseTemplate::new(402)
+                    .set_body_string("Payment required\n\n    DEPLOYMENT_DISABLED\n\n    fra1::xyz"),
+            )
+            .expect(1)
+            .mount(&dead)
+            .await;
+        Mock::given(path("/v2/lyrics/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok_body))
+            .expect(2)
+            .mount(&mirror)
+            .await;
+
+        let client =
+            LyricsPlus::with_base_urls(test_http(), &[&dead.uri(), &mirror.uri()]).unwrap();
+        // First call fails over from 402 to mirror and cools down the 402 host.
+        assert_eq!(client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text, "Ok");
+        // Second call skips the cooled-down 402 host (`dead` expects exactly 1 hit).
+        assert_eq!(client.find("Artist", "Song", None, None).await.unwrap().unwrap()[0].text, "Ok");
+
+        // Multi-line HTML/Vercel bodies collapse to a single short line.
+        let single = single_line_excerpt("Payment required\n\n   DEPLOYMENT_DISABLED\n   abc", 120);
+        assert!(!single.contains('\n'));
+        assert_eq!(single, "Payment required DEPLOYMENT_DISABLED abc");
     }
 }

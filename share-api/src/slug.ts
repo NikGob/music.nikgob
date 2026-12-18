@@ -40,6 +40,7 @@ const RESERVED_PREFIXES = new Set([
 	't',
 	'a',
 	'p',
+	'pl',
 	's',
 	'track',
 	'album',

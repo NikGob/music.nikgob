@@ -1,3 +1,12 @@
+@font-face {
+	font-family: 'Carmel UI Hebrew';
+	src: url('/fonts/CarmelUIHebrew-Regular.woff2') format('woff2');
+	font-weight: 100 900;
+	font-style: normal;
+	font-display: swap;
+	unicode-range: U+0590-05FF;
+}
+
 /* Baseline scheme: SchemeContent from #6750A4, the same generator the server uses for covers. */
 :root {
 	color-scheme: light;
@@ -100,7 +109,7 @@
 	--ease-emphasized-decel: cubic-bezier(0.05, 0.7, 0.1, 1);
 
 	/* type */
-	--font-brand: 'Roboto Flex', 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
+	--font-brand: 'Roboto Flex', 'Carmel UI Hebrew', 'Roboto', system-ui, -apple-system, 'Segoe UI', sans-serif;
 
 	/* safe area */
 	--safe-top: env(safe-area-inset-top, 0px);

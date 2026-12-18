@@ -17,12 +17,10 @@ use crate::{
 
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
     let st = i18n::settings_tabs();
-    group(ui, st.models);
-    models(ui, state, out);
-
     look(ui, p);
 
     group(ui, st.g_lyrics_search);
+    switch(ui, Id::LyricsFromStreams, &mut p.lyrics_from_streams);
     switch(ui, Id::LyricsGenius, &mut p.lyrics_genius);
     switch(ui, Id::SaveLyrics, &mut p.save_found_lyrics);
     switch(ui, Id::LyricsCheck, &mut p.lyrics_check);
@@ -35,6 +33,9 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<
     let streams = p.lyrics_streams;
     child(ui, !streams, |ui| segments(ui, Id::LyricsStreamKeep, p));
     switch(ui, Id::LyricsRecognize, &mut p.lyrics_recognize);
+
+    group(ui, st.models);
+    models(ui, state, out);
 }
 
 /// «Вид текста», under its subtitles: the line being sung (the animation,

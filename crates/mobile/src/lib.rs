@@ -877,7 +877,26 @@ impl MobileUi {
             self.select(Tab::Settings, now, out);
             self.settings.open_sub(settings::SubPage::Lyrics);
         }
-        let snack_page = full.bottom() - content_bottom + mini_space + handoff_room + 12.0;
+        let banner_rect = if !self.player.is_open()
+            && k <= 0.001
+            && !self.player.mini_drag_active()
+            && !overlay_open
+            && !keyboard
+            && !splash_blocking
+        {
+            let floor = handoff_floor(bar_top, mini) - handoff_room;
+            let rect = update_banner::show(ui, full, ins.top, floor, state, out);
+            if let Some(r) = rect {
+                nikgob_md3e::add_occluded_rect(&ctx, r);
+            }
+            rect
+        } else {
+            None
+        };
+        let mut snack_page = full.bottom() - content_bottom + mini_space + handoff_room + 12.0;
+        if let Some(r) = banner_rect {
+            snack_page = snack_page.max(full.bottom() - r.top() + 10.0);
+        }
         // Over the open player the toast sits just under its top header (which
         // ends at ins.top + 50): clear of the seek bar, the transport and the
         // bottom 5-button row in both player and fullscreen lyrics mode.
@@ -885,9 +904,6 @@ impl MobileUi {
         if let Some(r) = self.shell.overlays(&ctx, state, full, snack, out) {
             self.player.close(now, state);
             self.go(r, now, out);
-        }
-        if !self.player.is_open() && !splash_blocking {
-            update_banner::show(ui, full, ins.top, state, out);
         }
         if let Some(r) = self.shell.take_nav() {
             self.player.close(now, state);

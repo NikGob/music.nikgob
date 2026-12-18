@@ -35,6 +35,9 @@ export interface ShareCard {
 	links: ServiceLinks;
 	tracks: TrackItem[];
 	created_at: number;
+	ephemeral?: boolean;
+	stateless?: boolean;
+	expires_at?: number | null;
 }
 
 export interface M3Palette {

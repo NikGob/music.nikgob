@@ -1145,13 +1145,14 @@ pub fn playlist(
         // (the buttons left of it).
         {
             let more = &r[r.len() - 1];
+            let has_missing = p.tracks.iter().any(|t| !t.has_local || t.temporary);
             let of = widgets::PlaylistMenuOf {
                 on_page: true,
                 editable: !liked,
                 sync: p.sync.as_ref().map(|l| (l.remote.service.display_name(), l.mode)),
                 can_link: !liked && p.sync.is_none(),
             };
-            let (menu, acts) = widgets::menu_of("pl-more", widgets::playlist_rows(of));
+            let (menu, acts) = widgets::menu_of("pl-more", widgets::playlist_rows_download(of, has_missing));
             match menu.attach(more).and_then(|i| acts.get(i).copied()) {
                 Some(widgets::PlaylistAct::Edit) => put(
                     ui.ctx(),
@@ -1166,6 +1167,21 @@ pub fn playlist(
             }
         }
         ui.add_space(16.0);
+        if state.prefs.library_only_downloaded
+            && !state.network_offline
+            && p.tracks.iter().any(|t| !t.has_local || t.temporary)
+        {
+            if ui
+                .add(
+                    crate::components::FilterChip::new(i18n::home_recs().only_downloaded, true)
+                        .id_salt(("pl-dl-only", id)),
+                )
+                .clicked()
+            {
+                out.push(Command::SetPref(nikgob_view::PrefPatch::LibraryOnlyDownloaded(false)));
+            }
+            ui.add_space(12.0);
+        }
         if p.tracks.is_empty() {
             widgets::empty_state(
                 ui,

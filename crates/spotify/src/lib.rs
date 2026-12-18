@@ -59,6 +59,7 @@ mod auth;
 mod cache;
 mod convert;
 mod credentials;
+mod lyrics;
 mod session;
 #[cfg(all(feature = "soloist", not(target_os = "android")))]
 mod soloist;
@@ -72,7 +73,7 @@ use std::time::{Duration, Instant};
 use librespot_core::authentication::Credentials;
 use nikgob_core::streaming::{
     Account, AudioStream, BoxFuture, EntityKind, LikedHead, LoginInput, LoginPrompt, Played, SearchKind, Service,
-    StreamAlbum, StreamArtist, StreamError, StreamPlaylist, StreamSearch,
+    StreamAlbum, StreamArtist, StreamError, StreamLyrics, StreamPlaylist, StreamSearch,
     StreamService, StreamTrack, SuggestedArtist, SuggestedTrack, SuggestionFeed, SuggestionKind, Suggestions,
     premium_required_in, rank_weight,
 };
@@ -1247,6 +1248,44 @@ impl Spotify {
                 *lock(&self.connect_failed) = Some(Instant::now());
                 None
             }
+        }
+    }
+
+    /// Fetches Spotify `color-lyrics/v2/track/{id}` via the authenticated
+    /// librespot `spclient` session (zero Web API quota). Never drops the
+    /// session or marks audio as refused when lyrics are unavailable/refused.
+    async fn lyrics_now(&self, id: &str) -> Result<Option<StreamLyrics>, StreamError> {
+        if !lyrics::is_valid_track_id(id) {
+            return Ok(None);
+        }
+        let Some(session) = self.session_or_connect().await else {
+            return Ok(None);
+        };
+        let base_url = session
+            .spclient()
+            .base_url()
+            .await
+            .map_err(|e| StreamError::Network(e.to_string()))?;
+        let client_token = session.spclient().client_token().await.ok();
+        let token = session
+            .login5()
+            .auth_token()
+            .await
+            .map_err(|_| StreamError::NotLoggedIn)?;
+        match lyrics::fetch_from(&self.http, &base_url, &token.access_token, client_token.as_deref(), id).await {
+            Ok(res) => Ok(res),
+            Err(lyrics::FetchError::Unauthorized) => {
+                // Retry once after letting login5 hand out a fresh token.
+                let fresh = session
+                    .login5()
+                    .auth_token()
+                    .await
+                    .map_err(|_| StreamError::NotLoggedIn)?;
+                lyrics::fetch_from(&self.http, &base_url, &fresh.access_token, client_token.as_deref(), id)
+                    .await
+                    .map_err(Into::into)
+            }
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -2458,6 +2497,11 @@ impl StreamService for Spotify {
         if let Some(s) = self.soloist.get() {
             s.set_wanted(on);
         }
+    }
+
+    fn lyrics(&self, track_id: &str) -> BoxFuture<'_, Result<Option<StreamLyrics>, StreamError>> {
+        let id = track_id.to_owned();
+        Box::pin(async move { self.lyrics_now(&id).await })
     }
 
     fn web_url(&self, kind: EntityKind, id: &str) -> String {

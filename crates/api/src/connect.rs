@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
         assert!(f.rt.state().queue.current.is_none(), "nothing loaded");
         let r = ask(Request::get("/v1/player/snapshot").body(Body::empty()).unwrap()).await;
-        assert_eq!(r.status(), StatusCode::OK, "reading is fine");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "guest must not read owner queue/wave snapshot");
 
         // A non-paired Guest API token is also blocked from overwriting the queue.
         let guest_token = Caller { token_id: "tok_guest".into(), name: "Guest token".into(), preset: ApiPreset::Full, actor: ApiActor::Guest };

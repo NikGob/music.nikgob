@@ -230,6 +230,11 @@ pub(crate) struct AlignService {
     /// How many [`Req::Check`]s were sent: a newer one calls off the
     /// check under way (only the playing song's is wanted).
     checks: Arc<AtomicU64>,
+    /// Bumped whenever deep mode is turned off or the GPU toggle changes so
+    /// any active job aborts at its next chunk and unloads models promptly.
+    settings_rev: Arc<AtomicU64>,
+    /// Last `(deep, gpu)` settings pushed to the aligner thread.
+    last_deep_gpu: Option<(bool, bool)>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// The parts asked for in Settings that wait for the job under way:
     /// the parts list shows them as coming.
@@ -258,14 +263,17 @@ impl AlignService {
         let stop = self.stop.clone();
         let cancel = self.cancel.clone();
         let checks = self.checks.clone();
+        let settings_rev = self.settings_rev.clone();
         let waiting = self.waiting.clone();
         let catalog = Catalog::new(models);
         self.catalog = Some(catalog.clone());
+        self.last_deep_gpu = Some((settings.deep, settings.gpu));
         let spawned = std::thread::Builder::new().name("nikgob-align".into()).spawn(move || {
             crate::quiet::lower_priority();
             let mut t = Thread::new(lib, root, catalog, settings, tx, req_rx, stop, start);
             t.cancel = cancel;
             t.checks = checks;
+            t.settings_rev = settings_rev;
             t.waiting = waiting;
             t.run();
         });
@@ -323,6 +331,14 @@ impl AlignService {
     /// of them reports back.
     pub(crate) fn cancel_crafts(&self) {
         self.cancel.store(self.crafts, Ordering::Relaxed);
+    }
+
+    /// Aborts any active alignment/craft job immediately (used when disabling
+    /// deep mode or switching the GPU toggle so GPU load & VRAM drop at once).
+    pub(crate) fn cancel_active_for_settings(&self) {
+        self.settings_rev.fetch_add(1, Ordering::Relaxed);
+        self.cancel.store(self.crafts, Ordering::Relaxed);
+        self.checks.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -478,6 +494,8 @@ struct Thread {
     checks: Arc<AtomicU64>,
     /// [`Self::checks`] when the check under way started.
     checking: Option<u64>,
+    /// [`AlignService::settings_rev`].
+    settings_rev: Arc<AtomicU64>,
     asked: VecDeque<Req>,
     /// The background pass waits until then (playback and the first screens
     /// go first).
@@ -522,6 +540,7 @@ impl Thread {
             crafting: None,
             checks: Arc::new(AtomicU64::new(0)),
             checking: None,
+            settings_rev: Arc::new(AtomicU64::new(0)),
             asked: VecDeque::new(),
             pass_at: Instant::now() + start,
             skip: Default::default(),
@@ -560,13 +579,19 @@ impl Thread {
     fn take(&mut self, req: Req) {
         match req {
             Req::Settings(s) => {
-                if s.gpu != self.settings.gpu {
+                let device_changed = s.gpu != self.settings.gpu;
+                let deep_disabled = !s.deep && self.settings.deep;
+                if device_changed {
                     self.aligner.set_device(if s.gpu { Device::Gpu } else { Device::Cpu });
                 }
                 if s.models_auto && !self.settings.models_auto {
                     self.offline = false;
                 }
                 self.aligner.set_deep(s.deep());
+                if (device_changed || deep_disabled) && self.aligner.loaded() {
+                    self.aligner.unload();
+                    self.auto_held = false;
+                }
                 let relocalize = s.locale != self.settings.locale;
                 self.settings = s;
                 // The parts' names are words: they go out again in the new
@@ -780,9 +805,11 @@ impl Thread {
                 self.crafting = Some(seq);
                 // Deep or not for this timing only; the jobs after it go as
                 // the settings say (one thread: nothing runs meanwhile).
+                // Keep `spare_card = true` even for manual craft so DirectML
+                // never spills RoFormer into slow WDDM shared system RAM and
+                // stutters the desktop when free VRAM < `ROFORMER_CARD`.
                 self.aligner.set_deep(if deep { Deep::CHOSEN } else { Deep::OFF });
-                // Asked for by hand: it may take the card over meanwhile.
-                self.aligner.set_spare_card(false);
+                self.aligner.set_spare_card(true);
                 // Called off while queued: never started.
                 let started = Instant::now();
                 let result = if self.cancelled() { Err(Error::Stopped) } else { self.craft(track, &path, &text, target) };
@@ -910,6 +937,8 @@ impl Thread {
     fn progress<'a>(&'a self, track: TrackId, asked: bool) -> impl FnMut(Stage) -> bool + 'a {
         let mut last = Instant::now() - Duration::from_secs(1);
         let mut last_stage = None;
+        let rev0 = self.settings_rev.load(Ordering::Relaxed);
+        let gpu_pace = self.settings.gpu;
         move |s: Stage| {
             let (stage, f) = match s {
                 Stage::Decode => (v::AlignStage::Decode, 0.0),
@@ -923,8 +952,19 @@ impl Thread {
                 last_stage = Some(stage);
                 let _ = self.tx.send(Internal::Align(Msg::Job(Some(v::AlignJob { track: Some(track), stage, progress: f, asked, bytes: None }))));
             }
-            // A game in front calls the background track off (its models go too).
-            !self.stopped() && !self.cancelled() && !self.superseded() && (asked || (self.rx.is_empty() && !crate::quiet::busy()))
+            // A game in front calls the background track off (its models go too);
+            // disabling deep mode or toggling GPU aborts immediately on the next chunk.
+            let keep = !self.stopped()
+                && !self.cancelled()
+                && !self.superseded()
+                && self.settings_rev.load(Ordering::Relaxed) == rev0
+                && (asked || (self.rx.is_empty() && !crate::quiet::busy()));
+            if keep && gpu_pace && matches!(s, Stage::Separate(p) if p > 0.0 && p < 1.0) {
+                // Brief inter-chunk yield so DirectML doesn't saturate the WDDM
+                // 3D queue continuously and stutter the desktop compositor.
+                std::thread::sleep(Duration::from_millis(if asked { 5 } else { 20 }));
+            }
+            keep
         }
     }
 
@@ -969,10 +1009,12 @@ impl Thread {
         let separate = self.settings.separate;
         // The callback borrows `self`; the aligner is taken out meanwhile.
         let mut aligner = std::mem::replace(&mut self.aligner, Aligner::new(Catalog::new(""), Device::Cpu, 1));
+        aligner.set_background(!asked);
         let r = {
             let mut progress = self.progress(track, asked);
             aligner.prepare_for(path, separate, main, &mut progress)
         };
+        aligner.set_background(false);
         self.aligner = aligner;
         let on_gpu = self.aligner.device() == Device::Gpu;
         self.send(Msg::Device(on_gpu));
@@ -1136,6 +1178,18 @@ impl Worker {
 
     pub(crate) fn align_settings(&mut self) {
         let s = self.network_align_settings();
+        let abort_active = self
+            .align
+            .last_deep_gpu
+            .is_some_and(|(was_deep, was_gpu)| (was_deep && !s.deep) || was_gpu != s.gpu);
+        self.align.last_deep_gpu = Some((s.deep, s.gpu));
+        if abort_active {
+            self.align.cancel_active_for_settings();
+            self.publish(|st| {
+                st.align.craft = None;
+                st.align.job = None;
+            });
+        }
         self.align.send(Req::Settings(s));
     }
 
@@ -1852,5 +1906,43 @@ mod tests {
         assert_eq!(view.len(), catalog::ALL.len());
         assert!(view.iter().any(|m| m.key == "whisper" && m.state == v::ModelState::Downloading(0.5)));
         assert!(view.iter().all(|m| m.size > 0 && !m.label.is_empty()));
+    }
+
+    #[test]
+    fn disabling_deep_or_toggling_gpu_aborts_progress_and_keeps_spare_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (_req_tx, req_rx) = crossbeam_channel::unbounded();
+        let settings = Settings {
+            gpu: false,
+            words_all: false,
+            recognise: false,
+            separate: true,
+            models_auto: false,
+            deep: true,
+            keep_misfits: false,
+            locale: Locale::En,
+        };
+        let service = AlignService::default();
+        let mut t = Thread::new(
+            lib,
+            dir.path().to_path_buf(),
+            Catalog::new(dir.path()),
+            settings,
+            tx,
+            req_rx,
+            Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(60),
+        );
+        t.settings_rev = service.settings_rev.clone();
+        assert!(t.aligner.spare_card(), "VRAM guard enabled by default");
+        let track = TrackId::new();
+        {
+            let mut cb = t.progress(track, true);
+            assert!(cb(Stage::Separate(0.25)));
+            service.cancel_active_for_settings();
+            assert!(!cb(Stage::Separate(0.5)), "disabling deep/GPU must abort in-flight job immediately");
+        }
     }
 }

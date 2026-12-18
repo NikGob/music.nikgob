@@ -224,12 +224,21 @@ object NativeBridge {
         mainHandler.post { activityRef.get()?.applyCopyToClipboard(text) }
     }
 
+    internal fun currentActivity(): MainActivity? = activityRef.get()
+
     @JvmStatic
     fun installUpdate(payload: String) {
         val parts = payload.split('\n', limit = 2)
         val path = parts.getOrElse(0) { "" }.trim()
         val fallbackUrl = parts.getOrElse(1) { "" }.trim()
-        mainHandler.post { activityRef.get()?.applyInstallUpdate(path, fallbackUrl) }
+        mainHandler.post {
+            val act = activityRef.get()
+            if (act != null) {
+                act.applyInstallUpdate(path, fallbackUrl)
+            } else {
+                android.util.Log.w("NikgobUpdater", "installUpdate dropped: MainActivity not attached")
+            }
+        }
     }
 
     // Called on the sign-in worker after Rust has bound the loopback listener.

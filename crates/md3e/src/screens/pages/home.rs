@@ -522,7 +522,7 @@ pub fn sections(h: &HomeView, liked: bool, local_only: bool) -> Vec<Section> {
     if !h.shortcuts.is_empty() {
         out.push(Section::Shortcuts);
     }
-    if liked || !h.lanes.is_empty() {
+    if liked || !h.top_playlists.is_empty() || !h.lanes.is_empty() {
         out.push(Section::Mixes);
     }
     if !h.listen_again.is_empty() {
@@ -605,13 +605,15 @@ pub fn show_on(ui: &mut Ui, state: &ViewState, pages: &mut PageState, stage: &St
         return None;
     }
 
-    // The card at the top, collapsing when hidden.
+    // The card at the top, skipped entirely when disabled.
     let mut n = 0;
-    if let Some(r) = worlds::show(ui, grid, state, n, pages, out) {
-        nav = Some(r);
-    }
-    if worlds::shown(ui.ctx()) {
-        n += 1;
+    if state.prefs.home_card_shown() || worlds::shown(ui.ctx()) {
+        if let Some(r) = worlds::show(ui, grid, state, n, pages, out) {
+            nav = Some(r);
+        }
+        if worlds::shown(ui.ctx()) {
+            n += 1;
+        }
     }
 
     // The greeting and «Только скачанное».
@@ -1112,6 +1114,12 @@ fn liked_playing(state: &ViewState, p: &PlaylistCard) -> bool {
             || matches!(state.player.origin, nikgob_view::QueueOrigin::Liked))
 }
 
+fn user_playlist_playing(state: &ViewState, p: &PlaylistCard) -> bool {
+    state.player.status == Status::Playing
+        && (state.player.context_page == Some(Route::Playlist(p.id))
+            || matches!(&state.player.origin, nikgob_view::QueueOrigin::Playlist(name) if name == &p.name))
+}
+
 /// Where the playing song is, in seconds (the heart of «Любимые» beats
 /// with it).
 fn song_s(state: &ViewState) -> f32 {
@@ -1144,6 +1152,7 @@ fn mix_row(
     rect: Rect,
     name: &str,
     liked: Option<&PlaylistCard>,
+    top_playlists: &[PlaylistCard],
     lanes: &[&LaneCard],
     live: bool,
     state: &ViewState,
@@ -1154,12 +1163,15 @@ fn mix_row(
     let per = grid.cards_per_line();
     let with_new = state.prefs.mixes_with_new && !state.prefs.mixes_downloaded_only;
     let mut nav = None;
-    // «Любимые», then «Моя волна», then the mixes.
-    let first = usize::from(liked.is_some()) + 1;
-    let wave_at = first - 1;
+    // «Любимые», then frequently played user playlists, then «Моя волна», then the mixes.
+    let liked_n = usize::from(liked.is_some());
+    let pl_end = liked_n + top_playlists.len();
+    let wave_at = pl_end;
+    let first = pl_end + 1;
     let keys = liked
         .iter()
         .map(|p| refresh::key(("liked", p.id, &p.name)))
+        .chain(top_playlists.iter().map(|p| refresh::key(("top-pl", p.id, &p.name, p.track_count))))
         .chain(std::iter::once(refresh::key("wave")))
         .chain(lanes.iter().map(|l| lane_key(l)))
         .collect();
@@ -1167,12 +1179,13 @@ fn mix_row(
         liked
             .iter()
             .map(|p| MixItem::Liked((*p).clone()))
+            .chain(top_playlists.iter().cloned().map(MixItem::Playlist))
             .chain(std::iter::once(MixItem::Wave))
             .chain(lanes.iter().map(|l| MixItem::Lane((*l).clone())))
             .collect()
     });
     if grid.width < COMPACT_BELOW {
-        return compact_mix_row(ui, grid, rect, name, liked, lanes, first, wave_at, with_new, live, state, pages, changes, out);
+        return compact_mix_row(ui, grid, rect, name, liked, top_playlists, lanes, first, wave_at, with_new, live, state, pages, changes, out);
     }
     let pitch = grid.tile(per) + GUTTER;
     let at = row::Row {
@@ -1193,6 +1206,10 @@ fn mix_row(
             match old {
                 Some(MixItem::Liked(p)) => {
                     let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, 0.0, false, &mut Vec::new());
+                    return;
+                }
+                Some(MixItem::Playlist(p)) => {
+                    let _ = cards::user_playlist(ui, cell, p, false, state.player.status, &mut Vec::new());
                     return;
                 }
                 Some(MixItem::Lane(l)) => {
@@ -1218,6 +1235,12 @@ fn mix_row(
                     wants_bass = true;
                 }
                 nav = cards::liked_playlist(ui, cell, p, is_playing, state.player.status, song_s(state), bass, remote, out).or(nav.take());
+                return;
+            }
+            if i >= liked_n && i < pl_end {
+                let p = &top_playlists[i - liked_n];
+                let is_playing = user_playlist_playing(state, p);
+                nav = cards::user_playlist(ui, cell, p, is_playing, state.player.status, out).or(nav.take());
                 return;
             }
             if i == wave_at {
@@ -1244,7 +1267,7 @@ fn mix_row(
     nav
 }
 
-/// «Миксы для тебя» on a phone: large cards, 8 apart, the first at the
+/// «В ротации» on a phone: large cards, 8 apart, the first at the
 /// page's margin, the row scrolling to the screen's edges on the same
 /// spring as the wide page's rows. About 2.2 cards show, the next peeking.
 #[allow(clippy::too_many_arguments)]
@@ -1254,6 +1277,7 @@ fn compact_mix_row(
     rect: Rect,
     name: &str,
     liked: Option<&PlaylistCard>,
+    top_playlists: &[PlaylistCard],
     lanes: &[&LaneCard],
     first: usize,
     wave_at: usize,
@@ -1265,6 +1289,8 @@ fn compact_mix_row(
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let h = &state.home;
+    let liked_n = usize::from(liked.is_some());
+    let pl_end = liked_n + top_playlists.len();
     let page_w = phone_page_w(ui, grid);
     let card_w = compact_mix_w(page_w);
     let card_h = card_w + cards::MIX_TEXT_H;
@@ -1279,6 +1305,10 @@ fn compact_mix_row(
             match old {
                 Some(MixItem::Liked(p)) => {
                     let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, 0.0, false, &mut Vec::new());
+                    return;
+                }
+                Some(MixItem::Playlist(p)) => {
+                    let _ = cards::user_playlist(ui, cell, p, false, state.player.status, &mut Vec::new());
                     return;
                 }
                 Some(MixItem::Lane(l)) => {
@@ -1304,6 +1334,12 @@ fn compact_mix_row(
                     wants_bass = true;
                 }
                 nav = cards::liked_playlist(ui, cell, p, is_playing, state.player.status, song_s(state), bass, remote, out).or(nav.take());
+                return;
+            }
+            if i >= liked_n && i < pl_end {
+                let p = &top_playlists[i - liked_n];
+                let is_playing = user_playlist_playing(state, p);
+                nav = cards::user_playlist(ui, cell, p, is_playing, state.player.status, out).or(nav.take());
                 return;
             }
             if i == wave_at {
@@ -1342,6 +1378,7 @@ fn ask_more(ctx: &egui::Context, row: HomeRow, n: usize, out: &mut Vec<Command>)
 #[derive(Clone)]
 enum MixItem {
     Liked(PlaylistCard),
+    Playlist(PlaylistCard),
     Wave,
     Lane(LaneCard),
 }
@@ -1380,7 +1417,7 @@ fn mixes(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, pages
             out.push(Command::SetPref(nikgob_view::PrefPatch::MixesWithNew(p == 1)));
         }
         let cards = Rect::from_min_max(pos2(rect.left(), rect.top() + extra), rect.max);
-        nav = mix_row(ui, grid, cards, "mixes", liked_playlist(state), &lanes, live, state, pages, out);
+        nav = mix_row(ui, grid, cards, "mixes", liked_playlist(state), &state.home.top_playlists, &lanes, live, state, pages, out);
     });
     nav
 }

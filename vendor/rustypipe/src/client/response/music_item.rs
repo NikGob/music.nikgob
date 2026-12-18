@@ -67,6 +67,7 @@ pub(crate) struct MusicShelf {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MusicCarouselShelf {
     pub header: Option<MusicCarouselShelfHeader>,
+    #[serde(default)]
     pub contents: MapResult<Vec<MusicResponseItem>>,
 }
 
@@ -414,6 +415,7 @@ pub(crate) struct Grid {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GridRenderer {
+    #[serde(default)]
     pub items: MapResult<Vec<MusicResponseItem>>,
     pub header: Option<GridHeader>,
     #[serde(default)]

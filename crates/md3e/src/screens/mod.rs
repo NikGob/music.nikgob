@@ -661,6 +661,8 @@ impl Md3eUi {
         // Shown again only if the page lays out and asks for it.
         self.stage.visible = false;
         self.pages.wants_bass = false;
+        let mut first_run = false;
+        let mut compact_shell = false;
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(s.surface))
@@ -668,11 +670,13 @@ impl Md3eUi {
                 let full = ui.max_rect();
                 // The first run takes the whole window, before the shell.
                 if pages::first_run::shown(state, &mut self.pages) {
+                    first_run = true;
                     self.content_rect = full;
                     pages::first_run::show(ui, full, state, &mut self.pages, out);
                     return;
                 }
                 let class = size_class(full.width());
+                compact_shell = class == SizeClass::Compact;
                 if viz_covers {
                     self.flush_search(ctx, out);
                     return;
@@ -747,6 +751,32 @@ impl Md3eUi {
         } else {
             64.0 + 16.0 + 16.0
         };
+        let np_active = self.now_playing || self.chrome.np_covering || self.np_anim.value(anim::now(ctx)) > 0.001;
+        let banner_rect = if !first_run && !self.chrome.visualizer && !np_active {
+            let bar_for_banner = (bar_shown && !compact_shell && self.bar_rect.is_positive()).then_some(self.bar_rect);
+            let top_clearance = if compact_shell {
+                56.0
+            } else if crate::glass::liquid(ctx) {
+                70.0
+            } else if crate::glass::sea(ctx) {
+                72.0
+            } else {
+                88.0
+            };
+            let rect = update_banner::show(ctx, self.content_rect, bar_for_banner, top_clearance, state, out);
+            if let Some(r) = rect {
+                self.chrome.wheel_block(r);
+            }
+            rect
+        } else {
+            None
+        };
+        let snack_bottom = update_banner::snackbar_bottom_clearance(
+            overlay_area,
+            snack_bottom,
+            banner_rect,
+            &state.update.status,
+        );
         let snack = np_spot.unwrap_or((overlay_area, snack_bottom));
         self.pages.overlays(ctx, state, overlay_area, snack, out);
         // The devices' window and dialogs over any page (the output
@@ -905,11 +935,6 @@ impl Md3eUi {
         }
 
         self.visualizer_and_fullscreen(ctx, state, out);
-        if !self.chrome.visualizer
-            && let Some(rect) = update_banner::show(ctx, self.content_rect, state, out)
-        {
-            self.chrome.wheel_block(rect);
-        }
         self.keyboard_scroll(ctx);
 
         // Requests from menus: navigate (closing Now Playing), show a pane tab.

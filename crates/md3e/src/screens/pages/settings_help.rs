@@ -152,6 +152,8 @@ pub enum SettingId {
     LyricsGpu,
     LyricsModelsAuto,
     LyricsGenius,
+    /// «Тексты и субтитры из стримингов».
+    LyricsFromStreams,
     /// «Подсветка для песен без файла».
     LyricsStreams,
     /// What a song without a file keeps once its text is saved.
@@ -403,7 +405,7 @@ pub const TAB_NET: usize = 5;
 pub const TAB_SYSTEM: usize = 6;
 /// Labels of the tab switch, in [`SettingId::tab`] order. In Russian on
 /// purpose: sweep configs match the tabs by these names.
-pub const TABS: [&str; 7] = ["Музыка", "Тексты", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"];
+pub const TABS: [&str; 7] = ["Музыка", "Текст", "Вид", "Сервисы", "Загрузки", "Mesh-сеть", "Система"];
 
 /// The tabs beside which the live stage stands (the lyrics and the looks).
 pub fn stage_tab(tab: usize) -> bool {

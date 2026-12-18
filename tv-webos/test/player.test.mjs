@@ -111,3 +111,109 @@ test('lyrics respect starts, explicit ends, breaks, duplicate times and reverse 
   assert.equal(lineAt([],100),-1);
   assert.deepEqual([0,20,39,40,49,50,79,80,900,23].map(ms=>lineAt(lines,ms)),[-1,0,0,-1,-1,2,2,3,3,0]);
 });
+
+test('karaoke words use absolute start times, gaps, end boundaries and reverse seeks', () => {
+  const words=[{text:'שלום',start_ms:1010,end_ms:1050},{text:'עולם',start_ms:1070,end_ms:1100}];
+  assert.equal(lib.wordAt([],0),-1);
+  assert.deepEqual([1000,1010,1049,1050,1069,1070,1100,1030].map(ms=>lib.wordAt(words,ms)),
+    [-1,0,0,-1,-1,1,-1,0]);
+});
+
+test('TV shuffle keeps the playing decoder, releases stale preload and restores original order', t => {
+  t.mock.method(Math,'random',()=>0);
+  const {player:p}=fixture();
+  const c={id:'c',local:true}, tracks=[a,b,c];
+  p.start(tracks,0);
+  const playing=p.audio;
+  p.prepare(true);
+  const spare=p.spare;
+  p.control('shuffle');
+  assert.equal(p.audio,playing);
+  assert.equal(spare.src,undefined);
+  assert.equal(p.shuffle,true);
+  assert.equal(p.next,c);
+  p.control('shuffle');
+  assert.equal(p.next,b);
+  p.start(tracks,0,null,true);
+  assert.deepEqual(p.tracks,[b,c,a]);
+  assert.deepEqual(tracks,[a,b,c]);
+  p.control('shuffle');
+  assert.equal(p.current,b);
+  assert.deepEqual(p.tracks,tracks);
+  p.close();
+});
+
+test('TV repeat all wraps, repeat one permits manual skip, mute and volume survive reuse', async () => {
+  const {player:p}=fixture();
+  p.start([a,b],0);
+  p.prepare(true);
+  p.control('volDown');
+  p.control('mute');
+  p.control('repeat');
+  assert.equal(p.repeat,'all');
+  await p.audio.onended();
+  assert.equal(p.current,b);
+  assert.equal(p.next,a);
+  assert.equal(p.audio.volume,0.92);
+  assert.equal(p.audio.muted,true);
+  await p.audio.onended();
+  assert.equal(p.current,a);
+  p.control('repeat');
+  assert.equal(p.repeat,'one');
+  assert.equal(p.next,a);
+  await p.audio.onended();
+  assert.equal(p.current,a);
+  p.control('next');
+  assert.equal(p.current,b);
+  p.control('repeat');
+  assert.equal(p.repeat,'off');
+  p.control('volUp');
+  p.control('volUp');
+  assert.equal(p.audio.volume,1);
+  for(let i=0;i<15;i++) p.control('volDown');
+  assert.equal(p.audio.volume,0);
+  await p.audio.onended();
+  assert.equal(p.status,'stopped');
+});
+
+test('host settings and up next reflect the returned player state', async () => {
+  const calls=[];
+  let state={status:'playing',track:a,next:b,volume:0.5,muted:false,shuffle:false,repeat:'off'};
+  const update=async body=>{
+    calls.push(body);
+    state={...state,...body,volume:state.volume+(body.delta||0)};
+    return state;
+  };
+  const p=new Player({mode:update,volume:update},true,()=>{},assert.fail);
+  p.receive(state);
+  assert.equal(p.next,b);
+  await Promise.all(['volUp','mute','shuffle','repeat','repeat','repeat'].map(cmd=>p.control(cmd)));
+  assert.deepEqual(calls,[{delta:0.08},{muted:true},{shuffle:true},{repeat:'all'},{repeat:'one'},{repeat:'off'}]);
+  assert.equal(p.muted,true);
+  assert.equal(p.shuffle,true);
+  assert.equal(p.repeat,'off');
+  p.close();
+});
+
+test('repeat all returns to the first batch after paging and trimming TV history', async () => {
+  const {player:p}=fixture();
+  const first=Array.from({length:20},(_,i)=>({id:String(i),local:true}));
+  const offsets=[];
+  p.start(first,19,async offset=>{
+    offsets.push(offset);
+    return {items:offset ? [b] : [a,missing],more:!offset};
+  });
+  p.control('repeat');
+  await p.advance();
+  assert.equal(p.current,a);
+  assert.ok(!p.tracks.includes(first[0]));
+  await p.advance();
+  assert.equal(p.next,first[0]);
+  await p.advance();
+  assert.equal(p.current,first[0]);
+  p.select(19);
+  await p.advance();
+  assert.equal(p.current,a);
+  assert.deepEqual(offsets,[0,2,0]);
+  p.close();
+});

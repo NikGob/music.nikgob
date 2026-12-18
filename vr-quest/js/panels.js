@@ -4,7 +4,7 @@ import { clamp } from './spatial.js'
 
 const mint = '#84ffe1', white = '#f6f7ff', muted = '#b7bfd6', soft = '#ffffff10'
 const paths = new Map()
-const font = (size,weight) => weight + ' ' + size + 'px "Segoe UI", Arial, sans-serif'
+const font = (size,weight) => weight + ' ' + size + 'px "Segoe UI", "Carmel UI Hebrew", Arial, sans-serif'
 const time = ms => Math.floor(ms/60000) + ':' + String(Math.floor(ms/1000)%60).padStart(2,'0')
 
 class Paint {

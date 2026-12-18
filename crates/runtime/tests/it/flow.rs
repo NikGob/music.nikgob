@@ -856,7 +856,7 @@ fn only_downloaded_still_plays_an_album_whole() {
     for t in [ids[1], ids[2], ids[0]] {
         lib.playlist_add(playlist.id, t).unwrap();
     }
-    let prefs = Prefs { mixes_downloaded_only: true, ..Prefs::default() };
+    let prefs = Prefs { library_only_downloaded: true, ..Prefs::default() };
     let rt = Runtime::start(
         RuntimeConfig {
             library: lib.clone(),
@@ -895,23 +895,44 @@ fn only_downloaded_still_plays_an_album_whole() {
     wait_for(&rt, "the whole album from a song", |s| playing(s, 2, 3, true));
     rt.send(Command::PlayPlaylist { id: playlist.id, start: None, shuffle: false });
     wait_for(&rt, "the playlist's downloaded songs", downloaded_two);
-    // Picked in the playlist, the song that only streams joins (it cannot
-    // play here: no service, so the next one plays).
-    rt.send(Command::PlayPlaylist { id: playlist.id, start: Some(ids[1]), shuffle: false });
-    wait_for(&rt, "the picked stream song", |s| queued(s).len() == 3);
+    // Explicitly picking a streaming song in a playlist while online queues the
+    // full playlist instead of silently stripping other streaming tracks.
+    let extra_stream = {
+        let mut t = Track::new("t3", credit.clone());
+        t.release_id = Some(release.id);
+        t.track_no = 4;
+        let t = lib.upsert_track(&t).unwrap();
+        lib.add_source(&Source::new(t.id, SourceKind::Spotify, "spotify:track:y", Codec::Vorbis)).unwrap();
+        t.id
+    };
+    let mixed_pl = lib.create_playlist("Mixed").unwrap();
+    for t in [ids[1], extra_stream, ids[0]] {
+        lib.playlist_add(mixed_pl.id, t).unwrap();
+    }
+    rt.send(Command::PlayPlaylist { id: mixed_pl.id, start: Some(ids[1]), shuffle: false });
+    wait_for(&rt, "the picked stream song queues full playlist", |s| {
+        let q = queued(s);
+        q.len() == 3 && q.contains(&ids[1]) && q.contains(&extra_stream)
+    });
     rt.send(Command::PlayArtist { id: artist.id, shuffle: false });
     wait_for(&rt, "the artist's downloaded songs again", downloaded_two);
     rt.send(Command::EnqueueRelease(release.id));
     wait_for(&rt, "the whole album after them", |s| {
         let q = queued(s);
-        q.len() == 5 && q.contains(&ids[1])
+        q.len() == 6 && q.contains(&ids[1])
     });
-    // The library's switch instead of the home's: the same.
-    let prefs = Prefs { library_only_downloaded: true, mixes_downloaded_only: false, ..rt.state().prefs.clone() };
+    // Home's «Только скачанное» chip is decoupled from library playlists & artists:
+    // enabling only `mixes_downloaded_only` leaves playlists and albums intact.
+    let prefs = Prefs { library_only_downloaded: false, mixes_downloaded_only: true, ..rt.state().prefs.clone() };
     rt.send(Command::SetPrefs(Box::new(prefs)));
-    wait_for(&rt, "the library's switch", |s| s.prefs.library_only_downloaded && !s.prefs.mixes_downloaded_only);
+    wait_for(&rt, "the home switch only", |s| !s.prefs.library_only_downloaded && s.prefs.mixes_downloaded_only);
+    rt.send(Command::PlayPlaylist { id: playlist.id, start: None, shuffle: false });
+    wait_for(&rt, "playlist stays full under home chip", |s| {
+        let q = queued(s);
+        q.len() == 3 && q.contains(&ids[1])
+    });
     rt.send(Command::PlayRelease { id: release.id, start: Some(ids[0]), shuffle: false });
-    wait_for(&rt, "the whole album again", |s| playing(s, 0, 3, true));
+    wait_for(&rt, "the whole album again", |s| playing(s, 0, 4, true));
 }
 
 /// An album only one song of which is the user's (a file; its

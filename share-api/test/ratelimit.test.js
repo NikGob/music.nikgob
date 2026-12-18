@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+	normalizeClientIp,
+	parseNormalizedIp,
+	playlistBurstLimiter,
+	playlistGlobalDailyLimiter,
+	playlistHourlyLimiter,
 	shareBurstLimiter,
 	shareCreateLimiter,
 	SlidingWindowLimiter,
@@ -57,6 +62,41 @@ describe('SlidingWindowLimiter', () => {
 		assert.ok(shareCreateLimiter instanceof SlidingWindowLimiter);
 		assert.ok(shareBurstLimiter instanceof SlidingWindowLimiter);
 		assert.ok(trackResolveLimiter instanceof SlidingWindowLimiter);
+		assert.ok(playlistBurstLimiter instanceof SlidingWindowLimiter);
+		assert.ok(playlistHourlyLimiter instanceof SlidingWindowLimiter);
+		assert.ok(playlistGlobalDailyLimiter instanceof SlidingWindowLimiter);
 		assert.equal(shareBurstLimiter.check('singleton-probe').allowed, true);
+	});
+});
+
+describe('normalizeClientIp', () => {
+	it('normalizes IPv6 addresses to /64 subnets so low-bit rotation shares one bucket', () => {
+		assert.equal(normalizeClientIp('2001:db8:abcd:0001::1'), '2001:db8:abcd:1::/64');
+		assert.equal(normalizeClientIp('2001:db8:abcd:1:ffff:eeee:dddd:cccc'), '2001:db8:abcd:1::/64');
+		assert.equal(normalizeClientIp('[2001:DB8:ABCD:1::42]:54321'), '2001:db8:abcd:1::/64');
+		assert.notEqual(normalizeClientIp('2001:db8:abcd:1::1'), normalizeClientIp('2001:db8:abcd:2::1'));
+	});
+
+	it('unwraps IPv4-mapped IPv6 and strips ports on IPv4', () => {
+		assert.equal(normalizeClientIp('::ffff:203.0.113.7'), '203.0.113.7');
+		assert.equal(normalizeClientIp('::ffff:cb00:7107'), '203.0.113.7');
+		assert.equal(normalizeClientIp('203.0.113.7:8080'), '203.0.113.7');
+		assert.equal(normalizeClientIp(''), 'unknown');
+	});
+
+	it('strictly rejects malformed IP strings instead of creating arbitrary bucket keys', () => {
+		assert.equal(parseNormalizedIp('not-an-ip'), null);
+		assert.equal(parseNormalizedIp('2001:db8:::1'), null);
+		assert.equal(parseNormalizedIp('999.1.2.3'), null);
+		assert.equal(parseNormalizedIp('1.2.3.4:notaport'), null);
+		assert.equal(normalizeClientIp('spoofed-garbage-key'), 'unknown');
+	});
+
+	it('bounds SlidingWindowLimiter map size with chunked pruning', () => {
+		const limiter = new SlidingWindowLimiter(2, 60_000, 100);
+		for (let i = 0; i < 350; i++) {
+			limiter.check(`198.51.100.${i}`);
+		}
+		assert.ok(limiter.size <= 100, `expected bounded size <= 100, got ${limiter.size}`);
 	});
 });

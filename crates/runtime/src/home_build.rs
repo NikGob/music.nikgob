@@ -373,6 +373,10 @@ fn build(res: &mut Resolver, job: Job) -> Done {
         let home = crate::home::build_with(&lib, &visit);
         let base = started.elapsed();
         let mut view = res.home_in(&home, parts.locale);
+        view.top_playlists = crate::home_v2::top_playlists(&lib, &visit)
+            .iter()
+            .map(|p| res.playlist(p))
+            .collect();
         parts.apply(&mut view, res);
         let took = started.elapsed();
         let line = format!(

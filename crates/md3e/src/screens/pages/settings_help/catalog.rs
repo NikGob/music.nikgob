@@ -31,7 +31,7 @@ pub const ALL: &[SettingId] = {
         Preset(Area::Lyrics), LyricsStyle, LyricsUnit, LyricsSmooth, LightSpeed, WaveJump, JumpSpeed, LyricsLift, LyricsScale, LyricsLead,
         LyricsDim, LyricsCascade,
         LyricsGlow, LyricsSoftEdges, LyricsSoftDepth, LyricsSoftStrength, LyricsSoftFade, LyricsGap, LyricsGapWavesAuto, LyricsGapWaves, LyricsGapHeight,
-        LyricsGapSize, LyricsCountdown, WaveFallback, LyricsReturn, LyricsGenius, SaveLyrics, LyricsCheck, LyricsKeepMisfits, LyricsWordsPlaying,
+        LyricsGapSize, LyricsCountdown, WaveFallback, LyricsReturn, LyricsFromStreams, LyricsGenius, SaveLyrics, LyricsCheck, LyricsKeepMisfits, LyricsWordsPlaying,
         LyricsLinesAuto, LyricsStreams, LyricsStreamKeep, LyricsRecognize, LyricsModels,
         // Вид.
         Language, Theme, Scheme, Contrast, DesignStyle, GlassVariant, ReduceTransparency, Preset(Area::Track), SettingId::CoverShape, ShapeRange, ShapePick, CoverSpin, CoverDir,
@@ -45,7 +45,7 @@ pub const ALL: &[SettingId] = {
         // Сервисы.
         SpotifyEnabled, Spotify, SpotifyPersonal, SpotifyPlayback, SpotifySoloist, ImportSpotify, YouTubeEnabled, YouTube,
         YouTubeCookies, ImportYouTube, SoundCloudEnabled, SoundCloud, SoundCloudToken, ImportSoundCloud, DeezerEnabled,
-        DiscordRpc, ScrobbleListenbrainz, ScrobbleLastfm, LastfmSecret, LastfmAuth,
+        DiscordRpc, ScrobbleListenbrainz, ListenbrainzToken, ScrobbleLastfm, LastfmKey, LastfmSecret, LastfmAuth,
         PushLikes, AlbumLike, SingleLike, PlaylistSync, ImportFiles, ImportSavedSongs, StreamCache,
         // Загрузки.
         Preset(Area::Sources), DownloadSource(Src::Torrents), DownloadSource(Src::Khinsider), DownloadSource(Src::Zophar), DownloadSource(Src::Soulseek),
@@ -55,13 +55,16 @@ pub const ALL: &[SettingId] = {
         LikeDownload, UpgradeBar, UpgradeEvery, OpusBitrate, UpgradeAuto, YoutubeFallback, FakeFlac, FakeRestore, Soulseek, SoulseekShare, Prowlarr,
         Preset(Area::Seeding), NoSeed, SeedLimit, SeedDays, SeedRatio, DownloadLimit, UploadLimit, SoulseekUpload,
         // Межсеть.
-        MeshEnabled, MeshDevices, MeshNearby, MeshKeepMasters, CloudBackupEnabled, CloudBackupProvider, CloudBackupAccount, CloudBackupLimit, LowBandwidth, NetBgRecs, NetBgEnrichment, NetBgUpgrades, NetBgPreviews, AppUpdates, ApiEnabled, ApiAccess, ApiPort, ApiTokens,
+        MeshEnabled, MeshDevices, MeshNearby, MeshKeepMasters, CloudBackupEnabled, CloudBackupProvider, CloudBackupAccount, CloudBackupLimit,
         // Система.
-        UserName, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify, Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
-        LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData,
+        UserName, AppUpdates, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
+        LowBandwidth, NetBgRecs, NetBgEnrichment, NetBgUpgrades, NetBgPreviews,
+        Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
+        LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData, FirstRun,
+        ApiEnabled, ApiAccess, ApiPort, ApiTokens,
         // Для разработчика.
-        LyricsUi, LyricsGpu, LyricsModelsAuto, MusicBrainz, AcoustId, LastfmKey, ListenbrainzToken, BackgroundCountsLess,
-        ProfilesSplit, GraphServices, GraphOpenData, GraphPersonal, LibraryAsTaste, DislikeInRecs, DemoProfile, FirstRun,
+        LyricsUi, LyricsGpu, LyricsModelsAuto, MusicBrainz, AcoustId, BackgroundCountsLess,
+        ProfilesSplit, GraphServices, GraphOpenData, GraphPersonal, LibraryAsTaste, DislikeInRecs, DemoProfile,
     ]
 };
 
@@ -165,7 +168,7 @@ impl SettingId {
             | SoundNeural | SoundDevice | MixCardsWave => TAB_MUSIC,
             LyricsStyle | LyricsUnit | LyricsSmooth | LightSpeed | WaveJump | JumpSpeed | LyricsLift | LyricsScale | LyricsLead
             | LyricsDim | LyricsCascade | LyricsGlow | LyricsSoftEdges | LyricsSoftDepth | LyricsSoftStrength | LyricsSoftFade | LyricsGap
-            | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown | WaveFallback | LyricsReturn | LyricsGenius
+            | LyricsGapWavesAuto | LyricsGapWaves | LyricsGapHeight | LyricsGapSize | LyricsCountdown | WaveFallback | LyricsReturn | LyricsFromStreams | LyricsGenius
             | SaveLyrics | LyricsCheck | LyricsWordsPlaying | LyricsLinesAuto | LyricsStreams | LyricsStreamKeep | LyricsRecognize
             | LyricsModels | LyricsKeepMisfits => TAB_LYRICS,
             Language | Theme | Scheme | Contrast | DesignStyle | GlassVariant | ReduceTransparency | CoverShape | ShapeRange | ShapePick
@@ -179,21 +182,23 @@ impl SettingId {
             | PaneLyrics | PaneInfo | TrackMenu | PlayerButton(_) | NavRoot => TAB_LOOK,
             SpotifyEnabled | Spotify | SpotifyPersonal | SpotifyPlayback | SpotifySoloist | ImportSpotify | YouTubeEnabled
             | YouTube | YouTubeCookies | ImportYouTube | SoundCloudEnabled | SoundCloud | SoundCloudToken | ImportSoundCloud
-            | DeezerEnabled | DiscordRpc | ScrobbleListenbrainz | ScrobbleLastfm | LastfmSecret | LastfmAuth | PushLikes | AlbumLike | SingleLike | PlaylistSync | ImportFiles | ImportSavedSongs | StreamCache => {
+            | DeezerEnabled | DiscordRpc | ScrobbleListenbrainz | ListenbrainzToken | ScrobbleLastfm | LastfmKey | LastfmSecret | LastfmAuth | PushLikes | AlbumLike | SingleLike | PlaylistSync | ImportFiles | ImportSavedSongs | StreamCache => {
                 TAB_SERVICES
             }
             DownloadSource(_) | LikeDownload | UpgradeBar | UpgradeEvery | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
             | Soulseek | SoulseekShare | Prowlarr | NoSeed | SeedLimit | SeedDays | SeedRatio | DownloadLimit | UploadLimit
             | SoulseekUpload => TAB_DOWNLOADS,
-            ApiEnabled | ApiAccess | ApiPort | ApiTokens | MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters
-            | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit
-            | LowBandwidth | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews | AppUpdates => TAB_NET,
-            UserName | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate
-            | LyricsDeep | LyricsWordsAll | ToastTime | DownloadToasts | LibraryDir | MastersDir | Inbox | Trash | ExportData
+            MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters
+            | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit => TAB_NET,
+            UserName | AppUpdates | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
+            | LowBandwidth | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews
+            | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate
+            | LyricsDeep | LyricsWordsAll | ToastTime | DownloadToasts | LibraryDir | MastersDir | Inbox | Trash | ExportData | FirstRun
+            | ApiEnabled | ApiAccess | ApiPort | ApiTokens
             // «Для разработчика».
-            | LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId | LastfmKey | ListenbrainzToken
+            | LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
-            | DislikeInRecs | DemoProfile | FirstRun => TAB_SYSTEM,
+            | DislikeInRecs | DemoProfile => TAB_SYSTEM,
         }
     }
 
@@ -216,7 +221,7 @@ impl SettingId {
             | MixesDownloadedOnly | DislikeButton | Marks
             // Тексты: preset, core highlight look/step/size/sync, search/save, voice models.
             | LyricsStyle | LyricsUnit | LyricsScale | LyricsLead | LyricsGlow
-            | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels
+            | LyricsFromStreams | LyricsGenius | SaveLyrics | LyricsWordsPlaying | LyricsModels
             // Вид: language, theme, palette, track-screen preset + core toggles, bitrate, scale, sidebar.
             | Language | Theme | Scheme | CoverShape | Ambient | BgShapes | ShowBitrate | NpVolume
             | HiddenMixes | UiScale | RailCompact | ReducedMotion
@@ -225,15 +230,15 @@ impl SettingId {
             | YouTubeEnabled | YouTube | ImportYouTube
             | SoundCloudEnabled | SoundCloud | ImportSoundCloud
             | DeezerEnabled | ImportFiles | StreamCache
-            // Загрузки: sources preset (expandable), like-download mode, upgrade cadence, seeding & speed cap.
-            | LikeDownload | UpgradeEvery | NoSeed | DownloadLimit
-            // Межсеть: devices/phone connect, Data Saver, updates.
-            | MeshEnabled | MeshDevices | MeshNearby | LowBandwidth | AppUpdates
-            // Система: greeting name, autostart, performance preset, notifications, library folder & trash.
-            | UserName | Autostart | AutostartHidden | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
-            LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId | LastfmKey | ListenbrainzToken
+            // Загрузки: sources preset & source list, like-download mode, upgrade cadence, seeding & speed cap.
+            | DownloadSource(_) | LikeDownload | UpgradeEvery | NoSeed | DownloadLimit
+            // Межсеть: devices/phone connect.
+            | MeshEnabled | MeshDevices | MeshNearby
+            // Система: greeting name, updates, autostart, data saver, performance preset, notifications, library folder & trash.
+            | UserName | AppUpdates | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
+            LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
-            | DislikeInRecs | DemoProfile | FirstRun => Level::Dev,
+            | DislikeInRecs | DemoProfile => Level::Dev,
             KeepTimbre | NormalizationMode | AutoplayWorld | SearchPlay | ListShuffle(_) | ShuffleRadio | RadioNoRepeat
             | RadioSource | RadioNewShare | NewShareBy(_) | MixesWithNew | RadioExplore | RadioUnheard | GraphUse
             | SoundNeural | SoundDevice | MixCardsWave | DislikeSkips | DislikeSkipEverywhere
@@ -257,11 +262,11 @@ impl SettingId {
             | PlayerButton(_) | NavRoot
             // Integrations, technical & power-user rows.
             | SpotifyPersonal | SpotifySoloist | YouTubeCookies | SoundCloudToken | DiscordRpc | ScrobbleListenbrainz
-            | ScrobbleLastfm | LastfmSecret | LastfmAuth | PushLikes | PlaylistSync | ImportSavedSongs
-            | DownloadSource(_) | UpgradeBar | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
+            | ListenbrainzToken | ScrobbleLastfm | LastfmKey | LastfmSecret | LastfmAuth | PushLikes | PlaylistSync | ImportSavedSongs
+            | UpgradeBar | OpusBitrate | UpgradeAuto | YoutubeFallback | FakeFlac | FakeRestore
             | Soulseek | SoulseekShare | Prowlarr | SeedLimit | SeedDays | SeedRatio | UploadLimit | SoulseekUpload
             | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate | LyricsDeep | LyricsWordsAll
-            | ProtocolNikgob | ProtocolSpotify
+            | ProtocolNikgob | ProtocolSpotify | FirstRun
             | Inbox | MastersDir | ExportData | ApiEnabled | ApiAccess | ApiPort | ApiTokens | MeshKeepMasters
             | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit
             | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews => Level::Deep,
@@ -277,8 +282,8 @@ impl SettingId {
             // «Настройки текста…» under the lyrics: the lyrics' own look.
             LyricsUi => LyricsStyle,
             LyricsGpu | LyricsModelsAuto => LyricsModels,
-            MusicBrainz | AcoustId | DemoProfile | FirstRun => LibraryDir,
-            LastfmKey | ListenbrainzToken | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste => GraphUse,
+            MusicBrainz | AcoustId | DemoProfile => LibraryDir,
+            GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste => GraphUse,
             BackgroundCountsLess | ProfilesSplit => ProfileNames,
             DislikeInRecs => DislikeButton,
             other => other,
@@ -390,6 +395,7 @@ impl SettingId {
             LyricsGpu => l.lyrics_gpu,
             LyricsModelsAuto => l.lyrics_models_auto,
             LyricsGenius => l.lyrics_genius,
+            LyricsFromStreams => l.lyrics_from_streams,
             LyricsStreams => l.lyrics_streams,
             LyricsStreamKeep => l.lyrics_stream_keep,
             LyricsModels => l.lyrics_models,
@@ -647,6 +653,7 @@ impl SettingId {
             LyricsGpu => h.lyrics_gpu,
             LyricsModelsAuto => h.lyrics_models_auto,
             LyricsGenius => h.lyrics_genius,
+            LyricsFromStreams => h.lyrics_from_streams,
             LyricsStreams => h.lyrics_streams,
             LyricsStreamKeep => h.lyrics_stream_keep,
             LyricsModels => h.lyrics_models,

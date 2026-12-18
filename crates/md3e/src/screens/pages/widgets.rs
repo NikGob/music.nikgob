@@ -213,17 +213,73 @@ pub fn card_row(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
     }
 }
 
+/// Characters that look ugly when left dangling immediately before `…` on an
+/// elided title (whitespace, opening delimiters, trailing separators/punctuation).
+fn is_dangling_elided_tail(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '(' | '[' | '{' | '«' | '「' | '『' | '【' | '（' | '“' | '‘'
+                | ',' | ':' | ';' | '-' | '–' | '—' | '/' | '·' | '•' | '.' | '&' | '+'
+        )
+}
+
+/// Trims trailing whitespace and dangling opening punctuation/separators from a
+/// truncated prefix before appending `…`. Falls back to `prefix.trim_end()` if
+/// the entire prefix consisted of punctuation so a non-empty title never turns
+/// into a bare ellipsis.
+fn clean_elided_prefix(prefix: &str) -> &str {
+    let trimmed = prefix.trim_end_matches(is_dangling_elided_tail);
+    if trimmed.is_empty() { prefix.trim_end() } else { trimmed }
+}
+
+/// Slice of `text` that survived in an elided `galley` before the final `…`.
+fn elided_kept_prefix<'a>(text: &'a str, galley: &egui::Galley) -> &'a str {
+    let mut kept_chars = 0usize;
+    let total_rows = galley.rows.len();
+    for (ri, row) in galley.rows.iter().enumerate() {
+        let n = row.glyphs.len();
+        for (gi, g) in row.glyphs.iter().enumerate() {
+            let is_ellipsis = galley.elided && ri + 1 == total_rows && gi + 1 == n && g.chr == '…';
+            if !is_ellipsis {
+                kept_chars += 1;
+            }
+        }
+        if row.ends_with_newline {
+            kept_chars += 1;
+        }
+    }
+    let byte_end = text.char_indices().nth(kept_chars).map_or(text.len(), |(idx, _)| idx);
+    &text[..byte_end]
+}
+
 /// `text` in `role` and `color`, wrapped to `width` in at most `rows` rows
-/// (an ellipsis after the last).
+/// (an ellipsis after the last). When elided, strips dangling spaces and
+/// unclosed opening punctuation/separators before `…`.
 pub fn wrapped(ui: &Ui, text: &str, role: crate::TypeStyle, color: Color32, width: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
-    let mut job = egui::text::LayoutJob::single_section(text.to_owned(), role.text_format(color));
-    job.wrap = egui::text::TextWrapping {
-        max_width: width.max(1.0),
-        max_rows: rows,
-        break_anywhere: false,
-        overflow_character: Some('…'),
+    let layout_job = |s: String| {
+        let mut job = egui::text::LayoutJob::single_section(s, role.text_format(color));
+        job.wrap = egui::text::TextWrapping {
+            max_width: width.max(1.0),
+            max_rows: rows,
+            break_anywhere: false,
+            overflow_character: Some('…'),
+        };
+        crate::typography::layout(ui.painter(), job)
     };
-    crate::typography::layout(ui.painter(), job)
+    let galley = layout_job(text.to_owned());
+    if !galley.elided {
+        return galley;
+    }
+    let kept = elided_kept_prefix(text, &galley);
+    let cleaned = clean_elided_prefix(kept);
+    if cleaned.len() == kept.len() {
+        return galley;
+    }
+    let mut out = String::with_capacity(cleaned.len() + '…'.len_utf8());
+    out.push_str(cleaned);
+    out.push('…');
+    layout_job(out)
 }
 
 /// Lays out `n` rows of `row_h` one under another (the page's item
@@ -497,6 +553,60 @@ pub fn edition_offers(ui: &mut Ui, state: &ViewState, artist: Option<&str>, out:
             );
         });
         ui.add_space(12.0);
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    #[test]
+    fn clean_elided_prefix_strips_spaces_and_dangling_punctuation() {
+        assert_eq!(
+            clean_elided_prefix("Spider-Man: Into the Spider-Verse (Deluxe "),
+            "Spider-Man: Into the Spider-Verse (Deluxe"
+        );
+        assert_eq!(
+            clean_elided_prefix("Spider-Man: Into the Spider-Verse ("),
+            "Spider-Man: Into the Spider-Verse"
+        );
+        assert_eq!(clean_elided_prefix("Album - "), "Album");
+        assert_eq!(clean_elided_prefix("Track, "), "Track");
+        assert_eq!(clean_elided_prefix("Title: ["), "Title");
+        assert_eq!(clean_elided_prefix("Song (feat. Artist) [ "), "Song (feat. Artist)");
+        assert_eq!(clean_elided_prefix("Deluxe..."), "Deluxe");
+        assert_eq!(clean_elided_prefix("Artist · "), "Artist");
+        // Pure punctuation falls back to trimmed prefix instead of becoming empty.
+        assert_eq!(clean_elided_prefix("--- "), "---");
+    }
+
+    #[test]
+    fn wrapped_trims_dangling_space_and_open_bracket_before_ellipsis() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+
+        let title = "Spider-Man: Into the Spider-Verse (Deluxe Edition / Soundtrack From & Inspired By The Motion Picture)";
+        let mut rendered = String::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let g = wrapped(ui, title, TypeRole::TitleSmall.style(), Color32::WHITE, 160.0, 2);
+            assert!(g.rows.len() <= 2);
+            rendered = g
+                .rows
+                .iter()
+                .map(|r| r.glyphs.iter().map(|g| g.chr).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+        });
+        out.textures_delta.clear();
+
+        assert!(rendered.ends_with('…'), "expected ellipsis: {rendered:?}");
+        let before_ellipsis = rendered.trim_end_matches('…');
+        assert!(
+            !before_ellipsis.ends_with(is_dangling_elided_tail),
+            "dangling whitespace/punctuation left before ellipsis: {rendered:?}"
+        );
     }
 }
 

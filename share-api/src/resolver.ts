@@ -1,6 +1,6 @@
 import { SERVICES } from './services.js';
 import type { CardKind, ServiceKey, ServiceLinks, TrackItem } from './types.js';
-import { sanitizeCoverUrl, sanitizeProviderUrl } from './validate.js';
+import { isVerifiedCatalogUrl, sanitizeCoverUrl, sanitizeProviderUrl } from './validate.js';
 
 export interface ResolveInput {
 	kind: CardKind;
@@ -23,6 +23,12 @@ export interface ResolveResult {
 	cover_url: string | null;
 	links: ServiceLinks;
 	tracks: TrackItem[];
+	/** True when at least one upstream catalog provider confirmed this entity. */
+	verified?: boolean;
+	/** Catalog links confirmed by upstream providers (excludes unverified caller-supplied links). */
+	provider_links?: ServiceLinks;
+	/** True when `cover_url` was discovered from an upstream provider rather than echoed from input. */
+	cover_from_provider?: boolean;
 }
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -785,12 +791,24 @@ function buildVkSearchUrl(artist: string, title: string): string | null {
 
 export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveResult> {
 	const links: ServiceLinks = { ...input.links };
+	const providerLinks: ServiceLinks = {};
+	let verifiedByProvider = false;
+	let coverFromProvider = false;
 	let title = input.title;
 	let artist = input.artist;
 	let album = input.album;
 	let isrc = input.isrc;
 	let cover_url = input.cover_url;
 	let tracks = input.tracks.slice();
+
+	const recordProviderLink = (k: ServiceKey, v: string | undefined | null) => {
+		if (!v) return;
+		if (!links[k]) links[k] = v;
+		if (!providerLinks[k]) providerLinks[k] = v;
+		if (isVerifiedCatalogUrl(k, v, input.kind)) {
+			verifiedByProvider = true;
+		}
+	};
 
 	if (input.kind === 'playlist') {
 		return {
@@ -801,7 +819,10 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 			isrc: null,
 			cover_url,
 			links,
-			tracks
+			tracks,
+			verified: false,
+			provider_links: {},
+			cover_from_provider: false
 		};
 	}
 
@@ -846,7 +867,7 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 	) => {
 		if (ml) {
 			for (const [k, v] of Object.entries(ml.links) as Array<[ServiceKey, string]>) {
-				if (!links[k]) links[k] = v;
+				recordProviderLink(k, v);
 			}
 			if (!title && ml.title) title = ml.title;
 			if (!artist && ml.artist) artist = ml.artist;
@@ -855,17 +876,20 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 		}
 		if (sl) {
 			for (const [k, v] of Object.entries(sl) as Array<[ServiceKey, string]>) {
-				if (!links[k]) links[k] = v;
+				recordProviderLink(k, v);
 			}
 		}
 	};
 
 	mergeCross(mlRes, slRes);
 
-	if (itRes.appleUrl && !links.apple_music) links.apple_music = itRes.appleUrl;
-	if (dzRes.deezerUrl && !links.deezer) links.deezer = dzRes.deezerUrl;
-	if (dzRes.isrc && !isrc) isrc = dzRes.isrc;
-	if (ytmUrl && !links.youtube_music) links.youtube_music = ytmUrl;
+	recordProviderLink('apple_music', itRes.appleUrl);
+	recordProviderLink('deezer', dzRes.deezerUrl);
+	if (dzRes.isrc) {
+		if (!isrc) isrc = dzRes.isrc;
+		if (input.kind === 'track') verifiedByProvider = true;
+	}
+	recordProviderLink('youtube_music', ytmUrl);
 
 	// Pass 1b: UPC/GTIN lookup via iTunes (Apple Music) and Harmony (Spotify) in parallel.
 	// Catches regional & new releases where text search or song.link/musiclink.one miss Spotify or Apple Music.
@@ -887,8 +911,8 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 					: Promise.resolve({} as { spotifyUrl?: string; albumTrackUrls?: Array<{ title: string; url: string }> })
 			]);
 			upcItRes = itUpc;
-			if (upcItRes.appleUrl && !links.apple_music) links.apple_music = upcItRes.appleUrl;
-			if (spUpc.spotifyUrl && !links.spotify) links.spotify = spUpc.spotifyUrl;
+			recordProviderLink('apple_music', upcItRes.appleUrl);
+			recordProviderLink('spotify', spUpc.spotifyUrl);
 			if (spUpc.albumTrackUrls?.length) harmonySpTracks = spUpc.albumTrackUrls;
 		}
 	}
@@ -930,7 +954,7 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 			if (spTrackUrl && budget(1000) >= 600) {
 				const spAlbumUrl = await resolveSpotifyAlbumFromTrackUrl(spTrackUrl);
 				if (spAlbumUrl) {
-					links.spotify = spAlbumUrl;
+					recordProviderLink('spotify', spAlbumUrl);
 					if ((!links.yandex_music || !links.soundcloud) && budget(1000) >= 600) {
 						const [ml3, sl3] = await runCrossResolvers(spAlbumUrl);
 						mergeCross(ml3, sl3);
@@ -942,18 +966,25 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 
 	if (!input.title && title && !links.apple_music) {
 		const retryIt = await resolveItunes(input.kind, artist, title, input.duration_ms, input.kind === 'album' && tracks.length === 0);
-		if (retryIt.appleUrl) links.apple_music = retryIt.appleUrl;
-		if (!cover_url && retryIt.coverUrl) cover_url = retryIt.coverUrl;
+		recordProviderLink('apple_music', retryIt.appleUrl);
+		if (!cover_url && retryIt.coverUrl) {
+			cover_url = retryIt.coverUrl;
+			coverFromProvider = true;
+		}
 		if (tracks.length === 0 && retryIt.tracks?.length) tracks = retryIt.tracks;
 	}
 
 	if (!input.title && title && !links.youtube_music) {
 		const retryYtm = await resolveYouTubeMusic(input.kind, artist, title, input.duration_ms);
-		if (retryYtm) links.youtube_music = retryYtm;
+		recordProviderLink('youtube_music', retryYtm);
 	}
 
 	if (!cover_url) {
-		cover_url = dzRes.coverUrl || itRes.coverUrl || upcItRes.coverUrl || mlRes?.cover || null;
+		const foundCover = dzRes.coverUrl || itRes.coverUrl || upcItRes.coverUrl || mlRes?.cover || null;
+		if (foundCover) {
+			cover_url = foundCover;
+			coverFromProvider = true;
+		}
 	}
 
 	if (input.kind === 'album' && tracks.length === 0) {
@@ -974,7 +1005,10 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 
 	if (!links.vk_music && title) {
 		const vkSearch = buildVkSearchUrl(artist, title);
-		if (vkSearch) links.vk_music = vkSearch;
+		if (vkSearch) {
+			links.vk_music = vkSearch;
+			if (!providerLinks.vk_music) providerLinks.vk_music = vkSearch;
+		}
 	}
 
 	return {
@@ -985,6 +1019,9 @@ export async function resolveCardMetadata(input: ResolveInput): Promise<ResolveR
 		isrc,
 		cover_url,
 		links,
-		tracks
+		tracks,
+		verified: verifiedByProvider,
+		provider_links: providerLinks,
+		cover_from_provider: coverFromProvider
 	};
 }

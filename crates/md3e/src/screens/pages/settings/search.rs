@@ -5,7 +5,7 @@
 
 use egui::{Align, Context, Id, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use nikgob_core::i18n::{self, Locale};
-use nikgob_view::{Service, SoloistPhase, SourceKey, ViewState};
+use nikgob_view::{CoverShape, Service, SoloistPhase, SourceKey, ViewState};
 
 use super::settings_help::{ALL, Level, SettingId};
 use crate::{
@@ -68,11 +68,22 @@ fn visibility_key(state: &ViewState) -> u64 {
     if state.account(Service::Soundcloud).is_some_and(|a| a.account.is_logged_in()) {
         bits |= 1 << 7;
     }
-    if !state.downloads.sources.is_empty() {
+    if p.scrobble_listenbrainz {
         bits |= 1 << 8;
+    }
+    if !state.mesh.nearby.is_empty() {
+        bits |= 1 << 9;
+    }
+    match p.cover_shape {
+        CoverShape::Original => {}
+        CoverShape::Random => bits |= 1 << 10,
+        _ => bits |= 1 << 11,
+    }
+    if !state.downloads.sources.is_empty() {
+        bits |= 1 << 12;
         for (i, k) in SourceKey::ALL.iter().enumerate() {
-            if i < 55 && state.downloads.sources.iter().any(|v| v.key == *k && v.available) {
-                bits |= 1u64 << (9 + i);
+            if i < 50 && state.downloads.sources.iter().any(|v| v.key == *k && v.available) {
+                bits |= 1u64 << (13 + i);
             }
         }
     }
@@ -106,7 +117,13 @@ fn is_visible(id: SettingId, own_build: bool, state: Option<&ViewState>) -> bool
     let logged_in = |svc: Service| st.account(svc).is_some_and(|a| a.account.is_logged_in());
     match id {
         SettingId::LastfmAuth => p.scrobble_lastfm || p.lastfm_session_configured || p.lastfm_auth_pending,
-        SettingId::LastfmSecret => (p.scrobble_lastfm || p.lastfm_auth_pending) && !p.lastfm_session_configured,
+        SettingId::LastfmKey | SettingId::LastfmSecret => {
+            (p.scrobble_lastfm || p.lastfm_auth_pending) && !p.lastfm_session_configured
+        }
+        SettingId::ListenbrainzToken => p.scrobble_listenbrainz,
+        SettingId::MeshNearby => !st.mesh.nearby.is_empty(),
+        SettingId::ShapeRange => p.cover_shape == CoverShape::Random,
+        SettingId::ShapePick => !matches!(p.cover_shape, CoverShape::Original | CoverShape::Random),
         SettingId::HiddenMixes => !p.home_hidden_mixes.is_empty(),
         SettingId::SpotifyPlayback | SettingId::ImportSpotify => logged_in(Service::Spotify),
         SettingId::SpotifySoloist => {
@@ -581,8 +598,10 @@ fn synonyms(id: SettingId) -> &'static str {
         S::TrackSpeed => "скорость замедлить ускорить tempo pitch playbackrate",
         S::KeepTimbre => "тембр тональность питч pitch timbre preserve formant",
         S::Autoplay | S::AutoplayWorld => "автовоспроизведение бесконечное продолжение autoplay infinite endless queue",
+        S::SearchPlay => "поиск трек радио очередь воспроизведение search play radio queue",
+        S::AlbumOpens | S::AlbumVersions => "альбом песни версии ремиксы инструментал караоке album tracks versions remix instrumental",
         S::RadioNewShare | S::NewShareBy(_) | S::MixesWithNew | S::MixesDownloadedOnly | S::MixCardsWave | S::RadioExplore | S::RadioUnheard | S::RadioNoRepeat => {
-            "рекомендации новизна открытия recs discovery novelty"
+            "рекомендации новизна открытия в ротации recs discovery novelty in rotation"
         }
         S::SoundNeural | S::SoundDevice => "нейросеть нейромодель анализ effnet discogs gpu cpu onnx neural analysis",
         S::DislikeButton | S::DislikeSkips | S::DislikeSkipEverywhere | S::DislikeInRecs | S::Marks => {
@@ -592,8 +611,8 @@ fn synonyms(id: SettingId) -> &'static str {
             "рекомендации вкусы профиль граф похожие слушатели recs taste profile graph similar"
         }
         S::ListShuffle(_) | S::ShuffleRadio => "перемешать шафл случайно порядок shuffle random",
-        S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade | S::LyricsGap | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsKeepMisfits | S::LyricsWordsPlaying | S::LyricsWordsAll | S::LyricsLinesAuto | S::LyricsStreams | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsSeparate | S::LyricsDeep | S::LyricsGpu | S::LyricsModelsAuto | S::LyricsModels | S::LyricsUi => {
-            "текст караоке субтитры синхронизация гребни волна проигрыш lrc ttml whisper genius lyrics karaoke subtitles sync crests adaptive"
+        S::LyricsStyle | S::LyricsUnit | S::LyricsSmooth | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftStrength | S::LyricsSoftDepth | S::LyricsSoftFade | S::LyricsGap | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn | S::LyricsFromStreams | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsKeepMisfits | S::LyricsWordsPlaying | S::LyricsWordsAll | S::LyricsLinesAuto | S::LyricsStreams | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsSeparate | S::LyricsDeep | S::LyricsGpu | S::LyricsModelsAuto | S::LyricsModels | S::LyricsUi => {
+            "текст караоке субтитры синхронизация гребни волна проигрыш lrc ttml whisper genius youtube spotify captions lyrics karaoke subtitles sync crests adaptive"
         }
         S::Language => "язык русский английский перевод locale language russian english ui",
         S::Theme | S::Contrast | S::Scheme => "тема темная светлая палитра акцент theme color palette accent material",
@@ -660,8 +679,9 @@ fn synonyms(id: SettingId) -> &'static str {
         S::ApiEnabled | S::ApiAccess | S::ApiPort | S::ApiTokens => {
             "апи порт токен сервер mcp rest api port token local"
         }
+        S::Preset(_) => "пресет профиль шаблон набор preset profile template",
         S::UserName | S::Autostart | S::AutostartHidden | S::TrayKeepWindow | S::CoverClickPause | S::DblClickShape | S::TapWait | S::ToastTime | S::LibraryDir | S::MastersDir | S::Inbox | S::Trash | S::ExportData | S::MusicBrainz | S::AcoustId | S::DemoProfile | S::FirstRun => {
-            "система автозапуск трей папка библиотека корзина экспорт профиль system autostart tray folder library trash export"
+            "система автозапуск трей папка библиотека корзина экспорт профиль мастер первый запуск system autostart tray folder library trash export wizard onboarding"
         }
         _ => "",
     }
@@ -713,16 +733,46 @@ mod tests {
     fn conditional_and_platform_settings_are_filtered() {
         let mut st = ViewState::default();
         st.prefs.scrobble_lastfm = false;
+        st.prefs.scrobble_listenbrainz = false;
         st.prefs.lastfm_session_configured = false;
         st.prefs.lastfm_auth_pending = false;
+        st.prefs.cover_shape = CoverShape::Original;
         let off = search_unified_for("lastfm", false, true, Some(&st));
         assert!(!off.iter().any(|h| h.id == SettingId::LastfmAuth));
+        assert!(!off.iter().any(|h| h.id == SettingId::LastfmKey));
         assert!(!off.iter().any(|h| h.id == SettingId::LastfmSecret));
+        assert!(!is_visible(SettingId::ListenbrainzToken, false, Some(&st)));
+        assert!(!is_visible(SettingId::MeshNearby, false, Some(&st)));
+        assert!(!is_visible(SettingId::ShapeRange, false, Some(&st)));
+        assert!(!is_visible(SettingId::ShapePick, false, Some(&st)));
+        assert!(is_visible(SettingId::FirstRun, false, Some(&st)));
 
         st.prefs.scrobble_lastfm = true;
+        st.prefs.scrobble_listenbrainz = true;
+        st.prefs.cover_shape = CoverShape::Random;
+        st.mesh.nearby.push(nikgob_view::MeshNearbyView {
+            id: "tv".into(),
+            name: "TV".into(),
+            kind: nikgob_view::MeshKind::Tv,
+            addr: None,
+        });
         let on = search_unified_for("lastfm", false, true, Some(&st));
         assert!(on.iter().any(|h| h.id == SettingId::LastfmAuth));
+        assert!(on.iter().any(|h| h.id == SettingId::LastfmKey));
         assert!(on.iter().any(|h| h.id == SettingId::LastfmSecret));
+        assert!(is_visible(SettingId::ListenbrainzToken, false, Some(&st)));
+        assert!(is_visible(SettingId::MeshNearby, false, Some(&st)));
+        assert!(is_visible(SettingId::ShapeRange, false, Some(&st)));
+        assert!(!is_visible(SettingId::ShapePick, false, Some(&st)));
+
+        st.prefs.cover_shape = CoverShape::shapes()[0];
+        assert!(!is_visible(SettingId::ShapeRange, false, Some(&st)));
+        assert!(is_visible(SettingId::ShapePick, false, Some(&st)));
+
+        let updates = search_unified_for("обновления", false, true, Some(&st));
+        assert!(updates.iter().any(|h| h.id == SettingId::AppUpdates && h.id.tab() == super::super::settings_help::TAB_SYSTEM));
+        let api = search_unified_for("порт", false, true, Some(&st));
+        assert!(api.iter().any(|h| h.id == SettingId::ApiPort && h.id.tab() == super::super::settings_help::TAB_SYSTEM));
 
         #[cfg(not(windows))]
         {

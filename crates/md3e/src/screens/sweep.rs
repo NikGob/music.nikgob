@@ -317,6 +317,7 @@ fn spec(id: SettingId) -> Spec {
         S::LyricsDeep => Spec::Switch(|p| &mut p.lyrics_deep),
         S::LyricsModelsAuto => Spec::Switch(|p| &mut p.lyrics_models_auto),
         S::LyricsGenius => Spec::Switch(|p| &mut p.lyrics_genius),
+        S::LyricsFromStreams => Spec::Switch(|p| &mut p.lyrics_from_streams),
         S::LyricsStreams => Spec::Switch(|p| &mut p.lyrics_streams),
         S::LyricsModels => Spec::Fixed(List, "a «Модели» row that opens the list; the sweep never opens it and never presses «Скачать» / delete"),
         S::ShuffleRadio => Spec::Switch(|p| &mut p.shuffle_radio),
@@ -904,7 +905,7 @@ mod tests {
             | S::LightSpeed | S::WaveJump | S::JumpSpeed | S::LyricsLift | S::LyricsScale | S::LyricsLead | S::LyricsDim | S::LyricsCascade
             | S::LyricsGlow | S::LyricsSoftEdges | S::LyricsSoftDepth | S::LyricsSoftStrength | S::LyricsSoftFade | S::LyricsGap
             | S::LyricsGapWavesAuto | S::LyricsGapWaves | S::LyricsGapHeight | S::LyricsGapSize | S::LyricsCountdown | S::WaveFallback | S::LyricsReturn
-            | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsWordsPlaying | S::LyricsLinesAuto | S::LyricsStreams
+            | S::LyricsFromStreams | S::LyricsGenius | S::SaveLyrics | S::LyricsCheck | S::LyricsWordsPlaying | S::LyricsLinesAuto | S::LyricsStreams
             | S::LyricsStreamKeep | S::LyricsRecognize | S::LyricsModels | S::Language | S::Theme | S::Scheme | S::Contrast
             | S::DesignStyle | S::GlassVariant | S::ReduceTransparency | S::CoverShape
             | S::ShapeRange | S::ShapePick | S::CoverSpin | S::CoverDir | S::CoverPulse | S::CoverPauseMorph | S::Ring

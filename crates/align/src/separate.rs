@@ -111,13 +111,24 @@ pub const ROFORMER_CHUNK: usize = 352_800;
 /// faded in and out over a tenth of a chunk where they overlap and added
 /// up, weighed by the fades. `progress` as for [`vocals`].
 pub fn vocals_roformer(model: &mut Model, mix: Audio, step: usize, masks: bool, progress: &mut dyn FnMut(f32) -> bool) -> Result<Audio, Error> {
+    vocals_roformer_ref(model, &mix, step, masks, progress)
+}
+
+/// [`vocals_roformer`] borrowing `mix` so callers do not have to clone the
+/// full stereo track before attempting deep separation.
+pub(crate) fn vocals_roformer_ref(model: &mut Model, mix: &Audio, step: usize, masks: bool, progress: &mut dyn FnMut(f32) -> bool) -> Result<Audio, Error> {
     let shape = vec![1, 4, ROFORMER.dim_f, ROFORMER.dim_t];
-    roformer_with(&mut |x| model.run_f32(shape.clone(), x), mix, step, masks, progress)
+    roformer_with_ref(&mut |x| model.run_f32(shape.clone(), x), mix, step, masks, progress)
 }
 
 /// [`vocals_roformer`] with the model as a function from a chunk's
 /// spectrum to its mask (`masks`), or to the voice's spectrum.
+#[cfg(test)]
 fn roformer_with(run: &mut dyn FnMut(Vec<f32>) -> Result<Vec<f32>, Error>, mix: Audio, step: usize, masks: bool, progress: &mut dyn FnMut(f32) -> bool) -> Result<Audio, Error> {
+    roformer_with_ref(run, &mix, step, masks, progress)
+}
+
+fn roformer_with_ref(run: &mut dyn FnMut(Vec<f32>) -> Result<Vec<f32>, Error>, mix: &Audio, step: usize, masks: bool, progress: &mut dyn FnMut(f32) -> bool) -> Result<Audio, Error> {
     let spec = ROFORMER;
     let chunk = ROFORMER_CHUNK;
     let step = step.clamp(1, chunk);
@@ -125,13 +136,35 @@ fn roformer_with(run: &mut dyn FnMut(Vec<f32>) -> Result<Vec<f32>, Error>, mix: 
     // Fades only where chunks overlap: chunks one after another meet
     // whole (faded, both would weigh nothing where they meet).
     let fade = (chunk / 10).min(border);
-    let mix = mix.stereo();
     let rate = mix.rate;
     let n = mix.frames();
     // Overlapping chunks: the song is reflected at both ends so its first
     // and last moments are heard as often as the rest.
     let padded = border > 0 && n > 2 * border;
-    let src: Vec<Vec<f32>> = mix.channels.into_iter().map(|c| if padded { reflect_pad(&c, border) } else { c }).collect();
+    let owned_src: Vec<Vec<f32>> = if !padded && (mix.channels.len() == 2 || mix.channels.len() == 1) {
+        Vec::new()
+    } else {
+        match mix.channels.len() {
+            2 => mix.channels.iter().map(|c| if padded { reflect_pad(c, border) } else { c.clone() }).collect(),
+            1 => {
+                let p = if padded { reflect_pad(&mix.channels[0], border) } else { mix.channels[0].clone() };
+                vec![p.clone(), p]
+            }
+            _ => {
+                let m = mix.mono();
+                let p = if padded { reflect_pad(&m, border) } else { m };
+                vec![p.clone(), p]
+            }
+        }
+    };
+    let src: [&[f32]; 2] = if owned_src.is_empty() {
+        match mix.channels.len() {
+            2 => [mix.channels[0].as_slice(), mix.channels[1].as_slice()],
+            _ => [mix.channels[0].as_slice(), mix.channels[0].as_slice()],
+        }
+    } else {
+        [owned_src[0].as_slice(), owned_src[1].as_slice()]
+    };
     let len = src[0].len();
     let mut ramp = vec![1.0f32; chunk];
     for i in 0..fade {
@@ -169,7 +202,9 @@ fn roformer_with(run: &mut dyn FnMut(Vec<f32>) -> Result<Vec<f32>, Error>, mix: 
                 }
             }
         }
-        let mask = run(input.clone())?;
+        // Only clone `input` when multiplying by a complex mask (`masks == true`);
+        // direct-spectrum exports (`masks == false`) move `input` directly.
+        let mask = if masks { run(input.clone())? } else { run(std::mem::take(&mut input))? };
         if mask.iter().any(|v| !v.is_finite()) {
             return Err(Error::Model("separation gave values that are not numbers".into()));
         }
@@ -190,9 +225,13 @@ fn roformer_with(run: &mut dyn FnMut(Vec<f32>) -> Result<Vec<f32>, Error>, mix: 
                 for f in 1..spec.dim_f {
                     let re = (2 * c) * plane + f * spec.dim_t + t;
                     let im = re + plane;
-                    let (a, b) = (input[re], input[im]);
                     let (m, q) = (mask[re], mask[im]);
-                    s[t * bins + f] = if masks { Complex32::new(a * m - b * q, a * q + b * m) } else { Complex32::new(m, q) };
+                    s[t * bins + f] = if masks {
+                        let (a, b) = (input[re], input[im]);
+                        Complex32::new(a * m - b * q, a * q + b * m)
+                    } else {
+                        Complex32::new(m, q)
+                    };
                 }
             }
             let wav = istft(&mut s, spec, &window, &inv, chunk);
@@ -356,5 +395,17 @@ mod tests {
     fn reflecting_never_repeats_the_edge() {
         assert_eq!(reflect_pad(&[1.0, 2.0, 3.0, 4.0], 2), [3.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
         assert_eq!(reflect_pad_end(&[1.0, 2.0, 3.0, 4.0], 6), [1.0, 2.0, 3.0, 4.0, 3.0, 2.0]);
+    }
+
+    #[test]
+    fn spectrum_mode_moves_input_without_cloning_and_preserves_signal() {
+        let n = ROFORMER_CHUNK + 4_096;
+        let wav: Vec<f32> = (0..n).map(|i| (i as f32 * 0.27).sin() * 0.35).collect();
+        let mix = Audio { rate: RATE, channels: vec![wav.clone(), wav.clone()] };
+        // Identity spectrum pass (`masks = false`): returns `x` directly.
+        let out = roformer_with_ref(&mut |x| Ok(x), &mix, ROFORMER_CHUNK, false, &mut |_| true).unwrap();
+        assert_eq!(out.channels[0].len(), n);
+        let err = out.channels[0].iter().zip(&wav).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err < 5e-3, "spectrum identity error: {err}");
     }
 }

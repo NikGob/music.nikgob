@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { describe, it } from 'node:test';
 import sharp from 'sharp';
 import {
@@ -6,6 +7,7 @@ import {
 	buildM3Theme,
 	extractSeedFromBuffer,
 	extractSeedFromCoverUrl,
+	fetchCoverOncePinned,
 	MONOCHROME_SEED_ARGB
 } from '../dist/theme.js';
 
@@ -82,5 +84,59 @@ describe('extractSeedFromCoverUrl', () => {
 		assert.equal(await extractSeedFromCoverUrl('http://127.0.0.1/cover.jpg'), BASELINE_SEED_ARGB);
 		assert.equal(await extractSeedFromCoverUrl('http://10.1.2.3/cover.jpg'), BASELINE_SEED_ARGB);
 		assert.equal(await extractSeedFromCoverUrl('http://192.168.0.10/cover.jpg'), BASELINE_SEED_ARGB);
+	});
+
+	it('refuses non-music-CDN hosts when requireAllowedCdn is enabled', async () => {
+		assert.equal(
+			await extractSeedFromCoverUrl('https://evil.example.com/cover.jpg', { requireAllowedCdn: true }),
+			BASELINE_SEED_ARGB
+		);
+		assert.equal(
+			await extractSeedFromCoverUrl('https://i.scdn.co.evil.com/cover.jpg', { requireAllowedCdn: true }),
+			BASELINE_SEED_ARGB
+		);
+	});
+
+	it('destroys rejected responses immediately instead of draining unbounded bodies', async () => {
+		let closedEarly = 0;
+		const server = createServer((req, res) => {
+			req.on('close', () => {
+				if (!res.writableEnded) closedEarly++;
+			});
+			if (req.url === '/bad-mime') {
+				res.writeHead(200, { 'Content-Type': 'text/plain' });
+				res.write('x'.repeat(1024));
+				// Keep response open forever unless client destroys it.
+				return;
+			}
+			if (req.url === '/huge-cl') {
+				res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': String(50 * 1024 * 1024) });
+				res.write('a'.repeat(1024));
+				return;
+			}
+			if (req.url === '/redirect-huge') {
+				res.writeHead(302, { Location: 'https://i.scdn.co/image/ok.jpg' });
+				res.write('b'.repeat(1024));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+		const { port } = server.address();
+		const pinned = { address: '127.0.0.1', family: 4 };
+		try {
+			const r1 = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/bad-mime`), pinned, 1000);
+			assert.deepEqual(r1, { kind: 'fail' });
+			const r2 = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/huge-cl`), pinned, 1000);
+			assert.deepEqual(r2, { kind: 'fail' });
+			const r3 = await fetchCoverOncePinned(new URL(`http://127.0.0.1:${port}/redirect-huge`), pinned, 1000);
+			assert.deepEqual(r3, { kind: 'redirect', location: 'https://i.scdn.co/image/ok.jpg' });
+			await new Promise((resolve) => setTimeout(resolve, 40));
+			assert.ok(closedEarly >= 3, `expected all 3 rejected responses to be destroyed early, got ${closedEarly}`);
+		} finally {
+			server.closeAllConnections?.();
+			await new Promise((resolve) => server.close(resolve));
+		}
 	});
 });

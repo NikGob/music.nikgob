@@ -296,7 +296,9 @@ impl Worker {
         }
         self.turn.lap("recs session");
         self.scrobble_track_started(e);
-        self.home_input_changed();
+        if self.play_actor != Some(nikgob_core::settings::ApiActor::Guest) {
+            self.home_input_changed();
+        }
     }
 
     /// Stamps a playback event lock-free and enqueues it onto the FIFO
@@ -443,8 +445,11 @@ impl Worker {
             if steer_radio && self.play_actor != guest && actor != guest {
                 self.radio_feedback(e.track, complete, position_ms, dur);
             }
-            // «Дальше» on a guest is a skip at any point of it.
-            self.plus_ended(e.id, reason == EndReason::UserNext || (by_user && !complete));
+            // «Дальше» on a guest is a skip at any point of it, except when
+            // triggered by a Guest actor (never alter owner Playlist-Plus runs).
+            if self.play_actor != guest && actor != guest {
+                self.plus_ended(e.id, reason == EndReason::UserNext || (by_user && !complete));
+            }
         }
         self.heard_tick();
         let (attention, volume) = self.heard.take();

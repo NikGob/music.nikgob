@@ -1,13 +1,7 @@
-//! «Межсеть»: the devices of the home ([`super::devices`]), then «API и
-//! MCP» — its switch with «Открыть /docs», who may reach it, its port, and
-//! the tokens: «Новый токен» (and two ready ones in its menu), a dialog
-//! that shows the secret once with a ready snippet to paste, the list
-//! with «Отозвать» (and «Отменить» in the snackbar), a row that pulses
-//! when its token is used.
-//!
-//! Nothing here explains itself or reports a status in words: the switch,
-//! the enabled «Открыть /docs» and the absence of an error say that the
-//! API listens; the ⓘ cards say the rest.
+//! «Межсеть»: the devices of the home ([`super::devices`]) and cloud FLAC
+//! backup. Local REST API / MCP UI helpers also live here ([`show_api`]) and
+//! are rendered inside «Система» so «Mesh-сеть» stays focused on devices and
+//! backups.
 
 use std::collections::HashMap;
 
@@ -15,12 +9,12 @@ use egui::{Key, Modifiers, Ui, vec2};
 use nikgob_core::i18n;
 use nikgob_view::{
     ApiAccess, ApiActor, ApiNewToken, ApiPreset, ApiTokenView, ApiView, CloudBackupPhase, CloudBackupView,
-    CloudProvider, Command, Prefs, UpdateStatus, ViewState, actor_label, preset_label,
+    CloudProvider, Command, ViewState, actor_label, preset_label,
 };
 
 use super::super::PageState;
 use super::super::settings_help::SettingId as Id;
-use super::rows::{Note, child, dimmed, group, row, row_note, switch};
+use super::rows::{Note, child, dimmed, group, row, row_note};
 use super::services::copy_button;
 use crate::{
     Icon, Theme, TypeRole,
@@ -122,10 +116,14 @@ const SENT_S: f64 = 3.0;
 /// How long a token sent may wait for the player to keep it.
 const KEEP_S: f64 = 5.0;
 
-pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
+pub(super) fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     super::devices::show(ui, state, pages, out);
     cloud_backup_group(ui, &state.cloud_backup, &mut pages.net, out);
-    traffic_group(ui, state, p, out);
+    cloud_gdrive_dialog(ui, &state.cloud_backup, &mut pages.net, out);
+}
+
+/// «API и MCP»: rendered inside «Система» (Deep mode) right above Developer.
+pub(super) fn show_api(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     group(ui, i18n::settings_tabs().g_api);
     let api = &state.api;
     let mem = &mut pages.net;
@@ -139,7 +137,6 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
         token_list(ui, api, mem, now, out);
     });
     dialog(ui, api, mem, now, out);
-    cloud_gdrive_dialog(ui, &state.cloud_backup, mem, out);
 }
 
 /// «Облачный бэкап FLAC»: Google Drive (`appDataFolder`) and `rclone` backup controls.
@@ -413,72 +410,6 @@ fn cloud_gdrive_dialog(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState,
     } else if r.action.is_some() || r.dismissed || !open {
         mem.cloud_dialog = None;
     }
-}
-
-/// «Трафик и обновления»: Data saver, granular background switches, and GitHub Releases check.
-fn traffic_group(ui: &mut Ui, state: &ViewState, p: &mut Prefs, out: &mut Vec<Command>) {
-    group(ui, i18n::settings_tabs().g_traffic);
-    switch(ui, Id::LowBandwidth, &mut p.low_bandwidth);
-    let saver = p.low_bandwidth;
-    child(ui, saver, |ui| {
-        switch(ui, Id::NetBgRecs, &mut p.net_bg_recs);
-        switch(ui, Id::NetBgEnrichment, &mut p.net_bg_enrichment);
-        switch(ui, Id::NetBgUpgrades, &mut p.net_bg_upgrades);
-        switch(ui, Id::NetBgPreviews, &mut p.net_bg_previews);
-    });
-    updates_row(ui, state, out);
-}
-
-fn updates_row(ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-    let u = i18n::update();
-    let up = &state.update;
-    let ver = format!("v{}", up.current_version);
-    let (note_text, is_error) = match &up.status {
-        UpdateStatus::Idle => (ver, false),
-        UpdateStatus::Checking => (format!("{ver} · {}", u.checking), false),
-        UpdateStatus::UpToDate => (format!("{ver} · {}", u.up_to_date), false),
-        UpdateStatus::Available(offer) => (format!("{ver} → v{}", offer.version), false),
-        UpdateStatus::Downloading { version, received, total } => {
-            let pct = total
-                .filter(|t| *t > 0)
-                .map(|t| format!(" {}%", (received.saturating_mul(100) / t).min(100)))
-                .unwrap_or_default();
-            (format!("v{version} · {}{pct}", u.downloading), false)
-        }
-        UpdateStatus::ReadyToInstall { version, .. } => (format!("v{version} · {}", u.ready_title), false),
-        UpdateStatus::Error(err) => (format!("{}: {err}", u.failed_prefix), true),
-    };
-    let note = if is_error { Note::Error(&note_text) } else { Note::Value(&note_text) };
-    row_note(ui, Id::AppUpdates, Some(note), |ui| match &up.status {
-        UpdateStatus::Checking | UpdateStatus::Downloading { .. } => {
-            ui.add(LoadingIndicator::new().size(20.0));
-        }
-        UpdateStatus::Available(offer) => {
-            let label = if offer.can_auto_install { u.download_btn } else { u.open_release_btn };
-            if ui
-                .add(Button::new(label).icon(Icon::Download).style(Style::Tonal).size(Size::S).id_salt("set-updates-dl"))
-                .clicked()
-            {
-                out.push(Command::StartUpdateDownload);
-            }
-        }
-        UpdateStatus::ReadyToInstall { .. } => {
-            if ui
-                .add(Button::new(u.install_restart_btn).style(Style::Filled).size(Size::S).id_salt("set-updates-inst"))
-                .clicked()
-            {
-                out.push(Command::InstallReadyUpdate);
-            }
-        }
-        UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::Error(_) => {
-            if ui
-                .add(Button::new(u.check_now_btn).style(Style::Outlined).size(Size::S).id_salt("set-updates-chk"))
-                .clicked()
-            {
-                out.push(Command::CheckForUpdates { manual: true });
-            }
-        }
-    });
 }
 
 /// The switch as the user flipped it, until the runtime shows that.
@@ -1030,8 +961,8 @@ mod tests {
         assert_eq!(ready(1), ("Голосовой ассистент", ApiPreset::Control, ApiActor::Assistant));
     }
 
-    /// The tab draws its rows in both modes, the tokens' list only with a
-    /// token, and the dialog's secret leaves nothing behind when closed.
+    /// Mesh tab draws ONLY devices & cloud backup; API rows live in System
+    /// via `show_api` and still pulse on token use.
     #[test]
     fn the_tab_draws_its_rows() {
         let ctx = egui::Context::default();
@@ -1053,7 +984,6 @@ mod tests {
             hash: String::new(),
         });
         let mut pages = PageState::default();
-        let mut prefs = Prefs::default();
         let mut out = Vec::new();
         for frame in 0..3 {
             let input = egui::RawInput {
@@ -1063,34 +993,50 @@ mod tests {
             };
             let mut done = ctx.run_ui(input, |ui| {
                 super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: true, dev: false, opacity: 1.0, stage: false });
-                show(ui, &state, &mut prefs, &mut pages, &mut out);
+                show(ui, &state, &mut pages, &mut out);
             });
             done.textures_delta.clear();
         }
         let drawn: Vec<Id> = super::super::settings_help::drawn_rows(&ctx).1.into_iter().map(|r| r.id).collect();
         for id in [
+            Id::MeshEnabled,
+            Id::MeshDevices,
+            Id::MeshKeepMasters,
             Id::CloudBackupEnabled,
             Id::CloudBackupProvider,
             Id::CloudBackupAccount,
             Id::CloudBackupLimit,
-            Id::LowBandwidth,
-            Id::NetBgRecs,
-            Id::NetBgEnrichment,
-            Id::NetBgUpgrades,
-            Id::NetBgPreviews,
-            Id::AppUpdates,
-            Id::ApiEnabled,
-            Id::ApiAccess,
-            Id::ApiPort,
-            Id::ApiTokens,
         ] {
             assert!(drawn.contains(&id), "{id:?}: {drawn:?}");
         }
+        for moved in [Id::LowBandwidth, Id::NetBgPreviews, Id::AppUpdates, Id::ApiEnabled, Id::ApiTokens] {
+            assert!(!drawn.contains(&moved), "{moved:?} moved to System: {drawn:?}");
+        }
         assert!(out.is_empty(), "nothing is sent by drawing: {out:?}");
+
+        for frame in 3..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                time: Some(f64::from(frame) * 0.1),
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| {
+                super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: true, dev: false, opacity: 1.0, stage: false });
+                show_api(ui, &state, &mut pages, &mut out);
+            });
+            done.textures_delta.clear();
+        }
+        let api_drawn: Vec<Id> = super::super::settings_help::drawn_rows(&ctx).1.into_iter().map(|r| r.id).collect();
+        for id in [Id::ApiEnabled, Id::ApiAccess, Id::ApiPort, Id::ApiTokens] {
+            assert!(api_drawn.contains(&id), "{id:?}: {api_drawn:?}");
+        }
         // A new use of the token: its row pulses.
         state.api.tokens[0].last_used_ms = Some(now_ms());
-        let input = egui::RawInput { time: Some(0.4), ..Default::default() };
-        let mut done = ctx.run_ui(input, |ui| show(ui, &state, &mut prefs, &mut pages, &mut out));
+        let input = egui::RawInput { time: Some(0.6), ..Default::default() };
+        let mut done = ctx.run_ui(input, |ui| {
+            super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: true, dev: false, opacity: 1.0, stage: false });
+            show_api(ui, &state, &mut pages, &mut out);
+        });
         done.textures_delta.clear();
         assert!(pages.net.pulses.contains_key("a"));
     }

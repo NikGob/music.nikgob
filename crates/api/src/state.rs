@@ -176,6 +176,16 @@ impl PlayerState {
         }
     }
 
+    /// Scrubs owner-only markers (such as `liked`) when answering a guest.
+    pub fn for_actor(mut self, actor: nikgob_view::ApiActor) -> Self {
+        if actor == nikgob_view::ApiActor::Guest
+            && let Some(t) = self.track.as_mut()
+        {
+            t.liked = false;
+        }
+        self
+    }
+
     /// What tells one state from another for the event stream: everything
     /// but the clock (the position moving on, the server's time, the
     /// duck's time left).

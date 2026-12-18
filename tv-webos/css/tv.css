@@ -1,6 +1,14 @@
+@font-face {
+  font-family: "Carmel UI Hebrew";
+  src: url("../fonts/CarmelUIHebrew-Regular.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0590-05FF;
+}
 * { box-sizing:border-box }
 :root { --ink:#101017; --accent:#c6b6ff; --soft:#b8b7c9; --panel:#22222f; --tint:#302954 }
-body { margin:0; background:#09090e; color:#faf9ff; font:30px/1.26 "Segoe UI",Arial,sans-serif; overflow:hidden }
+body { margin:0; background:#09090e; color:#faf9ff; font:30px/1.26 "Carmel UI Hebrew","Segoe UI",Arial,sans-serif; overflow:hidden }
 #tv { position:absolute; width:1920px; height:1080px; top:50%; left:50%; margin:-540px -960px; padding:42px 94px 38px; background:var(--ink); overflow:hidden; transition:opacity .5s }
 #tv.dim { opacity:.16 }
 #tv.setup { background:radial-gradient(ellipse 52% 82% at 20% 44%,#413270,#1c192f 61%,#101017) }
@@ -10,7 +18,7 @@ button { display:inline-flex; align-items:center; justify-content:center; cursor
 button:hover { background:#363646 }
 button:focus,input:focus { box-shadow:0 0 0 4px var(--ink),0 0 0 9px #fff; z-index:1; position:relative }
 button:focus { transform:scale(1.025); background:#46405d }
-button.selected { color:#dfd5ff; background:#41365f }
+button.selected,.tabs button.selected { color:#dfd5ff; background:#41365f }
 button.primary { background:var(--accent); color:#201538; font-weight:650 }
 button.primary:focus,button.primary:hover { background:#ded4ff }
 button.circle { width:76px; padding:0; flex-shrink:0 }
@@ -32,7 +40,8 @@ header>.circle, .language { margin-left:38px }
 .language { height:66px; font-size:26px }
 nav { margin-left:95px }
 nav button,.tabs button { background:transparent; color:var(--soft); margin:0 6px; padding:0 24px; height:66px }
-main { height:850px; padding-top:42px }
+/* Header ends at y=124. Keep all content above y=960, footer starts at 990. */
+main { height:836px; padding-top:30px }
 footer { position:absolute; bottom:40px; right:94px; left:94px; height:50px; color:var(--soft); font-size:25px }
 footer b { flex:1 }
 footer span { display:flex; align-items:center; color:#e7e5f1; margin-right:42px }
@@ -72,14 +81,14 @@ input:not([readonly]) { border-color:var(--accent); background:#37304d }
 .modes { margin-top:36px }
 .actions { margin-top:34px }
 .actions .primary { flex:1; height:88px }
-.hero { height:358px; border-radius:44px; padding:52px 64px; position:relative; overflow:hidden; background:linear-gradient(115deg,#342758,#5b468b 60%,#bb90b9) }
+.hero { height:338px; border-radius:44px; padding:42px 64px; position:relative; overflow:hidden; background:linear-gradient(115deg,#342758,#5b468b 60%,#bb90b9) }
 .hero .art { position:absolute; right:90px; top:-125px; transform:rotate(12deg) }
 .hero h1 { margin:18px 0 32px; font-size:76px }
 .hero button { margin-right:22px }
 .kicker { text-transform:uppercase; font-weight:600; letter-spacing:4px; font-size:23px; color:#eee7ff }
 .section { margin:28px 0; height:76px }
 .section h2 { margin-right:auto }
-.section button:last-child { margin-left:24px }
+.section>button:last-child { margin-left:24px }
 .cards { display:grid; grid-template-columns:repeat(5,1fr); grid-gap:30px }
 .card { display:block; padding:0; background:none; text-align:left; height:auto; border-radius:24px }
 .card strong,.card small { display:block; padding:0 6px; margin-top:10px }
@@ -90,14 +99,16 @@ input:not([readonly]) { border-color:var(--accent); background:#37304d }
 .tone1 { background:linear-gradient(130deg,#e99685,#9c406d) }.tone2 { background:linear-gradient(130deg,#73b9da,#453e9e) }
 .tone3 { background:linear-gradient(130deg,#70cbb6,#256375) }.tone4 { background:linear-gradient(130deg,#f5c376,#af583e) }
 .card .cover { height:230px; border-radius:24px }
-.library .section { margin:0 0 38px }
+.library .section { margin:0 0 30px }
 .library .section h2 { max-width:1200px; min-width:0 }
 .tabs { flex:none }
 .results { display:grid; grid-template-columns:510px 1fr; grid-gap:76px }
 .preview,.list { min-width:0 }
-.big { height:486px; width:486px }
+.big { height:458px; width:458px }
 .preview h2 { margin:22px 0 8px; font-size:38px }
-.preview button { margin-top:24px }
+.preview .actions { margin-top:24px }
+.preview button { font-size:26px; padding:0 19px }
+.preview .primary { height:76px }
 .row { display:flex; width:100%; text-align:left; justify-content:flex-start; border-radius:20px; padding:0 25px; height:84px; background:#1d1d28; margin-bottom:16px; font-size:29px }
 .num { width:76px; color:var(--accent); flex-shrink:0 }
 .row strong { flex:1; margin-right:15px; font-weight:600 }
@@ -114,25 +125,47 @@ input:not([readonly]) { border-color:var(--accent); background:#37304d }
 .letters { display:grid; grid-template-columns:repeat(11,1fr); grid-gap:18px }
 .key { border-radius:21px; font-size:32px }
 .keyboard .actions { margin-top:28px }
-.stage { display:flex; align-items:center; height:560px; margin:0 46px }
-.sleeve { width:548px; height:548px; flex:none }
+.stage { display:flex; align-items:center; height:530px; margin:0 38px }
+.sleeve { width:524px; height:524px; flex:none }
 .sleeve .art { transform:scale(.75); margin:-50px 0 0 -86px }
-.info { margin-left:112px; min-width:0; flex:1 }
-.info h1 { margin:24px 0 10px; font-size:66px }
-.info p { font-size:38px }
-#lyrics { font-size:34px; line-height:1.38; color:#c9c6d6; margin-top:54px; height:254px }
-#lyrics strong,#lyrics div { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:1; overflow:hidden; white-space:normal }
-#lyrics strong { font-size:45px; -webkit-line-clamp:2; color:white; margin:12px 0 }
-#lyrics div:only-child,#lyrics div:first-child:nth-last-child(2) { -webkit-line-clamp:3 }
-.timeline { margin:50px 46px 32px; font-size:28px; font-variant-numeric:tabular-nums }
+.info { margin-left:90px; min-width:0; flex:1 }
+.info h1 { margin:12px 0 6px; font-size:62px }
+.info p { font-size:36px }
+#lyrics { display:flex; flex-direction:column; justify-content:center; font-size:36px; line-height:1.36; color:#dad7e5; margin-top:20px; height:326px; overflow-wrap:anywhere; position:relative }
+#lyrics>div { flex:none }
+#lyrics .current { font-size:46px; font-weight:650; color:white; margin:6px 0 }
+#lyrics .current.long { font-size:1em; margin:0 }
+#lyrics .near { opacity:.76 }
+#lyrics .far { opacity:.48 }
+#lyrics .current span { color:#b6b0c7 }
+#lyrics .current .sung { color:#fff }
+#lyrics .current .singing { color:#ffe192; text-shadow:0 0 26px #ffd47988 }
+.verses { --line:60px; margin-right:138px; line-height:var(--line); max-height:calc(5 * var(--line)); overflow:hidden }
+.full .verses { --line:112px }
+.lyricPager { display:flex; flex-direction:column; align-items:center; position:absolute; right:6px; top:50%; transform:translateY(-50%); font-size:26px }
+.lyricPager span { margin:18px 0 }
+.lyricPager button:disabled { opacity:.28 }
+.full header,.full footer,.full .sleeve,.full #status { display:none }
+.full main { padding:0; height:996px }
+.full .stage { height:720px }
+.full .info { margin:0; text-align:center }
+.full #title,.full #artist { display:inline-block; max-width:48%; font-size:36px; line-height:1.3; letter-spacing:0; margin:0 12px }
+.full #lyrics { height:620px; font-size:60px }
+.full #lyrics .current { font-size:78px }
+.extras { display:flex; align-items:center; margin:16px 38px 0 }
+.extras button { margin-left:24px; height:66px; font-size:27px }
+#upNext { flex:1 }
+.timeline { margin:20px 38px 18px; font-size:28px; font-variant-numeric:tabular-nums }
 .bar { height:10px; border-radius:6px; background:#ffffff40; flex:1; overflow:hidden; margin:0 30px }
 .bar div { height:100%; background:var(--accent); transform-origin:left }
 .transport { justify-content:center }
-.transport button { margin:0 14px; height:82px }
-.transport .primary { width:106px; height:106px }
-.transport button:first-child { margin-right:100px }
-.transport button:last-child { margin-left:100px }
+.transport button { margin:0 12px; height:76px }
+.transport .primary { width:98px; height:98px }
+.transport .repeat { width:176px; margin-right:58px }
+.transport .volume { width:172px; font-variant-numeric:tabular-nums }
+.transport [data-do=volDown] { margin-left:58px }
+.transport [data-do=volDown],.transport [data-do=volUp] { font-size:40px }
 aside { position:absolute; right:0; top:0; width:965px; height:100%; padding:56px; z-index:4; background:#171721; box-shadow:-1920px 0 0 1920px #070710b8 }
-aside .section { margin-bottom:60px }
-aside .row { height:100px }
+aside .section { margin:0 0 44px }
+aside .row { height:96px }
 @media (prefers-reduced-motion:reduce) { button,#tv { transition:none } }

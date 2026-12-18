@@ -36,10 +36,12 @@
 //! executor.
 
 mod cache;
+mod captions;
 mod convert;
 mod counterpart;
 mod innertube;
 mod limit;
+mod lyrics;
 mod memo;
 mod player;
 mod range;
@@ -56,9 +58,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use nikgob_core::streaming::{
-    Account, AudioStream, BoxFuture, EntityKind, LikedHead, LoginInput, Played, SearchKind,
-    SearchParts, Service, StreamAlbum, StreamArtist, StreamError, StreamPlaylist, StreamSearch,
-    StreamService, StreamTrack, SuggestionFeed, Suggestions, format, join_names,
+    Account, AudioStream, BoxFuture, CaptionTrackInfo, EntityKind, LikedHead, LoginInput, Played,
+    SearchKind, SearchParts, Service, StreamAlbum, StreamArtist, StreamError, StreamLyrics,
+    StreamPlaylist, StreamSearch, StreamService, StreamTrack, SuggestionFeed, Suggestions, format,
+    join_names,
 };
 use limit::Lane;
 use rustypipe::client::{ClientType, RustyPipe};
@@ -130,6 +133,8 @@ struct AccountNotes {
 struct Inner {
     rp: RustyPipe,
     http: reqwest::Client,
+    /// Dedicated HTTP client for caption downloads with per-hop allowlist redirect validation.
+    caption_http: reqwest::Client,
     account: Mutex<Account>,
     data_dir: PathBuf,
     /// Language and country for our own player requests.
@@ -150,6 +155,8 @@ struct Inner {
     /// Related tracks and radios, by `related:{video}`, `radio:{video}`,
     /// `artist_radio:{channel}`.
     lists: memo::Memo<Vec<StreamTrack>>,
+    /// Caption tracks returned by `/youtubei/v1/player`, keyed by video id.
+    captions: memo::Memo<Vec<captions::RawCaptionTrack>>,
 }
 
 impl Inner {
@@ -387,6 +394,12 @@ impl Youtube {
             .http2_keep_alive_while_idle(false)
             .build()
             .map_err(|e| StreamError::Network(e.to_string()))?;
+        let caption_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(15))
+            .redirect(captions::caption_redirect_policy())
+            .build()
+            .map_err(|e| StreamError::Network(e.to_string()))?;
         let notes: AccountNotes = std::fs::read(config.data_dir.join(ACCOUNT_FILE))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -404,6 +417,7 @@ impl Youtube {
             inner: Arc::new(Inner {
                 rp,
                 http,
+                caption_http,
                 account: Mutex::new(account),
                 data_dir: config.data_dir,
                 hl: serde_json::to_value(lang)
@@ -421,6 +435,7 @@ impl Youtube {
                 urls: Mutex::new(std::collections::HashMap::new()),
                 pages: memo::Memo::new(DISCOVERY_TTL, 300),
                 lists: memo::Memo::new(DISCOVERY_TTL, 300),
+                captions: memo::Memo::new(DISCOVERY_TTL, 300),
             }),
             runtime: Runtime(Some(runtime)),
         }))
@@ -741,7 +756,7 @@ fn stream_with_limit(
             }
             inner.gate.check()?;
             let signed_in = inner.account().is_logged_in();
-            let r = player::resolve(&inner.rp, &inner.http, &inner.chain, &id, &inner.gl, signed_in).await;
+            let r = player::resolve(&inner.rp, &inner.http, &inner.chain, &id, &inner.gl, signed_in, &inner.captions).await;
             inner.gate.note(&r);
             if let Ok(resolved) = &r {
                 inner.keep_url(&id, resolved);
@@ -764,11 +779,103 @@ fn stream_with_limit(
     }
 }
 
-/// Unix ms of a history entry. YouTube only gives the day; entries of one
-/// day are spread one second apart below its end, so the order survives.
+/// Unix ms of a day-granularity history entry. YouTube only gives the day;
+/// entries of one day are anchored at 12:00:00 UTC and spaced one second apart
+/// going backwards so their relative order survives while leaving 12 hours of
+/// headroom before UTC midnight (preventing `Start + duration_ms` from
+/// spilling into the next day).
 fn played_at(date: Option<time::Date>, index_in_day: i64) -> Option<i64> {
-    let end = date?.next_day()?.midnight().assume_utc().unix_timestamp() * 1000;
-    Some(end - 1000 * (index_in_day + 1))
+    let day_start = date?.midnight().assume_utc().unix_timestamp() * 1000;
+    let noon = day_start + 12 * 3_600 * 1000;
+    let offset = index_in_day.max(0).saturating_mul(1000);
+    Some(noon.saturating_sub(offset).max(day_start))
+}
+
+/// [`played_at`] additionally clamped so neither `Start` nor
+/// `Start + duration_ms` lands in the future (`> now_ms`) or crosses UTC
+/// midnight into the next day.
+fn played_at_capped(
+    date: Option<time::Date>,
+    index_in_day: i64,
+    now_ms: i64,
+    duration_ms: i64,
+) -> Option<i64> {
+    let base = played_at(date, index_in_day)?;
+    let d = date?;
+    let day_start = d.midnight().assume_utc().unix_timestamp() * 1000;
+    let day_end = day_start + 86_400_000 - 1;
+    let dur = duration_ms.max(0);
+    let max_start = now_ms.saturating_sub(dur).min(day_end.saturating_sub(dur)).max(day_start);
+    if base <= max_start {
+        Some(base)
+    } else {
+        let offset = index_in_day.max(0).saturating_mul(1000);
+        Some(max_start.saturating_sub(offset).max(day_start))
+    }
+}
+
+/// Raw history entry adapted from RustyPipe's `HistoryItem<TrackItem>` so
+/// shelf-date resolution and capping can be unit-tested directly.
+struct RawHistoryItem<'a> {
+    track: nikgob_core::streaming::StreamTrack,
+    playback_date: Option<time::Date>,
+    playback_date_txt: Option<&'a str>,
+}
+
+/// Resolves YouTube Music history rows into [`Played`] entries without
+/// carrying a previous shelf's date across unparseable shelf headers (e.g.
+/// `"This week"`, `"На этой неделе"`, month names) and keeping every
+/// timestamp safely inside its UTC day and `<= now_ms`.
+fn map_history_items<'a>(
+    items: impl IntoIterator<Item = RawHistoryItem<'a>>,
+    now_ms: i64,
+) -> Vec<Played> {
+    let mut out = Vec::new();
+    let (mut day, mut index, mut prev_at_in_day) = (None, 0i64, None::<i64>);
+    for item in items {
+        let date = match item.playback_date {
+            Some(d) => Some(d),
+            // An unparseable non-empty shelf header starts a different (older)
+            // shelf — never inherit the previous shelf's date (e.g. "Today").
+            None if item
+                .playback_date_txt
+                .is_some_and(|s| !s.trim().is_empty()) =>
+            {
+                day = None;
+                index = 0;
+                prev_at_in_day = None;
+                continue;
+            }
+            None => day,
+        };
+        let Some(date) = date else {
+            continue;
+        };
+        if Some(date) == day {
+            index += 1;
+        } else {
+            index = 0;
+            prev_at_in_day = None;
+        }
+        day = Some(date);
+        let dur = i64::try_from(item.track.duration_ms.unwrap_or(0)).unwrap_or(i64::MAX);
+        let Some(mut at) = played_at_capped(Some(date), index, now_ms, dur) else {
+            continue;
+        };
+        // Preserve monotonic descending play order within a day even when
+        // clamping before noon UTC (or for long tracks) pulls a newer long
+        // track earlier than an older short track's unconstrained cap.
+        if let Some(prev) = prev_at_in_day {
+            let day_start = date.midnight().assume_utc().unix_timestamp() * 1000;
+            at = at.min(prev.saturating_sub(1000)).max(day_start);
+        }
+        prev_at_in_day = Some(at);
+        out.push(Played {
+            track: item.track,
+            at_ms: at,
+        });
+    }
+    out
 }
 
 fn valid_isrc(isrc: &str) -> bool {
@@ -1335,21 +1442,17 @@ impl StreamService for Youtube {
                     i.rp.query().music_history().await.map_err(|e| i.user_err(e))
                 })
                 .await?;
-            let mut out = Vec::new();
-            let (mut day, mut index) = (None, 0);
-            let mut last_at = None;
-            for item in &h.items {
-                let date = item.playback_date.or(day);
-                index = if date == day { index + 1 } else { 0 };
-                day = date;
-                let at = played_at(date, index).or(last_at).unwrap_or(0);
-                last_at = Some(at);
-                out.push(Played {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            Ok(map_history_items(
+                h.items.iter().map(|item| RawHistoryItem {
                     track: convert::track(&item.item),
-                    at_ms: at,
-                });
-            }
-            Ok(out)
+                    playback_date: item.playback_date,
+                    playback_date_txt: item.playback_date_txt.as_deref(),
+                }),
+                now_ms,
+            ))
         })
     }
 
@@ -1545,6 +1648,116 @@ impl StreamService for Youtube {
         })
     }
 
+    fn lyrics(&self, track_id: &str) -> BoxFuture<'_, Result<Option<StreamLyrics>, StreamError>> {
+        let id = track_id.to_owned();
+        self.run(move |inner| async move {
+            if id.is_empty() {
+                return Ok(None);
+            }
+            lyrics::fetch(&inner.rp, &inner.http, &inner.gate, &id, &inner.gl, &inner.hl).await
+        })
+    }
+
+    fn captions(
+        &self,
+        track_id: &str,
+        lang: Option<&str>,
+    ) -> BoxFuture<'_, Result<Option<StreamLyrics>, StreamError>> {
+        let id = track_id.to_owned();
+        let lang = lang.map(str::to_owned);
+        self.run(move |inner| async move {
+            if id.is_empty() {
+                return Ok(None);
+            }
+            let tracks = match inner.captions.get(&id) {
+                Some(cached) if cached.iter().all(|t| !t.is_expired()) => cached,
+                _ => {
+                    let signed_in = inner.account().is_logged_in();
+                    inner
+                        .gate
+                        .run(Lane::Catalog, async {
+                            player::fetch_captions_list(
+                                &inner.rp,
+                                &inner.http,
+                                &inner.chain,
+                                &id,
+                                &inner.gl,
+                                signed_in,
+                                &inner.captions,
+                            )
+                            .await
+                        })
+                        .await?
+                }
+            };
+            let Some(chosen) = captions::select_track(&tracks, lang.as_deref(), &inner.hl) else {
+                return Ok(None);
+            };
+            match captions::fetch_track(&inner.caption_http, chosen).await {
+                Ok(res) => Ok(res),
+                Err(StreamError::Http { status: 403 | 410 }) => {
+                    // Signed caption baseUrl expired: refresh `/player` once.
+                    inner.captions.remove(&id);
+                    let signed_in = inner.account().is_logged_in();
+                    let fresh = inner
+                        .gate
+                        .run(Lane::Catalog, async {
+                            player::fetch_captions_list(
+                                &inner.rp,
+                                &inner.http,
+                                &inner.chain,
+                                &id,
+                                &inner.gl,
+                                signed_in,
+                                &inner.captions,
+                            )
+                            .await
+                        })
+                        .await?;
+                    let Some(chosen) = captions::select_track(&fresh, lang.as_deref(), &inner.hl) else {
+                        return Ok(None);
+                    };
+                    captions::fetch_track(&inner.caption_http, chosen).await
+                }
+                Err(e) => {
+                    inner.gate.note::<()>(&Err(e.clone()));
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn caption_languages(&self, track_id: &str) -> BoxFuture<'_, Result<Vec<CaptionTrackInfo>, StreamError>> {
+        let id = track_id.to_owned();
+        self.run(move |inner| async move {
+            if id.is_empty() {
+                return Ok(Vec::new());
+            }
+            let tracks = match inner.captions.get(&id) {
+                Some(cached) => cached,
+                None => {
+                    let signed_in = inner.account().is_logged_in();
+                    inner
+                        .gate
+                        .run(Lane::Catalog, async {
+                            player::fetch_captions_list(
+                                &inner.rp,
+                                &inner.http,
+                                &inner.chain,
+                                &id,
+                                &inner.gl,
+                                signed_in,
+                                &inner.captions,
+                            )
+                            .await
+                        })
+                        .await?
+                }
+            };
+            Ok(captions::unique_track_infos(&tracks))
+        })
+    }
+
     fn web_url(&self, kind: EntityKind, id: &str) -> String {
         match kind {
             EntityKind::Track => format!("https://music.youtube.com/watch?v={id}"),
@@ -1650,13 +1863,115 @@ mod tests {
     #[test]
     fn history_days_keep_their_order() {
         let d = time::Date::from_calendar_date(2026, time::Month::October, 16).unwrap();
+        let day_start = 1_792_108_800_000i64; // 2026-10-16 00:00:00 UTC
+        let day_end = 1_792_195_200_000i64; // 2026-10-17 00:00:00 UTC
         let a = played_at(Some(d), 0).unwrap();
-        // One second before 2026-10-17 00:00 UTC.
-        assert_eq!(a, 1_792_195_200_000 - 1000);
+        // Anchored at 12:00:00 UTC on 2026-10-16 so Start + duration_ms never crosses UTC midnight.
+        assert_eq!(a, day_start + 12 * 3_600 * 1000);
         let b = played_at(Some(d), 1).unwrap();
         assert!(a > b);
         assert_eq!(a % 1000, 0);
+        assert!(a + 300_000 < day_end, "5-minute song stays in the same UTC day");
         assert_eq!(played_at(None, 0), None);
+
+        // When imported early in the day (02:00 UTC), timestamps clamp <= now_ms - duration_ms
+        // and stay on the same UTC day.
+        let early_now = day_start + 2 * 3_600 * 1000;
+        let dur = 240_000i64;
+        let c = played_at_capped(Some(d), 0, early_now, dur).unwrap();
+        assert!(c >= day_start && c + dur <= early_now && c + dur < day_end);
+        let c1 = played_at_capped(Some(d), 1, early_now, dur).unwrap();
+        assert!(c > c1 && c1 >= day_start);
+    }
+
+    #[test]
+    fn history_does_not_carry_today_across_unparseable_shelf_headers() {
+        let d = time::Date::from_calendar_date(2026, time::Month::December, 17).unwrap();
+        let now_ms = d.midnight().assume_utc().unix_timestamp() * 1000 + 20 * 3_600 * 1000;
+        let mk = |id: &str, date: Option<time::Date>, txt: Option<&'static str>| {
+            let mut track = nikgob_core::streaming::StreamTrack::new(
+                nikgob_core::streaming::RemoteId::new(Service::Youtube, id),
+                format!("Track {id}"),
+            );
+            track.duration_ms = Some(180_000);
+            RawHistoryItem {
+                track,
+                playback_date: date,
+                playback_date_txt: txt,
+            }
+        };
+        let items = vec![
+            mk("a", Some(d), Some("Today")),
+            mk("b", None, None), // same shelf, no header
+            mk("c", None, Some("This week")), // unparseable shelf header -> must NOT inherit Today!
+            mk("d", None, None), // still inside unparseable shelf -> skipped too
+        ];
+        let played = map_history_items(items, now_ms);
+        assert_eq!(played.len(), 2);
+        assert_eq!(played[0].track.id.id, "a");
+        assert_eq!(played[1].track.id.id, "b");
+        assert!(played[0].at_ms > played[1].at_ms);
+        let day_end = d.next_day().unwrap().midnight().assume_utc().unix_timestamp() * 1000;
+        assert!(played[0].at_ms + 180_000 < day_end);
+    }
+
+    #[test]
+    fn history_clamping_before_noon_preserves_monotonic_order() {
+        let d = time::Date::from_calendar_date(2026, time::Month::December, 18).unwrap();
+        let day_start = d.midnight().assume_utc().unix_timestamp() * 1000;
+        let day_end = d.next_day().unwrap().midnight().assume_utc().unix_timestamp() * 1000;
+        // 02:00:00 UTC (before noon): per-track duration clamping would put a
+        // newer 10-minute track at 01:50:00 and an older 2-minute track at
+        // 01:57:59 unless monotonic stepping is enforced.
+        let early_now = day_start + 2 * 3_600 * 1000;
+        let mk = |id: &str, dur_ms: u64, date: Option<time::Date>, txt: Option<&'static str>| {
+            let mut track = nikgob_core::streaming::StreamTrack::new(
+                nikgob_core::streaming::RemoteId::new(Service::Youtube, id),
+                format!("Track {id}"),
+            );
+            track.duration_ms = Some(dur_ms);
+            RawHistoryItem {
+                track,
+                playback_date: date,
+                playback_date_txt: txt,
+            }
+        };
+        let played = map_history_items(
+            vec![
+                mk("newer_long", 600_000, Some(d), Some("Today")),
+                mk("older_short", 120_000, None, None),
+                mk("oldest_medium", 300_000, None, None),
+            ],
+            early_now,
+        );
+        assert_eq!(played.len(), 3);
+        assert!(
+            played[0].at_ms > played[1].at_ms && played[1].at_ms > played[2].at_ms,
+            "play order must stay strictly descending: {:?}",
+            played.iter().map(|p| p.at_ms).collect::<Vec<_>>()
+        );
+        for p in &played {
+            let dur = i64::try_from(p.track.duration_ms.unwrap_or(0)).unwrap();
+            assert!(p.at_ms >= day_start);
+            assert!(p.at_ms + dur <= early_now);
+            assert!(p.at_ms + dur < day_end);
+        }
+
+        // Also verify short -> longer -> short stays strictly descending and valid.
+        let mixed = map_history_items(
+            vec![
+                mk("short_1", 120_000, Some(d), Some("Today")),
+                mk("long_2", 1_200_000, None, None),
+                mk("short_3", 60_000, None, None),
+            ],
+            early_now,
+        );
+        assert_eq!(mixed.len(), 3);
+        assert!(mixed[0].at_ms > mixed[1].at_ms && mixed[1].at_ms > mixed[2].at_ms);
+        for p in &mixed {
+            let dur = i64::try_from(p.track.duration_ms.unwrap_or(0)).unwrap();
+            assert!(p.at_ms >= day_start && p.at_ms + dur <= early_now && p.at_ms + dur < day_end);
+        }
     }
 
     #[test]
