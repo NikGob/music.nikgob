@@ -5,24 +5,24 @@
 
   # Fast prebuilt installs on NixOS (no Rust compilation from scratch):
   #
-  # 1. Prebuilt release archive (~30 MB, zero compilation):
+  # 1. Flake input in configuration.nix / flake.nix (recommended, zero compilation):
+  #    inputs.music-nikgob.url = "github:NikGob/music.nikgob";
+  #    # Packages:
+  #    #   inputs.music-nikgob.packages.x86_64-linux.default    (prebuilt desktop binary from GitHub Releases)
+  #    #   inputs.music-nikgob.packages.x86_64-linux.nikgob-bin (alias for prebuilt desktop binary)
+  #    #   inputs.music-nikgob.packages.x86_64-linux.nikgob     (build desktop player from source)
+  #    #   inputs.music-nikgob.packages.x86_64-linux.nikgobd    (headless daemon)
+  #    #   inputs.music-nikgob.packages.aarch64-linux.nikgobd   (ARM64 daemon)
+  #    # Or import `inputs.music-nikgob.nixosModules.default` and set:
+  #    #   programs.music-nikgob.enable = true;
+  #
+  # 2. Prebuilt release archive (~30 MB, zero compilation):
   #    Download music.nikgob-<version>-nixos-x86_64.tar.gz from GitHub Releases
   #    and run ./install.sh. It fetches standard nixpkgs runtime libraries from
   #    cache.nixos.org and imports only the prebuilt music.nikgob store path.
   #
-  # 2. Flake input in configuration.nix / flake.nix:
-  #    inputs.music-nikgob.url = "github:NikGob/music.nikgob";
-  #    # Tip: do NOT set `inputs.music-nikgob.inputs.nixpkgs.follows = "nixpkgs"`
-  #    # when using a binary cache (Cachix), because overriding nixpkgs changes
-  #    # the derivation hashes and forces a local rebuild from scratch.
-  #    # Packages:
-  #    #   inputs.music-nikgob.packages.x86_64-linux.default  (desktop player)
-  #    #   inputs.music-nikgob.packages.x86_64-linux.nikgobd  (headless daemon)
-  #    #   inputs.music-nikgob.packages.aarch64-linux.nikgobd (ARM64 daemon)
-  #
-  # 3. Optional Cachix binary cache (when configured for the repo):
-  #    cachix use <cache-name>
-  #    nix profile install github:NikGob/music.nikgob
+  # 3. Direct profile install:
+  #    nix profile add github:NikGob/music.nikgob
 
   outputs =
     { self, nixpkgs }:
@@ -36,6 +36,7 @@
       };
 
       version = (nixpkgs.lib.importTOML ./Cargo.toml).workspace.package.version;
+      binMeta = builtins.fromJSON (builtins.readFile ./packaging/nix/bin.json);
 
       cargoLock = {
         lockFile = ./Cargo.lock;
@@ -78,40 +79,47 @@
           ];
         };
 
+      # Linked by the binary: the sign-in window's GTK and WebKitGTK (and the
+      # file dialogs' GTK), ALSA under cpal, libwayland-client under winit,
+      # OpenSSL under native-tls.
+      desktopLinked =
+        pkgs: with pkgs; [
+          alsa-lib
+          cairo
+          gdk-pixbuf
+          glib
+          gtk3
+          libsoup_3
+          openssl
+          pango
+          wayland
+          webkitgtk_4_1
+        ];
+
+      # Opened with dlopen at run time, so nothing records them: OpenGL and
+      # EGL under glutin, xkbcommon and the X11 libraries under winit. They
+      # go on the binary's RUNPATH rather than LD_LIBRARY_PATH, so the
+      # programs the player runs (ffmpeg, curl, xdg-open) do not inherit
+      # them.
+      desktopDlopened =
+        pkgs: with pkgs; [
+          libGL
+          libx11
+          libxcursor
+          libxi
+          libxkbcommon
+          libxrandr
+          libxrender
+          wayland
+        ];
+
       mkDesktop =
         system:
         let
           pkgs = mkPkgs system;
           inherit (pkgs) lib;
-          # Linked by the binary: the sign-in window's GTK and WebKitGTK (and the
-          # file dialogs' GTK), ALSA under cpal, libwayland-client under winit,
-          # OpenSSL under native-tls.
-          linked = with pkgs; [
-            alsa-lib
-            cairo
-            gdk-pixbuf
-            glib
-            gtk3
-            libsoup_3
-            openssl
-            pango
-            wayland
-            webkitgtk_4_1
-          ];
-          # Opened with dlopen at run time, so nothing records them: OpenGL and
-          # EGL under glutin, xkbcommon and the X11 libraries under winit. They
-          # go on the binary's RUNPATH rather than LD_LIBRARY_PATH, so the
-          # programs the player runs (ffmpeg, curl, xdg-open) do not inherit
-          # them.
-          dlopened = with pkgs; [
-            libGL
-            libx11
-            libxcursor
-            libxi
-            libxkbcommon
-            libxrandr
-            wayland
-          ];
+          linked = desktopLinked pkgs;
+          dlopened = desktopDlopened pkgs;
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "music.nikgob";
@@ -166,6 +174,65 @@
           };
         };
 
+      mkDesktopBin =
+        system:
+        let
+          pkgs = mkPkgs system;
+          inherit (pkgs) lib;
+          linked = desktopLinked pkgs;
+          dlopened = desktopDlopened pkgs;
+        in
+        pkgs.stdenv.mkDerivation {
+          pname = "music.nikgob";
+          version = binMeta.version;
+
+          src = pkgs.fetchurl {
+            url = "https://github.com/NikGob/music.nikgob/releases/download/v${binMeta.version}/music.nikgob-${binMeta.version}-linux-x86_64.tar.gz";
+            hash = binMeta.${system}.hash;
+          };
+
+          nativeBuildInputs = with pkgs; [
+            autoPatchelfHook
+            wrapGAppsHook3
+          ];
+          buildInputs =
+            linked
+            ++ (with pkgs; [
+              stdenv.cc.cc.lib
+              glib-networking
+              gsettings-desktop-schemas
+            ]);
+
+          appendRunpaths = [
+            (lib.makeLibraryPath dlopened)
+          ];
+
+          dontConfigure = true;
+          dontBuild = true;
+          dontStrip = true;
+
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 nikgob $out/bin/nikgob
+            install -Dm644 LICENSE.md $out/share/licenses/music.nikgob/LICENSE.md
+            install -Dm644 music.nikgob.desktop $out/share/applications/music.nikgob.desktop
+            install -Dm644 music.nikgob.png $out/share/icons/hicolor/256x256/apps/music.nikgob.png
+            runHook postInstall
+          '';
+
+          passthru = {
+            inherit dlopened;
+          };
+
+          meta = {
+            description = "Desktop music player: a local library with streaming services, lyrics and recommendations (prebuilt release binary)";
+            homepage = "https://github.com/NikGob/music.nikgob";
+            inherit license;
+            mainProgram = "nikgob";
+            platforms = [ system ];
+          };
+        };
+
       mkDaemon =
         system:
         let
@@ -213,13 +280,15 @@
 
       x86Pkgs = mkPkgs "x86_64-linux";
       desktopX86 = mkDesktop "x86_64-linux";
+      desktopBinX86 = mkDesktopBin "x86_64-linux";
       daemonX86 = mkDaemon "x86_64-linux";
       daemonArm64 = mkDaemon "aarch64-linux";
     in
     {
       packages = {
         x86_64-linux = {
-          default = desktopX86;
+          default = desktopBinX86;
+          nikgob-bin = desktopBinX86;
           nikgob = desktopX86;
           nikgobd = daemonX86;
         };
@@ -228,6 +297,50 @@
           nikgobd = daemonArm64;
         };
       };
+
+      overlays.default =
+        _final: prev:
+        let
+          system = prev.stdenv.hostPlatform.system;
+          pkgsSet = self.packages.${system} or { };
+        in
+        nixpkgs.lib.optionalAttrs (pkgsSet ? nikgob-bin) {
+          music-nikgob = pkgsSet.nikgob-bin;
+          music-nikgob-bin = pkgsSet.nikgob-bin;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgsSet ? nikgob) {
+          music-nikgob-src = pkgsSet.nikgob;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgsSet ? nikgobd) {
+          nikgobd = pkgsSet.nikgobd;
+        };
+
+      nixosModules.default =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.programs.music-nikgob;
+          system = pkgs.stdenv.hostPlatform.system;
+        in
+        {
+          options.programs.music-nikgob = {
+            enable = lib.mkEnableOption "music.nikgob desktop music player";
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${system}.default;
+              defaultText = lib.literalExpression "inputs.music-nikgob.packages.\${system}.default";
+              description = "The music.nikgob package to install (defaults to prebuilt release binary; use .nikgob to build from source).";
+            };
+          };
+
+          config = lib.mkIf cfg.enable {
+            environment.systemPackages = [ cfg.package ];
+          };
+        };
 
       devShells.x86_64-linux = {
         default = x86Pkgs.mkShell {
