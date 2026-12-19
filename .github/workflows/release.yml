@@ -469,3 +469,29 @@ jobs:
           draft: ${{ needs.resolve-meta.outputs.draft == 'true' }}
           generate_release_notes: true
           files: dist/*
+
+      - name: Update Nix prebuilt release metadata (packaging/nix/bin.json)
+        if: needs.resolve-meta.outputs.draft != 'true'
+        env:
+          VERSION: ${{ needs.resolve-meta.outputs.version }}
+          TARGET_BRANCH: master
+        run: |
+          set -euo pipefail
+          tarball="music.nikgob-${VERSION}-linux-x86_64.tar.gz"
+          hex="$(awk -v f="$tarball" '$2 == f { print $1 }' dist/SHA256SUMS.txt)"
+          if [ -z "$hex" ]; then
+            echo "::warning::Could not find $tarball in dist/SHA256SUMS.txt; skipping packaging/nix/bin.json update"
+            exit 0
+          fi
+          git fetch origin "$TARGET_BRANCH"
+          git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
+          python3 -c 'import base64, json, pathlib, sys; v, h = sys.argv[1], sys.argv[2]; p = pathlib.Path("packaging/nix/bin.json"); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps({"version": v, "x86_64-linux": {"hash": "sha256-" + base64.b64encode(bytes.fromhex(h)).decode()}}, indent=2) + "\n")' "$VERSION" "$hex"
+          if [ -z "$(git status --porcelain packaging/nix/bin.json)" ]; then
+            echo "packaging/nix/bin.json is already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add packaging/nix/bin.json
+          git commit -m "chore(nix): update prebuilt checksum for v${VERSION} [skip ci]"
+          git push origin "HEAD:${TARGET_BRANCH}" || echo "::warning::Could not push packaging/nix/bin.json update to ${TARGET_BRANCH}"

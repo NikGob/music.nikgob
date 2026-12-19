@@ -39,7 +39,7 @@ for f in flake.nix flake.lock Cargo.toml Cargo.lock LICENSE.md assets crates pac
 done
 
 echo "music.nikgob $version: nix build"
-nix --extra-experimental-features "nix-command flakes" build "path:$src#default" --out-link "$stage/result" --print-build-logs
+nix --extra-experimental-features "nix-command flakes" build "path:$src#nikgob" --out-link "$stage/result" --print-build-logs
 cmp -s "$src/flake.lock" "$root/flake.lock" 2>/dev/null || cp "$src/flake.lock" "$root/flake.lock"
 store="$(readlink -f "$stage/result")"
 
