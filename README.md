@@ -87,7 +87,7 @@ Grab the latest `v0.2.3` release from [**GitHub Releases**](https://github.com/N
 - **Windows (`x86_64`)**: `music.nikgob-0.2.3.exe` — standalone portable `.exe` (static CRT, zero installer needed; system WebView2 is only used if signing into YouTube Music / SoundCloud).
 - **Android (`arm64-v8a`, Android 8.0+)**: `music.nikgob-0.2.3-android-arm64.apk` — sideload it (allow installs from unknown sources).
 - **Linux (`x86_64`)**: `music.nikgob-0.2.3-linux-x86_64.tar.gz` and Arch `music.nikgob-0.2.3-1-x86_64.pkg.tar.zst`.
-- **NixOS (`x86_64`)**: `music.nikgob-0.2.3-nixos-x86_64.tar.gz` — lean prebuilt archive (~30 MB, zero Rust compilation: `install.sh` fetches standard nixpkgs deps from `cache.nixos.org`), or build directly from `flake.nix` (also exposes `nikgobd`).
+- **NixOS (`x86_64`)**: zero-compile flake install (`nix profile add github:NikGob/music.nikgob`, or NixOS module `inputs.music-nikgob.nixosModules.default` with `programs.music-nikgob.enable = true`; `.#nikgob` builds from source, `.#nikgobd` provides the headless daemon), or the lean release archive `music.nikgob-0.2.3-nixos-x86_64.tar.gz` (`install.sh`).
 - **Linux headless server (`x86_64` & `aarch64` / Raspberry Pi 4/5)**: `nikgobd-0.2.3-linux-x86_64.tar.gz` and `nikgobd-0.2.3-linux-aarch64.tar.gz` — standalone headless daemon (zero GUI deps) with `systemd` user & system units and Docker/Compose files.
 - **LG webOS TV**: `music.nikgob-0.2.3-webos.ipk` — thin LAN client.
 

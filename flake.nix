@@ -74,7 +74,7 @@
             ./assets/icons
             ./assets/logos
             ./crates
-            ./packaging
+            (lib.fileset.difference ./packaging ./packaging/nix)
             ./vendor
           ];
         };
@@ -230,6 +230,7 @@
             inherit license;
             mainProgram = "nikgob";
             platforms = [ system ];
+            sourceProvenance = with lib.sourceTypes; [ binaryNativeCode ];
           };
         };
 
@@ -331,8 +332,10 @@
             enable = lib.mkEnableOption "music.nikgob desktop music player";
             package = lib.mkOption {
               type = lib.types.package;
-              default = self.packages.${system}.default;
-              defaultText = lib.literalExpression "inputs.music-nikgob.packages.\${system}.default";
+              default =
+                self.packages.${system}.nikgob-bin
+                  or (throw "programs.music-nikgob desktop package is only available on x86_64-linux (for aarch64-linux servers, use packages.aarch64-linux.nikgobd)");
+              defaultText = lib.literalExpression "inputs.music-nikgob.packages.\${system}.nikgob-bin";
               description = "The music.nikgob package to install (defaults to prebuilt release binary; use .nikgob to build from source).";
             };
           };

@@ -473,8 +473,10 @@ jobs:
       - name: Update Nix prebuilt release metadata (packaging/nix/bin.json)
         if: needs.resolve-meta.outputs.draft != 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve-meta.outputs.version }}
           TARGET_BRANCH: master
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           tarball="music.nikgob-${VERSION}-linux-x86_64.tar.gz"
@@ -483,15 +485,74 @@ jobs:
             echo "::warning::Could not find $tarball in dist/SHA256SUMS.txt; skipping packaging/nix/bin.json update"
             exit 0
           fi
-          git fetch origin "$TARGET_BRANCH"
-          git checkout -B "$TARGET_BRANCH" "origin/$TARGET_BRANCH"
-          python3 -c 'import base64, json, pathlib, sys; v, h = sys.argv[1], sys.argv[2]; p = pathlib.Path("packaging/nix/bin.json"); p.parent.mkdir(parents=True, exist_ok=True); p.write_text(json.dumps({"version": v, "x86_64-linux": {"hash": "sha256-" + base64.b64encode(bytes.fromhex(h)).decode()}}, indent=2) + "\n")' "$VERSION" "$hex"
-          if [ -z "$(git status --porcelain packaging/nix/bin.json)" ]; then
-            echo "packaging/nix/bin.json is already up to date"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add packaging/nix/bin.json
-          git commit -m "chore(nix): update prebuilt checksum for v${VERSION} [skip ci]"
-          git push origin "HEAD:${TARGET_BRANCH}" || echo "::warning::Could not push packaging/nix/bin.json update to ${TARGET_BRANCH}"
+          python3 - "$VERSION" "$hex" "$REPO" "$TARGET_BRANCH" <<'PY'
+          import base64
+          import json
+          import re
+          import subprocess
+          import sys
+
+          version, hex_hash, repo, branch = sys.argv[1:5]
+          path = "packaging/nix/bin.json"
+
+          def parse_ver(v: str):
+              m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$", v.strip())
+              if not m:
+                  return None
+              major, minor, patch, pre = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4)
+              return (major, minor, patch, 1 if pre is None else 0, pre or "")
+
+          sri = "sha256-" + base64.b64encode(bytes.fromhex(hex_hash)).decode("ascii")
+          new_text = json.dumps(
+              {"version": version, "x86_64-linux": {"hash": sri}},
+              indent=2,
+          ) + "\n"
+
+          get = subprocess.run(
+              ["gh", "api", f"repos/{repo}/contents/{path}?ref={branch}"],
+              capture_output=True,
+              text=True,
+          )
+          current_sha = None
+          current_text = None
+          if get.returncode == 0:
+              data = json.loads(get.stdout)
+              current_sha = data.get("sha")
+              if data.get("content"):
+                  current_text = base64.b64decode(data["content"]).decode("utf-8")
+          elif "404" not in (get.stderr + get.stdout):
+              print(f"::warning::Failed to read {path} from {branch}: {get.stderr.strip()}")
+              sys.exit(0)
+
+          if current_text:
+              try:
+                  cur_ver = json.loads(current_text).get("version", "")
+              except Exception:
+                  cur_ver = ""
+              cur_key, new_key = parse_ver(cur_ver), parse_ver(version)
+              if cur_key and new_key and new_key < cur_key:
+                  print(f"Skipping {path} update: {branch} is already at newer v{cur_ver} (> v{version})")
+                  sys.exit(0)
+              if current_text == new_text:
+                  print(f"{path} is already up to date for v{version}")
+                  sys.exit(0)
+
+          payload = {
+              "message": f"chore(nix): update prebuilt checksum for v{version} [skip ci]",
+              "content": base64.b64encode(new_text.encode("utf-8")).decode("ascii"),
+              "branch": branch,
+          }
+          if current_sha:
+              payload["sha"] = current_sha
+
+          put = subprocess.run(
+              ["gh", "api", "-X", "PUT", f"repos/{repo}/contents/{path}", "--input", "-"],
+              input=json.dumps(payload),
+              capture_output=True,
+              text=True,
+          )
+          if put.returncode != 0:
+              print(f"::warning::Could not update {path} on {branch}: {put.stderr.strip()}")
+              sys.exit(0)
+          print(f"Updated {path} on {branch} to v{version} ({sri})")
+          PY
