@@ -514,17 +514,17 @@
         let w = 0.3;
         let pause = Some(Tap::Pause);
         let first = cover_tap(None, true, pause, false, 10.0, w);
-        assert_eq!(first, TapStep { keep: Some((pause, 10.0)), show: true, ..TapStep::default() });
+        assert_eq!(first, TapStep { keep: Some((pause, 10.0)), ..TapStep::default() });
         let waiting = cover_tap(first.keep, false, pause, false, 10.2, w);
         assert_eq!(waiting, TapStep { keep: first.keep, ..TapStep::default() }, "nothing while the window is open");
         let fired = cover_tap(first.keep, false, pause, false, 10.31, w);
-        assert_eq!(fired, TapStep { fire: pause, delayed: true, ..TapStep::default() }, "the player hears the shown pause");
+        assert_eq!(fired, TapStep { fire: pause, ..TapStep::default() }, "the player hears the pause after the window");
 
         let double = cover_tap(first.keep, true, pause, false, 10.2, w);
-        assert_eq!(double, TapStep { unshow: true, shape: true, ..TapStep::default() }, "never sent, only taken back");
+        assert_eq!(double, TapStep { shape: true, ..TapStep::default() }, "double tap changes shape without toggling play");
 
         let stale = cover_tap(first.keep, false, pause, false, 12.0, w);
-        assert_eq!(stale, TapStep { unshow: true, ..TapStep::default() }, "left from a closed player: dropped");
+        assert_eq!(stale, TapStep::default(), "left from a closed player: dropped");
 
         let instant = cover_tap(None, true, pause, true, 10.0, w);
         assert_eq!(instant, TapStep { keep: Some((pause, 10.0)), fire: pause, ..TapStep::default() });

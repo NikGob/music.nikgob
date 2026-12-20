@@ -819,6 +819,9 @@ impl Control {
         match cmd {
             Command::Play { item, gen_id, slot } => {
                 self.idle_pause_at = None;
+                if self.is_paused || self.device_paused {
+                    self.sh.suppress_until_gen.fetch_max(gen_id, Ordering::Release);
+                }
                 if self.is_paused {
                     self.do_resume();
                 }
@@ -834,9 +837,13 @@ impl Control {
                 let _ = self.dec_tx.send(DecCmd::ClearNext);
             }
             Command::Pause => self.do_pause(),
-            Command::Resume => self.do_resume(),
+            Command::Resume => {
+                self.sh.suppress_until_gen.store(0, Ordering::Release);
+                self.do_resume();
+            }
             Command::Toggle => {
                 if self.is_paused {
+                    self.sh.suppress_until_gen.store(0, Ordering::Release);
                     self.do_resume();
                 } else {
                     self.do_pause();
@@ -844,6 +851,9 @@ impl Control {
             }
             Command::Stop { gen_id } => {
                 let was_paused = self.is_paused;
+                if was_paused || self.device_paused {
+                    self.sh.suppress_until_gen.fetch_max(gen_id, Ordering::Release);
+                }
                 if was_paused {
                     // Leave the device paused; the flush is applied when it
                     // next runs.

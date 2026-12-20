@@ -86,16 +86,12 @@ fn cover_tap(waiting: Option<(Option<Tap>, f64)>, tapped: bool, single: Option<T
                 if instant {
                     // The first tap already paused: take it back.
                     step.fire = done;
-                } else {
-                    step.unshow = done.is_some();
                 }
             }
             _ => {
                 step.keep = Some((single, now));
                 if instant {
                     step.fire = single;
-                } else {
-                    step.show = single.is_some();
                 }
             }
         }
@@ -108,8 +104,6 @@ fn cover_tap(waiting: Option<(Option<Tap>, f64)>, tapped: bool, single: Option<T
             // Left from before the player was closed: dropped, with what
             // it showed.
             step.fire = tap.filter(|_| now - at < window + 0.25);
-            step.delayed = step.fire.is_some();
-            step.unshow = tap.is_some() && step.fire.is_none();
         }
     }
     step

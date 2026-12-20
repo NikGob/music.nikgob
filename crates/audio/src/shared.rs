@@ -153,6 +153,7 @@ pub(crate) struct Shared {
     pub crossfade_ms: AtomicU32,
     /// The listener asked for pause: the callback fades out and holds.
     pub pause_req: AtomicBool,
+    pub suppress_until_gen: AtomicU64,
     // --- equalizer: the values first, then `eq_gen`, which the callback
     // watches ---
     pub eq_on: AtomicBool,
@@ -208,6 +209,7 @@ impl Shared {
             normalization: AtomicBool::new(true),
             crossfade_ms: AtomicU32::new(0),
             pause_req: AtomicBool::new(false),
+            suppress_until_gen: AtomicU64::new(0),
             eq_on: AtomicBool::new(false),
             eq_gains: std::array::from_fn(|_| AtomicU32::new(0f32.to_bits())),
             eq_preamp: AtomicU32::new(0f32.to_bits()),

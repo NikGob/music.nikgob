@@ -208,7 +208,7 @@ impl Chrome {
     /// The play button turns at once, before the player hears of it (the
     /// command itself may follow later, as a tap on the cover's does).
     pub fn show_toggled(&mut self, ctx: &Context, state: &ViewState) {
-        if state.player.current.is_none() && state.queue.next.is_empty() {
+        if state.target.is_none() || (state.player.current.is_none() && state.queue.next.is_empty()) {
             return;
         }
         let shown = self.pending_play().unwrap_or_else(|| plays(state));
@@ -1064,12 +1064,23 @@ mod tests {
         state.player.current = Some(track(true, false));
         state.player.status = nikgob_view::Status::Playing;
         chrome.toggle_play(&ctx, &state, &mut out);
-        assert_eq!(chrome.pending_play(), Some(false), "paused at once");
+        assert_eq!(chrome.pending_play(), None, "local playback waits for real player state");
+        state.target = Some(nikgob_view::RemoteTarget {
+            node_id: "peer".into(),
+            name: "Peer".into(),
+            kind: nikgob_view::MeshKind::Phone,
+            link: nikgob_view::RemoteLink::Live,
+            volume: 1.0,
+            muted: false,
+            how: nikgob_view::RemoteHow::Attached,
+        });
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play(), Some(false), "remote paused at once");
         chrome.toggle_play(&ctx, &state, &mut out);
         assert_eq!(chrome.pending_play(), Some(true));
         chrome.settle_play(&ctx, &state);
         assert_eq!(chrome.pending_play(), None, "back to what plays");
-        assert_eq!(out.iter().filter(|c| matches!(c, Command::TogglePlay)).count(), 3);
+        assert_eq!(out.iter().filter(|c| matches!(c, Command::TogglePlay)).count(), 4);
     }
 
     use crate::screens::pages::{LibraryRowsOf, TrackAct as A, library_track_rows, widgets::{SubId, row_acts, row_items, sub_rows}};

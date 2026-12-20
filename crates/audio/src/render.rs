@@ -329,12 +329,16 @@ impl Renderer {
         }
     }
 
+    fn suppressed(&self) -> bool {
+        self.applied_gen < self.sh.suppress_until_gen.load(Ordering::Acquire)
+    }
+
     fn apply_flush(&mut self, mark: Mark) {
         let immediate = if self.awaiting_sync {
             self.awaiting_sync = false;
             true
         } else {
-            false
+            self.suppressed()
         };
         if !immediate {
             if let Some(p) = &mut self.pending {
@@ -361,6 +365,9 @@ impl Renderer {
             }
         }
         self.pending = None;
+        if immediate {
+            self.eq.reset();
+        }
         self.do_flush(mark);
     }
 
@@ -704,7 +711,7 @@ impl Render for Renderer {
         let mut starting = false;
         while w < frames {
             self.drain_flush_marks();
-            if self.awaiting_sync || self.holding {
+            if self.awaiting_sync || self.holding || self.suppressed() {
                 break;
             }
             // A new item (a start, a seek) sounds once a whole block is
@@ -1090,5 +1097,35 @@ mod tests {
         assert!(soft_limit(10.0) <= 1.0);
         assert!(soft_limit(-10.0) >= -1.0);
         assert!((soft_limit(0.89) - 0.89).abs() < 1e-6);
+    }
+
+    #[test]
+    fn suppress_until_gen_blocks_stale_samples_until_flush_arrives() {
+        let (mut r, mut ring_tx, mut marks_tx, sh) = playing(8_000);
+        let mut out = vec![0.0f32; 512];
+        r.render(&mut out);
+        assert!(out.iter().any(|&s| s.abs() > 0.01));
+
+        sh.suppress_until_gen.store(2, Ordering::Release);
+        out.fill(1.0);
+        r.render(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "stale track must not leak while suppressed");
+
+        let at = 8_000;
+        push(&mut ring_tx, 4_000);
+        marks_tx
+            .push(Mark {
+                at,
+                flush: true,
+                skip_to: None,
+                cfg_gen: r.cfg_gen,
+                gen_id: 2,
+                ended: None,
+                start: Some(Start { id: 2, pos_ns: 0, announce: true, speed: Speed::ONE }),
+            })
+            .unwrap();
+        r.render(&mut out);
+        assert_eq!(r.cur, Some(2));
+        assert!(out.iter().any(|&s| s.abs() > 0.01), "new track plays after flush");
     }
 }

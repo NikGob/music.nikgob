@@ -368,10 +368,12 @@ impl Player {
     }
 
     /// Plays or pauses: the button turns at once and the player is told.
-    fn press_play(&mut self, now: f64, status: Status, out: &mut Vec<Command>) {
-        let shown = self.shown_status(now, status);
-        let playing = matches!(shown, Status::Playing | Status::Buffering);
-        self.pending_play = Some((!playing, now));
+    fn press_play(&mut self, now: f64, state: &ViewState, out: &mut Vec<Command>) {
+        if state.target.is_some() {
+            let shown = self.shown_status(now, state.player.status);
+            let playing = matches!(shown, Status::Playing | Status::Buffering);
+            self.pending_play = Some((!playing, now));
+        }
         out.push(Command::TogglePlay);
     }
 
@@ -563,7 +565,7 @@ impl Player {
         }
         // The ring plays or pauses; a tap anywhere else opens the player.
         if cover_tapped && !mini_drag_ended && dx.abs() < 2.0 {
-            self.press_play(now, p.status, out);
+            self.press_play(now, state, out);
         } else if tapped {
             self.open(now, state);
         }
@@ -1040,7 +1042,7 @@ impl Player {
             {
                 match act {
                     Transport::Previous => out.push(Command::Previous),
-                    Transport::Play => self.press_play(now, p.status, out),
+                    Transport::Play => self.press_play(now, state, out),
                     Transport::Next => out.push(Command::Next),
                 }
             }
