@@ -822,6 +822,19 @@ impl Worker {
     pub(crate) fn resume(&mut self) {
         match self.status {
             Status::Paused if self.playing.is_none() => self.start_restored(),
+            Status::Paused if self.playing_source.is_none() => {
+                if let Some(e) = self.playing {
+                    if self.connect.is_pulling(e.track) {
+                        self.status = Status::Buffering;
+                        self.publish_transport();
+                    } else {
+                        let at = self.position;
+                        self.playing = None;
+                        self.resume_at = Some(at);
+                        self.start_restored();
+                    }
+                }
+            }
             Status::Paused => {
                 self.heard_tick();
                 self.position_at = Instant::now();

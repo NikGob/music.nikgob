@@ -19,10 +19,13 @@ impl Importer {
         album_dir: &Path,
     ) -> Option<ProcessedCover> {
         let max = self.inner.cfg.cover_max_edge;
-        let (embedded, src_dir, album_dir) = (
+        let (embedded, src_dir, album_dir, lib, targets, lib_dir) = (
             a.tags.cover.clone(),
             a.master_path().parent().map(Path::to_path_buf),
             album_dir.to_path_buf(),
+            self.inner.library.clone(),
+            a.targets.clone(),
+            self.inner.cfg.library_dir.clone(),
         );
         let local = blocking(move || {
             let mut sources: Vec<Vec<u8>> = Vec::new();
@@ -33,6 +36,7 @@ impl Importer {
             if let Ok(b) = std::fs::read(long_path(&album_dir.join(COVER_FILE))) {
                 sources.push(b);
             }
+            sources.extend(target_local_covers(&lib, &targets, &lib_dir));
             let mut frame = None;
             for b in sources {
                 let Ok(c) = process_cover(&b, max) else { continue };
@@ -49,8 +53,8 @@ impl Importer {
         if local.is_some() {
             return local;
         }
-        let online = self.online_cover(a, id).await;
-        match (online, frame) {
+        let (online, online_frame) = self.online_cover(a, id).await;
+        match (online, frame.or(online_frame)) {
             (Some(c), _) => Some(c),
             (None, Some(f)) => blocking(move || Ok(cut_bars(f))).await.ok(),
             (None, None) => None,
@@ -59,15 +63,18 @@ impl Importer {
 
     /// The album art online (the Cover Art Archive, the identity's cover
     /// url), else the web art the target track's album has.
-    async fn online_cover(&self, a: &Analyzed, id: &Identity) -> Option<ProcessedCover> {
+    async fn online_cover(&self, a: &Analyzed, id: &Identity) -> (Option<ProcessedCover>, Option<ProcessedCover>) {
         let max = self.inner.cfg.cover_max_edge;
-        let meta = self.inner.metadata.as_ref()?;
+        let Some(meta) = self.inner.metadata.as_ref() else {
+            return (None, None);
+        };
         if !self.inner.cfg.fetch_cover_online {
-            return None;
+            return (None, None);
         }
         let timeout = self.inner.cfg.online_timeout;
-        let bytes = if let Some(rel) = &id.release_mbid {
-            tokio::time::timeout(
+        let mut frame: Option<ProcessedCover> = None;
+        if let Some(rel) = &id.release_mbid
+            && let Some(bytes) = tokio::time::timeout(
                 timeout,
                 meta.cover_art
                     .fetch_front_with_fallback(rel, id.release_group_mbid.as_deref(), max),
@@ -77,35 +84,91 @@ impl Importer {
             .and_then(|r| r.ok())
             .flatten()
             .map(|c| c.bytes)
-        } else {
-            None
-        };
-        let target_art = {
-            let (lib, targets) = (self.inner.library.clone(), a.targets.clone());
-            blocking(move || Ok(target_web_cover(&lib, &targets))).await.ok().flatten()
-        };
-        let mut bytes = bytes;
-        for url in [id.cover_url.clone(), target_art].into_iter().flatten() {
-            if bytes.is_some() {
-                break;
+            && let Ok(c) = blocking(move || process_cover(&bytes, max)).await
+        {
+            if !cover_frame::is_frame(c.width, c.height) {
+                return (Some(c), None);
             }
-            bytes = tokio::time::timeout(timeout, meta.cover_art.download(&large_web_cover(&url)))
+            frame = frame.or(Some(c));
+        }
+        let target_arts = {
+            let (lib, targets) = (self.inner.library.clone(), a.targets.clone());
+            blocking(move || Ok(target_web_covers(&lib, &targets))).await.unwrap_or_default()
+        };
+        for url in id.cover_url.iter().cloned().chain(target_arts) {
+            let Some(bytes) = tokio::time::timeout(timeout, meta.cover_art.download(&large_web_cover(&url)))
                 .await
                 .ok()
-                .and_then(|r| r.ok());
+                .and_then(|r| r.ok())
+            else {
+                continue;
+            };
+            let Ok(c) = blocking(move || process_cover(&bytes, max)).await else { continue };
+            if !cover_frame::is_frame(c.width, c.height) {
+                return (Some(c), None);
+            }
+            frame = frame.or(Some(c));
         }
-        let bytes = bytes?;
-        let c = blocking(move || process_cover(&bytes, max)).await.ok()?;
-        (!cover_frame::is_frame(c.width, c.height)).then_some(c)
+        (None, frame)
     }
 }
 
-/// The web cover (a stream's album art) of the first target track's album.
-fn target_web_cover(lib: &Library, targets: &ImportTargets) -> Option<String> {
-    targets.tracks.iter().find_map(|t| {
-        let release = lib.get_track(*t).ok().flatten()?.release_id?;
-        lib.get_release(release).ok().flatten()?.cover_ref.filter(|c| nikgob_library::is_web_ref(c))
-    })
+fn target_local_covers(lib: &Library, targets: &ImportTargets, library_dir: &Path) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for t in &targets.tracks {
+        let Some(release) = lib.get_track(*t).ok().flatten().and_then(|tr| tr.release_id) else {
+            continue;
+        };
+        if let Some(cover_ref) = lib
+            .get_release(release)
+            .ok()
+            .flatten()
+            .and_then(|r| r.cover_ref)
+            .filter(|c| !nikgob_library::is_web_ref(c))
+        {
+            let p = Path::new(&cover_ref);
+            let path = if p.is_absolute() { p.to_path_buf() } else { library_dir.join(p) };
+            if let Ok(b) = std::fs::read(long_path(&path)) {
+                out.push(b);
+            }
+        }
+        if let Ok(Some(p)) = lib.local_picture("release", &release.to_string())
+            && let Ok(b) = std::fs::read(long_path(&p))
+        {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn target_web_covers(lib: &Library, targets: &ImportTargets) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in &targets.tracks {
+        if let Some(release) = lib.get_track(*t).ok().flatten().and_then(|tr| tr.release_id)
+            && let Some(url) = lib
+                .get_release(release)
+                .ok()
+                .flatten()
+                .and_then(|r| r.cover_ref)
+                .filter(|c| nikgob_library::is_web_ref(c))
+            && !out.contains(&url)
+        {
+            out.push(url);
+        }
+        if let Ok(sources) = lib.sources_of_track(*t)
+            && let Some(video) = sources
+                .into_iter()
+                .filter(|s| s.kind == SourceKind::Youtube && s.trashed_at.is_none())
+                .max_by_key(|s| (s.available, s.quality_score))
+                .map(|s| s.locator)
+        {
+            let url = format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg");
+            if !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
 }
 
 /// A YouTube Music cover url (`…=w544-h544-l90-rj`) asked at 1200 px; any
@@ -175,4 +238,40 @@ fn find_cover_file(dir: &Path) -> Option<Vec<u8>> {
         }
     }
     std::fs::read(long_path(&best?.1)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nikgob_core::model::{ArtistCredit, Codec, Release, Source, Track};
+
+    #[test]
+    fn target_web_covers_falls_back_to_youtube_thumbnail_for_albumless_track() {
+        let lib = Library::open_in_memory().unwrap();
+        let t = lib.upsert_track(&Track::new("Song", ArtistCredit::single("Artist", None))).unwrap();
+        lib.add_source(&Source::new(t.id, SourceKind::Youtube, "HX6NAxBgfKM", Codec::Opus)).unwrap();
+        let targets = ImportTargets { tracks: vec![t.id], ..Default::default() };
+        assert_eq!(
+            target_web_covers(&lib, &targets),
+            vec!["https://i.ytimg.com/vi/HX6NAxBgfKM/hqdefault.jpg".to_owned()]
+        );
+    }
+
+    #[test]
+    fn target_local_covers_reads_synced_picture_when_album_file_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let mut r = Release::new("Album", ArtistCredit::single("Artist", None));
+        r.cover_ref = Some("Artist/Album/cover.jpg".into());
+        let r = lib.upsert_release(&r).unwrap();
+        let mut t = Track::new("Song", ArtistCredit::single("Artist", None));
+        t.release_id = Some(r.id);
+        let t = lib.upsert_track(&t).unwrap();
+        let synced = tmp.path().join("synced.jpg");
+        std::fs::write(&synced, b"fake-jpeg").unwrap();
+        lib.put_picture("release", &r.id.to_string(), "Artist/Album/cover.jpg", Some(("h1", synced.as_path())))
+            .unwrap();
+        let targets = ImportTargets { tracks: vec![t.id], ..Default::default() };
+        assert_eq!(target_local_covers(&lib, &targets, tmp.path()), vec![b"fake-jpeg".to_vec()]);
+    }
 }

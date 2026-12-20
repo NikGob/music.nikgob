@@ -164,6 +164,10 @@ impl ConnectKeep {
     pub(crate) fn has_file(&self, track: TrackId) -> bool {
         self.files.get(&track).is_some_and(|p| p.is_file())
     }
+
+    pub(crate) fn is_pulling(&self, track: TrackId) -> bool {
+        self.pulling.contains(&track)
+    }
 }
 
 /// The places of `s` as the queue keeps them.
@@ -305,6 +309,11 @@ impl Worker {
                 self.connect_clear_stale_busy();
                 if self.connect.busy.is_none() {
                     self.connect_op(c);
+                } else if let Command::OutputPull { ref node_id } = c
+                    && (matches!(&self.connect.busy, Some(b) if matches!(&b.doing, Doing::Move { from: Some(f) } if f == node_id))
+                        || self.connect.waiting.iter().any(|w| matches!(w, Command::OutputPull { node_id: n } if n == node_id)))
+                {
+                    log::info!("connect: a pull from {node_id} is already in flight, dropped");
                 } else if self.connect.waiting.len() < WAITING_MAX {
                     self.connect.waiting.push_back(c);
                 } else {
@@ -459,13 +468,6 @@ impl Worker {
         if !online {
             let m = format!("{name} {}", activity_in(self.locale()).offline);
             self.toast_err(m, None);
-            return;
-        }
-        if self.connect.target.is_none()
-            && matches!(self.status, Status::Playing | Status::Buffering)
-            && self.connect.pull_from.as_deref() == Some(node.as_str())
-        {
-            log::info!("connect: a pull of what plays here already, left as it is");
             return;
         }
         self.connect_move(Some(node), None, None);
@@ -727,6 +729,8 @@ impl Worker {
                         if self.connect.target.is_some() {
                             self.connect_leave();
                             self.connect_show_local();
+                        } else {
+                            self.connect_session(None);
                         }
                     }
                 }
