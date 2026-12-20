@@ -206,19 +206,23 @@ pub async fn load(
     let snap = snap.window(LOAD_MAX);
     let lib = sh.lib.clone();
     let ids = snap.tracks.clone();
-    let (rows, local_ids) = blocking(move || {
+    let prefs = sh.rt.state().prefs.clone();
+    let (rows, playable_ids) = blocking(move || {
         let rows = lib.get_track_rows(&ids).map_err(db)?;
-        let mut local = HashSet::new();
+        let mut playable = HashSet::new();
         for (&t, r) in &rows {
-            if r.is_downloaded() || lib.recording_local_source(t).map_err(db)?.is_some() {
-                local.insert(t);
+            if r.is_downloaded()
+                || lib.recording_local_source(t).map_err(db)?.is_some()
+                || r.active_kind.and_then(|k| k.service()).is_some_and(|s| prefs.service_enabled(s))
+            {
+                playable.insert(t);
             }
         }
-        Ok((rows, local))
+        Ok((rows, playable))
     })
     .await?;
     let files: HashSet<TrackId> = snap.files.iter().copied().collect();
-    let (snap, skipped) = snap.keep(|t| rows.contains_key(&t) && (local_ids.contains(&t) || files.contains(&t)));
+    let (snap, skipped) = snap.keep(|t| rows.contains_key(&t) && (playable_ids.contains(&t) || files.contains(&t)));
     if asked && snap.tracks.is_empty() {
         return Err(ApiError::of(StatusCode::CONFLICT, "nothing_playable", "None of these songs are here"));
     }
@@ -395,6 +399,14 @@ mod tests {
         assert!(v["state"]["status"] == "playing" || v["state"]["status"] == "buffering", "{v}");
         let (status, _) = call(&f.local, post("/v1/player/remote", serde_json::json!({"commands": []}))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let yt_src = Source::new(t2, SourceKind::Youtube, "dQw4w9WgXcQ", Codec::Opus);
+        f.sh.lib.add_source(&yt_src).unwrap();
+        let yt_load = serde_json::json!({"tracks": [t2], "index": 0, "paused": true});
+        let (status, v) = call(&f.local, post("/v1/player/load", yt_load)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(ids(&v["skipped"]).is_empty());
+        assert_eq!(v["loaded"], 1);
     }
 
     /// A device through the tunnel is known by the start of its id; the

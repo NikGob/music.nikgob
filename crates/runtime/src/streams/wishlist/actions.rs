@@ -391,8 +391,8 @@ impl Worker {
             .sources_of_track(track)
             .unwrap_or_default()
             .into_iter()
-            .filter(|s| s.kind == SourceKind::Youtube && s.available && s.trashed_at.is_none())
-            .max_by_key(|s| s.quality_score);
+            .filter(|s| s.kind == SourceKind::Youtube && s.trashed_at.is_none())
+            .max_by_key(|s| (s.available, s.quality_score));
         let Some(source) = source else {
             let item = self.lib.get_wishlist_item(id).ok().flatten();
             let just_resolved = item.as_ref().is_some_and(|i| {

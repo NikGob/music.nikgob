@@ -490,7 +490,12 @@ fn commit_locked(
                 new_cover = write_cover_files(&album_dir, c)?;
                 Some(rel_to_library(cfg, &album_dir.join(COVER_FILE)))
             }
-            None => None,
+            None => before
+                .as_ref()
+                .and_then(|t| t.release_id)
+                .and_then(|r| lib.get_release(r).ok().flatten())
+                .and_then(|r| r.cover_ref)
+                .filter(|c| nikgob_library::is_web_ref(c)),
         };
 
         let release = store.ensure_release(id, cover_ref)?;

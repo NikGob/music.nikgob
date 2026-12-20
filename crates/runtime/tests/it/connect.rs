@@ -319,6 +319,19 @@ fn a_pull_brings_that_device_music_here_once() {
     assert_eq!(st.queue.current.as_ref().map(|c| c.id), Some(t[1]));
     assert!(st.player.position_now() >= Duration::from_secs(42));
     assert!(st.target.is_none());
+
+    assert!(
+        jobs.lock().unwrap().iter().any(|j| matches!(j, ConnectJob::Session { sess: 1, follow: None })),
+        "completed pull must advance session so mesh does not stay at ENDED"
+    );
+
+    rt.send(Command::OutputPull { node_id: "pi-node".into() });
+    wait("second pull asked after first finished", || pulls_from(&jobs, "pi-node").len() == 2);
+    let second_sess = jobs.lock().unwrap().iter().rev().find_map(|j| match j {
+        ConnectJob::Move { sess, from: Some(f), to: None, .. } if f == "pi-node" => Some(*sess),
+        _ => None,
+    });
+    assert_eq!(second_sess, Some(1), "second pull must use the refreshed session generation");
 }
 
 /// A pull of a device out of reach, or unknown, sends nothing and says so.
