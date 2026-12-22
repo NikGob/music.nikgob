@@ -180,18 +180,47 @@ impl Worker {
         self.discord_sync_prefs();
         self.align_settings();
         self.sound_neural_prefs();
-        if self.effective_offline() {
-            self.quiet_torrents_if_not_downloading();
-        } else {
-            self.resume_online_torrents();
+        if !self.stream_only_downloads {
+            if self.effective_offline() {
+                self.quiet_torrents_if_not_downloading();
+            } else {
+                self.resume_online_torrents();
+            }
+            self.soulseek_apply();
         }
+        self.update_enrichment();
         self.update_import_network();
-        let previews = {
-            let s = self.state.read();
-            s.prefs.stream_analysis && s.prefs.allow_bg_previews()
-        };
+        let previews = self.state.read().prefs.stream_analysis && self.allow_bg_previews();
         self.stream_analysis_pref(previews && !self.effective_offline());
         if !self.effective_offline() {
+            self.start_enrich();
+        }
+    }
+
+    /// Effective low-bandwidth or OS metered state flipped (via
+    /// `Command::SetNetworkMetered` or `PrefPatch::LowBandwidth`): pause or
+    /// resume background crawlers, torrents, Soulseek, stream analysis,
+    /// remote next-track preloads, and Discord RPC cleanly.
+    pub(crate) fn low_bandwidth_state_changed(&mut self) {
+        let low = self.effective_low_bandwidth();
+        self.update_enrichment();
+        self.update_import_network();
+        self.preload_next();
+        self.discord_sync_prefs();
+        self.align_settings();
+        self.sound_neural_prefs();
+        if !self.stream_only_downloads {
+            if low {
+                self.quiet_torrents_if_not_downloading();
+            } else {
+                self.resume_online_torrents();
+            }
+            self.soulseek_apply();
+            self.wish_tick();
+        }
+        let previews = self.state.read().prefs.stream_analysis && self.allow_bg_previews();
+        self.stream_analysis_pref(previews && !self.effective_offline());
+        if !low && !self.effective_offline() {
             self.start_enrich();
         }
     }
@@ -205,7 +234,8 @@ impl Worker {
         }
         // Keep `prefs.masters_dir` at `old.masters_dir` until `relocate_masters`
         // succeeds in `Internal::MastersMoved`.
-        let wanted_masters = (self.import.is_some()
+        let wanted_masters = (!self.stream_only_downloads
+            && self.import.is_some()
             && !p.masters_dir.as_os_str().is_empty()
             && p.masters_dir != old.masters_dir)
             .then(|| p.masters_dir.clone());
@@ -222,7 +252,9 @@ impl Worker {
         if lang_changed {
             nikgob_core::i18n::apply_pref(p.language);
         }
-        self.torrent_prefs(&p);
+        if !self.stream_only_downloads {
+            self.torrent_prefs(&p);
+        }
         self.publish(|s| {
             s.prefs = *p.clone();
             s.speeds.enabled = speed_enabled;
@@ -271,10 +303,13 @@ impl Worker {
         {
             self.embed_lyrics(track);
         }
-        if old.low_bandwidth && !p.low_bandwidth {
-            self.resume_online_torrents();
-        } else if !old.low_bandwidth && p.low_bandwidth {
-            self.quiet_torrents_if_not_downloading();
+        if !self.stream_only_downloads && old.low_bandwidth != p.low_bandwidth {
+            if self.effective_low_bandwidth() {
+                self.quiet_torrents_if_not_downloading();
+            } else {
+                self.resume_online_torrents();
+            }
+            self.soulseek_apply();
         }
         if old.gapless != p.gapless || old.low_bandwidth != p.low_bandwidth {
             self.preload_next();
@@ -313,35 +348,37 @@ impl Worker {
         if old.album_mode != p.album_mode {
             self.load_home();
         }
-        if old.auto_download_limit != p.auto_download_limit || old.allow_bg_upgrades() != p.allow_bg_upgrades() {
-            self.wish_tick();
-        }
-        // A source turned on: what was not found is searched for again once
-        // it can search.
-        for key in nikgob_view::SourceKey::ALL {
-            if !old.source_on(key) && p.source_on(key) {
-                self.streaming.wish.enabled.insert(key);
-            } else if !p.source_on(key) {
-                self.streaming.wish.enabled.remove(&key);
+        if !self.stream_only_downloads {
+            if old.auto_download_limit != p.auto_download_limit || old.allow_bg_upgrades() != p.allow_bg_upgrades() {
+                self.wish_tick();
             }
-        }
-        if old.source_on(nikgob_view::SourceKey::Soulseek) != p.source_on(nikgob_view::SourceKey::Soulseek) {
-            self.soulseek_apply();
-        }
-        if old.source_order() != p.source_order() {
-            self.publish_sources();
-            self.publish_wishlist();
-            self.wish_sources_ready();
-            self.wish_tick();
+            // A source turned on: what was not found is searched for again once
+            // it can search.
+            for key in nikgob_view::SourceKey::ALL {
+                if !old.source_on(key) && p.source_on(key) {
+                    self.streaming.wish.enabled.insert(key);
+                } else if !p.source_on(key) {
+                    self.streaming.wish.enabled.remove(&key);
+                }
+            }
+            if old.source_on(nikgob_view::SourceKey::Soulseek) != p.source_on(nikgob_view::SourceKey::Soulseek) {
+                self.soulseek_apply();
+            }
+            if old.source_order() != p.source_order() {
+                self.publish_sources();
+                self.publish_wishlist();
+                self.wish_sources_ready();
+                self.wish_tick();
+            }
         }
         if old.stream_cache_mb != p.stream_cache_mb {
             self.apply_stream_cache();
         }
-        if old.allow_bg_enrichment() != p.allow_bg_enrichment() && p.allow_bg_enrichment() {
+        if old.allow_bg_enrichment() != p.allow_bg_enrichment() && self.allow_bg_enrichment() {
             self.start_enrich();
         }
         if old.stream_analysis != p.stream_analysis || old.allow_bg_previews() != p.allow_bg_previews() {
-            self.stream_analysis_pref(p.stream_analysis && p.allow_bg_previews() && !self.effective_offline());
+            self.stream_analysis_pref(p.stream_analysis && self.allow_bg_previews() && !self.effective_offline());
         }
         if (old.sound_neural, old.sound_device, old.allow_bg_previews()) != (p.sound_neural, p.sound_device, p.allow_bg_previews()) {
             self.sound_neural_prefs();
@@ -460,7 +497,7 @@ impl Worker {
     /// Checks `sources.toml` on a 15 s cadence off the worker loop, reading and
     /// parsing only when the file's mtime changed.
     pub(crate) fn reload_sources_file(&mut self) {
-        if self.sources_reloading || self.sources_checked.elapsed() < SOURCES_RELOAD_INTERVAL {
+        if self.stream_only_downloads || self.sources_reloading || self.sources_checked.elapsed() < SOURCES_RELOAD_INTERVAL {
             return;
         }
         let Some(path) = self.sources_file() else { return };

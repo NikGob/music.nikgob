@@ -901,6 +901,65 @@ pub(crate) async fn fetch_photo(
     }
 }
 
+/// Fetches photos ONLY for artists explicitly pushed into `priority` (e.g.
+/// when the user opens an artist page), without launching a library-wide sweep.
+#[allow(clippy::too_many_arguments)]
+async fn run_priority_photos(
+    deezer: &Deezer,
+    after: &After,
+    lib: &Library,
+    dir: &Path,
+    unverified_before: i64,
+    priority: &Mutex<Vec<(ArtistId, String)>>,
+    pace: Pace,
+    found: &impl Fn(Found),
+) {
+    let mut seen: HashSet<ArtistId> = HashSet::new();
+    let mut failures = 0;
+    let mut tally = PhotoTally::default();
+    loop {
+        let Some((id, name)) = priority.lock().ok().and_then(|mut p| p.pop()) else {
+            break;
+        };
+        let due = lib
+            .artist_photo_due(id, now_ms() - PHOTO_RETRY_MS, unverified_before)
+            .unwrap_or(true);
+        if !seen.insert(id) || !due {
+            continue;
+        }
+        match fetch_photo(deezer, after, lib, id, &name, dir, found).await {
+            PhotoOutcome::Saved(_) => {
+                failures = 0;
+                tally.saved += 1;
+                found(Found::Photo(id));
+            }
+            PhotoOutcome::NotFound => {
+                failures = 0;
+                tally.not_found += 1;
+            }
+            PhotoOutcome::Unverified => {
+                failures = 0;
+                tally.unverified += 1;
+            }
+            PhotoOutcome::Later => {
+                failures = 0;
+                tally.later += 1;
+            }
+            PhotoOutcome::Failed => {
+                failures += 1;
+                tally.failed += 1;
+                if failures >= MAX_FAILURES {
+                    break;
+                }
+            }
+        }
+        if priority.lock().ok().is_some_and(|p| !p.is_empty()) {
+            tokio::time::sleep(pace.between).await;
+        }
+    }
+    tally.log();
+}
+
 /// Fetches photos for artists that have none (artists whose pages were opened
 /// first), telling `found` of each new one; an unverified one recorded
 /// before `unverified_before` is asked again, a photo whose file is gone
@@ -1085,8 +1144,10 @@ pub(crate) async fn run_when_ready<F: std::future::Future>(
 
 impl Worker {
     /// Starts the background jobs that make sense right now (idempotent).
+    /// Mobile (`stream_only_downloads`) disables library-wide sweeps and relies
+    /// on on-demand foreground lookups and Mesh sync.
     pub(crate) fn start_enrich(&mut self) {
-        if self.effective_offline() || !self.state.read().prefs.allow_bg_enrichment() {
+        if self.stream_only_downloads || self.effective_offline() || !self.allow_bg_enrichment() {
             return;
         }
         self.kick_lyrics_backfill();
@@ -1095,7 +1156,7 @@ impl Worker {
     }
 
     pub(crate) fn kick_lyrics_backfill(&mut self) {
-        if self.effective_offline() || !self.state.read().prefs.allow_bg_enrichment() {
+        if self.stream_only_downloads || self.effective_offline() || !self.allow_bg_enrichment() {
             return;
         }
         let lib = self.lib.clone();
@@ -1109,9 +1170,17 @@ impl Worker {
         let tx = svc.internal();
         let genius = self.state.read().prefs.lyrics_genius;
         let ready = self.enrichment_ready.subscribe();
-        let pace = Pace { start: self.streaming.schedule.jittered(Pace::LYRICS.start), ..Pace::LYRICS };
+        let gate = Arc::clone(&self.enrich_gate);
+        let start = self.streaming.schedule.jittered(Pace::LYRICS.start);
+        let pace = Pace { start: Duration::ZERO, ..Pace::LYRICS };
         svc.spawn(async move {
-            run_when_ready(ready, backfill_lyrics(meta, lib, dir, pace, tx.clone(), genius)).await;
+            run_when_ready(ready, async {
+                tokio::time::sleep(start).await;
+                if let Ok(_permit) = gate.acquire_owned().await {
+                    backfill_lyrics(meta, lib, dir, pace, tx.clone(), genius).await;
+                }
+            })
+            .await;
             let _ = tx.send(Internal::Enrich(Event::BackfillDone));
         });
     }
@@ -1120,9 +1189,13 @@ impl Worker {
     /// names of the artists that need one ([`crate::artist_names`]); `first`
     /// (an artist page that was just opened) goes ahead of the photo queue.
     pub(crate) fn kick_photos(&mut self, first: Option<ArtistId>) {
-        if self.effective_offline() || !self.state.read().prefs.allow_bg_enrichment() {
+        if self.effective_offline() || !self.allow_bg_enrichment() {
             return;
         }
+        if self.stream_only_downloads && first.is_none() {
+            return;
+        }
+        let priority_only = self.stream_only_downloads;
         let lib = self.lib.clone();
         // The connected services are photo sources after Deezer.
         let services: Vec<Arc<dyn nikgob_core::streaming::StreamService>> =
@@ -1136,6 +1209,9 @@ impl Worker {
             let artist = lib.get_artist(id).ok().flatten().filter(|a| due && !nikgob_core::names::is_various_artists(&a.name))?;
             Some((id, artist.name))
         });
+        if priority_only && first.is_none() {
+            return;
+        }
         let Some(svc) = &mut self.import else { return };
         let Some(meta) = svc.metadata() else { return };
         if !svc.config().fetch_cover_online {
@@ -1153,18 +1229,22 @@ impl Worker {
             let _ = found_tx.send(Internal::Enrich(Event::Found(f)));
         };
         // The roles of voice credits are marked by whichever run starts
-        // first ([`mark_roles`]).
-        if !svc.enrich.names_running {
+        // first ([`mark_roles`]). Mobile skips library-wide name sweeps.
+        if !priority_only && !svc.enrich.names_running {
             svc.enrich.names_running = true;
             let (meta, services, lib, tx, found) = (meta.clone(), services.clone(), lib.clone(), tx.clone(), found.clone());
             let ready = self.enrichment_ready.subscribe();
+            let gate = Arc::clone(&self.enrich_gate);
             let start = self.streaming.schedule.jittered(Duration::from_secs(45));
             svc.spawn(async move {
                 run_when_ready(ready, async {
                     tokio::time::sleep(start).await;
-                    let roles = mark_roles(&lib, &found);
-                    crate::artist_names::run_names(meta, services, lib, Pace::PHOTOS, roles, &found).await;
-                }).await;
+                    if let Ok(_permit) = gate.acquire_owned().await {
+                        let roles = mark_roles(&lib, &found);
+                        crate::artist_names::run_names(meta, services, lib, Pace::PHOTOS, roles, &found).await;
+                    }
+                })
+                .await;
                 let _ = tx.send(Internal::Enrich(Event::NamesDone));
             });
         }
@@ -1180,14 +1260,29 @@ impl Worker {
             .join("Artists");
         let priority = svc.enrich.priority.clone();
         let ready = self.enrichment_ready.subscribe();
-        let pace = Pace { start: self.streaming.schedule.jittered(Duration::from_secs(10)), ..Pace::PHOTOS };
+        let gate = Arc::clone(&self.enrich_gate);
+        let start = self.streaming.schedule.jittered(Duration::from_secs(10));
+        let pace = Pace { start: Duration::ZERO, ..Pace::PHOTOS };
         svc.spawn(async move {
             run_when_ready(ready, async {
-                mark_roles(&lib, &found);
                 let deezer = meta.deezer.clone();
                 let after = After { meta: Some(meta), services, gate: Arc::default() };
-                run_photos(deezer, after, lib, dir, session, priority, pace, &found).await;
-            }).await;
+                if priority_only {
+                    run_priority_photos(&deezer, &after, &lib, &dir, session, &priority, pace, &found).await;
+                    return;
+                }
+                // Serve any explicitly opened artist page immediately without waiting
+                // for another library sweep to release `enrich_gate`.
+                if priority.lock().ok().is_some_and(|p| !p.is_empty()) {
+                    run_priority_photos(&deezer, &after, &lib, &dir, session, &priority, pace, &found).await;
+                }
+                tokio::time::sleep(start).await;
+                if let Ok(_permit) = gate.acquire_owned().await {
+                    mark_roles(&lib, &found);
+                    run_photos(deezer, after, lib, dir, session, priority, pace, &found).await;
+                }
+            })
+            .await;
             let _ = tx.send(Internal::Enrich(Event::PhotosDone));
         });
     }

@@ -547,6 +547,31 @@ fn tenths(x: &[f32], rate: u32) -> Vec<f32> {
     x.chunks(hop).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len().max(1) as f32).sqrt()).collect()
 }
 
+/// RMS of the mono mix of `audio` every tenth of a second without allocating a
+/// full mono copy.
+fn tenths_audio(audio: &audio::Audio) -> Vec<f32> {
+    let n = audio.frames();
+    let ch = audio.channels.len();
+    if n == 0 || ch == 0 {
+        return Vec::new();
+    }
+    let hop = (audio.rate as usize / 10).max(1);
+    let inv = 1.0 / ch as f32;
+    let mut out = Vec::with_capacity(n.div_ceil(hop));
+    let mut i = 0;
+    while i < n {
+        let end = (i + hop).min(n);
+        let mut sum_sq = 0.0f64;
+        for k in i..end {
+            let m: f32 = audio.channels.iter().map(|c| c[k]).sum::<f32>() * inv;
+            sum_sq += f64::from(m) * f64::from(m);
+        }
+        out.push((sum_sq / (end - i) as f64).sqrt() as f32);
+        i = end;
+    }
+    out
+}
+
 fn percentile(v: &[f32], q: f32) -> f32 {
     let mut s = v.to_vec();
     s.sort_by(f32::total_cmp);
@@ -838,17 +863,21 @@ impl Aligner {
         if !progress(Stage::Decode) {
             return Err(Error::Stopped);
         }
-        let decoded = audio::decode(path)?;
-        let mix_level = tenths(&decoded.mono(), decoded.rate);
-        let mut side = Vec::new();
         let separated = separate && self.catalog.ready(ModelId::Separator);
-        let mut deep_separated = false;
-        let voice = if separated {
-            self.runtime()?;
+        if separated {
             // Separation takes the most memory of all: the aligner held
             // from the song before goes first (it loads again in a second).
             self.ctc.clear();
-            let mix = decoded.resampled(separate::RATE)?;
+        }
+        let target_rate = if separated { separate::RATE } else { RATE };
+        let max_channels = if separated { 2 } else { 1 };
+        let decoded = audio::decode_for(path, target_rate, max_channels)?;
+        let mix_level = tenths_audio(&decoded);
+        let mut side = Vec::new();
+        let mut deep_separated = false;
+        let voice = if separated {
+            self.runtime()?;
+            let mix = decoded;
             let mut voice = None;
             if self.deep.separates(main) && self.catalog.ready(ModelId::SeparatorDeep) && self.roformer_fits() {
                 match self.separate_deep(&mix, progress) {
@@ -882,9 +911,9 @@ impl Aligner {
                 let s: Vec<f32> = l.iter().zip(r).map(|(a, b)| (a - b) / 2.0).collect();
                 side = tenths(&s, RATE);
             }
-            voice.mono()
+            voice.into_mono()
         } else {
-            decoded.resampled(RATE)?.mono()
+            decoded.into_mono()
         };
         let mut prep = Prepared::from_voice(voice, separated);
         prep.set_levels(side, mix_level);

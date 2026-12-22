@@ -2,9 +2,9 @@
 //! `crates/android`. Kept pure and platform-independent so every mapping is
 //! verified by `cargo test` on the desktop.
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nikgob_mobile::SafeInsets;
@@ -128,6 +128,130 @@ impl LoginWait {
 }
 
 impl Default for LoginWait {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const MAX_EARLY_EVENTS: usize = 64;
+
+enum GateState<T> {
+    Pending(VecDeque<SystemEvent>),
+    Ready(Arc<T>),
+}
+
+/// Single-lock gate synchronizing early OS events with one-time host startup.
+///
+/// While pending, incoming events are buffered (capped at [`MAX_EARLY_EVENTS`],
+/// dropping the oldest on overflow). [`Self::publish`] atomically transitions
+/// to ready and drains all buffered events under the same mutex so no event
+/// can ever be stranded during initialization.
+pub struct EventGate<T> {
+    state: Mutex<GateState<T>>,
+}
+
+impl<T> EventGate<T> {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::Pending(VecDeque::new())),
+        }
+    }
+
+    pub fn get(&self) -> Option<Arc<T>> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*st {
+            GateState::Ready(target) => Some(Arc::clone(target)),
+            GateState::Pending(_) => None,
+        }
+    }
+
+    /// Queues `event` while pending (returning `None`), or returns the ready
+    /// target alongside `event` so the caller can deliver it outside the lock.
+    pub fn push_or_get(&self, event: SystemEvent) -> Option<(Arc<T>, SystemEvent)> {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *st {
+            GateState::Ready(target) => Some((Arc::clone(target), event)),
+            GateState::Pending(q) => {
+                if q.len() >= MAX_EARLY_EVENTS {
+                    q.pop_front();
+                }
+                q.push_back(event);
+                None
+            }
+        }
+    }
+
+    /// Atomically publishes `target` if still pending and returns all buffered
+    /// events. If already ready, preserves the existing target with no drained
+    /// events.
+    pub fn publish(&self, target: Arc<T>) -> (Arc<T>, Vec<SystemEvent>) {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &mut *st {
+            GateState::Ready(existing) => (Arc::clone(existing), Vec::new()),
+            GateState::Pending(q) => {
+                let drained: Vec<SystemEvent> = q.drain(..).collect();
+                *st = GateState::Ready(Arc::clone(&target));
+                (target, drained)
+            }
+        }
+    }
+}
+
+impl<T> Default for EventGate<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Lock-free storage for the latest Android connectivity and metered flags
+/// reported before or after `PhoneHost` starts (`0` = unknown, `1` = false, `2` = true).
+pub struct ConnectivitySlot {
+    online: AtomicU8,
+    metered: AtomicU8,
+}
+
+impl ConnectivitySlot {
+    pub const fn new() -> Self {
+        Self {
+            online: AtomicU8::new(0),
+            metered: AtomicU8::new(0),
+        }
+    }
+
+    /// Records the latest OS `(online, metered)` state, normalizing `metered`
+    /// to `false` whenever `online` is `false`.
+    pub fn record(&self, online: bool, metered: bool) -> (bool, bool) {
+        let effective_metered = online && metered;
+        self.online.store(if online { 2 } else { 1 }, Ordering::Release);
+        self.metered.store(if effective_metered { 2 } else { 1 }, Ordering::Release);
+        (online, effective_metered)
+    }
+
+    /// Initial `PhoneConfig::network_offline` value before host startup.
+    pub fn initial_offline(&self) -> bool {
+        self.online.load(Ordering::Acquire) == 1
+    }
+
+    /// Initial `PhoneConfig::network_metered` value before host startup.
+    pub fn initial_metered(&self) -> bool {
+        self.metered.load(Ordering::Acquire) == 2
+    }
+
+    /// Returns `(online, metered)` as `Option<bool>` (`None` if not yet reported).
+    pub fn load(&self) -> (Option<bool>, Option<bool>) {
+        let decode = |v: u8| match v {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        };
+        (
+            decode(self.online.load(Ordering::Acquire)),
+            decode(self.metered.load(Ordering::Acquire)),
+        )
+    }
+}
+
+impl Default for ConnectivitySlot {
     fn default() -> Self {
         Self::new()
     }
@@ -401,5 +525,106 @@ mod tests {
         });
         assert_eq!(closed_id, attempt);
         assert_eq!(res, Err(WebLoginError::Cancelled));
+    }
+
+    #[test]
+    fn event_gate_buffers_fifo_and_caps_overflow() {
+        let gate = EventGate::<u32>::new();
+        assert!(gate.get().is_none());
+
+        for i in 0..(MAX_EARLY_EVENTS + 5) {
+            assert!(gate.push_or_get(SystemEvent::SeekTo(Duration::from_millis(i as u64))).is_none());
+        }
+
+        let (ready, drained) = gate.publish(Arc::new(42));
+        assert_eq!(*ready, 42);
+        assert_eq!(drained.len(), MAX_EARLY_EVENTS);
+        assert_eq!(drained[0], SystemEvent::SeekTo(Duration::from_millis(5)));
+        assert_eq!(
+            drained[MAX_EARLY_EVENTS - 1],
+            SystemEvent::SeekTo(Duration::from_millis((MAX_EARLY_EVENTS + 4) as u64))
+        );
+
+        // Second publish must keep the existing instance.
+        let (again, drained2) = gate.publish(Arc::new(99));
+        assert_eq!(*again, 42);
+        assert!(drained2.is_empty());
+
+        // Post-publish events return the ready target immediately.
+        let (target, ev) = gate.push_or_get(SystemEvent::Play).expect("ready target");
+        assert_eq!(*target, 42);
+        assert_eq!(ev, SystemEvent::Play);
+    }
+
+    #[test]
+    fn event_gate_concurrent_push_and_publish_never_strands_events() {
+        for round in 0..32u64 {
+            let gate = Arc::new(EventGate::<Mutex<Vec<u64>>>::new());
+            let total_events = 48u64;
+            let mut handles = Vec::new();
+
+            for t in 0..4u64 {
+                let g = Arc::clone(&gate);
+                handles.push(std::thread::spawn(move || {
+                    for k in 0..(total_events / 4) {
+                        let id = round * 1000 + t * 100 + k;
+                        if let Some((target, SystemEvent::SeekTo(d))) =
+                            g.push_or_get(SystemEvent::SeekTo(Duration::from_millis(id)))
+                        {
+                            target.lock().unwrap().push(d.as_millis() as u64);
+                        }
+                        std::thread::yield_now();
+                    }
+                }));
+            }
+
+            let target = Arc::new(Mutex::new(Vec::new()));
+            let (ready, drained) = gate.publish(target);
+            {
+                let mut dst = ready.lock().unwrap();
+                for ev in drained {
+                    if let SystemEvent::SeekTo(d) = ev {
+                        dst.push(d.as_millis() as u64);
+                    }
+                }
+            }
+
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let received = ready.lock().unwrap();
+            assert_eq!(
+                received.len() as u64,
+                total_events,
+                "every event pushed concurrently with publish must be delivered without stranding",
+            );
+        }
+    }
+
+    #[test]
+    fn connectivity_slot_tracks_online_and_metered_transitions() {
+        let slot = ConnectivitySlot::new();
+        assert!(!slot.initial_offline());
+        assert!(!slot.initial_metered());
+        assert_eq!(slot.load(), (None, None));
+
+        // Cellular online + metered.
+        assert_eq!(slot.record(true, true), (true, true));
+        assert!(!slot.initial_offline());
+        assert!(slot.initial_metered());
+        assert_eq!(slot.load(), (Some(true), Some(true)));
+
+        // Switch to unmetered Wi-Fi.
+        assert_eq!(slot.record(true, false), (true, false));
+        assert!(!slot.initial_offline());
+        assert!(!slot.initial_metered());
+        assert_eq!(slot.load(), (Some(true), Some(false)));
+
+        // Offline normalizes metered to false.
+        assert_eq!(slot.record(false, true), (false, false));
+        assert!(slot.initial_offline());
+        assert!(!slot.initial_metered());
+        assert_eq!(slot.load(), (Some(false), Some(false)));
     }
 }

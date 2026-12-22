@@ -84,6 +84,7 @@ impl VisualizerTap {
             } else {
                 frame.iter().sum::<f32>() * inv
             };
+            let mono = if mono.is_finite() { mono } else { 0.0 };
             self.samples[pos as usize & MASK].store(mono.to_bits(), Ordering::Relaxed);
             pos += 1;
         }

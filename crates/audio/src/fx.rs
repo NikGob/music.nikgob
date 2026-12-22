@@ -121,13 +121,21 @@ impl Chain {
         let ch = self.channels;
         if self.gain != 1.0 {
             for s in buf.iter_mut() {
-                *s *= self.gain;
+                let x = if s.is_finite() { *s * self.gain } else { 0.0 };
+                *s = if x.is_finite() { x } else { 0.0 };
+            }
+        } else {
+            for s in buf.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                }
             }
         }
         for (coefs, states) in self.low.iter_mut().chain(self.high.iter_mut()) {
             for frame in buf.chunks_exact_mut(ch) {
                 for (s, state) in frame.iter_mut().zip(states.iter_mut()) {
-                    *s = state.tick(coefs, f64::from(*s)) as f32;
+                    let y = state.tick(coefs, f64::from(*s)) as f32;
+                    *s = if y.is_finite() { y } else { 0.0 };
                 }
             }
             for state in states.iter_mut() {
@@ -138,13 +146,16 @@ impl Chain {
             if ch == 1 {
                 for s in buf.iter_mut() {
                     let (l, r) = tank.tick(*s, *s);
-                    *s += (l + r) * 0.5;
+                    let y = *s + (l + r) * 0.5;
+                    *s = if y.is_finite() { y } else { 0.0 };
                 }
             } else {
                 for frame in buf.chunks_exact_mut(ch) {
                     let (l, r) = tank.tick(frame[0], frame[1]);
-                    frame[0] += l;
-                    frame[1] += r;
+                    let y0 = frame[0] + l;
+                    let y1 = frame[1] + r;
+                    frame[0] = if y0.is_finite() { y0 } else { 0.0 };
+                    frame[1] = if y1.is_finite() { y1 } else { 0.0 };
                 }
             }
         }
@@ -186,7 +197,7 @@ impl Delay {
 
     #[inline]
     fn write(&mut self, v: f32) {
-        self.buf[self.pos] = v;
+        self.buf[self.pos] = if v.is_finite() { v } else { 0.0 };
         self.pos += 1;
         if self.pos == self.buf.len() {
             self.pos = 0;
@@ -196,8 +207,13 @@ impl Delay {
     /// A Schroeder allpass around this line.
     #[inline]
     fn allpass(&mut self, x: f32, g: f32) -> f32 {
-        let y = self.read() - g * x;
-        self.write(x + g * y);
+        let d = self.read();
+        let d = if d.is_finite() { d } else { 0.0 };
+        let x = if x.is_finite() { x } else { 0.0 };
+        let y = d - g * x;
+        let y = if y.is_finite() { y } else { 0.0 };
+        let w = x + g * y;
+        self.write(if w.is_finite() { w } else { 0.0 });
         y
     }
 }
@@ -262,12 +278,19 @@ impl Tank {
     /// One stereo frame in, the reverberation of everything so far out.
     #[inline]
     fn tick(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let mut send = [left, right];
+        let mut send = [
+            if left.is_finite() { left } else { 0.0 },
+            if right.is_finite() { right } else { 0.0 },
+        ];
         for (c, x) in send.iter_mut().enumerate() {
             // Low cut: the input less its own lowpass.
-            self.cut[c] += self.cut_k * (*x - self.cut[c]);
+            let prev = if self.cut[c].is_finite() { self.cut[c] } else { 0.0 };
+            let next = prev + self.cut_k * (*x - prev);
+            self.cut[c] = if next.is_finite() { next } else { 0.0 };
             let cut = *x - self.cut[c];
+            let cut = if cut.is_finite() { cut } else { 0.0 };
             let delayed = self.pre[c].read();
+            let delayed = if delayed.is_finite() { delayed } else { 0.0 };
             self.pre[c].write(cut);
             let mut v = delayed + ANTI_DENORMAL;
             for (line, (_, g)) in self.diffuse[c].iter_mut().zip(DIFFUSE) {
@@ -276,25 +299,37 @@ impl Tank {
             *x = v;
         }
 
-        let out: [f32; 8] = std::array::from_fn(|i| self.lines[i].read());
+        let out: [f32; 8] = std::array::from_fn(|i| {
+            let s = self.lines[i].read();
+            if s.is_finite() { s } else { 0.0 }
+        });
         let mut v = [0.0f32; 8];
         for i in 0..8 {
-            self.damp[i] += self.damp_k * (out[i] - self.damp[i]);
+            let prev = if self.damp[i].is_finite() {
+                self.damp[i]
+            } else {
+                0.0
+            };
+            let next = prev + self.damp_k * (out[i] - prev);
+            self.damp[i] = if next.is_finite() { next } else { 0.0 };
             v[i] = self.damp[i] * self.line_gain[i];
         }
         hadamard8(&mut v);
-        for i in 0..8 {
+        for (i, (line, &val)) in self.lines.iter_mut().zip(&v).enumerate() {
             let input = if i < 4 { send[0] } else { send[1] };
             // Alternating signs: the four lines of a channel do not start
             // in step.
             let sign = if i % 2 == 0 { 0.5 } else { -0.5 };
-            self.lines[i].write(input * sign + v[i]);
+            line.write(input * sign + val);
         }
         // Tap signs that match no row of the matrix: a row's pattern here
         // would bring that line's whole input back as one clear echo.
-        let l = out[0] + out[2] + out[4] - out[6];
-        let r = out[1] + out[3] - out[5] + out[7];
-        (l * 0.5 * self.wet, r * 0.5 * self.wet)
+        let l = (out[0] + out[2] + out[4] - out[6]) * 0.5 * self.wet;
+        let r = (out[1] + out[3] - out[5] + out[7]) * 0.5 * self.wet;
+        (
+            if l.is_finite() { l } else { 0.0 },
+            if r.is_finite() { r } else { 0.0 },
+        )
     }
 }
 
@@ -557,5 +592,33 @@ mod tests {
         let joined: Vec<f32> = a.iter().copied().chain(b.iter().zip(&tail).map(|(x, y)| x + y)).collect();
         let worst = whole.iter().zip(&joined).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
         assert!(worst < 1e-4, "{worst}");
+    }
+
+    #[test]
+    fn non_finite_samples_do_not_poison_shelves_or_reverb() {
+        let mut chain = Chain::new(&slowed_with_echo(), RATE, 2).unwrap();
+        let mut first = noise(4096, 17);
+        first[0] = f32::NAN;
+        first[1] = f32::INFINITY;
+        first[100] = f32::NEG_INFINITY;
+        first[200] = f32::NAN;
+        chain.process(&mut first);
+        assert!(first.iter().all(|s| s.is_finite()), "first block poisoned");
+
+        // Run well past the longest delay line (77 ms + 25 ms pre-delay) so
+        // any recirculating NaN would surface across the tank.
+        let mut tail = noise(RATE as usize * 2, 19);
+        chain.process(&mut tail);
+        assert!(tail.iter().all(|s| s.is_finite()), "reverb tank poisoned");
+        assert!(rms(&tail[RATE as usize..]) > 0.05, "signal collapsed");
+
+        // Also check direct Tank recovery if a non-finite value hits tick().
+        let mut tank = Tank::new(&echo(), RATE);
+        let (l, r) = tank.tick(f32::NAN, f32::INFINITY);
+        assert!(l.is_finite() && r.is_finite());
+        for _ in 0..RATE as usize / 2 {
+            let (l, r) = tank.tick(0.2, -0.2);
+            assert!(l.is_finite() && r.is_finite());
+        }
     }
 }

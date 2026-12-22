@@ -594,3 +594,35 @@
         assert_eq!(st.queue.len(), 1);
         assert_eq!(st.queue[0].hash(), "a".repeat(64));
     }
+
+    #[test]
+    fn phone_forces_opus_only_and_clamps_full_profile_to_library() {
+        assert!(effective_opus_only(MeshKind::Phone, false));
+        assert!(effective_opus_only(MeshKind::Phone, true));
+        assert!(!effective_opus_only(MeshKind::Pc, false));
+        assert!(effective_opus_only(MeshKind::Pc, true));
+
+        assert_eq!(effective_profile_for(MeshKind::Phone, MeshProfile::Full), MeshProfile::Library);
+        assert_eq!(effective_profile_for(MeshKind::Phone, MeshProfile::Library), MeshProfile::Library);
+        assert_eq!(effective_profile_for(MeshKind::Phone, MeshProfile::SoundOnly), MeshProfile::SoundOnly);
+        assert_eq!(effective_profile_for(MeshKind::Pc, MeshProfile::Full), MeshProfile::Full);
+        assert_eq!(effective_profile_for(MeshKind::Pi, MeshProfile::Full), MeshProfile::Full);
+
+        let full = Assigned {
+            node: "phone".into(),
+            profile: MeshProfile::Full,
+            liked: true,
+            playlists: Vec::new(),
+            updated_ms: 42,
+        };
+        let clamped = clamp_assigned(MeshKind::Phone, full.clone());
+        assert_eq!(clamped.profile, MeshProfile::Library);
+        assert_eq!(clamped.updated_ms, 42);
+        assert_eq!(clamp_assigned(MeshKind::Pc, full).profile, MeshProfile::Full);
+
+        assert!(!paused_by_network(false, false, false, false));
+        assert!(paused_by_network(true, false, false, false));
+        assert!(paused_by_network(false, true, false, false));
+        assert!(paused_by_network(false, false, true, false));
+        assert!(paused_by_network(false, false, false, true));
+    }

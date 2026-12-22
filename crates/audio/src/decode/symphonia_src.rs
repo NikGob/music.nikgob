@@ -452,6 +452,11 @@ impl SymphoniaSource {
                 }
                 let frames = buf.frames();
                 buf.copy_to_vec_interleaved::<f32>(&mut self.scratch);
+                for s in &mut self.scratch {
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
                 Ok(frames)
             }
         }
@@ -726,5 +731,45 @@ mod tests {
     fn a_stream_that_fails_says_its_own_reason() {
         let Err(e) = SymphoniaSource::open_stream(Box::new(Refused), None) else { panic!("opened") };
         assert!(e.to_string().contains("age-restricted"), "{e}");
+    }
+
+    #[test]
+    fn non_finite_float_wav_samples_are_sanitized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nan.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        let input = [
+            0.25f32,
+            f32::NAN,
+            f32::INFINITY,
+            -0.5,
+            f32::NEG_INFINITY,
+            0.75,
+        ];
+        for s in input {
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+        let mut src = SymphoniaSource::open(&path).unwrap();
+        let mut out = Vec::new();
+        let mut reached_eof = false;
+        for _ in 0..1024 {
+            match src.read(&mut out).unwrap() {
+                ReadStatus::Data => {}
+                ReadStatus::Pending => panic!("unexpected pending"),
+                ReadStatus::Eof => {
+                    reached_eof = true;
+                    break;
+                }
+            }
+        }
+        assert!(reached_eof, "wav source did not reach EOF");
+        assert_eq!(out, [0.25, 0.0, 0.0, -0.5, 0.0, 0.75]);
     }
 }

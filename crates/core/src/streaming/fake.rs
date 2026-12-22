@@ -939,6 +939,19 @@ impl FakeService {
         self
     }
 
+    /// Adds an artist `{prefix}-art-{key}` to the catalog.
+    #[must_use]
+    pub fn with_artist(mut self, key: &str, name: &str) -> Self {
+        let p = prefix(self.service);
+        self.catalog.artists.push(StreamArtist {
+            id: RemoteId::new(self.service, format!("{p}-art-{key}")),
+            name: name.to_owned(),
+            image_url: None,
+            albums: Vec::new(),
+        });
+        self
+    }
+
     /// Adds one single track `{prefix}-x-{key}` (no album, no ISRC) to the
     /// catalog. Its search matches the text as written (lower case only):
     /// «лед» does not find «Лёд», as on the real services.

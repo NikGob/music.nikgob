@@ -39,6 +39,9 @@ pub(super) struct Undo {
     /// `(original_path, trash_path)` of any superseded master/sidecar/cue files
     /// moved to Trash on `Decision::Upgrade`, restored if the job is cancelled.
     pub(super) superseded_master_files: Vec<(PathBuf, PathBuf)>,
+    /// Lossless Inbox original converted under `skip_masters`, kept intact on
+    /// disk until the whole import job completes without cancellation.
+    pub(super) deferred_inbox_remove: Option<PathBuf>,
     pub(super) replaced: Replaced,
 }
 
@@ -61,6 +64,8 @@ pub(super) fn roll_back(inner: &Inner, journal: Vec<Undo>) -> usize {
     };
     let mut n = 0;
     for u in journal.into_iter().rev() {
+        // Any `u.deferred_inbox_remove` was intentionally kept in Inbox until
+        // job completion, so cancelling leaves the lossless original intact.
         trash(&u.dest);
         trash(&u.dest.with_extension("lrc"));
         {

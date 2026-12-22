@@ -17,6 +17,7 @@
 pub mod app;
 pub mod bridge;
 mod detail;
+mod downloads;
 pub mod fonts;
 mod gesture;
 mod history;
@@ -139,6 +140,82 @@ pub(crate) fn bar_room(inset: f32, shown: f32) -> f32 {
     NAV_H * shown + inset
 }
 
+// The phone host shows one snackbar, 42 dp on one line or 56 dp on two.
+const SNACK_HEIGHT: f32 = 56.0;
+const SNACK_GAP: f32 = 16.0;
+const SNACK_TOP_GAP: f32 = 8.0;
+
+#[derive(Clone, Copy)]
+struct SnackSlot {
+    top: f32,
+    bottom: f32,
+}
+
+impl SnackSlot {
+    fn bottom_inset(self, screen: Rect) -> f32 {
+        screen.bottom() - self.bottom
+    }
+
+    fn correction(self, rect: Rect) -> f32 {
+        let last = (self.bottom - rect.height()).max(self.top);
+        rect.top().clamp(self.top, last) - rect.top()
+    }
+}
+
+/// Keep the entire two-line bar in the safe area. While dragging the player,
+/// use the space above its moving header as soon as the bar fits there.
+fn snack_slot(
+    screen: Rect,
+    ins: SafeInsets,
+    content_bottom: f32,
+    chrome: [Option<Rect>; 3],
+    expanded: bool,
+    header: Option<Rect>,
+    overlay: bool,
+) -> SnackSlot {
+    let safe_top = screen.top() + ins.top + SNACK_TOP_GAP;
+    let safe_bottom = screen.bottom() - ins.bottom.max(ins.ime_bottom);
+    if overlay || expanded {
+        let mut top = safe_top;
+        if !overlay
+            && let Some(h) = header
+            && h.top() < safe_top + SNACK_HEIGHT + SNACK_TOP_GAP
+        {
+            top = h.bottom() + SNACK_TOP_GAP;
+        }
+        let top = top.min(safe_bottom - SNACK_HEIGHT - SNACK_TOP_GAP).max(safe_top);
+        return SnackSlot { top, bottom: top + SNACK_HEIGHT };
+    }
+    let mut floor = content_bottom.min(safe_bottom);
+    if ins.ime_bottom <= 0.0 {
+        for r in chrome.into_iter().flatten() {
+            floor = floor.min(r.top());
+        }
+    }
+    let bottom = (floor - SNACK_GAP).max(safe_top + SNACK_HEIGHT);
+    SnackSlot { top: bottom - SNACK_HEIGHT, bottom }
+}
+
+/// The shared host adds a rise on entry and springs between anchors.
+/// Constrain the transformed area as well, so painting and hits stay together.
+fn keep_snack_in_slot(ctx: &Context, state: &ViewState, slot: SnackSlot, previous: Option<egui::Id>) -> Option<egui::Id> {
+    let host = egui::Id::new("toasts");
+    // The host keeps drawing the outgoing bar after dismissing its toast.
+    let bar = state.toasts.iter().map(|t| host.with(("bar", t.id))).chain(previous).find_map(|id| ctx.read_response(id))?;
+    let mut transform = ctx.layer_transform_to_global(bar.layer_id).unwrap_or_default();
+    let delta = slot.correction(transform * bar.rect);
+    if delta.abs() > 0.01 {
+        transform.translation.y += delta;
+        ctx.set_transform_layer(bar.layer_id, transform);
+    }
+    Some(bar.id)
+}
+
+/// Player drags and edge swipes read raw presses outside egui's hit testing.
+fn over_snackbar(ctx: &Context, pos: Pos2) -> bool {
+    ctx.layer_id_at(pos).is_some_and(|layer| layer.order == egui::Order::Debug)
+}
+
 /// Minimum hold time (seconds) once the full-screen startup splash is shown.
 const SPLASH_MIN_S: f64 = 0.35;
 /// Crossfade-out duration (seconds) revealing Home + NavBar once loaded.
@@ -147,6 +224,7 @@ const SPLASH_FADE_S: f64 = 0.26;
 /// The phone's interface and what it keeps between frames.
 pub struct MobileUi {
     shell: PhonePages,
+    snackbar: Option<egui::Id>,
     nav: Nav,
     prev_tab: Tab,
     opened_route: u64,
@@ -159,6 +237,7 @@ pub struct MobileUi {
     /// True while a vertical drag on Now Playing is pulling the Queue sheet up.
     queue_external_drag: bool,
     library: library::Library,
+    downloads: downloads::Downloads,
     search: search::Search,
     player: player::Player,
     queue: queue::QueueSheet,
@@ -182,6 +261,7 @@ impl MobileUi {
     pub fn new() -> Self {
         Self {
             shell: PhonePages::new(),
+            snackbar: None,
             nav: Nav::default(),
             prev_tab: Tab::Home,
             opened_route: 0,
@@ -192,6 +272,7 @@ impl MobileUi {
             splash_done_at: None,
             queue_external_drag: false,
             library: library::Library::default(),
+            downloads: downloads::Downloads::default(),
             search: search::Search::default(),
             player: player::Player::default(),
             queue: queue::QueueSheet::default(),
@@ -238,9 +319,7 @@ impl MobileUi {
         nikgob_md3e::components::sheet::cancel_sheet_drags(ctx);
     }
 
-    /// True while a back gesture can close a sheet, collapse the player, pop a
-    /// page or return from another tab to Главная.
-    pub fn can_go_back(&self) -> bool {
+    fn has_modal(&self) -> bool {
         self.settings.has_dialog()
             || self.tv_pair.is_open()
             || self.library.has_overlay()
@@ -248,6 +327,22 @@ impl MobileUi {
             || self.sleep.is_open()
             || self.menu.is_open()
             || self.output.is_open()
+    }
+
+    fn overlay_visible(&self, ctx: &Context) -> bool {
+        let now = anim::now(ctx);
+        self.has_modal()
+            || self.queue.is_visible(now)
+            || self.menu.is_visible(now)
+            || self.lyrics_sheet.is_visible(now)
+            || self.shell.has_overlay(ctx)
+            || nikgob_md3e::components::sheet::any_overlay_visible(ctx)
+    }
+
+    /// True while a back gesture can close a sheet, collapse the player, pop a
+    /// page or return from another tab to Главная.
+    pub fn can_go_back(&self) -> bool {
+        self.has_modal()
             || self.queue.is_open()
             || self.player.is_open()
             || self.nav.depth() > 0
@@ -678,16 +773,7 @@ impl MobileUi {
             && k < 0.01
             && !self.player.is_open()
             && !self.player.mini_drag_active()
-            && !self.queue.is_open()
-            && !self.menu.is_open()
-            && !self.output.is_open()
-            && !self.sleep.is_open()
-            && !self.lyrics_sheet.is_open()
-            && !self.tv_pair.is_open()
-            && !self.settings.has_dialog()
-            && !self.library.has_overlay()
-            && !self.shell.has_overlay(&ctx)
-            && !nikgob_md3e::components::sheet::any_overlay_visible(&ctx)
+            && !self.overlay_visible(&ctx)
             && !splash_blocking;
         let handoff = output::Handoff::frame(&ctx, nikgob_md3e::screens::handoff_visible(&ctx, state), handoff_wanted);
         let handoff_room = handoff.room();
@@ -699,6 +785,9 @@ impl MobileUi {
         // visible as it reveals, but block touch drags and accidental clicks
         // from leaking into the page, nav bar, or mini-player behind it.
         let player_blocking = self.player.full_drag_active() || k > 0.25;
+        let snack_visible = !state.toasts.is_empty() || self.snackbar.is_some();
+        let toast_press = ctx.input(|i| i.pointer.press_origin()).is_some_and(|p| over_snackbar(&ctx, p));
+        let mut handoff_rect = None;
         let mut page_open_url = None;
         let mut page_copy_text = None;
         // Under a player open all the way nothing else is laid out — unless a
@@ -715,22 +804,12 @@ impl MobileUi {
                 && k < 0.25
                 && ctx.input(|i| i.pointer.press_origin().or(i.pointer.interact_pos()).is_some_and(|p| mini.contains(p)));
             let mini_blocking_pre = self.player.mini_drag_active() || pointer_in_mini_pre;
-            let overlay_open_pre = (self.queue.is_open() && !self.queue_external_drag)
-                || self.menu.is_open()
-                || self.output.is_open()
-                || self.sleep.is_open()
-                || self.lyrics_sheet.is_open()
-                || self.tv_pair.is_open()
-                || self.settings.has_dialog()
-                || self.library.has_overlay()
-                || self.shell.has_overlay(&ctx)
-                || nikgob_md3e::components::sheet::any_overlay_visible(&ctx)
-                || splash_blocking;
+            let overlay_open_pre = self.overlay_visible(&ctx) || splash_blocking;
             let edge = gesture::edge_back(
                 &ctx,
                 content,
                 egui::Id::new("phone-edge"),
-                can_back && !self.player.is_open() && !player_blocking && !mini_blocking_pre && !overlay_open_pre,
+                can_back && !self.player.is_open() && !player_blocking && !mini_blocking_pre && !overlay_open_pre && !toast_press,
             );
             if edge.back {
                 if !self.page_back(now) && self.nav.tab() == Tab::Search {
@@ -746,7 +825,8 @@ impl MobileUi {
                     nikgob_md3e::add_occluded_rect(&ctx, mini);
                 }
                 nikgob_md3e::add_occluded_rect(&ctx, bar_rect);
-                if let Some(r) = handoff.rect(handoff_left, handoff_right, handoff_floor(bar_top, mini)) {
+                handoff_rect = handoff.rect(handoff_left, handoff_right, handoff_floor(bar_top, mini));
+                if let Some(r) = handoff_rect {
                     nikgob_md3e::add_occluded_rect(&ctx, r);
                 }
             }
@@ -758,11 +838,13 @@ impl MobileUi {
             if mini_blocking {
                 nikgob_md3e::set_control_drag(&ctx);
             }
-            let page_blocking = player_blocking || mini_blocking || splash_blocking;
+            let page_blocking = player_blocking || mini_blocking || splash_blocking || toast_press;
             let reset = std::mem::take(&mut self.reset_scroll);
             let (dx, alpha) = self.transition(&ctx, now, content.width());
             let page_rect = content.translate(vec2(dx + edge.offset, 0.0));
-            let frame = PageFrame { rect: page_rect, top: ins.top, bottom_pad: mini_space + handoff_room, reset };
+            // Let the last row scroll completely above even a persistent two-line notification.
+            let toast_pad = if snack_visible && !overlay_open_pre { SNACK_HEIGHT + SNACK_GAP } else { 0.0 };
+            let frame = PageFrame { rect: page_rect, top: ins.top, bottom_pad: mini_space + handoff_room + toast_pad, reset };
             let salt = ("phone-page", self.nav.tab().index(), self.nav.depth());
             let mut pui = ui.new_child(UiBuilder::new().max_rect(page_rect).id_salt(salt));
             pui.set_clip_rect(content);
@@ -797,13 +879,7 @@ impl MobileUi {
             self.player.open(now, state);
         }
         let overlay_open = (self.queue.is_open() && !self.queue_external_drag)
-            || self.menu.is_open()
-            || self.output.is_open()
-            || self.sleep.is_open()
-            || self.lyrics_sheet.is_open()
-            || self.tv_pair.is_open()
-            || self.settings.has_dialog()
-            || self.library.has_overlay()
+            || self.has_modal()
             || self.shell.has_overlay(&ctx)
             || nikgob_md3e::components::sheet::any_overlay_open(&ctx)
             || splash_blocking;
@@ -869,10 +945,11 @@ impl MobileUi {
         }
 
         // The sheets, the pages' dialogs and the snackbars over everything.
-        if let Some((t, here)) = self.queue.show(&ctx, state, out) {
+        let sheet_top = full.top() + ins.top + if snack_visible { SNACK_HEIGHT + 2.0 * SNACK_TOP_GAP } else { 0.0 };
+        if let Some((t, here)) = self.queue.show(&ctx, state, sheet_top, out) {
             self.menu.open(t, here);
         }
-        if let Some(r) = self.menu.show(&ctx, &mut self.shell, state, out) {
+        if let Some(r) = self.menu.show(&ctx, &mut self.shell, state, sheet_top, out) {
             self.queue.close(&ctx);
             self.player.close(now, state);
             self.go(r, now, out);
@@ -882,20 +959,21 @@ impl MobileUi {
             self.go(Route::Devices, now, out);
         }
         self.sleep.show(&ctx, state, out);
-        self.tv_pair.show(&ctx, state, out);
-        if self.lyrics_sheet.show(&ctx, state, out) {
+        let tv_copy_text = self.tv_pair.show(&ctx, state, out);
+        if self.lyrics_sheet.show(&ctx, state, sheet_top, out) {
             self.player.close(now, state);
             self.select(Tab::Settings, now, out);
             self.settings.open_sub(settings::SubPage::Lyrics);
         }
+        let overlay_visible = self.overlay_visible(&ctx);
         let banner_rect = if !self.player.is_open()
             && k <= 0.001
             && !self.player.mini_drag_active()
-            && !overlay_open
+            && !overlay_visible
             && !keyboard
             && !splash_blocking
         {
-            let floor = handoff_floor(bar_top, mini) - handoff_room;
+            let floor = handoff_rect.map_or_else(|| handoff_floor(bar_top, mini), |r| r.top());
             let rect = update_banner::show(ui, full, ins.top, floor, state, out);
             if let Some(r) = rect {
                 nikgob_md3e::add_occluded_rect(&ctx, r);
@@ -904,18 +982,20 @@ impl MobileUi {
         } else {
             None
         };
-        let mut snack_page = full.bottom() - content_bottom + mini_space + handoff_room + 12.0;
-        if let Some(r) = banner_rect {
-            snack_page = snack_page.max(full.bottom() - r.top() + 10.0);
-        }
-        // Over the open player the toast sits just under its top header (which
-        // ends at ins.top + 50): clear of the seek bar, the transport and the
-        // bottom 5-button row in both player and fullscreen lyrics mode.
-        let snack = if self.player.is_open() { (full.height() - ins.top - 112.0).max(ins.bottom + 64.0) } else { snack_page };
-        if let Some(r) = self.shell.overlays(&ctx, state, full, snack, out) {
+        let slot = snack_slot(
+            full,
+            ins,
+            content_bottom,
+            [has_track.then_some(mini_rest), handoff_rect, banner_rect],
+            self.player.is_open() || self.player.expand(now) > 0.25 || po.header.is_some(),
+            po.header,
+            overlay_visible,
+        );
+        if let Some(r) = self.shell.overlays(&ctx, state, full, slot.bottom_inset(full), out) {
             self.player.close(now, state);
             self.go(r, now, out);
         }
+        self.snackbar = keep_snack_in_slot(&ctx, state, slot, self.snackbar);
         if let Some(r) = self.shell.take_nav() {
             self.player.close(now, state);
             self.go(r, now, out);
@@ -935,7 +1015,7 @@ impl MobileUi {
             light_status_bar: !Theme::get(&ctx).dark,
             keep_screen_on: self.player.is_open() && self.player.lyrics && state.player.status == Status::Playing,
             open_url: page_open_url,
-            copy_text: page_copy_text,
+            copy_text: tv_copy_text.or(page_copy_text),
         }
     }
 
@@ -970,6 +1050,7 @@ impl MobileUi {
             (_, Some(Route::Stream(page))) => detail::stream(ui, frame, &page, state, out),
             (_, Some(Route::Mix { key, world })) => detail::mix(ui, frame, key, world.as_deref(), state, out),
             (_, Some(Route::History)) => history::show(ui, frame, state, out),
+            (_, Some(Route::Downloads(_))) => self.downloads.show(ui, frame, state, out),
             (_, Some(Route::Settings)) => self.settings.show(ui, frame, state, out),
             (_, Some(route)) => PageOut::nav(self.desktop_page(ui, frame, &route, state, !matches!(route, Route::Devices), out)),
         }
@@ -996,7 +1077,7 @@ impl MobileUi {
     /// Opens `route` where it belongs and asks for what it shows.
     fn go(&mut self, route: Route, now: f64, out: &mut Vec<Command>) {
         if let Route::Downloads(tab) = route {
-            self.shell.set_downloads_tab(tab);
+            self.downloads.set_tab(tab);
         }
         if let Some(c) = nav::load_for(&route) {
             out.push(c);
@@ -1088,6 +1169,109 @@ mod tests {
         assert_eq!(bar_room(0.0, 1.0), NAV_H);
         // Half-way there the room is half the bar's height above the inset.
         assert_eq!(bar_room(16.0, 0.5), NAV_H * 0.5 + 16.0);
+    }
+
+    #[test]
+    fn page_snackbar_clears_the_highest_visible_surface() {
+        let screen = Rect::from_min_size(pos2(4.0, 20.0), vec2(360.0, 800.0));
+        let ins = SafeInsets { top: 28.0, bottom: 24.0, ime_bottom: 0.0 };
+        for shown in [0.0, 0.5, 1.0] {
+            let floor = screen.bottom() - bar_room(ins.bottom, shown);
+            let mini = Rect::from_min_size(pos2(16.0, floor - player::MINI_GAP - player::MINI_H), vec2(336.0, player::MINI_H));
+            let handoff = Rect::from_min_size(pos2(16.0, mini.top() - output::HANDOFF_GAP - output::HANDOFF_H), vec2(336.0, output::HANDOFF_H));
+            let banner = Rect::from_min_size(pos2(16.0, handoff.top() - 114.0), vec2(336.0, 104.0));
+            for (chrome, edge) in [
+                ([None; 3], floor),
+                ([Some(mini), None, None], mini.top()),
+                ([Some(mini), Some(handoff), None], handoff.top()),
+                ([None, Some(handoff), None], handoff.top()),
+                ([None, None, Some(banner)], banner.top()),
+                ([Some(mini), Some(handoff), Some(banner)], banner.top()),
+            ] {
+                let slot = snack_slot(screen, ins, floor, chrome, false, None, false);
+                assert_eq!(screen.bottom() - slot.bottom_inset(screen), edge - 16.0);
+                assert!(slot.bottom - SNACK_HEIGHT > screen.top() + ins.top);
+            }
+        }
+    }
+
+    #[test]
+    fn ime_replaces_the_page_chrome_for_snackbars() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 800.0));
+        for height in [120.0, 300.0, 420.0] {
+            let ins = SafeInsets { top: 28.0, bottom: 24.0, ime_bottom: height };
+            let floor = screen.bottom() - height;
+            let stale = Rect::from_min_size(pos2(12.0, 340.0), vec2(336.0, 120.0));
+            let slot = snack_slot(screen, ins, floor, [Some(stale); 3], false, None, false);
+            assert_eq!(slot.bottom_inset(screen), height + 16.0);
+            let modal = snack_slot(screen, ins, floor, [None; 3], false, None, true);
+            assert!(modal.top > ins.top && modal.bottom < floor);
+        }
+    }
+
+    #[test]
+    fn player_snackbar_tracks_the_visible_header_and_lifts_in_lyrics() {
+        let screen = Rect::from_min_size(pos2(0.0, 12.0), vec2(360.0, 800.0));
+        let ins = SafeInsets { top: 28.0, bottom: 24.0, ime_bottom: 0.0 };
+        let floor = screen.bottom() - bar_room(ins.bottom, 1.0);
+        let header = Rect::from_min_size(pos2(24.0, screen.top() + ins.top + 6.0), vec2(312.0, 48.0));
+        for slide in [0.0, 32.0, 65.0, 66.0, 120.0, 475.0] {
+            let h = header.translate(vec2(0.0, slide));
+            let slot = snack_slot(screen, ins, floor, [None; 3], true, Some(h), false);
+            assert!(slot.top >= screen.top() + ins.top + 8.0);
+            assert!(slot.bottom <= h.top() - 8.0 || slot.top >= h.bottom() + 8.0);
+            assert_eq!(slot.bottom - slot.top, 56.0);
+            assert!(slot.bottom < screen.center().y);
+        }
+        let lyrics = snack_slot(screen, ins, floor, [None; 3], true, None, false);
+        assert_eq!(lyrics.top, screen.top() + ins.top + 8.0);
+        assert_eq!(lyrics.bottom, lyrics.top + 56.0);
+    }
+
+    #[test]
+    fn sheets_and_dialogs_use_the_top_slot_even_over_a_page() {
+        let ctx = Context::default();
+        let mut ui = MobileUi::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let ins = SafeInsets { top: 44.0, bottom: 24.0, ime_bottom: 0.0 };
+        let check = |ui: &MobileUi| {
+            let overlay = ui.overlay_visible(&ctx);
+            assert!(overlay);
+            let slot = snack_slot(screen, ins, 760.0, [None; 3], false, None, overlay);
+            assert_eq!((slot.top, slot.bottom), (52.0, 108.0));
+        };
+        ui.menu.open(dummy_track(), Route::Home);
+        check(&ui);
+        ui.menu.close();
+        ui.queue.open(&ctx);
+        check(&ui);
+        ui.queue.close(&ctx);
+        ui.sleep.open();
+        check(&ui);
+        ui.sleep.close();
+        ui.lyrics_sheet.open();
+        check(&ui);
+        ui.lyrics_sheet.close();
+        ui.output.open();
+        check(&ui);
+        ui.output.close();
+        ui.library.open_sort();
+        check(&ui);
+        ui.library.close_overlay();
+        ui.library.open_new_playlist();
+        check(&ui);
+    }
+
+    #[test]
+    fn snackbar_entry_and_anchor_changes_stay_inside_the_slot() {
+        let slot = SnackSlot { top: 90.0, bottom: 146.0 };
+        for height in [42.0, 56.0] {
+            for bottom in [70.0, 146.0, 190.0, 650.0] {
+                let bar = Rect::from_min_size(pos2(16.0, bottom - height), vec2(328.0, height));
+                let placed = bar.translate(vec2(0.0, slot.correction(bar)));
+                assert!(placed.top() >= slot.top && placed.bottom() <= slot.bottom);
+            }
+        }
     }
 
     #[test]
@@ -1351,6 +1535,9 @@ mod tests {
                 .read_response(egui::Id::new("phone-handoff").with("tap"))
                 .expect("handoff capsule rect")
                 .rect;
+            let snack = ctx.read_response(egui::Id::new("toasts").with(("bar", 1_u64))).expect("snackbar");
+            let bounds = ctx.layer_transform_to_global(snack.layer_id).unwrap_or_default() * snack.rect;
+            assert!((handoff_rect.top() - bounds.bottom() - SNACK_GAP).abs() <= 1.0);
             assert!(
                 handoff_rect.left() >= screen.left() && handoff_rect.right() <= screen.right(),
                 "with_track={with_track} detail={on_detail}: handoff outside horizontal bounds: {handoff_rect:?}"
@@ -1413,5 +1600,72 @@ mod tests {
                 "with_track={with_track} detail={on_detail}: tap should emit OutputPull, got {out:?}"
             );
         }
+    }
+
+    #[test]
+    fn mobile_ui_plumbs_add_device_invite_copy_through_frame_out() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut ui = MobileUi::new();
+        let mut state = ViewState::default();
+        state.home.loading = false;
+        state.prefs.name_prompt = false;
+        state.prefs.language = nikgob_view::LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        state.mesh.invite = Some(nikgob_view::MeshInvite {
+            ticket: "nikgob-mesh-ticket-999".into(),
+            expires_ms: 300_000,
+            scope: nikgob_view::MeshScope::Owner,
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let env = MobileEnv::default();
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>| -> (FrameOut, Vec<egui::epaint::ClippedShape>) {
+            t += 0.25;
+            let mut fo = FrameOut::default();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |u| {
+                        fo = ui.frame_out(u, &env, &state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            (fo, done.shapes)
+        };
+
+        nikgob_md3e::screens::tv_pair_dialog::request_open_add_device(&ctx);
+        let mut copy_pos = None;
+        for _ in 0..8 {
+            let (_, shapes) = step(Vec::new());
+            for s in &shapes {
+                if let egui::Shape::Text(txt) = &s.shape
+                    && txt.galley.text() == "Copy"
+                {
+                    copy_pos = Some(txt.galley.rect.translate(txt.pos.to_vec2()).center());
+                }
+            }
+        }
+        let pos = copy_pos.expect("Copy button on Add Device sheet");
+        let click = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![egui::Event::PointerMoved(pos)]);
+        step(vec![click(pos, true)]);
+        let (fo, _) = step(vec![click(pos, false)]);
+        assert_eq!(fo.copy_text.as_deref(), Some("nikgob-mesh-ticket-999"));
     }
 }

@@ -10,6 +10,48 @@ const REMOTE_NEXT_REMAINING: Duration = Duration::from_secs(35);
 /// Elapsed playback position after which a deferred remote next track becomes
 /// eligible for gapless handover even on long tracks.
 const REMOTE_NEXT_AFTER: Duration = Duration::from_secs(15);
+/// Safety-net timeout before an unconfirmed audible-transport `pause()` or
+/// `resume()` reconciles `Worker::status` to the requested state.
+const TRANSPORT_RECONCILE: Duration = Duration::from_millis(1000);
+
+/// An unconfirmed audible-transport play/pause transition waiting on the audio
+/// engine's DAC-timed `Paused`/`Resumed` event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PendingTransport {
+    Pause,
+    Resume,
+}
+
+/// Tracks pending audible-transport transitions separately from `Worker::status`
+/// so rapid `TogglePlay`/`Play`/`Pause` commands always flip from the user's
+/// latest intent while `status` remains locked to audible sound.
+#[derive(Default)]
+pub(crate) struct TransportSync {
+    pending: Option<(PendingTransport, Instant)>,
+}
+
+impl TransportSync {
+    pub(crate) fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    pub(crate) fn request(&mut self, target: PendingTransport) {
+        self.pending = Some((target, Instant::now()));
+    }
+
+    pub(crate) fn pending(&self) -> Option<PendingTransport> {
+        self.pending.map(|(target, _)| target)
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.pending.map(|(_, since)| since + TRANSPORT_RECONCILE)
+    }
+
+    pub(crate) fn expired(&self, now: Instant) -> Option<PendingTransport> {
+        let (target, since) = self.pending?;
+        (now.saturating_duration_since(since) >= TRANSPORT_RECONCILE).then_some(target)
+    }
+}
 
 
 #[path = "playback_events.rs"]
@@ -335,7 +377,7 @@ impl Worker {
                 self.position = self.position_at_instant(now);
                 self.position_at = now;
                 self.speed = f64::from(fx.0.speed());
-                self.rate = self.speed;
+                self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
                 self.publish_player();
                 self.discord_update();
                 self.prefer_ahead_again();
@@ -356,9 +398,28 @@ impl Worker {
         self.request_skipping(e, &[]).map(|(req, ..)| req)
     }
 
-    /// Hands `req` (for the playing entry `e`) to the engine. A stream reads
-    /// Buffering until the engine reports its start.
+    /// Whether this backend emits audible-timed `Paused`/`Resumed`/`Started`/`TrackChanged`
+    /// events so UI transport state should track audible sound rather than
+    /// flipping optimistically when commands are sent.
+    pub(crate) fn audible_transport(&self) -> bool {
+        self.playback.available() && self.playback.audible_transport()
+    }
+
+    /// Whether the user's latest play/pause intent is paused, accounting for
+    /// any audible-transport transition still awaiting confirmation.
+    pub(crate) fn desired_paused(&self) -> bool {
+        match self.transport.pending() {
+            Some(PendingTransport::Pause) => true,
+            Some(PendingTransport::Resume) => false,
+            None => self.status == Status::Paused,
+        }
+    }
+
+    /// Hands `req` (for the playing entry `e`) to the engine. A stream (or any
+    /// track on an audible-transport backend) reads Buffering until the engine
+    /// reports its audible start.
     pub(super) fn play_request(&mut self, e: Entry, req: PlayRequest, source: SourceId, kind: SourceKind) {
+        self.transport.clear();
         self.playing_fx = (req.speed, req.keep_timbre);
         self.speed = f64::from(req.speed.speed());
         self.sleep_before_play();
@@ -370,7 +431,7 @@ impl Worker {
         if kind == SourceKind::Youtube {
             self.youtube_plays();
         }
-        self.status = if kind.is_local() {
+        self.status = if kind.is_local() && !self.audible_transport() {
             Status::Playing
         } else {
             Status::Buffering
@@ -395,7 +456,7 @@ impl Worker {
         self.play_request(e, req, source, kind);
         self.position = Duration::ZERO;
         self.position_at = Instant::now();
-        self.rate = self.speed;
+        self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();
         self.seek_to_failover(e);
         self.preload_next();
@@ -411,7 +472,7 @@ impl Worker {
         self.playback.seek(at);
         self.position = at;
         self.position_at = Instant::now();
-        self.rate = self.speed;
+        self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();
         self.publish_player();
     }
@@ -672,7 +733,7 @@ impl Worker {
         self.turn.lap("play");
         self.position = Duration::ZERO;
         self.position_at = Instant::now();
-        self.rate = self.speed;
+        self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();
         // A stream a service's pause cut midway goes on from there, and a
         // track moved along while it waited from where it was moved to.
@@ -761,10 +822,20 @@ impl Worker {
             self.playback.set_next(None);
             return;
         };
+        // While an audible-transport track is still opening (Buffering), defer
+        // preloading the next track until `Started`/`TrackChanged` confirms
+        // playback so rapid Next/Previous skips don't churn decoder opens on
+        // superseded entries.
+        if self.audible_transport() && self.status == Status::Buffering {
+            self.deferred_next = true;
+            self.reading_ahead = None;
+            self.playback.set_next(None);
+            return;
+        }
         // Remote streams are deferred while Track #1 is buffering or still early
         // in playback so Track #2 does not compete for bandwidth or waste a
         // remote open on quick skips. Local files stay immediate for gapless.
-        if src.kind.service().is_some() && self.state.read().prefs.low_bandwidth {
+        if src.kind.service().is_some() && self.effective_low_bandwidth() {
             self.reading_ahead = None;
             self.playback.set_next(None);
             return;
@@ -805,45 +876,163 @@ impl Worker {
         true
     }
 
-    pub(crate) fn pause(&mut self) {
-        // Waiting out a service's pause: it stays paused now.
-        self.cancel_pause_wake();
-        if matches!(self.status, Status::Playing | Status::Buffering) {
-            self.heard_tick();
-            self.position = self.position_now();
-            self.status = Status::Paused;
-            self.playback.pause();
-            self.publish_transport();
-            self.scrobble_poll();
-            self.discord_update();
+    pub(crate) fn toggle_play(&mut self) {
+        if self.status == Status::Stopped && self.transport.pending().is_none() {
+            if let Some(e) = self.queue.current() {
+                self.start(e);
+            }
+            return;
+        }
+        if self.desired_paused() {
+            self.resume();
+        } else {
+            self.pause();
         }
     }
 
-    pub(crate) fn resume(&mut self) {
-        match self.status {
-            Status::Paused if self.playing.is_none() => self.start_restored(),
-            Status::Paused => {
-                self.heard_tick();
-                self.position_at = Instant::now();
-                self.rate = self.speed;
-                self.status = Status::Playing;
-                self.sleep_before_play();
-                self.playback.resume();
-                self.publish_transport();
-                self.scrobble_poll();
-                self.discord_update();
-                self.maybe_prepare_deferred_next();
+    pub(crate) fn commit_paused(&mut self, position: Duration) {
+        self.heard_tick();
+        self.position = position;
+        self.position_at = Instant::now();
+        self.rate = 0.0;
+        self.status = Status::Paused;
+        self.publish_transport();
+        self.scrobble_poll();
+        self.discord_update();
+    }
+
+    pub(crate) fn commit_resumed(&mut self, position: Duration) {
+        self.heard_tick();
+        self.position = position;
+        self.position_at = Instant::now();
+        self.rate = self.speed;
+        self.status = Status::Playing;
+        self.publish_transport();
+        self.scrobble_poll();
+        self.discord_update();
+        self.maybe_prepare_deferred_next();
+    }
+
+    /// Reconciles an unconfirmed audible-transport `pause()`/`resume()` after
+    /// [`TRANSPORT_RECONCILE`] so device errors or dropped events cannot wedge UI state.
+    pub(crate) fn reconcile_transport(&mut self) {
+        let Some(target) = self.transport.expired(Instant::now()) else { return };
+        self.transport.clear();
+        if self.playing.is_none() || self.status == Status::Stopped {
+            return;
+        }
+        match target {
+            PendingTransport::Pause if self.status != Status::Paused => {
+                log::warn!(
+                    "audible pause unconfirmed after {} ms; reconciling to Paused",
+                    TRANSPORT_RECONCILE.as_millis()
+                );
+                self.playback.pause();
+                let pos = self.position_now();
+                self.commit_paused(pos);
             }
-            Status::Stopped => {
-                if let Some(e) = self.queue.current() {
-                    self.start(e);
-                }
+            PendingTransport::Resume if self.status == Status::Paused => {
+                log::warn!(
+                    "audible resume unconfirmed after {} ms; reconciling to Playing",
+                    TRANSPORT_RECONCILE.as_millis()
+                );
+                self.playback.resume();
+                let pos = self.position;
+                self.commit_resumed(pos);
             }
             _ => {}
         }
     }
 
+    pub(crate) fn pause(&mut self) {
+        // Waiting out a service's pause: it stays paused now.
+        self.cancel_pause_wake();
+        if self.status == Status::Paused {
+            // Cancel an in-flight audible resume before the engine renders again.
+            if self.transport.pending() == Some(PendingTransport::Resume) {
+                self.transport.clear();
+                self.playback.pause();
+            }
+            return;
+        }
+        if !matches!(self.status, Status::Playing | Status::Buffering) {
+            self.transport.clear();
+            return;
+        }
+        if self.status == Status::Playing
+            && self.audible_transport()
+            && self.playing.is_some()
+            && self.playing_source.is_some()
+        {
+            if self.transport.pending() != Some(PendingTransport::Pause) {
+                self.transport.request(PendingTransport::Pause);
+                self.playback.pause();
+            }
+            return;
+        }
+        self.transport.clear();
+        self.playback.pause();
+        let pos = self.position_now();
+        self.commit_paused(pos);
+    }
+
+    pub(crate) fn resume(&mut self) {
+        match self.status {
+            Status::Paused if self.playing.is_none() => {
+                self.transport.clear();
+                self.start_restored();
+            }
+            Status::Paused => {
+                if self.playing_source.is_none() {
+                    // Resuming a lookup/pull wait that was paused before audio opened.
+                    self.transport.clear();
+                    self.status = Status::Buffering;
+                    self.rate = 0.0;
+                    self.publish_transport();
+                    return;
+                }
+                if self.audible_transport() {
+                    self.sleep_before_play();
+                    if self.restarted.is_some() {
+                        // Paused while still opening (before `Started`/`TrackChanged`):
+                        // return to `Buffering` until the first audible frame arrives.
+                        self.transport.clear();
+                        self.status = Status::Buffering;
+                        self.rate = 0.0;
+                        self.playback.resume();
+                        self.publish_transport();
+                    } else if self.transport.pending() != Some(PendingTransport::Resume) {
+                        self.transport.request(PendingTransport::Resume);
+                        self.playback.resume();
+                    }
+                    return;
+                }
+                self.transport.clear();
+                self.sleep_before_play();
+                self.playback.resume();
+                let pos = self.position;
+                self.commit_resumed(pos);
+            }
+            Status::Playing => {
+                // Cancel an in-flight audible pause before it finishes draining.
+                if self.transport.pending() == Some(PendingTransport::Pause) {
+                    self.transport.clear();
+                    self.sleep_before_play();
+                    self.playback.resume();
+                }
+            }
+            Status::Stopped => {
+                self.transport.clear();
+                if let Some(e) = self.queue.current() {
+                    self.start(e);
+                }
+            }
+            Status::Buffering => {}
+        }
+    }
+
     pub(crate) fn stop(&mut self) {
+        self.transport.clear();
         self.playback.stop();
         self.deferred_next = false;
         self.playing = None;
@@ -851,6 +1040,7 @@ impl Worker {
         self.failover = None;
         self.status = Status::Stopped;
         self.position = Duration::ZERO;
+        self.rate = 0.0;
         self.scrobble_stopped();
         self.discord_update();
         self.publish_now_playing();
@@ -892,7 +1082,7 @@ impl Worker {
         }
         self.position = p;
         self.position_at = Instant::now();
-        self.rate = self.speed;
+        self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
         self.jumped_at = Instant::now();
         if let Some(e) = self.playing {
             let actor = self.hand_actor();

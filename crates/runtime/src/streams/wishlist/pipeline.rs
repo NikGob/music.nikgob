@@ -183,6 +183,12 @@ impl Worker {
     /// Starts searches while there are free slots.
     pub(crate) fn wish_tick(&mut self) {
         let mut dirty = self.reconcile_orphaned_downloading();
+        if self.stream_only_downloads {
+            if dirty {
+                self.publish_wishlist();
+            }
+            return;
+        }
         let automatic = self.background_upgrades();
         if self.import.is_none() || !self.can_download() || (!automatic && self.streaming.wish.requested.is_empty()) {
             if dirty {
@@ -190,7 +196,7 @@ impl Worker {
             }
             return;
         }
-        let limit = if self.state.read().prefs.low_bandwidth {
+        let limit = if self.effective_low_bandwidth() {
             1
         } else {
             self.state.read().prefs.auto_download_limit.max(1) as usize
@@ -399,7 +405,7 @@ impl Worker {
             want.artist(),
             want.title.as_deref().or(want.album.as_deref()).unwrap_or("?")
         );
-        let parallel = if self.state.read().prefs.low_bandwidth { 1 } else { 3 };
+        let parallel = if self.effective_low_bandwidth() { 1 } else { 3 };
         let state = self.state.clone();
         self.streaming.spawn(async move {
             use futures_util::StreamExt;
@@ -416,7 +422,10 @@ impl Worker {
                 // only defers automatic background searches.
                 {
                     let s = state.read();
-                    if s.network_offline || s.prefs.offline_mode || (!manual && !s.prefs.allow_bg_upgrades()) {
+                    if s.network_offline
+                        || s.prefs.offline_mode
+                        || (!manual && (s.network_metered || !s.prefs.allow_bg_upgrades()))
+                    {
                         return Msg::Wish(WishMsg::Deferred { item: id, retry_only });
                     }
                 }
@@ -620,6 +629,13 @@ impl Worker {
             let _ = self.wish_next_candidate(id);
         } else if item.origin == WishlistOrigin::Upgrade {
             self.upgrade_none(id, false);
+        } else if self.stream_only_downloads {
+            self.set_item(id, |i| {
+                i.status = WishlistStatus::Failed;
+                i.next_try_at = None;
+                i.candidates_json = None;
+                i.note = Some(note_code(WishNote::SaveFailed));
+            });
         } else {
             self.set_item(id, |i| {
                 i.status = WishlistStatus::New;
@@ -671,6 +687,19 @@ impl Worker {
         }
         if is_youtube {
             self.streaming.wish.from.remove(&id);
+            if self.stream_only_downloads {
+                self.set_item(id, |i| {
+                    i.status = WishlistStatus::Failed;
+                    i.next_try_at = None;
+                    i.note = Some(note_code(WishNote::SaveFailed));
+                });
+                let what = self.item_title(id);
+                let loc = self.locale();
+                let err = nikgob_core::i18n::ErrorStrings::youtube_save_failed_in(loc, status_in(loc).no_answer);
+                self.wish_line(id, what, StoredLine::SavingFromYoutube.encode(), Some(err));
+                self.publish_wishlist();
+                return;
+            }
             self.set_item(id, |i| {
                 i.status = WishlistStatus::NoTorrent;
                 i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
@@ -1030,7 +1059,7 @@ impl Worker {
                     .map(|(_, r)| r.offer.clone())
                     .collect();
                 let best = sure[0].clone();
-                if self.effective_offline() || (!was_manual && !self.state.read().prefs.allow_bg_upgrades()) {
+                if self.effective_offline() || (!was_manual && !self.allow_bg_upgrades()) {
                     self.set_item(id, |i| {
                         i.status = WishlistStatus::New;
                         i.note = None;

@@ -54,7 +54,14 @@
     pairNewCode: ['Новый код', 'New code'],
     pairManual: ['Ввести вручную', 'Enter manually'],
     pairByCode: ['Подключить по коду / QR', 'Connect with code / QR'],
-    pairPress: ['Нажать', 'Confirm']
+    pairPress: ['Нажать', 'Confirm'],
+    netHosts: ['Устройства домашней сети', 'Home network devices'],
+    netAuto: ['ТВ автоматически переключается между доступными устройствами вашей сети.',
+      'TV automatically switches between available devices on your network.'],
+    activeHost: ['Активно', 'Active'],
+    switchedTo: ['Переключено на', 'Switched to'],
+    disconnectTv: ['Отключить ТВ', 'Disconnect TV'],
+    manualEntry: ['Ввести адрес вручную', 'Manual address']
   };
   root.translate = (key, lang) => Object.prototype.hasOwnProperty.call(strings, key) ?
     strings[key][lang === 'en' ? 1 : 0] : '';

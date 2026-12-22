@@ -369,3 +369,50 @@ fn live_discovery() {
     assert!(yt.cached_audio(&seed.id.id).is_none(), "nothing played, nothing cached");
     drop(yt);
 }
+
+#[test]
+#[ignore = "network"]
+fn live_search_top_cyrillic() {
+    let tmp = tempfile::tempdir().unwrap();
+    let yt = Youtube::new(YoutubeConfig::new(tmp.path().join("data"))).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let res = rt.block_on(yt.search_top("моргенштерн", Arc::new(|_| {}))).unwrap();
+    println!(
+        "search_top «моргенштерн»: {} tracks, {} albums, {} artists, {} playlists",
+        res.tracks.len(),
+        res.albums.len(),
+        res.artists.len(),
+        res.playlists.len()
+    );
+    for a in &res.artists {
+        println!("  artist: {} ({})", a.name, a.id.id);
+    }
+    for t in &res.tracks {
+        println!("  track: {:?} «{}» — {} ({:?} ms)", t.kind, t.title, t.artist_line(), t.duration_ms);
+    }
+    for al in &res.albums {
+        println!(
+            "  album: «{}» — {} ({:?})",
+            al.title,
+            nikgob_core::streaming::join_names(&al.artists),
+            al.year
+        );
+    }
+    assert!(
+        res.artists.iter().any(|a| a.name.eq_ignore_ascii_case("MORGENSHTERN")),
+        "expected MORGENSHTERN artist: {:?}",
+        res.artists
+    );
+    assert!(res.tracks.len() > 3, "expected itemSectionRenderer tracks beyond card sub-items: {}", res.tracks.len());
+    assert!(!res.albums.is_empty(), "expected albums from itemSectionRenderer");
+    assert!(
+        res.tracks.iter().all(|t| t.kind != TrackKind::Upload && !t.artist_line().is_empty()),
+        "no podcast episodes or empty artists: {:?}",
+        res.tracks
+    );
+    assert!(
+        res.tracks.iter().all(|t| t.artist_line() != "Композиция" && t.artist_line() != "Видео"),
+        "type label must not leak into artist field: {:?}",
+        res.tracks
+    );
+}

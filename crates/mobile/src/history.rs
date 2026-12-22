@@ -3,9 +3,8 @@
 //! rendered with virtualized single-tap track rows and scroll-ahead cover
 //! prefetching.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use egui::{Id, Rect, Sense, Ui, UiBuilder, pos2, vec2};
+use jiff::{Timestamp, tz::TimeZone};
 use nikgob_core::i18n::mobile;
 use nikgob_md3e::components::IconButton;
 use nikgob_md3e::{Icon, Theme, TypeRole};
@@ -24,10 +23,17 @@ enum DayBucket {
 }
 
 impl DayBucket {
-    fn from_unix(played_at: i64, now_secs: i64) -> Self {
+    fn from_unix_in_tz(played_at: i64, now_secs: i64, tz: &TimeZone) -> Self {
         const DAY: i64 = 86_400;
         let secs = if played_at > 10_000_000_000 { played_at / 1000 } else { played_at };
-        let diff = now_secs.div_euclid(DAY) - secs.div_euclid(DAY);
+        let diff = match (Timestamp::from_second(secs), Timestamp::from_second(now_secs)) {
+            (Ok(played_ts), Ok(now_ts)) => {
+                let played_day = played_ts.to_zoned(tz.clone()).date();
+                let now_day = now_ts.to_zoned(tz.clone()).date();
+                now_day.duration_since(played_day).as_secs() / DAY
+            }
+            _ => now_secs.div_euclid(DAY) - secs.div_euclid(DAY),
+        };
         if diff <= 0 {
             Self::Today
         } else if diff == 1 {
@@ -88,10 +94,11 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut V
             return;
         }
 
-        let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let tz = TimeZone::system();
+        let now_secs = Timestamp::now().as_second();
         let mut groups: Vec<(DayBucket, usize, usize)> = Vec::new();
         for (i, entry) in entries.iter().enumerate() {
-            let bucket = DayBucket::from_unix(entry.played_at, now_secs);
+            let bucket = DayBucket::from_unix_in_tz(entry.played_at, now_secs, &tz);
             if let Some(last) = groups.last_mut()
                 && last.0 == bucket
             {
@@ -102,6 +109,7 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut V
         }
 
         let has_mesh_peer = rows::has_mesh_peer(state);
+        let allow_web_prefetch = state.prefs.allow_bg_enrichment();
         for (bucket, start, end) in groups {
             parts::section_head(ui, bucket.label());
             let slice = &entries[start..end];
@@ -125,7 +133,12 @@ pub(crate) fn show(ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut V
                 }
             });
             rows::prefetch_covers(ui, area, rows::ROW_H, slice.len(), |i| {
-                slice[i].track.cover.as_ref().map(|c| c.uri())
+                slice[i]
+                    .track
+                    .cover
+                    .as_ref()
+                    .filter(|c| allow_web_prefetch || c.web_url().is_none())
+                    .map(|c| c.uri())
             });
         }
         ui.add_space(24.0 + frame.bottom_pad);
@@ -146,18 +159,55 @@ fn empty_state(ui: &mut Ui, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::tz::Offset;
 
     #[test]
     fn day_buckets_classify_relative_calendar_days() {
         const DAY: i64 = 86_400;
+        let utc = TimeZone::UTC;
         let now = 20_000 * DAY + 14 * 3600;
-        assert_eq!(DayBucket::from_unix(now - 60, now), DayBucket::Today);
-        assert_eq!(DayBucket::from_unix(20_000 * DAY, now), DayBucket::Today);
-        assert_eq!(DayBucket::from_unix(19_999 * DAY + 23 * 3600, now), DayBucket::Yesterday);
-        assert_eq!(DayBucket::from_unix(19_998 * DAY, now), DayBucket::ThisWeek);
-        assert_eq!(DayBucket::from_unix(19_994 * DAY, now), DayBucket::ThisWeek);
-        assert_eq!(DayBucket::from_unix(19_993 * DAY, now), DayBucket::Earlier);
+        assert_eq!(DayBucket::from_unix_in_tz(now - 60, now, &utc), DayBucket::Today);
+        assert_eq!(DayBucket::from_unix_in_tz(20_000 * DAY, now, &utc), DayBucket::Today);
+        assert_eq!(DayBucket::from_unix_in_tz(19_999 * DAY + 23 * 3600, now, &utc), DayBucket::Yesterday);
+        assert_eq!(DayBucket::from_unix_in_tz(19_998 * DAY, now, &utc), DayBucket::ThisWeek);
+        assert_eq!(DayBucket::from_unix_in_tz(19_994 * DAY, now, &utc), DayBucket::ThisWeek);
+        assert_eq!(DayBucket::from_unix_in_tz(19_993 * DAY, now, &utc), DayBucket::Earlier);
         // Millisecond timestamps are gracefully normalized to seconds.
-        assert_eq!(DayBucket::from_unix((now - 120) * 1000, now), DayBucket::Today);
+        assert_eq!(DayBucket::from_unix_in_tz((now - 120) * 1000, now, &utc), DayBucket::Today);
+    }
+
+    #[test]
+    fn day_buckets_follow_local_midnight_instead_of_utc() {
+        // 2026-06-15 22:30:00 UTC:
+        // - In UTC+3 (e.g. Moscow), local time is already 2026-06-16 01:30.
+        // - A play 2 hours earlier (20:30 UTC = 23:30 local on 2026-06-15) was
+        //   Yesterday locally even though both timestamps share the same UTC day.
+        let tz_plus3 = TimeZone::fixed(Offset::constant(3));
+        let now = "2026-06-15T22:30:00Z".parse::<Timestamp>().unwrap().as_second();
+        let before_local_midnight = "2026-06-15T20:30:00Z".parse::<Timestamp>().unwrap().as_second();
+        let after_local_midnight = "2026-06-15T21:05:00Z".parse::<Timestamp>().unwrap().as_second();
+        assert_eq!(DayBucket::from_unix_in_tz(before_local_midnight, now, &tz_plus3), DayBucket::Yesterday);
+        assert_eq!(DayBucket::from_unix_in_tz(after_local_midnight, now, &tz_plus3), DayBucket::Today);
+
+        // In UTC-5, 2026-06-16 02:30 UTC is still 2026-06-15 21:30 locally, so
+        // 2026-06-15 23:00 UTC (18:00 local) is still Today locally despite
+        // crossing UTC midnight.
+        let tz_minus5 = TimeZone::fixed(Offset::constant(-5));
+        let now_west = "2026-06-16T02:30:00Z".parse::<Timestamp>().unwrap().as_second();
+        let earlier_same_local_day = "2026-06-15T23:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        assert_eq!(DayBucket::from_unix_in_tz(earlier_same_local_day, now_west, &tz_minus5), DayBucket::Today);
+    }
+
+    #[test]
+    fn day_buckets_follow_dst_calendar_boundaries() {
+        // US Eastern DST spring-forward on 2026-03-08 (23-hour local day).
+        let eastern = TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+        // 2026-03-09 00:30 EDT == 04:30 UTC; 2026-03-08 00:15 EST == 05:15 UTC
+        // (only 23h15m apart, yet still Yesterday by local calendar date).
+        let now = "2026-03-09T04:30:00Z".parse::<Timestamp>().unwrap().as_second();
+        let prev_day = "2026-03-08T05:15:00Z".parse::<Timestamp>().unwrap().as_second();
+        let same_day = "2026-03-09T04:05:00Z".parse::<Timestamp>().unwrap().as_second();
+        assert_eq!(DayBucket::from_unix_in_tz(prev_day, now, &eastern), DayBucket::Yesterday);
+        assert_eq!(DayBucket::from_unix_in_tz(same_day, now, &eastern), DayBucket::Today);
     }
 }

@@ -12,7 +12,6 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.Uri
-import java.io.File
 import java.net.Inet4Address
 import java.net.Inet6Address
 import android.os.Build
@@ -80,8 +79,11 @@ class MainActivity : GameActivity() {
     private var activeWifi: Network? = null
     @Volatile
     private var tailscaleActive: Boolean = false
+    private val connectivityLock = Any()
     @Volatile
     private var lastOnlineState: Boolean? = null
+    @Volatile
+    private var lastMeteredState: Boolean? = null
 
     protected override fun createSurfaceView(): InputEnabledSurfaceView {
         return ImeSurfaceView().also { view ->
@@ -140,10 +142,17 @@ class MainActivity : GameActivity() {
             false,
         ),
     ) {
+        private val hostTargetView: View = targetView
         private var composingText: String = ""
 
         fun resetComposing() {
             composingText = ""
+        }
+
+        private fun dispatchKeyToHost(ev: KeyEvent): Boolean {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.dispatchKeyEventFromInputMethod(hostTargetView, ev)
+            return false
         }
 
         override fun onKey(v: View?, keyCode: Int, event: KeyEvent?): Boolean = false
@@ -204,20 +213,31 @@ class MainActivity : GameActivity() {
 
         override fun sendKeyEvent(event: KeyEvent?): Boolean {
             val ev = event ?: return false
+            // Never swallow hardware keyboard Ctrl/Meta shortcuts (Ctrl+A/C/V/X/Z,
+            // Ctrl+Backspace, Ctrl+Arrows, etc.): forward them to GameActivity/winit.
+            if (ev.isCtrlPressed || ev.isMetaPressed) {
+                return dispatchKeyToHost(ev)
+            }
             val action = ev.action
             if (action != KeyEvent.ACTION_DOWN && action != KeyEvent.ACTION_UP) {
-                return true
+                return dispatchKeyToHost(ev)
             }
             val pressed = action == KeyEvent.ACTION_DOWN
             when (val keyCode = ev.keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (ev.isShiftPressed) {
+                        return dispatchKeyToHost(ev)
+                    }
+                    NativeBridge.onImeKey(keyCode, pressed)
+                    return true
+                }
                 KeyEvent.KEYCODE_DEL,
                 KeyEvent.KEYCODE_FORWARD_DEL,
                 KeyEvent.KEYCODE_ENTER,
                 KeyEvent.KEYCODE_NUMPAD_ENTER,
-                KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_DPAD_UP,
-                KeyEvent.KEYCODE_DPAD_DOWN,
                 KeyEvent.KEYCODE_ESCAPE -> {
                     if (pressed &&
                         (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
@@ -231,15 +251,15 @@ class MainActivity : GameActivity() {
                     return true
                 }
             }
-            if (pressed && !ev.isCtrlPressed) {
-                val ch = ev.unicodeChar
-                if (ch != 0 && (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 && ch >= 0x20) {
+            val ch = ev.unicodeChar
+            if (ch != 0 && (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 && ch >= 0x20) {
+                if (pressed) {
                     composingText = ""
                     NativeBridge.onImeCommit(String(Character.toChars(ch)))
-                    return true
                 }
+                return true
             }
-            return true
+            return dispatchKeyToHost(ev)
         }
 
         override fun performEditorAction(editorAction: Int): Boolean {
@@ -256,18 +276,14 @@ class MainActivity : GameActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        // librespot uses rustls-native-certs. Its Unix discovery misses Android's CA store.
-        runCatching {
-            val roots = listOf("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
-                .firstOrNull { File(it).canRead() }
-            if (roots != null) android.system.Os.setenv("SSL_CERT_DIR", roots, false)
-        }
+        NativeBridge.ensureSslCertDir()
         // Push initial connectivity before super.onCreate() spawns android_main
         // so PhoneConfig.network_offline sees the OS state on cold offline launch.
         syncConnectivityState(force = true)
         super.onCreate(savedInstanceState)
         installLaunchOverlay()
 
+        NativeBridge.initContext(this)
         NativeBridge.attachActivity(this)
         registerPhysicalWifiTracker()
         registerConnectivityTracker()
@@ -304,7 +320,7 @@ class MainActivity : GameActivity() {
     override fun onStart() {
         super.onStart()
         NativeBridge.attachActivity(this)
-        ensurePlaybackServiceStarted()
+        NativeBridge.onActivityForeground(this)
         syncReducedMotion()
         NativeBridge.onAppForeground(true)
     }
@@ -312,7 +328,7 @@ class MainActivity : GameActivity() {
     override fun onResume() {
         super.onResume()
         NativeBridge.attachActivity(this)
-        ensurePlaybackServiceStarted()
+        NativeBridge.onActivityForeground(this)
         syncReducedMotion()
         syncConnectivityState(force = false)
         applyHighRefreshRateHint()
@@ -320,13 +336,7 @@ class MainActivity : GameActivity() {
     }
 
     internal fun ensurePlaybackServiceStarted() {
-        if (NativeBridge.hasService()) return
-        try {
-            startService(Intent(this, MediaPlaybackService::class.java))
-        } catch (_: Throwable) {
-            // Android 12+ may disallow startService() if MainActivity is
-            // created while the device is locked; onResume() will retry.
-        }
+        NativeBridge.onActivityForeground(this)
     }
 
     override fun onStop() {
@@ -401,16 +411,19 @@ class MainActivity : GameActivity() {
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-                pushConnectivityState(isCapsOnline(cm, networkCapabilities), force = false)
+                val online = isCapsOnline(cm, networkCapabilities)
+                val metered = online && isCapsMetered(cm, networkCapabilities)
+                pushConnectivityState(online, metered, force = false)
             }
 
             override fun onLost(network: Network) {
                 val online = if (cm.activeNetwork == network) false else isNetworkOnline(cm)
-                pushConnectivityState(online, force = false)
+                val metered = if (online) isNetworkMetered(cm) else false
+                pushConnectivityState(online, metered, force = false)
             }
 
             override fun onUnavailable() {
-                pushConnectivityState(false, force = false)
+                pushConnectivityState(online = false, metered = false, force = false)
             }
         }
         try {
@@ -433,48 +446,32 @@ class MainActivity : GameActivity() {
 
     private fun syncConnectivityState(force: Boolean) {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
-        pushConnectivityState(isNetworkOnline(cm), force = force)
+        val online = isNetworkOnline(cm)
+        val metered = online && isNetworkMetered(cm)
+        pushConnectivityState(online, metered, force = force)
     }
 
-    private fun isNetworkOnline(cm: ConnectivityManager): Boolean {
-        val active = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(active) ?: return false
-        return isCapsOnline(cm, caps)
-    }
+    private fun isNetworkOnline(cm: ConnectivityManager): Boolean =
+        NativeBridge.isNetworkOnline(cm)
 
-    private fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
-        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true
-        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
-        // Some VPN profiles do not mirror NET_CAPABILITY_VALIDATED onto the
-        // tunnel interface itself; consider the VPN online only when at least
-        // one underlying non-VPN network is validated.
-        return hasValidatedUnderlyingNetwork(cm)
-    }
+    private fun isNetworkMetered(cm: ConnectivityManager): Boolean =
+        NativeBridge.isNetworkMetered(cm)
 
-    private fun hasValidatedUnderlyingNetwork(cm: ConnectivityManager): Boolean {
-        @Suppress("DEPRECATION")
-        val networks = try {
-            cm.allNetworks
-        } catch (_: Throwable) {
-            return false
+    private fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean =
+        NativeBridge.isCapsOnline(cm, caps)
+
+    private fun isCapsMetered(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean =
+        NativeBridge.isCapsMetered(cm, caps)
+
+    private fun pushConnectivityState(online: Boolean, metered: Boolean, force: Boolean) {
+        val effectiveMetered = online && metered
+        synchronized(connectivityLock) {
+            if (!force && lastOnlineState == online && lastMeteredState == effectiveMetered) return
+            lastOnlineState = online
+            lastMeteredState = effectiveMetered
+            NativeBridge.markConnectivityReported()
+            NativeBridge.onConnectivityChanged(online, effectiveMetered)
         }
-        for (net in networks) {
-            val c = cm.getNetworkCapabilities(net) ?: continue
-            if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
-                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-            ) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun pushConnectivityState(online: Boolean, force: Boolean) {
-        if (!force && lastOnlineState == online) return
-        lastOnlineState = online
-        NativeBridge.onConnectivityChanged(online)
     }
 
     override fun onTrimMemory(level: Int) {
@@ -547,6 +544,7 @@ class MainActivity : GameActivity() {
     private fun pushNetworkState() {
         val handle = activeWifi?.networkHandle ?: 0L
         NativeBridge.onWifiNetwork(handle, tailscaleActive)
+        syncConnectivityState(force = false)
     }
 
     private fun isTailscaleLink(lp: LinkProperties?): Boolean {

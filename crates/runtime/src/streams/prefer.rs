@@ -113,7 +113,7 @@ impl Worker {
     /// the track has no copy there yet and did not miss there lately, and
     /// no Spotify lookup failed just now.
     fn preferred_for(&mut self, e: Entry) -> Option<Service> {
-        if self.effective_offline() || !self.state.read().prefs.allow_bg_enrichment() {
+        if self.effective_offline() || !self.allow_bg_enrichment() {
             return None;
         }
         let via = Service::Spotify;

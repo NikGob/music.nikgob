@@ -184,6 +184,24 @@ impl Worker {
     }
 
     fn wish_for_like_in(&mut self, track: TrackId, origin: WishlistOrigin, keys: &mut Option<LikeTwins>) -> bool {
+        if self.stream_only_downloads {
+            if origin != WishlistOrigin::Like
+                || !self.state.read().prefs.like_downloads
+                || !self.can_download()
+                || !self.stream_only(track)
+                || self.have_recording(track)
+            {
+                return false;
+            }
+            let scope = self.state.read().prefs.like_download_scope;
+            let release = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id);
+            if scope == WishlistScope::Album
+                && let Some(r) = release
+            {
+                return self.save_release_from_youtube_auto(r);
+            }
+            return self.save_tracks_from_youtube_auto(&[track]);
+        }
         if !self.state.read().prefs.like_downloads || !self.stream_only(track) {
             return false;
         }
@@ -281,6 +299,16 @@ impl Worker {
     /// A new like of an album: one album item, when some of it has no file
     /// (and likes download). True when an item was made.
     pub(crate) fn wish_for_album(&mut self, release: ReleaseId, tracks: &[TrackId], origin: WishlistOrigin) -> bool {
+        if self.stream_only_downloads {
+            if origin != WishlistOrigin::Like
+                || !self.state.read().prefs.like_downloads
+                || !self.can_download()
+                || !tracks.iter().any(|&t| self.stream_only(t) && !self.have_recording(t))
+            {
+                return false;
+            }
+            return self.save_release_from_youtube_auto(release);
+        }
         if !self.state.read().prefs.like_downloads
             || !tracks.iter().any(|&t| self.stream_only(t) && !self.have_recording(t))
         {
@@ -545,6 +573,11 @@ impl Worker {
     /// `Command::DownloadTracks`: library tracks without a file → «Хочу
     /// скачать», each its own track item.
     pub(crate) fn download_tracks(&mut self, tracks: &[TrackId]) {
+        if self.stream_only_downloads {
+            self.save_tracks_from_youtube_checked(tracks);
+            self.refresh_stream_page();
+            return;
+        }
         let (mut started, mut already) = (0, 0);
         let mut first = None;
         for &t in tracks {
@@ -598,6 +631,10 @@ impl Worker {
     /// stay where they are); of any other album its missing files
     /// ([`Self::download_whole_release`]).
     pub(crate) fn download_release(&mut self, release: ReleaseId) {
+        if self.stream_only_downloads {
+            self.save_release_from_youtube(release);
+            return;
+        }
         let listing = self.lib.release_listing(release).ok().flatten();
         let rules = self.album_rules();
         if let Some((l, plan)) = listing.as_ref().map(|l| (l, l.plan(rules))).filter(|(_, plan)| plan.split) {
@@ -618,6 +655,11 @@ impl Worker {
         {
             self.load_library();
             self.album_changed(release);
+        }
+        if self.stream_only_downloads {
+            self.save_whole_release_from_youtube(release);
+            self.refresh_stream_page();
+            return;
         }
         let title = self.lib.get_release(release).ok().flatten().map(|r| {
             let strings = nikgob_core::i18n::downloads_in(self.locale());

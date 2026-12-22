@@ -477,6 +477,9 @@ pub(crate) struct MusicListMapper {
     pub album_type: AlbumType,
     artist_page: bool,
     search_suggestion: bool,
+    /// Items in mixed search (`itemSectionRenderer`) always start their
+    /// subtitle with the localized type label ("Song", "Video", ...).
+    typed_search: bool,
     items: Vec<MusicItem>,
     warnings: Vec<String>,
     pub ctoken: Option<String>,
@@ -499,6 +502,7 @@ impl MusicListMapper {
             album_type: AlbumType::Single,
             artist_page: false,
             search_suggestion: false,
+            typed_search: false,
             items: Vec::new(),
             warnings: Vec::new(),
             ctoken: None,
@@ -513,6 +517,7 @@ impl MusicListMapper {
             album_type: AlbumType::Single,
             artist_page: false,
             search_suggestion: true,
+            typed_search: false,
             items: Vec::new(),
             warnings: Vec::new(),
             ctoken: None,
@@ -528,6 +533,7 @@ impl MusicListMapper {
             album_type: AlbumType::Single,
             artist_page: true,
             search_suggestion: false,
+            typed_search: false,
             items: Vec::new(),
             warnings: Vec::new(),
             ctoken: None,
@@ -543,6 +549,7 @@ impl MusicListMapper {
             album_type: AlbumType::Single,
             artist_page: false,
             search_suggestion: false,
+            typed_search: false,
             items: Vec::new(),
             warnings: Vec::new(),
             ctoken: None,
@@ -705,26 +712,71 @@ impl MusicListMapper {
                                     ..Default::default()
                                 }
                             } else {
-                                // Skip first part (track type)
-                                if subtitle_parts.len() > 3
-                                    || (vtype == MusicVideoType::Video && subtitle_parts.len() == 2)
-                                {
-                                    subtitle_parts.next();
-                                }
+                                let card_artist_only_dur = self.artists.is_some()
+                                    && subtitle_parts.len() == 2
+                                    && subtitle_parts
+                                        .as_slice()
+                                        .first()
+                                        .is_some_and(|p| {
+                                            p.0.iter().all(|c| matches!(c, TextComponent::Text { .. }))
+                                        })
+                                    && subtitle_parts
+                                        .as_slice()
+                                        .get(1)
+                                        .is_some_and(|p| {
+                                            util::parse_video_length(p.first_str()).is_some()
+                                        });
 
-                                match vtype {
-                                    MusicVideoType::Video => Parsed {
-                                        artists: subtitle_parts.next(),
-                                        view_count: subtitle_parts.next(),
-                                        duration: subtitle_parts.next(),
-                                        ..Default::default()
-                                    },
-                                    _ => Parsed {
-                                        artists: subtitle_parts.next(),
-                                        album: subtitle_parts.next(),
+                                if card_artist_only_dur {
+                                    // Top artist card sub-item: ["Song", "2:41"] (artist comes from the card).
+                                    subtitle_parts.next();
+                                    Parsed {
                                         duration: subtitle_parts.next(),
                                         view_count: c3.map(TextComponents::from),
-                                    },
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    // Skip first part (track type)
+                                    if self.typed_search
+                                        || subtitle_parts.len() > 3
+                                        || (vtype == MusicVideoType::Video
+                                            && subtitle_parts.len() == 2)
+                                    {
+                                        subtitle_parts.next();
+                                    }
+
+                                    match vtype {
+                                        MusicVideoType::Video => Parsed {
+                                            artists: subtitle_parts.next(),
+                                            view_count: subtitle_parts.next(),
+                                            duration: subtitle_parts.next(),
+                                            ..Default::default()
+                                        },
+                                        _ => {
+                                            let artists = subtitle_parts.next();
+                                            let p2 = subtitle_parts.next();
+                                            let p3 = subtitle_parts.next();
+                                            let (album, duration) = match (p2, p3) {
+                                                (Some(second), None)
+                                                    if second.0.iter().all(|c| {
+                                                        matches!(c, TextComponent::Text { .. })
+                                                    }) && util::parse_video_length(
+                                                        second.first_str(),
+                                                    )
+                                                    .is_some() =>
+                                                {
+                                                    (None, Some(second))
+                                                }
+                                                (second, third) => (second, third),
+                                            };
+                                            Parsed {
+                                                artists,
+                                                album,
+                                                duration,
+                                                view_count: c3.map(TextComponents::from),
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1102,6 +1154,8 @@ impl MusicListMapper {
         let subtitle_p3 = subtitle_parts.next();
         let subtitle_p4 = subtitle_parts.next();
 
+        let mut card_artist: Option<ArtistId> = None;
+
         let item_type = match card.on_tap.music_page() {
             Some(music_page) => match music_page.typ {
                 MusicPageType::Artist => {
@@ -1113,6 +1167,10 @@ impl MusicListMapper {
                         )
                     });
 
+                    card_artist = Some(ArtistId {
+                        id: Some(music_page.id.clone()),
+                        name: card.title.clone(),
+                    });
                     self.items.push(MusicItem::Artist(ArtistItem {
                         id: music_page.id,
                         name: card.title,
@@ -1158,8 +1216,19 @@ impl MusicListMapper {
                         }));
                     } else {
                         let (artists, by_va) = map_artists(subtitle_p2);
-                        let duration =
-                            subtitle_p4.and_then(|p| util::parse_video_length(p.first_str()));
+                        let duration = subtitle_p4
+                            .and_then(|p| util::parse_video_length(p.first_str()))
+                            .or_else(|| {
+                                subtitle_p3
+                                    .as_ref()
+                                    .filter(|p| {
+                                        !vtype.is_video()
+                                            && p.0
+                                                .iter()
+                                                .all(|c| matches!(c, TextComponent::Text { .. }))
+                                    })
+                                    .and_then(|p| util::parse_video_length(p.first_str()))
+                            });
                         let (album, view_count) = if vtype.is_video() {
                             (
                                 None,
@@ -1239,7 +1308,15 @@ impl MusicListMapper {
             }
         };
 
+        let prev_artists = self.artists.take();
+        let prev_artist_page = self.artist_page;
+        if let Some(artist) = card_artist {
+            self.artists = Some((vec![artist], false));
+            self.artist_page = true;
+        }
         self.map_response(card.contents);
+        self.artists = prev_artists;
+        self.artist_page = prev_artist_page;
 
         item_type
     }
@@ -1256,6 +1333,14 @@ impl MusicListMapper {
                 None
             }
         }
+    }
+
+    pub fn add_typed_search_item(&mut self, item: MusicResponseItem) -> Option<MusicItemType> {
+        let prev = self.typed_search;
+        self.typed_search = true;
+        let out = self.add_response_item(item);
+        self.typed_search = prev;
+        out
     }
 
     pub fn add_warnings(&mut self, warnings: &mut Vec<String>) {

@@ -77,9 +77,14 @@ use crate::sound_model::Effnet;
 use crate::quiet::{self, Pacer, lower_priority};
 use crate::import::Internal;
 
-/// Most bytes of one stream read for its analysis (8 minutes of YouTube's
-/// Opus are about 10 MB; whatever is longer is cut, as the analysis is).
+/// Most bytes of a played cached stream read for its analysis (8 minutes of
+/// YouTube's Opus are about 10 MB; whatever is longer is cut, as the analysis
+/// is).
 const MAX_BYTES: usize = 48 << 20;
+/// Most bytes downloaded over the network for a background stream-analysis job
+/// (~105 s of 160 kbps Opus — enough for bliss + EffNet without burning GiB/day
+/// on long tracks/mixes).
+const BACKGROUND_MAX_BYTES: usize = 2 << 20;
 /// Bytes read at a time (the thread looks at the switch in between).
 const CHUNK: usize = 256 << 10;
 /// Candidates read from the library at a time.
@@ -446,7 +451,11 @@ fn youtube_bytes(
         return Err(Outcome::Transient("YouTube Music plays".into()));
     }
     let ext = audio.format_hint().to_owned();
-    let max = if job.origin == Origin::Preview { PREVIEW_BYTES } else { MAX_BYTES };
+    let max = match job.origin {
+        Origin::Preview => PREVIEW_BYTES,
+        Origin::Background => BACKGROUND_MAX_BYTES,
+        Origin::Played => MAX_BYTES,
+    };
     let (bytes, truncated) =
         read_all(audio, max, job.origin, off, job.generation, generation, listening, active_interrupt)?;
     Ok((bytes, ext, truncated))
@@ -550,11 +559,11 @@ fn stream_outcome(e: StreamError) -> Outcome {
 
 impl Worker {
     fn stream_analysis_on(&self) -> bool {
-        if !self.compute || self.effective_offline() {
+        if !self.compute || self.stream_only_downloads || self.effective_offline() {
             return false;
         }
         let s = self.state.read();
-        s.prefs.stream_analysis && s.prefs.allow_bg_previews()
+        s.prefs.stream_analysis && !s.network_metered && s.prefs.allow_bg_previews()
     }
 
     /// Hands a job to the analysis thread (started on the first one); the

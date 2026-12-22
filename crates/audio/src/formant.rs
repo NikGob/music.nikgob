@@ -106,7 +106,11 @@ impl Formant {
             channels,
             n,
             hop,
-            shift: speed,
+            shift: if speed.is_finite() && speed > 0.0 {
+                speed
+            } else {
+                1.0
+            },
             window,
             lifter,
             fwd_scratch: fwd.make_scratch_vec(),
@@ -165,8 +169,8 @@ impl Formant {
         let (ch, n, hop) = (self.channels, self.n, self.hop);
         for frame in input.chunks_exact(ch) {
             let at = n - hop + self.fill;
-            for (c, s) in frame.iter().enumerate() {
-                self.input[c][at] = *s;
+            for (c, &s) in frame.iter().enumerate() {
+                self.input[c][at] = if s.is_finite() { s } else { 0.0 };
             }
             self.fill += 1;
             if self.fill == hop {
@@ -191,7 +195,8 @@ impl Formant {
         let take = (self.hop - skip).min(room);
         for i in skip..skip + take {
             for acc in &self.acc {
-                out.push(acc[i]);
+                let s = acc[i];
+                out.push(if s.is_finite() { s } else { 0.0 });
             }
         }
         self.out_total += take as u64;
@@ -203,7 +208,8 @@ impl Formant {
         let bins = n / 2 + 1;
         for c in 0..self.channels {
             for i in 0..n {
-                self.time[i] = self.input[c][i] * self.window[i];
+                let x = self.input[c][i];
+                self.time[i] = if x.is_finite() { x * self.window[i] } else { 0.0 };
             }
             let _ = self
                 .fwd
@@ -212,6 +218,11 @@ impl Formant {
         // Log of the summed power: half of it is the log magnitude.
         for k in 0..bins {
             let power: f32 = self.spec.iter().map(|s| s[k].norm_sqr()).sum();
+            let power = if power.is_finite() && power >= 0.0 {
+                power
+            } else {
+                0.0
+            };
             self.power[k] = power;
             self.cep_spec[k] = Complex::new(0.5 * (power + 1e-12).ln(), 0.0);
         }
@@ -227,36 +238,71 @@ impl Formant {
         // `cep_spec[k].re` is the outline now (natural log).
         let top = (bins - 1) as f32;
         for k in 0..bins {
-            let from = (k as f32 * self.shift).min(top);
+            let from = (k as f32 * self.shift).clamp(0.0, top);
             let i = from as usize;
             let frac = from - i as f32;
             let a = self.cep_spec[i].re;
             let b = self.cep_spec[(i + 1).min(bins - 1)].re;
             let moved = a + (b - a) * frac;
-            let log_gain = (moved - self.cep_spec[k].re).clamp(-MAX_LOG_GAIN, MAX_LOG_GAIN);
-            self.gain[k] += EASE * (log_gain.exp() - self.gain[k]);
+            let raw = moved - self.cep_spec[k].re;
+            let target_gain = if raw.is_finite() {
+                raw.clamp(-MAX_LOG_GAIN, MAX_LOG_GAIN).exp()
+            } else {
+                1.0
+            };
+            let prev_gain = if self.gain[k].is_finite() {
+                self.gain[k]
+            } else {
+                1.0
+            };
+            let next_gain = prev_gain + EASE * (target_gain - prev_gain);
+            self.gain[k] = if next_gain.is_finite() { next_gain } else { 1.0 };
         }
         // The outline moves, the loudness stays: the frame keeps its
         // energy. Without this a lone flute note, whose outline is one
         // narrow hill, would be turned down as the hill moves off it.
-        let (mut before, mut after) = (1e-12f32, 1e-12f32);
-        for (p, g) in self.power.iter().zip(&self.gain) {
-            before += p;
-            after += p * g * g;
+        let (mut before, mut after) = (1e-12f64, 1e-12f64);
+        for (&p, &g) in self.power.iter().zip(&self.gain) {
+            if p.is_finite() && p >= 0.0 && g.is_finite() {
+                let pf = f64::from(p);
+                let gf = f64::from(g);
+                before += pf;
+                after += pf * gf * gf;
+            }
         }
-        let level = (before / after).sqrt().clamp(0.5, 2.0);
-        self.level += EASE * (level - self.level);
+        let ratio = (before / after).sqrt() as f32;
+        let level = if ratio.is_finite() {
+            ratio.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let prev_level = if self.level.is_finite() {
+            self.level
+        } else {
+            1.0
+        };
+        let next_level = prev_level + EASE * (level - prev_level);
+        self.level = if next_level.is_finite() {
+            next_level
+        } else {
+            1.0
+        };
         let scale = 1.0 / (n as f32 * 1.5);
         for c in 0..self.channels {
             for (s, g) in self.spec[c].iter_mut().zip(&self.gain) {
-                *s *= *g * self.level;
+                let factor = *g * self.level;
+                *s *= if factor.is_finite() { factor } else { 1.0 };
             }
 
             let _ = self
                 .inv
                 .process_with_scratch(&mut self.spec[c], &mut self.time, &mut self.inv_scratch);
             for i in 0..n {
-                self.acc[c][i] += self.time[i] * self.window[i] * scale;
+                let add = self.time[i] * self.window[i] * scale;
+                let prev = self.acc[c][i];
+                let sum = (if prev.is_finite() { prev } else { 0.0 })
+                    + (if add.is_finite() { add } else { 0.0 });
+                self.acc[c][i] = if sum.is_finite() { sum } else { 0.0 };
             }
         }
     }
@@ -403,5 +449,24 @@ mod tests {
         assert!(after < 2e-2, "smeared: {after}");
         let peak = out[7990..8010].iter().fold(0.0f32, |m, s| m.max(s.abs()));
         assert!(peak > 0.2, "the click is gone: {peak}");
+    }
+
+    #[test]
+    fn non_finite_and_huge_samples_do_not_poison_formant() {
+        let mut input = vowel(1.25, RATE as usize);
+        input[100] = f32::NAN;
+        input[101] = f32::INFINITY;
+        input[102] = f32::NEG_INFINITY;
+        input[600] = 1e30;
+        let mut f = Formant::new(RATE, 1, 1.25);
+        let out = run(&mut f, &input, 512);
+        assert_eq!(out.len(), input.len());
+        assert!(out.iter().all(|s| s.is_finite()), "formant leaked non-finite");
+        assert!(f.gain.iter().all(|g| g.is_finite()), "formant gain latched");
+        assert!(f.level.is_finite(), "formant level latched");
+        let tail_peak = out[RATE as usize / 2..]
+            .iter()
+            .fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(tail_peak > 0.05, "formant output collapsed: {tail_peak}");
     }
 }

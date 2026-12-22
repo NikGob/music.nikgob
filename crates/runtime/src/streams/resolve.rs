@@ -37,7 +37,7 @@
 //! pause the service keeps is waited out as [`super::held`] says; one it
 //! does not keep stops playback, and the toast says when to try again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use nikgob_core::model::{SourceKind, TrackId};
@@ -352,13 +352,19 @@ pub(super) const PLAYED_MISS_TTL: Duration = Duration::from_secs(10 * 60);
 /// service rate-limited it.
 pub(crate) type Lookup = Result<Option<StreamTrack>, Option<Duration>>;
 
-/// Rate-limit state of the lookups.
+/// Rate-limit state and per-service in-flight tracking of lookups.
 #[derive(Default)]
 pub(crate) struct ResolveLimit {
     /// No lookup ahead starts before this.
     until: Option<Instant>,
-    /// Re-lookups of the waiting track so far.
-    retries: HashMap<TrackId, u32>,
+    /// Re-lookups of the waiting track so far, per service.
+    retries: HashMap<(TrackId, Service), u32>,
+    /// Active lookups in flight, keyed by `(TrackId, Service)` so concurrent
+    /// lookups on different services (e.g. Spotify and YouTube) never block
+    /// or suppress each other.
+    in_flight: HashSet<(TrackId, Service)>,
+    /// Scheduled rate-limit retry timers currently pending, per `(TrackId, Service)`.
+    retrying: HashSet<(TrackId, Service)>,
 }
 
 /// Songs, then videos only when no song fits (YouTube Music: Spotify
@@ -611,13 +617,35 @@ impl Worker {
         self.play_lookup(track, PLAYED_MISS_TTL).is_some()
     }
 
+    /// Whether a lookup for `track` on `via` is currently in flight.
+    pub(super) fn is_resolving_on(&self, track: TrackId, via: Service) -> bool {
+        self.streaming.resolve_limit.in_flight.contains(&(track, via))
+    }
+
+    /// Whether a rate-limit retry timer for `track` on `via` is currently pending.
+    pub(super) fn is_retrying_on(&self, track: TrackId, via: Service) -> bool {
+        self.streaming.resolve_limit.retrying.contains(&(track, via))
+    }
+
+    fn active_resolve_service(&self, track: TrackId) -> Option<Service> {
+        if self.is_resolving_on(track, Service::Youtube) {
+            Some(Service::Youtube)
+        } else if self.is_resolving_on(track, Service::Spotify) {
+            Some(Service::Spotify)
+        } else {
+            self.streaming
+                .resolve_limit
+                .in_flight
+                .iter()
+                .find(|(t, _)| *t == track)
+                .map(|(_, s)| *s)
+        }
+    }
+
     /// Where a track that plays from nothing now is looked up: YouTube
     /// Music, or Spotify while YouTube Music is off or silent (see the
     /// module docs). `None` when neither can be asked.
     pub(super) fn play_lookup(&mut self, track: TrackId, ttl: Duration) -> Option<Service> {
-        if self.streaming.resolving.contains(&track) {
-            return Some(self.streaming.resolve_via.get(&track).copied().unwrap_or(Service::Youtube));
-        }
         if self.service(Service::Youtube).is_some() && self.has_audio(Service::Youtube) {
             return self.can_resolve_on(track, ttl, Service::Youtube).then_some(Service::Youtube);
         }
@@ -633,7 +661,7 @@ impl Worker {
         if self.service(via).is_none() || !self.has_audio(via) {
             return false;
         }
-        if self.streaming.resolving.contains(&track) {
+        if self.is_resolving_on(track, via) {
             return true;
         }
         let ttl = ttl.as_millis() as i64;
@@ -692,9 +720,10 @@ impl Worker {
         Some((dz, id))
     }
 
-    /// Starts the YouTube lookup of `track` (once).
-    pub(crate) fn begin_resolve(&mut self, track: TrackId) {
-        self.begin_resolve_on(track, Service::Youtube);
+    /// Starts the YouTube lookup of `track` (once). Returns `true` when a
+    /// YouTube lookup is now in flight (either already running or freshly spawned).
+    pub(crate) fn begin_resolve(&mut self, track: TrackId) -> bool {
+        self.begin_resolve_on(track, Service::Youtube)
     }
 
     /// What `track` is looked up by, and the Deezer track to ask its ISRC
@@ -714,13 +743,26 @@ impl Worker {
         Some((q, deezer))
     }
 
-    /// Starts the lookup of `track` on `via` (once).
-    fn begin_resolve_on(&mut self, track: TrackId, via: Service) {
-        if self.effective_offline() || self.streaming.resolving.contains(&track) {
-            return;
+    /// Starts the lookup of `track` on `via` (once per `(track, via)`).
+    /// Returns `true` when a lookup on `via` is in flight, or `false` if it
+    /// could not be started (offline, service disabled, or track missing).
+    fn begin_resolve_on(&mut self, track: TrackId, via: Service) -> bool {
+        if self.is_resolving_on(track, via) {
+            return true;
         }
-        let Some(yt) = self.service(via) else { return };
-        let Some((q, deezer)) = self.lookup_of(track) else { return };
+        if self.effective_offline() {
+            return false;
+        }
+        let Some(yt) = self.service(via) else { return false };
+        let Some((q, deezer)) = self.lookup_of(track) else {
+            if via == Service::Youtube
+                && let Some(item) = self.streaming.save_after_resolve.remove(&track)
+            {
+                self.fail_youtube_save_resolve(item, None, false);
+            }
+            return false;
+        };
+        self.streaming.resolve_limit.in_flight.insert((track, via));
         self.streaming.resolving.insert(track);
         self.streaming.resolve_via.insert(track, via);
         log::info!("looking up {} on {}", q.text(), via.display_name());
@@ -728,6 +770,7 @@ impl Worker {
             let (found, filled) = look_up(yt, q, deezer).await;
             Msg::Resolved { track, via, found, filled }
         });
+        true
     }
 
     /// The full Deezer track of a library track came (with its ISRC): the
@@ -798,8 +841,14 @@ impl Worker {
     }
 
     pub(crate) fn resolved(&mut self, track: TrackId, via: Service, found: Found, filled: Option<Box<StreamTrack>>) {
-        self.streaming.resolving.remove(&track);
-        self.streaming.resolve_via.remove(&track);
+        self.streaming.resolve_limit.in_flight.remove(&(track, via));
+        self.streaming.resolve_limit.retrying.remove(&(track, via));
+        if let Some(other) = self.active_resolve_service(track) {
+            self.streaming.resolve_via.insert(track, other);
+        } else {
+            self.streaming.resolving.remove(&track);
+            self.streaming.resolve_via.remove(&track);
+        }
         if via == Service::Youtube {
             self.analysis_resolved(track, &found);
         }
@@ -809,7 +858,7 @@ impl Worker {
         if let Found::Limited(retry_after) = found {
             return self.resolve_limited(track, via, retry_after);
         }
-        self.streaming.resolve_limit.retries.remove(&track);
+        self.streaming.resolve_limit.retries.remove(&(track, via));
         match &found {
             Found::Hit(hit) => {
                 log::info!("{track} plays from {} as {}", via.display_name(), hit.id.id);
@@ -891,8 +940,10 @@ impl Worker {
     }
 
     /// YouTube Music rate-limited the lookup of `track` (see the module
-    /// docs): not a miss. The waiting track is looked up again when a short
-    /// pause ends; after a long one playback stops and says until when.
+    /// docs): not a miss. A waiting playback track or pending YouTube save is
+    /// looked up again when a short pause ends; after a long pause (or once
+    /// retries are exhausted) pending save waiters are cleared cleanly and
+    /// playback stops and says until when.
     fn resolve_limited(&mut self, track: TrackId, via: Service, retry_after: Option<Duration>) {
         let who = via.display_name();
         let pause = retry_after.or_else(|| self.pause_left(via));
@@ -902,12 +953,13 @@ impl Worker {
         let waiting = self
             .playing
             .filter(|e| e.track == track && self.playing_source.is_none());
-        if waiting.is_none() {
+        let waiting_save = via == Service::Youtube && self.streaming.save_after_resolve.contains_key(&track);
+        if waiting.is_none() && !waiting_save {
             // A lookup ahead: done again when the pause is over.
             log::info!("{track}: {who} lookup rate limited, later");
             return;
         }
-        let n = self.streaming.resolve_limit.retries.entry(track).or_default();
+        let n = self.streaming.resolve_limit.retries.entry((track, via)).or_default();
         *n += 1;
         let n = *n;
         if wait <= super::search::SHORT_WAIT && n <= LIMIT_RETRIES {
@@ -915,6 +967,7 @@ impl Worker {
             if n == 1 {
                 self.pause_toast(via, wait);
             }
+            self.streaming.resolve_limit.retrying.insert((track, via));
             let after = wait + super::schedule::wake_jitter();
             self.streaming.spawn(async move {
                 tokio::time::sleep(after).await;
@@ -922,41 +975,71 @@ impl Worker {
             });
             return;
         }
-        self.streaming.resolve_limit.retries.remove(&track);
-        // A pause the service keeps: what plays now goes first, or the
-        // player waits it out (see `held`).
-        if let Some(e) = waiting
-            && self.hold_for_pause(e)
-        {
-            return;
-        }
+        self.streaming.resolve_limit.retries.remove(&(track, via));
         let title = self.lib.get_track(track).ok().flatten().map(|t| t.title).unwrap_or_default();
         let hm = pause
             .filter(|p| *p > super::search::SHORT_WAIT)
             .and_then(super::accounts::hm_after);
-        log::info!("{track}: {who} lookup still rate limited: stopping");
-        // Not skipped: the next tracks would hit the same pause.
         let msg = nikgob_core::i18n::ErrorStrings::resolve_rate_limited_in(
             self.locale(),
             &title,
             who,
             hm.as_deref(),
         );
+        if waiting_save
+            && let Some(item) = self.streaming.save_after_resolve.remove(&track)
+        {
+            log::info!("{track}: {who} save lookup still rate limited, clearing waiter");
+            self.fail_youtube_save_resolve(item, Some(msg.clone()), waiting.is_none());
+        }
+        let Some(e) = waiting else {
+            return;
+        };
+        // A pause the service keeps: what plays now goes first, or the
+        // player waits it out (see `held`).
+        if self.hold_for_pause(e) {
+            return;
+        }
+        log::info!("{track}: {who} lookup still rate limited: stopping");
+        // Not skipped: the next tracks would hit the same pause.
         self.toast_err(msg, None);
         self.stop();
     }
 
     /// The pause of a waiting track's lookup ended: it is looked up again
-    /// if it still waits.
+    /// if playback or a pending YouTube save still waits for it.
     pub(crate) fn resolve_retry(&mut self, track: TrackId) {
-        let waiting = self
+        self.streaming.resolve_limit.retrying.retain(|(t, _)| *t != track);
+        let waiting_play = self
             .playing
             .is_some_and(|e| e.track == track && self.playing_source.is_none());
-        if !waiting {
-            self.streaming.resolve_limit.retries.remove(&track);
+        let waiting_save = self.streaming.save_after_resolve.get(&track).copied();
+        if !waiting_play && waiting_save.is_none() {
+            self.streaming.resolve_limit.retries.retain(|(t, _), _| *t != track);
             return;
         }
-        if let Some(via) = self.play_lookup(track, Duration::ZERO) {
+        if let Some(item) = waiting_save {
+            let has_yt = self
+                .lib
+                .sources_of_track(track)
+                .unwrap_or_default()
+                .iter()
+                .any(|s| s.kind == SourceKind::Youtube && s.available && s.trashed_at.is_none());
+            if has_yt {
+                self.streaming.save_after_resolve.remove(&track);
+                self.streaming.resolve_limit.retries.remove(&(track, Service::Youtube));
+                self.wish_save_from_youtube(item);
+            } else if !(self.can_resolve_on(track, Duration::ZERO, Service::Youtube)
+                && self.begin_resolve_on(track, Service::Youtube))
+            {
+                self.streaming.save_after_resolve.remove(&track);
+                self.streaming.resolve_limit.retries.remove(&(track, Service::Youtube));
+                self.fail_youtube_save_resolve(item, None, !waiting_play);
+            }
+        }
+        if waiting_play
+            && let Some(via) = self.play_lookup(track, Duration::ZERO)
+        {
             self.begin_resolve_on(track, via);
         }
     }

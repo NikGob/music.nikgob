@@ -53,7 +53,7 @@ use nikgob_core::model::{Codec, Source, SourceKind};
 use nikgob_library::Library;
 use nikgob_core::model::TrackId;
 use nikgob_library::replica::{CheckAnswer, CheckAsk, Held, HeldFile, Keep, MasterItem, MastersPage, Offer, Want, best_offers_for, held_satisfies, held_satisfies_for, plan_tracks, plan_tracks_for};
-use nikgob_view::{Command, MeshCopy, MeshProfile, MeshScope, MeshTransfer, Status};
+use nikgob_view::{Command, MeshCopy, MeshKind, MeshProfile, MeshScope, MeshTransfer, Status};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -766,9 +766,38 @@ pub(crate) fn paused_by(here: &HashSet<String>, presences: &[crate::presence::Pr
     here.contains(me) || presences.iter().any(|p| p.pause.iter().any(|n| n == me))
 }
 
+/// Phones never store lossless FLAC masters, so any legacy or remote
+/// `MeshProfile::Full` assignment is clamped down to `MeshProfile::Library`.
+pub(crate) fn effective_profile_for(kind: MeshKind, profile: MeshProfile) -> MeshProfile {
+    if kind == MeshKind::Phone && profile == MeshProfile::Full {
+        MeshProfile::Library
+    } else {
+        profile
+    }
+}
+
+/// Phones always replicate lossless tracks as Opus, regardless of legacy
+/// `phone_opus_only = false` preferences.
+pub(crate) fn effective_opus_only(kind: MeshKind, pref: bool) -> bool {
+    pref || kind == MeshKind::Phone
+}
+
+/// Bulk replica pulls auto-pause while offline, metered (cellular/hotspot),
+/// or in low-bandwidth mode so `.part` files stay resumable for Wi-Fi.
+pub(crate) fn paused_by_network(network_offline: bool, offline_mode: bool, network_metered: bool, low_bandwidth: bool) -> bool {
+    network_offline || offline_mode || network_metered || low_bandwidth
+}
+
+/// Returns `a` with its storage profile clamped for `kind`.
+pub(crate) fn clamp_assigned(kind: MeshKind, mut a: Assigned) -> Assigned {
+    a.profile = effective_profile_for(kind, a.profile);
+    a
+}
+
 /// This device's effective storage assignment (local edit or latest from
 /// any owner peer); cleared if this device leaves the ring.
 fn assignment(sh: &Shared, me: &str, st: &mut Puller) -> Option<Assigned> {
+    let kind = sh.kind();
     let in_ring = sh.state.lock().ring.as_ref().is_some_and(|r| r.me.scope == MeshScope::Owner);
     if !in_ring {
         st.saved = None;
@@ -777,24 +806,34 @@ fn assignment(sh: &Shared, me: &str, st: &mut Puller) -> Option<Assigned> {
     }
     // Sync with any local change made via `ReplicaShared::set_assigned`.
     let shared_cur = sh.replica.assigned();
-    if let Some(ref cur) = shared_cur
-        && st.saved.as_ref() != Some(cur)
-    {
-        st.saved = Some(cur.clone());
+    if let Some(cur) = shared_cur {
+        let clamped = clamp_assigned(kind, cur.clone());
+        if clamped != cur {
+            sh.replica.set_assigned(clamped.clone());
+            sh.notify();
+        }
+        if st.saved.as_ref() != Some(&clamped) {
+            st.saved = Some(clamped);
+        }
     }
-    if let Some(remote) = assigned_by(&owner_presences(sh), me)
-        && should_adopt(st.saved.as_ref(), &remote)
-    {
-        sh.replica.set_assigned(remote.clone());
-        st.saved = Some(remote);
-        sh.notify();
+    if let Some(remote) = assigned_by(&owner_presences(sh), me) {
+        let remote = clamp_assigned(kind, remote);
+        if should_adopt(st.saved.as_ref(), &remote) {
+            sh.replica.set_assigned(remote.clone());
+            st.saved = Some(remote);
+            sh.notify();
+        }
     }
-    st.saved.clone()
+    st.saved.clone().map(|a| clamp_assigned(kind, a))
 }
 
 /// The last word kept on disk.
 fn load_saved(sh: &Shared) -> Option<Assigned> {
-    sh.replica.assigned().or_else(|| std::fs::read(sh.paths.dir.join(SAVED)).ok().and_then(|b| serde_json::from_slice(&b).ok()))
+    let kind = sh.kind();
+    sh.replica
+        .assigned()
+        .or_else(|| std::fs::read(sh.paths.dir.join(SAVED)).ok().and_then(|b| serde_json::from_slice(&b).ok()))
+        .map(|a| clamp_assigned(kind, a))
 }
 
 // ------------------------------------------------------------ requests
@@ -976,18 +1015,25 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
     let running = sh.node.lock().is_some();
     let peers = if running { owner_peers(sh) } else { Vec::new() };
     let assigned = assignment(sh, me, st);
-    let (dirs, buffering) = {
+    let kind = sh.kind();
+    let (dirs, buffering, net_paused) = {
         let st = sh.rt.state();
         let library = st.prefs.library_dir.clone();
         let masters = if st.prefs.masters_dir.as_os_str().is_empty() { library.join(".musiclib").join("masters") } else { st.prefs.masters_dir.clone() };
         let dirs = Dirs {
             library,
             masters,
-            opus_only: st.prefs.phone_opus_only,
+            opus_only: effective_opus_only(kind, st.prefs.phone_opus_only),
             opus_bitrate: st.prefs.opus_bitrate.clamp(64, 320),
         };
         let buffering = st.player.status == Status::Buffering;
-        (dirs, buffering)
+        let net_paused = paused_by_network(
+            st.network_offline,
+            st.prefs.offline_mode,
+            st.network_metered,
+            st.prefs.low_bandwidth,
+        );
+        (dirs, buffering, net_paused)
     };
     let keeps = assigned.as_ref().filter(|a| a.profile.stores() && a.profile.format().ready());
     let Some(a) = keeps.filter(|_| running && !dirs.library.as_os_str().is_empty()).cloned() else {
@@ -1007,7 +1053,7 @@ async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mu
         drop_plan(st, ctl);
     }
     let here = sh.replica.paused.lock().clone();
-    let paused = paused_by(&here, &owner_presences(sh), me);
+    let paused = paused_by(&here, &owner_presences(sh), me) || net_paused;
     ctl.stop.store(paused, Ordering::Relaxed);
     if paused {
         show(sh, st, ctl, tasks, true);

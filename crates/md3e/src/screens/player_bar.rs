@@ -186,15 +186,19 @@ pub fn show(
                 .add(IconButton::new(Icon::SkipPrevious).colors(item).tooltip(nikgob_core::i18n::player().prev_tooltip))
                 .clicked()
             {
+                chrome.clear_pending_play();
                 chrome::press_previous(ui.ctx(), state, out);
             }
             // Another device's music while its link is lost is not shown as
             // playing; while its state comes late, the loading indicator.
             let mut playing = p.status == Status::Playing && !super::output::lost(state);
-            let mut buffering = p.status == Status::Buffering || super::output::reconnecting(state);
-            // A press the player has not shown yet shows at once.
-            if let Some(target) = chrome.pending_play() {
-                (playing, buffering) = (target, false);
+            let raw_buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+            let buffering = chrome.buffering_spinner(ui.ctx(), state);
+            // Remote Connect presses may show ahead of peer echo (never masking Buffering).
+            if !raw_buffering
+                && let Some(target) = chrome.pending_play_for(state)
+            {
+                playing = target;
             }
             // Play/pause: filled toggle M; playing = square, paused = round.
             // A stream that is still opening shows a loading indicator instead.
@@ -202,7 +206,7 @@ pub fn show(
                 .selected_icon(Icon::Pause)
                 .size(Size::M)
                 .style(Style::Filled)
-                .selected(playing || buffering)
+                .selected(playing || raw_buffering)
                 .colors(play_btn_colors)
                 .filled_icon(true)
                 .tooltip(if buffering { nikgob_core::i18n::player().buffering_tip } else { nikgob_core::i18n::player().play_pause_tip })
@@ -222,6 +226,7 @@ pub fn show(
                 .add(IconButton::new(Icon::SkipNext).colors(item).tooltip(nikgob_core::i18n::player().next_tooltip))
                 .clicked()
             {
+                chrome.clear_pending_play();
                 out.push(Command::Next);
             }
             if buttons.repeat

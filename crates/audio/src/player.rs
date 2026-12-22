@@ -23,7 +23,9 @@ use crate::eq::{EQ_BANDS, EQ_MAX_DB, eq_preamp_db};
 use crate::offline::{OfflineDevice, OfflineOptions};
 use crate::pipeline::{DecCmd, DecEvent, Decoder};
 use crate::render::{CbEvent, Mark, Renderer};
-use crate::shared::{LogLimiter, MAX_VOLUME, ManualClock, PlayClock, Shared, player_volume_gain};
+use crate::shared::{
+    LogLimiter, MAX_VOLUME, ManualClock, PlayClock, Shared, frames_to_ns, player_volume_gain,
+};
 use crate::tap::VisualizerTap;
 use crate::types::{Event, ItemFx, ItemSource, PlayItem, SpawnError};
 
@@ -38,6 +40,12 @@ const POSITION_INTERVAL: Duration = Duration::from_millis(250);
 const MAINTAIN_INTERVAL: Duration = Duration::from_secs(1);
 /// If the callback has not confirmed its pause fade by then, pause anyway.
 const PAUSE_GRACE: Duration = Duration::from_millis(300);
+/// Active control-loop poll cadence while callbacks or audible events are
+/// active (scheduled audible events wake earlier at their exact due instant).
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Safety upper bound on audible-event deferral so an anomalous driver
+/// latency reading can never stall UI state updates indefinitely.
+const MAX_AUDIBLE_EVENT_DELAY: Duration = Duration::from_millis(500);
 /// After playback ends, keep the device running this long (so its buffer
 /// drains to silence) before pausing it.
 const IDLE_PAUSE_DELAY: Duration = Duration::from_millis(400);
@@ -48,11 +56,13 @@ const UNDERRUN_LOG_EVERY: Duration = Duration::from_secs(10);
 const TIMING_REPORT_EVERY: Duration = Duration::from_secs(10);
 /// Less decoded audio ahead than this at some callback is worth an info line.
 const RING_LOW_NOTE: Duration = Duration::from_millis(500);
-/// How much the device buffers: the render thread's slack against a busy
-/// CPU. Seeks, track changes, pauses and volume changes are heard this much
-/// later; the played clock (so the position, the lyrics and the visualizer)
-/// accounts for it.
-const DEVICE_BUFFER: Duration = Duration::from_millis(90);
+/// How much the desktop device buffers: tight headroom under real-time
+/// priority (WASAPI MMCSS / PulseAudio), keeping pause/resume/skip snappy.
+#[cfg(not(target_os = "android"))]
+const DEVICE_BUFFER: Duration = Duration::from_millis(35);
+/// Sub-block frame cap handed to `Renderer::render` so control changes and
+/// flush marks are checked frequently even on larger OS callbacks.
+const MAX_BLOCK_FRAMES: u32 = 256;
 
 /// A callback for the application's event loop: called (from the engine's
 /// threads) every time an [`Event`] is queued, e.g. to request a repaint.
@@ -68,11 +78,17 @@ pub struct PlayerOptions {
 
 impl Default for PlayerOptions {
     fn default() -> Self {
+        #[cfg(target_os = "android")]
+        let buffer = Buffer::Driver;
+        #[cfg(not(target_os = "android"))]
+        let buffer = Buffer::Fixed(BufferSize::Duration(DEVICE_BUFFER));
         Self {
             output: OutputOptions {
-                // Shared-mode WASAPI underruns with the driver's own buffer;
-                // PulseAudio's default is about two seconds.
-                buffer: Buffer::Fixed(BufferSize::Duration(DEVICE_BUFFER)),
+                // Android AAudio uses LowLatency native bursts + dynamic tuning
+                // with Buffer::Driver; desktop WASAPI/PulseAudio use a tight
+                // 35 ms fixed buffer under real-time thread priority.
+                buffer,
+                max_block_frames: Some(MAX_BLOCK_FRAMES),
                 ..OutputOptions::default()
             },
             wake: None,
@@ -150,7 +166,8 @@ impl Drop for Inner {
 /// The slot of an item with bytes to open (none for a PCM source, which
 /// never waits for long).
 fn slot_for(item: &PlayItem, started: bool) -> Option<Arc<Slot>> {
-    (!matches!(item.source, ItemSource::Pcm(_))).then(|| Slot::new(started))
+    (!matches!(item.source, ItemSource::Pcm(_)))
+        .then(|| Slot::with_key(started, item.reuse_key()))
 }
 
 /// The audio engine's handle. Cheap to clone and `Send + Sync`; every method
@@ -261,8 +278,9 @@ impl Player {
             id: item.id,
             pos_ns: 0,
         }));
+        let reuse = item.reuse_key();
         let slot = slot_for(&item, true);
-        slots.cancel_all(slot.clone());
+        slots.cancel_all_or_promote(reuse.as_ref(), slot.clone());
         self.send(Command::Play { item, gen_id, slot });
     }
 
@@ -634,7 +652,12 @@ impl Parts {
             is_paused: false,
             device_paused: false,
             pause_deadline: None,
+            pause_event_deadline: None,
+            pause_fade_done: false,
+            eq_ring_done: false,
             idle_pause_at: None,
+            scheduled_events: VecDeque::new(),
+            emitted_paused: false,
             durations: VecDeque::new(),
             last_position: Instant::now(),
             last_maintain: Instant::now(),
@@ -686,7 +709,16 @@ struct Control {
     /// The device stream itself is paused (no callbacks).
     device_paused: bool,
     pause_deadline: Option<Instant>,
+    /// Fallback deadline for `Event::Paused` if a live callback stalls.
+    pause_event_deadline: Option<Instant>,
+    pause_fade_done: bool,
+    eq_ring_done: bool,
     idle_pause_at: Option<Instant>,
+    /// Audible-timed events waiting for their rendered frames to reach the
+    /// speakers (`now + PlayClock::latency() + callback_offset`).
+    scheduled_events: VecDeque<(Instant, Event)>,
+    /// Whether the last pause/resume transport state emitted was `Paused`.
+    emitted_paused: bool,
     /// Lengths of recently opened items, for `Started` events.
     durations: VecDeque<(u64, Option<Duration>)>,
     last_position: Instant,
@@ -708,13 +740,85 @@ impl Control {
         }
     }
 
+    fn emit_tracked(&mut self, event: Event) {
+        match &event {
+            Event::Paused => self.emitted_paused = true,
+            Event::Resumed
+            | Event::Started { .. }
+            | Event::TrackChanged { .. }
+            | Event::Stopped => {
+                self.emitted_paused = false;
+            }
+            _ => {}
+        }
+        self.emit(event);
+    }
+
+    fn audible_at(&self, offset_frames: usize) -> Instant {
+        let now = Instant::now();
+        let latency = self.clock.get().map_or(Duration::ZERO, PlayClock::latency);
+        let offset = if self.backend.callback_driven_transport() {
+            let rate = self.sh.cfg_rate.load(Ordering::Relaxed);
+            if rate > 0 && offset_frames > 0 {
+                Duration::from_nanos(frames_to_ns(offset_frames as u64, rate))
+            } else {
+                Duration::ZERO
+            }
+        } else {
+            Duration::ZERO
+        };
+        let delay = latency.saturating_add(offset).min(MAX_AUDIBLE_EVENT_DELAY);
+        let due = now + delay;
+        self.scheduled_events
+            .back()
+            .map_or(due, |(last, _)| due.max(*last))
+    }
+
+    fn schedule_event(&mut self, due: Instant, event: Event) {
+        if self.scheduled_events.is_empty() && due <= Instant::now() {
+            self.emit_tracked(event);
+        } else {
+            let due = self
+                .scheduled_events
+                .back()
+                .map_or(due, |(last, _)| due.max(*last));
+            self.scheduled_events.push_back((due, event));
+        }
+    }
+
+    fn flush_scheduled(&mut self, now: Instant) {
+        while let Some((due, _)) = self.scheduled_events.front() {
+            if *due > now {
+                break;
+            }
+            if let Some((_, event)) = self.scheduled_events.pop_front() {
+                self.emit_tracked(event);
+            }
+        }
+    }
+
+    fn cancel_scheduled_transport(&mut self) {
+        self.scheduled_events.retain(|(_, ev)| {
+            !matches!(
+                ev,
+                Event::Paused
+                    | Event::Resumed
+                    | Event::Started { .. }
+                    | Event::TrackChanged { .. }
+                    | Event::Ended { .. }
+                    | Event::QueueEmpty
+            )
+        });
+    }
+
     fn run(mut self) {
         self.open_device();
         // Nothing plays yet: do not keep the device calling back.
         self.idle_pause_at = Some(Instant::now() + IDLE_PAUSE_DELAY);
         loop {
-            let timeout = if !self.device_paused {
-                Duration::from_millis(15)
+            let now = Instant::now();
+            let mut timeout = if !self.device_paused || !self.scheduled_events.is_empty() {
+                ACTIVE_POLL_INTERVAL
             } else if self.sh.decoder_idle.load(Ordering::Acquire)
                 && self.sh.inflight.load(Ordering::Acquire) == 0
                 && !self.has_current()
@@ -724,6 +828,15 @@ impl Control {
             } else {
                 Duration::from_millis(250)
             };
+            if let Some((due, _)) = self.scheduled_events.front() {
+                timeout = timeout.min(due.saturating_duration_since(now));
+            }
+            if let Some(deadline) = self.pause_event_deadline {
+                timeout = timeout.min(deadline.saturating_duration_since(now));
+            }
+            if let Some(deadline) = self.pause_deadline {
+                timeout = timeout.min(deadline.saturating_duration_since(now));
+            }
             match self.rx.recv_timeout(timeout) {
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -799,9 +912,19 @@ impl Control {
         }
         self.set_paused(false);
         self.pause_deadline = None;
+        self.pause_event_deadline = None;
+        self.pause_fade_done = false;
+        self.eq_ring_done = false;
+        self.sh.resume_gen.fetch_add(1, Ordering::AcqRel);
         self.sh.pause_req.store(false, Ordering::Release);
+        // Cancel any superseded unemitted `Event::Paused` so sub-latency
+        // Pause->Resume never flashes a stale pause to the UI.
+        self.scheduled_events
+            .retain(|(_, ev)| !matches!(ev, Event::Paused));
         self.wake_device();
-        self.emit(Event::Resumed);
+        if !self.backend.callback_driven_transport() || !self.backend.is_open() {
+            self.emit_tracked(Event::Resumed);
+        }
     }
 
     fn do_pause(&mut self) {
@@ -810,22 +933,50 @@ impl Control {
         }
         self.set_paused(true);
         self.idle_pause_at = None;
+        self.pause_fade_done = false;
+        self.eq_ring_done = false;
+        self.sh.pause_gen.fetch_add(1, Ordering::AcqRel);
         self.sh.pause_req.store(true, Ordering::Release);
-        self.pause_deadline = Some(Instant::now() + PAUSE_GRACE);
-        self.emit(Event::Paused);
+        // Cancel any superseded unemitted `Event::Resumed`.
+        self.scheduled_events
+            .retain(|(_, ev)| !matches!(ev, Event::Resumed));
+        let warm = self.backend.pause_warm_window();
+        let now = Instant::now();
+        self.pause_deadline = Some(now + PAUSE_GRACE + warm);
+        if !self.backend.callback_driven_transport() || !self.backend.is_open() {
+            self.pause_event_deadline = None;
+            self.emit_tracked(Event::Paused);
+        } else {
+            // `Event::Paused` will be scheduled at audible time once
+            // `CbEvent::PauseReady` arrives; keep a bounded fallback so a
+            // stalled device never wedges transport state.
+            self.pause_event_deadline = Some(now + PAUSE_GRACE);
+        }
     }
 
     fn handle(&mut self, cmd: Command) {
         match cmd {
             Command::Play { item, gen_id, slot } => {
                 self.idle_pause_at = None;
+                self.cancel_scheduled_transport();
+                // Send to decoder BEFORE opening/waking the device so file
+                // open / promotion overlaps OS stream wakeup.
+                let _ = self.dec_tx.send(DecCmd::Play { item, gen_id, slot });
                 if self.is_paused {
-                    self.do_resume();
+                    self.set_paused(false);
+                    self.pause_deadline = None;
+                    self.pause_event_deadline = None;
+                    self.pause_fade_done = false;
+                    self.eq_ring_done = false;
+                    self.sh.resume_gen.fetch_add(1, Ordering::AcqRel);
+                    self.sh.pause_req.store(false, Ordering::Release);
+                    if !self.backend.callback_driven_transport() {
+                        self.emit_tracked(Event::Resumed);
+                    }
                 }
                 if self.open_device() {
                     self.wake_device();
                 }
-                let _ = self.dec_tx.send(DecCmd::Play { item, gen_id, slot });
             }
             Command::SetNext(item, slot) => {
                 let _ = self.dec_tx.send(DecCmd::SetNext(item, slot));
@@ -843,17 +994,21 @@ impl Control {
                 }
             }
             Command::Stop { gen_id } => {
+                self.cancel_scheduled_transport();
                 let was_paused = self.is_paused;
                 if was_paused {
                     // Leave the device paused; the flush is applied when it
                     // next runs.
                     self.set_paused(false);
                     self.pause_deadline = None;
+                    self.pause_event_deadline = None;
+                    self.pause_fade_done = false;
+                    self.eq_ring_done = false;
                     self.sh.pause_req.store(false, Ordering::Release);
                 }
                 let _ = self.dec_tx.send(DecCmd::Stop { gen_id });
                 self.idle_pause_at = Some(Instant::now() + IDLE_PAUSE_DELAY);
-                self.emit(Event::Stopped);
+                self.emit_tracked(Event::Stopped);
             }
             Command::SetFx {
                 id,
@@ -894,39 +1049,101 @@ impl Control {
     fn poll_callback(&mut self) {
         while let Ok(event) = self.cb_events.pop() {
             match event {
-                CbEvent::Started(id) => {
+                CbEvent::Started { id, offset_frames } => {
                     let duration = self.duration_of(id);
-                    self.emit(Event::Started { id, duration });
+                    let due = self.audible_at(offset_frames);
+                    self.schedule_event(due, Event::Started { id, duration });
                 }
-                CbEvent::Changed { from, to } => {
+                CbEvent::Changed {
+                    from,
+                    to,
+                    offset_frames,
+                } => {
                     let duration = self.duration_of(to);
-                    self.emit(Event::TrackChanged { from, to, duration });
+                    let due = self.audible_at(offset_frames);
+                    self.schedule_event(due, Event::TrackChanged { from, to, duration });
                 }
-                CbEvent::Ended(id) => {
-                    self.emit(Event::Ended { id });
-                    self.emit(Event::QueueEmpty);
+                CbEvent::Ended { id, offset_frames } => {
+                    let due = self.audible_at(offset_frames);
+                    self.schedule_event(due, Event::Ended { id });
+                    self.schedule_event(due, Event::QueueEmpty);
                     // The last frames are rendered, not heard: pausing
                     // before the device plays out its buffer cuts the tail.
                     let latency = self.clock.get().map_or(Duration::ZERO, PlayClock::latency);
                     self.idle_pause_at = Some(Instant::now() + IDLE_PAUSE_DELAY + latency);
                 }
-                CbEvent::PauseReady => {
-                    if self.is_paused && !self.device_paused {
-                        // The fade is rendered, not heard: let the device
-                        // play out its buffer first, or pausing cuts the
-                        // music before the fade and resuming plays the rest.
-                        let latency = self.clock.get().map_or(Duration::ZERO, PlayClock::latency);
-                        if latency.is_zero() {
-                            self.backend.pause();
-                            self.device_paused = true;
-                            self.pause_deadline = None;
-                        } else {
-                            self.pause_deadline = Some(Instant::now() + latency);
+                CbEvent::PauseReady { offset_frames } => {
+                    if self.is_paused {
+                        self.pause_fade_done = true;
+                        self.pause_event_deadline = None;
+                        let due = self.audible_at(offset_frames);
+                        if self.backend.callback_driven_transport()
+                            && !self.emitted_paused
+                            && !self
+                                .scheduled_events
+                                .iter()
+                                .any(|(_, ev)| matches!(ev, Event::Paused))
+                        {
+                            self.schedule_event(due, Event::Paused);
+                        }
+                        if !self.device_paused {
+                            let warm = self.backend.pause_warm_window();
+                            if !warm.is_zero() {
+                                // Keep OS stream warm for rapid Pause<->Resume taps.
+                                self.pause_deadline = Some(due + warm);
+                            } else if self.eq_ring_done {
+                                let latency =
+                                    self.clock.get().map_or(Duration::ZERO, PlayClock::latency);
+                                if latency.is_zero() {
+                                    self.backend.pause();
+                                    self.device_paused = true;
+                                    self.pause_deadline = None;
+                                } else {
+                                    self.pause_deadline = Some(due);
+                                }
+                            }
+                        }
+                    }
+                }
+                CbEvent::EqRingDone => {
+                    if self.is_paused {
+                        self.eq_ring_done = true;
+                        if self.pause_fade_done
+                            && !self.device_paused
+                            && self.backend.pause_warm_window().is_zero()
+                        {
+                            let latency =
+                                self.clock.get().map_or(Duration::ZERO, PlayClock::latency);
+                            if latency.is_zero() {
+                                self.backend.pause();
+                                self.device_paused = true;
+                                self.pause_deadline = None;
+                            } else {
+                                self.pause_deadline = Some(Instant::now() + latency);
+                            }
+                        }
+                    }
+                }
+                CbEvent::Resumed { offset_frames } => {
+                    if !self.is_paused && self.backend.callback_driven_transport() {
+                        let has_pending_pause = self
+                            .scheduled_events
+                            .iter()
+                            .any(|(_, ev)| matches!(ev, Event::Paused));
+                        if (self.emitted_paused || has_pending_pause)
+                            && !self
+                                .scheduled_events
+                                .iter()
+                                .any(|(_, ev)| matches!(ev, Event::Resumed))
+                        {
+                            let due = self.audible_at(offset_frames);
+                            self.schedule_event(due, Event::Resumed);
                         }
                     }
                 }
             }
         }
+        self.flush_scheduled(Instant::now());
     }
 
     fn poll_decoder(&mut self) {
@@ -957,6 +1174,16 @@ impl Control {
 
     fn tick(&mut self) {
         let now = Instant::now();
+        self.flush_scheduled(now);
+
+        if let Some(deadline) = self.pause_event_deadline
+            && now >= deadline
+        {
+            self.pause_event_deadline = None;
+            if self.is_paused && !self.emitted_paused {
+                self.emit_tracked(Event::Paused);
+            }
+        }
 
         if let Some(deadline) = self.pause_deadline
             && now >= deadline
@@ -977,7 +1204,11 @@ impl Control {
             }
         }
 
-        if !self.is_paused && now.duration_since(self.last_position) >= POSITION_INTERVAL {
+        if !self.is_paused
+            && !self.emitted_paused
+            && self.scheduled_events.is_empty()
+            && now.duration_since(self.last_position) >= POSITION_INTERVAL
+        {
             self.last_position = now;
             // A loaded item that does not move (the ring ran dry) is reported
             // too: its position standing still tells a stall.
@@ -1262,5 +1493,265 @@ mod tests {
                 "unexpected error after set_fx interruption: {ev:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_options_use_low_latency_buffer_and_sub_block_cap() {
+        let opts = PlayerOptions::default();
+        assert_eq!(opts.output.max_block_frames, Some(MAX_BLOCK_FRAMES));
+        #[cfg(target_os = "android")]
+        assert_eq!(opts.output.buffer, Buffer::Driver);
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(
+            opts.output.buffer,
+            Buffer::Fixed(BufferSize::Duration(Duration::from_millis(35)))
+        );
+    }
+
+    struct TestLiveBackend {
+        paused: Arc<AtomicBool>,
+        pause_calls: Arc<AtomicU64>,
+        warm_window: Duration,
+    }
+
+    impl Backend for TestLiveBackend {
+        fn ensure_open(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn is_open(&self) -> bool {
+            true
+        }
+        fn pause(&mut self) {
+            self.paused.store(true, Ordering::Release);
+            self.pause_calls.fetch_add(1, Ordering::AcqRel);
+        }
+        fn resume(&mut self) {
+            self.paused.store(false, Ordering::Release);
+        }
+        fn maintain(&mut self) -> Vec<BackendNote> {
+            Vec::new()
+        }
+        fn callback_driven_transport(&self) -> bool {
+            true
+        }
+        fn pause_warm_window(&self) -> Duration {
+            self.warm_window
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for condition");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn recv_matching(
+        events: &Receiver<Event>,
+        timeout: Duration,
+        mut pred: impl FnMut(&Event) -> bool,
+    ) -> Event {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for matching event");
+            let ev = events
+                .recv_timeout(rem)
+                .expect("timed out waiting for matching event");
+            if pred(&ev) {
+                return ev;
+            }
+        }
+    }
+
+    struct CursorWav(io::Cursor<Vec<u8>>);
+    impl Read for CursorWav {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Seek for CursorWav {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+    impl ByteSource for CursorWav {
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.0.get_ref().len() as u64)
+        }
+        fn format_hint(&self) -> &str {
+            "wav"
+        }
+    }
+
+    #[test]
+    fn live_backend_delays_transport_events_by_latency_and_cancels_rapid_spam() {
+        let parts = Parts::new();
+        let paused = Arc::new(AtomicBool::new(false));
+        let pause_calls = Arc::new(AtomicU64::new(0));
+        let manual = Arc::new(ManualClock::default());
+        manual.set_latency(Duration::from_millis(120));
+        let _ = parts.clock.set(PlayClock::Manual(Arc::clone(&manual)));
+        let mut device = OfflineDevice::new(
+            OfflineOptions::default(),
+            RenderHandle(Arc::clone(&parts.renderer)),
+            manual,
+            Arc::clone(&paused),
+            Arc::clone(&parts.shared),
+        );
+        let backend = TestLiveBackend {
+            paused: Arc::clone(&paused),
+            pause_calls: Arc::clone(&pause_calls),
+            warm_window: Duration::from_millis(200),
+        };
+        let (player, events) = parts.start(Box::new(backend), None).unwrap();
+
+        let wav = silent_wav(4);
+        player.play(PlayItem::stream(
+            1,
+            Box::new(move || Ok(Box::new(CursorWav(io::Cursor::new(wav))))),
+        ));
+        let _ = device.render(2048);
+        let render_t = Instant::now();
+        // Must NOT fire immediately before the 120 ms output latency elapses.
+        assert!(
+            events
+                .try_iter()
+                .all(|e| !matches!(e, Event::Started { .. })),
+            "Started emitted before audio latency elapsed"
+        );
+        let ev = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::Started { id: 1, .. })
+        });
+        assert!(matches!(ev, Event::Started { id: 1, .. }));
+        assert!(
+            render_t.elapsed() >= Duration::from_millis(70),
+            "Started arrived too early: {:?}",
+            render_t.elapsed()
+        );
+
+        // Pause: Event::Paused must wait for fade + latency, and device must stay warm!
+        player.pause();
+        wait_until(Duration::from_secs(2), || player.is_paused());
+        let pause_t = Instant::now();
+        let _ = device.render(1024);
+        assert!(
+            events.try_iter().all(|e| e != Event::Paused),
+            "Paused emitted before audio latency elapsed"
+        );
+        let _ = recv_matching(&events, Duration::from_secs(2), |e| *e == Event::Paused);
+        assert!(
+            pause_t.elapsed() >= Duration::from_millis(70),
+            "Paused arrived too early: {:?}",
+            pause_t.elapsed()
+        );
+        assert_eq!(
+            pause_calls.load(Ordering::Acquire),
+            0,
+            "stream must stay warm inside PAUSE_WARM_WINDOW"
+        );
+
+        // Resume inside warm window: zero OS pause/resume calls, audible-timed Event::Resumed.
+        player.resume();
+        wait_until(Duration::from_secs(2), || !player.is_paused());
+        let resume_t = Instant::now();
+        let _ = device.render(1024);
+        assert!(
+            events.try_iter().all(|e| e != Event::Resumed),
+            "Resumed emitted before audio latency elapsed"
+        );
+        let _ = recv_matching(&events, Duration::from_secs(2), |e| *e == Event::Resumed);
+        assert!(
+            resume_t.elapsed() >= Duration::from_millis(70),
+            "Resumed arrived too early: {:?}",
+            resume_t.elapsed()
+        );
+        assert_eq!(pause_calls.load(Ordering::Acquire), 0);
+
+        // Sub-latency Pause -> Resume spam cancels queued Event::Paused cleanly.
+        player.pause();
+        wait_until(Duration::from_secs(2), || player.is_paused());
+        let _ = device.render(1024);
+        std::thread::sleep(Duration::from_millis(10));
+        player.resume();
+        wait_until(Duration::from_secs(2), || !player.is_paused());
+        let _ = device.render(1024);
+        std::thread::sleep(Duration::from_millis(160));
+        let leaked: Vec<_> = events
+            .try_iter()
+            .filter(|e| matches!(e, Event::Paused | Event::Resumed))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "superseded Pause->Resume spam leaked events: {leaked:?}"
+        );
+
+        // Letting a pause sit past the warm window eventually pauses the device.
+        player.pause();
+        wait_until(Duration::from_secs(2), || player.is_paused());
+        let _ = device.render(1024);
+        let _ = recv_matching(&events, Duration::from_secs(2), |e| *e == Event::Paused);
+        wait_until(Duration::from_secs(2), || pause_calls.load(Ordering::Acquire) >= 1);
+    }
+
+    #[test]
+    fn manual_play_reuses_preloaded_next_stream_without_reopening() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (player, events, mut dev) = Player::offline(OfflineOptions::default()).unwrap();
+        let wav1 = silent_wav(3);
+        let wav2 = silent_wav(3);
+        let opens = Arc::new(AtomicUsize::new(0));
+
+        player.play(
+            PlayItem::stream(
+                1,
+                Box::new(move || Ok(Box::new(CursorWav(io::Cursor::new(wav1))))),
+            )
+            .with_source_key("svc:track-1"),
+        );
+
+        let opens_next = Arc::clone(&opens);
+        let wav2_next = wav2.clone();
+        player.set_next(
+            PlayItem::stream(
+                2,
+                Box::new(move || {
+                    opens_next.fetch_add(1, Ordering::AcqRel);
+                    Ok(Box::new(CursorWav(io::Cursor::new(wav2_next))))
+                }),
+            )
+            .with_source_key("svc:track-2"),
+        );
+
+        let _ = dev.render(2048);
+        wait_until(Duration::from_secs(2), || opens.load(Ordering::Acquire) == 1);
+        // Give decoder a moment to receive DecCmd::Opened and store self.next.
+        std::thread::sleep(Duration::from_millis(30));
+
+        let opens_play = Arc::clone(&opens);
+        player.play(
+            PlayItem::stream(
+                2,
+                Box::new(move || {
+                    opens_play.fetch_add(1, Ordering::AcqRel);
+                    Ok(Box::new(CursorWav(io::Cursor::new(wav2))))
+                }),
+            )
+            .with_source_key("svc:track-2"),
+        );
+
+        let _ = dev.render(4096);
+        let ev = recv_matching(&events, Duration::from_secs(2), |e| {
+            matches!(e, Event::TrackChanged { from: 1, to: 2, .. })
+        });
+        assert!(matches!(ev, Event::TrackChanged { from: 1, to: 2, .. }));
+        assert_eq!(
+            opens.load(Ordering::Acquire),
+            1,
+            "manual Play should promote preloaded next without reopening"
+        );
     }
 }

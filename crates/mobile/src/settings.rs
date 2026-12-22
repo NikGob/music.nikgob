@@ -1,33 +1,31 @@
-//! Mobile Settings redesigned for one-handed phone ergonomics in Material 3
-//! Expressive style: quick top appearance controls, grouped category cards with
-//! clean native icons, and dedicated native mobile sub-screens for Player &
-//! Appearance, Lyrics, Sound, Library, Downloads & Storage, Services, Mesh, and
-//! System/Advanced (keeping the full desktop settings page as a power-user
-//! fallback).
+//! Phone settings. Each destination keeps its own scroll position. Connected
+//! cards measure the localized content before allocating space for controls.
 
-use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::settings::{settings_choices_in, settings_row_labels_in};
-use nikgob_core::i18n::{common, downloads_in, errors, mesh as i18n_mesh, mobile, mobile_in, nav, settings_in, settings_tabs_in, update_in};
-use nikgob_core::streaming::{Account, LoginInput, Service};
+use std::sync::Arc;
+
+use egui::{Color32, Galley, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
+use nikgob_core::i18n::settings::settings_choices_in;
+use nikgob_core::i18n::{mesh_in, mobile, mobile_in, nav_in, search, settings_tabs, settings_tabs_in};
+use nikgob_core::streaming::{Account, LoginInput, LoginPrompt, Service};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{
-    Button, Dialog, IconButton, LoadingIndicator, Menu, MenuItem, Size, Slider, Style, Switch, TextField, anim,
+    BottomSheet, Button, Dialog, IconButton, LoadingIndicator, Menu, MenuItem, Size, Slider, Style,
+    Switch, TextField, anim, sheet, wavy_progress, wavy_progress_indeterminate,
 };
 use nikgob_md3e::screens::phone;
-use nikgob_md3e::{Icon, Theme, TypeRole};
+use nikgob_md3e::{Icon, Theme, TypeRole, TypeStyle};
 use nikgob_view::{
-    Ambient, Command, CoverShape, DownloadsTab, LIKED_PLAYLIST, LangPref, Locale, MeshPairing, MeshProfile, MeshTransfer, PrefPatch, Prefs,
-    Route, SourceKey, StorageView, ThemeMode, UpdateStatus, ViewState, kind_label,
+    AccountView, AlbumDate, Ambient, Command, CoverShape, DownloadsTab, LIKED_PLAYLIST, LangPref,
+    Locale, MeshProfile, MeshTransfer, MeshView, NormalizationMode, PrefPatch, Prefs, Route, StorageView,
+    ThemeMode, UpdateStatus, UpdateView, ViewState, eq_preset_of, eq_presets_in, kind_label, size_in,
 };
 
 use crate::parts::{self, PageOut};
 use crate::{PageFrame, detail, text};
 
 const ROW_H: f32 = 56.0;
-const SUB_ROW_H: f32 = 66.0;
-const CAT_ROW_H: f32 = 68.0;
-/// Space between rows within a grouped card.
-const ROW_GAP: f32 = 3.0;
+const SUB_ROW_H: f32 = 72.0;
+const ROW_GAP: f32 = 2.0;
 /// Outer and inner corner radii of a grouped card.
 const GROUP_END: f32 = 20.0;
 const GROUP_INNER: f32 = 4.0;
@@ -46,17 +44,17 @@ pub enum SubPage {
 }
 
 impl SubPage {
-    fn title(self) -> &'static str {
-        let m = mobile();
+    fn title(self, loc: Locale) -> &'static str {
+        let t = words(loc);
         match self {
-            Self::PlayerLook => m.cat_player_look,
-            Self::Lyrics => m.cat_lyrics,
-            Self::Sound => m.cat_sound,
-            Self::Library => m.cat_library,
-            Self::Storage => m.cat_storage,
-            Self::Services => m.cat_services,
-            Self::Mesh => m.cat_mesh,
-            Self::System => m.cat_system,
+            Self::PlayerLook => t("Тема и плеер", "Theme & player"),
+            Self::Lyrics => t("Текст песен", "Lyrics"),
+            Self::Sound => t("Звук и воспроизведение", "Sound & playback"),
+            Self::Library => t("Библиотека и миксы", "Library & mixes"),
+            Self::Storage => t("Загрузки и память", "Downloads & storage"),
+            Self::Services => t("Сервисы и аккаунты", "Services & accounts"),
+            Self::Mesh => t("Устройства и Mesh", "Devices & Mesh"),
+            Self::System => t("О приложении", "About"),
         }
     }
 
@@ -82,33 +80,11 @@ fn row_radii(i: usize, n: usize) -> Radii {
     Radii([top, top, bottom, bottom])
 }
 
-/// A group's title: the primary colour, over its rows.
-fn group_title(ui: &mut Ui, title: &str) {
-    let theme = Theme::get(ui.ctx());
-    ui.add_space(12.0);
-    let style = TypeRole::TitleSmall.emphasized();
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), style.line_height + 10.0), Sense::hover());
-    text::paint_line(ui, pos2(r.left() + 28.0, r.top()), title, style, theme.scheme.primary, r.width() - 44.0);
-}
-
-/// Row `i` of a group of `n` with custom height `h`: its card with the page's
-/// margins (a press lights it). Returns the card and its response.
-fn group_row_h(ui: &mut Ui, id: Id, i: usize, n: usize, h: f32, sense: Sense) -> (Rect, egui::Response) {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + ROW_GAP), Sense::hover());
-    let card = Rect::from_min_size(pos2(slot.left() + 16.0, slot.top()), vec2((slot.width() - 32.0).max(64.0), h));
-    let resp = ui.interact(card, id, sense);
-    let radii = row_radii(i, n);
-    paint::container(ui.painter(), card, radii, s.surface_container, Stroke::NONE);
-    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
-    paint::state_layer(ui.painter(), card, radii, s.on_surface, layer);
-    (card, resp)
-}
-
-/// Standard 56 dp grouped row.
-fn group_row(ui: &mut Ui, id: Id, i: usize, n: usize, sense: Sense) -> (Rect, egui::Response) {
-    group_row_h(ui, id, i, n, ROW_H, sense)
+fn words(loc: Locale) -> impl Fn(&'static str, &'static str) -> &'static str {
+    move |ru, en| match loc {
+        Locale::Ru => ru,
+        Locale::En => en,
+    }
 }
 
 pub(crate) const SPOTIFY_DASHBOARD_URL: &str = "https://developer.spotify.com/dashboard";
@@ -127,13 +103,18 @@ struct PurgeAsk {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CopiedTag {
     RedirectUri,
-    LoginUrl,
+    LoginUrl(Service),
+}
+
+struct Pending {
+    before: Prefs,
+    after: Prefs,
+    at: f64,
 }
 
 #[derive(Default)]
 pub struct Settings {
     sub: Option<SubPage>,
-    ticket: String,
     spotify_client_id: String,
     spotify_edit_id: bool,
     advanced_open: bool,
@@ -141,6 +122,9 @@ pub struct Settings {
     #[cfg(not(target_os = "android"))]
     soundcloud_token: String,
     purge_ask: Option<PurgeAsk>,
+    spotify_setup: bool,
+    name_draft: Option<String>,
+    pending: Vec<Pending>,
 }
 
 /// An invitation as pasted: the `nkm1…` ticket inside whatever came with
@@ -186,1205 +170,547 @@ impl Settings {
         self.sub.take().is_some()
     }
 
+    fn shown_prefs(&mut self, runtime: &Prefs, now: f64) -> Prefs {
+        let mut shown = runtime.clone();
+        self.pending.retain(|edit| {
+            if now - edit.at >= 3.0 {
+                return false;
+            }
+            let mut merged = shown.clone();
+            merged.merge_edit(&edit.before, &edit.after);
+            let waiting = merged != shown;
+            shown = merged;
+            waiting
+        });
+        shown
+    }
+
+    // Only commands emitted by this page participate. Acknowledging one field
+    // must release it even if a different edit is still in flight.
+    fn remember(&mut self, mut before: Prefs, commands: &[Command], at: f64) {
+        for cmd in commands {
+            if let Command::SetPref(patch) = cmd {
+                let mut after = before.clone();
+                patch.apply(&mut after);
+                if after != before {
+                    self.pending.push(Pending { before, after: after.clone(), at });
+                    before = after;
+                }
+            }
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
         let mut page = PageOut::default();
         let rect = frame.rect;
         let theme = Theme::get(ui.ctx());
         let s = theme.scheme;
         let head = Rect::from_min_size(pos2(rect.left(), rect.top() + frame.top), vec2(rect.width(), parts::BAR_H));
-
-        if let Some(sub) = self.sub {
-            let back_r = Rect::from_min_size(pos2(head.left() + 4.0, head.center().y - 24.0), vec2(48.0, 48.0));
-            if parts::put(ui, back_r, IconButton::new(Icon::ArrowBack).id_salt("set-sub-back")).clicked() {
-                // The app's own back: it closes the sub-screen and plays the
-                // same slide out the system's back gesture does.
+        let now = anim::now(ui.ctx());
+        let p = self.shown_prefs(&state.prefs, now);
+        let loc = p.resolved_locale();
+        let start = out.len();
+        let (x, title) = if let Some(sub) = self.sub {
+            let back = Rect::from_min_size(pos2(head.left() + 4.0, head.center().y - 24.0), vec2(48.0, 48.0));
+            if parts::put(ui, back, IconButton::new(Icon::ArrowBack).id_salt("set-sub-back")).clicked() {
                 page.back = true;
             }
-            let style = TypeRole::TitleLarge.emphasized();
-            text::paint_line(
-                ui,
-                pos2(back_r.right() + 4.0, head.center().y - style.line_height * 0.5),
-                sub.title(),
-                style,
-                s.on_surface,
-                (head.right() - 16.0 - (back_r.right() + 4.0)).max(48.0),
-            );
+            (head.left() + 56.0, sub.title(loc))
         } else {
-            let style = TypeRole::TitleLarge.emphasized();
-            text::paint_line(
-                ui,
-                pos2(head.left() + 16.0, head.center().y - style.line_height * 0.5),
-                nav().settings,
-                style,
-                s.on_surface,
-                head.width() - 32.0,
-            );
-        }
+            (head.left() + 16.0, nav_in(loc).settings)
+        };
+        let g = settings_text(ui, title, TypeRole::TitleLarge.emphasized(), s.on_surface, head.right() - x - 16.0);
+        ui.painter().galley(pos2(x, head.center().y - g.size().y * 0.5), g, s.on_surface);
 
         let body = Rect::from_min_max(pos2(rect.left(), head.bottom()), rect.max);
         let scroll_salt = ("phone-settings-scroll", self.sub);
         let mut bui = ui.new_child(UiBuilder::new().max_rect(body).id_salt(("phone-settings", self.sub)));
         bui.set_clip_rect(body.intersect(ui.clip_rect()));
+        let clearance = settings_bottom_clearance(ui.ctx(), frame, &state.update, self.has_dialog());
         crate::scroll(&bui, scroll_salt, frame.reset).show(&mut bui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             match self.sub {
-                None => self.root(ui, body, state, out),
-                Some(SubPage::PlayerLook) => self.sub_player_look(ui, state, out),
-                Some(SubPage::Lyrics) => self.sub_lyrics(ui, state, out),
-                Some(SubPage::Sound) => self.sub_sound(ui, state, out),
-                Some(SubPage::Library) => self.sub_library(ui, state, out),
-                Some(SubPage::Storage) => self.sub_storage(ui, state, out, &mut page),
-                Some(SubPage::Services) => self.sub_services(ui, state, out, &mut page),
-                Some(SubPage::Mesh) => self.mesh(ui, state, out, &mut page),
-                Some(SubPage::System) => self.sub_system(ui, body, state, out, &mut page),
+                None => self.root(ui, body, state, &p, out),
+                Some(SubPage::PlayerLook) => player_look(ui, state, &p, out),
+                Some(SubPage::Lyrics) => lyrics(ui, state, &p, out),
+                Some(SubPage::Sound) => sound(ui, state, &p, out),
+                Some(SubPage::Library) => library(ui, state, &p, out),
+                Some(SubPage::Storage) => self.storage(ui, state, &p, out, &mut page),
+                Some(SubPage::Services) => self.services(ui, state, &p, out, &mut page),
+                Some(SubPage::Mesh) => self.mesh(ui, state, loc, out, &mut page),
+                Some(SubPage::System) => self.system(ui, state, &p, out),
             }
-            ui.add_space(24.0 + frame.bottom_pad);
+            ui.add_space(24.0 + clearance);
         });
         self.show_purge_dialog(ui.ctx(), state, out);
+        self.remember(p, &out[start..], now);
+        if let Some(edit) = self.pending.first() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((edit.at + 3.0 - now).max(0.0)));
+        }
         page
     }
 
-    /// Root mobile Settings: clean Appearance top group, dedicated Network & Mode
-    /// group, Streaming & Devices (no duplicate Services rows), Player, Storage,
-    /// and System/Updates (zero desktop-only settings or duplicate controls).
-    fn root(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>) {
-        let loc = state.prefs.resolved_locale();
-        let m = mobile_in(loc);
-        self.look(ui, state, out);
-        self.network_mode(ui, state, out);
-
-        // Streaming & Devices right up front without duplicate rows for the same page.
-        let streaming_group = match loc {
-            Locale::Ru => "Стриминг и устройства",
-            Locale::En => "Streaming & devices",
-        };
-        group_title(ui, streaming_group);
-        let svc_sub = self.services_subtitle(state);
-        if category_row(ui, "set-cat-services", (0, 2), Icon::CloudDownload, m.cat_services, &svc_sub) {
-            self.sub = Some(SubPage::Services);
-        }
-        let mesh_sub = self.mesh_subtitle(state);
-        if category_row(ui, "set-cat-mesh", (1, 2), Icon::Sync, m.cat_mesh, &mesh_sub) {
-            self.sub = Some(SubPage::Mesh);
-        }
-
-        group_title(ui, m.group_player);
-        if category_row(ui, "set-cat-player", (0, 3), Icon::AutoAwesome, m.cat_player_look, m.cat_player_look_sub) {
-            self.sub = Some(SubPage::PlayerLook);
-        }
-        if category_row(ui, "set-cat-lyrics", (1, 3), Icon::Lyrics, m.cat_lyrics, m.cat_lyrics_sub) {
-            self.sub = Some(SubPage::Lyrics);
-        }
-        if category_row(ui, "set-cat-sound", (2, 3), Icon::Equalizer, m.cat_sound, m.cat_sound_sub) {
-            self.sub = Some(SubPage::Sound);
-        }
-
-        group_title(ui, m.group_storage);
-        if category_row(ui, "set-cat-library", (0, 2), Icon::LibraryMusic, m.cat_library, m.cat_library_sub) {
-            self.sub = Some(SubPage::Library);
-        }
-        if category_row(ui, "set-cat-storage", (1, 2), Icon::Download, m.cat_storage, m.cat_storage_sub) {
-            self.sub = Some(SubPage::Storage);
-        }
-
-        group_title(ui, common().more);
-        let sys_sub = self.system_subtitle(state);
-        if category_row(ui, "set-cat-system", (0, 1), Icon::Tune, m.cat_system, &sys_sub) {
-            self.sub = Some(SubPage::System);
-        }
-        ui.add_space(16.0);
-        nikgob_md3e::screens::brand::made_by(ui, body.x_range());
-    }
-
-    fn services_subtitle(&self, state: &ViewState) -> String {
-        let loc = state.prefs.resolved_locale();
-        let mut connected = Vec::new();
-        for service in [Service::Spotify, Service::Youtube, Service::Soundcloud] {
-            if let Some(acc) = state.account(service)
-                && let Account::LoggedIn { name, audio, .. } = &acc.account
-            {
-                if service == Service::Spotify && !audio {
-                    connected.push(match loc {
-                        Locale::Ru => format!("Spotify · {name} (включить звук)"),
-                        Locale::En => format!("Spotify · {name} (enable audio)"),
-                    });
-                } else {
-                    connected.push(format!("{} · {name}", service.display_name()));
-                }
-            }
-        }
-        if !connected.is_empty() {
-            return connected.join(" · ");
-        }
-        "Spotify, YouTube Music, SoundCloud, Deezer".to_owned()
-    }
-
-    fn system_subtitle(&self, state: &ViewState) -> String {
-        let loc = state.prefs.resolved_locale();
-        let u = update_in(loc);
-        let ver = format!("v{}", state.update.current_version);
-        match &state.update.status {
-            UpdateStatus::Available(offer) => format!("{ver} → v{}", offer.version),
-            UpdateStatus::Downloading { version, received, total } => {
-                let pct = total
-                    .filter(|t| *t > 0)
-                    .map(|t| format!(" {}%", (received.saturating_mul(100) / t).min(100)))
-                    .unwrap_or_default();
-                format!("v{version} · {}{pct}", u.downloading)
-            }
-            UpdateStatus::ReadyToInstall { version, .. } => format!("{ver} · {} v{version}", u.install_apk_btn),
-            _ => match loc {
-                Locale::Ru => format!("{ver} · Обновления, первый запуск, расширенные"),
-                Locale::En => format!("{ver} · Updates, setup wizard, advanced"),
-            },
-        }
-    }
-
-    fn mesh_subtitle(&self, state: &ViewState) -> String {
-        let loc = state.prefs.resolved_locale();
-        let mesh = &state.mesh;
-        if mesh.enabled && mesh.paired {
-            if let Some(sub) = this_mesh_subtitle(mesh, loc) {
-                return sub;
-            }
-        }
-        mobile_in(loc).cat_mesh_sub.to_owned()
-    }
-
-    fn look(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let p = &state.prefs;
+    fn root(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
+        use SubPage::*;
         let loc = p.resolved_locale();
-        let m = mobile_in(loc);
-        group_title(ui, m.group_look);
-        let lang_label = settings_in(loc).language_label;
-        if let Some(lang) = language_picker(ui, (0, 2), Icon::Tune, lang_label, p.language, loc) {
-            out.push(Command::SetPref(PrefPatch::Language(lang)));
-        }
-        let (r, _) = group_row(ui, Id::new("set-theme-row"), 1, 2, Sense::hover());
-        // 48 dp tall touch targets inside the 56 dp row.
-        let inner = r.shrink2(vec2(6.0, 4.0));
-        let modes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
-        let at = modes.iter().position(|mode| *mode == p.theme).unwrap_or(0);
-        if let Some(i) = segmented_bar(ui, "set-theme", inner, &[m.theme_system, m.theme_dark, m.theme_light], at) {
-            push_prefs(p, out, |n| n.theme = modes[i]);
-        }
-    }
-
-    fn network_mode(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let p = &state.prefs;
-        let loc = p.resolved_locale();
-        let m = mobile_in(loc);
-        let labels = settings_row_labels_in(loc);
-        let net_group = match loc {
-            Locale::Ru => "Сеть и режим",
-            Locale::En => "Network & mode",
-        };
-        group_title(ui, net_group);
-        if let Some(on) = switch_sub(ui, "set-root-offline", (0, 2), Icon::DownloadDone, m.offline_mode, m.offline_mode_sub, p.offline_mode) {
-            out.push(Command::SetPref(PrefPatch::OfflineMode(on)));
-        }
-        let low_bw_sub = match loc {
-            Locale::Ru => "Без фоновых загрузок и синка",
-            Locale::En => "Pauses background downloads and sync",
-        };
-        if let Some(on) = switch_sub(ui, "set-root-low-bw", (1, 2), Icon::Sync, labels.low_bandwidth, low_bw_sub, p.low_bandwidth) {
-            out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
-        }
-    }
-
-    /// Sub-screen: Appearance & Player (Search placement, Cover gestures, Cover
-    /// shape & effects, Wavy progress bar, Ambient glow, Bitrate).
-    fn sub_player_look(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
-        let p = &state.prefs;
-        let loc = p.resolved_locale();
-
-        group_title(ui, m.group_navigation);
-        let search_at = if p.mobile_search_in_bar { 0 } else { 1 };
-        if let Some(i) = connected_card(
-            ui,
-            "set-search-place",
-            (0, 1),
-            Icon::Search,
-            m.search_placement,
-            &[m.search_in_bar, m.search_on_top],
-            search_at,
-        ) {
-            out.push(Command::SetPref(PrefPatch::MobileSearchInBar(i == 0)));
-        }
-
-        group_title(ui, m.group_player);
-        if let Some(on) = switch_sub(ui, "set-cover-gestures", (0, 8), Icon::Tune, m.cover_gestures_title, m.cover_gestures_sub, p.mobile_cover_gestures) {
-            out.push(Command::SetPref(PrefPatch::MobileCoverGestures(on)));
-        }
-        if let Some(shape) = cover_shape_picker(ui, (1, 8), m.cover_shape, p.cover_shape, loc) {
-            push_prefs(p, out, |n| n.cover_shape = shape);
-        }
-        if let Some(on) = switch(ui, "set-cover-spin", (2, 8), Icon::Refresh, m.cover_spin, p.cover_spin) {
-            push_prefs(p, out, |n| n.cover_spin = on);
-        }
-        if let Some(on) = switch(ui, "set-cover-pulse", (3, 8), Icon::GraphicEq, m.cover_pulse, p.cover_pulse) {
-            push_prefs(p, out, |n| n.cover_pulse = on);
-        }
-        if let Some(on) = switch(ui, "set-cover-pause-morph", (4, 8), Icon::Album, m.cover_pause_morph, p.cover_pause_morph) {
-            push_prefs(p, out, |n| n.cover_pause_morph = on);
-        }
-        if let Some(on) = switch(ui, "set-progress-wave", (5, 8), Icon::Equalizer, m.progress_wave, p.progress_wave) {
-            push_prefs(p, out, |n| n.progress_wave = on);
-        }
-        let amb_choices = settings_choices_in(loc).ambient;
-        let amb_modes = [Ambient::Off, Ambient::Glow, Ambient::Reactive];
-        let amb_at = amb_modes.iter().position(|&a| a == p.ambient).unwrap_or(2);
-        if let Some(i) = connected_card(
-            ui,
-            "set-ambient",
-            (6, 8),
-            Icon::AutoAwesome,
-            m.ambient_bg,
-            &[amb_choices[0].label, amb_choices[1].label, amb_choices[2].label],
-            amb_at,
-        ) {
-            push_prefs(p, out, |n| n.ambient = amb_modes[i]);
-        }
-        if let Some(on) = switch(ui, "set-show-bitrate", (7, 8), Icon::Info, m.show_bitrate, p.show_bitrate) {
-            push_prefs(p, out, |n| n.show_bitrate = on);
-        }
-    }
-
-    /// Sub-screen: Lyrics highlight style, unit, text scale, timing offset, and visual polish.
-    fn sub_lyrics(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
-        let p = &state.prefs;
-
-        group_title(ui, m.group_lyrics_style);
-        let style_at = (p.lyrics_style as usize).min(2);
-        if let Some(i) = connected_card(
-            ui,
-            "set-lyrics-style",
-            (0, 3),
-            Icon::Lyrics,
-            m.group_lyrics_style,
-            &[m.lyrics_style_karaoke, m.lyrics_style_focus, m.lyrics_style_wave],
-            style_at,
-        ) {
-            out.push(Command::SetPref(PrefPatch::LyricsStyle(i as u8)));
-        }
-        let unit_at = (p.lyrics_unit as usize).min(2);
-        if let Some(i) = connected_card(
-            ui,
-            "set-lyrics-unit",
-            (1, 3),
-            Icon::Tune,
-            m.lyrics_unit,
-            &[m.lyrics_unit_letters, m.lyrics_unit_syllables, m.lyrics_unit_words],
-            unit_at,
-        ) {
-            out.push(Command::SetPref(PrefPatch::LyricsUnit(i as u8)));
-        }
-        if let Some(on) = switch_sub(
-            ui,
-            "set-lyrics-wave-syl",
-            (2, 3),
-            Icon::Lyrics,
-            m.lyrics_wave_syllables_only,
-            m.lyrics_wave_syllables_only_sub,
-            p.wave_syllables_only,
-        ) {
-            out.push(Command::SetPref(PrefPatch::WaveSyllablesOnly(on)));
-        }
-
-        group_title(ui, m.group_lyrics_layout);
-        if let Some(v) = slider_card(
-            ui,
-            "set-lyrics-scale",
-            (0, 6),
-            Icon::Lyrics,
-            m.lyrics_scale,
-            p.lyrics_scale,
-            0.8..=1.4,
-            |v| format!("{}%", ((v * 20.0).round() * 5.0).clamp(80.0, 140.0) as u32),
-        ) && let Some(scale) = lyrics_scale_edit(p.lyrics_scale, v)
-        {
-            push_prefs(p, out, |n| n.lyrics_scale = scale);
-        }
-        if let Some(lead) = lead_stepper_card(ui, "set-lyrics-lead", (1, 6), Icon::Tune, m.lyrics_lead_label, p.lyrics_lead) {
-            out.push(Command::SetPref(PrefPatch::LyricsLead(lead)));
-        }
-        if let Some(on) = switch(ui, "set-lyrics-center", (2, 6), Icon::ViewList, m.lyrics_center, p.lyrics_align_center) {
-            out.push(Command::SetPref(PrefPatch::LyricsAlignCenter(on)));
-        }
-        if let Some(on) = switch(ui, "set-lyrics-soft", (3, 6), Icon::AutoAwesome, m.lyrics_soft_edges, p.lyrics_soft_edges) {
-            push_prefs(p, out, |n| n.lyrics_soft_edges = on);
-        }
-        if let Some(on) = switch(ui, "set-lyrics-glow", (4, 6), Icon::AutoAwesome, m.lyrics_glow, p.lyrics_glow) {
-            push_prefs(p, out, |n| n.lyrics_glow = on);
-        }
-        if let Some(on) = switch(ui, "set-lyrics-cascade", (5, 6), Icon::ViewList, m.lyrics_cascade, p.lyrics_cascade) {
-            push_prefs(p, out, |n| n.lyrics_cascade = on);
-        }
-        let loc = p.resolved_locale();
-        let row_labels = settings_row_labels_in(loc);
-        let tab_labels = settings_tabs_in(loc);
-        group_title(ui, tab_labels.g_lyrics_search);
-        if let Some(on) = switch(
-            ui,
-            "set-lyrics-from-streams",
-            (0, 1),
-            Icon::Lyrics,
-            row_labels.lyrics_from_streams,
-            p.lyrics_from_streams,
-        ) {
-            out.push(Command::SetPref(PrefPatch::LyricsFromStreams(on)));
-        }
-    }
-
-    /// Sub-screen: Sound & Playback.
-    fn sub_sound(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
-        let p = &state.prefs;
-
-        group_title(ui, m.group_playback);
-        if let Some(on) = switch(ui, "set-gapless", (0, 6), Icon::PlayArrow, m.gapless, p.gapless) {
-            push_prefs(p, out, |n| n.gapless = on);
-        }
-        if let Some(on) = switch(ui, "set-norm", (1, 6), Icon::VolumeUp, m.normalization, p.normalization) {
-            push_prefs(p, out, |n| n.normalization = on);
-        }
-        if let Some(on) = switch(ui, "set-autoplay", (2, 6), Icon::Radio, m.autoplay, p.autoplay) {
-            out.push(Command::SetPref(PrefPatch::Autoplay(on)));
-        }
-        if let Some(on) = switch(ui, "set-eq-on", (3, 6), Icon::Equalizer, m.equalizer, p.eq_on) {
-            push_prefs(p, out, |n| n.eq_on = on);
-        }
-        if let Some(on) = switch(ui, "set-speed-on", (4, 6), Icon::Tune, m.speed_control, p.speed_enabled) {
-            push_prefs(p, out, |n| n.speed_enabled = on);
-        }
-        if let Some(on) = switch(ui, "set-keep-timbre", (5, 6), Icon::GraphicEq, m.keep_timbre, p.keep_timbre) {
-            push_prefs(p, out, |n| n.keep_timbre = on);
-        }
-    }
-
-    /// Sub-screen: Library & Recommendations.
-    fn sub_library(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = mobile();
-        let p = &state.prefs;
-
-        group_title(ui, m.cat_library);
-        if let Some(on) = switch(ui, "set-mixes-dl", (0, 4), Icon::DownloadDone, m.mixes_downloaded_only, p.mixes_downloaded_only) {
-            push_prefs(p, out, |n| n.mixes_downloaded_only = on);
-        }
-        if let Some(on) = switch(ui, "set-lib-dl", (1, 4), Icon::LibraryMusic, m.library_only_downloaded, p.library_only_downloaded) {
-            push_prefs(p, out, |n| n.library_only_downloaded = on);
-        }
-        if let Some(on) = switch(ui, "set-like-dl", (2, 4), Icon::Download, m.like_downloads, p.like_downloads) {
-            push_prefs(p, out, |n| n.like_downloads = on);
-        }
-        if let Some(on) = switch(ui, "set-push-likes", (3, 4), Icon::Favorite, m.push_likes, p.push_likes) {
-            push_prefs(p, out, |n| n.push_likes = on);
-        }
-    }
-
-    /// Sub-screen: Downloads & Storage.
-    fn sub_storage(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>, page: &mut PageOut) {
-        let m = mobile();
-        let p = &state.prefs;
-        let loc = p.resolved_locale();
-        let st = &state.downloads.storage;
-        let has_flac_action = st.cleaning_lossless
-            || (p.phone_opus_only && (st.masters > 0 || st.lossless_bytes > 0));
-        let group_n = 6 + usize::from(has_flac_action);
-
-        group_title(ui, m.group_storage);
-        let active_profile = (state.mesh.enabled && state.mesh.paired && !state.mesh.this.id.is_empty())
-            .then_some((state.mesh.this.id.as_str(), state.mesh.this.profile));
-        let used = self.opus_storage_rows(ui, state, out, 0, group_n, active_profile);
-
-        let bitrates = [96u32, 128, 160, 192, 256, 320];
-        let br_idx = bitrates.iter().position(|b| *b == p.opus_bitrate).unwrap_or(3);
-        let br_labels: Vec<String> = bitrates.iter().map(|&b| mobile::fmt_kbps_in(loc, b)).collect();
-        let br_refs: Vec<&str> = br_labels.iter().map(String::as_str).collect();
-        if let Some(i) = menu_picker(ui, "set-opus-bitrate", (used, group_n), Icon::Tune, m.opus_bitrate, &br_refs, br_idx) {
-            push_prefs(p, out, |n| n.opus_bitrate = bitrates[i]);
-        }
-
-        let cache_opts = cache_options_in(loc, p.stream_cache_mb);
-        let cache_idx = cache_opts.iter().position(|(mb, _)| *mb == p.stream_cache_mb).unwrap_or(0);
-        let cache_labels: Vec<&str> = cache_opts.iter().map(|(_, l)| l.as_str()).collect();
-        if let Some(i) = menu_picker(ui, "set-stream-cache", (used + 1, group_n), Icon::Folder, m.stream_cache, &cache_labels, cache_idx) {
-            push_prefs(p, out, |n| n.stream_cache_mb = cache_opts[i].0);
-        }
-
-        let clear_label = match loc {
-            Locale::Ru => "Очистить кэш стримов",
-            Locale::En => "Clear stream cache",
-        };
-        let cache_val = if state.stream_cache_bytes > 0 {
-            nikgob_view::size_in(loc, state.stream_cache_bytes)
-        } else {
-            match loc {
-                Locale::Ru => "Пусто".to_owned(),
-                Locale::En => "Empty".to_owned(),
-            }
-        };
-        let clear_clicked = ui
-            .add_enabled_ui(state.stream_cache_bytes > 0, |ui| {
-                link(ui, "set-clear-cache", (used + 2, group_n), Icon::Delete, clear_label, Some(&cache_val))
-            })
-            .inner;
-        if clear_clicked {
-            out.push(Command::ClearStreamCache);
-        }
-
-        if let Some(on) = switch(ui, "set-download-toasts", (used + 3, group_n), Icon::Info, m.download_toasts, p.download_toasts) {
-            out.push(Command::SetPref(PrefPatch::DownloadToasts(on)));
-        }
-
-        let yt_title = settings_row_labels_in(loc).youtube_fallback;
-        let yt_sub = settings_choices_in(loc).youtube_fallback[usize::from(p.youtube_fallback)].label;
-        if let Some(on) = switch_sub(ui, "set-yt-fallback", (used + 4, group_n), Icon::Download, yt_title, yt_sub, p.youtube_fallback) {
-            push_prefs(p, out, |n| n.youtube_fallback = on);
-        }
-
-        let order = p.source_order();
-        let shown: Vec<(SourceKey, bool, Option<&str>)> = order
-            .iter()
-            .filter_map(|sw| {
-                let view = state.downloads.sources.iter().find(|v| v.key == sw.key)?;
-                view.available.then_some((sw.key, sw.on, view.status.as_deref()))
-            })
-            .collect();
-        if !shown.is_empty() {
-            group_title(ui, settings_tabs_in(loc).g_sources);
-            let n = shown.len();
-            for (i, (key, on, status)) in shown.into_iter().enumerate() {
-                let label = key.display_name_in(loc);
-                let salt = ("set-dl-src", key.as_str());
-                let flipped = match status {
-                    Some(sub) => switch_sub(ui, salt, (i, n), Icon::CloudDownload, label, sub, on),
-                    None => switch(ui, salt, (i, n), Icon::CloudDownload, label, on),
-                };
-                if let Some(next_on) = flipped {
-                    push_prefs(p, out, |prefs| {
-                        let mut next = prefs.source_order();
-                        if let Some(entry) = next.iter_mut().find(|s| s.key == key) {
-                            entry.on = next_on;
-                        }
-                        prefs.download_sources = next;
-                    });
-                }
-            }
-        }
-
-        group_title(ui, common().more);
-        if link(ui, "set-open-downloads", (0, 2), Icon::Download, m.open_downloads, None) {
-            page.nav = Some(Route::Downloads(DownloadsTab::Active));
-        }
-        if link(ui, "set-open-wishlist", (1, 2), Icon::CloudDownload, downloads_in(loc).tab_wishlist, None) {
-            page.nav = Some(Route::Downloads(DownloadsTab::Wishlist));
-        }
-    }
-
-    /// Sub-screen: Services & Accounts (Spotify up front, followed by YouTube
-    /// Music, SoundCloud, and service switches).
-    fn sub_services(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>, page: &mut PageOut) {
-        let loc = state.prefs.resolved_locale();
-        let m = mobile_in(loc);
-        let p = &state.prefs;
-        self.streaming_account(ui, state, Service::Spotify, out, page);
-        self.youtube(ui, state, out);
-        self.streaming_account(ui, state, Service::Soundcloud, out, page);
-        group_title(ui, m.group_services);
-        if let Some(on) = switch(ui, "set-svc-sp", (0, 4), Icon::MusicNote, "Spotify", p.spotify_enabled) {
-            push_prefs(p, out, |n| n.spotify_enabled = on);
-        }
-        if let Some(on) = switch(ui, "set-svc-yt", (1, 4), Icon::PlayArrow, "YouTube Music", p.youtube_enabled) {
-            push_prefs(p, out, |n| n.youtube_enabled = on);
-        }
-        if let Some(on) = switch(ui, "set-svc-sc", (2, 4), Icon::CloudDownload, "SoundCloud", p.soundcloud_enabled) {
-            push_prefs(p, out, |n| n.soundcloud_enabled = on);
-        }
-        if let Some(on) = switch(ui, "set-svc-dz", (3, 4), Icon::Album, "Deezer", p.deezer_enabled) {
-            push_prefs(p, out, |n| n.deezer_enabled = on);
-        }
-    }
-
-    fn is_copied_recently(&self, now: f64, tag: CopiedTag) -> bool {
-        self.copied_at.is_some_and(|(at, k)| k == tag && now - at < 2.5)
-    }
-
-    fn streaming_account(
-        &mut self,
-        ui: &mut Ui,
-        state: &ViewState,
-        service: Service,
-        out: &mut Vec<Command>,
-        page: &mut PageOut,
-    ) {
-        use nikgob_core::i18n::{common_in, errors_in, search, settings_tabs};
-
-        let Some(acc) = state.account(service) else { return };
-        let loc = state.prefs.resolved_locale();
-        let m = mobile_in(loc);
-        let tabs = settings_tabs_in(loc);
-        let now = anim::now(ui.ctx());
-        let spotify = service == Service::Spotify;
-        let key = service.as_str();
-        let label = service.display_name();
-        group_title(ui, label);
-        if !acc.registered {
-            parts::error(ui, tabs.not_in_this_build);
-            return;
-        }
-        if acc.busy || matches!(acc.account, Account::LoggingIn(_)) {
-            let (r, _) = group_row(ui, Id::new(("set-wait", key)), 0, 1, Sense::hover());
-            parts::put(ui, Rect::from_center_size(r.center(), vec2(32.0, 32.0)), LoadingIndicator::new().size(32.0));
-            if let Account::LoggingIn(Some(prompt)) = &acc.account {
-                let hint = match prompt {
-                    nikgob_view::LoginPrompt::OpenUrl(_) => tabs.finish_in_browser,
-                    nikgob_view::LoginPrompt::Window(hint) => hint.as_str(),
-                    _ => tabs.finish_in_window,
-                };
-                Self::service_note(ui, hint);
-                let login_url = match prompt {
-                    nikgob_view::LoginPrompt::OpenUrl(url) => Some(url.as_str()),
-                    _ => None,
-                };
-                let n_actions = 1 + if login_url.is_some() { 2 } else { 0 };
-                let mut row_i = 0;
-                if let Some(url) = login_url {
-                    let reopen_lbl = match loc {
-                        Locale::Ru => "Открыть браузер снова",
-                        Locale::En => "Open browser again",
-                    };
-                    if link(ui, &format!("set-{key}-reopen"), (row_i, n_actions), Icon::OpenInNew, reopen_lbl, None) {
-                        page.open_url = Some(url.to_owned());
-                    }
-                    row_i += 1;
-                    let copied = self.is_copied_recently(now, CopiedTag::LoginUrl);
-                    let copy_lbl = match loc {
-                        Locale::Ru => "Скопировать ссылку входа",
-                        Locale::En => "Copy sign-in link",
-                    };
-                    let copy_val = copied.then_some(match loc {
-                        Locale::Ru => "Скопировано",
-                        Locale::En => "Copied",
-                    });
-                    if link(ui, &format!("set-{key}-copy-url"), (row_i, n_actions), Icon::ContentCopy, copy_lbl, copy_val) {
-                        page.copy_text = Some(url.to_owned());
-                        self.copied_at = Some((now, CopiedTag::LoginUrl));
-                    }
-                    row_i += 1;
-                }
-                // A Spotify logout also revokes an existing library grant during playback setup.
-                let (id, action) =
-                    if spotify { ("set-sp-stop", m.sign_out) } else { ("set-sc-cancel", common_in(loc).cancel) };
-                if link(ui, id, (row_i, n_actions), Icon::Logout, action, None) {
-                    out.push(Command::StreamLogout(service));
-                }
-            }
-            return;
-        }
-
-        if let Account::LoggedIn { name, audio, .. } = &acc.account {
-            self.spotify_edit_id = false;
-            let needs_audio = spotify && !audio;
-            let has_retry_audio = spotify && acc.audio_refused_until_hm.is_some();
-            let total_rows = 2 + usize::from(needs_audio) + usize::from(has_retry_audio);
-            let mut row_i = 0;
-            if link(
-                ui,
-                &format!("set-{key}-out"),
-                (row_i, total_rows),
-                Icon::Logout,
-                name,
-                Some(m.sign_out),
-            ) {
-                out.push(Command::StreamLogout(service));
-            }
-            row_i += 1;
-            if needs_audio {
-                if link(ui, "set-sp-audio", (row_i, total_rows), Icon::VolumeUp, tabs.enable_sound, None) {
-                    out.push(Command::StreamLogin { service, input: LoginInput::Playback });
-                }
-                row_i += 1;
-            }
-            if has_retry_audio {
-                let retry_lbl = match loc {
-                    Locale::Ru => "Попробовать звук снова",
-                    Locale::En => "Retry Spotify audio",
-                };
-                if link(ui, "set-sp-retry-audio", (row_i, total_rows), Icon::Refresh, retry_lbl, None) {
-                    out.push(Command::RetryStreamAudio(service));
-                }
-                row_i += 1;
-            }
-            let import_lbl = match loc {
-                Locale::Ru => format!("Импортировать из {label}"),
-                Locale::En => format!("Import from {label}"),
+        let t = words(loc);
+        let mut destination = |g: &mut Group<'_>, salt: &str, sub: SubPage, summary: String| {
+            let title = match sub {
+                System => t("О приложении и обновления", "About & updates"),
+                _ => sub.title(loc),
             };
-            if link(ui, &format!("set-{key}-import"), (row_i, total_rows), Icon::CloudDownload, &import_lbl, None) {
-                out.push(Command::ImportFromService(service));
+            if g.row(Id::new(salt), Row::new(title, &summary, Kind::Category)).clicked() {
+                self.open_sub(sub);
             }
-            if let Some(hm) = &acc.audio_refused_until_hm {
-                parts::error(ui, &settings_tabs::fmt_no_audio_until_in(loc, label, hm));
-            }
-            if spotify && (needs_audio || acc.audio_refused_until_hm.is_some()) && state.prefs.youtube_enabled {
-                Self::service_note(ui, m.spotify_fallback);
-            }
-        } else {
-            let mut input = Some(LoginInput::Browser);
-            if spotify {
-                let saved = state.prefs.spotify_personal_app;
-                let show_setup = !saved || self.spotify_edit_id;
-                if show_setup {
-                    let guide_intro = match loc {
-                        Locale::Ru => "Нужен Spotify Premium. Быстрая настройка в 3 шага (Web API + Web Playback SDK):",
-                        Locale::En => "Spotify Premium required. Quick 3-step setup (Web API + Web Playback SDK):",
-                    };
-                    Self::service_note(ui, guide_intro);
-                    let dash_lbl = match loc {
-                        Locale::Ru => "1. Открыть Spotify Dashboard",
-                        Locale::En => "1. Open Spotify Dashboard",
-                    };
-                    if link(ui, "set-sp-dash", (0, 2), Icon::OpenInNew, dash_lbl, None) {
-                        page.open_url = Some(SPOTIFY_DASHBOARD_URL.to_owned());
-                    }
-                    let copied = self.is_copied_recently(now, CopiedTag::RedirectUri);
-                    let uri_lbl = match loc {
-                        Locale::Ru => "2. Redirect URI",
-                        Locale::En => "2. Redirect URI",
-                    };
-                    let uri_val = if copied {
-                        match loc {
-                            Locale::Ru => "Скопировано",
-                            Locale::En => "Copied",
-                        }
-                    } else {
-                        "127.0.0.1:8989/login"
-                    };
-                    if link(ui, "set-sp-copy-uri", (1, 2), Icon::ContentCopy, uri_lbl, Some(uri_val)) {
-                        page.copy_text = Some(SPOTIFY_REDIRECT_URI.to_owned());
-                        self.copied_at = Some((now, CopiedTag::RedirectUri));
-                    }
-                    ui.add_space(6.0);
-                    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-                    let mut field = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
-                    TextField::new(&mut self.spotify_client_id, "3. Client ID")
-                        .placeholder(if saved { tabs.saved } else { tabs.chars32 })
-                        .width(r.width() - 32.0)
-                        .id_salt("set-sp-client")
-                        .show(&mut field);
-                    let id = self.spotify_client_id.trim();
-                    if !id.is_empty() || !saved {
-                        input = is_valid_spotify_client_id(id)
-                            .then(|| LoginInput::PersonalApp { client_id: id.to_owned() });
-                        if input.is_none() && !id.is_empty() {
-                            Self::service_note(ui, tabs.chars32);
-                        }
-                    }
-                }
-            }
-            // The desktop phone preview has no Android sign-in window.
-            #[cfg(not(target_os = "android"))]
-            if service == Service::Soundcloud {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-                let mut field = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
-                TextField::new(&mut self.soundcloud_token, "oauth_token")
-                    .password(true)
-                    .placeholder(tabs.paste_token)
-                    .width(r.width() - 32.0)
-                    .id_salt("set-sc-token")
-                    .show(&mut field);
-                if self.soundcloud_token.trim().is_empty() {
-                    input = None;
-                }
-            }
-            let show_change_id = spotify && state.prefs.spotify_personal_app && !self.spotify_edit_id;
-            let n_rows = 1 + usize::from(show_change_id);
-            let clicked = ui
-                .add_enabled_ui(input.is_some(), |ui| {
-                    link(ui, &format!("set-{key}-in"), (0, n_rows), Icon::Login, errors_in(loc).sign_in, None)
-                })
-                .inner;
-            if clicked && let Some(input) = input {
-                #[cfg(not(target_os = "android"))]
-                let input = if service == Service::Soundcloud {
-                    LoginInput::Cookies(std::mem::take(&mut self.soundcloud_token))
-                } else {
-                    input
-                };
-                out.push(Command::StreamLogin { service, input });
-            }
-            if show_change_id {
-                let change_lbl = match loc {
-                    Locale::Ru => "Сменить Client ID",
-                    Locale::En => "Change Client ID",
-                };
-                if link(ui, "set-sp-change-id", (1, n_rows), Icon::Edit, change_lbl, Some(tabs.saved)) {
-                    self.spotify_edit_id = true;
-                }
-            }
-        }
-        if let Account::Failed(why) = &acc.account {
-            parts::error(ui, why);
-        } else if let Some(error) = &acc.error {
-            parts::error(ui, error);
-        }
-        if let Some(hm) = &acc.paused_until_hm {
-            Self::service_note(ui, &search::fmt_paused_until_in(loc, label, hm));
-        }
-    }
-
-    fn service_note(ui: &mut Ui, note: &str) {
-        let color = Theme::get(ui.ctx()).scheme.on_surface_variant;
-        let g = text::centred(ui, note, TypeRole::BodyMedium.style(), color, ui.available_width() - 40.0, 10);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y + 16.0), Sense::hover());
-        ui.painter().galley(pos2(r.center().x, r.top() + 8.0), g, color);
-    }
-
-    /// Sub-screen: About, Updates & Mobile-only Advanced Controls (zero desktop
-    /// settings and zero duplicates of Root's Language / Data Saver toggles).
-    fn sub_system(&mut self, ui: &mut Ui, body: Rect, state: &ViewState, out: &mut Vec<Command>, _page: &mut PageOut) {
-        let p = &state.prefs;
-        let loc = p.resolved_locale();
-        let m = mobile_in(loc);
-        let u = update_in(loc);
-
-        group_title(ui, m.cat_system);
-        let up = &state.update;
-        let ver = format!("v{}", up.current_version);
-        let (up_label, up_val, up_cmd) = match &up.status {
-            UpdateStatus::Checking => (u.checking, ver, None),
-            UpdateStatus::Downloading { version, received, total } => {
-                let pct = total
-                    .filter(|t| *t > 0)
-                    .map(|t| format!(" {}%", (received.saturating_mul(100) / t).min(100)))
-                    .unwrap_or_default();
-                (u.downloading, format!("v{version}{pct}"), None)
-            }
-            UpdateStatus::Available(offer) => (
-                if offer.can_auto_install { u.download_btn } else { u.open_release_btn },
-                format!("{ver} → v{}", offer.version),
-                Some(Command::StartUpdateDownload),
-            ),
-            UpdateStatus::ReadyToInstall { version, .. } => (
-                u.install_apk_btn,
-                format!("v{version}"),
-                Some(Command::InstallReadyUpdate),
-            ),
-            UpdateStatus::UpToDate => (u.check_now_btn, format!("{ver} · {}", u.up_to_date), Some(Command::CheckForUpdates { manual: true })),
-            UpdateStatus::Error(_) => (u.retry_btn, u.failed_prefix.to_owned(), Some(Command::CheckForUpdates { manual: true })),
-            UpdateStatus::Idle => (u.check_now_btn, ver, Some(Command::CheckForUpdates { manual: true })),
         };
-        if link(ui, "set-sys-update", (0, 2), Icon::Download, up_label, Some(&up_val))
-            && let Some(cmd) = up_cmd
-        {
-            out.push(cmd);
-        }
-        let onb_label = match loc {
-            Locale::Ru => "Мастер первого запуска",
-            Locale::En => "Run setup wizard again",
-        };
-        if link(ui, "set-sys-onboarding", (1, 2), Icon::AutoAwesome, onb_label, None) {
-            out.push(Command::SetPref(PrefPatch::FirstRun(true)));
-        }
-
-        let adv_group = match loc {
-            Locale::Ru => "Расширенные",
-            Locale::En => "Advanced",
-        };
-        group_title(ui, adv_group);
-        let toggle_icon = if self.advanced_open { Icon::ExpandLess } else { Icon::ExpandMore };
-        let toggle_lbl = match (loc, self.advanced_open) {
-            (Locale::Ru, false) => "Показать расширенные параметры",
-            (Locale::Ru, true) => "Скрыть расширенные параметры",
-            (Locale::En, false) => "Show advanced options",
-            (Locale::En, true) => "Hide advanced options",
-        };
-        let adv_rows = if self.advanced_open {
-            if p.low_bandwidth { 2 } else { 6 }
-        } else {
-            1
-        };
-        if link(ui, "set-sys-adv-toggle", (0, adv_rows), toggle_icon, toggle_lbl, None) {
-            self.advanced_open = !self.advanced_open;
-        }
-        if self.advanced_open {
-            if let Some(on) = switch(ui, "set-sys-reduced-motion", (1, adv_rows), Icon::Tune, m.reduced_motion, p.reduced_motion) {
-                push_prefs(p, out, |n| n.reduced_motion = on);
+        group(ui, t("Музыка", "Music"), |g| {
+            destination(g, "set-cat-services", Services, services_subtitle(state, p));
+            destination(g, "set-cat-sound", Sound, sound_subtitle(p, state.player.soloist));
+            destination(g, "set-cat-library", Library, library_subtitle(p, state.network_offline));
+        });
+        group(ui, t("Сеть", "Network"), |g| {
+            if let Some(on) = g.switch("set-root-offline", t("Автономный режим", "Offline mode"),
+                offline_subtitle(p, state.network_offline), p.offline_mode, true)
+            {
+                out.push(Command::SetPref(PrefPatch::OfflineMode(on)));
             }
-            if !p.low_bandwidth {
-                let (bg_recs, bg_enrich, bg_up, bg_prev) = match loc {
-                    Locale::Ru => (
-                        "Фоновые рекомендации",
-                        "Фоновые обложки и тексты",
-                        "Фоновое улучшение качества",
-                        "Фоновые превью треков",
-                    ),
-                    Locale::En => (
-                        "Background recommendations",
-                        "Background covers & lyrics",
-                        "Background quality upgrades",
-                        "Background track previews",
-                    ),
-                };
-                if let Some(on) = switch(ui, "set-sys-bg-recs", (2, adv_rows), Icon::Radio, bg_recs, p.net_bg_recs) {
-                    out.push(Command::SetPref(PrefPatch::NetBgRecs(on)));
-                }
-                if let Some(on) = switch(ui, "set-sys-bg-enrich", (3, adv_rows), Icon::AutoAwesome, bg_enrich, p.net_bg_enrichment) {
-                    out.push(Command::SetPref(PrefPatch::NetBgEnrichment(on)));
-                }
-                if let Some(on) = switch(ui, "set-sys-bg-upgrades", (4, adv_rows), Icon::Download, bg_up, p.net_bg_upgrades) {
-                    out.push(Command::SetPref(PrefPatch::NetBgUpgrades(on)));
-                }
-                if let Some(on) = switch(ui, "set-sys-bg-previews", (5, adv_rows), Icon::PlayArrow, bg_prev, p.net_bg_previews) {
-                    out.push(Command::SetPref(PrefPatch::NetBgPreviews(on)));
-                }
+            if let Some(on) = g.switch("set-root-low-bw", t("Экономия трафика", "Data saver"),
+                saver_subtitle(p, state.network_offline, state.network_metered), p.low_bandwidth, true)
+            {
+                out.push(Command::SetPref(PrefPatch::LowBandwidth(on)));
             }
-        }
-        ui.add_space(16.0);
+        });
+        let look = look_subtitle(p, Theme::get(ui.ctx()).dark, cover_colors(ui.ctx(), state));
+        group(ui, t("Оформление", "Appearance"), |g| {
+            let labels = LangPref::ALL.map(|lang| lang.label_in(loc));
+            let selected = LangPref::ALL.iter().position(|&l| l == p.language).unwrap_or(0);
+            let value = language_value(p.language, loc);
+            let picker = Picker::new("set-lang", t("Язык", "Language"), &labels, selected).value(&value);
+            if let Some(i) = g.picker_ids(picker, Id::new("set-lang-row"), "set-lang-menu") {
+                out.push(Command::SetPref(PrefPatch::Language(LangPref::ALL[i])));
+            }
+            destination(g, "set-cat-player", PlayerLook, look);
+            destination(g, "set-cat-lyrics", Lyrics, lyrics_subtitle(p));
+        });
+        group(ui, t("Устройства и данные", "Devices & data"), |g| {
+            destination(g, "set-cat-mesh", Mesh, mesh_subtitle(state, loc));
+            destination(g, "set-cat-storage", Storage, storage_subtitle(state, p));
+        });
+        group(ui, "", |g| {
+            destination(g, "set-cat-system", System, update_status(&state.update, loc));
+        });
+        ui.add_space(24.0);
         nikgob_md3e::screens::brand::made_by(ui, body.x_range());
     }
+}
 
-    fn youtube(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let Some(acc) = state.account(Service::Youtube) else { return };
-        let loc = state.prefs.resolved_locale();
-        group_title(ui, "YouTube Music");
-        match &acc.account {
-            Account::LoggedIn { name, .. } => {
-                if link(ui, "set-yt-out", (0, 2), Icon::Logout, name, Some(mobile_in(loc).sign_out)) {
-                    out.push(Command::StreamLogout(Service::Youtube));
-                }
-                let imp = match loc {
-                    Locale::Ru => "Импортировать из YouTube Music",
-                    Locale::En => "Import from YouTube Music",
-                };
-                if link(ui, "set-yt-import", (1, 2), Icon::CloudDownload, imp, None) {
-                    out.push(Command::ImportFromService(Service::Youtube));
-                }
-            }
-            Account::LoggingIn(_) => {
-                let (r, _) = group_row(ui, Id::new("set-yt-wait"), 0, 1, Sense::hover());
-                crate::parts::put(ui, Rect::from_center_size(r.center(), vec2(32.0, 32.0)), LoadingIndicator::new().size(32.0));
-            }
-            _ => {
-                if link(ui, "set-yt-in", (0, 1), Icon::Login, errors().sign_in, None) {
-                    out.push(Command::StreamLogin { service: Service::Youtube, input: LoginInput::Browser });
-                }
-            }
-        }
-        if let Some(e) = &acc.error {
-            parts::error(ui, e);
-        }
+fn settings_bottom_clearance(ctx: &egui::Context, frame: PageFrame, update: &UpdateView, dialog: bool) -> f32 {
+    let pad = frame.bottom_pad;
+    if !update.banner_visible() || dialog || sheet::any_overlay_visible(ctx) || ctx.egui_wants_keyboard_input() {
+        return pad;
+    }
+    let id = Id::new("mobile-update-banner");
+    let banner = ctx.memory(|m| {
+        let layer = egui::LayerId::new(egui::Order::Middle, id);
+        m.area_rect(id).filter(|r| m.areas().visible_last_frame(&layer) && r.is_positive() && frame.rect.intersects(*r))
+    });
+    banner.map_or(pad + 180.0, |r| pad.max(frame.rect.bottom() - r.top()))
+}
+
+// All ordinary labels wrap. An identifier with no word boundary gets a
+// second layout only if the word-wrapped galley exceeds its column.
+fn settings_text(ui: &Ui, value: &str, style: TypeStyle, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = egui::text::LayoutJob::single_section(value.to_owned(), style.text_format(color));
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    job.wrap.break_anywhere = false;
+    let galley = nikgob_md3e::typography::layout(ui.painter(), job.clone());
+    if galley.size().x > job.wrap.max_width + 0.1 {
+        job.wrap.break_anywhere = true;
+        return nikgob_md3e::typography::layout(ui.painter(), job);
+    }
+    galley
+}
+
+fn paragraph(ui: &mut Ui, label: &str, style: TypeStyle, color: Color32) {
+    let g = settings_text(ui, label, style, color, ui.available_width() - 64.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y), Sense::hover());
+    ui.painter().galley(r.min + vec2(32.0, 0.0), g, color);
+}
+
+fn note(ui: &mut Ui, label: &str) {
+    ui.add_space(8.0);
+    paragraph(ui, label, TypeRole::BodyMedium.style(), Theme::get(ui.ctx()).scheme.on_surface_variant);
+}
+
+// Defer just the backgrounds until the last visible row is known. A hidden
+// row changes neither the joins nor the positions of its neighbours.
+struct Group<'a> {
+    ui: &'a mut Ui,
+    heading: &'a str,
+    space: f32,
+    cards: Vec<(egui::layers::ShapeIdx, Rect, Color32)>,
+}
+
+fn group(ui: &mut Ui, heading: &str, rows: impl FnOnce(&mut Group<'_>)) {
+    let space = if ui.min_rect().height() <= 0.0 { 12.0 } else { 20.0 };
+    preference_group(ui, heading, space, rows);
+}
+
+fn preference_group(ui: &mut Ui, heading: &str, space: f32, rows: impl FnOnce(&mut Group<'_>)) {
+    let old_spacing = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut g = Group { ui, heading, space, cards: Vec::new() };
+    rows(&mut g);
+    let count = g.cards.len();
+    for (i, (idx, rect, color)) in g.cards.into_iter().enumerate() {
+        let [nw, ne, se, sw] = row_radii(i, count).0.map(|r| r as u8);
+        let corners = egui::CornerRadius { nw, ne, se, sw };
+        ui.painter().set(idx, egui::Shape::rect_filled(rect, corners, color));
+    }
+    ui.spacing_mut().item_spacing.y = old_spacing;
+}
+
+#[derive(Clone, Copy)]
+enum Kind<'a> {
+    Category,
+    Navigate,
+    Switch,
+    Picker(&'a str),
+    Disclosure(bool),
+    Action,
+    Copy,
+    External,
+    Delete,
+    Info,
+    Note,
+    Error,
+    Loading,
+    Device,
+    DeviceAction,
+    Peer,
+}
+
+struct Row<'a> {
+    title: &'a str,
+    support: &'a str,
+    kind: Kind<'a>,
+    enabled: bool,
+    service: Option<Service>,
+    progress: Option<Option<f32>>,
+}
+
+impl<'a> Row<'a> {
+    fn new(title: &'a str, support: &'a str, kind: Kind<'a>) -> Self {
+        Self { title, support, kind, enabled: true, service: None, progress: None }
     }
 
-    fn mesh(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>, page: &mut PageOut) {
-        let m = &state.mesh;
-        let loc = state.prefs.resolved_locale();
-        let st = &state.downloads.storage;
-        group_title(ui, mobile().group_mesh);
-        let show_profile = m.enabled && m.paired && !m.this.id.is_empty();
-        let n = if !m.enabled {
-            1
-        } else if m.paired {
-            2 + usize::from(show_profile) + m.nodes.len()
-        } else {
-            2
-        };
-        if let Some(on) = switch(ui, "set-mesh", (0, n), Icon::Sync, mobile().my_devices, m.enabled) {
-            out.push(Command::MeshSetEnabled(on));
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+struct Header {
+    title: Arc<Galley>,
+    value: Option<Arc<Galley>>,
+    stacked: bool,
+    height: f32,
+}
+
+impl Header {
+    fn new(ui: &Ui, title: &str, style: TypeStyle, ink: Color32, width: f32, value: Option<&str>) -> Self {
+        let title = settings_text(ui, title, style, ink, width);
+        let value = value.map(|v| settings_text(ui, v, TypeRole::LabelLarge.style(), Theme::get(ui.ctx()).scheme.primary, width));
+        let mut height = title.size().y;
+        let mut stacked = false;
+        if let Some(v) = &value {
+            stacked = title.rows.len() > 1 || v.rows.len() > 1 || title.size().x + 12.0 + v.size().x > width;
+            height = if stacked { height + 2.0 + v.size().y } else { height.max(v.size().y) };
         }
-        if m.enabled {
-            let theme = Theme::get(ui.ctx());
-            let s = theme.scheme;
-            let ts = TypeRole::BodyLarge.style();
-            let ss = TypeRole::BodySmall.style();
-            let transfer = m.this.transfer;
-            let (r, resp) = group_row(ui, Id::new("set-this"), 1, n, if transfer.is_some() { Sense::click() } else { Sense::hover() });
-            let c = pos2(r.left() + 12.0 + 20.0, r.center().y);
-            phone::device_avatar(ui, c, 40.0, "set-this", m.this.kind, true, state.player.status == nikgob_view::Status::Playing);
-            let name = if m.this.name.is_empty() { kind_label(m.this.kind).to_owned() } else { m.this.name.clone() };
-            let sub = this_mesh_subtitle(m, loc);
-            let right_pad = if transfer.is_some() { 52.0 } else { 16.0 };
-            let tw = (r.right() - right_pad - (c.x + 36.0)).max(24.0);
-            if let Some(sub) = sub {
-                let y = r.center().y - (ts.line_height + ss.line_height) * 0.5;
-                text::paint_line(ui, pos2(c.x + 36.0, y), name, ts, s.on_surface, tw);
-                text::paint_line(ui, pos2(c.x + 36.0, y + ts.line_height), sub, ss, s.on_surface_variant, tw);
+        Self { title, value, stacked, height }
+    }
+
+    fn paint(self, ui: &Ui, at: egui::Pos2, width: f32) {
+        let s = Theme::get(ui.ctx()).scheme;
+        if let Some(v) = self.value {
+            let offset = if self.stacked {
+                vec2(0.0, self.title.size().y + 2.0)
             } else {
-                text::paint_line(ui, pos2(c.x + 36.0, r.center().y - ts.line_height * 0.5), name, ts, s.on_surface, tw);
-            }
-            if let Some(t) = transfer {
-                let icon = if t.paused { Icon::PlayArrow } else { Icon::Pause };
-                let ic = Rect::from_center_size(pos2(r.right() - 26.0, r.center().y), vec2(22.0, 22.0));
-                icon.widget(true, s.primary, 22.0).paint_at(ui, ic);
-                let frac = if t.total > 0 { (t.done as f64 / t.total as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
-                let (x0, x1, y) = (r.left() + 14.0, r.right() - 14.0, r.bottom() - 3.0);
-                ui.painter().line_segment([pos2(x0, y), pos2(x1, y)], Stroke::new(2.5, s.secondary_container));
-                if frac > 0.001 {
-                    ui.painter().line_segment([pos2(x0, y), pos2(x0 + (x1 - x0) * frac, y)], Stroke::new(2.5, s.primary));
-                }
-                if resp.clicked() {
-                    out.push(Command::MeshPauseTransfer { node_id: m.this.id.clone(), paused: !t.paused });
-                }
-            }
-            let mut row_i = 2;
-            if show_profile {
-                if let Some(next_profile) = profile_picker(ui, (row_i, n), m.this.profile) {
-                    out.push(Command::MeshSetProfile { node_id: m.this.id.clone(), profile: next_profile });
-                    if next_profile == MeshProfile::Full && state.prefs.phone_opus_only {
-                        out.push(Command::SetPref(PrefPatch::PhoneOpusOnly(false)));
-                    } else if profile_rank(next_profile) < profile_rank(m.this.profile) {
-                        self.maybe_ask_purge(st, matches!(m.this.profile, MeshProfile::Full) || state.prefs.phone_opus_only);
-                    }
-                }
-                row_i += 1;
-            }
-            if m.paired {
-                for (k, node) in m.nodes.iter().enumerate() {
-                    let (r, resp) = group_row(ui, Id::new(("set-node", node.id.as_str())), row_i + k, n, Sense::click());
-                    let c = pos2(r.left() + 12.0 + 20.0, r.center().y);
-                    let playing = node.online && node.playing.as_ref().is_some_and(|p| !p.paused);
-                    phone::device_avatar(ui, c, 40.0, &format!("set-node-{}", node.id), node.kind, node.online, playing);
-                    let alpha = if node.online { 1.0 } else { 0.55 };
-                    let status = if node.online {
-                        let online_str = match loc {
-                            Locale::Ru => "В сети",
-                            Locale::En => "Online",
-                        };
-                        format!("{online_str} · {}", node.profile.label())
-                    } else {
-                        match loc {
-                            Locale::Ru => "Не в сети".to_owned(),
-                            Locale::En => "Offline".to_owned(),
-                        }
-                    };
-                    let tw = (r.right() - 16.0 - (c.x + 36.0)).max(24.0);
-                    let y = r.center().y - (ts.line_height + ss.line_height) * 0.5;
-                    text::paint_line(ui, pos2(c.x + 36.0, y), node.name.clone(), ts, s.on_surface.gamma_multiply(alpha), tw);
-                    text::paint_line(ui, pos2(c.x + 36.0, y + ts.line_height), status, ss, s.on_surface_variant.gamma_multiply(alpha), tw);
-                    if resp.clicked() {
-                        page.nav = Some(Route::Devices);
-                    }
-                }
-            }
+                vec2(width - v.size().x, (self.height - v.size().y) * 0.5)
+            };
+            ui.painter().galley(at + offset, v, s.primary);
         }
-        if let Some(e) = &m.error {
-            parts::error(ui, &e.text_in(nikgob_core::i18n::locale()));
-        }
-        // Quick Connect TV pairing row (works independently of Mesh pairing state).
-        let mesh_i18n = nikgob_core::i18n::mesh_in(loc);
-        group_title(ui, mesh_i18n.kind_tv);
-        if category_row(ui, "set-connect-tv", (0, 1), Icon::Tv, mesh_i18n.connect_tv, mesh_i18n.tv_pair_mobile_sub) {
-            nikgob_md3e::screens::tv_pair_dialog::request_open(ui.ctx());
-        }
-        if !m.enabled {
-            return;
-        }
-        if !m.paired {
-            self.pairing(ui, state, out);
-            return;
-        }
-        if matches!(m.this.profile, MeshProfile::Favorites { .. }) {
-            group_title(ui, mobile().group_favorites);
-            let pins = &m.this.pins;
-            let kept: Vec<&nikgob_view::PlaylistCard> = state.library.playlists.iter().filter(|p| p.id != LIKED_PLAYLIST && !p.pinned).collect();
-            let n = 1 + kept.len();
-            if let Some(on) = switch(ui, "set-pin-liked", (0, n), Icon::Favorite, nav().liked, pins.liked) {
-                let mut p = pins.clone();
-                p.liked = on;
-                out.push(Command::MeshSetPins { node_id: m.this.id.clone(), pins: p });
-            }
-            for (k, pl) in kept.into_iter().enumerate() {
-                let on = pins.playlists.contains(&pl.id);
-                if switch(ui, ("set-pin", pl.id), (1 + k, n), Icon::QueueMusic, &pl.name, on).is_some() {
-                    out.push(Command::MeshSetPins { node_id: m.this.id.clone(), pins: detail::toggle_pin(pins, pl.id) });
-                }
-            }
-        }
+        ui.painter().galley(at, self.title, s.on_surface);
+    }
+}
+
+impl Group<'_> {
+    fn content_width(&self) -> f32 {
+        (self.ui.available_width() - 64.0).max(1.0)
     }
 
-    /// In no ring yet: this phone's code for «Подключить» on the computer,
-    /// or the computer's invitation pasted here.
-    fn pairing(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let m = &state.mesh;
+    fn card(&mut self, id: Id, height: f32, active: bool) -> Response {
+        let ui = &mut *self.ui;
         let theme = Theme::get(ui.ctx());
         let s = theme.scheme;
-        if let Some(code) = &m.code {
-            let spaced: String = code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-            let g = text::centred(ui, spaced, TypeRole::DisplaySmall.style(), s.primary, ui.available_width() - 32.0, 1);
-            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y + 24.0), Sense::hover());
-            let card = r.shrink2(vec2(16.0, 0.0));
-            paint::container(ui.painter(), card, Radii::all(24.0), s.surface_container_high, Stroke::NONE);
-            ui.painter().galley(pos2(card.center().x, card.top() + 12.0), g, s.primary);
-            ui.add_space(12.0);
-        }
-        match &m.pairing {
-            MeshPairing::Working => {
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-                crate::parts::put(ui, Rect::from_center_size(r.center(), vec2(32.0, 32.0)), LoadingIndicator::new().size(32.0));
-                return;
+        if self.cards.is_empty() {
+            ui.add_space(self.space);
+            if !self.heading.is_empty() {
+                paragraph(ui, self.heading, TypeRole::TitleSmall.emphasized(), s.primary);
+                ui.add_space(8.0);
             }
-            MeshPairing::Failed(why) => parts::error(ui, &why.text_in(nikgob_core::i18n::locale())),
-            _ => {}
+        } else {
+            ui.add_space(ROW_GAP);
         }
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-        let mut fui = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))));
-        TextField::new(&mut self.ticket, mobile().invitation).leading_icon(Icon::Link).width(r.width() - 32.0).id_salt("set-ticket").show(&mut fui);
-        let ticket = ticket_of(&self.ticket);
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-        let mut bui = ui.new_child(UiBuilder::new().max_rect(r.shrink2(vec2(16.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        if bui.add(Button::new(mobile().connect).icon(Icon::Link).style(Style::Filled).size(Size::S).enabled(ticket.is_some()).id_salt("set-join")).clicked()
-            && let Some(t) = ticket
-        {
-            out.push(Command::MeshJoin { ticket: t });
-            self.ticket.clear();
-        }
-    }
-
-    fn opus_storage_rows(
-        &mut self,
-        ui: &mut Ui,
-        state: &ViewState,
-        out: &mut Vec<Command>,
-        start_row: usize,
-        group_n: usize,
-        active_profile: Option<(&str, MeshProfile)>,
-    ) -> usize {
-        let loc = state.prefs.resolved_locale();
-        let st = &state.downloads.storage;
-        let m = mobile_in(loc);
-        let label = m.opus_only;
-        let mut used = 1;
-        if let Some(on) = switch(ui, "set-opus-only", (start_row, group_n), Icon::GraphicEq, label, state.prefs.phone_opus_only) {
-            out.push(Command::SetPref(PrefPatch::PhoneOpusOnly(on)));
-            if on {
-                if let Some((node_id, MeshProfile::Full)) = active_profile {
-                    out.push(Command::MeshSetProfile {
-                        node_id: node_id.to_owned(),
-                        profile: MeshProfile::Library,
-                    });
-                }
-                self.maybe_ask_purge(st, true);
-            }
-        }
-        if st.cleaning_lossless {
-            let theme = Theme::get(ui.ctx());
-            let s = theme.scheme;
-            let (r, _) = group_row(ui, Id::new("set-opus-cleaning"), start_row + 1, group_n, Sense::hover());
-            let spin = Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0));
-            crate::parts::put(ui, spin, LoadingIndicator::new().size(24.0));
-            let msg = mobile_in(loc).removing_flac;
-            let ts = TypeRole::BodyLarge.style();
-            text::paint_line(ui, pos2(r.left() + 56.0, r.center().y - ts.line_height * 0.5), msg, ts, s.on_surface_variant, r.width() - 72.0);
-            used += 1;
-        } else if state.prefs.phone_opus_only && (st.masters > 0 || st.lossless_bytes > 0) {
-            let total = st.masters.saturating_add(st.lossless_bytes);
-            let val = nikgob_view::size_in(loc, total);
-            let rm_label = mobile_in(loc).remove_flac;
-            if link(ui, "set-opus-purge", (start_row + 1, group_n), Icon::Delete, rm_label, Some(&val)) {
-                self.purge_ask = Some(PurgeAsk {
-                    masters: st.masters > 0,
-                    convert_tracks: st.lossless_tracks > 0,
-                });
-            }
-            used += 1;
-        }
-        used
-    }
-
-    fn maybe_ask_purge(&mut self, st: &StorageView, include_tracks_if_unknown: bool) {
-        if st.cleaning_lossless {
-            return;
-        }
-        if st.known {
-            if st.masters > 0 || st.lossless_bytes > 0 {
-                self.purge_ask = Some(PurgeAsk {
-                    masters: st.masters > 0,
-                    convert_tracks: st.lossless_tracks > 0,
-                });
-            }
-        } else if include_tracks_if_unknown {
-            self.purge_ask = Some(PurgeAsk {
-                masters: true,
-                convert_tracks: true,
-            });
-        }
-    }
-
-    fn show_purge_dialog(&mut self, ctx: &egui::Context, state: &ViewState, out: &mut Vec<Command>) {
-        let Some(ask) = self.purge_ask else { return };
-        let loc = state.prefs.resolved_locale();
-        let st = &state.downloads.storage;
-        let (title, cancel, confirm) = match loc {
-            Locale::Ru => ("Удалить FLAC с телефона?", "Оставить", "Удалить FLAC"),
-            Locale::En => ("Remove FLAC from phone?", "Keep", "Remove FLAC"),
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), height.max(ROW_H).ceil()), Sense::hover());
+        let rect = slot.shrink2(vec2(16.0, 0.0));
+        let response = ui.interact(rect, id, if active { Sense::click() } else { Sense::hover() });
+        let fill = if active {
+            let pressed = if response.is_pointer_button_down_on() { 0.10 } else { 0.0 };
+            let layer = anim::fraction(ui.ctx(), id.with("l"), pressed, theme.motion.fast_effects);
+            s.surface_container.blend(s.on_surface.gamma_multiply(layer))
+        } else {
+            s.surface_container
         };
-        let body = purge_dialog_body(loc, st, ask);
-        let mut open = true;
-        let res = Dialog::new("phone-purge-flac", title)
-            .icon(Icon::Delete)
-            .supporting(body)
-            .action(cancel)
-            .action(confirm)
-            .show(ctx, &mut open);
-        if res.action == Some(1) {
-            out.push(Command::PurgeLossless {
-                masters: ask.masters,
-                convert_tracks: ask.convert_tracks,
-            });
-            self.purge_ask = None;
-        } else if res.action == Some(0) || res.dismissed || !open {
-            self.purge_ask = None;
+        self.cards.push((ui.painter().add(egui::Shape::Noop), rect, fill));
+        response
+    }
+
+    fn row(&mut self, id: Id, row: Row<'_>) -> Response {
+        use Kind::*;
+        let s = Theme::get(self.ui.ctx()).scheme;
+        let (style, mut ink) = match row.kind {
+            Category | Device | DeviceAction | Peer => (TypeRole::BodyLarge.emphasized(), s.on_surface),
+            Switch if row.service.is_some() => (TypeRole::BodyLarge.emphasized(), s.on_surface),
+            Action | Copy | External => (TypeRole::LabelLarge.emphasized(), s.primary),
+            Delete => (TypeRole::LabelLarge.emphasized(), s.error),
+            Error => (TypeRole::BodyMedium.style(), s.error),
+            Note => (TypeRole::BodyMedium.style(), s.on_surface_variant),
+            _ => (TypeRole::BodyLarge.style(), s.on_surface),
+        };
+        if !row.enabled {
+            ink = s.on_surface_variant;
+        }
+        let leading = match row.kind {
+            Device | DeviceAction | Peer => 52.0,
+            _ if row.service.is_some() => 36.0,
+            _ => 0.0,
+        };
+        let icon = match row.kind {
+            Category | Navigate | Peer => Some(Icon::ChevronRight),
+            Picker(_) | Disclosure(false) => Some(Icon::ExpandMore),
+            Disclosure(true) => Some(Icon::ExpandLess),
+            Copy => Some(Icon::ContentCopy),
+            External => Some(Icon::OpenInNew),
+            Delete => Some(Icon::Delete),
+            _ => None,
+        };
+        let trailing = match row.kind {
+            Switch => 52.0,
+            DeviceAction => 48.0,
+            Loading => 28.0,
+            _ if icon.is_some() => 20.0,
+            _ => 0.0,
+        };
+        let width = (self.content_width() - leading - trailing - if trailing > 0.0 { 12.0 } else { 0.0 }).max(1.0);
+        let value = if let Picker(v) = row.kind { Some(v) } else { None };
+        let header = Header::new(self.ui, row.title, style, ink, width, value);
+        let sub = (!row.support.is_empty()).then(|| {
+            settings_text(self.ui, row.support, TypeRole::BodyMedium.style(), s.on_surface_variant, width)
+        });
+        let text_h = header.height + sub.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+        let minimum = if sub.is_some() || header.stacked { SUB_ROW_H } else { ROW_H };
+        let extra = if row.progress.is_some() { 18.0 } else { 0.0 };
+        let active = row.enabled && !matches!(row.kind, Info | Note | Error | Loading | Device | DeviceAction);
+        let resp = self.card(id, minimum.max(text_h + 24.0) + extra, active);
+        let ui = &mut *self.ui;
+        let r = resp.rect;
+        let cy = r.center().y - extra * 0.5;
+        let at = pos2(r.left() + 16.0 + leading, cy - text_h * 0.5);
+        if let Some(g) = sub {
+            ui.painter().galley(at + vec2(0.0, header.height + 2.0), g, s.on_surface_variant);
+        }
+        header.paint(ui, at, width);
+        if let Some(service) = row.service {
+            brand(ui, service, pos2(r.left() + 28.0, cy));
+        }
+        let target = Rect::from_center_size(pos2(r.right() - 16.0 - trailing * 0.5, cy), vec2(trailing, trailing));
+        if let Some(icon) = icon {
+            let color = if matches!(row.kind, Copy | External | Delete) { ink } else { s.on_surface_variant };
+            icon.widget(false, color, trailing).paint_at(ui, target);
+        } else if matches!(row.kind, Loading) {
+            parts::put(ui, target, LoadingIndicator::new().size(trailing));
+        }
+        if let Some(progress) = row.progress {
+            let track = Rect::from_min_size(pos2(r.left() + 16.0, r.bottom() - 22.0), vec2(r.width() - 32.0, 10.0));
+            let mut child = ui.new_child(UiBuilder::new().max_rect(track).id_salt(id.with("progress")));
+            if let Some(fraction) = progress {
+                wavy_progress(&mut child, id, fraction.clamp(0.0, 1.0), track.width());
+            } else {
+                wavy_progress_indeterminate(&mut child, track.width());
+            }
+        }
+        if active && !matches!(row.kind, Switch) {
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, row.title));
+        }
+        resp
+    }
+
+    fn action(&mut self, salt: &str, title: &str, support: &str, kind: Kind<'_>) -> bool {
+        self.row(Id::new(salt), Row::new(title, support, kind)).clicked()
+    }
+
+    fn message(&mut self, salt: impl egui::AsId, message: &str, error: bool) {
+        if !message.is_empty() {
+            self.row(Id::new(salt), Row::new(message, "", if error { Kind::Error } else { Kind::Note }));
+        }
+    }
+
+    fn switch(&mut self, salt: impl egui::AsId, title: &str, support: &str, value: bool, enabled: bool) -> Option<bool> {
+        self.switch_row(Id::new(salt), Row::new(title, support, Kind::Switch).enabled(enabled), value)
+    }
+
+    fn switch_row(&mut self, id: Id, row: Row<'_>, value: bool) -> Option<bool> {
+        let enabled = row.enabled;
+        let title = row.title;
+        let resp = self.row(id, row);
+        let r = resp.rect;
+        let mut next = value;
+        let sw = Rect::from_center_size(pos2(r.right() - 42.0, r.center().y), vec2(52.0, 32.0));
+        parts::put(self.ui, sw, Switch::new(&mut next).enabled(enabled).label(title).id_salt(id.with("sw")));
+        (enabled && (next != value || resp.clicked())).then_some(!value)
+    }
+
+    fn field(&mut self, salt: &str, text: &mut String, label: &str, password: bool) {
+        let r = self.card(Id::new(salt), 80.0, false).rect.shrink2(vec2(16.0, 12.0));
+        let mut ui = self.ui.new_child(UiBuilder::new().max_rect(r).id_salt(salt));
+        let input = TextField::new(text, label).password(password).width(r.width()).id_salt(salt).show(&mut ui);
+        if input.response.has_focus() && (input.response.gained_focus() || !ui.clip_rect().contains_rect(r)) {
+            self.ui.scroll_to_rect(r.expand2(vec2(0.0, 80.0)), Some(egui::Align::Center));
         }
     }
 }
 
-/// Category navigation card with crisp unboxed 24 dp icon, title, subtitle, and chevron.
-fn category_row(
-    ui: &mut Ui,
-    salt: &str,
-    pos: (usize, usize),
-    icon: Icon,
-    title: &str,
-    subtitle: &str,
-) -> bool {
-    let s = Theme::get(ui.ctx()).scheme;
-    let id = Id::new(salt);
-    let (r, resp) = group_row_h(ui, id, pos.0, pos.1, CAT_ROW_H, Sense::click());
-    icon.widget(false, s.on_surface_variant, 24.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let chev = Rect::from_center_size(pos2(r.right() - 16.0 - 10.0, r.center().y), vec2(20.0, 20.0));
-    Icon::ChevronRight.widget(false, s.on_surface_variant, 20.0).paint_at(ui, chev);
-    let tx = r.left() + 56.0;
-    let tw = (chev.left() - 8.0 - tx).max(24.0);
-    let ts = TypeRole::BodyLarge.emphasized();
-    let ss = TypeRole::BodySmall.style();
-    let y = r.center().y - (ts.line_height + ss.line_height + 2.0) * 0.5;
-    text::paint_line(ui, pos2(tx, y), title, ts, s.on_surface, tw);
-    text::paint_line(ui, pos2(tx, y + ts.line_height + 2.0), subtitle, ss, s.on_surface_variant, tw);
-    resp.clicked()
+struct Picker<'a> {
+    salt: &'a str,
+    title: &'a str,
+    support: &'a str,
+    options: &'a [&'a str],
+    selected: usize,
+    value: &'a str,
+    enabled: bool,
 }
 
-/// Grouped row containing a label over a full-width [`segmented_bar`].
-fn connected_card(
-    ui: &mut Ui,
-    salt: &str,
-    pos: (usize, usize),
-    icon: Icon,
-    label: &str,
-    options: &[&str],
-    selected: usize,
-) -> Option<usize> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let id = Id::new(salt);
-    let (r, _) = group_row_h(ui, id, pos.0, pos.1, 96.0, Sense::hover());
-    icon.widget(false, s.on_surface_variant, 20.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
-    let ts = TypeRole::BodyMedium.emphasized();
-    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, r.width() - 62.0);
-    // 48 dp tall segmented bar for comfortable thumb tapping.
-    let bar = Rect::from_min_max(pos2(r.left() + 10.0, r.top() + 42.0), pos2(r.right() - 10.0, r.bottom() - 6.0));
-    segmented_bar(ui, salt, bar, options, selected)
+impl<'a> Picker<'a> {
+    fn new(salt: &'a str, title: &'a str, options: &'a [&'a str], selected: usize) -> Self {
+        Self {
+            salt, title, support: "", options, selected, enabled: true,
+            value: options.get(selected).copied().unwrap_or_default(),
+        }
+    }
+
+    fn value(mut self, value: &'a str) -> Self {
+        self.value = value;
+        self
+    }
+
+    fn support(mut self, support: &'a str) -> Self {
+        self.support = support;
+        self
+    }
+
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+}
+
+fn fits(ui: &Ui, value: &str, style: TypeStyle, width: f32) -> bool {
+    let g = nikgob_md3e::typography::layout(ui.painter(), style.job(value, Color32::PLACEHOLDER));
+    g.rows.len() == 1 && g.size().x.ceil() <= width
+}
+
+fn segments_fit(ui: &Ui, bar_width: f32, options: &[&str]) -> bool {
+    let n = options.len() as f32;
+    let width = (bar_width - 2.0 * (n - 1.0)) / n;
+    width >= 48.0 && options.iter().all(|label| fits(ui, label, TypeRole::LabelLarge.emphasized(), width - 2.0 * SEG_PAD))
+}
+
+impl Group<'_> {
+    fn picker(&mut self, picker: Picker<'_>) -> Option<usize> {
+        let salt = picker.salt;
+        self.picker_ids(picker, Id::new((salt, "row")), (salt, "menu"))
+    }
+
+    fn picker_ids(&mut self, picker: Picker<'_>, id: Id, menu_salt: impl egui::AsId) -> Option<usize> {
+        let resp = self.row(id, Row::new(picker.title, picker.support, Kind::Picker(picker.value)).enabled(picker.enabled));
+        if !picker.enabled {
+            return None;
+        }
+        // Sheet padding, item insets and the selected check with its gap.
+        let width = self.ui.ctx().content_rect().width().min(560.0) - 32.0 - 32.0 - 34.0;
+        let picked = if picker.options.iter().all(|label| {
+            fits(self.ui, label, TypeRole::BodyLarge.emphasized(), width)
+                && fits(self.ui, label, TypeRole::BodyLarge.style(), width)
+        }) {
+            let mut menu = Menu::new(menu_salt).align_right(true);
+            for (i, label) in picker.options.iter().enumerate() {
+                menu = menu.item(MenuItem::new(*label).selected(i == picker.selected));
+            }
+            menu.attach(&resp)
+        } else {
+            wrapped_options(&resp, Id::new(menu_salt), &picker)
+        };
+        picked.filter(|&i| i != picker.selected && i < picker.options.len())
+    }
+
+    fn choice(&mut self, picker: Picker<'_>) -> Option<usize> {
+        let salt = picker.salt;
+        let id = if salt == "set-theme" { Id::new("set-theme-row") } else { Id::new(salt) };
+        let width = self.ui.available_width() - 52.0;
+        if !segments_fit(self.ui, width, picker.options) {
+            return self.picker_ids(picker, id, (salt, "menu"));
+        }
+        let s = Theme::get(self.ui.ctx()).scheme;
+        let title = settings_text(self.ui, picker.title, TypeRole::BodyLarge.style(), s.on_surface, self.content_width());
+        let sub = (!picker.support.is_empty()).then(|| {
+            settings_text(self.ui, picker.support, TypeRole::BodyMedium.style(), s.on_surface_variant, self.content_width())
+        });
+        let h = title.size().y + sub.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+        let card = self.card(id, 12.0 + h + 8.0 + 48.0 + 10.0, false).rect;
+        let at = card.min + vec2(16.0, 12.0);
+        if let Some(g) = sub {
+            self.ui.painter().galley(at + vec2(0.0, title.size().y + 2.0), g, s.on_surface_variant);
+        }
+        self.ui.painter().galley(at, title, s.on_surface);
+        let bar = Rect::from_min_size(card.left_bottom() + vec2(10.0, -58.0), vec2(width, 48.0));
+        let mut ui = self.ui.new_child(UiBuilder::new().max_rect(bar).id_salt(id));
+        if !picker.enabled {
+            ui.disable();
+        }
+        segmented_bar(&mut ui, salt, bar, picker.options, picker.selected).filter(|_| picker.enabled)
+    }
+}
+
+fn wrapped_options(resp: &Response, id: Id, picker: &Picker<'_>) -> Option<usize> {
+    let ctx = &resp.ctx;
+    let mut open = resp.clicked() || ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut picked = None;
+    BottomSheet::with_id(id).padding(0.0, 16.0).scrollable(true).show(ctx, &mut open, |ui| {
+        group(ui, picker.title, |g| {
+            for (i, label) in picker.options.iter().enumerate() {
+                let kind = if i == picker.selected { Kind::Action } else { Kind::Navigate };
+                let response = g.row(id.with(i), Row::new(label, "", kind));
+                if response.clicked() {
+                    picked = Some(i);
+                }
+            }
+        });
+    });
+    ctx.data_mut(|d| d.insert_temp(id, open && picked.is_none()));
+    picked
 }
 
 /// Width of a segment's own side padding. Two segments' padding and the
@@ -1439,66 +765,6 @@ pub(crate) fn segmented_bar(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::
     picked
 }
 
-/// Paints the right-aligned slider value readout, lifting it into a crisp
-/// primary-container pill while the user is actively dragging the thumb.
-fn paint_slider_readout(ui: &Ui, card: Rect, text_val: String, active: bool) {
-    let s = Theme::get(ui.ctx()).scheme;
-    let ink = if active { s.on_primary_container } else { s.primary };
-    let vg = text::line(ui, text_val, TypeRole::LabelLarge.emphasized(), ink, 96.0);
-    let cy = card.top() + 22.0;
-    if active {
-        let pad_x = 10.0;
-        let pill_h = (vg.size().y + 6.0).max(24.0);
-        let pill_w = vg.size().x + pad_x * 2.0;
-        let pill = Rect::from_min_size(pos2(card.right() - 12.0 - pill_w, cy - pill_h * 0.5), vec2(pill_w, pill_h));
-        paint::container(ui.painter(), pill, Radii::all(pill_h * 0.5), s.primary_container, Stroke::NONE);
-        ui.painter().galley(pos2(pill.center().x - vg.size().x * 0.5, pill.center().y - vg.size().y * 0.5), vg, ink);
-    } else {
-        ui.painter().galley(pos2(card.right() - 16.0 - vg.size().x, cy - vg.size().y * 0.5), vg, ink);
-    }
-}
-
-/// Grouped row with title, live formatted readout (updates every frame while
-/// dragging!), and an MD3E `Slider`.
-#[allow(clippy::too_many_arguments)]
-fn slider_card(
-    ui: &mut Ui,
-    salt: &str,
-    pos: (usize, usize),
-    icon: Icon,
-    label: &str,
-    value: f32,
-    range: std::ops::RangeInclusive<f32>,
-    format_val: impl Fn(f32) -> String,
-) -> Option<f32> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let id = Id::new(salt);
-    let (r, _) = group_row_h(ui, id, pos.0, pos.1, 88.0, Sense::hover());
-    let lo = *range.start();
-    let hi = *range.end();
-    let span = (hi - lo).max(1e-4);
-    let norm = ((value - lo) / span).clamp(0.0, 1.0);
-
-    // Run the slider BEFORE painting the header readout so `so.dragging` drives
-    // live numeric feedback on every frame while the finger moves.
-    let srect = Rect::from_min_max(pos2(r.left() + 14.0, r.top() + 38.0), pos2(r.right() - 14.0, r.bottom() - 4.0));
-    let mut sui = ui.new_child(UiBuilder::new().max_rect(srect).id_salt((salt, "slider")));
-    let so = Slider::new((salt, "sl"), norm).width(srect.width()).show(&mut sui);
-
-    let live_value = so.dragging.or(so.committed).map(|t| lo + t * span).unwrap_or(value);
-    icon.widget(false, s.on_surface_variant, 20.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
-    paint_slider_readout(ui, r, format_val(live_value), so.dragging.is_some());
-    let ts = TypeRole::BodyMedium.emphasized();
-    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, (r.width() - 150.0).max(48.0));
-
-    // Only the frame the finger lets go of the slider (or a tap on it) is a
-    // value the user chose: a held slider sends no pref per frame, so the
-    // runtime writes the prefs file once per change instead of 60 times a
-    // second.
-    so.committed.map(|t| lo + t * span)
-}
-
 /// The lyrics scale a released slider commits: 5 % steps (0.8–1.4), or
 /// nothing when that is the scale the prefs already have.
 fn lyrics_scale_edit(current: f32, raw: f32) -> Option<f32> {
@@ -1521,94 +787,1155 @@ fn step_lyrics_lead(current: f32, delta_steps: i32) -> Option<f32> {
     ((next - current).abs() > 1e-4).then_some(next)
 }
 
-fn format_lyrics_lead(v: f32) -> String {
+fn format_lyrics_lead(v: f32, loc: Locale) -> String {
     let snapped = snap_lyrics_lead(v);
-    if snapped.abs() < 0.005 {
-        "0.00 s".to_owned()
-    } else if snapped > 0.0 {
-        format!("+{snapped:.2} s")
-    } else {
-        format!("−{:.2} s", snapped.abs())
+    let sign = if snapped > 0.0 { "+" } else if snapped < 0.0 { "−" } else { "" };
+    let number = format!("{sign}{:.2}", snapped.abs());
+    match loc {
+        Locale::Ru => format!("{} с", number.replace('.', ",")),
+        Locale::En => format!("{number} s"),
     }
 }
 
-/// Compact timing offset card (`-0.50 s .. +0.50 s` in `0.05 s` steps) with
-/// − / + stepper buttons flanking an MD3E slider and live readout while dragging.
-fn lead_stepper_card(
-    ui: &mut Ui,
-    salt: &str,
-    pos: (usize, usize),
-    icon: Icon,
-    label: &str,
-    value: f32,
-) -> Option<f32> {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let id = Id::new(salt);
-    let (r, _) = group_row_h(ui, id, pos.0, pos.1, 88.0, Sense::hover());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scale {
+    Text,
+    Lead,
+    Dim,
+    Crossfade,
+}
 
-    let cy = r.bottom() - 24.0;
-    const BTN: f32 = 34.0;
-    let minus_r = Rect::from_center_size(pos2(r.left() + 14.0 + BTN * 0.5, cy), vec2(BTN, BTN));
-    let plus_r = Rect::from_center_size(pos2(r.right() - 14.0 - BTN * 0.5, cy), vec2(BTN, BTN));
-    let can_minus = value > LEAD_MIN + 1e-3;
-    let can_plus = value < LEAD_MAX - 1e-3;
-    let mut next = None;
-
-    for (rect, glyph, enabled, delta, tag) in [
-        (minus_r, "−", can_minus, -1, "minus"),
-        (plus_r, "+", can_plus, 1, "plus"),
-    ] {
-        let bid = id.with(tag);
-        let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
-        let resp = ui.interact(hit, bid, if enabled { Sense::click() } else { Sense::hover() });
-        let a = if enabled { 1.0 } else { 0.38 };
-        let radii = Radii::all(BTN * 0.5);
-        paint::container(ui.painter(), rect, radii, s.secondary_container.gamma_multiply(a), Stroke::NONE);
-        if enabled {
-            let layer = anim::fraction(
-                ui.ctx(),
-                bid.with("l"),
-                if resp.is_pointer_button_down_on() { 0.12 } else { 0.0 },
-                theme.motion.fast_effects,
-            );
-            paint::state_layer(ui.painter(), rect, radii, s.on_secondary_container, layer);
-        }
-        let fg = s.on_secondary_container.gamma_multiply(a);
-        let g = text::line(ui, glyph, TypeRole::TitleMedium.emphasized(), fg, BTN);
-        ui.painter().galley(pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5), g, fg);
-        if enabled && resp.clicked() {
-            next = step_lyrics_lead(value, delta);
+impl Scale {
+    fn ticks(self) -> std::ops::RangeInclusive<i32> {
+        match self {
+            Self::Text => 16..=28,
+            Self::Lead => -10..=10,
+            Self::Dim => 0..=20,
+            Self::Crossfade => 0..=12,
         }
     }
 
-    let span = LEAD_MAX - LEAD_MIN;
-    let norm = ((value - LEAD_MIN) / span).clamp(0.0, 1.0);
-    let mut live_val = next.unwrap_or(value);
-    let mut dragging = false;
-    let srect = Rect::from_min_max(pos2(minus_r.right() + 8.0, r.top() + 38.0), pos2(plus_r.left() - 8.0, r.bottom() - 4.0));
-    if srect.width() > 24.0 {
-        let mut sui = ui.new_child(UiBuilder::new().max_rect(srect).id_salt((salt, "slider")));
-        let so = Slider::new((salt, "sl"), norm).width(srect.width()).show(&mut sui);
-        if let Some(t) = so.dragging {
-            dragging = true;
-            live_val = snap_lyrics_lead(LEAD_MIN + t * span);
+    fn value(self, tick: i32) -> f32 {
+        if self == Self::Crossfade { tick as f32 } else { tick as f32 / 20.0 }
+    }
+
+    fn label(self, v: f32, loc: Locale) -> String {
+        match self {
+            Self::Lead => format_lyrics_lead(v, loc),
+            Self::Text | Self::Dim => format!("{}%", (v * 100.0).round() as i32),
+            Self::Crossfade if v <= 0.0 => words(loc)("Выкл.", "Off").to_owned(),
+            Self::Crossfade => format!("{v:.0} {}", words(loc)("с", "s")),
         }
-        if let Some(t) = so.committed {
-            let snapped = snap_lyrics_lead(LEAD_MIN + t * span);
-            live_val = snapped;
-            if (snapped - value).abs() > 1e-4 {
-                next = Some(snapped);
+    }
+
+    fn snap(self, raw: f32) -> f32 {
+        match self {
+            Self::Text => lyrics_scale_edit(0.0, raw).unwrap_or(1.0),
+            Self::Lead => snap_lyrics_lead(raw),
+            Self::Dim => (raw * 20.0).round().clamp(0.0, 20.0) / 20.0,
+            Self::Crossfade => raw.round().clamp(0.0, 12.0),
+        }
+    }
+}
+
+struct SliderRow<'a> {
+    salt: &'a str,
+    title: &'a str,
+    support: &'a str,
+    scale: Scale,
+    value: f32,
+    enabled: bool,
+}
+
+impl Group<'_> {
+    fn slider(&mut self, row: SliderRow<'_>, loc: Locale) -> Option<f32> {
+        let SliderRow { salt, title, support, scale, value, enabled } = row;
+        let id = Id::new(salt);
+        let s = Theme::get(self.ui.ctx()).scheme;
+        let value_style = TypeRole::LabelLarge.emphasized();
+        let width = self.content_width();
+        let reserved = scale.ticks().map(|tick| {
+            let label = scale.label(scale.value(tick), loc);
+            settings_text(self.ui, &label, value_style, s.primary, width).size().x
+        }).fold(0.0, f32::max).ceil() + 20.0;
+        let title = settings_text(self.ui, title, TypeRole::BodyLarge.style(), s.on_surface, width);
+        let stacked = title.rows.len() > 1 || title.size().x + reserved + 12.0 > width;
+        let header_h = title.size().y + if stacked { value_style.line_height + 8.0 } else { 0.0 };
+        let sub = (!support.is_empty()).then(|| settings_text(self.ui, support, TypeRole::BodyMedium.style(), s.on_surface_variant, width));
+        let h = header_h + sub.as_ref().map_or(0.0, |g| 4.0 + g.size().y);
+        let card = self.card(id, 12.0 + h + 8.0 + 48.0 + 10.0, false).rect;
+        let ui = &mut *self.ui;
+        let at = card.min + vec2(16.0, 12.0);
+        let cy = at.y + if stacked { header_h - value_style.line_height * 0.5 } else { title.size().y * 0.5 };
+        ui.painter().galley(at, title, s.on_surface);
+        if let Some(g) = sub {
+            ui.painter().galley(at + vec2(0.0, header_h + 4.0), g, s.on_surface_variant);
+        }
+        let mut hit = Rect::from_min_size(card.left_bottom() + vec2(16.0, -58.0), vec2(width, 48.0));
+        let mut stepped = None;
+        if scale == Scale::Lead {
+            for (x, glyph, delta, button) in [
+                (hit.left() + 24.0, "−", -1, id.with("minus")),
+                (hit.right() - 24.0, "+", 1, id.with("plus")),
+            ] {
+                let target = Rect::from_center_size(pos2(x, hit.center().y), vec2(48.0, 48.0));
+                let next = step_lyrics_lead(value, delta);
+                let resp = ui.interact(target, button, if next.is_some() { Sense::click() } else { Sense::hover() });
+                let color = if next.is_some() { s.on_secondary_container } else { s.on_surface_variant };
+                let bg = if resp.is_pointer_button_down_on() { s.primary_container } else { s.secondary_container };
+                ui.painter().circle_filled(target.center(), 18.0, bg);
+                let g = settings_text(ui, glyph, TypeRole::TitleMedium.emphasized(), color, 36.0);
+                ui.painter().galley(target.center() - g.size() * 0.5, g, color);
+                if resp.clicked() {
+                    stepped = next;
+                }
+            }
+            hit = hit.shrink2(vec2(56.0, 0.0));
+        }
+        let lo = scale.value(*scale.ticks().start());
+        let hi = scale.value(*scale.ticks().end());
+        let fraction = (value - lo) / (hi - lo);
+        let mut slider = ui.new_child(UiBuilder::new().max_rect(hit.shrink2(vec2(0.0, 2.0))).id_salt((salt, "slider")));
+        if !enabled {
+            slider.disable();
+        }
+        let output = Slider::new((salt, "sl"), fraction).width(hit.width()).show(&mut slider);
+        // egui updates the existing widget's interaction rect by ID. Keep the
+        // native 44dp handle and extend its single drag target by 2dp per side.
+        slider.interact(hit, output.response.id, Sense::click_and_drag());
+        let from_fraction = |f: f32| scale.snap(lo + f * (hi - lo));
+        let committed = stepped.or_else(|| output.committed.map(from_fraction));
+        let live = output.dragging.map(from_fraction).or(committed).unwrap_or_else(|| scale.snap(value));
+        let active = output.dragging.is_some();
+        let fg = if active { s.on_primary_container } else { s.primary };
+        let g = settings_text(ui, &scale.label(live, loc), value_style, fg, width);
+        let x = card.right() - 16.0 - g.size().x - if active { 10.0 } else { 0.0 };
+        let at = pos2(x, cy - g.size().y * 0.5);
+        if active {
+            ui.painter().rect_filled(Rect::from_min_size(at, g.size()).expand2(vec2(10.0, 3.0)), 16.0, s.primary_container);
+        }
+        ui.painter().galley(at, g, fg);
+        committed.filter(|v| enabled && (v - value).abs() > 1e-4)
+    }
+}
+
+const PROVIDERS: [Service; 3] = [Service::Spotify, Service::Youtube, Service::Soundcloud];
+
+fn signing_in(acc: &AccountView) -> bool {
+    acc.busy || matches!(acc.account, Account::LoggingIn(_))
+}
+
+fn services_subtitle(state: &ViewState, p: &Prefs) -> String {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let mut names = Vec::new();
+    let mut notes = Vec::new();
+    let mut registered = false;
+    let mut attention = None;
+    for service in PROVIDERS {
+        let Some(acc) = state.account(service).filter(|a| a.registered) else { continue };
+        registered = true;
+        let label = service.display_name();
+        if signing_in(acc) {
+            return format!("{} {label}", t("Вход в", "Signing in to"));
+        }
+        if matches!(acc.account, Account::Failed(_)) || acc.error.is_some() {
+            attention.get_or_insert_with(|| format!("{} · {label}", t("Ошибка входа", "Sign-in failed")));
+        }
+        if let Account::LoggedIn { audio, .. } = &acc.account {
+            names.push(label);
+            if !p.service_enabled(service) {
+                notes.push(format!("{label} {}", t("выключен", "disabled")));
+            } else if service == Service::Spotify {
+                if let Some(hm) = &acc.audio_refused_until_hm {
+                    notes.push(match loc {
+                        Locale::Ru => format!("Звук Spotify до {hm} недоступен"),
+                        Locale::En => format!("Spotify audio paused until {hm}"),
+                    });
+                } else if !audio {
+                    notes.push(t("Spotify без звука", "Spotify audio not enabled").to_owned());
+                }
+            }
+        }
+    }
+    let summary = match names.as_slice() {
+        [] if !registered => t("Сервисы недоступны", "Services unavailable").to_owned(),
+        [] => t("Нет подключённых аккаунтов", "No accounts connected").to_owned(),
+        [name] => match loc {
+            Locale::Ru => format!("Подключён {name}"),
+            Locale::En => format!("{name} connected"),
+        },
+        [a, b] => format!("{a} · {b}"),
+        _ => t("Подключено 3 аккаунта", "3 accounts connected").to_owned(),
+    };
+    if let Some(error) = attention {
+        return if names.is_empty() { error } else { format!("{error} · {summary}") };
+    }
+    notes.insert(0, summary);
+    notes.join(" · ")
+}
+
+fn eq_name(p: &Prefs, loc: Locale) -> &'static str {
+    eq_preset_of(&p.eq_gains).map_or(words(loc)("Свой", "Custom"), |i| eq_presets_in(loc)[i].0)
+}
+
+fn sound_subtitle(p: &Prefs, soloist: bool) -> String {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let transition = if soloist {
+        t("Переходы недоступны", "Transitions unavailable").to_owned()
+    } else if !p.gapless {
+        t("С паузами", "Gapless off").to_owned()
+    } else if p.crossfade_s > 0.0 {
+        let seconds = p.crossfade_s.round() as u32;
+        match loc {
+            Locale::Ru => format!("Кроссфейд {seconds} с"),
+            Locale::En => format!("{seconds} s crossfade"),
+        }
+    } else {
+        t("Без пауз", "Gapless").to_owned()
+    };
+    let norm = match (p.normalization, p.normalization_mode) {
+        (false, _) => t("Нормализация выкл.", "Normalization off"),
+        (_, NormalizationMode::Auto) => t("Нормализация авто", "Auto normalization"),
+        (_, NormalizationMode::Track) => t("По треку", "Track normalization"),
+        (_, NormalizationMode::Album) => t("По альбому", "Album normalization"),
+    };
+    let eq = if p.eq_on { format!("EQ · {}", eq_name(p, loc)) } else { t("Эквалайзер выключен", "EQ off").to_owned() };
+    format!("{transition} · {norm} · {eq}")
+}
+
+fn library_subtitle(p: &Prefs, network_offline: bool) -> String {
+    let t = words(p.resolved_locale());
+    if p.offline_mode || network_offline {
+        return t("Без сети · Только скачанное", "Offline · Downloads only").to_owned();
+    }
+    let library = if p.library_only_downloaded { t("Только скачанное", "Downloads only") } else { t("Вся библиотека", "Full library") };
+    let mixes = if p.mixes_downloaded_only { t("Локальные миксы", "Downloaded-only mixes") } else { t("Все миксы", "All mixes") };
+    format!("{library} · {mixes}")
+}
+
+fn offline_subtitle(p: &Prefs, network_offline: bool) -> &'static str {
+    let t = words(p.resolved_locale());
+    if p.offline_mode {
+        t("Только музыка на устройстве", "Play music stored on this device")
+    } else if network_offline {
+        t("Сейчас нет подключения", "No network connection")
+    } else {
+        t("Доступны поиск и стриминг", "Search and streaming available")
+    }
+}
+
+fn saver_subtitle(p: &Prefs, network_offline: bool, metered: bool) -> &'static str {
+    let t = words(p.resolved_locale());
+    if p.offline_mode || network_offline {
+        t("Настройка применится после подключения", "Applies when you're back online")
+    } else if p.low_bandwidth {
+        t("Фоновая загрузка и синхронизация приостановлены", "Background transfers and sync paused")
+    } else if metered {
+        t("Ограничено тарифной сетью", "Limited on this metered network")
+    } else {
+        t("Фоновая работа разрешена", "Background activity allowed")
+    }
+}
+
+fn language_value(lang: LangPref, loc: Locale) -> String {
+    let label = lang.label_in(loc);
+    if lang == LangPref::Auto {
+        format!("{label} · {}", words(loc)("Русский", "English"))
+    } else {
+        label.to_owned()
+    }
+}
+
+fn cover_colors(ctx: &egui::Context, state: &ViewState) -> bool {
+    state.player.current.as_ref()
+        .and_then(|track| track.cover.as_ref())
+        .and_then(|cover| cover.seed.or_else(|| cover.web_url().and_then(|url| nikgob_md3e::covers::web_seed(ctx, url))))
+        .is_some()
+}
+
+fn look_subtitle(p: &Prefs, dark: bool, cover: bool) -> String {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let theme = match p.theme {
+        ThemeMode::Dark => t("Тёмная", "Dark"),
+        ThemeMode::Light => t("Светлая", "Light"),
+        ThemeMode::System if dark => t("Системная, тёмная", "System, dark"),
+        ThemeMode::System => t("Системная, светлая", "System, light"),
+    };
+    let scheme = settings_choices_in(loc).scheme[p.scheme_variant.min(6) as usize].label;
+    let mut fragments = vec![theme, scheme];
+    if p.scheme_variant != 5 {
+        fragments.push(if cover { t("Цвета обложки", "Cover colors") } else { t("Базовый цвет", "Default color") });
+    }
+    fragments.join(" · ")
+}
+
+fn lyrics_indices(p: &Prefs) -> (usize, usize) {
+    match p.lyrics_style {
+        3 => (2, 2),
+        style => (if style <= 2 { style as usize } else { 0 }, match p.lyrics_unit { 0 => 0, 2 => 2, _ => 1 }),
+    }
+}
+
+fn lyrics_styles(loc: Locale) -> [&'static str; 3] {
+    match loc {
+        Locale::Ru => ["Караоке", "Фокус", "Волна"],
+        Locale::En => ["Karaoke", "Focus", "Wave"],
+    }
+}
+
+fn lyrics_subtitle(p: &Prefs) -> String {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let (style, unit) = lyrics_indices(p);
+    let step = match (style, unit) {
+        (1, 0) => t("Целые строки", "Whole lines"),
+        (_, 0) => t("По буквам", "Letters"),
+        (_, 2) => t("По словам", "Words"),
+        _ => t("По слогам", "Syllables"),
+    };
+    format!("{} · {step} · {:.0}%", lyrics_styles(loc)[style], p.lyrics_scale.clamp(0.8, 1.4) * 100.0)
+}
+
+fn storage_subtitle(state: &ViewState, p: &Prefs) -> String {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let st = &state.downloads.storage;
+    let cache = format!("{} {}", t("Кэш", "Cache"), size_in(loc, state.stream_cache_bytes));
+    if st.cleaning_lossless {
+        return format!("{} · {cache}", t("Очистка FLAC", "Removing FLAC"));
+    }
+    let music = if st.known {
+        format!("{} {}", t("Музыка", "Music"), size_in(loc, st.music()))
+    } else {
+        t("Размер уточняется", "Calculating size").to_owned()
+    };
+    format!("{music} · {cache} · Opus {}", mobile::fmt_kbps_in(loc, p.opus_bitrate))
+}
+
+fn update_status(update: &UpdateView, loc: Locale) -> String {
+    let t = words(loc);
+    let current = &update.current_version;
+    let status = match &update.status {
+        UpdateStatus::Idle => t("Проверить обновления", "Check for updates"),
+        UpdateStatus::Checking => t("Проверяем обновления", "Checking for updates"),
+        UpdateStatus::UpToDate => t("Обновлений нет", "Up to date"),
+        UpdateStatus::Available(offer) => return match loc {
+            Locale::Ru => format!("v{current} · Доступна v{}", offer.version),
+            Locale::En => format!("v{current} · v{} available", offer.version),
+        },
+        UpdateStatus::Downloading { version, received, .. } => {
+            let progress = update.status.download_percent().map_or_else(|| size_in(loc, *received), |n| format!("{n}%"));
+            return format!("{} v{version} · {progress}", t("Загрузка", "Downloading"));
+        }
+        UpdateStatus::ReadyToInstall { version, .. } => {
+            return format!("v{version} {}", t("готова к установке", "ready to install"));
+        }
+        UpdateStatus::Error(_) => t("Ошибка обновления", "Update failed"),
+    };
+    format!("v{current} · {status}")
+}
+
+fn player_look(ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let motion = p.reduced_motion || Theme::get(ui.ctx()).reduced_motion;
+    let original = p.cover_shape == CoverShape::Original;
+    let shape_hint = t("Выберите фигурную обложку", "Choose a shaped cover");
+    let motion_hint = if motion { t("Отключено при уменьшении анимаций", "Unavailable with reduced motion") } else { "" };
+    let palette_hint = if cover_colors(ui.ctx(), state) {
+        t("Цвета берутся из обложки текущего трека", "Colors come from the current track's cover")
+    } else {
+        t("Сейчас используется базовый цвет", "Using the default color")
+    };
+    group(ui, t("Цвета", "Colors"), |g| {
+        let themes = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+        let labels = [t("Системная", "System"), t("Тёмная", "Dark"), t("Светлая", "Light")];
+        let selected = themes.iter().position(|&mode| mode == p.theme).unwrap_or(0);
+        if let Some(i) = g.choice(Picker::new("set-theme", t("Тема", "Theme"), &labels, selected)) {
+            push_prefs(p, out, |n| n.theme = themes[i]);
+        }
+        let schemes = settings_choices_in(loc).scheme.map(|choice| choice.label);
+        if let Some(i) = g.picker(Picker::new("set-scheme", t("Палитра", "Color palette"), &schemes, p.scheme_variant.min(6) as usize).support(palette_hint)) {
+            push_prefs(p, out, |n| n.scheme_variant = i as u8);
+        }
+        let contrast = [t("Обычный", "Standard"), t("Средний", "Medium"), t("Высокий", "High")];
+        if let Some(i) = g.choice(Picker::new("set-contrast", t("Контраст", "Contrast"), &contrast, p.contrast.min(2) as usize)) {
+            push_prefs(p, out, |n| n.contrast = i as u8);
+        }
+    });
+    group(ui, t("Интерфейс", "Interface"), |g| {
+        let places = [t("Внизу", "Bottom bar"), t("Сверху", "Top search")];
+        if let Some(i) = g.choice(Picker::new("set-search-place", t("Поиск", "Search"), &places, usize::from(!p.mobile_search_in_bar))) {
+            out.push(Command::SetPref(PrefPatch::MobileSearchInBar(i == 0)));
+        }
+        let hint = if motion && !p.reduced_motion {
+            t("Ограничено настройками устройства", "Reduced by device settings")
+        } else {
+            t("Уменьшить движение обложки и фона", "Reduce cover and background animation")
+        };
+        if let Some(on) = g.switch("set-sys-reduced-motion", t("Меньше анимаций", "Reduce motion"), hint, p.reduced_motion, true) {
+            push_prefs(p, out, |n| n.reduced_motion = on);
+        }
+    });
+    group(ui, t("Обложка", "Cover art"), |g| {
+        if let Some(on) = g.switch("set-cover-gestures", t("Двойное касание", "Double tap"),
+            t("Слева и справа — перемотка на 10 с. В центре — лайк.", "Tap the sides to seek 10 seconds. Tap the center to like."),
+            p.mobile_cover_gestures, true)
+        {
+            out.push(Command::SetPref(PrefPatch::MobileCoverGestures(on)));
+        }
+        let shapes = CoverShape::ALL.map(|shape| shape.label_in(loc));
+        let selected = CoverShape::ALL.iter().position(|&shape| shape == p.cover_shape).unwrap_or(0);
+        if let Some(i) = g.picker(Picker::new("set-cover-shape", t("Форма обложки", "Cover shape"), &shapes, selected)) {
+            push_prefs(p, out, |n| n.cover_shape = CoverShape::ALL[i]);
+        }
+        if let Some(on) = g.switch("set-cover-spin", t("Вращение", "Rotate cover"),
+            if original { shape_hint } else { motion_hint }, p.cover_spin, !original && !motion)
+        {
+            push_prefs(p, out, |n| n.cover_spin = on);
+        }
+        if let Some(on) = g.switch("set-cover-pulse", t("Пульсация в такт", "Pulse to the beat"), motion_hint, p.cover_pulse, !motion) {
+            push_prefs(p, out, |n| n.cover_pulse = on);
+        }
+        if let Some(on) = g.switch("set-cover-pause-morph", t("Квадрат на паузе", "Square when paused"),
+            if original { shape_hint } else { "" }, p.cover_pause_morph, !original)
+        {
+            push_prefs(p, out, |n| n.cover_pause_morph = on);
+        }
+    });
+    group(ui, t("Экран плеера", "Player display"), |g| {
+        let modes = [Ambient::Off, Ambient::Glow, Ambient::Reactive];
+        let labels = [t("Выкл.", "Off"), t("Свечение", "Glow"), t("В такт", "Reactive")];
+        let selected = modes.iter().position(|&mode| mode == p.ambient).unwrap_or(0);
+        if let Some(i) = g.choice(Picker::new("set-ambient", t("Фон обложки", "Cover background"), &labels, selected).enabled(!motion).support(motion_hint)) {
+            push_prefs(p, out, |n| n.ambient = modes[i]);
+        }
+        if let Some(on) = g.switch("set-progress-wave", t("Волна на шкале", "Wavy progress bar"), motion_hint, p.progress_wave, !motion) {
+            push_prefs(p, out, |n| n.progress_wave = on);
+        }
+        if let Some(on) = g.switch("set-show-bitrate", t("Показывать битрейт", "Show bitrate"),
+            t("В плеере и сведениях об альбоме", "In the player and album details"), p.show_bitrate, true)
+        {
+            push_prefs(p, out, |n| n.show_bitrate = on);
+        }
+    });
+}
+
+fn lyrics(ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let (style, unit) = lyrics_indices(p);
+    group(ui, t("Подсветка", "Highlighting"), |g| {
+        if let Some(i) = g.choice(Picker::new("set-lyrics-style", t("Стиль", "Style"), &lyrics_styles(loc), style)) {
+            out.push(Command::SetPref(PrefPatch::LyricsStyle(i as u8)));
+        }
+        let units = [t("Буквы", "Letters"), t("Слоги", "Syllables"), t("Слова", "Words")];
+        if let Some(i) = g.choice(Picker::new("set-lyrics-unit", t("Шаг подсветки", "Highlight unit"), &units, unit)) {
+            if p.lyrics_style == 3 {
+                out.push(Command::SetPref(PrefPatch::LyricsStyle(2)));
+            }
+            if p.lyrics_unit != i as u8 {
+                out.push(Command::SetPref(PrefPatch::LyricsUnit(i as u8)));
+            }
+        }
+        let hint = if (style, unit) == (1, 0) {
+            t("В режиме «Фокус» с шагом по буквам уже подсвечивается вся строка", "Focus with letters already highlights whole lines")
+        } else {
+            t("Если нет времени для отдельных слов", "When word timing is unavailable")
+        };
+        if let Some(on) = g.switch("set-lyrics-wave-syl", t("Подсветка целой строки", "Highlight the whole line"), hint, p.wave_syllables_only, true) {
+            out.push(Command::SetPref(PrefPatch::WaveSyllablesOnly(on)));
+        }
+    });
+    group(ui, t("Размер и положение", "Size & position"), |g| {
+        if let Some(scale) = g.slider(SliderRow {
+            salt: "set-lyrics-scale", title: t("Размер текста", "Text size"), support: "",
+            scale: Scale::Text, value: p.lyrics_scale, enabled: true,
+        }, loc) {
+            push_prefs(p, out, |n| n.lyrics_scale = scale);
+        }
+        if let Some(lead) = g.slider(SliderRow {
+            salt: "set-lyrics-lead", title: t("Синхронизация", "Timing offset"),
+            support: t("Плюс — подсветить раньше, минус — позже", "Positive values highlight earlier. Negative values highlight later."),
+            scale: Scale::Lead, value: p.lyrics_lead, enabled: true,
+        }, loc) {
+            out.push(Command::SetPref(PrefPatch::LyricsLead(lead)));
+        }
+        if let Some(on) = g.switch("set-lyrics-center", t("Текст по центру", "Center lyrics"), "", p.lyrics_align_center, true) {
+            out.push(Command::SetPref(PrefPatch::LyricsAlignCenter(on)));
+        }
+    });
+    group(ui, t("Эффекты", "Effects"), |g| {
+        if let Some(dim) = g.slider(SliderRow {
+            salt: "set-lyrics-dim", title: t("Затемнение других строк", "Dim other lines"),
+            support: t("0% — одинаковая яркость строк", "0% keeps all lines equally bright"),
+            scale: Scale::Dim, value: p.lyrics_dim, enabled: true,
+        }, loc) {
+            push_prefs(p, out, |n| n.lyrics_dim = dim);
+        }
+        if let Some(on) = g.switch("set-lyrics-soft", t("Мягкие края", "Soft edges"), "", p.lyrics_soft_edges, true) {
+            push_prefs(p, out, |n| n.lyrics_soft_edges = on);
+        }
+        if let Some(on) = g.switch("set-lyrics-glow", t("Свечение текста", "Text glow"), "", p.lyrics_glow, true) {
+            push_prefs(p, out, |n| n.lyrics_glow = on);
+        }
+        if let Some(on) = g.switch("set-lyrics-cascade", t("Плавный каскад", "Cascading scroll"), "", p.lyrics_cascade, true) {
+            push_prefs(p, out, |n| n.lyrics_cascade = on);
+        }
+    });
+    group(ui, t("Источники", "Sources"), |g| {
+        let hint = if p.offline_mode || state.network_offline {
+            t("Для новых текстов нужно подключение к интернету", "New lyrics require an internet connection")
+        } else {
+            t("Получать тексты и субтитры из YouTube и Spotify", "Get lyrics and captions from YouTube and Spotify")
+        };
+        if let Some(on) = g.switch("set-lyrics-from-streams", t("Тексты из сервисов", "Lyrics from services"), hint, p.lyrics_from_streams, true) {
+            out.push(Command::SetPref(PrefPatch::LyricsFromStreams(on)));
+        }
+    });
+}
+
+fn sound(ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let soloist = state.player.soloist;
+    let blocked = t("Переходы недоступны при воспроизведении через Spotify Soloist", "Transitions are unavailable with Spotify Soloist");
+    group(ui, t("Переходы", "Transitions"), |g| {
+        let hint = if soloist {
+            blocked
+        } else if p.low_bandwidth || state.network_metered {
+            t("Из-за ограничений трафика заранее готовятся только скачанные треки", "Data restrictions limit preloading to downloaded tracks")
+        } else {
+            t("Заранее подготавливать следующий трек", "Prepare the next track ahead of time")
+        };
+        if let Some(on) = g.switch("set-gapless", t("Без пауз между треками", "Gapless playback"), hint, p.gapless, !soloist) {
+            push_prefs(p, out, |n| n.gapless = on);
+        }
+        let hint = if soloist {
+            blocked
+        } else if !p.gapless {
+            t("Включите воспроизведение без пауз", "Enable gapless playback first")
+        } else {
+            t("Плавно смешивать конец и начало треков", "Blend the end of one track into the next")
+        };
+        if let Some(seconds) = g.slider(SliderRow {
+            salt: "set-crossfade", title: t("Кроссфейд", "Crossfade"), support: hint,
+            scale: Scale::Crossfade, value: p.crossfade_s, enabled: p.gapless && !soloist,
+        }, loc) {
+            push_prefs(p, out, |n| n.crossfade_s = seconds);
+        }
+        if let Some(on) = g.switch("set-autoplay", t("Автовоспроизведение", "Autoplay"),
+            t("Добавлять похожие треки в конец очереди", "Add similar tracks when the queue ends"), p.autoplay, true)
+        {
+            out.push(Command::SetPref(PrefPatch::Autoplay(on)));
+        }
+    });
+    group(ui, t("Громкость", "Loudness"), |g| {
+        if let Some(on) = g.switch("set-norm", t("Выравнивание громкости", "Normalize volume"), "", p.normalization, true) {
+            push_prefs(p, out, |n| n.normalization = on);
+        }
+        let modes = [t("Авто", "Auto"), t("По треку", "Track"), t("По альбому", "Album")];
+        let selected = NormalizationMode::ALL.iter().position(|&mode| mode == p.normalization_mode).unwrap_or(0);
+        let hint = match p.normalization_mode {
+            _ if !p.normalization => t("Выравнивание громкости выключено", "Volume normalization is off"),
+            NormalizationMode::Auto => t("Для альбомов по порядку — по альбому, иначе по треку", "Album gain for albums played in order, track gain otherwise"),
+            NormalizationMode::Track => t("Выравнивать каждый трек отдельно", "Normalize each track individually"),
+            NormalizationMode::Album => t("Сохранять разницу громкости внутри альбома", "Preserve loudness differences within an album"),
+        };
+        if let Some(i) = g.choice(Picker::new("set-norm-mode", t("Режим", "Mode"), &modes, selected).support(hint).enabled(p.normalization)) {
+            push_prefs(p, out, |n| n.normalization_mode = NormalizationMode::ALL[i]);
+        }
+    });
+    group(ui, t("Эквалайзер", "Equalizer"), |g| {
+        if let Some(on) = g.switch("set-eq-on", t("Использовать эквалайзер", "Enable equalizer"), "", p.eq_on, true) {
+            push_prefs(p, out, |n| n.eq_on = on);
+        }
+        let presets = eq_presets_in(loc);
+        let names = presets.map(|(name, _)| name);
+        let selected = eq_preset_of(&p.eq_gains).unwrap_or(names.len());
+        let hint = if p.eq_on { "" } else { t("Эквалайзер выключен", "Equalizer is off") };
+        let picker = Picker::new("set-eq-preset", t("Профиль звука", "Sound preset"), &names, selected)
+            .value(eq_name(p, loc)).support(hint).enabled(p.eq_on);
+        if let Some(i) = g.picker(picker) {
+            push_prefs(p, out, |n| n.eq_gains = presets[i].1);
+        }
+    });
+    note(ui, t("Точная настройка — в меню плеера «Эквалайзер и звук».", "Fine-tune it in the player's Equalizer & sound menu."));
+    group(ui, t("Скорость", "Speed"), |g| {
+        if let Some(on) = g.switch("set-speed-on", t("Скорость для треков", "Per-track speed"),
+            t("Менять скорость через меню трека", "Change playback speed from the track menu"), p.speed_enabled, true)
+        {
+            push_prefs(p, out, |n| n.speed_enabled = on);
+        }
+        let hint = if p.speed_enabled {
+            t("Сохранять естественное звучание голоса при изменении скорости", "Keep voices sounding natural at different speeds")
+        } else {
+            t("Включите настройку скорости для треков", "Enable per-track speed first")
+        };
+        if let Some(on) = g.switch("set-keep-timbre", t("Сохранять тембр голоса", "Preserve vocal timbre"), hint, p.keep_timbre, p.speed_enabled) {
+            push_prefs(p, out, |n| n.keep_timbre = on);
+        }
+    });
+}
+
+fn library(ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
+    let loc = p.resolved_locale();
+    let t = words(loc);
+    let offline = p.offline_mode || state.network_offline;
+    group(ui, t("Содержимое", "Library content"), |g| {
+        if offline {
+            g.message("set-library-offline", t("Сейчас библиотека и миксы используют только скачанное.", "Library and mixes currently use downloaded tracks only."), false);
+        }
+        if let Some(on) = g.switch("set-lib-dl", t("Только скачанные треки", "Downloaded tracks only"),
+            t("Скрывать в библиотеке треки без файла на устройстве", "Hide library tracks that aren't stored on this device"), p.library_only_downloaded, true)
+        {
+            push_prefs(p, out, |n| n.library_only_downloaded = on);
+        }
+        let dates = [AlbumDate::Year, AlbumDate::MonthYear, AlbumDate::Full];
+        let labels = [t("Год", "Year"), t("Месяц и год", "Month and year"), t("Полная дата", "Full date")];
+        let selected = dates.iter().position(|&date| date == p.album_date).unwrap_or(0);
+        if let Some(i) = g.picker(Picker::new("set-album-date", t("Дата альбома", "Album date"), &labels, selected)) {
+            out.push(Command::SetPref(PrefPatch::AlbumDate(dates[i])));
+        }
+    });
+    group(ui, t("Рекомендации", "Recommendations"), |g| {
+        if let Some(on) = g.switch("set-mixes-dl", t("Миксы без стриминга", "Downloaded-only mixes"),
+            t("Брать для миксов и радио только скачанные треки", "Use downloaded tracks for mixes and radio"), p.mixes_downloaded_only, true)
+        {
+            push_prefs(p, out, |n| n.mixes_downloaded_only = on);
+        }
+    });
+    group(ui, t("Лайки", "Likes"), |g| {
+        let hint = if offline {
+            t("Для загрузки нужно подключение к интернету", "Downloads require an internet connection")
+        } else if !p.youtube_enabled || !state.account(Service::Youtube).is_some_and(|a| a.registered && a.usable) {
+            t("Для загрузки нужен доступ к YouTube", "Downloads require YouTube access")
+        } else {
+            t("Сохранять понравившуюся музыку через YouTube", "Save liked music through YouTube")
+        };
+        if let Some(on) = g.switch("set-like-dl", t("Скачивать при лайке", "Download on like"), hint, p.like_downloads, true) {
+            push_prefs(p, out, |n| n.like_downloads = on);
+        }
+        let hint = if PROVIDERS.iter().any(|&service| state.account(service).is_some_and(|a| matches!(a.account, Account::LoggedIn { .. }))) {
+            t("Отправлять лайки и их отмену в подключённые сервисы", "Send likes and unlikes to connected services")
+        } else {
+            t("Сначала подключите аккаунт сервиса", "Connect a service account to sync likes")
+        };
+        if let Some(on) = g.switch("set-push-likes", t("Лайки в сервисах", "Sync likes with services"), hint, p.push_likes, true) {
+            push_prefs(p, out, |n| n.push_likes = on);
+        }
+    });
+}
+
+fn brand(ui: &Ui, service: Service, center: egui::Pos2) {
+    let source = match service {
+        Service::Spotify => egui::include_image!("../../../assets/logos/spotify.svg"),
+        Service::Youtube => egui::include_image!("../../../assets/logos/youtube-music.svg"),
+        Service::Soundcloud => egui::include_image!("../../../assets/logos/soundcloud.svg"),
+        Service::Deezer => {
+            let s = Theme::get(ui.ctx()).scheme;
+            ui.painter().circle_filled(center, 12.0, s.surface_container_highest);
+            let d = settings_text(ui, "D", TypeRole::LabelLarge.emphasized(), s.on_surface, 24.0);
+            ui.painter().galley(center - d.size() * 0.5, d, s.on_surface);
+            return;
+        }
+    };
+    egui::Image::new(source).paint_at(ui, Rect::from_center_size(center, vec2(24.0, 24.0)));
+}
+
+fn account_status(service: Service, acc: Option<&AccountView>, p: &Prefs) -> String {
+    let t = words(p.resolved_locale());
+    let enabled = p.service_enabled(service);
+    let status = match acc {
+        _ if service == Service::Deezer => t("Каталог для поиска и рекомендаций", "Catalog for search and recommendations"),
+        None | Some(AccountView { registered: false, .. }) => t("Недоступно в этой сборке", "Unavailable in this build"),
+        Some(a) if signing_in(a) => t("Выполняется вход", "Signing in"),
+        Some(a) => match &a.account {
+            Account::LoggedIn { name, .. } => name,
+            _ if service == Service::Spotify && !p.spotify_personal_app => t("Нужен Premium", "Premium required"),
+            _ if !enabled => "",
+            _ => t("Нет подключения к аккаунту", "Not signed in"),
+        },
+    };
+    if enabled {
+        status.to_owned()
+    } else {
+        [status, t("Сервис выключен", "Service disabled")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
+    }
+}
+
+fn service_identity(g: &mut Group<'_>, service: Service, acc: Option<&AccountView>, p: &Prefs, out: &mut Vec<Command>) {
+    let salt = match service {
+        Service::Spotify => "set-svc-sp",
+        Service::Youtube => "set-svc-yt",
+        Service::Soundcloud => "set-svc-sc",
+        Service::Deezer => "set-svc-dz",
+    };
+    let status = account_status(service, acc, p);
+    let mut row = Row::new(service.display_name(), &status, Kind::Switch);
+    row.service = Some(service);
+    if let Some(on) = g.switch_row(Id::new(salt), row, p.service_enabled(service)) {
+        push_prefs(p, out, |n| match service {
+            Service::Spotify => n.spotify_enabled = on,
+            Service::Youtube => n.youtube_enabled = on,
+            Service::Soundcloud => n.soundcloud_enabled = on,
+            Service::Deezer => n.deezer_enabled = on,
+        });
+    }
+}
+
+fn sign_in_note(g: &mut Group<'_>, service: Service, p: &Prefs) {
+    if !p.service_enabled(service) || p.offline_mode || p.library_only_downloaded || p.mixes_downloaded_only {
+        g.message(("set-sign-in-note", service), words(p.resolved_locale())(
+            "После входа стриминг и музыка из сервисов снова станут доступны.",
+            "Signing in will restore streaming and service tracks.",
+        ), false);
+    }
+}
+
+impl Settings {
+    fn services(&mut self, ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>, page: &mut PageOut) {
+        let loc = p.resolved_locale();
+        let t = words(loc);
+        for service in PROVIDERS {
+            let heading = if service == Service::Spotify { t("Аккаунты", "Accounts") } else { "" };
+            preference_group(ui, heading, 12.0, |g| {
+                let acc = state.account(service);
+                service_identity(g, service, acc, p, out);
+                let Some(acc) = acc.filter(|a| a.registered) else { return };
+                if signing_in(acc) {
+                    self.busy_account(g, acc, loc, out, page);
+                } else if let Account::LoggedIn { audio, .. } = &acc.account {
+                    if service == Service::Spotify {
+                        self.spotify_edit_id = false;
+                        self.spotify_setup = false;
+                        self.spotify_client_id.clear();
+                        if !audio {
+                            sign_in_note(g, service, p);
+                            if g.action("set-sp-audio", t("Включить звук Spotify", "Enable Spotify audio"), "", Kind::Action) {
+                                out.push(Command::StreamLogin { service, input: LoginInput::Playback });
+                            }
+                        }
+                        if let Some(hm) = &acc.audio_refused_until_hm {
+                            g.message("set-sp-refused", &settings_tabs::fmt_no_audio_until_in(loc, service.display_name(), hm), true);
+                            if g.action("set-sp-retry-audio", t("Повторить подключение звука", "Retry Spotify audio"), "", Kind::Action) {
+                                out.push(Command::RetryStreamAudio(service));
+                            }
+                        }
+                        if (!audio || !acc.audio || acc.audio_refused_until_hm.is_some()) && p.youtube_enabled {
+                            g.message("set-sp-fallback", mobile_in(loc).spotify_fallback, false);
+                        }
+                    }
+                    if p.library_only_downloaded {
+                        g.message(("set-import-note", service), t("Импорт покажет и треки без загрузки.", "Import will also show tracks you haven't downloaded."), false);
+                    }
+                    let (import, logout) = match service {
+                        Service::Spotify => ("set-spotify-import", "set-spotify-out"),
+                        Service::Youtube => ("set-yt-import", "set-yt-out"),
+                        Service::Soundcloud => ("set-soundcloud-import", "set-soundcloud-out"),
+                        Service::Deezer => return,
+                    };
+                    if g.action(import, t("Импортировать библиотеку", "Import library"), "", Kind::Action) {
+                        out.push(Command::ImportFromService(service));
+                    }
+                    let label = if service == Service::Spotify { t("Выйти из Spotify", "Sign out of Spotify") } else { t("Выйти из аккаунта", "Sign out") };
+                    if g.action(logout, label, "", Kind::Action) {
+                        out.push(Command::StreamLogout(service));
+                    }
+                } else {
+                    self.sign_in(g, service, p, out, page);
+                }
+                if let Account::Failed(why) = &acc.account {
+                    g.message(("set-failure", service), why, true);
+                }
+                if let Some(error) = &acc.error && !matches!(&acc.account, Account::Failed(why) if why == error) {
+                    g.message(("set-error", service), error, true);
+                }
+                if let Some(hm) = &acc.paused_until_hm {
+                    g.message(("set-pause", service), &search::fmt_paused_until_in(loc, service.display_name(), hm), false);
+                }
+            });
+        }
+        group(ui, t("Каталог", "Catalog"), |g| {
+            service_identity(g, Service::Deezer, None, p, out);
+        });
+    }
+
+    fn is_copied_recently(&self, now: f64, tag: CopiedTag) -> bool {
+        self.copied_at.is_some_and(|(at, k)| k == tag && now - at < 2.5)
+    }
+
+    fn copy_action(&mut self, g: &mut Group<'_>, salt: &str, label: &str, tag: CopiedTag, loc: Locale) -> bool {
+        let now = anim::now(g.ui.ctx());
+        let feedback = if self.is_copied_recently(now, tag) { words(loc)("Скопировано", "Copied") } else { "" };
+        if g.action(salt, label, feedback, Kind::Copy) {
+            self.copied_at = Some((now, tag));
+            g.ui.ctx().request_repaint_after(std::time::Duration::from_millis(2500));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn busy_account(&mut self, g: &mut Group<'_>, acc: &AccountView, loc: Locale, out: &mut Vec<Command>, page: &mut PageOut) {
+        let t = words(loc);
+        let service = acc.service;
+        let key = service.as_str();
+        let id = if service == Service::Youtube { Id::new("set-yt-wait") } else { Id::new(("set-wait", key)) };
+        let (hint, url) = match &acc.account {
+            Account::LoggingIn(Some(LoginPrompt::OpenUrl(url))) => (settings_tabs_in(loc).finish_in_browser.to_owned(), Some(url)),
+            Account::LoggingIn(Some(LoginPrompt::Window(hint))) => (hint.clone(), None),
+            Account::LoggingIn(Some(LoginPrompt::DeviceCode { url, code })) => (format!("{} · {code}", t("Код входа", "Sign-in code")), Some(url)),
+            _ => (t("Ожидаем подтверждения", "Waiting for confirmation").to_owned(), None),
+        };
+        g.row(id, Row::new(&hint, "", Kind::Loading));
+        if let Some(url) = url {
+            if g.action(&format!("set-{key}-reopen"), t("Открыть браузер снова", "Open browser again"), "", Kind::External) {
+                page.open_url = Some(url.clone());
+            }
+            if self.copy_action(g, &format!("set-{key}-copy-url"), t("Скопировать ссылку входа", "Copy sign-in link"), CopiedTag::LoginUrl(service), loc) {
+                page.copy_text = Some(url.clone());
+            }
+        }
+        let cancel = match service {
+            Service::Spotify => g.action("set-sp-stop", t("Выйти из Spotify", "Sign out of Spotify"),
+                t("Выход также отменит доступ к библиотеке Spotify", "Signing out also revokes access to your Spotify library"), Kind::Action),
+            Service::Soundcloud => g.action("set-sc-cancel", t("Отменить вход", "Cancel sign-in"), "", Kind::Action),
+            _ => false,
+        };
+        if cancel {
+            out.push(Command::StreamLogout(service));
+        }
+    }
+
+    fn sign_in(&mut self, g: &mut Group<'_>, service: Service, p: &Prefs, out: &mut Vec<Command>, page: &mut PageOut) {
+        let loc = p.resolved_locale();
+        let t = words(loc);
+        let saved = p.spotify_personal_app;
+        let (salt, label, input) = match service {
+            Service::Spotify => {
+                if !saved {
+                    if g.action("set-sp-setup", t("Настроить Spotify", "Set up Spotify"), "", Kind::Disclosure(self.spotify_setup)) {
+                        self.spotify_setup = !self.spotify_setup;
+                    }
+                    if !self.spotify_setup {
+                        return;
+                    }
+                }
+                let input = if !saved || self.spotify_edit_id {
+                    self.spotify_setup_rows(g, loc, saved, page)
+                } else {
+                    Some(LoginInput::Browser)
+                };
+                ("set-spotify-in", t("Войти в Spotify", "Sign in to Spotify"), input)
+            }
+            Service::Youtube => ("set-yt-in", t("Войти в YouTube Music", "Sign in to YouTube Music"), Some(LoginInput::Browser)),
+            Service::Soundcloud => {
+                #[cfg(not(target_os = "android"))]
+                let input = {
+                    g.message("set-sc-hint", t("Для входа нужен токен oauth_token из SoundCloud", "This sign-in method requires your SoundCloud oauth_token"), false);
+                    g.field("set-sc-token", &mut self.soundcloud_token, "oauth_token", true);
+                    (!self.soundcloud_token.trim().is_empty()).then_some(LoginInput::Browser)
+                };
+                #[cfg(target_os = "android")]
+                let input = Some(LoginInput::Browser);
+                ("set-soundcloud-in", t("Войти в SoundCloud", "Sign in to SoundCloud"), input)
+            }
+            Service::Deezer => return,
+        };
+        sign_in_note(g, service, p);
+        let login = g.row(Id::new(salt), Row::new(label, "", Kind::Action).enabled(input.is_some()));
+        if login.clicked() && let Some(input) = input {
+            #[cfg(not(target_os = "android"))]
+            let input = if service == Service::Soundcloud {
+                LoginInput::Cookies(std::mem::take(&mut self.soundcloud_token))
+            } else {
+                input
+            };
+            out.push(Command::StreamLogin { service, input });
+        }
+        if service == Service::Spotify && saved {
+            if self.spotify_edit_id {
+                if g.action("set-sp-edit-cancel", t("Отмена", "Cancel"), "", Kind::Action) {
+                    self.spotify_edit_id = false;
+                    self.spotify_client_id.clear();
+                }
+            } else if g.action("set-sp-change-id", t("Сменить Client ID", "Change Client ID"), "", Kind::Action) {
+                self.spotify_edit_id = true;
+                self.spotify_client_id.clear();
             }
         }
     }
 
-    icon.widget(false, s.on_surface_variant, 20.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 10.0, r.top() + 22.0), vec2(20.0, 20.0)));
-    paint_slider_readout(ui, r, format_lyrics_lead(live_val), dragging);
-    let ts = TypeRole::BodyMedium.emphasized();
-    text::paint_line(ui, pos2(r.left() + 46.0, r.top() + 22.0 - ts.line_height * 0.5), label, ts, s.on_surface, (r.width() - 150.0).max(48.0));
-    next
+    fn spotify_setup_rows(&mut self, g: &mut Group<'_>, loc: Locale, saved: bool, page: &mut PageOut) -> Option<LoginInput> {
+        let t = words(loc);
+        g.message("set-sp-premium", t("Для подключения нужен Spotify Premium.", "Spotify Premium is required."), false);
+        if g.action("set-sp-dash", t("1. Создать приложение", "1. Create an app"),
+            t("В Spotify Dashboard выберите Web API и Web Playback SDK.", "Select Web API and Web Playback SDK in the Spotify Dashboard."), Kind::External)
+        {
+            page.open_url = Some(SPOTIFY_DASHBOARD_URL.to_owned());
+        }
+        g.row(Id::new("set-sp-redirect"), Row::new(t("2. Добавить Redirect URI", "2. Add the redirect URI"), SPOTIFY_REDIRECT_URI, Kind::Info));
+        if self.copy_action(g, "set-sp-copy-uri", t("Скопировать адрес", "Copy address"), CopiedTag::RedirectUri, loc) {
+            page.copy_text = Some(SPOTIFY_REDIRECT_URI.to_owned());
+        }
+        g.field("set-sp-client", &mut self.spotify_client_id, "3. Client ID", false);
+        let client_id = self.spotify_client_id.trim();
+        if saved && client_id.is_empty() {
+            g.message("set-sp-saved", t("Пустое поле оставит сохранённый Client ID", "Leave blank to use the saved Client ID"), false);
+            Some(LoginInput::Browser)
+        } else if is_valid_spotify_client_id(client_id) {
+            Some(LoginInput::PersonalApp { client_id: client_id.to_owned() })
+        } else {
+            g.message("set-sp-invalid", t("Введите 32 латинские буквы или цифры", "Enter 32 letters or digits"), !client_id.is_empty());
+            None
+        }
+    }
+}
+
+fn profile_rank(p: MeshProfile) -> u8 {
+    match p {
+        MeshProfile::Full => 3,
+        MeshProfile::Library => 2,
+        MeshProfile::Favorites { .. } => 1,
+        MeshProfile::SoundOnly => 0,
+    }
+}
+
+fn profile_options(current: MeshProfile) -> [MeshProfile; 3] {
+    let cap_bytes = match current {
+        MeshProfile::Favorites { cap_bytes } => cap_bytes,
+        _ => nikgob_view::FAVORITES_CAP_DEFAULT,
+    };
+    [MeshProfile::Library, MeshProfile::Favorites { cap_bytes }, MeshProfile::SoundOnly]
+}
+
+fn profile_label(profile: MeshProfile, loc: Locale) -> &'static str {
+    let m = mesh_in(loc);
+    match profile {
+        MeshProfile::Full => m.profile_full,
+        MeshProfile::Library => m.profile_library,
+        MeshProfile::Favorites { .. } => m.favorites,
+        MeshProfile::SoundOnly => m.profile_sound_only,
+    }
+}
+
+fn profile_picker(g: &mut Group<'_>, current: MeshProfile, loc: Locale) -> Option<MeshProfile> {
+    let t = words(loc);
+    let options = profile_options(current);
+    let labels = options.map(|profile| profile_label(profile, loc));
+    // A legacy profile has a display value but no checked menu item.
+    let selected = options.iter().position(|&p| p == current).unwrap_or(options.len());
+    let hint = match current {
+        MeshProfile::Full => t("Выберите профиль для телефона", "Choose a phone storage profile").to_owned(),
+        MeshProfile::Library => t("Вся библиотека в Opus без архива FLAC", "Full library in Opus without FLAC masters").to_owned(),
+        MeshProfile::Favorites { cap_bytes } => {
+            let size = size_in(loc, cap_bytes);
+            match loc {
+                Locale::Ru => format!("Избранное и кэш до {size}"),
+                Locale::En => format!("Favorites and up to {size} of cache"),
+            }
+        }
+        MeshProfile::SoundOnly => t("Воспроизведение без локальной копии", "Playback without a local library copy").to_owned(),
+    };
+    let picker = Picker::new("set-mesh-profile", t("Что хранить", "What to store"), &labels, selected)
+        .value(profile_label(current, loc)).support(&hint);
+    g.picker_ids(picker, Id::new("set-mesh-profile-row"), "set-mesh-profile-menu").map(|i| options[i])
+}
+
+fn format_transfer_line(transfer: MeshTransfer, loc: Locale) -> String {
+    let t = words(loc);
+    let done = size_in(loc, transfer.done);
+    let amount = if transfer.total > 0 {
+        format!("{done} {} {}", mesh_in(loc).size_of, size_in(loc, transfer.total))
+    } else {
+        done
+    };
+    if transfer.paused {
+        format!("{} · {amount}", t("Пауза", "Paused"))
+    } else if transfer.speed > 0 {
+        format!("{amount} · {}/{}", size_in(loc, transfer.speed), t("с", "s"))
+    } else {
+        amount
+    }
+}
+
+fn this_mesh_subtitle(m: &MeshView, loc: Locale) -> String {
+    let t = words(loc);
+    if !m.paired {
+        return t("Не связано с другими устройствами", "Not paired yet").to_owned();
+    }
+    if let Some(transfer) = m.this.transfer {
+        return format_transfer_line(transfer, loc);
+    }
+    if let Some(copy) = m.this.copy.filter(|c| c.goal > 0) {
+        let goal = size_in(loc, copy.goal);
+        if copy.done >= copy.goal {
+            return format!("{} · {goal}", t("Синхронизировано", "Synced"));
+        }
+        return format!("{} {} {} {goal}", t("Скопировано", "Copied"), size_in(loc, copy.done), mesh_in(loc).size_of);
+    }
+    t("Подключено к Mesh", "Connected to Mesh").to_owned()
+}
+
+fn guest_tvs(state: &ViewState) -> impl Iterator<Item = &nikgob_view::ApiTokenView> {
+    state.api.tokens.iter().filter(|token| !token.revoked && token.actor == nikgob_view::ApiActor::Guest)
+}
+
+fn mesh_subtitle(state: &ViewState, loc: Locale) -> String {
+    let t = words(loc);
+    let m = &state.mesh;
+    let mut status = if !m.enabled {
+        t("Mesh выключена", "Mesh off").to_owned()
+    } else if m.error.is_some() {
+        t("Ошибка Mesh", "Mesh error").to_owned()
+    } else if !m.running {
+        t("Запуск Mesh", "Starting Mesh").to_owned()
+    } else if !m.paired {
+        t("Нет связанных устройств", "No paired devices").to_owned()
+    } else if m.this.transfer.is_some() || m.this.copy.is_some_and(|c| c.done < c.goal) {
+        this_mesh_subtitle(m, loc)
+    } else {
+        let online = m.nodes.iter().filter(|node| node.online).count();
+        let total = m.nodes.len();
+        let profile = profile_label(m.this.profile, loc);
+        match loc {
+            Locale::Ru => format!("В сети {online} из {total} · {profile}"),
+            Locale::En => format!("{online} of {total} online · {profile}"),
+        }
+    };
+    if !m.enabled || !m.paired {
+        let count = guest_tvs(state).count();
+        if count > 0 {
+            status.push_str(&format!(" · {} · {count}", t("Гостевые ТВ", "Guest TVs")));
+        }
+    }
+    status
+}
+
+fn device_action(ui: &Ui, card: Rect, id: Id, icon: Icon, label: &str) -> bool {
+    let center = pos2(card.right() - 40.0, card.center().y);
+    let hit = Rect::from_center_size(center, vec2(48.0, 48.0));
+    let resp = ui.interact(hit, id, Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let theme = Theme::get(ui.ctx());
+    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.1 } else { 0.0 }, theme.motion.fast_effects);
+    paint::state_layer(ui.painter(), hit, Radii::all(24.0), theme.scheme.primary, layer);
+    icon.widget(false, theme.scheme.primary, 24.0).paint_at(ui, Rect::from_center_size(center, vec2(24.0, 24.0)));
+    resp.clicked()
+}
+
+fn device_name(node: &nikgob_view::MeshNodeView) -> &str {
+    if node.name.is_empty() { kind_label(node.kind) } else { &node.name }
+}
+
+impl Settings {
+    fn change_profile(&mut self, state: &ViewState, profile: MeshProfile, out: &mut Vec<Command>) {
+        let node = &state.mesh.this;
+        if !profile_options(node.profile).contains(&profile) || profile == node.profile {
+            return;
+        }
+        out.push(Command::MeshSetProfile { node_id: node.id.clone(), profile });
+        if profile_rank(profile) < profile_rank(node.profile) {
+            self.maybe_ask_purge(&state.downloads.storage, true);
+        }
+    }
+
+    fn mesh(&mut self, ui: &mut Ui, state: &ViewState, loc: Locale, out: &mut Vec<Command>, page: &mut PageOut) {
+        let t = words(loc);
+        let m = &state.mesh;
+        group(ui, t("Синхронизация", "Sync"), |g| {
+            if let Some(on) = g.switch("set-mesh", t("Включить Mesh", "Enable Mesh"),
+                t("Связывать устройства и синхронизировать библиотеку", "Connect devices and sync your library"), m.enabled, true)
+            {
+                out.push(Command::MeshSetEnabled(on));
+            }
+            if m.enabled && let Some(error) = &m.error {
+                let reason = format!("{}\n{}", error.text_in(loc), t("Проверьте сеть и снова включите Mesh", "Check the network and enable Mesh again"));
+                g.message("set-mesh-error", &reason, true);
+            }
+        });
+        if m.enabled {
+            group(ui, t("Это устройство", "This device"), |g| {
+                let node = &m.this;
+                let sub = this_mesh_subtitle(m, loc);
+                let mut row = Row::new(device_name(node), &sub, Kind::Device);
+                if let Some(transfer) = node.transfer {
+                    row.kind = Kind::DeviceAction;
+                    row.progress = Some((transfer.total > 0).then(|| transfer.done as f32 / transfer.total as f32));
+                }
+                let rect = g.row(Id::new("set-this"), row).rect;
+                let body = rect.with_max_y(rect.bottom() - if node.transfer.is_some() { 18.0 } else { 0.0 });
+                let c = pos2(body.left() + 36.0, body.center().y);
+                phone::device_avatar(g.ui, c, 40.0, "set-this", node.kind, true, state.player.status == nikgob_view::Status::Playing);
+                if let Some(transfer) = node.transfer {
+                    let (icon, label) = if transfer.paused {
+                        (Icon::PlayArrow, t("Продолжить", "Resume"))
+                    } else {
+                        (Icon::Pause, t("Приостановить", "Pause"))
+                    };
+                    if device_action(g.ui, body, Id::new("set-transfer"), icon, label) {
+                        out.push(Command::MeshPauseTransfer { node_id: node.id.clone(), paused: !transfer.paused });
+                    }
+                }
+                if m.paired && !node.id.is_empty() && let Some(next) = profile_picker(g, node.profile, loc) {
+                    self.change_profile(state, next, out);
+                }
+            });
+            if m.paired {
+                group(ui, t("Другие устройства", "Other devices"), |g| {
+                    for node in &m.nodes {
+                        let online = if node.online { t("В сети", "Online") } else { t("Не в сети", "Offline") };
+                        let status = format!("{online} · {}", profile_label(node.profile, loc));
+                        let resp = g.row(Id::new(("set-node", node.id.as_str())), Row::new(device_name(node), &status, Kind::Peer));
+                        let center = pos2(resp.rect.left() + 36.0, resp.rect.center().y);
+                        let playing = node.online && node.playing.as_ref().is_some_and(|p| !p.paused);
+                        phone::device_avatar(g.ui, center, 40.0, &format!("set-node-{}", node.id), node.kind, node.online, playing);
+                        if resp.clicked() {
+                            page.nav = Some(Route::Devices);
+                        }
+                    }
+                });
+            }
+        }
+        group(ui, t("Гостевые телевизоры", "Guest TVs"), |g| {
+            for tv in guest_tvs(state) {
+                let row = Row::new(&tv.name, t("Гостевой доступ", "Guest access"), Kind::DeviceAction);
+                let r = g.row(Id::new(("set-tv", tv.id.as_str())), row).rect;
+                let c = pos2(r.left() + 36.0, r.center().y);
+                phone::device_avatar(g.ui, c, 40.0, &format!("set-tv-{}", tv.id), nikgob_view::MeshKind::Tv, true, false);
+                if device_action(g.ui, r, Id::new(("set-tv-revoke", tv.id.as_str())), Icon::Close, t("Отключить телевизор", "Disconnect TV")) {
+                    out.push(Command::ApiRevokeToken(tv.id.clone()));
+                }
+            }
+        });
+        ui.add_space(12.0);
+        let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), Size::M.height()), Sense::hover());
+        let add = slot.shrink2(vec2(16.0, 0.0));
+        let button = Button::new(mesh_in(loc).add_device).icon(Icon::Add)
+            .style(Style::Tonal).size(Size::M).min_width(add.width()).id_salt("set-add-device");
+        if parts::put(ui, add, button).clicked() {
+            nikgob_md3e::screens::tv_pair_dialog::request_open_add_device(ui.ctx());
+        }
+        if m.enabled && m.paired && matches!(m.this.profile, MeshProfile::Favorites { .. }) {
+            group(ui, t("Избранное на устройстве", "Favorites on this device"), |g| {
+                let pins = &m.this.pins;
+                if let Some(on) = g.switch("set-pin-liked", nav_in(loc).liked, "", pins.liked, true) {
+                    let mut pins = pins.clone();
+                    pins.liked = on;
+                    out.push(Command::MeshSetPins { node_id: m.this.id.clone(), pins });
+                }
+                for pl in state.library.playlists.iter().filter(|pl| pl.id != LIKED_PLAYLIST && !pl.pinned) {
+                    if g.switch(("set-pin", pl.id), &pl.name, "", pins.playlists.contains(&pl.id), true).is_some() {
+                        out.push(Command::MeshSetPins { node_id: m.this.id.clone(), pins: detail::toggle_pin(pins, pl.id) });
+                    }
+                }
+            });
+        }
+    }
 }
 
 /// The stream-cache sizes the phone offers, with the sizes of the prefs it
@@ -1629,82 +1956,161 @@ fn cache_options_in(loc: Locale, current: u32) -> Vec<(u32, String)> {
     opts
 }
 
-/// Generic grouped menu picker row showing current value + chevron.
-fn menu_picker(
-    ui: &mut Ui,
-    salt: &str,
-    pos: (usize, usize),
-    icon: Icon,
-    label: &str,
-    options: &[&str],
-    selected: usize,
-) -> Option<usize> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let id = Id::new((salt, "row"));
-    let (r, resp) = group_row(ui, id, pos.0, pos.1, Sense::click());
-    icon.widget(false, s.on_surface_variant, 24.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let ts = TypeRole::BodyLarge.style();
-    let chevron = Rect::from_center_size(pos2(r.right() - 16.0 - 9.0, r.center().y), vec2(18.0, 18.0));
-    Icon::ExpandMore.widget(false, s.on_surface_variant, 18.0).paint_at(ui, chevron);
-    let cur = options.get(selected).copied().unwrap_or("");
-    let g = text::line(ui, cur, TypeRole::LabelLarge.style(), s.primary, 150.0);
-    let val_x = chevron.left() - 6.0 - g.size().x;
-    ui.painter().galley(pos2(val_x, r.center().y - g.size().y * 0.5), g, s.primary);
-    text::paint_line(ui, pos2(r.left() + 56.0, r.center().y - ts.line_height * 0.5), label, ts, s.on_surface, (val_x - 12.0 - (r.left() + 56.0)).max(24.0));
-    let mut menu = Menu::new((salt, "menu")).align_right(true);
-    for (i, opt) in options.iter().enumerate() {
-        menu = menu.item(MenuItem::new(*opt).selected(i == selected));
+fn bitrate_options(loc: Locale, current: u32) -> Vec<(u32, String)> {
+    let mut values = vec![96, 128, 160, 192, 256, 320, current];
+    values.sort_unstable();
+    values.dedup();
+    values.into_iter().map(|value| (value, mobile::fmt_kbps_in(loc, value))).collect()
+}
+
+fn storage_lines(state: &ViewState, loc: Locale) -> Vec<(&'static str, String)> {
+    let st = &state.downloads.storage;
+    let t = words(loc);
+    let music = if st.known { size_in(loc, st.music()) } else { t("Размер уточняется", "Calculating size").to_owned() };
+    let mut lines = vec![
+        (t("Музыка", "Music"), music),
+        (t("Кэш стримов", "Stream cache"), size_in(loc, state.stream_cache_bytes)),
+    ];
+    if let Some(disk) = st.disks.first() {
+        lines.push((t("Свободно", "Free"), size_in(loc, disk.free)));
     }
-    menu.attach(&resp).filter(|&i| i != selected)
+    lines
 }
 
-/// Cover shape picker row over [`CoverShape::ALL`].
-fn cover_shape_picker(ui: &mut Ui, pos: (usize, usize), label: &str, current: CoverShape, loc: Locale) -> Option<CoverShape> {
-    let labels: Vec<&str> = CoverShape::ALL.iter().map(|s| s.label_in(loc)).collect();
-    let selected = CoverShape::ALL.iter().position(|&s| s == current).unwrap_or(0);
-    menu_picker(ui, "set-cover-shape", pos, Icon::AutoAwesome, label, &labels, selected).map(|i| CoverShape::ALL[i])
+fn has_cleanup(st: &StorageView) -> bool {
+    st.masters > 0 || st.lossless_bytes > 0 || st.cleaning_lossless
 }
 
-/// A two-line switch row (title + descriptive subtitle + toggle).
-fn switch_sub(
-    ui: &mut Ui,
-    salt: impl std::hash::Hash + std::fmt::Debug,
-    pos: (usize, usize),
-    icon: Icon,
-    label: &str,
-    subtitle: &str,
-    value: bool,
-) -> Option<bool> {
-    let s = Theme::get(ui.ctx()).scheme;
-    let id = Id::new(&salt);
-    let (r, resp) = group_row_h(ui, id, pos.0, pos.1, SUB_ROW_H, Sense::click());
-    icon.widget(false, s.on_surface_variant, 24.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let ts = TypeRole::BodyLarge.style();
-    let ss = TypeRole::BodySmall.style();
-    let tw = (r.width() - 56.0 - 80.0).max(24.0);
-    let y = r.center().y - (ts.line_height + ss.line_height + 2.0) * 0.5;
-    text::paint_line(ui, pos2(r.left() + 56.0, y), label, ts, s.on_surface, tw);
-    text::paint_line(ui, pos2(r.left() + 56.0, y + ts.line_height + 2.0), subtitle, ss, s.on_surface_variant, tw);
-    let mut v = value;
-    let sw = Rect::from_min_size(pos2(r.right() - 16.0 - 52.0, r.center().y - 16.0), vec2(52.0, 32.0));
-    crate::parts::put(ui, sw, Switch::new(&mut v).id_salt(id.with("sw")));
-    if v != value {
-        Some(v)
-    } else if resp.clicked() {
-        Some(!value)
-    } else {
-        None
+fn local_purge(st: &StorageView) -> PurgeAsk {
+    PurgeAsk { masters: st.masters > 0, convert_tracks: st.lossless_tracks > 0 }
+}
+
+impl Settings {
+    fn storage(&mut self, ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>, page: &mut PageOut) {
+        let loc = p.resolved_locale();
+        let t = words(loc);
+        let st = &state.downloads.storage;
+        group(ui, t("На устройстве", "On this device"), |g| {
+            let width = g.content_width();
+            let ink = Theme::get(g.ui.ctx()).scheme.on_surface;
+            let lines: Vec<_> = storage_lines(state, loc).into_iter().map(|(label, value)| {
+                Header::new(g.ui, label, TypeRole::BodyLarge.style(), ink, width, Some(&value))
+            }).collect();
+            let h = lines.iter().map(|line| line.height + 8.0).sum::<f32>() + 16.0;
+            let summary = g.card(Id::new("set-storage-summary"), h, false).rect;
+            let mut at = summary.min + vec2(16.0, 12.0);
+            for line in lines {
+                let height = line.height;
+                line.paint(g.ui, at, width);
+                at.y += height + 8.0;
+            }
+            if g.action("set-open-downloads", t("Открыть загрузки", "Open downloads"), "", Kind::Navigate) {
+                page.nav = Some(Route::Downloads(DownloadsTab::Active));
+            }
+        });
+        group(ui, t("Параметры загрузки", "Download settings"), |g| {
+            let values = bitrate_options(loc, p.opus_bitrate);
+            let labels: Vec<_> = values.iter().map(|(_, label)| label.as_str()).collect();
+            let selected = values.iter().position(|v| v.0 == p.opus_bitrate).unwrap_or(0);
+            let hint = t("Целевой битрейт при кодировании в Opus", "Target bitrate when encoding to Opus");
+            if let Some(i) = g.picker(Picker::new("set-opus-bitrate", t("Битрейт Opus", "Opus bitrate"), &labels, selected).support(hint)) {
+                push_prefs(p, out, |n| n.opus_bitrate = values[i].0);
+            }
+            if let Some(on) = g.switch("set-download-toasts", t("Уведомления в приложении", "In-app notifications"),
+                t("Сообщать о завершении загрузки и импорта", "Show when downloads and imports finish"), p.download_toasts, true)
+            {
+                out.push(Command::SetPref(PrefPatch::DownloadToasts(on)));
+            }
+        });
+        group(ui, t("Кэш стримов", "Stream cache"), |g| {
+            let values = cache_options_in(loc, p.stream_cache_mb);
+            let labels: Vec<_> = values.iter().map(|(_, label)| label.as_str()).collect();
+            let selected = values.iter().position(|v| v.0 == p.stream_cache_mb).unwrap_or(0);
+            let hint = if p.stream_cache_mb == 0 {
+                t("Новые записи не сохраняются в кэше", "New streams won't be cached").to_owned()
+            } else {
+                format!("{} {}", t("Каждый сервис хранит до", "Each service can store up to"), labels[selected])
+            };
+            if let Some(i) = g.picker(Picker::new("set-stream-cache", t("Лимит на сервис", "Limit per service"), &labels, selected).support(&hint)) {
+                push_prefs(p, out, |n| n.stream_cache_mb = values[i].0);
+            }
+            if state.stream_cache_bytes == 0 {
+                g.row(Id::new("set-clear-cache"), Row::new(t("Кэш пуст", "Cache is empty"), "", Kind::Info));
+            } else if g.action("set-clear-cache", t("Очистить кэш", "Clear cache"), &size_in(loc, state.stream_cache_bytes), Kind::Delete) {
+                out.push(Command::ClearStreamCache);
+            }
+        });
+        if has_cleanup(st) {
+            group(ui, t("Очистка", "Cleanup"), |g| {
+                if st.cleaning_lossless {
+                    let title = t("Удаляем FLAC и конвертируем треки", "Removing FLAC and converting tracks");
+                    g.row(Id::new("set-opus-cleaning"), Row::new(title, "", Kind::Loading));
+                } else {
+                    let action = match (st.masters > 0, st.lossless_tracks > 0) {
+                        (true, true) => t("Удалить оригиналы и перевести FLAC-треки в Opus", "Remove masters and convert FLAC tracks to Opus"),
+                        (true, false) => t("Удалить FLAC-оригиналы с телефона", "Remove FLAC masters from this phone"),
+                        _ => t("Перевести FLAC-треки в Opus", "Convert FLAC tracks to Opus"),
+                    };
+                    let hint = format!("{} · {action}", size_in(loc, st.masters.saturating_add(st.lossless_bytes)));
+                    if g.action("set-opus-purge", t("Удалить FLAC с телефона", "Remove FLAC from phone"), &hint, Kind::Delete) {
+                        self.purge_ask = Some(local_purge(st));
+                    }
+                }
+            });
+        }
     }
-}
 
-fn profile_rank(p: MeshProfile) -> u8 {
-    match p {
-        MeshProfile::Full => 3,
-        MeshProfile::Library => 2,
-        MeshProfile::Favorites { .. } => 1,
-        MeshProfile::SoundOnly => 0,
+    fn maybe_ask_purge(&mut self, st: &StorageView, include_tracks_if_unknown: bool) {
+        if st.cleaning_lossless {
+            return;
+        }
+        if st.known {
+            if has_cleanup(st) {
+                self.purge_ask = Some(local_purge(st));
+            }
+        } else if include_tracks_if_unknown {
+            self.purge_ask = Some(PurgeAsk { masters: true, convert_tracks: true });
+        }
+    }
+
+    fn current_purge(&mut self, st: &StorageView) -> Option<PurgeAsk> {
+        let mut ask = self.purge_ask?;
+        if st.known {
+            ask.masters &= st.masters > 0;
+            ask.convert_tracks &= st.lossless_tracks > 0 && st.lossless_bytes > 0;
+        }
+        self.purge_ask = (!st.cleaning_lossless && (ask.masters || ask.convert_tracks)).then_some(ask);
+        self.purge_ask
+    }
+
+    fn show_purge_dialog(&mut self, ctx: &egui::Context, state: &ViewState, out: &mut Vec<Command>) {
+        let st = &state.downloads.storage;
+        let Some(ask) = self.current_purge(st) else { return };
+        let loc = state.prefs.resolved_locale();
+        let (title, cancel, confirm) = match loc {
+            Locale::Ru => ("Удалить FLAC с телефона?", "Оставить", "Удалить FLAC"),
+            Locale::En => ("Remove FLAC from phone?", "Keep", "Remove FLAC"),
+        };
+        let body = purge_dialog_body(loc, st, ask);
+        let mut open = true;
+        let res = Dialog::new("phone-purge-flac", title)
+            .icon(Icon::Delete)
+            .supporting(body)
+            .action(cancel)
+            .action(confirm)
+            .show(ctx, &mut open);
+        if res.action == Some(1) {
+            self.confirm_purge(st, out);
+        } else if res.action == Some(0) || res.dismissed || !open {
+            self.close_dialog();
+        }
+    }
+
+    fn confirm_purge(&mut self, st: &StorageView, out: &mut Vec<Command>) {
+        if let Some(ask) = self.current_purge(st) {
+            self.close_dialog();
+            out.push(Command::PurgeLossless { masters: ask.masters, convert_tracks: ask.convert_tracks });
+        }
     }
 }
 
@@ -1742,285 +2148,340 @@ fn purge_dialog_body(loc: Locale, st: &StorageView, ask: PurgeAsk) -> String {
     }
 }
 
-/// A row of a group (`pos`: its place and the group's length) with a switch
-/// at its end; the new value when it was flipped.
-fn switch(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, pos: (usize, usize), icon: Icon, label: &str, value: bool) -> Option<bool> {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let id = Id::new(&salt);
-    let (r, resp) = group_row(ui, id, pos.0, pos.1, Sense::click());
-    icon.widget(false, s.on_surface_variant, 24.0).paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let ts = TypeRole::BodyLarge.style();
-    text::paint_line(ui, pos2(r.left() + 56.0, r.center().y - ts.line_height * 0.5), label, ts, s.on_surface, r.width() - 56.0 - 80.0);
-    let mut v = value;
-    let sw = Rect::from_min_size(pos2(r.right() - 16.0 - 52.0, r.center().y - 16.0), vec2(52.0, 32.0));
-    crate::parts::put(ui, sw, Switch::new(&mut v).id_salt(id.with("sw")));
-    let flipped = v != value;
-    if flipped {
-        Some(v)
-    } else if resp.clicked() {
-        Some(!value)
-    } else {
-        None
-    }
-}
-
-/// Subtitle under this phone's row in Межсеть: live transfer progress + speed,
-/// copy completion, or its active storage profile.
-fn this_mesh_subtitle(m: &nikgob_view::MeshView, loc: Locale) -> Option<String> {
-    if let Some(t) = m.this.transfer {
-        return Some(format_transfer_line(t, loc));
-    }
-    if let Some(c) = m.this.copy
-        && c.goal > 0
-    {
-        let done = nikgob_view::size_in(loc, c.done);
-        let goal = nikgob_view::size_in(loc, c.goal);
-        if c.done >= c.goal {
-            return Some(format!("{} · {goal}", m.this.profile.label()));
+fn update_action(status: &UpdateStatus, loc: Locale) -> Option<(&'static str, Command)> {
+    let t = words(loc);
+    let check = Command::CheckForUpdates { manual: true };
+    match status {
+        UpdateStatus::Idle => Some((t("Проверить обновления", "Check for updates"), check)),
+        UpdateStatus::UpToDate => Some((t("Проверить снова", "Check again"), check)),
+        UpdateStatus::Error(_) => Some((t("Повторить", "Retry"), check)),
+        UpdateStatus::Available(offer) => {
+            let label = if offer.can_auto_install { t("Скачать обновление", "Download update") } else { t("Открыть страницу релиза", "Open release") };
+            Some((label, Command::StartUpdateDownload))
         }
-        let of = nikgob_core::i18n::mesh_in(loc).size_of;
-        return Some(format!("{done} {of} {goal}"));
+        UpdateStatus::ReadyToInstall { .. } => Some((t("Установить", "Install"), Command::InstallReadyUpdate)),
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. } => None,
     }
-    if m.paired {
-        Some(m.this.profile.label().to_owned())
+}
+
+fn updates(g: &mut Group<'_>, up: &UpdateView, loc: Locale, out: &mut Vec<Command>) {
+    let t = words(loc);
+    let version = format!("v{}", up.current_version);
+    g.row(Id::new("set-version"), Row::new(t("Версия приложения", "App version"), &version, Kind::Info));
+    let status = update_status(up, loc);
+    let summary = status.strip_prefix(&format!("{version} · ")).unwrap_or(&status);
+    if let Some((label, cmd)) = update_action(&up.status, loc) {
+        if let UpdateStatus::Error(error) = &up.status {
+            g.row(Id::new("set-update-error"), Row::new(summary, error, Kind::Error));
+        } else if !matches!(up.status, UpdateStatus::Idle) {
+            g.row(Id::new("set-update-state"), Row::new(summary, "", Kind::Info));
+        }
+        let external = matches!(&up.status, UpdateStatus::Available(offer) if !offer.can_auto_install);
+        if g.action("set-sys-update", label, "", if external { Kind::External } else { Kind::Action }) {
+            out.push(cmd);
+        }
+    } else {
+        let id = Id::new("set-sys-update");
+        if let UpdateStatus::Downloading { received, .. } = &up.status {
+            let percent = up.status.download_percent();
+            let size = if percent.is_some() { size_in(loc, *received) } else { String::new() };
+            let mut row = Row::new(summary, &size, Kind::Info);
+            row.progress = Some(percent.map(|n| f32::from(n) / 100.0));
+            g.row(id, row);
+        } else {
+            g.row(id, Row::new(summary, "", Kind::Loading));
+        }
+    }
+}
+
+fn background_blocker(state: &ViewState, p: &Prefs) -> Option<&'static str> {
+    let t = words(p.resolved_locale());
+    if p.offline_mode || state.network_offline {
+        Some(t("Фоновые задачи приостановлены без сети", "Background activity is paused while offline"))
+    } else if p.low_bandwidth {
+        Some(t("Фоновые задачи приостановлены экономией трафика", "Background activity is paused by Data saver"))
+    } else if state.network_metered {
+        Some(t("Фоновые задачи приостановлены в тарифной сети", "Background activity is paused on this metered network"))
     } else {
         None
     }
 }
 
-fn format_transfer_line(t: MeshTransfer, loc: Locale) -> String {
-    let done = nikgob_view::size_in(loc, t.done);
-    let total = nikgob_view::size_in(loc, t.total);
-    let of = nikgob_core::i18n::mesh_in(loc).size_of;
-    if t.paused {
-        let paused = match loc {
-            Locale::Ru => "Пауза",
-            Locale::En => "Paused",
-        };
-        format!("{paused} · {done} {of} {total}")
-    } else if t.speed > 0 {
-        let spd = nikgob_view::size_in(loc, t.speed);
-        let per_s = match loc {
-            Locale::Ru => "с",
-            Locale::En => "s",
-        };
-        format!("{done} {of} {total} · {spd}/{per_s}")
-    } else {
-        format!("{done} {of} {total}")
+impl Settings {
+    fn system(&mut self, ui: &mut Ui, state: &ViewState, p: &Prefs, out: &mut Vec<Command>) {
+        let loc = p.resolved_locale();
+        let t = words(loc);
+        group(ui, t("Обновления", "Updates"), |g| updates(g, &state.update, loc, out));
+        group(ui, t("Профиль", "Profile"), |g| {
+            let label = t("Как к вам обращаться", "Your name");
+            let name = if p.user_name.is_empty() { t("Не указано", "Not set") } else { p.user_name.as_str() };
+            let support = format!("{name}\n{}", t("Имя для приветствия на главной", "Used in the greeting on Home"));
+            let editing = self.name_draft.is_some();
+            if g.action("set-user-name-row", label, &support, Kind::Disclosure(editing)) {
+                self.name_draft = (!editing).then(|| p.user_name.clone());
+            }
+            if let Some(draft) = &mut self.name_draft {
+                g.field("set-user-name", draft, label, false);
+                let save = g.action("set-user-name-save", t("Сохранить", "Save"), "", Kind::Action);
+                let cancel = g.action("set-user-name-cancel", t("Отмена", "Cancel"), "", Kind::Action);
+                if save {
+                    let normalized = nikgob_view::user_name(draft);
+                    if normalized != p.user_name || p.name_prompt {
+                        out.push(Command::SetPref(PrefPatch::UserName(normalized)));
+                    }
+                }
+                if save || cancel {
+                    self.name_draft = None;
+                }
+            }
+        });
+        group(ui, t("Настройка приложения", "App setup"), |g| {
+            if g.action("set-sys-onboarding", t("Пройти настройку заново", "Run setup again"),
+                t("Открыть мастер первого запуска", "Reopen the first-run wizard"), Kind::Action)
+            {
+                out.push(Command::SetPref(PrefPatch::FirstRun(true)));
+            }
+        });
+        group(ui, t("Работа в фоне", "Background activity"), |g| {
+            if g.action("set-sys-adv-toggle", t("Фоновые задачи", "Background tasks"),
+                t("Рекомендации, обложки и превью", "Recommendations, covers and previews"), Kind::Disclosure(self.advanced_open))
+            {
+                self.advanced_open = !self.advanced_open;
+            }
+            if self.advanced_open {
+                let blocker = background_blocker(state, p);
+                if let Some(why) = blocker {
+                    g.message("set-sys-bg-blocked", why, false);
+                }
+                let enabled = blocker.is_none();
+                if let Some(on) = g.switch("set-sys-bg-recs", t("Рекомендации", "Recommendations"),
+                    t("Разрешить фоновое обновление рекомендаций", "Allow background recommendation updates"), p.net_bg_recs, enabled)
+                {
+                    out.push(Command::SetPref(PrefPatch::NetBgRecs(on)));
+                }
+                if let Some(on) = g.switch("set-sys-bg-enrich", t("Обложки и тексты", "Covers & lyrics"),
+                    t("Загружать недостающие обложки и тексты", "Fetch missing covers and lyrics"), p.net_bg_enrichment, enabled)
+                {
+                    out.push(Command::SetPref(PrefPatch::NetBgEnrichment(on)));
+                }
+                if let Some(on) = g.switch("set-sys-bg-previews", t("Превью треков", "Track previews"),
+                    t("Разрешить загрузку превью в фоне", "Allow background track previews"), p.net_bg_previews, enabled)
+                {
+                    out.push(Command::SetPref(PrefPatch::NetBgPreviews(on)));
+                }
+            }
+        });
     }
-}
-
-/// Storage profile selector row for this phone (Full / Library / Favorites / Sound only).
-fn profile_picker(ui: &mut Ui, pos: (usize, usize), current: MeshProfile) -> Option<MeshProfile> {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let id = Id::new("set-mesh-profile-row");
-    let (r, resp) = group_row(ui, id, pos.0, pos.1, Sense::click());
-    Icon::Download.widget(false, s.on_surface_variant, 24.0).paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let ts = TypeRole::BodyLarge.style();
-    let chevron = Rect::from_center_size(pos2(r.right() - 16.0 - 9.0, r.center().y), vec2(18.0, 18.0));
-    Icon::ExpandMore.widget(false, s.on_surface_variant, 18.0).paint_at(ui, chevron);
-    let ls = TypeRole::LabelLarge.style();
-    let g = text::line(ui, current.label(), ls, s.primary, 160.0);
-    let val_x = chevron.left() - 6.0 - g.size().x;
-    ui.painter().galley(pos2(val_x, r.center().y - g.size().y * 0.5), g, s.primary);
-    let right = val_x - 12.0;
-    text::paint_line(ui, pos2(r.left() + 56.0, r.center().y - ts.line_height * 0.5), i18n_mesh().stores, ts, s.on_surface, right - r.left() - 56.0);
-    let fav_cap = match current {
-        MeshProfile::Favorites { cap_bytes } => cap_bytes,
-        _ => 16u64 << 30,
-    };
-    let opts = [
-        MeshProfile::Full,
-        MeshProfile::Library,
-        MeshProfile::Favorites { cap_bytes: fav_cap },
-        MeshProfile::SoundOnly,
-    ];
-    let mut menu = Menu::new("set-mesh-profile-menu").align_right(true);
-    for opt in opts {
-        let sel = std::mem::discriminant(&opt) == std::mem::discriminant(&current);
-        menu = menu.item(MenuItem::new(opt.label()).selected(sel));
-    }
-    menu.attach(&resp).and_then(|i| opts.get(i).copied()).filter(|&p| p != current)
-}
-
-/// Root language picker preserving the `"set-lang-row"` / `"set-lang-menu"` IDs.
-fn language_picker(ui: &mut Ui, pos: (usize, usize), icon: Icon, label: &str, current: LangPref, loc: Locale) -> Option<LangPref> {
-    language_picker_ids(ui, "set-lang-row", "set-lang-menu", pos, icon, label, current, loc)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn language_picker_ids(
-    ui: &mut Ui,
-    row_salt: impl egui::AsId,
-    menu_salt: impl egui::AsId,
-    pos: (usize, usize),
-    icon: Icon,
-    label: &str,
-    current: LangPref,
-    loc: Locale,
-) -> Option<LangPref> {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let id = Id::new(row_salt);
-    let (r, resp) = group_row(ui, id, pos.0, pos.1, Sense::click());
-    icon.widget(false, s.on_surface_variant, 24.0)
-        .paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let ts = TypeRole::BodyLarge.style();
-    let chevron = Rect::from_center_size(pos2(r.right() - 16.0 - 9.0, r.center().y), vec2(18.0, 18.0));
-    Icon::ExpandMore.widget(false, s.on_surface_variant, 18.0).paint_at(ui, chevron);
-    let ls = TypeRole::LabelLarge.style();
-    let g = text::line(ui, current.label_in(loc), ls, s.primary, 140.0);
-    let val_x = chevron.left() - 6.0 - g.size().x;
-    ui.painter().galley(pos2(val_x, r.center().y - g.size().y * 0.5), g, s.primary);
-    let right = val_x - 12.0;
-    text::paint_line(ui, pos2(r.left() + 56.0, r.center().y - ts.line_height * 0.5), label, ts, s.on_surface, right - r.left() - 56.0);
-    let mut menu = Menu::new(menu_salt).align_right(true);
-    for &opt in &LangPref::ALL {
-        menu = menu.item(MenuItem::new(opt.label_in(loc)).selected(opt == current));
-    }
-    menu.attach(&resp).and_then(|i| LangPref::ALL.get(i).copied()).filter(|&lang| lang != current)
-}
-
-/// A row of a group that leads somewhere (or does something): its icon,
-/// its name, a value at its end. True when tapped.
-fn link(ui: &mut Ui, salt: &str, pos: (usize, usize), icon: Icon, label: &str, value: Option<&str>) -> bool {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let id = Id::new(salt);
-    let (r, resp) = group_row(ui, id, pos.0, pos.1, Sense::click());
-    icon.widget(false, s.on_surface_variant, 24.0).paint_at(ui, Rect::from_center_size(pos2(r.left() + 16.0 + 12.0, r.center().y), vec2(24.0, 24.0)));
-    let ts = TypeRole::BodyLarge.style();
-    let mut right = r.right() - 16.0;
-    if let Some(v) = value {
-        let ls = TypeRole::LabelLarge.style();
-        let g = text::line(ui, v, ls, s.primary, 140.0);
-        right -= g.size().x;
-        ui.painter().galley(pos2(right, r.center().y - g.size().y * 0.5), g, s.primary);
-        right -= 12.0;
-    }
-    text::paint_line(ui, pos2(r.left() + 56.0, r.center().y - ts.line_height * 0.5), label, ts, s.on_surface, right - r.left() - 56.0);
-    resp.clicked()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn services_dispatch_logins_toggles_audio_and_logout_from_phone_rows() {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        nikgob_md3e::typography::install_fonts(&mut fonts);
-        ctx.set_fonts(fonts);
-        nikgob_md3e::icons::install(&ctx);
-        Theme::default().install(&ctx);
-        let mut state = ViewState::default();
-        state.accounts = [Service::Spotify, Service::Soundcloud]
-            .into_iter()
-            .map(|service| nikgob_view::AccountView {
-                service,
-                registered: true,
-                enabled: true,
-                account: Account::LoggedOut,
-                usable: false,
-                busy: false,
-                error: None,
-                audio: false,
-                audio_refused_until_hm: None,
-                paused_until: None,
-                paused_until_hm: None,
-                suggestions: None,
-                suggestions_note: None,
-                soloist: None,
-            })
-            .collect();
-        state.prefs.spotify_personal_app = true;
-        let mut settings = Settings::default();
-        let mut time = 0.0;
-        let mut tap = |row: &str, settings: &mut Settings, state: &ViewState| {
-            let mut out = Vec::new();
-            let mut frame = |events| {
-                time += 0.05;
-                let mut done = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(390.0, 1200.0))),
-                        time: Some(time),
-                        events,
-                        ..Default::default()
-                    },
-                    |root| {
-                        let mut page = PageOut::default();
-                        egui::CentralPanel::default().show(root, |ui| settings.sub_services(ui, state, &mut out, &mut page));
-                    },
-                );
-                done.textures_delta.clear();
-            };
-            frame(Vec::new());
-            let pos = ctx.read_response(Id::new(row)).expect("service row").rect.center();
-            frame(vec![egui::Event::PointerMoved(pos)]);
+    fn account(service: Service) -> AccountView {
+        AccountView {
+            service,
+            registered: true,
+            enabled: true,
+            account: Account::LoggedOut,
+            usable: false,
+            busy: false,
+            error: None,
+            audio: false,
+            audio_refused_until_hm: None,
+            paused_until: None,
+            paused_until_hm: None,
+            suggestions: None,
+            suggestions_note: None,
+            soloist: None,
+        }
+    }
+
+    fn logged_in() -> Account {
+        Account::LoggedIn { name: "Listener".into(), audio: true, premium: Some(true) }
+    }
+
+    struct Phone {
+        ctx: egui::Context,
+        frame: PageFrame,
+        settings: Settings,
+        state: ViewState,
+        page: PageOut,
+        time: f64,
+        commands: Vec<Command>,
+        shapes: Vec<egui::epaint::ClippedShape>,
+    }
+
+    impl Phone {
+        fn new(sub: Option<SubPage>, width: f32, height: f32) -> Self {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            nikgob_md3e::typography::install_fonts(&mut fonts);
+            ctx.set_fonts(fonts);
+            nikgob_md3e::icons::install(&ctx);
+            Theme::default().install(&ctx);
+            nikgob_md3e::set_phone(&ctx, true);
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+            Self {
+                ctx, settings: Settings { sub, ..Default::default() }, time: 0.0,
+                frame: PageFrame { rect, top: 0.0, bottom_pad: 80.0, reset: false },
+                state: ViewState::default(), page: PageOut::default(), commands: Vec::new(), shapes: Vec::new(),
+            }
+        }
+
+        fn page(sub: SubPage) -> Self {
+            Self::new(Some(sub), 360.0, 3200.0)
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.05;
+            let input = egui::RawInput { screen_rect: Some(self.frame.rect), time: Some(self.time), events, ..Default::default() };
+            let mut done = self.ctx.run_ui(input, |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    self.page = self.settings.show(ui, self.frame, &self.state, &mut self.commands);
+                });
+            });
+            done.textures_delta.clear();
+            self.shapes = done.shapes;
+        }
+
+        fn texts(&self) -> Vec<&str> {
+            self.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(txt) => Some(txt.galley.text()),
+                _ => None,
+            }).collect()
+        }
+
+        fn rect(&self, salt: impl egui::AsId) -> Rect {
+            self.ctx.read_response(Id::new(&salt)).unwrap_or_else(|| panic!("missing {salt:?}")).rect
+        }
+
+        fn tap(&mut self, salt: impl egui::AsId) -> Vec<Command> {
+            // `end_pass` swaps `this_pass` and `prev_pass`, while `read_response`
+            // prefers `this_pass`; run two settle passes so layout changes reach both.
+            self.step(Vec::new());
+            self.step(Vec::new());
+            self.tap_at(self.rect(salt).center())
+        }
+
+        fn tap_at(&mut self, pos: egui::Pos2) -> Vec<Command> {
+            self.commands.clear();
+            self.step(vec![egui::Event::PointerMoved(pos)]);
             for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
+                self.step(vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
                 }]);
             }
-            out
+            std::mem::take(&mut self.commands)
+        }
+    }
+
+    #[test]
+    fn services_dispatch_logins_toggles_audio_and_logout_from_phone_rows() {
+        let mut phone = Phone::page(SubPage::Services);
+        phone.state.accounts = PROVIDERS.map(account).to_vec();
+        let spotify = Service::Spotify;
+        phone.step(Vec::new());
+        assert!(phone.ctx.read_response(Id::new("set-sp-client")).is_none());
+        assert!(phone.ctx.read_response(Id::new("set-spotify-in")).is_none());
+        assert!(phone.tap("set-sp-setup").is_empty());
+        assert!(phone.tap("set-spotify-in").is_empty());
+        assert!(phone.texts().contains(&SPOTIFY_REDIRECT_URI));
+        assert!(phone.tap("set-sp-dash").is_empty());
+        assert_eq!(phone.page.open_url.as_deref(), Some("https://developer.spotify.com/dashboard"));
+        assert!(phone.tap("set-sp-copy-uri").is_empty());
+        assert_eq!(phone.page.copy_text.as_deref(), Some("http://127.0.0.1:8989/login"));
+        let copied = phone.time;
+        assert!(phone.settings.is_copied_recently(copied + 2.4, CopiedTag::RedirectUri));
+        assert!(!phone.settings.is_copied_recently(copied + 2.6, CopiedTag::RedirectUri));
+        phone.settings.spotify_client_id = "!".repeat(32);
+        assert!(phone.tap("set-spotify-in").is_empty());
+        let client_id = "a".repeat(32);
+        phone.settings.spotify_client_id = format!("  {client_id} ");
+        assert_eq!(phone.tap("set-spotify-in"), vec![Command::StreamLogin {
+            service: spotify, input: LoginInput::PersonalApp { client_id },
+        }]);
+        phone.state.prefs.spotify_personal_app = true;
+        assert!(phone.tap("set-sp-change-id").is_empty());
+        phone.settings.spotify_client_id = "invalid".into();
+        assert!(phone.tap("set-sp-edit-cancel").is_empty());
+        assert!(phone.settings.spotify_client_id.is_empty());
+        assert_eq!(phone.tap("set-spotify-in"), vec![Command::StreamLogin { service: spotify, input: LoginInput::Browser }]);
+        assert_eq!(phone.tap("set-yt-in"), vec![Command::StreamLogin { service: Service::Youtube, input: LoginInput::Browser }]);
+        #[cfg(not(target_os = "android"))]
+        let input = {
+            assert!(phone.tap("set-soundcloud-in").is_empty());
+            phone.settings.soundcloud_token = "example".into();
+            LoginInput::Cookies("example".into())
         };
-        for (service, toggle) in [(Service::Spotify, "set-svc-sp"), (Service::Soundcloud, "set-svc-sc")] {
-            let row = format!("set-{}-in", service.as_str());
-            let input = LoginInput::Browser;
-            #[cfg(not(target_os = "android"))]
-            let input = if service == Service::Soundcloud {
-                assert!(tap(&row, &mut settings, &state).is_empty());
-                settings.soundcloud_token = "example".into();
-                LoginInput::Cookies("example".into())
-            } else {
-                input
-            };
-            assert_eq!(tap(&row, &mut settings, &state), vec![Command::StreamLogin { service, input }]);
-            #[cfg(not(target_os = "android"))]
-            assert!(settings.soundcloud_token.is_empty());
-            let commands = tap(toggle, &mut settings, &state);
+        #[cfg(target_os = "android")]
+        let input = LoginInput::Browser;
+        assert_eq!(phone.tap("set-soundcloud-in"), vec![Command::StreamLogin { service: Service::Soundcloud, input }]);
+        #[cfg(not(target_os = "android"))]
+        assert!(phone.settings.soundcloud_token.is_empty());
+        for a in &mut phone.state.accounts {
+            a.account = logged_in();
+        }
+        phone.state.accounts[0].account = Account::LoggedIn { name: "Listener".into(), audio: false, premium: Some(true) };
+        phone.state.accounts[0].audio_refused_until_hm = Some("14:05".into());
+        assert_eq!(phone.tap("set-sp-audio"), vec![Command::StreamLogin { service: spotify, input: LoginInput::Playback }]);
+        assert_eq!(phone.tap("set-sp-retry-audio"), vec![Command::RetryStreamAudio(spotify)]);
+        for (service, salt, key) in [
+            (spotify, "set-svc-sp", "spotify"),
+            (Service::Youtube, "set-svc-yt", "yt"),
+            (Service::Soundcloud, "set-svc-sc", "soundcloud"),
+            (Service::Deezer, "set-svc-dz", "deezer"),
+        ] {
+            let commands = phone.tap(salt);
             let [Command::SetPref(PrefPatch::Edit { before, after })] = commands.as_slice() else {
-                panic!("unexpected toggle commands: {commands:?}");
+                panic!("unexpected identity action {commands:?}");
             };
             for &kind in Service::ALL {
                 assert_eq!(after.service_enabled(kind), before.service_enabled(kind) ^ (kind == service));
             }
+            if service != Service::Deezer {
+                assert_eq!(phone.tap(format!("set-{key}-import")), vec![Command::ImportFromService(service)]);
+                assert_eq!(phone.tap(format!("set-{key}-out")), vec![Command::StreamLogout(service)]);
+            } else {
+                for action in ["in", "out", "import"] {
+                    assert!(phone.ctx.read_response(Id::new(format!("set-{key}-{action}"))).is_none());
+                }
+            }
         }
-        state.prefs.spotify_personal_app = false;
-        assert!(tap("set-spotify-in", &mut settings, &state).is_empty());
-        settings.spotify_client_id = "a".repeat(32);
-        assert_eq!(
-            tap("set-spotify-in", &mut settings, &state),
-            vec![Command::StreamLogin {
-                service: Service::Spotify,
-                input: LoginInput::PersonalApp { client_id: "a".repeat(32) },
-            }]
-        );
-        for a in &mut state.accounts {
-            a.account = Account::LoggedIn { name: "Listener".into(), audio: false, premium: Some(true) };
+    }
+
+    #[test]
+    fn service_prompts_errors_and_cancellation_stay_with_the_provider() {
+        let mut phone = Phone::page(SubPage::Services);
+        phone.state.accounts = PROVIDERS.map(account).to_vec();
+        let url = "https://example.org/signin";
+        phone.state.accounts[0].account = Account::LoggingIn(Some(LoginPrompt::DeviceCode { url: url.into(), code: "1234".into() }));
+        phone.state.accounts[1].busy = true;
+        phone.state.accounts[2].account = Account::LoggingIn(Some(LoginPrompt::OpenUrl(url.into())));
+        phone.step(Vec::new());
+        assert!(phone.texts().iter().any(|s| s.contains("1234")));
+        assert!(phone.ctx.read_response(Id::new("set-yt-wait")).is_some());
+        assert!(phone.ctx.read_response(Id::new("set-yt-in")).is_none());
+        for key in ["spotify", "soundcloud"] {
+            assert!(phone.ctx.read_response(Id::new(("set-wait", key))).is_some());
+            assert!(phone.tap(format!("set-{key}-reopen")).is_empty());
+            assert_eq!(phone.page.open_url.as_deref(), Some(url));
+            assert!(phone.tap(format!("set-{key}-copy-url")).is_empty());
+            assert_eq!(phone.page.copy_text.as_deref(), Some(url));
         }
-        assert_eq!(
-            tap("set-sp-audio", &mut settings, &state),
-            vec![Command::StreamLogin { service: Service::Spotify, input: LoginInput::Playback }]
-        );
-        for service in [Service::Spotify, Service::Soundcloud] {
-            let row = format!("set-{}-out", service.as_str());
-            assert_eq!(tap(&row, &mut settings, &state), vec![Command::StreamLogout(service)]);
-        }
-        state.accounts[0].account = Account::Failed("Premium".into());
-        state.accounts[0].paused_until_hm = Some("14:05".into());
-        state.accounts[1].account = Account::LoggingIn(Some(nikgob_view::LoginPrompt::Window("Sign in".into())));
-        assert_eq!(tap("set-sc-cancel", &mut settings, &state), vec![Command::StreamLogout(Service::Soundcloud)]);
+        assert_eq!(phone.tap("set-sp-stop"), vec![Command::StreamLogout(Service::Spotify)]);
+        phone.state.accounts[0].account = Account::Failed("Premium".into());
+        phone.state.accounts[0].paused_until_hm = Some("14:05".into());
+        phone.state.accounts[2].account = Account::LoggingIn(Some(LoginPrompt::Window("Sign in here".into())));
+        assert_eq!(phone.tap("set-sc-cancel"), vec![Command::StreamLogout(Service::Soundcloud)]);
+        assert!(phone.texts().contains(&"Premium"));
+        assert!(phone.texts().contains(&"Sign in here"));
+        assert!(phone.texts().iter().any(|s| s.contains("14:05")));
     }
 
     #[test]
     fn a_group_is_round_at_its_ends() {
+        assert_eq!((GROUP_END, GROUP_INNER, ROW_GAP), (20.0, 4.0, 2.0));
         assert_eq!(row_radii(0, 3).0, [GROUP_END, GROUP_END, GROUP_INNER, GROUP_INNER]);
         assert_eq!(row_radii(1, 3).0, [GROUP_INNER; 4]);
         assert_eq!(row_radii(2, 3).0, [GROUP_INNER, GROUP_INNER, GROUP_END, GROUP_END]);
@@ -2125,9 +2586,12 @@ mod tests {
         assert_eq!(step_lyrics_lead(0.05, -1), Some(0.0));
         assert_eq!(step_lyrics_lead(0.50, 1), None);
         assert_eq!(step_lyrics_lead(-0.50, -1), None);
-        assert_eq!(format_lyrics_lead(0.0), "0.00 s");
-        assert_eq!(format_lyrics_lead(0.20), "+0.20 s");
-        assert_eq!(format_lyrics_lead(-0.15), "−0.15 s");
+        assert_eq!(format_lyrics_lead(-0.001, Locale::Ru), "0,00 с");
+        assert_eq!(format_lyrics_lead(-0.15, Locale::Ru), "−0,15 с");
+        assert_eq!(format_lyrics_lead(0.20, Locale::Ru), "+0,20 с");
+        assert_eq!(format_lyrics_lead(0.0, Locale::En), "0.00 s");
+        assert_eq!(format_lyrics_lead(0.20, Locale::En), "+0.20 s");
+        assert_eq!(format_lyrics_lead(-0.15, Locale::En), "−0.15 s");
     }
 
     /// Both cache sizes the prefs are created with are on the phone's list,
@@ -2176,7 +2640,7 @@ mod tests {
     }
 
     #[test]
-    fn opus_only_toggle_prompts_purge_when_flac_present() {
+    fn local_flac_purge_dialog_describes_files_and_closes_on_back() {
         let mut settings = Settings::default();
         let st = StorageView {
             known: true,
@@ -2209,6 +2673,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.open_sub(SubPage::Lyrics);
         let mut state = ViewState::default();
+        state.prefs.language = LangPref::En;
         state.prefs.lyrics_scale = 1.0;
         state.prefs.lyrics_lead = 0.0;
 
@@ -2267,11 +2732,14 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         assert_eq!(cmds_release.len(), 1, "release commits one pref edit: {cmds_release:?}");
+        let (more, after) = step(Vec::new());
+        assert!(more.is_empty());
+        assert!(after.iter().any(|s| s == "135%" || s == "140%"));
 
         // Drag the lyrics timing offset slider toward the right WITHOUT releasing.
         let lead_card = ctx.read_response(Id::new("set-lyrics-lead")).expect("lyrics lead card").rect;
         let l_start = pos2(lead_card.center().x, lead_card.bottom() - 24.0);
-        let l_to = pos2(lead_card.right() - 72.0, lead_card.bottom() - 24.0);
+        let l_to = pos2(lead_card.right() - 80.0, lead_card.bottom() - 24.0);
         step(vec![egui::Event::PointerMoved(l_start)]);
         step(vec![egui::Event::PointerButton {
             pos: l_start,
@@ -2314,6 +2782,7 @@ mod tests {
         assert!(ctx.read_response(Id::new("set-all")).is_none(), "full desktop settings link must be removed on mobile");
         assert!(ctx.read_response(Id::new("set-sys-lang")).is_none(), "duplicate language picker must be removed from System");
         assert!(ctx.read_response(Id::new("set-sys-low-bw")).is_none(), "duplicate data saver must be removed from System");
+        assert!(ctx.read_response(Id::new("set-sys-reduced-motion")).is_none());
         assert!(ctx.read_response(Id::new("set-sys-onboarding")).is_some(), "onboarding restart link should be present");
     }
 
@@ -2368,5 +2837,379 @@ mod tests {
             })
             .collect();
         assert!(texts.iter().any(|t| t.contains("42%")), "System updates row should show live % progress: {texts:?}");
+    }
+
+    #[test]
+    fn mobile_mesh_settings_has_no_standalone_tv_row_and_add_device_opens_unified_sheet() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut settings = Settings::default();
+        settings.open_sub(SubPage::Mesh);
+        let mut state = ViewState::default();
+        state.mesh.enabled = true;
+        state.mesh.paired = false;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 900.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>| {
+            t += 0.1;
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        settings.show(ui, frame, &state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        let shapes = step(Vec::new());
+        assert!(ctx.read_response(Id::new("set-connect-tv")).is_none(), "standalone Connect TV row must be removed");
+        let loc = state.prefs.resolved_locale();
+        let m = nikgob_core::i18n::mesh_in(loc);
+        let mut add_pos = None;
+        for s in &shapes {
+            if let egui::Shape::Text(txt) = &s.shape {
+                assert_ne!(txt.galley.text(), m.connect_tv, "no standalone Connect TV text on mobile Mesh settings");
+                if txt.galley.text() == m.add_device {
+                    add_pos = Some(txt.galley.rect.translate(txt.pos.to_vec2()).center());
+                }
+            }
+        }
+        let tap = add_pos.expect("Add device button in mobile Mesh settings");
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![egui::Event::PointerMoved(tap)]);
+        step(vec![click(tap, true)]);
+        step(vec![click(tap, false)]);
+        assert!(
+            nikgob_md3e::screens::tv_pair_dialog::take_open_add_device_request(&ctx),
+            "tapping Add device must request the unified Add Device sheet"
+        );
+    }
+
+    #[test]
+    fn mobile_mesh_settings_shows_connected_guest_tv_and_revokes_on_disconnect() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut settings = Settings::default();
+        settings.open_sub(SubPage::Mesh);
+        let mut state = ViewState::default();
+        state.mesh.enabled = false;
+        state.api.tokens.push(nikgob_view::ApiTokenView {
+            id: "tv-tok-1".into(),
+            name: "LG webOS TV".into(),
+            preset: nikgob_view::ApiPreset::Full,
+            actor: nikgob_view::ApiActor::Guest,
+            created_ms: 1,
+            last_used_ms: None,
+            revoked: false,
+            hash: String::new(),
+        });
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 900.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>| {
+            t += 0.1;
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        settings.show(ui, frame, &state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        let shapes = step(Vec::new());
+        let saw_tv = shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(txt) if txt.galley.text() == "LG webOS TV"));
+        assert!(saw_tv, "connected Guest TV must appear in mobile Devices list");
+        let revoke_rect = ctx
+            .read_response(Id::new(("set-tv-revoke", "tv-tok-1")))
+            .expect("TV disconnect button rect").rect;
+        assert_eq!(revoke_rect.size(), vec2(48.0, 48.0));
+        let revoke_pos = revoke_rect.center();
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let name = ctx.read_response(Id::new(("set-tv", "tv-tok-1"))).unwrap().rect.center();
+        step(vec![egui::Event::PointerMoved(name)]);
+        step(vec![click(name, true)]);
+        step(vec![click(name, false)]);
+        step(vec![egui::Event::PointerMoved(revoke_pos)]);
+        step(vec![click(revoke_pos, true)]);
+        step(vec![click(revoke_pos, false)]);
+        assert!(
+            out == vec![Command::ApiRevokeToken("tv-tok-1".into())],
+            "tapping TV disconnect button must revoke the Guest token"
+        );
+    }
+
+    #[test]
+    fn mobile_storage_and_system_hide_flac_sources_and_upgrades() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_view::LangPref::En;
+        state.downloads.sources = vec![
+            nikgob_view::SourceView {
+                key: nikgob_view::SourceKey::Qobuz,
+                name: "Qobuz".into(),
+                available: true,
+                status: None,
+            },
+            nikgob_view::SourceView {
+                key: nikgob_view::SourceKey::Tidal,
+                name: "Tidal".into(),
+                available: true,
+                status: None,
+            },
+        ];
+        state.downloads.storage.masters = 50 << 20;
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 1000.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut settings = Settings::default();
+        settings.open_sub(SubPage::Storage);
+        let mut out = Vec::new();
+        let mut done = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    settings.show(ui, frame, &state, &mut out);
+                });
+            },
+        );
+        done.textures_delta.clear();
+        let storage_texts: Vec<String> = done
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(txt) => Some(txt.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(!storage_texts.iter().any(|t| t == "Qobuz" || t == "Tidal"), "FLAC sources must be hidden: {storage_texts:?}");
+        assert!(ctx.read_response(Id::new("set-opus-only")).is_none(), "legacy storage switch must be hidden");
+        assert!(ctx.read_response(Id::new("set-yt-fallback")).is_none(), "fallback switch must be hidden");
+        assert!(ctx.read_response(Id::new("set-open-wishlist")).is_none(), "Wishlist link must be hidden");
+        assert!(ctx.read_response(Id::new(("set-dl-src", nikgob_view::SourceKey::Qobuz))).is_none());
+        assert!(ctx.read_response(Id::new("set-opus-purge")).is_some(), "legacy FLAC cleanup row should remain available when FLAC files exist");
+
+        let mut sys_settings = Settings::default();
+        sys_settings.open_sub(SubPage::System);
+        sys_settings.advanced_open = true;
+        let mut done_sys = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.2), ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    sys_settings.show(ui, frame, &state, &mut out);
+                });
+            },
+        );
+        done_sys.textures_delta.clear();
+        assert!(ctx.read_response(Id::new("set-sys-bg-recs")).is_some(), "expanded advanced section must render background recs");
+        assert!(ctx.read_response(Id::new("set-sys-bg-upgrades")).is_none(), "background quality upgrades switch must be hidden");
+    }
+
+    #[test]
+    fn root_ia_order_2dp_gaps_and_language_visible_on_initial_viewport() {
+        for lang in [LangPref::Ru, LangPref::En] {
+            let mut phone = Phone::new(None, 392.0, 852.0);
+            phone.state.prefs.language = lang;
+            phone.step(Vec::new());
+
+            let services = phone.rect("set-cat-services");
+            let sound = phone.rect("set-cat-sound");
+            let library = phone.rect("set-cat-library");
+            let offline = phone.rect("set-root-offline");
+            let low_bw = phone.rect("set-root-low-bw");
+            let lang_row = phone.rect("set-lang-row");
+            let player = phone.rect("set-cat-player");
+            let lyrics = phone.rect("set-cat-lyrics");
+            let mesh = phone.rect("set-cat-mesh");
+            let storage = phone.rect("set-cat-storage");
+            let system = phone.rect("set-cat-system");
+
+            assert!(services.bottom() < sound.top(), "{lang:?}: Services precedes Sound");
+            assert!(sound.bottom() < library.top(), "{lang:?}: Sound precedes Library");
+            assert!(library.bottom() < offline.top(), "{lang:?}: Library in Music precedes Network");
+            assert!(offline.bottom() < low_bw.top(), "{lang:?}: Offline precedes Data saver");
+            assert!(low_bw.bottom() < lang_row.top(), "{lang:?}: Network precedes Appearance");
+            assert!(lang_row.bottom() < player.top(), "{lang:?}: Language precedes Theme & player");
+            assert!(player.bottom() < lyrics.top(), "{lang:?}: Theme & player precedes Lyrics");
+            assert!(lyrics.bottom() < mesh.top(), "{lang:?}: Appearance precedes Devices & data");
+            assert!(mesh.bottom() < storage.top(), "{lang:?}: Mesh precedes Storage");
+            assert!(storage.bottom() < system.top(), "{lang:?}: Storage precedes System");
+
+            assert!((sound.top() - services.bottom() - ROW_GAP).abs() < 0.5, "{lang:?}: 2dp gap in Music");
+            assert!((library.top() - sound.bottom() - ROW_GAP).abs() < 0.5, "{lang:?}: 2dp gap in Music");
+            assert!((low_bw.top() - offline.bottom() - ROW_GAP).abs() < 0.5, "{lang:?}: 2dp gap in Network");
+            assert!((player.top() - lang_row.bottom() - ROW_GAP).abs() < 0.5, "{lang:?}: 2dp gap in Appearance");
+            assert!((storage.top() - mesh.bottom() - ROW_GAP).abs() < 0.5, "{lang:?}: 2dp gap in Devices & data");
+
+            assert!(
+                lang_row.center().y < 760.0,
+                "{lang:?}: Language row must stay inside initial 392x852 viewport (y={})",
+                lang_row.center().y
+            );
+            assert!(services.height() >= ROW_H && lang_row.height() >= ROW_H);
+            assert!(phone.texts().iter().any(|t| t.contains("NikGob")), "{lang:?}: root keeps Made by NikGob footer");
+        }
+    }
+
+    #[test]
+    fn mesh_profile_picker_never_offers_full_or_emits_phone_opus_only() {
+        for current in [
+            MeshProfile::Full,
+            MeshProfile::Library,
+            MeshProfile::Favorites { cap_bytes: 8 << 30 },
+            MeshProfile::SoundOnly,
+        ] {
+            let opts = profile_options(current);
+            assert!(!opts.contains(&MeshProfile::Full), "Mobile Mesh must never offer MeshProfile::Full: {opts:?}");
+            assert!(opts.contains(&MeshProfile::Library));
+            assert!(opts.contains(&MeshProfile::SoundOnly));
+        }
+
+        let mut settings = Settings::default();
+        let mut state = ViewState::default();
+        state.mesh.this.id = "phone-1".into();
+        state.mesh.this.profile = MeshProfile::Full;
+        state.downloads.storage.known = true;
+        state.downloads.storage.masters = 20 << 20;
+        let mut out = Vec::new();
+        settings.change_profile(&state, MeshProfile::Library, &mut out);
+        assert_eq!(out, vec![Command::MeshSetProfile { node_id: "phone-1".into(), profile: MeshProfile::Library }]);
+        assert!(settings.has_dialog(), "downgrading from legacy Full with local masters should offer local FLAC purge");
+    }
+
+    #[test]
+    fn live_subtitles_cover_states_in_ru_and_en() {
+        for lang in [LangPref::Ru, LangPref::En] {
+            let mut state = ViewState::default();
+            state.prefs.language = lang;
+            let loc = state.prefs.resolved_locale();
+            state.prefs.crossfade_s = 4.0;
+            state.prefs.normalization_mode = NormalizationMode::Album;
+            state.prefs.eq_on = true;
+            state.prefs.eq_gains = [1.0; nikgob_view::EQ_BANDS];
+            let s = sound_subtitle(&state.prefs, false);
+            assert!(s.contains('4') && s.contains("EQ"), "{lang:?}: {s}");
+            assert_ne!(sound_subtitle(&state.prefs, true), s);
+
+            state.network_metered = true;
+            assert!(!saver_subtitle(&state.prefs, false, true).is_empty());
+            assert_ne!(saver_subtitle(&state.prefs, false, true), saver_subtitle(&state.prefs, false, false));
+
+            state.prefs.lyrics_style = 3;
+            assert!(lyrics_subtitle(&state.prefs).contains("100%"));
+
+            state.prefs.scheme_variant = 5;
+            let mono = look_subtitle(&state.prefs, true, true);
+            assert!(!mono.contains("обложки") && !mono.contains("Cover colors"), "{mono}");
+
+            state.downloads.storage.known = true;
+            state.downloads.storage.library = 2 << 30;
+            state.stream_cache_bytes = 64 << 20;
+            let st = storage_subtitle(&state, &state.prefs);
+            assert!(st.contains("Opus"), "{lang:?}: {st}");
+
+            state.update.current_version = "0.2.3".into();
+            for status in [
+                UpdateStatus::Idle,
+                UpdateStatus::Checking,
+                UpdateStatus::UpToDate,
+                UpdateStatus::Error("net".into()),
+                UpdateStatus::Downloading { version: "0.2.4".into(), received: 50, total: None },
+                UpdateStatus::ReadyToInstall { version: "0.2.4".into(), file_path: Default::default(), html_url: String::new() },
+            ] {
+                state.update.status = status;
+                assert!(!update_status(&state.update, loc).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn zero_elision_at_360dp_in_ru_and_en() {
+        let pages = [
+            None,
+            Some(SubPage::Services),
+            Some(SubPage::Sound),
+            Some(SubPage::Library),
+            Some(SubPage::PlayerLook),
+            Some(SubPage::Lyrics),
+            Some(SubPage::Mesh),
+            Some(SubPage::Storage),
+            Some(SubPage::System),
+        ];
+        for lang in [LangPref::Ru, LangPref::En] {
+            for sub in pages {
+                let mut phone = Phone::new(sub, 360.0, 2400.0);
+                phone.state.prefs.language = lang;
+                phone.state.accounts = PROVIDERS.map(account).to_vec();
+                phone.state.mesh.enabled = true;
+                phone.state.mesh.paired = true;
+                phone.state.mesh.this.id = "phone-1".into();
+                phone.state.mesh.this.name = "Pixel 9".into();
+                phone.state.mesh.this.profile = MeshProfile::Library;
+                phone.state.downloads.storage.known = true;
+                phone.state.downloads.storage.masters = 32 << 20;
+                phone.settings.advanced_open = true;
+                phone.step(Vec::new());
+                let elided: Vec<_> = phone.texts().into_iter().filter(|t| t.contains('…')).collect();
+                assert!(elided.is_empty(), "{lang:?} {sub:?} elided text at 360dp: {elided:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pending_edits_bitrate_options_and_profile_name_editor() {
+        let mut settings = Settings::default();
+        let runtime = Prefs::default();
+        let cmd1 = Command::SetPref(PrefPatch::OfflineMode(true));
+        let cmd2 = Command::SetPref(PrefPatch::LowBandwidth(true));
+        settings.remember(runtime.clone(), &[cmd1, cmd2], 1.0);
+        let shown = settings.shown_prefs(&runtime, 2.0);
+        assert!(shown.offline_mode && shown.low_bandwidth, "both pending edits stay overlaid before runtime ack");
+        let expired = settings.shown_prefs(&runtime, 5.0);
+        assert!(!expired.offline_mode && !expired.low_bandwidth, "pending edits expire after 3s");
+
+        let opts = bitrate_options(Locale::En, 144);
+        assert!(opts.iter().any(|(v, _)| *v == 144), "nonstandard Opus bitrate stays selectable: {opts:?}");
+
+        let mut phone = Phone::page(SubPage::System);
+        assert!(phone.tap("set-user-name-row").is_empty());
+        phone.settings.name_draft = Some("  Nik   Gob  ".into());
+        assert_eq!(phone.tap("set-user-name-save"), vec![Command::SetPref(PrefPatch::UserName("Nik Gob".into()))]);
+        assert!(phone.settings.name_draft.is_none());
     }
 }

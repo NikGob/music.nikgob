@@ -182,6 +182,12 @@ impl MeshHandle {
         self.client.clone()
     }
 
+    /// Updates whether the host UI is currently backgrounded so peer discovery
+    /// and reconnect polling can relax while the app is off-screen.
+    pub fn set_backgrounded(&self, backgrounded: bool) {
+        self.client.sh.set_backgrounded(backgrounded);
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
     }

@@ -378,6 +378,10 @@ jobs:
           key: release-android-arm64
 
       - if: steps.signing-check.outputs.enabled == 'true'
+        name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - if: steps.signing-check.outputs.enabled == 'true'
         name: Build Android APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

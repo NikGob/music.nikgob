@@ -1255,6 +1255,10 @@ impl Worker {
                 finished = Some((summary, cancelled, imported, failed, last_error, svc.wish_jobs.remove(&job.0), job_kind));
             }
             ImportEvent::TorrentFound(path) => {
+                if self.stream_only_downloads {
+                    log::info!("import: ignoring torrent in stream-only download mode: {}", path.display());
+                    return;
+                }
                 // Only auto-start torrents dropped into Inbox; stray `.torrent`
                 // files found during manual folder imports must never be added.
                 let from_inbox = path.starts_with(&svc.config().inbox_dir);
@@ -1298,7 +1302,7 @@ impl Worker {
             } else {
                 let show_toast = match job_kind {
                     ImportJobKind::Manual => wishlist.is_none() || self.state.read().prefs.download_toasts,
-                    ImportJobKind::YtFallback => false,
+                    ImportJobKind::YtFallback => self.stream_only_downloads && self.state.read().prefs.download_toasts,
                     ImportJobKind::Background => self.state.read().prefs.download_toasts,
                 };
                 if show_toast {
@@ -1629,7 +1633,8 @@ impl Worker {
             let old = svc.reconfigure.as_ref().unwrap_or(svc.config());
             let mut cfg = old.clone();
             cfg.opus_bitrate_kbps = p.opus_bitrate;
-            cfg.skip_masters = p.phone_opus_only;
+            cfg.skip_masters = p.phone_opus_only || self.stream_only_downloads;
+            cfg.stream_downloads_permanent = self.stream_only_downloads;
             cfg.check_fake_lossless = p.check_fake_lossless;
             cfg.convert_fake_lossless = p.convert_fake_lossless && p.fake_flac_auto;
             cfg.fallback_seed_argb = p.fallback_seed;
@@ -1639,7 +1644,7 @@ impl Worker {
             if !p.inbox_dir.as_os_str().is_empty() {
                 cfg.inbox_dir = p.inbox_dir.clone();
             }
-            let move_to = if !p.masters_dir.as_os_str().is_empty() {
+            let move_to = if !self.stream_only_downloads && !p.masters_dir.as_os_str().is_empty() {
                 let normalized = nikgob_import::normalize_masters_dir(&p.masters_dir, &cfg.library_dir);
                 (normalized != old.masters_dir()).then_some(p.masters_dir.clone())
             } else {
@@ -1647,6 +1652,7 @@ impl Worker {
             };
             let same = cfg.opus_bitrate_kbps == old.opus_bitrate_kbps
                 && cfg.skip_masters == old.skip_masters
+                && cfg.stream_downloads_permanent == old.stream_downloads_permanent
                 && cfg.check_fake_lossless == old.check_fake_lossless
                 && cfg.convert_fake_lossless == old.convert_fake_lossless
                 && cfg.fallback_seed_argb == old.fallback_seed_argb
@@ -1664,7 +1670,7 @@ impl Worker {
     }
 
     pub(crate) fn update_import_network(&mut self) {
-        let online = !self.effective_offline() && self.state.read().prefs.allow_bg_enrichment();
+        let online = !self.effective_offline() && self.allow_bg_enrichment();
         let Some(svc) = &mut self.import else { return };
         if svc.import_online != online {
             svc.import_online = online;

@@ -256,6 +256,10 @@ impl Worker {
             if !idle || self.wave_waits() {
                 self.niche_tick();
             }
+        } else if self.wave_waits() && self.background_ready() && self.allow_bg_recs() {
+            // Mobile (`stream_only_downloads`) disables library-wide crawlers,
+            // while keeping on-demand My Wave refill working.
+            self.niche_tick();
         }
     }
 

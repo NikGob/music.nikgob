@@ -96,7 +96,90 @@ pub(crate) fn validate_target_host(raw: &str) -> Option<String> {
 }
 
 fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_link_local() && !ip.is_broadcast() && !ip.is_multicast()
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_link_local()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+        && !is_cgnat_v4(ip)
+        && !is_benchmark_v4(ip)
+}
+
+/// Tailscale / carrier-grade NAT (`100.64.0.0/10`), not directly reachable on local Wi-Fi.
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (o[1] & 0xc0) == 64
+}
+
+/// RFC 2544 benchmark range (`198.18.0.0/15`), commonly used by Clash / sing-box / V2Ray fake-IP TUNs.
+fn is_benchmark_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 198 && (o[1] & 0xfe) == 18
+}
+
+/// Windows ICS / Mobile Hotspot virtual subnet (`192.168.137.0/24`).
+fn is_windows_ics_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 192 && o[1] == 168 && o[2] == 137
+}
+
+/// True for VPN tunnels, containers, hypervisors, or cellular interfaces that a TV on Wi-Fi cannot reach.
+fn is_virtual_or_non_lan_iface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    const STARTS: &[&str] = &[
+        "tailscale", "vethernet", "docker", "veth", "br-", "virbr", "vmnet", "vboxnet", "virtualbox", "vmware",
+        "zerotier", "zt", "wg", "tun", "tap", "utun", "ppp", "lxc", "lxd", "podman", "cni", "flannel", "cali",
+        "hyper-v", "wsl", "npcap", "teredo", "isatap", "loopback", "rmnet", "ccmni", "pdp", "wwan", "cellular",
+        "dummy",
+    ];
+    const HAS: &[&str] = &[
+        "tailscale", "hyper-v", "virtual", "vpn", "wsl", "docker", "vmware", "zerotier", "wireguard", "hotspot",
+        "loopback",
+    ];
+    STARTS.iter().any(|p| n.starts_with(p)) || HAS.iter().any(|p| n.contains(p))
+}
+
+/// True for common physical Wi-Fi / Ethernet interface names across Android, Linux, macOS, and Windows.
+fn is_preferred_lan_iface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.starts_with("wlan")
+        || n.starts_with("eth")
+        || n.starts_with("en")
+        || n.starts_with("wl")
+        || n.contains("wi-fi")
+        || n.contains("wifi")
+        || n.contains("wireless")
+        || n.contains("ethernet")
+        || n.contains("беспровод")
+}
+
+/// Candidate interface entry `(name, ip, usable)` used by [`pick_lan_ipv4`].
+#[derive(Clone, Debug)]
+struct IfaceV4 {
+    name: String,
+    ip: Ipv4Addr,
+    usable: bool,
+}
+
+fn local_ifaces_v4() -> Vec<IfaceV4> {
+    if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| {
+            let ip = match i.ip() {
+                std::net::IpAddr::V4(v4) => v4,
+                std::net::IpAddr::V6(_) => return None,
+            };
+            let down = matches!(
+                i.oper_status,
+                if_addrs::IfOperStatus::Down
+                    | if_addrs::IfOperStatus::NotPresent
+                    | if_addrs::IfOperStatus::LowerLayerDown
+            );
+            let usable = !down && !i.is_p2p && !i.is_loopback();
+            Some(IfaceV4 { name: i.name, ip, usable })
+        })
+        .collect()
 }
 
 fn parse_ipv4_from_str(raw: &str) -> Option<Ipv4Addr> {
@@ -124,34 +207,92 @@ fn udp_local_ipv4(target: &str) -> Option<Ipv4Addr> {
     }
 }
 
-/// Detects this machine's reachable LAN IPv4 address for the TV to connect to.
-///
-/// Prefers an explicit configured non-loopback IPv4, then an RFC1918 LAN route
-/// (even when Tailscale/VPN is active on the default internet route), then the
-/// mesh-reported local address, and finally the default route IPv4. Never returns
-/// `127.0.0.1` or `0.0.0.0`.
-pub(crate) fn detect_lan_ipv4(explicit_addr: &str, mesh_addr: Option<&str>) -> Option<Ipv4Addr> {
+/// True when `local` belongs to the same RFC1918 subnet family as `probe_ip`,
+/// proving the OS selected a direct on-link LAN route rather than a VPN default route.
+fn matches_probe_subnet(local: Ipv4Addr, probe_ip: Ipv4Addr) -> bool {
+    let l = local.octets();
+    let p = probe_ip.octets();
+    match p[0] {
+        192 if p[1] == 168 => l[0] == 192 && l[1] == 168 && l[2] == p[2],
+        10 => l[0] == 10,
+        172 if (16..=31).contains(&p[1]) => l[0] == 172 && (16..=31).contains(&l[1]),
+        _ => false,
+    }
+}
+
+/// Pure LAN IPv4 selection logic over explicit config, mesh address, and local OS interfaces.
+fn pick_lan_ipv4(explicit_addr: &str, mesh_addr: Option<&str>, ifaces: &[IfaceV4]) -> Option<Ipv4Addr> {
     if let Some(ip) = parse_ipv4_from_str(explicit_addr).filter(|ip| is_usable_lan_ipv4(*ip)) {
         return Some(ip);
-    }
-    // Probe RFC1918 LAN targets first so VPN/Tailscale default routes don't mask Wi-Fi/Ethernet LAN.
-    for probe in ["192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
-        if let Some(ip) = udp_local_ipv4(probe).filter(|ip| is_usable_lan_ipv4(*ip) && ip.is_private()) {
-            return Some(ip);
-        }
     }
     let mesh_ip = mesh_addr
         .and_then(parse_ipv4_from_str)
         .filter(|ip| is_usable_lan_ipv4(*ip));
-    if let Some(ip) = mesh_ip.filter(|ip| ip.is_private()) {
+
+    let mut candidates: Vec<(u8, u8, Ipv4Addr)> = ifaces
+        .iter()
+        .filter(|i| {
+            i.usable
+                && is_usable_lan_ipv4(i.ip)
+                && i.ip.is_private()
+                && !is_virtual_or_non_lan_iface(&i.name)
+        })
+        .map(|i| {
+            let ics_rank = u8::from(is_windows_ics_v4(i.ip));
+            let pref_rank = if mesh_ip == Some(i.ip) && ics_rank == 0 {
+                0
+            } else if is_preferred_lan_iface(&i.name) {
+                1
+            } else {
+                2
+            };
+            (ics_rank, pref_rank, i.ip)
+        })
+        .collect();
+    candidates.sort();
+    if let Some((_, _, ip)) = candidates.first().copied() {
         return Some(ip);
     }
-    for probe in ["1.1.1.1:80", "8.8.8.8:80"] {
-        if let Some(ip) = udp_local_ipv4(probe).filter(|ip| is_usable_lan_ipv4(*ip)) {
+
+    if let Some(ip) = mesh_ip.filter(|ip| ip.is_private() && !is_windows_ics_v4(*ip)) {
+        return Some(ip);
+    }
+
+    // Fallback when interface enumeration is unavailable: only accept a UDP probe
+    // whose local IP matches the probed RFC1918 subnet (never a VPN tunnel IP).
+    for (probe, target_ip) in [
+        ("192.168.0.1:80", Ipv4Addr::new(192, 168, 0, 1)),
+        ("192.168.1.1:80", Ipv4Addr::new(192, 168, 1, 1)),
+        ("10.0.0.1:80", Ipv4Addr::new(10, 0, 0, 1)),
+        ("172.16.0.1:80", Ipv4Addr::new(172, 16, 0, 1)),
+    ] {
+        if let Some(ip) = udp_local_ipv4(probe)
+            .filter(|ip| is_usable_lan_ipv4(*ip) && ip.is_private() && !is_windows_ics_v4(*ip) && matches_probe_subnet(*ip, target_ip))
+        {
             return Some(ip);
         }
     }
-    mesh_ip
+
+    if let Some(ip) = mesh_ip {
+        return Some(ip);
+    }
+    for probe in ["1.1.1.1:80", "8.8.8.8:80"] {
+        if let Some(ip) = udp_local_ipv4(probe).filter(|ip| is_usable_lan_ipv4(*ip) && ip.is_private()) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Detects this machine's reachable LAN IPv4 address for the TV to connect to.
+///
+/// Prefers an explicit configured non-loopback IPv4, then physical (non-VPN,
+/// non-virtual, non-ICS) OS interfaces via `if-addrs`, then the mesh-reported
+/// private LAN address, and finally a subnet-verified UDP probe. Never returns
+/// `127.0.0.1`, `0.0.0.0`, Tailscale `100.64/10`, or a VPN `tun0` IP.
+pub(crate) fn detect_lan_ipv4(explicit_addr: &str, mesh_addr: Option<&str>) -> Option<Ipv4Addr> {
+    let ifaces = local_ifaces_v4();
+    pick_lan_ipv4(explicit_addr, mesh_addr, &ifaces)
 }
 
 /// Maps this device's mesh kind (or target platform) to the TV's saved server slot (`pc` | `pi` | `phone`).
@@ -223,14 +364,104 @@ pub(crate) struct TvPairInfo {
     pub(crate) expires_in: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TvPairHost {
+    pub(crate) host: String,
+    pub(crate) label: String,
+    pub(crate) slot: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ApprovePayload {
     pub(crate) code: String,
     pub(crate) host: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) hosts: Vec<TvPairHost>,
     pub(crate) token: String,
     pub(crate) label: String,
     pub(crate) slot: String,
     pub(crate) remote: bool,
+}
+
+fn slot_of_kind(kind: MeshKind) -> &'static str {
+    match kind {
+        MeshKind::Phone => "phone",
+        MeshKind::Pi | MeshKind::Server => "pi",
+        MeshKind::Pc | MeshKind::Tv => "pc",
+    }
+}
+
+fn host_priority(kind: MeshKind, online: bool) -> (u8, u8) {
+    let online_rank = u8::from(!online);
+    let kind_rank = match kind {
+        MeshKind::Pi | MeshKind::Server => 0,
+        MeshKind::Pc => 1,
+        MeshKind::Phone => 2,
+        MeshKind::Tv => 3,
+    };
+    (online_rank, kind_rank)
+}
+
+/// Collects all reachable home-LAN RFC1918 hosts across the Mesh ring + self,
+/// ordered by reliability: online Raspberry Pi / Server -> online PC -> online Phone -> offline fallbacks.
+pub(crate) fn collect_ring_hosts(
+    mesh: &MeshView,
+    self_ip: Option<Ipv4Addr>,
+    api_port: u16,
+    loc: Locale,
+) -> Vec<TvPairHost> {
+    let mut ranked: Vec<((u8, u8), TvPairHost)> = Vec::new();
+    let self_kind = if !mesh.this.id.is_empty() {
+        mesh.this.kind
+    } else if cfg!(target_os = "android") {
+        MeshKind::Phone
+    } else {
+        MeshKind::Pc
+    };
+    if let Some(ip) = self_ip {
+        ranked.push((
+            host_priority(self_kind, true),
+            TvPairHost {
+                host: format!("http://{ip}:{api_port}"),
+                label: device_label(mesh, loc),
+                slot: slot_for_device(mesh).to_owned(),
+            },
+        ));
+    }
+    for node in &mesh.nodes {
+        if node.kind == MeshKind::Tv {
+            continue;
+        }
+        let Some(ip) = node
+            .addr
+            .as_deref()
+            .and_then(parse_ipv4_from_str)
+            .filter(|ip| is_usable_lan_ipv4(*ip) && ip.is_private() && !is_windows_ics_v4(*ip))
+        else {
+            continue;
+        };
+        let label = if node.name.trim().is_empty() {
+            slot_of_kind(node.kind).to_owned()
+        } else {
+            node.name.trim().chars().take(48).collect()
+        };
+        ranked.push((
+            host_priority(node.kind, node.online),
+            TvPairHost {
+                host: format!("http://{ip}:{api_port}"),
+                label,
+                slot: slot_of_kind(node.kind).to_owned(),
+            },
+        ));
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.host.cmp(&b.1.host)));
+    let mut out = Vec::new();
+    for (_, entry) in ranked {
+        if !out.iter().any(|e: &TvPairHost| e.host == entry.host) {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -497,32 +728,41 @@ impl Worker {
             return;
         }
 
-        let (explicit_addr, api_port, mesh_addr, slot, label) = {
-            let st = self.state.read();
-            (
-                st.api.address.clone(),
-                st.api.port,
-                st.mesh.this.addr.clone(),
-                slot_for_device(&st.mesh).to_owned(),
-                device_label(&st.mesh, loc),
-            )
-        };
+        // Clear any stale bind error before waiting for the API server to rebind on LAN.
+        self.publish(|s| s.api.error = None);
 
-        let host = match validated_host {
-            Some(h) => h,
-            None => match detect_lan_ipv4(&explicit_addr, mesh_addr.as_deref()) {
-                Some(ip) => format!("http://{ip}:{api_port}"),
-                None => {
-                    self.rollback_tv_pair_token(&token_id);
-                    self.tv_pair_fail(m.tv_pair_err_no_lan.to_owned());
-                    return;
-                }
-            },
+        let (explicit_addr, api_port, mesh_snapshot) = {
+            let st = self.state.read();
+            (st.api.address.clone(), st.api.port, st.mesh.clone())
         };
+        let self_ip = detect_lan_ipv4(&explicit_addr, mesh_snapshot.this.addr.as_deref());
+        let mut ring_hosts = collect_ring_hosts(&mesh_snapshot, self_ip, api_port, loc);
+        if let Some(explicit) = validated_host {
+            let entry = TvPairHost {
+                host: explicit,
+                label: device_label(&mesh_snapshot, loc),
+                slot: slot_for_device(&mesh_snapshot).to_owned(),
+            };
+            ring_hosts.retain(|h| h.host != entry.host);
+            ring_hosts.insert(0, entry);
+        }
+        let Some(primary) = ring_hosts.first().cloned() else {
+            self.rollback_tv_pair_token(&token_id);
+            self.tv_pair_fail(m.tv_pair_err_no_lan.to_owned());
+            return;
+        };
+        let host = primary.host.clone();
+        let label = primary.label.clone();
+        let slot = primary.slot.clone();
+        log::info!(
+            "tv_pair: approving code for {device_name} -> primary {host} (pool={}, remote={remote})",
+            ring_hosts.len()
+        );
 
         let payload = ApprovePayload {
             code,
             host,
+            hosts: ring_hosts,
             token: secret,
             label,
             slot,
@@ -625,6 +865,39 @@ mod tests {
     }
 
     #[test]
+    fn pick_lan_ipv4_ignores_vpn_tunnels_virtual_switches_and_ics() {
+        // Android phone with VPN tun0 (172.19.0.1), cellular rmnet0 (10.x), and Wi-Fi wlan0 (192.168.0.189).
+        let android_ifaces = vec![
+            IfaceV4 { name: "tun0".into(), ip: Ipv4Addr::new(172, 19, 0, 1), usable: false },
+            IfaceV4 { name: "tun1".into(), ip: Ipv4Addr::new(10, 8, 0, 2), usable: true },
+            IfaceV4 { name: "rmnet_data0".into(), ip: Ipv4Addr::new(10, 42, 0, 5), usable: true },
+            IfaceV4 { name: "wlan0".into(), ip: Ipv4Addr::new(192, 168, 0, 189), usable: true },
+        ];
+        assert_eq!(
+            pick_lan_ipv4("", None, &android_ifaces),
+            Some(Ipv4Addr::new(192, 168, 0, 189))
+        );
+
+        // Windows PC with ICS (192.168.137.1), WSL (172.27.240.1), Tailscale (100.116.205.23), and Wi-Fi (192.168.0.106).
+        let windows_ifaces = vec![
+            IfaceV4 { name: "Подключение по локальной сети* 10".into(), ip: Ipv4Addr::new(192, 168, 137, 1), usable: true },
+            IfaceV4 { name: "vEthernet (WSL (Hyper-V firewall))".into(), ip: Ipv4Addr::new(172, 27, 240, 1), usable: true },
+            IfaceV4 { name: "Tailscale".into(), ip: Ipv4Addr::new(100, 116, 205, 23), usable: true },
+            IfaceV4 { name: "Беспроводная сеть".into(), ip: Ipv4Addr::new(192, 168, 0, 106), usable: true },
+        ];
+        assert_eq!(
+            pick_lan_ipv4("", None, &windows_ifaces),
+            Some(Ipv4Addr::new(192, 168, 0, 106))
+        );
+
+        // Clash / sing-box fake-IP benchmark range 198.18.0.1 must never be treated as usable LAN.
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(!is_usable_lan_ipv4(Ipv4Addr::new(100, 116, 205, 23)));
+        assert!(!matches_probe_subnet(Ipv4Addr::new(172, 19, 0, 1), Ipv4Addr::new(192, 168, 1, 1)));
+        assert!(matches_probe_subnet(Ipv4Addr::new(192, 168, 0, 189), Ipv4Addr::new(192, 168, 0, 1)));
+    }
+
+    #[test]
     fn slot_for_device_maps_mesh_kinds() {
         let mut m = MeshView::default();
         m.this.id = "node1".into();
@@ -661,6 +934,7 @@ mod tests {
         let payload = ApprovePayload {
             code: "482917".into(),
             host: "http://192.168.0.157:47210".into(),
+            hosts: Vec::new(),
             token: "nk_test_guest_secret".into(),
             label: "Desktop PC".into(),
             slot: "pc".into(),

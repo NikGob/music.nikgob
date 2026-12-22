@@ -821,26 +821,20 @@ fn foot(ui: &mut Ui, rect: Rect, state: &ViewState, waiting: &[&Dev<'_>], mem: &
     let can = m.can_pair();
     let gap = 8.0_f32;
 
-    // Draw the right-pinned «Добавить устройство» and «Подключить телевизор»
-    // buttons first so their exact left edge bounds the chips and nearby pills.
+    // Draw the right-pinned «Добавить устройство» button first so its exact
+    // left edge bounds the chips and nearby pills.
     let mut end = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)).id_salt("mesh-map-foot-end"));
     end.spacing_mut().item_spacing.x = gap;
-    let add_r = end.add(Button::new(nikgob_core::i18n::mesh().add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).enabled(can).id_salt("mesh-map-add"));
+    let add_r = end.add(Button::new(nikgob_core::i18n::mesh().add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("mesh-map-add"));
     if add_r.clicked() {
-        add_device::open(ui.ctx(), m, mem, Some(add_r.rect), AddTab::Connect, out);
-    }
-    let tv_r = end.add(
-        Button::new(nikgob_core::i18n::mesh().connect_tv)
-            .icon(Icon::Tv)
-            .style(Style::Outlined)
-            .size(Size::S)
-            .id_salt("mesh-map-connect-tv"),
-    );
-    if tv_r.clicked() {
-        crate::screens::tv_pair_dialog::request_open(ui.ctx());
+        if crate::is_phone(ui.ctx()) {
+            crate::screens::tv_pair_dialog::request_open_add_device(ui.ctx());
+        } else {
+            add_device::open(ui.ctx(), m, mem, Some(add_r.rect), AddTab::Connect, out);
+        }
     }
 
-    let left_right = (tv_r.rect.left() - gap).max(rect.left());
+    let left_right = (add_r.rect.left() - gap).max(rect.left());
     let left_rect = Rect::from_min_max(rect.min, pos2(left_right, rect.bottom()));
     let mut fui = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)).id_salt("mesh-map-foot"));
     fui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
@@ -1430,5 +1424,81 @@ mod tests {
             done.textures_delta.clear();
         }
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn network_map_has_no_standalone_tv_button_and_add_device_opens_unified_modal() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.ring_holder = true;
+        state.mesh.paired = true;
+        state.mesh.nodes.push(MeshNodeView {
+            id: "pi".into(),
+            name: "Pi".into(),
+            kind: MeshKind::Pi,
+            online: true,
+            ..MeshNodeView::default()
+        });
+        let mut pages = PageState::default();
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        let mut run = |events: Vec<egui::Event>, pages: &mut PageState, out: &mut Vec<Command>| {
+            t += 0.25;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| {
+                let _ = show(ui, &state, 80.0, pages, out);
+            });
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        let shapes = run(vec![], &mut pages, &mut out);
+        let mut add_pos = None;
+        for s in &shapes {
+            if let egui::Shape::Text(txt) = &s.shape {
+                assert_ne!(
+                    txt.galley.text(),
+                    nikgob_core::i18n::mesh().connect_tv,
+                    "Network Map must not render a standalone Connect TV button"
+                );
+                if txt.galley.text() == nikgob_core::i18n::mesh().add_device {
+                    add_pos = Some(txt.galley.rect.translate(txt.pos.to_vec2()).center());
+                }
+            }
+        }
+        let pos = add_pos.expect("Add device button in Network Map footer");
+        let click = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(vec![egui::Event::PointerMoved(pos)], &mut pages, &mut out);
+        run(vec![click(pos, true)], &mut pages, &mut out);
+        run(vec![click(pos, false)], &mut pages, &mut out);
+        assert!(add_device::is_open(&pages.mesh.add));
+
+        // Let modal settle and verify TV tab is available inside it.
+        let mut has_tv_tab = false;
+        for _ in 0..8 {
+            let shapes = run(vec![], &mut pages, &mut out);
+            if shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(txt) if txt.galley.text() == nikgob_core::i18n::mesh().kind_tv)) {
+                has_tv_tab = true;
+            }
+        }
+        assert!(has_tv_tab, "unified Add device modal from Network Map must expose the TV tab");
     }
 }

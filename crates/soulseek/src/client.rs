@@ -29,7 +29,14 @@ use crate::transfer::Download;
 
 /// Frames longer than these are refused (and the connection dropped).
 const SERVER_FRAME_LIMIT: usize = 16 << 20;
-pub(crate) const PEER_FRAME_LIMIT: usize = 128 << 20;
+/// Maximum wire size of a compressed list/search peer frame (codes 5, 9, 37).
+pub(crate) const PEER_FRAME_LIMIT: usize = 16 << 20;
+/// Maximum wire size of a `UserInfoResponse` peer frame (code 16).
+const PEER_USER_INFO_FRAME_LIMIT: usize = 4 << 20;
+/// Maximum wire size of all other peer control frames.
+const PEER_CONTROL_FRAME_LIMIT: usize = 256 * 1024;
+/// Aggregate in-flight memory budget shared across all concurrent peer readers.
+const PEER_FRAME_BUDGET: usize = 32 << 20;
 const INIT_FRAME_LIMIT: usize = 4096;
 const DISTRIB_FRAME_LIMIT: usize = 1 << 20;
 /// Results kept per search.
@@ -40,6 +47,8 @@ const ANSWER_LIMIT: usize = 100;
 const ANSWERS_AT_ONCE: usize = 4;
 /// Concurrent inbound TCP handshakes awaiting `PeerInit`.
 const MAX_INBOUND_HANDSHAKES: usize = 32;
+/// Maximum concurrently attached inbound peer connections (`P` and `F`).
+const MAX_INBOUND_PEERS: usize = 64;
 /// Concurrent outbound `ConnectToPeer` pierce dials.
 const MAX_PIERCE_DIALS: usize = 16;
 /// Distributed parent candidates tried per `PossibleParents` batch.
@@ -58,6 +67,16 @@ const SERVER_PING: Duration = Duration::from_secs(120);
 /// up (it asks and does not read) is cut off. An empty queue takes a message
 /// of any size (our own browse answer can be big).
 const PEER_QUEUE_BYTES: usize = 32 << 20;
+
+/// Per-message-code wire limit on `P` connections: only compressed list/search
+/// payloads (5, 9, 37) and `UserInfoResponse` (16) may exceed the control cap.
+fn peer_frame_limit_for_code(code: u32) -> usize {
+    match code {
+        5 | 9 | 37 => PEER_FRAME_LIMIT,
+        16 => PEER_USER_INFO_FRAME_LIMIT,
+        _ => PEER_CONTROL_FRAME_LIMIT,
+    }
+}
 
 type Waiters<T> = Mutex<HashMap<(String, u32), oneshot::Sender<T>>>;
 
@@ -212,7 +231,9 @@ pub(crate) struct Inner {
     distrib: Mutex<Distrib>,
     answer_slots: Arc<Semaphore>,
     inbound_slots: Arc<Semaphore>,
+    inbound_peers: Arc<Semaphore>,
     pierce_slots: Arc<Semaphore>,
+    peer_frame_budget: Arc<codec::FrameBudget>,
     answered: Mutex<VecDeque<(String, u32)>>,
     pub(crate) uploaded_bytes: AtomicU64,
     /// Our average upload speed, bytes per second (what search answers
@@ -434,7 +455,9 @@ impl Client {
             distrib: Mutex::default(),
             answer_slots: Arc::new(Semaphore::new(ANSWERS_AT_ONCE)),
             inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_HANDSHAKES)),
+            inbound_peers: Arc::new(Semaphore::new(MAX_INBOUND_PEERS)),
             pierce_slots: Arc::new(Semaphore::new(MAX_PIERCE_DIALS)),
+            peer_frame_budget: Arc::new(codec::FrameBudget::new(PEER_FRAME_BUDGET)),
             answered: Mutex::default(),
             uploaded_bytes: AtomicU64::new(0),
             avg_speed: AtomicU32::new(0),
@@ -925,11 +948,23 @@ impl Inner {
     fn dispatch(self: &Arc<Self>, user: String, kind: ConnType, s: TcpStream) {
         match kind {
             ConnType::P => {
-                self.attach_peer(&user, s);
+                let Ok(permit) = self.inbound_peers.clone().try_acquire_owned() else {
+                    debug!("soulseek: too many attached inbound peers; dropping {user}");
+                    return;
+                };
+                self.attach_peer_with_permit(&user, s, Some(permit));
             }
             // A file connection is always opened by the side that uploads.
             ConnType::F => {
-                tokio::spawn(crate::transfer::incoming_file(self.clone(), user, s));
+                let Ok(permit) = self.inbound_peers.clone().try_acquire_owned() else {
+                    debug!("soulseek: too many inbound connections; dropping F from {user}");
+                    return;
+                };
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    crate::transfer::incoming_file(me, user, s).await;
+                });
             }
             // We take no children in the distributed network.
             ConnType::D => {}
@@ -1022,6 +1057,15 @@ impl Inner {
     }
 
     fn attach_peer(self: &Arc<Self>, user: &str, s: TcpStream) -> Arc<PeerHandle> {
+        self.attach_peer_with_permit(user, s, None)
+    }
+
+    fn attach_peer_with_permit(
+        self: &Arc<Self>,
+        user: &str,
+        s: TcpStream,
+        inbound_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Arc<PeerHandle> {
         let (rd, mut wr) = s.into_split();
         let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
         let closed = self.shutdown.child_token();
@@ -1055,15 +1099,30 @@ impl Inner {
             }
             closed.cancel();
         });
-        tokio::spawn(self.clone().peer_reader(user.to_owned(), rd, h.clone()));
+        tokio::spawn(self.clone().peer_reader(user.to_owned(), rd, h.clone(), inbound_permit));
         h
     }
 
-    async fn peer_reader(self: Arc<Self>, user: String, mut rd: OwnedReadHalf, h: Arc<PeerHandle>) {
+    async fn peer_reader(
+        self: Arc<Self>,
+        user: String,
+        mut rd: OwnedReadHalf,
+        h: Arc<PeerHandle>,
+        inbound_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) {
+        let _inbound_permit = inbound_permit;
         loop {
             let frame = tokio::select! {
                 _ = h.closed.cancelled() => break,
-                r = timeout(self.cfg.timeouts.peer_idle, read_frame(&mut rd, PEER_FRAME_LIMIT)) => r,
+                r = timeout(
+                    self.cfg.timeouts.peer_idle,
+                    codec::read_peer_frame(
+                        &mut rd,
+                        PEER_FRAME_LIMIT,
+                        &self.peer_frame_budget,
+                        peer_frame_limit_for_code,
+                    ),
+                ) => r,
             };
             let Ok(Ok(frame)) = frame else { break };
             let Ok((code, body)) = split_u32(&frame) else { break };
@@ -1530,6 +1589,10 @@ mod tests {
     }
 
     fn test_inner(share_enabled: bool) -> Arc<Inner> {
+        test_inner_with_inbound_cap(share_enabled, MAX_INBOUND_PEERS)
+    }
+
+    fn test_inner_with_inbound_cap(share_enabled: bool, max_inbound: usize) -> Arc<Inner> {
         let mut cfg = Config::default();
         cfg.username = "alice".into();
         cfg.password = "pw".into();
@@ -1558,7 +1621,9 @@ mod tests {
             distrib: Mutex::default(),
             answer_slots: Arc::new(Semaphore::new(ANSWERS_AT_ONCE)),
             inbound_slots: Arc::new(Semaphore::new(MAX_INBOUND_HANDSHAKES)),
+            inbound_peers: Arc::new(Semaphore::new(max_inbound)),
             pierce_slots: Arc::new(Semaphore::new(MAX_PIERCE_DIALS)),
+            peer_frame_budget: Arc::new(codec::FrameBudget::new(PEER_FRAME_BUDGET)),
             answered: Mutex::default(),
             uploaded_bytes: AtomicU64::new(0),
             avg_speed: AtomicU32::new(0),
@@ -1668,6 +1733,45 @@ mod tests {
                 "candidates past MAX_PARENT_CANDIDATES must not be dialed"
             );
         }
+        inner.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn inbound_peers_are_globally_capped_and_release_slots_on_close() {
+        let inner = test_inner_with_inbound_cap(false, 2);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (c1, s1) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (c2, s2) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let (c3, _s3) = tokio::join!(TcpStream::connect(addr), listener.accept());
+
+        inner.dispatch("peer1".into(), ConnType::P, c1.unwrap());
+        inner.dispatch("peer2".into(), ConnType::P, c2.unwrap());
+        inner.dispatch("peer3".into(), ConnType::P, c3.unwrap());
+
+        {
+            let peers = inner.peers.lock();
+            assert_eq!(peers.len(), 2, "global inbound peer cap must reject 3rd peer");
+            assert!(peers.contains_key("peer1"));
+            assert!(peers.contains_key("peer2"));
+            assert!(!peers.contains_key("peer3"));
+        }
+        assert_eq!(inner.inbound_peers.available_permits(), 0);
+
+        // Close remote end of peer1; its reader exits and frees one inbound slot.
+        drop(s1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while inner.inbound_peers.available_permits() == 0 || inner.peers.lock().contains_key("peer1") {
+            assert!(Instant::now() < deadline, "timed out waiting for closed inbound peer slot release");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let (c4, _s4) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        inner.dispatch("peer4".into(), ConnType::P, c4.unwrap());
+        assert!(inner.peers.lock().contains_key("peer4"), "released slot should admit next inbound peer");
+
+        drop(s2);
         inner.shutdown.cancel();
     }
 }

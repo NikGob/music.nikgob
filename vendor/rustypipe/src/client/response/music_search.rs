@@ -40,16 +40,21 @@ pub(crate) enum ItemSection {
     MusicCardShelfRenderer(MusicCardShelf),
     ItemSectionRenderer {
         #[serde_as(as = "VecSkipError<_>")]
-        contents: Vec<ShowingResultsFor>,
+        contents: Vec<ItemSectionContent>,
     },
     #[serde(other, deserialize_with = "deserialize_ignore_any")]
     None,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ShowingResultsFor {
-    pub showing_results_for_renderer: ShowingResultsForRenderer,
+pub(crate) enum ItemSectionContent {
+    ShowingResultsForRenderer(ShowingResultsForRenderer),
+    MusicResponsiveListItemRenderer(Box<ListMusicItem>),
+    MusicShelfRenderer(MusicShelf),
+    #[serde(other, deserialize_with = "deserialize_ignore_any")]
+    None,
 }
 
 #[serde_as]

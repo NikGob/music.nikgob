@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};
 use nikgob_audio::{
-    Analyzer, ByteSource, Event, ItemFx, ItemSource, PcmError, PcmRead, PcmSource, PlayItem, Player, PlayerOptions, Reverb,
+    Analyzer, ByteSource, Event, ItemFx, PcmError, PcmRead, PcmSource, PlayItem, Player, PlayerOptions, Reverb,
 };
 use nikgob_core::streaming::{AudioStream, StreamService};
 #[cfg(feature = "live")]
@@ -385,13 +385,7 @@ impl Engine {
             log::debug!("soundcloud {id} plays through SoundCloud's player (item {})", r.id);
             self.quality(r.id, QualityLabel::SoundcloudPlayer);
             self.plays_live(r);
-            return Some(PlayItem {
-                id: r.id,
-                source: ItemSource::Pcm(Box::new(w.track(id, r.duration))),
-                gain_db: 0.0,
-                duration_hint: r.duration,
-                fx: ItemFx::default(),
-            });
+            return Some(PlayItem::pcm(r.id, Box::new(w.track(id, r.duration)), r.duration));
         }
         if let (Some(s), PlaySource::Stream { id, .. }) = (self.soloist_for(r), &r.source) {
             log::debug!("spotify {id} plays through Soloist (item {})", r.id);
@@ -410,13 +404,7 @@ impl Engine {
                     let _ = to.send(PlaybackEvent::PausedElsewhere { id: item });
                 }
             });
-            return Some(PlayItem {
-                id: r.id,
-                source: ItemSource::Pcm(Box::new(track)),
-                gain_db: 0.0,
-                duration_hint: r.duration,
-                fx: ItemFx::default(),
-            });
+            return Some(PlayItem::pcm(r.id, Box::new(track), r.duration));
         }
         None
     }
@@ -428,21 +416,16 @@ impl Engine {
         }
         if let Some(silence) = silence_for(&r) {
             log::debug!("item {}: no file, silence of {:?}", r.id, r.duration);
-            return PlayItem {
-                id: r.id,
-                source: ItemSource::Pcm(Box::new(silence)),
-                gain_db: 0.0,
-                duration_hint: r.duration,
-                fx: item_fx(r.speed, r.keep_timbre),
-            };
+            return PlayItem::pcm(r.id, Box::new(silence), r.duration).with_fx(item_fx(r.speed, r.keep_timbre));
         }
         let fx = item_fx(r.speed, r.keep_timbre);
-        let source = match r.source {
-            PlaySource::File(path) => ItemSource::File(path),
+        let mut item = match r.source {
+            PlaySource::File(path) => PlayItem::file(r.id, path),
             PlaySource::Stream { service, id } => {
                 let svc = self.streams.iter().find(|s| s.service() == service).cloned();
                 let events = self.links.events.clone();
-                let item = r.id;
+                let item_id = r.id;
+                let source_key = format!("{service}:{id}");
                 // A DRM-only SoundCloud track can go to SoundCloud's player.
                 #[cfg(feature = "live")]
                 let to_widget = {
@@ -460,36 +443,39 @@ impl Engine {
                         false
                     }
                 };
-                ItemSource::Stream(Box::new(move || {
-                    let svc = svc.ok_or_else(|| format!("{service} is not available"))?;
-                    log::debug!("opening {service} stream {id} (item {item})");
-                    let wanted = nikgob_audio::open_wanted();
-                    let stream = svc.open_audio_while(&id, &wanted).map_err(|e| {
-                        log::info!("{service} stream {id} did not open: {e}");
-                        #[cfg(feature = "live")]
-                        if to_widget(&e, &id) {
-                            return format!("{service}: {e} {}", nikgob_runtime::OFFICIAL_PLAYER_ROUTE);
-                        }
-                        format!("{service}: {e}")
-                    })?;
-                    Ok(Box::new(StreamBytes {
-                        inner: stream,
-                        item,
-                        what: format!("{service} stream {id}"),
-                        opened: Instant::now(),
-                        reported: false,
-                        events,
-                    }) as Box<dyn ByteSource>)
-                }))
+                PlayItem::stream(
+                    r.id,
+                    Box::new(move || {
+                        let svc = svc.ok_or_else(|| format!("{service} is not available"))?;
+                        log::debug!("opening {service} stream {id} (item {item_id})");
+                        let wanted = nikgob_audio::open_wanted();
+                        let stream = svc.open_audio_while(&id, &wanted).map_err(|e| {
+                            log::info!("{service} stream {id} did not open: {e}");
+                            #[cfg(feature = "live")]
+                            if to_widget(&e, &id) {
+                                return format!("{service}: {e} {}", nikgob_runtime::OFFICIAL_PLAYER_ROUTE);
+                            }
+                            format!("{service}: {e}")
+                        })?;
+                        Ok(Box::new(StreamBytes {
+                            inner: stream,
+                            item: item_id,
+                            what: format!("{service} stream {id}"),
+                            opened: Instant::now(),
+                            reported: false,
+                            events,
+                        }) as Box<dyn ByteSource>)
+                    }),
+                )
+                .with_source_key(source_key)
             }
-        };
-        PlayItem {
-            id: r.id,
-            source,
-            gain_db: r.gain_db,
-            duration_hint: r.duration,
-            fx,
         }
+        .with_gain_db(r.gain_db)
+        .with_fx(fx);
+        if let Some(d) = r.duration {
+            item = item.with_duration_hint(d);
+        }
+        item
     }
 }
 
@@ -746,6 +732,10 @@ impl Playback for Engine {
             player.stop();
         }
     }
+
+    fn audible_transport(&self) -> bool {
+        true
+    }
 }
 
 /// What one engine event becomes for the runtime.
@@ -854,6 +844,13 @@ mod tests {
         assert_eq!(
             route(started, 1, 1),
             Routed::Send(PlaybackEvent::Started { id: 3 }, Some((3, Duration::from_secs(9))))
+        );
+        // Audible transport events forward cleanly for the active engine.
+        assert_eq!(route(Event::Paused, 1, 1), Routed::Send(PlaybackEvent::Paused, None));
+        assert_eq!(route(Event::Resumed, 1, 1), Routed::Send(PlaybackEvent::Resumed, None));
+        assert_eq!(
+            route(Event::TrackChanged { from: 3, to: 4, duration: Some(Duration::from_secs(7)) }, 1, 1),
+            Routed::Send(PlaybackEvent::TrackChanged { from: Some(3), to: 4 }, Some((4, Duration::from_secs(7))))
         );
         // A replaced engine stops forwarding.
         assert_eq!(route(Event::Ended { id: 5 }, 1, 2), Routed::Stop);

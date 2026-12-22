@@ -63,7 +63,8 @@ pub fn header_shortcuts(ui: &mut Ui, right_x: f32, center_y: f32, salt: &str) ->
         let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
         let resp = ui.interact(hit, id, Sense::click());
         let radii = Radii::all(D * 0.5);
-        paint::container(ui.painter(), rect, radii, s.surface_container_high, Stroke::NONE);
+        let outline = Stroke::new(1.0, s.outline_variant.gamma_multiply(0.28));
+        paint::container(ui.painter(), rect, radii, s.surface_container_high, outline);
         let layer = anim::fraction(
             ui.ctx(),
             id.with("l"),
@@ -104,6 +105,19 @@ pub fn search_bar(ui: &mut Ui, rect: Rect, id: Id) -> bool {
     resp.clicked()
 }
 
+fn hairline(ui: &Ui, left: f32, right: f32, y: f32, opacity: f32) {
+    if opacity > 0.01 && right > left {
+        let color = Theme::get(ui.ctx()).scheme.outline_variant.gamma_multiply(0.52 * opacity);
+        ui.painter().hline(left..=right, y - 0.5, Stroke::new(1.0, color));
+    }
+}
+
+/// Fade in at the list's clip edge without moving the header or rows.
+pub fn scroll_divider(ui: &Ui, list: Rect, scroll_y: f32) {
+    let opacity = ((scroll_y - 2.0) / 12.0).clamp(0.0, 1.0);
+    hairline(ui, list.left(), list.right(), list.top(), opacity);
+}
+
 /// The bar over a page: ← and the page's title, which fades in on the
 /// surface container as `solid` goes 0 → 1 (the head scrolled under it).
 /// Returns ← tapped.
@@ -114,6 +128,7 @@ pub fn top_bar(ui: &mut Ui, rect: Rect, top: f32, title: &str, solid: f32, back:
     let k = anim::fraction(ui.ctx(), ui.id().with("bar-solid"), solid.clamp(0.0, 1.0), theme.motion.default_effects);
     if k > 0.001 {
         paint::container(ui.painter(), bar, Radii::all(0.0), s.surface_container.gamma_multiply(k), Stroke::NONE);
+        hairline(ui, bar.left(), bar.right(), bar.bottom(), k);
     }
     let row = Rect::from_min_size(pos2(bar.left(), bar.top() + top), vec2(bar.width(), BAR_H));
     let mut tapped = false;
@@ -125,8 +140,9 @@ pub fn top_bar(ui: &mut Ui, rect: Rect, top: f32, title: &str, solid: f32, back:
     }
     if k > 0.01 && !title.is_empty() {
         let style = TypeRole::TitleLarge.style();
-        let g = text::line(ui, title, style, s.on_surface, row.right() - 16.0 - x);
-        ui.painter().galley(pos2(x, row.center().y - g.size().y * 0.5), g, s.on_surface.gamma_multiply(k));
+        let ink = s.on_surface.gamma_multiply(k);
+        let g = text::line(ui, title, style, ink, row.right() - 16.0 - x);
+        ui.painter().galley(pos2(x, row.center().y - g.size().y * 0.5), g, ink);
     }
     tapped
 }
@@ -383,6 +399,15 @@ pub(crate) fn paint_playlist_thumb(ui: &Ui, pic: Rect, p: &nikgob_view::Playlist
     }
 }
 
+fn grid_frame(ui: &Ui, pic: Rect, radii: Radii, resp: &Response, theme: &Theme) {
+    let s = theme.scheme;
+    let stroke = Stroke::new(1.0, s.outline_variant.gamma_multiply(0.28));
+    paint::container(ui.painter(), pic, radii, egui::Color32::TRANSPARENT, stroke);
+    let pressed = resp.is_pointer_button_down_on() && nikgob_md3e::drag_axis(ui.ctx()) == nikgob_md3e::DragAxis::Undecided;
+    let layer = anim::fraction(ui.ctx(), resp.id.with("l"), if pressed { 0.10 } else { 0.0 }, theme.motion.fast_effects);
+    paint::state_layer(ui.painter(), pic, radii, s.on_surface, layer);
+}
+
 /// A playlist grid card supporting «Любимые», baked collages, and live mosaics.
 pub fn playlist_grid_card(ui: &mut Ui, rect: Rect, id: Id, p: &nikgob_view::PlaylistCard, sub: &str) -> Response {
     let theme = Theme::get(ui.ctx());
@@ -394,8 +419,7 @@ pub fn playlist_grid_card(ui: &mut Ui, rect: Rect, id: Id, p: &nikgob_view::Play
     let corner = if p.id == nikgob_view::LIKED_PLAYLIST { 12.0 } else { rows::THUMB_R };
     let radii = Radii::all(corner);
     paint_playlist_thumb(ui, pic, p, corner);
-    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
-    paint::state_layer(ui.painter(), pic, radii, s.on_surface, layer);
+    grid_frame(ui, pic, radii, &resp, &theme);
     let ts = if compact { TypeRole::TitleSmall.emphasized() } else { TypeRole::TitleMedium.emphasized() };
     let ss = if compact { TypeRole::BodySmall.style() } else { TypeRole::BodyLarge.style() };
     let y = pic.bottom() + GRID_CAPTION;
@@ -447,8 +471,7 @@ pub fn grid_card(ui: &mut Ui, rect: Rect, id: Id, uri: Option<&str>, title: &str
         Picture::Liked => paint_liked_tile(ui, pic, corner),
         Picture::Round => phone::paint_shape_avatar(ui, pic, uri, &text::initials(title), MaterialShape::Circle, s.secondary_container, s.on_secondary_container),
     }
-    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
-    paint::state_layer(ui.painter(), pic, radii, s.on_surface, layer);
+    grid_frame(ui, pic, radii, &resp, &theme);
     let ts = if compact { TypeRole::TitleSmall.emphasized() } else { TypeRole::TitleMedium.emphasized() };
     let ss = if compact { TypeRole::BodySmall.style() } else { TypeRole::BodyLarge.style() };
     let y = pic.bottom() + GRID_CAPTION;

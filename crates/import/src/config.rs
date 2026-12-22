@@ -24,6 +24,11 @@ pub struct ImportConfig {
     /// When true (phone Opus-only mode), lossless inputs are always encoded to
     /// Opus and lossless masters are never saved into `masters_dir`.
     pub skip_masters: bool,
+    /// When true (mobile stream-only download mode), audio saved from a
+    /// streaming service (`SourceOrigin::Stream`) is scored by its real
+    /// codec/bitrate rather than [`nikgob_core::model::score::SAVED_STREAM`],
+    /// so it counts as a normal downloaded track instead of a temporary copy.
+    pub stream_downloads_permanent: bool,
     /// Run the spectrum check on lossless inputs.
     pub check_fake_lossless: bool,
     /// Longest edge of `cover.jpg` and of the embedded cover. Default 1200.
@@ -65,6 +70,7 @@ impl ImportConfig {
             masters_dir: PathBuf::new(),
             opus_bitrate_kbps: 160,
             skip_masters: false,
+            stream_downloads_permanent: false,
             check_fake_lossless: true,
             cover_max_edge: 1200,
             convert_fake_lossless: false,

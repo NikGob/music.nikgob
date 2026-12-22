@@ -230,8 +230,8 @@ impl Worker {
             .filter(|n| n.scope == nikgob_view::MeshScope::Owner && !leaving.contains(&n.id))
             .map(|n| n.id.clone())
             .collect();
-        if let Some(cloud_node) = self.cloud_active_node() {
-            devices.push(cloud_node.to_owned());
+        if let Some(cloud_target) = self.cloud_active_target_identity() {
+            devices.push(cloud_target);
         }
         devices.sort();
         Watch { need: st.mesh.keep_masters.copies(), devices }
@@ -665,5 +665,23 @@ mod tests {
         assert!(offer_list(&lib, 1, &["pi".into()], dir.path(), &HashSet::new(), Locale::Ru).unwrap().is_empty(), "the device is being forgotten");
         let kept: HashSet<String> = ["hflat".to_owned()].into();
         assert_eq!(offer_list(&lib, 1, &[], dir.path(), &kept, Locale::Ru).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn watch_distinguishes_concrete_cloud_remote_identities() {
+        let w_a = Watch {
+            need: Some(1),
+            devices: vec!["cloud:rclone:remoteA:masters@0".into()],
+        };
+        let w_b = Watch {
+            need: Some(1),
+            devices: vec!["cloud:rclone:remoteB:masters@1".into()],
+        };
+        let w_a_after_bounce = Watch {
+            need: Some(1),
+            devices: vec!["cloud:rclone:remoteA:masters@2".into()],
+        };
+        assert_ne!(w_a, w_b, "switching rclone remote must invalidate KeepMasters Watch");
+        assert_ne!(w_a, w_a_after_bounce, "switching away and back must still invalidate KeepMasters Watch");
     }
 }

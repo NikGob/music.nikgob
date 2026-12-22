@@ -98,6 +98,9 @@ impl Worker {
     /// The download sources that are on, in the user's order: the indexer's
     /// torrents (once Prowlarr is set up) and the sources the app has.
     pub(crate) fn download_sources(&self) -> Vec<Arc<dyn Source>> {
+        if self.stream_only_downloads {
+            return Vec::new();
+        }
         let order = self.state.read().prefs.source_order();
         let mut all: Vec<Arc<dyn Source>> = self.sources.clone();
         if let Some(i) = &self.indexer {
@@ -113,7 +116,7 @@ impl Worker {
     /// A source the user turned on or set up can search now: everything not
     /// found is searched for again, there too.
     pub(crate) fn wish_sources_ready(&mut self) {
-        if !self.background_upgrades() || self.streaming.wish.enabled.is_empty() {
+        if self.stream_only_downloads || !self.background_upgrades() || self.streaming.wish.enabled.is_empty() {
             return;
         }
         let keys: Vec<SourceKey> = self.download_sources().iter().map(|s| s.key()).collect();
@@ -140,6 +143,9 @@ impl Worker {
     /// Junkyard backends), wake waiting `NoTorrent` / backed-off items so they
     /// try the new sources right away instead of sitting on a weekly timer.
     pub(crate) fn wake_for_new_builtin_sources(&mut self) {
+        if self.stream_only_downloads {
+            return;
+        }
         const KEY: &str = "sources_catalog_v2";
         const SIG: &str = "monochrome+zophar+jiosaavn+junkyard_v2";
         let has_saved_sources = !self.state.read().prefs.download_sources.is_empty();
@@ -161,6 +167,9 @@ impl Worker {
 
     /// Something can search for the items by itself.
     pub(crate) fn can_download(&self) -> bool {
+        if self.stream_only_downloads {
+            return !self.effective_offline() && self.service(Service::Youtube).is_some();
+        }
         !self.effective_offline() && !self.download_sources().is_empty()
     }
 
@@ -178,6 +187,15 @@ impl Worker {
     /// «Источники»: every source in the user's order, what the app has,
     /// and how the last search of each went.
     pub(crate) fn publish_sources(&mut self) {
+        if self.stream_only_downloads {
+            self.streaming.wish.status_until = None;
+            let can = self.can_download();
+            self.publish(|st| {
+                st.downloads.sources.clear();
+                st.downloads.wishlist.can_search = can;
+            });
+            return;
+        }
         let order = self.state.read().prefs.source_order();
         let have: Vec<SourceKey> = self.sources.iter().map(|s| s.key()).collect();
         let indexer = self.indexer.is_some();

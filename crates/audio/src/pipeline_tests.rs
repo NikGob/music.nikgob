@@ -44,6 +44,7 @@ fn item(id: u64, frames: u64) -> Item {
         fx: ItemFx::default(),
         speed: Speed::ONE,
         slot: None,
+        reuse_key: None,
     }
 
 }
@@ -225,4 +226,150 @@ fn chained_items_get_their_own_exact_lengths_through_one_resampler() {
         read_item(&mut stream, &mut b, &mut c),
         ceil(frames[0] + frames[1]) - ceil(frames[0])
     );
+}
+
+struct Vowel {
+    rate: u32,
+    frames: u64,
+    pos: u64,
+    speed: f64,
+}
+
+impl FrameSource for Vowel {
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn channels(&self) -> usize {
+        2
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.frames)
+    }
+
+    fn read(&mut self, out: &mut Vec<f32>) -> Result<ReadStatus, DecodeError> {
+        if self.pos >= self.frames {
+            return Ok(ReadStatus::Eof);
+        }
+        let n = (self.frames - self.pos).min(701);
+        let f0 = 160.0 * self.speed;
+        let centre = 1000.0 * self.speed;
+        let width = 350.0 * self.speed;
+        for i in self.pos..self.pos + n {
+            // Played 1:1 on CFG (48 kHz) from a 96 kHz source -> pitch shifted by 0.5x.
+            let t = i as f64 / f64::from(CFG.rate);
+            let mut s = 0.0;
+            let mut h = 1.0;
+            while f0 * h < 6000.0 {
+                let f = f0 * h;
+                let amp = 1.0 / (1.0 + ((f - centre) / width).powi(2));
+                s += amp * (std::f64::consts::TAU * f * t + h).sin();
+                h += 1.0;
+            }
+            let sample = (s * 0.1) as f32;
+            out.extend_from_slice(&[sample, sample]);
+        }
+        self.pos += n;
+        Ok(ReadStatus::Data)
+    }
+
+    fn seek(&mut self, frame: u64) -> Result<(), DecodeError> {
+        self.pos = frame.min(self.frames);
+        Ok(())
+    }
+}
+
+fn vowel_item(id: u64, rate: u32, frames: u64, speed: f32, keep_formants: bool) -> Item {
+    let mut item = Item {
+        id,
+        gain_db: 0.0,
+        src: Box::new(Vowel {
+            rate,
+            frames,
+            pos: 0,
+            speed: f64::from(speed),
+        }),
+        src_rate: rate,
+        src_channels: 2,
+        total_src: Some(frames),
+        fx: ItemFx::default(),
+        speed: Speed::ONE,
+        slot: None,
+        reuse_key: None,
+    };
+    item.set_fx(ItemFx {
+        speed,
+        keep_formants,
+        ..ItemFx::default()
+    });
+    item
+}
+
+#[test]
+fn formant_preservation_runs_when_src_rate_times_speed_equals_device_rate() {
+    // 96 kHz at 0.5x on a 48 kHz device: 96_000 * 0.5 == 48_000, so ratio is 1:1
+    // (no resampler), yet pitch dropped an octave and formants must still run.
+    let frames = 48_000u64;
+    let mut with_formant = vowel_item(1, 96_000, frames, 0.5, true);
+    let mut without_formant = vowel_item(2, 96_000, frames, 0.5, false);
+
+    let mut s_on = Stream::new(&with_formant, CFG).unwrap();
+    assert!(s_on.resampler.is_none(), "ratio is 1:1, no resampler needed");
+    assert!(s_on.post.is_some(), "formant stage must run at 96 kHz @ 0.5x");
+
+    let mut s_off = Stream::new(&without_formant, CFG).unwrap();
+    assert!(s_off.resampler.is_none());
+    assert!(s_off.post.is_none());
+
+    let drain_stream = |s: &mut Stream, item: &mut Item| -> Vec<f32> {
+        let mut out = Vec::new();
+        for _ in 0..10_000 {
+            match s.read(item, None, 1024, &mut out).unwrap() {
+                StreamRead::Frames(_) => {}
+                StreamRead::Pending => panic!("unexpected pending"),
+                StreamRead::Eof => return out,
+            }
+        }
+        panic!("stream did not reach EOF");
+    };
+    let out_on = drain_stream(&mut s_on, &mut with_formant);
+    let out_off = drain_stream(&mut s_off, &mut without_formant);
+
+    assert_eq!(out_on.len(), frames as usize * 2);
+    assert_eq!(out_off.len(), frames as usize * 2);
+    assert!(out_on.iter().all(|s| s.is_finite()));
+    let diff = out_on
+        .iter()
+        .zip(&out_off)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(diff > 0.05, "formant stage had no effect: max diff {diff}");
+
+    // Toggling keep_formants at 1:1 ratio must rebuild the stream on reposition.
+    let mut active = Active::new(vowel_item(3, 96_000, frames, 0.5, false));
+    active.prepare(CFG).unwrap();
+    assert!(active.stream.as_ref().unwrap().post.is_none());
+    active.item.set_fx(ItemFx {
+        speed: 0.5,
+        keep_formants: true,
+        ..ItemFx::default()
+    });
+    active.reposition(0).unwrap();
+    assert!(active.stream.is_none(), "stream must be rebuilt to enable formant stage");
+    active.prepare(CFG).unwrap();
+    assert!(active.stream.as_ref().unwrap().post.is_some());
+
+    // Two consecutive 96 kHz @ 0.5x items with keep_formants chain through Formant.
+    let (mut a, mut b, mut c) = (
+        vowel_item(4, 96_000, 10_003, 0.5, true),
+        vowel_item(5, 96_000, 12_007, 0.5, true),
+        vowel_item(6, 96_000, 10, 0.5, true),
+    );
+    let mut chained = Stream::new(&a, CFG).unwrap();
+    assert!(chained.resampler.is_none() && chained.post.is_some());
+    assert_eq!(read_item(&mut chained, &mut a, &mut b), 10_003);
+    assert!(chained.chained);
+    chained.rebase();
+    assert_eq!(read_item(&mut chained, &mut b, &mut c), 12_007);
 }

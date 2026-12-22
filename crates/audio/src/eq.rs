@@ -271,8 +271,8 @@ impl Eq {
 
     /// Forgets what the filters hold (the output was silent meanwhile).
     pub(crate) fn reset(&mut self) {
-
         self.state = [[State::default(); EQ_BANDS]; MAX_CHANNELS];
+        self.ring_left = 0;
     }
 
     fn is_flat(&self) -> bool {
@@ -299,9 +299,19 @@ impl Eq {
         self.seen_gen = generation;
         if sh.eq_on.load(Ordering::Relaxed) {
             for band in 0..EQ_BANDS {
-                self.curve[band] = f32::from_bits(sh.eq_gains[band].load(Ordering::Relaxed));
+                let g = f32::from_bits(sh.eq_gains[band].load(Ordering::Relaxed));
+                self.curve[band] = if g.is_finite() {
+                    g.clamp(-EQ_MAX_DB, EQ_MAX_DB)
+                } else {
+                    0.0
+                };
             }
-            self.target_pre = f32::from_bits(sh.eq_preamp.load(Ordering::Relaxed));
+            let pre = f32::from_bits(sh.eq_preamp.load(Ordering::Relaxed));
+            self.target_pre = if pre.is_finite() {
+                pre.clamp(-60.0, 24.0)
+            } else {
+                0.0
+            };
         } else {
             self.curve = [0.0; EQ_BANDS];
             self.target_pre = 0.0;
@@ -332,8 +342,8 @@ impl Eq {
 
     /// Equalizes interleaved frames of music in place.
     pub(crate) fn process(&mut self, sh: &Shared, seg: &mut [f32], channels: usize) {
-        self.ring_left = self.ring_total();
         self.run(sh, seg, channels);
+        self.ring_left = self.ring_total();
     }
 
     fn run(&mut self, sh: &Shared, seg: &mut [f32], channels: usize) {
@@ -361,11 +371,13 @@ impl Eq {
             for (i, frame) in block.chunks_exact_mut(channels).enumerate() {
                 let pre = pre_from + pre_step * (i + 1) as f64;
                 for (sample, state) in frame.iter_mut().zip(self.state.iter_mut()) {
-                    let mut x = f64::from(*sample) * pre;
+                    let s = *sample;
+                    let mut x = f64::from(if s.is_finite() { s } else { 0.0 }) * pre;
                     for (c, s) in coefs.iter().zip(state.iter_mut()) {
                         x = s.tick(c, x);
                     }
-                    *sample = x as f32;
+                    let y = x as f32;
+                    *sample = if y.is_finite() { y } else { 0.0 };
                 }
             }
         }
@@ -774,5 +786,25 @@ mod tests {
         assert!(!eq.ringing());
         assert!(!eq.ring_out(&sh, &mut later, 2));
 
+    }
+
+    #[test]
+    fn non_finite_samples_and_preamp_do_not_poison_eq() {
+        let sh = Shared::new();
+        let mut eq = Eq::new();
+        eq.configure(RATE);
+        set(&sh, true, [12.0; EQ_BANDS], f32::NAN);
+
+        let mut block = sine(1000.0, 0.25, 0, 1024);
+        block[10] = f32::NAN;
+        block[11] = f32::INFINITY;
+        block[20] = f32::NEG_INFINITY;
+        eq.process(&sh, &mut block, 2);
+        assert!(block.iter().all(|s| s.is_finite()), "poisoned first block");
+
+        let mut next = sine(1000.0, 0.25, 1024, 2048);
+        eq.process(&sh, &mut next, 2);
+        assert!(next.iter().all(|s| s.is_finite()), "poisoned subsequent block");
+        assert!(rms(&next[2048..]) > 0.1, "signal collapsed after NaN");
     }
 }

@@ -3,9 +3,12 @@
 //! [`HttpStream`] is the [`AudioStream`] handed to the audio engine. Nothing
 //! happens until it is first used; then a download task on the service's
 //! runtime resolves the stream (the YouTube player request), and fetches the
-//! bytes in `Range` requests: a small first one so playback starts quickly,
-//! then up to [`MAX_REQUEST`] each, from the read position to the end and
-//! then any gaps left before it. The whole resource is kept, so seeking back
+//! bytes in bounded `Range` requests: a small first one so playback starts
+//! quickly, then chunks up to [`MAX_REQUEST`] keeping at most [`READ_AHEAD`]
+//! bytes buffered ahead of the read position. Once that cushion is full, the
+//! downloader sleeps with zero network traffic until the reader consumes below
+//! [`REFILL_AT`] or seeks. Skipped middle gaps are not backfilled unless the
+//! reader seeks back into them. The downloaded bytes are kept, so seeking back
 //! (the Matroska demuxer reopens from byte 0 to seek) costs nothing: in
 //! memory blocks allocated as bytes arrive, or in a temporary file when it
 //! is longer than [`MEMORY_MAX`] (memory never follows the claimed length).
@@ -29,6 +32,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
@@ -47,10 +51,16 @@ pub(crate) const FIRST_REQUEST: u64 = 256 * 1024;
 /// an 8 MiB range request before the stream is dropped.
 const SECOND_REQUEST: u64 = 768 * 1024;
 /// Upper bound of every later request.
-pub(crate) const MAX_REQUEST: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_REQUEST: u64 = 1024 * 1024;
+/// Maximum bytes buffered ahead of the reader's cursor before the download
+/// task sleeps (about 100 s of 160 kbps Opus / 130 s of 128 kbps AAC).
+const READ_AHEAD: u64 = 2 * 1024 * 1024;
+/// Remaining buffered bytes ahead of the reader below which `read`/`seek`
+/// wakes the download task to fetch the next chunk.
+const REFILL_AT: u64 = 1024 * 1024;
 /// A read this far beyond the running request's download point restarts
 /// the download there.
-const SEEK_RESTART: u64 = 1024 * 1024;
+const SEEK_RESTART: u64 = 512 * 1024;
 /// Attempts without any progress before a transient error is final.
 const MAX_ATTEMPTS: u32 = 5;
 /// Re-resolves without any progress before a 403 is final. A fresh URL is
@@ -201,9 +211,9 @@ enum Store {
 
 impl Store {
     /// The store for a resource of `len` bytes.
-    fn new(len: u64, memory_max: u64) -> io::Result<Self> {
+    fn new(len: u64, memory_max: u64, temp_dir: Option<&Path>) -> io::Result<Self> {
         let store = if len > memory_max {
-            Self::File(Arc::new(TempFile::create(len)?))
+            Self::File(Arc::new(TempFile::create(len, temp_dir)?))
         } else {
             Self::Memory {
                 len,
@@ -332,11 +342,18 @@ struct TempFile {
 }
 
 impl TempFile {
-    fn create(len: u64) -> io::Result<Self> {
+    fn create(len: u64, dir: Option<&Path>) -> io::Result<Self> {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let pid = std::process::id();
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{TEMP_PREFIX}{pid}-{n}.part"));
+        let base = match dir {
+            Some(d) => {
+                std::fs::create_dir_all(d)?;
+                d.to_path_buf()
+            }
+            None => std::env::temp_dir(),
+        };
+        let path = base.join(format!("{TEMP_PREFIX}{pid}-{n}.part"));
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(windows)]
@@ -449,6 +466,20 @@ type StartFn = Box<dyn FnOnce(Arc<Shared>) + Send>;
 
 impl HttpStream {
     /// Nothing runs until the stream is first read, seeked or asked about.
+    /// `temp_dir`, when set, holds spill files for long streams (Android's
+    /// default `/data/local/tmp` is not writable by apps).
+    pub(crate) fn open(
+        runtime: Handle,
+        http: reqwest::Client,
+        resolve: ResolveFn,
+        on_complete: Option<CompleteFn>,
+        max_bytes: Option<u64>,
+        temp_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_limits(runtime, http, resolve, on_complete, MEMORY_MAX, max_bytes, temp_dir)
+    }
+
+    #[cfg(test)]
     pub(crate) fn new(
         runtime: Handle,
         http: reqwest::Client,
@@ -459,6 +490,7 @@ impl HttpStream {
     }
 
     /// [Self::new] capping range fetches and reads to at most `max_bytes`.
+    #[cfg(test)]
     pub(crate) fn with_max_bytes(
         runtime: Handle,
         http: reqwest::Client,
@@ -466,11 +498,12 @@ impl HttpStream {
         on_complete: Option<CompleteFn>,
         max_bytes: Option<u64>,
     ) -> Self {
-        Self::with_limits(runtime, http, resolve, on_complete, MEMORY_MAX, max_bytes)
+        Self::with_limits(runtime, http, resolve, on_complete, MEMORY_MAX, max_bytes, None)
     }
 
     /// [Self::new] keeping a resource longer than memory_max in a
     /// temporary file.
+    #[cfg(test)]
     pub(crate) fn with_memory_max(
         runtime: Handle,
         http: reqwest::Client,
@@ -478,7 +511,7 @@ impl HttpStream {
         on_complete: Option<CompleteFn>,
         memory_max: u64,
     ) -> Self {
-        Self::with_limits(runtime, http, resolve, on_complete, memory_max, None)
+        Self::with_limits(runtime, http, resolve, on_complete, memory_max, None, None)
     }
 
     fn with_limits(
@@ -488,6 +521,7 @@ impl HttpStream {
         on_complete: Option<CompleteFn>,
         memory_max: u64,
         max_bytes: Option<u64>,
+        temp_dir: Option<PathBuf>,
     ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -507,7 +541,7 @@ impl HttpStream {
             pos: 0,
             max_bytes,
             start: Mutex::new(Some(Box::new(move |shared: Arc<Shared>| {
-                runtime.spawn(download(shared, http, resolve, on_complete, memory_max, max_bytes));
+                runtime.spawn(download(shared, http, resolve, on_complete, memory_max, max_bytes, temp_dir));
             }))),
         }
     }
@@ -584,6 +618,11 @@ impl Read for HttpStream {
                 let n = st.store.read(self.pos, &mut buf[..n])?;
                 self.pos += n as u64;
                 st.want = self.pos;
+                let wake = end < len && end.saturating_sub(self.pos) < REFILL_AT;
+                drop(st);
+                if wake {
+                    self.shared.moved.notify_one();
+                }
                 return Ok(n);
             }
             if let Some(e) = &st.error {
@@ -607,7 +646,14 @@ impl Seek for HttpStream {
             let mut st = self.shared.lock();
             if st.want != target {
                 st.want = target;
-                st.have.run_end(target).is_none()
+                let limit = st
+                    .resolved
+                    .as_ref()
+                    .map(|r| self.effective_len(r.len))
+                    .unwrap_or(u64::MAX);
+                st.have
+                    .run_end(target)
+                    .is_none_or(|end| end < limit && end.saturating_sub(target) < REFILL_AT)
             } else {
                 false
             }
@@ -739,6 +785,7 @@ async fn download(
     mut on_complete: Option<CompleteFn>,
     memory_max: u64,
     max_bytes: Option<u64>,
+    temp_dir: Option<PathBuf>,
 ) {
     let started = std::time::Instant::now();
     let mut resolved = match until_stop(&shared, resolve(None), closed_only).await {
@@ -760,7 +807,7 @@ async fn download(
         );
     }
     let limit = max_bytes.map_or(resolved.len, |cap| resolved.len.min(cap));
-    let store = match Store::new(limit, memory_max) {
+    let store = match Store::new(limit, memory_max, temp_dir.as_deref()) {
         Ok(s) => s,
         Err(e) => {
             return fail(
@@ -784,18 +831,30 @@ async fn download(
     loop {
         // Arm the notification before looking, so a move in between is seen.
         let moved = shared.moved.notified();
-        let next = {
+        let (next, all_done) = {
             let st = shared.lock();
             if st.closed {
                 return;
             }
-            st.have
-                .gap_from(st.want.min(limit), limit)
-                .or_else(|| st.have.gap_from(0, limit))
+            let want = st.want.min(limit);
+            let window_end = want.saturating_add(READ_AHEAD).min(limit);
+            // Avoid tiny trailing Range micro-requests (e.g. 4–16 KiB right
+            // after a full 1 MiB refill) once the cushion is above `REFILL_AT`,
+            // while still fetching the final tail up to `limit`.
+            let gap = st.have.gap_from(want, window_end).filter(|g| {
+                g.start < want.saturating_add(REFILL_AT)
+                    || g.end >= limit
+                    || g.end.saturating_sub(g.start) >= MAX_REQUEST / 2
+            });
+            let complete = gap.is_none() && st.have.gap_from(0, limit).is_none();
+            (gap, complete)
         };
         let Some(gap) = next else {
-            // Everything up to `limit` is here: cache only full streams, then wait for drop.
-            if limit == resolved.len
+            // The active read-ahead window is full: cache only once the whole
+            // stream `0..limit` has been downloaded, then wait for the reader
+            // to advance, seek, or drop.
+            if all_done
+                && limit == resolved.len
                 && let Some(done) = on_complete.take()
             {
                 log::debug!(
@@ -826,7 +885,7 @@ async fn download(
         let range = gap.start..gap.end.min(gap.start + size);
         drop(moved);
         let before = progress(&shared);
-        match fetch(&shared, &http, &resolved.url, range, limit).await {
+        match fetch(&shared, &http, &resolved.url, range, limit, resolved.len).await {
             Ok(Stop::Closed) => return,
             Ok(Stop::Moved | Stop::Done) => {
                 if stage == 0 {
@@ -926,6 +985,103 @@ fn fail(shared: &Shared, what: &str, e: StreamError) {
     shared.arrived.notify_all();
 }
 
+/// Parsed HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentRange {
+    start: u64,
+    /// Inclusive end byte.
+    end: u64,
+    /// Complete resource length, or `None` for `/*`.
+    total: Option<u64>,
+}
+
+fn parse_content_range(raw: &str) -> Result<ContentRange, String> {
+    let trimmed = raw.trim();
+    let (unit, spec) = trimmed
+        .split_once(|c: char| c.is_ascii_whitespace())
+        .ok_or_else(|| format!("malformed Content-Range: {raw:?}"))?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(format!("unsupported Content-Range unit: {unit:?}"));
+    }
+    let spec = spec.trim();
+    let (span, total_str) = spec
+        .split_once('/')
+        .ok_or_else(|| format!("malformed Content-Range: {raw:?}"))?;
+    let (start_str, end_str) = span
+        .split_once('-')
+        .ok_or_else(|| format!("unsatisfied or malformed Content-Range: {raw:?}"))?;
+    let start: u64 = start_str
+        .parse()
+        .map_err(|_| format!("invalid Content-Range start: {raw:?}"))?;
+    let end: u64 = end_str
+        .parse()
+        .map_err(|_| format!("invalid Content-Range end: {raw:?}"))?;
+    if start > end {
+        return Err(format!("inverted Content-Range {start}-{end}"));
+    }
+    let total = if total_str == "*" {
+        None
+    } else {
+        let t: u64 = total_str
+            .parse()
+            .map_err(|_| format!("invalid Content-Range total: {raw:?}"))?;
+        if end >= t {
+            return Err(format!("Content-Range end {end} >= total {t}"));
+        }
+        Some(t)
+    };
+    Ok(ContentRange { start, end, total })
+}
+
+/// Validates a `206 Partial Content` `Content-Range` header against the
+/// requested byte `range` and expected complete stream length `total_len`.
+/// Returns the exclusive end byte covered by this response (within
+/// `range.start..=range.end`).
+fn validate_206_range(
+    raw: &str,
+    range: &Range<u64>,
+    total_len: u64,
+    content_length: Option<u64>,
+) -> Result<u64, String> {
+    let cr = parse_content_range(raw)?;
+    if let Some(total) = cr.total
+        && total != total_len
+    {
+        return Err(format!(
+            "Content-Range total {total} does not match expected stream length {total_len}"
+        ));
+    }
+    if cr.start != range.start {
+        return Err(format!(
+            "Content-Range start {} does not match requested {}",
+            cr.start, range.start
+        ));
+    }
+    if cr.end >= total_len {
+        return Err(format!(
+            "Content-Range end {} exceeds stream length {total_len}",
+            cr.end
+        ));
+    }
+    let advertised_len = cr
+        .end
+        .checked_sub(cr.start)
+        .and_then(|d| d.checked_add(1))
+        .ok_or_else(|| "Content-Range length overflow".to_owned())?;
+    if let Some(cl) = content_length
+        && cl != advertised_len
+    {
+        return Err(format!(
+            "Content-Length {cl} disagrees with Content-Range length {advertised_len}"
+        ));
+    }
+    let end_excl = cr
+        .end
+        .checked_add(1)
+        .ok_or_else(|| "Content-Range end overflow".to_owned())?;
+    Ok(end_excl.min(range.end))
+}
+
 /// One ranged request; its bytes go into the buffer as they arrive.
 async fn fetch(
     shared: &Shared,
@@ -933,6 +1089,7 @@ async fn fetch(
     url: &str,
     range: Range<u64>,
     limit: u64,
+    total_len: u64,
 ) -> Result<Stop, Fail> {
     let send = http
         .get(url)
@@ -947,10 +1104,39 @@ async fn fetch(
         Err(stop) => return Ok(stop),
     };
     let status = resp.status().as_u16();
-    // A 200 is the whole resource: skip to the range.
-    let mut skip = match status {
-        206 => 0,
-        200 => range.start,
+    // A 200 is the whole resource: skip to the range. A 206 must carry a
+    // valid `Content-Range` matching `range.start` and `total_len` before any
+    // bytes are written or marked present.
+    let (mut skip, fetch_end) = match status {
+        206 => {
+            let mut headers = resp.headers().get_all(reqwest::header::CONTENT_RANGE).iter();
+            let Some(first) = headers.next() else {
+                return Err(Fail::Fatal(StreamError::Parse(
+                    "HTTP 206 missing Content-Range header".into(),
+                )));
+            };
+            if headers.next().is_some() {
+                return Err(Fail::Fatal(StreamError::Parse(
+                    "HTTP 206 contained multiple Content-Range headers".into(),
+                )));
+            }
+            let raw = first
+                .to_str()
+                .map_err(|_| Fail::Fatal(StreamError::Parse("non-UTF8 Content-Range header".into())))?;
+            let end = validate_206_range(raw, &range, total_len, resp.content_length())
+                .map_err(|e| Fail::Fatal(StreamError::Parse(e)))?;
+            (0, end)
+        }
+        200 => {
+            if let Some(cl) = resp.content_length()
+                && cl != total_len
+            {
+                return Err(Fail::Fatal(StreamError::Parse(format!(
+                    "HTTP 200 Content-Length {cl} does not match expected stream length {total_len}"
+                ))));
+            }
+            (range.start, range.end)
+        }
         403 | 410 => return Err(Fail::Expired),
         408 | 429 | 500..=599 => return Err(Fail::Transient(format!("HTTP {status}"))),
         _ => return Err(Fail::Fatal(StreamError::Http { status })),
@@ -960,7 +1146,7 @@ async fn fetch(
     // A long stream's file is written without holding the lock (the reader
     // only reads what is already marked downloaded).
     let file = shared.lock().store.file();
-    while at < range.end {
+    while at < fetch_end {
         let chunk = match until_stop(shared, resp.chunk(), |st| stop_for(st, at, limit)).await {
             Ok(Ok(Some(c))) => c,
             Ok(Ok(None)) => return Err(Fail::Transient("response ended early".into())),
@@ -973,7 +1159,7 @@ async fn fetch(
             skip -= n;
             bytes = &bytes[n as usize..];
         }
-        let n = bytes.len().min((range.end - at) as usize);
+        let n = bytes.len().min((fetch_end - at) as usize);
         if n == 0 {
             continue;
         }
@@ -1019,6 +1205,14 @@ mod tests {
         /// 403 whatever the URL.
         Refuse,
         NotFound,
+        /// 206 without a `Content-Range` header.
+        MissingContentRange,
+        /// 206 whose `Content-Range` starts at byte 0 regardless of request offset.
+        ShiftedContentRange,
+        /// 206 whose `Content-Range` reports a mismatched total stream length.
+        WrongTotalContentRange,
+        /// 206 serving a valid shorter sub-range (at most 64 KiB per response).
+        ShortSubRange,
     }
 
     /// `(path, start, end inclusive)` of every request.
@@ -1092,13 +1286,47 @@ mod tests {
             );
             return;
         }
+        let end = if answer == Answer::ShortSubRange {
+            end.min(start.saturating_add(64 * 1024 - 1))
+        } else {
+            end
+        };
         let body = &data[start as usize..=end as usize];
-        let _ = write!(
-            conn,
-            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
-             Content-Range: bytes {start}-{end}/{len}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
+        match answer {
+            Answer::MissingContentRange => {
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+            }
+            Answer::ShiftedContentRange => {
+                let shifted_end = (body.len() as u64).saturating_sub(1);
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                     Content-Range: bytes 0-{shifted_end}/{len}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+            }
+            Answer::WrongTotalContentRange => {
+                let wrong_len = len + 4096;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                     Content-Range: bytes {start}-{end}/{wrong_len}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+            }
+            _ => {
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                     Content-Range: bytes {start}-{end}/{len}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+            }
+        }
         let body = if answer == Answer::Truncate {
             &body[..body.len() / 2]
         } else {
@@ -1303,7 +1531,7 @@ mod tests {
     #[test]
     fn memory_follows_downloaded_bytes_not_the_claimed_length() {
         // A resolve claiming 60 MB allocates nothing until bytes arrive.
-        let mut s = Store::new(60 << 20, MEMORY_MAX).unwrap();
+        let mut s = Store::new(60 << 20, MEMORY_MAX, None).unwrap();
         assert_eq!(s.memory(), 0);
         s.write(BLOCK - 2, &[1, 2, 3, 4]);
         assert_eq!(s.memory(), 2 * BLOCK, "only the two blocks written");
@@ -1313,11 +1541,11 @@ mod tests {
         assert_eq!(s.read(BLOCK, &mut buf).unwrap(), 8);
         assert_eq!(&buf[..2], &[3, 4]);
         // The last block is only as long as the resource.
-        let mut s = Store::new(BLOCK + 10, MEMORY_MAX).unwrap();
+        let mut s = Store::new(BLOCK + 10, MEMORY_MAX, None).unwrap();
         s.write(BLOCK, &[9; 20]);
         assert_eq!(s.memory(), 10);
         // Longer than the memory limit: a file, nothing in memory.
-        let s = Store::new(MEMORY_MAX + 1, MEMORY_MAX).unwrap();
+        let s = Store::new(MEMORY_MAX + 1, MEMORY_MAX, None).unwrap();
         let path = s.file().unwrap().path.clone();
         // Nameless from the start on Unix; named until closed on Windows.
         assert_eq!(path.exists(), cfg!(windows));
@@ -1327,14 +1555,27 @@ mod tests {
         // Another running instance's file is never touched.
         let other = std::env::temp_dir().join(format!("{TEMP_PREFIX}{}-0.part", std::process::id() + 1));
         std::fs::write(&other, b"live").unwrap();
-        drop(Store::new(MEMORY_MAX + 1, MEMORY_MAX).unwrap());
+        drop(Store::new(MEMORY_MAX + 1, MEMORY_MAX, None).unwrap());
         assert!(other.exists());
         let _ = std::fs::remove_file(&other);
     }
 
     #[test]
+    fn spill_file_uses_explicit_temp_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("tmp");
+        let s = Store::new(MEMORY_MAX + 1, MEMORY_MAX, Some(&sub)).unwrap();
+        let file = s.file().expect("spilled to file");
+        assert_eq!(file.path.parent(), Some(sub.as_path()));
+        file.write_at(0, b"hello").unwrap();
+        let mut buf = [0u8; 5];
+        assert_eq!(file.read_at(0, &mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"hello");
+    }
+
+    #[test]
     fn complete_blocks_read_back_in_order() {
-        let mut s = Store::new(2 * BLOCK + 5, MEMORY_MAX).unwrap();
+        let mut s = Store::new(2 * BLOCK + 5, MEMORY_MAX, None).unwrap();
         let data = fixture((2 * BLOCK + 5) as usize);
         // Written out of order, as a seek makes the download do.
         s.write(BLOCK, &data[BLOCK as usize..]);
@@ -1576,5 +1817,232 @@ mod tests {
             started.elapsed()
         );
         stall_release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn content_range_parser_and_validator_reject_invalid_headers() {
+        assert_eq!(
+            parse_content_range("bytes 0-99/1000").unwrap(),
+            ContentRange { start: 0, end: 99, total: Some(1000) }
+        );
+        assert_eq!(
+            parse_content_range("BYTES 500-799/*").unwrap(),
+            ContentRange { start: 500, end: 799, total: None }
+        );
+        assert!(parse_content_range("items 0-99/1000").is_err());
+        assert!(parse_content_range("bytes */1000").is_err());
+        assert!(parse_content_range("bytes 800-500/1000").is_err());
+        assert!(parse_content_range("bytes 0-1000/1000").is_err());
+        assert!(parse_content_range("garbage").is_err());
+
+        // Exact match, valid shorter sub-range, and unknown total (`/*`).
+        assert_eq!(validate_206_range("bytes 0-99/1000", &(0..100), 1000, Some(100)).unwrap(), 100);
+        assert_eq!(validate_206_range("bytes 500-599/1000", &(500..800), 1000, Some(100)).unwrap(), 600);
+        assert_eq!(validate_206_range("bytes 500-799/*", &(500..800), 1000, Some(300)).unwrap(), 800);
+
+        // Reject shifted start, mismatched total length, and mismatched Content-Length.
+        assert!(validate_206_range("bytes 0-299/1000", &(500..800), 1000, Some(300)).is_err());
+        assert!(validate_206_range("bytes 500-799/2000", &(500..800), 1000, Some(300)).is_err());
+        assert!(validate_206_range("bytes 500-799/1000", &(500..800), 1000, Some(299)).is_err());
+    }
+
+    #[test]
+    fn http_206_invalid_content_range_fails_without_caching_and_shorter_subrange_completes() {
+        let rt = runtime();
+        let data = fixture(600_000);
+        let len = data.len() as u64;
+
+        // 1) Missing Content-Range header on 206 -> Parse error, never cached.
+        let cached = Arc::new(AtomicU32::new(0));
+        let c1 = Arc::clone(&cached);
+        let server = serve(Arc::clone(&data), |_| Answer::MissingContentRange);
+        let resolves = Arc::new(AtomicU32::new(0));
+        let mut s = open_with(
+            &rt,
+            server.port,
+            len,
+            &resolves,
+            Some(Box::new(move |_, _| {
+                c1.fetch_add(1, Ordering::SeqCst);
+            })),
+            MEMORY_MAX,
+        );
+        let err = s.read(&mut [0u8; 16]).unwrap_err();
+        assert!(matches!(stream_error(&err), StreamError::Parse(_)), "expected Parse error, got {err}");
+        assert_eq!(cached.load(Ordering::SeqCst), 0);
+
+        // 2) Shifted Content-Range on a ranged request -> Parse error, never cached.
+        let c2 = Arc::clone(&cached);
+        let server = serve(Arc::clone(&data), |n| {
+            if n == 0 { Answer::Ok } else { Answer::ShiftedContentRange }
+        });
+        let resolves = Arc::new(AtomicU32::new(0));
+        let mut s = open_with(
+            &rt,
+            server.port,
+            len,
+            &resolves,
+            Some(Box::new(move |_, _| {
+                c2.fetch_add(1, Ordering::SeqCst);
+            })),
+            MEMORY_MAX,
+        );
+        assert_eq!(read_at(&mut s, 0, 16), data[..16]);
+        s.seek(SeekFrom::Start(400_000)).unwrap();
+        let err = s.read(&mut [0u8; 16]).unwrap_err();
+        assert!(matches!(stream_error(&err), StreamError::Parse(_)), "expected Parse error, got {err}");
+        assert_eq!(cached.load(Ordering::SeqCst), 0);
+
+        // 3) Wrong total length in Content-Range -> Parse error, never cached.
+        let c3 = Arc::clone(&cached);
+        let server = serve(Arc::clone(&data), |_| Answer::WrongTotalContentRange);
+        let resolves = Arc::new(AtomicU32::new(0));
+        let mut s = open_with(
+            &rt,
+            server.port,
+            len,
+            &resolves,
+            Some(Box::new(move |_, _| {
+                c3.fetch_add(1, Ordering::SeqCst);
+            })),
+            MEMORY_MAX,
+        );
+        let err = s.read(&mut [0u8; 16]).unwrap_err();
+        assert!(matches!(stream_error(&err), StreamError::Parse(_)), "expected Parse error, got {err}");
+        assert_eq!(cached.load(Ordering::SeqCst), 0);
+
+        // 4) Valid shorter 206 sub-range completes cleanly and caches exact bytes.
+        let cached_bytes = Arc::new(Mutex::new(Vec::new()));
+        let cb = Arc::clone(&cached_bytes);
+        let server = serve(Arc::clone(&data), |_| Answer::ShortSubRange);
+        let resolves = Arc::new(AtomicU32::new(0));
+        let mut s = open_with(
+            &rt,
+            server.port,
+            len,
+            &resolves,
+            Some(Box::new(move |_, r| {
+                r.read_to_end(&mut cb.lock().unwrap()).unwrap();
+            })),
+            MEMORY_MAX,
+        );
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        assert_eq!(all, *data);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cached_bytes.lock().unwrap().len() != data.len() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for short subrange cache");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*cached_bytes.lock().unwrap(), *data);
+    }
+
+    #[test]
+    fn bounded_read_ahead_stops_fetching_when_reader_pauses() {
+        let data = fixture(6 * 1024 * 1024 + 321);
+        let len = data.len() as u64;
+        let server = serve(Arc::clone(&data), |_| Answer::Ok);
+        let rt = runtime();
+        let resolves = Arc::new(AtomicU32::new(0));
+        let cached = Arc::new(Mutex::new(Vec::new()));
+        let cached2 = Arc::clone(&cached);
+        let done: CompleteFn = Box::new(move |_r, bytes| {
+            bytes.read_to_end(&mut cached2.lock().unwrap()).unwrap();
+        });
+        let mut s = open_with(&rt, server.port, len, &resolves, Some(done), MEMORY_MAX);
+
+        // Read a small initial chunk (simulating playback start then pause).
+        assert_eq!(read_at(&mut s, 0, 16 * 1024), data[..16 * 1024]);
+        // Wait for at least the initial READ_AHEAD window to fill and settle.
+        // Note: if the download task already filled `0..READ_AHEAD` before the
+        // 16 KiB read completed, `READ_AHEAD - 16 KiB >= REFILL_AT` so `read`
+        // intentionally keeps the downloader parked at `READ_AHEAD`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while s.shared.lock().have.run_end(0).unwrap_or(0) < READ_AHEAD {
+            assert!(std::time::Instant::now() < deadline, "read-ahead window did not fill");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Give the download task extra idle time to prove it stays parked.
+        std::thread::sleep(Duration::from_millis(200));
+        let log_paused = server.log.lock().unwrap().clone();
+        let max_end_paused = log_paused.iter().map(|(_, _, end)| *end + 1).max().unwrap_or(0);
+        let max_allowed = 16 * 1024 + READ_AHEAD + MAX_REQUEST;
+        assert!(
+            max_end_paused <= max_allowed,
+            "downloader did not stop at bounded read-ahead: max_end={max_end_paused}, log={log_paused:?}"
+        );
+        assert!(
+            max_end_paused < len,
+            "paused stream must not download full {len}-byte file: {log_paused:?}"
+        );
+        assert!(
+            log_paused
+                .iter()
+                .skip(1)
+                .all(|(_, start, end)| end - start + 1 >= MAX_REQUEST / 2),
+            "paused stream must not emit tiny trailing micro-requests: {log_paused:?}"
+        );
+        assert!(cached.lock().unwrap().is_empty(), "incomplete stream must not fire on_complete");
+
+        // Resuming sequential reads streams the rest seamlessly and fires on_complete.
+        let mut rest = Vec::new();
+        s.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, data[16 * 1024..]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cached.lock().unwrap().len() != data.len() {
+            assert!(std::time::Instant::now() < deadline, "on_complete did not fire after full read");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*cached.lock().unwrap(), *data);
+    }
+
+    #[test]
+    fn forward_seek_does_not_backfill_skipped_middle_gap_until_revisited() {
+        let data = fixture(6 * 1024 * 1024);
+        let len = data.len() as u64;
+        let server = serve(Arc::clone(&data), |_| Answer::Ok);
+        let rt = runtime();
+        let resolves = Arc::new(AtomicU32::new(0));
+        let cached = Arc::new(Mutex::new(Vec::new()));
+        let cached2 = Arc::clone(&cached);
+        let done: CompleteFn = Box::new(move |_r, bytes| {
+            bytes.read_to_end(&mut cached2.lock().unwrap()).unwrap();
+        });
+        let mut s = open_with(&rt, server.port, len, &resolves, Some(done), MEMORY_MAX);
+
+        // Read the head, then seek far forward near the end and read to EOF.
+        assert_eq!(read_at(&mut s, 0, 4096), data[..4096]);
+        let tail_start = 5_500_000u64;
+        s.seek(SeekFrom::Start(tail_start)).unwrap();
+        let mut tail = Vec::new();
+        s.read_to_end(&mut tail).unwrap();
+        assert_eq!(tail, data[tail_start as usize..]);
+
+        // Wait briefly and verify the skipped middle (3.5 MiB..4.5 MiB) was never fetched.
+        std::thread::sleep(Duration::from_millis(200));
+        let log_skipped = server.log.lock().unwrap().clone();
+        let touched_middle = log_skipped
+            .iter()
+            .any(|(_, start, end)| *start < 4_500_000 && *end >= 3_500_000);
+        assert!(
+            !touched_middle,
+            "forward seek must not backfill skipped middle gap: {log_skipped:?}"
+        );
+        assert!(
+            cached.lock().unwrap().is_empty(),
+            "stream with skipped middle gap must not fire on_complete"
+        );
+
+        // Seeking back into the buffered prefix and reading to EOF fills the gap and caches cleanly.
+        s.seek(SeekFrom::Start(0)).unwrap();
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        assert_eq!(all, *data);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cached.lock().unwrap().len() != data.len() {
+            assert!(std::time::Instant::now() < deadline, "on_complete did not fire after revisiting gap");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*cached.lock().unwrap(), *data);
     }
 }

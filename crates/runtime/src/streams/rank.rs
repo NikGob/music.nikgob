@@ -2,8 +2,11 @@
 //! every source, so the merged «Всё» answer reads as one list instead of each service's own order.
 //!
 //! * Text is compared normalised: lower case, `ё` → `е`, no diacritics, no
-//!   punctuation, single spaces — without transliteration, so the script of
-//!   a hit can be told apart.
+//!   punctuation, single spaces. Same-script hits always win ties; for
+//!   queries of at least four characters, cross-script phonetic matching
+//!   (Cyrillic/kana ↔ Latin via [`nikgob_core::names::latin_key`]) also
+//!   matches transliterated artists and titles («моргенштерн» →
+//!   «MORGENSHTERN», «gruppa krovi» → «Группа крови»).
 //! * Signals, strongest first: the exact title (or name), the title starting
 //!   with the query, every query word in the title, the words split between
 //!   the artist and the title («morgenshtern aristocrat», «кино группа
@@ -14,15 +17,15 @@
 //!   remix goes below the original. A clip or upload whose channel is not
 //!   the song's artist («MORGENSHTERN ARISTOCRAT.» by «утка утиная 2») counts
 //!   less too.
-//! * A Cyrillic query that only meets a Latin hit (YouTube Music
+//! * Short Cyrillic queries that only meet a Latin hit (YouTube Music
 //!   transliterates «лед» and finds Led Zeppelin) and the reverse count for
 //!   much less; clips and uploads less than official songs.
 //! * Ties go by the source (library, Spotify, Deezer, YouTube), then the
 //!   source's own order (Deezer ranks by popularity, YouTube by its
 //!   relevance): see `Worker::rebuild_answer`.
-//! * The top result is an artist whose name is the query; else the best of
-//!   the best track and the best album (a track on a tie), if it matches at
-//!   all well.
+//! * The top result is an artist whose name is the query (exact or exact
+//!   transliteration); else the best of the best track and the best album
+//!   (a track on a tie), if it matches at all well.
 
 use nikgob_core::streaming::TrackKind;
 
@@ -33,10 +36,26 @@ pub(crate) struct Query {
     words: Vec<String>,
     cyrillic: bool,
     latin: bool,
+    kana: bool,
+    /// Phonetic Latin key of the query for cross-script matching.
+    phonetic: Option<String>,
+    phonetic_words: Vec<String>,
+    /// True when the query is long enough for cross-script transliteration
+    /// matching (4+ non-space chars, so short false friends like «лед» → «Led»
+    /// stay penalized).
+    allow_translit: bool,
 }
 
 /// Scores at or above this can be the top result.
 pub(crate) const TOP_MIN: f64 = 0.5;
+/// Cross-script transliteration multiplier: keeps same-script hits ahead on
+/// a tie while letting exact transliterated matches («моргенштерн» →
+/// «MORGENSHTERN») beat partial hits and qualify as the top artist.
+const TRANSLIT_FACTOR: f64 = 0.92;
+/// Exact artist score threshold for [`top`]: covers exact same-script (`1.0`)
+/// and exact transliterated (`0.92`) matches, staying above prefix (`0.82`)
+/// and typo (`0.78`) matches.
+pub(crate) const TOP_EXACT_ARTIST: f64 = 0.90;
 
 fn fold_char(c: char, out: &mut String) {
     let s = match c {
@@ -127,8 +146,70 @@ fn is_cyrillic(c: char) -> bool {
     ('\u{0400}'..='\u{04FF}').contains(&c)
 }
 
-fn scripts(s: &str) -> (bool, bool) {
-    (s.chars().any(is_cyrillic), s.chars().any(|c| c.is_ascii_alphabetic()))
+fn is_kana(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}' | '\u{FF65}'..='\u{FF9F}')
+}
+
+fn scripts(s: &str) -> (bool, bool, bool) {
+    (
+        s.chars().any(is_cyrillic),
+        s.chars().any(|c| c.is_ascii_alphabetic()),
+        s.chars().any(is_kana),
+    )
+}
+
+/// Standard Cyrillic → Latin transliteration for catalogue fallback queries
+/// (Deezer does not transliterate Cyrillic queries on its own). Returns `None`
+/// when there are fewer than 4 Cyrillic characters (so short words like «лед»
+/// or pure-Latin queries never trigger extra requests).
+pub(crate) fn cyrillic_to_latin(query: &str) -> Option<String> {
+    let q = query.trim();
+    let cyr_count = q.chars().filter(|&c| is_cyrillic(c)).count();
+    if cyr_count < 4 {
+        return None;
+    }
+    let mut out = String::with_capacity(q.len() * 2);
+    for ch in q.chars().flat_map(char::to_lowercase) {
+        let mapped = match ch {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' | 'ґ' => "g",
+            'д' => "d",
+            'е' | 'ё' | 'э' => "e",
+            'ж' => "zh",
+            'з' => "z",
+            'и' | 'і' => "i",
+            'й' => "y",
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ъ' | 'ь' => "",
+            'ы' => "y",
+            'ю' => "yu",
+            'я' => "ya",
+            other => {
+                out.push(other);
+                continue;
+            }
+        };
+        out.push_str(mapped);
+    }
+    let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!cleaned.is_empty() && cleaned != q.to_lowercase()).then_some(cleaned)
 }
 
 /// The title without what follows its first bracket or «feat.»:
@@ -246,146 +327,209 @@ fn word_typo_distance(q: &str, w: &str) -> Option<usize> {
     (d <= max_d).then_some(d)
 }
 
+/// How well one normalised text field matches a normalised query `(q_norm, q_words)`, 0..=1.
+fn field_raw(q_norm: &str, q_words: &[String], text: &str) -> f64 {
+    if text.is_empty() || q_words.is_empty() {
+        return 0.0;
+    }
+    if text == q_norm {
+        return 1.0;
+    }
+    if text.len() > q_norm.len() && text.starts_with(q_norm) && text[q_norm.len()..].starts_with(' ') {
+        return 0.82;
+    }
+    // Whole-string 1- or 2-edit typo (also catches missing/extra spaces).
+    let qc: Vec<char> = q_norm.chars().collect();
+    let tc: Vec<char> = text.chars().collect();
+    let ql = qc.len();
+    let whole_max = if ql >= 8 { 2 } else if ql >= 4 { 1 } else { 0 };
+    let mut whole_typo = 0.0_f64;
+    if whole_max > 0 && tc.len().abs_diff(ql) <= whole_max && (ql >= 5 || qc.first() == tc.first()) {
+        let d = damerau_levenshtein(&qc, &tc);
+        if d == 1 {
+            return 0.78;
+        }
+        if d == 2 && ql >= 8 {
+            whole_typo = 0.66;
+        }
+    }
+    let words: Vec<&str> = text.split(' ').collect();
+    let exact = q_words.iter().filter(|w| words.contains(&w.as_str())).count();
+    if exact == q_words.len() {
+        // Every word exact: the fewer extra words, the better.
+        return (0.60 + 0.15 * q_words.len() as f64 / words.len().max(1) as f64).max(whole_typo);
+    }
+    // All query words matched via exact, typo, or prefix.
+    let mut all_ok = true;
+    let mut used_typo = false;
+    let mut sum_q = 0.0_f64;
+    for qw in q_words {
+        if words.contains(&qw.as_str()) {
+            sum_q += 1.0;
+        } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(1)) {
+            used_typo = true;
+            sum_q += 0.78;
+        } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(2)) {
+            used_typo = true;
+            sum_q += 0.65;
+        } else if words.iter().any(|tw| tw.starts_with(qw.as_str())) {
+            sum_q += 0.50;
+        } else {
+            all_ok = false;
+            break;
+        }
+    }
+    if all_ok {
+        let score = if used_typo {
+            let avg = sum_q / q_words.len() as f64;
+            let density = q_words.len() as f64 / words.len().max(1) as f64;
+            (0.50 + 0.22 * avg * (0.5 + 0.5 * density)).min(0.74)
+        } else {
+            0.50 + 0.10 * (exact as f64 / q_words.len() as f64)
+        };
+        return score.max(whole_typo);
+    }
+    let partial: f64 = q_words
+        .iter()
+        .map(|qw| {
+            if words.contains(&qw.as_str()) {
+                1.0
+            } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(1)) {
+                0.7
+            } else {
+                0.0
+            }
+        })
+        .sum();
+    (0.3 * partial / q_words.len() as f64).max(whole_typo)
+}
+
+/// The query's words split between two fields (artist + title), each
+/// giving at least one: «кино группа крови» (also tolerates a single typo).
+fn split_raw(q_words: &[String], a: &str, b: &str) -> f64 {
+    if q_words.len() < 2 || a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let wa: Vec<&str> = a.split(' ').collect();
+    let wb: Vec<&str> = b.split(' ').collect();
+    let mut any_a = false;
+    let mut any_b = false;
+    let mut typos = 0usize;
+    for w in q_words {
+        let ea = wa.contains(&w.as_str());
+        let eb = wb.contains(&w.as_str());
+        if ea || eb {
+            any_a |= ea;
+            any_b |= eb;
+            continue;
+        }
+        let fa = wa.iter().any(|tw| word_typo_distance(w, tw) == Some(1));
+        let fb = wb.iter().any(|tw| word_typo_distance(w, tw) == Some(1));
+        if fa || fb {
+            typos += 1;
+            any_a |= fa;
+            any_b |= fb;
+            continue;
+        }
+        return 0.0;
+    }
+    if !any_a || !any_b || typos > 1 {
+        return 0.0;
+    }
+    // The fields hold nothing but the query: as good as exact.
+    let extra = (wa.len() + wb.len()).saturating_sub(q_words.len());
+    match (typos, extra) {
+        (0, 0) => 0.95,
+        (0, _) => 0.85,
+        (_, 0) => 0.82,
+        _ => 0.74,
+    }
+}
+
 impl Query {
     pub(crate) fn new(q: &str) -> Self {
         let norm = norm(q);
-        let (cyrillic, latin) = scripts(&norm);
+        let (cyrillic, latin, kana) = scripts(&norm);
+        let phonetic = nikgob_core::names::latin_key(&norm);
+        let phonetic_words: Vec<String> = phonetic
+            .as_deref()
+            .map(|p| p.split(' ').filter(|w| !w.is_empty()).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let norm_chars = norm.chars().filter(|c| !c.is_whitespace()).count();
+        let phonetic_chars = phonetic
+            .as_deref()
+            .map_or(0, |p| p.chars().filter(|c| !c.is_whitespace()).count());
+        let allow_translit = norm_chars >= 4 && phonetic_chars >= 4;
         Self {
             words: norm.split(' ').filter(|w| !w.is_empty()).map(str::to_owned).collect(),
             norm,
             cyrillic,
             latin,
+            kana,
+            phonetic,
+            phonetic_words,
+            allow_translit,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
 
-    /// How well one text field (already normalised) matches, 0..=1.
-    fn field(&self, text: &str) -> f64 {
-        if text.is_empty() || self.is_empty() {
-            return 0.0;
-        }
-        if text == self.norm {
-            return 1.0;
-        }
-        if text.len() > self.norm.len() && text.starts_with(&self.norm) && text[self.norm.len()..].starts_with(' ') {
-            return 0.82;
-        }
-        // Whole-string 1- or 2-edit typo (also catches missing/extra spaces).
-        let qc: Vec<char> = self.norm.chars().collect();
-        let tc: Vec<char> = text.chars().collect();
-        let ql = qc.len();
-        let whole_max = if ql >= 8 { 2 } else if ql >= 4 { 1 } else { 0 };
-        let mut whole_typo = 0.0_f64;
-        if whole_max > 0 && tc.len().abs_diff(ql) <= whole_max && (ql >= 5 || qc.first() == tc.first()) {
-            let d = damerau_levenshtein(&qc, &tc);
-            if d == 1 {
-                return 0.78;
-            }
-            if d == 2 && ql >= 8 {
-                whole_typo = 0.66;
-            }
-        }
-        let words: Vec<&str> = text.split(' ').collect();
-        let exact = self.words.iter().filter(|w| words.contains(&w.as_str())).count();
-        if exact == self.words.len() {
-            // Every word exact: the fewer extra words, the better.
-            return (0.60 + 0.15 * self.words.len() as f64 / words.len().max(1) as f64).max(whole_typo);
-        }
-        // All query words matched via exact, typo, or prefix.
-        let mut all_ok = true;
-        let mut used_typo = false;
-        let mut sum_q = 0.0_f64;
-        for qw in &self.words {
-            if words.contains(&qw.as_str()) {
-                sum_q += 1.0;
-            } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(1)) {
-                used_typo = true;
-                sum_q += 0.78;
-            } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(2)) {
-                used_typo = true;
-                sum_q += 0.65;
-            } else if words.iter().any(|tw| tw.starts_with(qw.as_str())) {
-                sum_q += 0.50;
-            } else {
-                all_ok = false;
-                break;
-            }
-        }
-        if all_ok {
-            let score = if used_typo {
-                let avg = sum_q / self.words.len() as f64;
-                let density = self.words.len() as f64 / words.len().max(1) as f64;
-                (0.50 + 0.22 * avg * (0.5 + 0.5 * density)).min(0.74)
-            } else {
-                0.50 + 0.10 * (exact as f64 / self.words.len() as f64)
-            };
-            return score.max(whole_typo);
-        }
-        let partial: f64 = self
-            .words
-            .iter()
-            .map(|qw| {
-                if words.contains(&qw.as_str()) {
-                    1.0
-                } else if words.iter().any(|tw| word_typo_distance(qw, tw) == Some(1)) {
-                    0.7
-                } else {
-                    0.0
-                }
-            })
-            .sum();
-        (0.3 * partial / self.words.len() as f64).max(whole_typo)
+    pub(crate) fn word_count(&self) -> usize {
+        self.words.len()
     }
 
-    /// The query's words split between two fields (artist + title), each
-    /// giving at least one: «кино группа крови» (also tolerates a single typo).
-    fn split(&self, a: &str, b: &str) -> f64 {
-        if self.words.len() < 2 || a.is_empty() || b.is_empty() {
+    /// True when `title` is an official song take (not a remix, cover,
+    /// slowed/8D/reaction, video or upload).
+    pub(crate) fn is_original_song(&self, title: &str, kind: TrackKind) -> bool {
+        if kind != TrackKind::Song {
+            return false;
+        }
+        let full = norm(title);
+        let words: Vec<&str> = full.split(' ').collect();
+        take_factor(self, &words) >= 0.999
+    }
+
+    /// True when comparing the query with `text` crosses Cyrillic/kana ↔ Latin.
+    fn scripts_differ(&self, text: &str) -> bool {
+        let (cyr, lat, kana) = scripts(text);
+        (self.cyrillic && lat) || (self.latin && cyr) || (self.kana && lat) || (self.latin && kana)
+    }
+
+    /// Cross-script phonetic field score, discounted by [`TRANSLIT_FACTOR`].
+    fn field_translit(&self, text: &str) -> f64 {
+        if !self.allow_translit || !self.scripts_differ(text) {
             return 0.0;
         }
-        let wa: Vec<&str> = a.split(' ').collect();
-        let wb: Vec<&str> = b.split(' ').collect();
-        let mut any_a = false;
-        let mut any_b = false;
-        let mut typos = 0usize;
-        for w in &self.words {
-            let ea = wa.contains(&w.as_str());
-            let eb = wb.contains(&w.as_str());
-            if ea || eb {
-                any_a |= ea;
-                any_b |= eb;
-                continue;
-            }
-            let fa = wa.iter().any(|tw| word_typo_distance(w, tw) == Some(1));
-            let fb = wb.iter().any(|tw| word_typo_distance(w, tw) == Some(1));
-            if fa || fb {
-                typos += 1;
-                any_a |= fa;
-                any_b |= fb;
-                continue;
-            }
+        let Some(q_lat) = self.phonetic.as_deref() else {
+            return 0.0;
+        };
+        let Some(t_lat) = nikgob_core::names::latin_key(text) else {
+            return 0.0;
+        };
+        TRANSLIT_FACTOR * field_raw(q_lat, &self.phonetic_words, &t_lat)
+    }
+
+    /// Cross-script phonetic artist+title split score, discounted by [`TRANSLIT_FACTOR`].
+    fn split_translit(&self, a: &str, b: &str) -> f64 {
+        if !self.allow_translit
+            || self.phonetic_words.len() < 2
+            || (!self.scripts_differ(a) && !self.scripts_differ(b))
+        {
             return 0.0;
         }
-        if !any_a || !any_b || typos > 1 {
+        let (Some(la), Some(lb)) = (nikgob_core::names::latin_key(a), nikgob_core::names::latin_key(b)) else {
             return 0.0;
-        }
-        // The fields hold nothing but the query: as good as exact.
-        let extra = (wa.len() + wb.len()).saturating_sub(self.words.len());
-        match (typos, extra) {
-            (0, 0) => 0.95,
-            (0, _) => 0.85,
-            (_, 0) => 0.82,
-            _ => 0.74,
-        }
+        };
+        TRANSLIT_FACTOR * split_raw(&self.phonetic_words, &la, &lb)
     }
 
     /// The hit is in the other script only (a transliteration's false
     /// friend): «лед» → «Led Zeppelin», «kino» → «Кино».
     fn script_penalty(&self, text: &str) -> f64 {
-        let (cyr, lat) = scripts(text);
+        let (cyr, lat, _) = scripts(text);
         let only_other = (self.cyrillic && !self.latin && !cyr && lat) || (self.latin && !self.cyrillic && cyr && !lat);
         if only_other {
             0.35
@@ -415,29 +559,69 @@ impl Query {
                     !a.is_empty()
                         && (a.contains(left.as_str())
                             || left.contains(a.as_str())
-                            || nikgob_core::translit::same_translit(a, &left))
+                            || nikgob_core::translit::same_translit(a, &left)
+                            || nikgob_core::names::same_name(a, &left))
                 }));
-        let mut title_s = self.field(&right).max(0.8 * self.field(&full));
+        let left_weight = if left_is_artist { 0.6 } else { 0.95 };
+
+        let mut title_d = field_raw(&self.norm, &self.words, &right)
+            .max(0.8 * field_raw(&self.norm, &self.words, &full));
+        let mut title_t = self.field_translit(&right).max(0.8 * self.field_translit(&full));
         if !left.is_empty() {
-            let left_weight = if left_is_artist { 0.6 } else { 0.95 };
-            title_s = title_s.max(left_weight * self.field(&left));
+            title_d = title_d.max(left_weight * field_raw(&self.norm, &self.words, &left));
+            title_t = title_t.max(left_weight * self.field_translit(&left));
         }
-        let artist_s = artist_norms.iter().map(|a| self.field(a)).fold(0.0, f64::max);
-        let split_s = artist_norms
+
+        let artist_d = artist_norms
+            .iter()
+            .map(|a| field_raw(&self.norm, &self.words, a))
+            .fold(0.0, f64::max);
+        let artist_t = artist_norms
+            .iter()
+            .map(|a| self.field_translit(a))
+            .fold(0.0, f64::max);
+
+        let split_d = artist_norms
             .iter()
             .map(|a| {
                 let who = if left.is_empty() { a.clone() } else { format!("{a} {left}") };
-                let base_split = self.split(&who, &right).max(0.9 * self.split(a, &full));
+                let base_split = split_raw(&self.words, &who, &right)
+                    .max(0.9 * split_raw(&self.words, a, &full));
                 if !left.is_empty() && !left_is_artist {
-                    base_split.max(0.95 * self.split(a, &left))
+                    base_split.max(0.95 * split_raw(&self.words, a, &left))
                 } else {
                     base_split
                 }
             })
             .fold(0.0, f64::max);
-        let album_s = album.map_or(0.0, |a| self.field(&norm(a)));
-        let mut s = title_s.max(split_s).max(0.85 * artist_s).max(0.45 * album_s);
-        s *= self.script_penalty(&format!("{full} {}", artist_norms.join(" ")));
+        let split_t = artist_norms
+            .iter()
+            .map(|a| {
+                let who = if left.is_empty() { a.clone() } else { format!("{a} {left}") };
+                let base_split = self
+                    .split_translit(&who, &right)
+                    .max(0.9 * self.split_translit(a, &full));
+                if !left.is_empty() && !left_is_artist {
+                    base_split.max(0.95 * self.split_translit(a, &left))
+                } else {
+                    base_split
+                }
+            })
+            .fold(0.0, f64::max);
+
+        let album_norm = album.map(norm);
+        let album_d = album_norm
+            .as_deref()
+            .map_or(0.0, |a| field_raw(&self.norm, &self.words, a));
+        let album_t = album_norm.as_deref().map_or(0.0, |a| self.field_translit(a));
+
+        let direct = title_d
+            .max(split_d)
+            .max(0.85 * artist_d)
+            .max(0.45 * album_d)
+            * self.script_penalty(&format!("{full} {}", artist_norms.join(" ")));
+        let trans = title_t.max(split_t).max(0.85 * artist_t).max(0.45 * album_t);
+        let mut s = direct.max(trans);
         let words: Vec<&str> = full.split(' ').collect();
         s *= take_factor(self, &words);
         // A clip or upload by someone else than the song's artist.
@@ -446,10 +630,18 @@ impl Query {
                 if left.is_empty() {
                     // No «Artist - Title»: the channel shares a word with
                     // the title or the query.
-                    a.split(' ').any(|w| words.contains(&w) || self.words.iter().any(|q| q == w))
+                    a.split(' ').any(|w| {
+                        words.contains(&w)
+                            || self.words.iter().any(|q| {
+                                q == w || (self.allow_translit && nikgob_core::names::same_name(q, w))
+                            })
+                    })
                 } else {
                     // In either script: «Borislav Slavov - …» by «Борислав Славов».
-                    a.contains(left.as_str()) || left.contains(a.as_str()) || nikgob_core::translit::same_translit(a, &left)
+                    a.contains(left.as_str())
+                        || left.contains(a.as_str())
+                        || nikgob_core::translit::same_translit(a, &left)
+                        || nikgob_core::names::same_name(a, &left)
                 }
             };
             if !artist_norms.iter().any(theirs) {
@@ -469,24 +661,31 @@ impl Query {
         let t = norm(title);
         let base = norm(base_title(title));
         let a = norm(artist);
-        let s = self
-            .field(&t)
-            .max(self.field(&base))
-            .max(self.split(&a, &base))
-            .max(0.5 * self.field(&a));
-        s * self.script_penalty(&format!("{t} {a}"))
+        let direct = field_raw(&self.norm, &self.words, &t)
+            .max(field_raw(&self.norm, &self.words, &base))
+            .max(split_raw(&self.words, &a, &base))
+            .max(0.5 * field_raw(&self.norm, &self.words, &a))
+            * self.script_penalty(&format!("{t} {a}"));
+        let trans = self
+            .field_translit(&t)
+            .max(self.field_translit(&base))
+            .max(self.split_translit(&a, &base))
+            .max(0.5 * self.field_translit(&a));
+        direct.max(trans)
     }
 
     /// An artist: its name.
     pub(crate) fn artist(&self, name: &str) -> f64 {
         let n = norm(name);
-        self.field(&n) * self.script_penalty(&n)
+        let direct = field_raw(&self.norm, &self.words, &n) * self.script_penalty(&n);
+        direct.max(self.field_translit(&n))
     }
 
     /// A playlist: its name.
     pub(crate) fn playlist(&self, name: &str) -> f64 {
         let n = norm(name);
-        self.field(&n) * self.script_penalty(&n)
+        let direct = field_raw(&self.norm, &self.words, &n) * self.script_penalty(&n);
+        direct.max(self.field_translit(&n))
     }
 }
 
@@ -499,9 +698,9 @@ pub(crate) enum Top {
 }
 
 /// The top result from the scores of each list (in the lists' order): an
-/// artist whose name is the query, else the best track or album (a track on
-/// a tie) when it matches well enough, else an artist that matches better
-/// than both.
+/// artist whose name is the query (exact or exact transliteration), else the
+/// best track or album (a track on a tie) when it matches well enough, else
+/// an artist that matches better than both.
 pub(crate) fn top(artists: &[f64], tracks: &[f64], albums: &[f64]) -> Option<Top> {
     let best = |v: &[f64]| {
         v.iter()
@@ -514,14 +713,14 @@ pub(crate) fn top(artists: &[f64], tracks: &[f64], albums: &[f64]) -> Option<Top
     };
     let (a, t, al) = (best(artists), best(tracks), best(albums));
     if let Some((i, s)) = a
-        && s >= 0.999
+        && s >= TOP_EXACT_ARTIST
     {
         return Some(Top::Artist(i));
     }
     let ts = t.map_or(0.0, |(_, s)| s);
     let als = al.map_or(0.0, |(_, s)| s);
     let as_ = a.map_or(0.0, |(_, s)| s);
-    if as_ > ts && as_ > als && as_ >= 0.75 {
+    if as_ > ts && as_ > als && as_ >= 0.70 {
         return a.map(|(i, _)| Top::Artist(i));
     }
     if ts >= als && ts >= TOP_MIN {
@@ -766,5 +965,60 @@ mod tests {
         let ta = [qa.track("Creep", &["Radiohead"], None, TrackKind::Song)];
         let aa = [qa.artist("Radiohead")];
         assert_eq!(top(&aa, &ta, &[]), Some(Top::Artist(0)), "{aa:?} {ta:?}");
+    }
+
+    #[test]
+    fn cyrillic_query_finds_latin_artist_and_tracks_via_transliteration() {
+        let q = Query::new("моргенштерн");
+        let artists = [
+            q.artist("Никита Моргенштерн"),
+            q.artist("Morgenstern"),
+            q.artist("MORGENSHTERN"),
+        ];
+        let tracks = [
+            q.track("Моргенштерн", &["ERM"], None, TrackKind::Song),
+            q.track("Я КОГДА-НИБУДЬ УЙДУ", &["MORGENSHTERN"], None, TrackKind::Song),
+            q.track("DINERO", &["MORGENSHTERN"], None, TrackKind::Song),
+            q.track("Morgenshtern-RATATATATA", &["Алексей Цубко епт"], None, TrackKind::Video),
+        ];
+        assert!(artists[2] >= TOP_EXACT_ARTIST, "{artists:?}");
+        assert!(artists[2] > artists[0] && artists[2] > artists[1], "{artists:?}");
+        assert!(tracks[1] >= 0.75 && tracks[2] >= 0.75, "songs by MORGENSHTERN match strongly: {tracks:?}");
+        assert!(tracks[1] > tracks[3], "official song beats stranger video: {tracks:?}");
+        assert_eq!(top(&artists, &tracks, &[]), Some(Top::Artist(2)), "{artists:?} {tracks:?}");
+
+        // Transliterated multi-word artist + title.
+        let q2 = Query::new("моргенштерн аристократ");
+        let t2 = [
+            q2.track("Cadillac", &["MORGENSHTERN"], None, TrackKind::Song),
+            q2.track("ARISTOCRAT", &["MORGENSHTERN"], None, TrackKind::Song),
+        ];
+        assert_eq!(top(&[], &t2, &[]), Some(Top::Track(1)), "{t2:?}");
+        assert!(t2[1] > t2[0] && t2[1] >= 0.7, "{t2:?}");
+
+        // Latin query finding Cyrillic artist & title.
+        let q3 = Query::new("morgenshtern pochemu");
+        let s3 = q3.track("ПОЧЕМУ?", &["MORGENSHTERN"], None, TrackKind::Song);
+        assert!(s3 >= 0.8, "{s3}");
+
+        let q4 = Query::new("kino");
+        assert!(q4.artist("Кино") >= TOP_EXACT_ARTIST);
+        assert_eq!(top(&[q4.artist("Кино")], &[q4.track("Группа крови", &["Кино"], None, TrackKind::Song)], &[]), Some(Top::Artist(0)));
+
+        // Multi-word «лед зеппелин» matches Led Zeppelin while 3-char «лед» stays penalized.
+        let q5 = Query::new("лед зеппелин");
+        assert!(q5.artist("Led Zeppelin") >= TOP_EXACT_ARTIST);
+    }
+
+    #[test]
+    fn cyrillic_to_latin_transliterates_queries_of_four_or_more_cyrillic_chars() {
+        assert_eq!(cyrillic_to_latin("моргенштерн").as_deref(), Some("morgenshtern"));
+        assert_eq!(cyrillic_to_latin("кизару").as_deref(), Some("kizaru"));
+        assert_eq!(cyrillic_to_latin("майот").as_deref(), Some("mayot"));
+        assert_eq!(cyrillic_to_latin("слава марлоу").as_deref(), Some("slava marlou"));
+        assert_eq!(cyrillic_to_latin("моргенштерн аристократ").as_deref(), Some("morgenshtern aristokrat"));
+        assert_eq!(cyrillic_to_latin("лед"), None);
+        assert_eq!(cyrillic_to_latin("лёд"), None);
+        assert_eq!(cyrillic_to_latin("daft punk"), None);
     }
 }

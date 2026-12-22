@@ -43,6 +43,9 @@ enum Slot {
     Queued { seen: Instant },
     Fetching,
     Ready { bytes: Arc<[u8]> },
+    /// Uncached while offline: returns an error without scheduling HTTP fetches
+    /// or 60-second retry repaints until connectivity returns.
+    Offline,
     Failed { error: String, at: Instant, gone: bool },
 }
 
@@ -75,6 +78,8 @@ struct Inner {
     /// so every window made again from the tray left the old one alive
     /// (fonts, caches, loaders) with this loader's threads.
     wake: fastframe_shell::Waker,
+    /// Shared offline flag updated by the window loop (`offline_mode || network_offline`).
+    offline: Arc<AtomicBool>,
     /// A repaint is already asked for the covers that finished.
     repaint_asked: AtomicBool,
 }
@@ -138,13 +143,16 @@ impl WebImages {
                 None
             }
         };
+        let offline = Arc::new(AtomicBool::new(false));
         let inner = Arc::new(Inner {
             state: Mutex::default(),
             http,
             disk,
             wake,
+            offline: Arc::clone(&offline),
             repaint_asked: AtomicBool::new(false),
         });
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(Self::ID), offline));
         // The folder is counted (and cleaned up) off the UI thread.
         let me = Arc::clone(&inner);
         rt.spawn_blocking(move || {
@@ -158,9 +166,25 @@ impl WebImages {
         nikgob_md3e::covers::set_web_sizer(ctx, sized_url);
         ctx.add_bytes_loader(Arc::new(Self { inner, rt: rt.handle().clone() }));
     }
+
+    /// Updates the desktop offline gate (`offline_mode || network_offline`).
+    /// Returning online wakes a repaint so visible placeholders start loading.
+    pub fn set_offline(ctx: &egui::Context, offline: bool) {
+        let flag = ctx.data(|d| d.get_temp::<Arc<AtomicBool>>(egui::Id::new(Self::ID)));
+        if let Some(flag) = flag {
+            let was_offline = flag.swap(offline, Ordering::AcqRel);
+            if was_offline && !offline {
+                ctx.request_repaint();
+            }
+        }
+    }
 }
 
 impl Inner {
+    fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::Acquire)
+    }
+
     /// One repaint for every cover that finishes before the next pass.
     fn repaint(&self) {
         if !self.repaint_asked.swap(true, Ordering::Relaxed) {
@@ -183,6 +207,9 @@ impl Inner {
     /// Starts downloads while there are free slots, the most recently drawn
     /// cover first.
     fn pump(self: &Arc<Self>, rt: &tokio::runtime::Handle) {
+        if self.is_offline() {
+            return;
+        }
         let mut s = lock(&self.state);
         while s.running < PARALLEL && !s.queue.is_empty() {
             let seen = |s: &State, u: &str| match s.slots.get(u) {
@@ -305,21 +332,34 @@ impl BytesLoader for WebImages {
             return Err(LoadError::NotSupported);
         }
         let inner = &self.inner;
+        let offline = inner.is_offline();
         let mut s = lock(&inner.state);
         match s.slots.get_mut(uri) {
             Some(Slot::Ready { bytes }) => {
                 return Ok(BytesPoll::Ready { size: None, bytes: Bytes::Shared(Arc::clone(bytes)), mime: None });
             }
-            Some(Slot::Failed { error, at, gone }) if *gone || at.elapsed() < RETRY => {
+            Some(Slot::Offline) => {
+                if offline {
+                    return Err(LoadError::Loading("offline".to_owned()));
+                }
+            }
+            Some(Slot::Failed { error, at, gone }) if *gone || offline || at.elapsed() < RETRY => {
                 // Drawn now (only a drawn cover is loaded): a frame when it
                 // may be asked again, so an idle window does not keep the
-                // placeholder after the network is back.
-                if let Some(wait) = retry_in(*at, *gone) {
+                // placeholder after the network is back (skipped while offline).
+                if !offline
+                    && let Some(wait) = retry_in(*at, *gone)
+                {
                     ctx.request_repaint_after(wait);
                 }
                 return Err(LoadError::Loading(error.clone()));
             }
             Some(Slot::Queued { seen }) => {
+                if offline {
+                    s.slots.insert(uri.to_owned(), Slot::Offline);
+                    s.queue.retain(|u| u != uri);
+                    return Err(LoadError::Loading("offline".to_owned()));
+                }
                 *seen = Instant::now();
                 return Ok(BytesPoll::Pending { size: None });
             }
@@ -353,6 +393,11 @@ impl BytesLoader for WebImages {
                         drop(s);
                         me.repaint();
                     }
+                    None if me.is_offline() => {
+                        s.slots.insert(uri, Slot::Offline);
+                        drop(s);
+                        me.repaint();
+                    }
                     None => {
                         s.slots.insert(uri.clone(), Slot::Queued { seen: Instant::now() });
                         s.queue.push(uri);
@@ -361,6 +406,9 @@ impl BytesLoader for WebImages {
                     }
                 }
             });
+        } else if offline {
+            s.slots.insert(uri, Slot::Offline);
+            return Err(LoadError::Loading("offline".to_owned()));
         } else {
             s.slots.insert(uri.clone(), Slot::Queued { seen: Instant::now() });
             s.queue.push(uri);
@@ -401,7 +449,7 @@ impl BytesLoader for WebImages {
                     s.order.retain(|u| u != uri);
                 }
             }
-            Some(Slot::Queued { .. } | Slot::Reading) => {
+            Some(Slot::Queued { .. } | Slot::Reading | Slot::Offline) => {
                 s.slots.remove(uri);
                 s.queue.retain(|u| u != uri);
             }
@@ -616,5 +664,35 @@ mod tests {
         ] {
             assert_eq!(sized_url(u, Some(256)), None, "{u}");
         }
+    }
+
+    #[test]
+    fn offline_gate_skips_http_queue_and_resumes_online() {
+        let rt = runtime().expect("runtime").handle().clone();
+        let offline = Arc::new(AtomicBool::new(true));
+        let inner = Arc::new(Inner {
+            state: Mutex::default(),
+            http: reqwest::Client::new(),
+            disk: None,
+            wake: fastframe_shell::Waker::default(),
+            offline: Arc::clone(&offline),
+            repaint_asked: AtomicBool::new(false),
+        });
+        let loader = WebImages { inner: Arc::clone(&inner), rt };
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(WebImages::ID), Arc::clone(&offline)));
+
+        let url = "https://example.invalid/offline-cover.jpg";
+        assert!(loader.load(&ctx, url).is_err());
+        {
+            let s = lock(&inner.state);
+            assert!(s.queue.is_empty(), "offline load must not enqueue HTTP downloads");
+            assert!(matches!(s.slots.get(url), Some(Slot::Offline)));
+        }
+
+        // Going back online clears the offline gate and queues the cover on next load.
+        WebImages::set_offline(&ctx, false);
+        assert!(!offline.load(Ordering::Acquire));
+        assert!(matches!(loader.load(&ctx, url), Ok(BytesPoll::Pending { .. })));
     }
 }

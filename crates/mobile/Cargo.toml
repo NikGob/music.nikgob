@@ -59,6 +59,7 @@ nikgob-md3e.workspace = true
 nikgob-motion.workspace = true
 nikgob-shapes.workspace = true
 egui.workspace = true
+jiff = "0.2"
 log.workspace = true
 serde = { version = "1", features = ["derive"] }
 

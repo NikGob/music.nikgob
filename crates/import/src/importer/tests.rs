@@ -53,6 +53,7 @@ mod roll_back_tests {
             sidecar_written: None,
             replaced: Replaced::default(),
             superseded_master_files: Vec::new(),
+            deferred_inbox_remove: None,
         }
     }
 
@@ -175,5 +176,123 @@ mod roll_back_tests {
         assert!(!file.exists(), "no row keeps it: to the Trash");
         assert!(std::fs::read_dir(&importer.inner.cfg.trash_dir).unwrap().count() >= 1);
         assert!(!file.parent().unwrap().exists(), "its empty album folder goes");
+    }
+
+    fn write_test_wav(path: &Path, freq_hz: f32) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..(44_100 / 2) {
+            let t = i as f32 / 44_100.0;
+            let s = ((2.0 * std::f32::consts::PI * freq_hz * t).sin() * 12_000.0) as i16;
+            w.write_sample(s).unwrap();
+            w.write_sample(s).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    /// A failure in `add_source` must roll back `ensure_release` and `upsert_track`
+    /// cleanly for both brand-new imports and upgrades, leaving no orphaned or
+    /// mutated track rows behind in SQLite when `dest` is deleted.
+    #[test]
+    fn add_source_failure_rolls_back_new_and_upgraded_track_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = ImportConfig::with_root(dir.path());
+        cfg.check_fake_lossless = false;
+        cfg.skip_masters = true;
+        for d in [&cfg.library_dir, &cfg.inbox_dir, &cfg.downloads_dir, &cfg.trash_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let lib = Library::open_in_memory().unwrap();
+        let importer = Importer::new(cfg.clone(), lib.clone(), None);
+
+        // 1. Brand-new track: `add_source` fails -> track, release, artist, and dest file all roll back.
+        let wav = cfg.inbox_dir.join("new.wav");
+        write_test_wav(&wav, 440.0);
+        let new_tags = TagSet {
+            title: Some("Orphan Song".into()),
+            artists: vec!["New Artist".into()],
+            artist: Some("New Artist".into()),
+            album: Some("New Album".into()),
+            album_artist: Some("New Artist".into()),
+            track_no: Some(1),
+            year: Some(2024),
+            ..TagSet::default()
+        };
+        tags::write_tags(&wav, &new_tags).unwrap();
+        let analyzed = analyze(&cfg, &wav, SourceOrigin::Inbox).unwrap();
+        let id = identity_from_tags(&analyzed.tags, &wav);
+        let album_dir = layout_input(&id).album_dir(&cfg.library_dir);
+        let prep = convert(&importer.inner, &analyzed, &album_dir).unwrap();
+
+        let err = commit_locked_with(&importer.inner, &analyzed, &id, &prep, None, |_lib, _src| {
+            Err(nikgob_library::LibraryError::Invalid("injected add_source error".into()))
+        });
+        assert!(err.is_err());
+        assert_eq!(lib.count_tracks(nikgob_library::TrackFilter::All).unwrap(), 0, "no orphaned track row");
+        assert_eq!(lib.count_releases().unwrap(), 0, "no orphaned release row");
+        assert_eq!(lib.count_artists().unwrap(), 0, "no orphaned artist row");
+        assert!(!album_dir.exists(), "destination file and empty album folder cleaned up");
+        assert!(wav.exists(), "Inbox original untouched on failed commit");
+
+        // 2. Existing track upgrade: `add_source` fails -> old track metadata, old file, and old source restored.
+        let low_opus = cfg.inbox_dir.join("low.opus");
+        RopusEncoder
+            .encode_to_opus(&wav, &low_opus, &EncodeOptions { bitrate_kbps: 96 })
+            .unwrap();
+        let old_tags = TagSet {
+            title: Some("Original Title".into()),
+            artists: vec!["Original Artist".into()],
+            artist: Some("Original Artist".into()),
+            album: Some("Original Album".into()),
+            album_artist: Some("Original Artist".into()),
+            track_no: Some(2),
+            year: Some(2020),
+            ..TagSet::default()
+        };
+        tags::write_tags(&low_opus, &old_tags).unwrap();
+        let low_a = analyze(&cfg, &low_opus, SourceOrigin::Inbox).unwrap();
+        let low_id = identity_from_tags(&low_a.tags, &low_opus);
+        let low_dir = layout_input(&low_id).album_dir(&cfg.library_dir);
+        let low_prep = convert(&importer.inner, &low_a, &low_dir).unwrap();
+        let Committed::Imported(done) = commit(&importer.inner, &low_a, &low_id, &low_prep, None).unwrap() else {
+            panic!("expected initial low-bitrate import to succeed");
+        };
+        let track_id = done.track_id;
+        let orig_track = lib.get_track(track_id).unwrap().unwrap();
+        let orig_source = lib.active_source(track_id).unwrap().unwrap();
+        let orig_path = PathBuf::from(&orig_source.locator);
+        assert!(orig_path.is_file());
+
+        // Attempt an upgrade targeting the same track with modified metadata, failing in `add_source`.
+        let mut up_tags = old_tags.clone();
+        up_tags.title = Some("Upgraded Title".into());
+        up_tags.album = Some("Upgraded Album".into());
+        up_tags.track_id = Some(track_id);
+        tags::write_tags(&wav, &up_tags).unwrap();
+        let mut up_a = analyze(&cfg, &wav, SourceOrigin::Inbox).unwrap();
+        up_a.force_track = Some(track_id);
+        let up_id = identity_from_tags(&up_a.tags, &wav);
+        let up_dir = layout_input(&up_id).album_dir(&cfg.library_dir);
+        let up_prep = convert(&importer.inner, &up_a, &up_dir).unwrap();
+
+        let err = commit_locked_with(&importer.inner, &up_a, &up_id, &up_prep, None, |_lib, _src| {
+            Err(nikgob_library::LibraryError::Invalid("injected upgrade add_source error".into()))
+        });
+        assert!(err.is_err());
+
+        let after_track = lib.get_track(track_id).unwrap().unwrap();
+        assert_eq!(after_track.title, orig_track.title, "mutated track title must be rolled back");
+        assert_eq!(after_track.release_id, orig_track.release_id, "track release must be rolled back");
+        let after_src = lib.active_source(track_id).unwrap().unwrap();
+        assert_eq!(after_src.id, orig_source.id, "original source restored as active");
+        assert_eq!(after_src.locator, orig_source.locator);
+        assert!(orig_path.is_file(), "replaced file restored from Trash");
+        assert!(!up_dir.exists(), "failed upgrade destination folder cleaned up");
+        assert_eq!(lib.count_releases().unwrap(), 1, "temporary upgrade release dropped");
     }
 }

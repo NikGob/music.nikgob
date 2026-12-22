@@ -214,6 +214,7 @@ impl Worker {
             c,
             Command::WindowState { .. }
                 | Command::SetNetworkOnline(_)
+                | Command::SetNetworkMetered(_)
                 | Command::ApiStatus { .. }
                 | Command::ApiTokensUsed(_)
                 | Command::MeshUpdate(_)
@@ -1247,7 +1248,7 @@ impl Worker {
     /// The files of the next tracks fetched ahead (either from Connect's
     /// source device or from online owner peers in the mesh).
     pub(crate) fn connect_prefetch(&mut self) {
-        if self.state.read().prefs.low_bandwidth {
+        if self.effective_low_bandwidth() {
             return;
         }
         if self.connect.pull_from.is_none() && self.mesh.online_owners().is_empty() {

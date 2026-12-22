@@ -1172,7 +1172,7 @@ impl Worker {
 
     fn network_align_settings(&self) -> Settings {
         let mut settings = Settings::of(&self.state.read().prefs);
-        settings.models_auto &= !self.effective_offline() && self.state.read().prefs.allow_bg_enrichment();
+        settings.models_auto &= !self.effective_offline() && self.allow_bg_enrichment();
         settings
     }
 

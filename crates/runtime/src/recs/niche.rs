@@ -426,14 +426,23 @@ fn keep(found: &mut Vec<(StreamTrack, Vec<TrackId>)>, tracks: Vec<StreamTrack>, 
 }
 
 impl Worker {
+    /// Whether niche top-up may run now: desktop background recs OR an active
+    /// My Wave refill waiting for songs (including on mobile).
+    fn niche_allowed(&self) -> bool {
+        self.background_recs() || (self.wave_waits() && self.background_ready() && self.allow_bg_recs())
+    }
+
     /// Every tick: the next niche to top up when none is under way, its
     /// next request when it is time.
     pub(crate) fn niche_tick(&mut self) {
-        if !self.background_recs() {
+        if !self.niche_allowed() {
             return;
         }
         // Only while the mixes play new music at all, or a wave asks.
-        let mixes = {
+        // Mobile (`stream_only_downloads`) disables background mix sweeps.
+        let mixes = if self.stream_only_downloads {
+            false
+        } else {
             let p = &self.state.read().prefs;
             p.mixes_with_new && super::new_share(p, v::RadioKind::Mix) > 0.0
         };
@@ -466,7 +475,7 @@ impl Worker {
     /// what a top-up of it kept lately, or that none can come (no service,
     /// a budget spent). The token; `None` without songs to look around.
     pub(crate) fn niche_want_wave(&mut self, run_id: u64, token: String, mut seeds: Vec<TrackId>) -> Option<String> {
-        if !self.background_recs() || seeds.is_empty() {
+        if !self.background_ready() || !self.allow_bg_recs() || seeds.is_empty() {
             return None;
         }
         seeds.sort_unstable();
@@ -622,7 +631,7 @@ impl Worker {
     /// Sends the next request of the niche under way when everything
     /// allows it.
     fn niche_step(&mut self) {
-        if !self.background_recs() {
+        if !self.niche_allowed() {
             return;
         }
         let n = &self.recs.niche;

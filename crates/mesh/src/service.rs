@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -57,18 +57,24 @@ use service_links::{accept_loop, browse_loop, dial_loop};
 use service_pair::{HostRef, ViewStamp, network_snapshot, sleep_opt};
 
 /// A link sends its presence at least this often…
-const HEARTBEAT: Duration = Duration::from_secs(5);
+const HEARTBEAT: Duration = Duration::from_secs(25);
 /// …and a link that hears nothing for this long is dropped (offline).
-const OFFLINE_AFTER: Duration = Duration::from_secs(15);
+const OFFLINE_AFTER: Duration = Duration::from_secs(75);
 /// A control frame write must complete within this or the link is dropped.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the devices without a link are dialled.
 const DIAL_EVERY: Duration = Duration::from_secs(2);
 /// Backed-off dial interval when offline (no subnets and no peers to dial/verify).
 const DIAL_IDLE_MAX: Duration = Duration::from_secs(15);
+/// Relaxed dial cadence while backgrounded, metered, or in low-bandwidth mode.
+const DIAL_RELAXED: Duration = Duration::from_secs(30);
+/// Upper bound for idle dial polling while relaxed.
+const DIAL_RELAXED_MAX: Duration = Duration::from_secs(120);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A failed dial waits 2^n seconds, at most this long, before the next.
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Maximum failed-dial backoff while backgrounded, metered, or in low-bandwidth mode.
+const BACKOFF_RELAXED_MAX: Duration = Duration::from_secs(300);
 /// The device with the greater id dials too once it waited this long for
 /// the other to dial it.
 const TIE_WAIT: Duration = Duration::from_secs(8);
@@ -79,6 +85,8 @@ const RETRY: Duration = Duration::from_secs(30);
 const TICK: Duration = Duration::from_secs(2);
 /// Relaxed tick interval when steady (no active invite and not headless).
 const TICK_STEADY: Duration = Duration::from_secs(15);
+/// Further relaxed tick interval while backgrounded, metered, or in low-bandwidth mode.
+const TICK_RELAXED: Duration = Duration::from_secs(60);
 /// Minimum interval between local `sync_rev` refreshes triggered by ViewState updates.
 const SYNC_REV_GAP: Duration = Duration::from_secs(1);
 /// Changes are reported to the runtime at most this often.
@@ -245,6 +253,8 @@ pub(crate) struct Shared {
     /// Local change-log revision used for the last advertised [`Presence::sync_rev`].
     heads_at: AtomicU64,
     refreshing_heads: tokio::sync::Mutex<()>,
+    /// True while the host UI is off-screen / backgrounded (e.g. Android surface detached).
+    backgrounded: AtomicBool,
     /// This device's pull of the library's files and the pauses asked here.
     replica: replica::ReplicaShared,
     /// What each device holds of the files the replica plan gives it, here
@@ -469,6 +479,12 @@ impl Shared {
         };
         // The pauses asked here come back before the pull loop starts.
         let replica = replica::ReplicaShared::load(paths.dir.join(replica::PAUSED));
+        if let Some(saved) = replica.assigned() {
+            let clamped = replica::clamp_assigned(ctx.kind, saved.clone());
+            if clamped != saved {
+                replica.set_assigned(clamped);
+            }
+        }
         Ok(Self {
             paths,
             key,
@@ -491,9 +507,30 @@ impl Shared {
             library: ctx.library,
             heads_at: AtomicU64::new(u64::MAX),
             refreshing_heads: tokio::sync::Mutex::new(()),
+            backgrounded: AtomicBool::new(false),
             replica,
             copies: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn kind(&self) -> MeshKind {
+        self.state.lock().kind
+    }
+
+    pub(crate) fn set_backgrounded(&self, backgrounded: bool) {
+        let was = self.backgrounded.swap(backgrounded, Ordering::AcqRel);
+        if was && !backgrounded {
+            self.dial_poke.notify_one();
+        }
+    }
+
+    pub(crate) fn is_metered_or_low_bandwidth(&self) -> bool {
+        let st = self.rt.state();
+        st.network_metered || st.prefs.low_bandwidth || st.prefs.offline_mode
+    }
+
+    pub(crate) fn is_relaxed(&self) -> bool {
+        self.backgrounded.load(Ordering::Acquire) || self.is_metered_or_low_bandwidth()
     }
 
     fn notify(&self) {
@@ -749,6 +786,7 @@ impl Shared {
             p.pause.clear();
             p.peer_addrs.clear();
             p.sync_rev = None;
+            p.guest_tokens.clear();
         } else {
             let s = self.state.lock();
             if let Some(r) = s.ring.as_ref() {
@@ -1164,9 +1202,12 @@ impl Shared {
             version: Some(self.version.clone()),
             storage: own.storage,
             playing: own.playing,
-            profile: own_assigned.as_ref().map_or_else(
-                || if own.holder { nikgob_view::MeshProfile::Full } else { Default::default() },
-                |a| a.profile,
+            profile: replica::effective_profile_for(
+                s.kind,
+                own_assigned.as_ref().map_or_else(
+                    || if own.holder { nikgob_view::MeshProfile::Full } else { Default::default() },
+                    |a| a.profile,
+                ),
             ),
             profile_updated_ms: own_assigned.as_ref().map_or(0, |a| a.updated_ms),
             holder: own.holder,
@@ -1300,6 +1341,7 @@ impl Shared {
                 let me = self.key.public().to_string();
                 if node_id == me {
                     let prev = self.replica.assigned().unwrap_or_default();
+                    let profile = replica::effective_profile_for(self.kind(), profile);
                     self.replica.set_assigned(crate::presence::Assigned {
                         node: me,
                         profile,
@@ -1593,12 +1635,19 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
     let mut rev_dirty_at: Option<tokio::time::Instant> = None;
     let mut stamp = ViewStamp::default();
     let mut was_offline = sh.rt.state().network_offline;
+    let mut was_metered = sh.is_metered_or_low_bandwidth();
     sh.notify();
     loop {
         let want = sh.follow_view(&mut stamp);
-        let now_offline = sh.rt.state().network_offline;
+        let (now_offline, now_metered) = {
+            let st = sh.rt.state();
+            (st.network_offline, st.network_metered || st.prefs.low_bandwidth || st.prefs.offline_mode)
+        };
         let came_online = was_offline && !now_offline;
+        let offline_changed = was_offline != now_offline;
+        let metered_changed = was_metered != now_metered;
         was_offline = now_offline;
+        was_metered = now_metered;
         let running = sh.node.lock().is_some();
         if want && !running && retry_at.is_none_or(|t| Instant::now() >= t) {
             match sh.start_node().await {
@@ -1624,6 +1673,13 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
             sh.dial_poke.notify_one();
             tick_wait = TICK;
             next_tick = tokio::time::Instant::now() + tick_wait;
+        }
+        if metered_changed || offline_changed {
+            sh.replica.poke.notify_one();
+            if !now_metered && !now_offline {
+                sh.dial_poke.notify_one();
+                sh.sync_poke.notify_one();
+            }
         }
         let running = sh.node.lock().is_some();
         tokio::select! {
@@ -1674,7 +1730,13 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
                     let s = sh.state.lock();
                     !sh.headless && s.invite.is_none()
                 };
-                tick_wait = if steady { TICK_STEADY } else { TICK };
+                tick_wait = if !steady {
+                    TICK
+                } else if sh.is_relaxed() {
+                    TICK_RELAXED
+                } else {
+                    TICK_STEADY
+                };
                 next_tick = tokio::time::Instant::now() + tick_wait;
             }
         }

@@ -1309,6 +1309,13 @@ impl Worker {
             self.toast_err(msg, None);
             return;
         }
+        // Importing likes/playlists from a service while downloaded-only is on
+        // would hide every imported stream track from Library immediately.
+        if self.state.read().prefs.library_only_downloaded {
+            let mut prefs = self.state.read().prefs.clone();
+            prefs.library_only_downloaded = false;
+            self.set_prefs(Box::new(prefs));
+        }
         let title = StoredLine::ImportFromService { service }.encode();
         let Some(job) = self.cold_job(Origin::Service(service), title) else {
             return;

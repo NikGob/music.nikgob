@@ -437,6 +437,7 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 					{
 						status: 'approved',
 						host: result.host,
+						...(result.hosts ? { hosts: result.hosts } : {}),
 						token: result.token,
 						label: result.label,
 						slot: result.slot,

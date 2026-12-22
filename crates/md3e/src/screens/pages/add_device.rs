@@ -1,5 +1,6 @@
 //! «Добавить устройство»: a window grown out of the button that opened it
-//! (container transform), two tabs on a card.
+//! (container transform), three tabs on a card: «ПК / телефон», «Телевизор»,
+//! and «Установить».
 //!
 //! «Подключить»: the QR of the invite (a phone scans it), the devices seen
 //! nearby (each opens its code window), «Гость» — the invite made anew as
@@ -62,6 +63,7 @@ const INVITE_WAIT_S: f64 = 5.0;
 pub(crate) enum AddTab {
     #[default]
     Connect,
+    Tv,
     Install,
 }
 
@@ -104,6 +106,11 @@ pub(crate) struct AddState {
     /// The pairing's end as it was when the window opened (another
     /// window's), not this one's to act on.
     stale: Option<MeshPairing>,
+    /// Quick Connect TV pairing form embedded in [`AddTab::Tv`].
+    tv: crate::screens::tv_pair_dialog::TvPairForm,
+    /// True once [`AddTab::Tv`] has been opened/used in this modal session so
+    /// closing emits [`Command::ClearTvPair`].
+    tv_touched: bool,
 }
 
 fn window_id() -> egui::Id {
@@ -126,16 +133,24 @@ pub(crate) fn open(ctx: &egui::Context, m: &MeshView, mem: &mut MeshUi, from: Op
         a.platform = 0;
         a.line = None;
         a.builds = look_for_builds(ctx);
+        a.tv.reset(tab == AddTab::Tv);
+        a.tv_touched = tab == AddTab::Tv;
     }
     let now = anim::now(ctx);
     a.stale = matches!(m.pairing, MeshPairing::Done { .. } | MeshPairing::Failed(_) | MeshPairing::FailedWrongCode).then(|| m.pairing.clone());
     a.open = true;
     a.tab = tab;
-    a.missing_since = Some(now);
-    a.renewed_at = now;
-    out.push(Command::MeshClearPairing);
-    if m.can_pair() {
-        out.push(Command::MeshCreateInvite { scope: wanted_scope(a) });
+    if tab == AddTab::Tv {
+        a.tv.focus = true;
+        a.tv_touched = true;
+        out.push(Command::ClearTvPair);
+    } else {
+        a.missing_since = Some(now);
+        a.renewed_at = now;
+        out.push(Command::MeshClearPairing);
+        if m.can_pair() {
+            out.push(Command::MeshCreateInvite { scope: wanted_scope(a) });
+        }
     }
 }
 
@@ -243,8 +258,31 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
     let m = &state.mesh;
     let now = anim::now(&ctx);
     let wall = wall_ms();
+    if !crate::is_phone(&ctx) {
+        if crate::screens::tv_pair_dialog::take_open_request(&ctx) {
+            open(&ctx, m, mem, None, AddTab::Tv, out);
+        }
+        if mem.add.tv.take_pending(state) {
+            if mem.pair.open {
+                close_pair(&mut mem.pair, out);
+            }
+            if !mem.add.open {
+                ModalWindow::rewind(&ctx, window_id());
+                mem.add.from = None;
+                mem.add.error = None;
+                mem.add.guest = false;
+                mem.add.lan = lan_of(m);
+                mem.add.platform = 0;
+                mem.add.line = None;
+                mem.add.builds = look_for_builds(&ctx);
+            }
+            mem.add.open = true;
+            mem.add.tab = AddTab::Tv;
+            mem.add.tv_touched = true;
+        }
+    }
     let a = &mut mem.add;
-    if a.open {
+    if a.open && a.tab != AddTab::Tv {
         follow_pairing(a, m, out);
         let scope = wanted_scope(a);
         if needs_invite(m, scope, wall) && now - a.renewed_at > RENEW_EVERY_S && m.can_pair() {
@@ -263,7 +301,12 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
     let open = a.open;
     let tab = a.tab;
     let height_key = window_id().with(("content", tab));
-    let content = ctx.data(|d| d.get_temp::<f32>(height_key)).unwrap_or(HEADER_H + HEADER_GAP + 2.0 * CARD_PAD + QR);
+    let default_content = match tab {
+        AddTab::Tv => HEADER_H + HEADER_GAP + 2.0 * CARD_PAD + 390.0,
+        _ => HEADER_H + HEADER_GAP + 2.0 * CARD_PAD + QR,
+    };
+    let prev_content = ctx.data(|d| d.get_temp::<f32>(height_key));
+    let content = prev_content.unwrap_or(default_content);
     let height = anim::f32(&ctx, window_id().with("height"), content + WINDOW_INSETS, theme.motion.default_spatial);
     let shell = ModalWindow::new(window_id(), vec2(MAX_W, f32::INFINITY)).height(height).shell();
     let shell = match a.from {
@@ -274,8 +317,10 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
     let mut to_tab = tab;
     // A nearby device picked: its code window takes over.
     let mut pick: Option<(String, Rect)> = None;
+    let loc = state.prefs.resolved_locale();
+    let tv_working = matches!(state.tv_pair.status, nikgob_view::TvPairStatus::Working);
     let dismissed = shell.show(&ctx, open, |ui, _| {
-        close = header(ui, &mut to_tab);
+        close = header(ui, loc, &mut to_tab, tv_working);
         ui.add_space(HEADER_GAP);
         let top = ui.cursor().min;
         let card = Rect::from_min_size(top, vec2(ui.available_width(), (height - WINDOW_INSETS - HEADER_H - HEADER_GAP).max(0.0)));
@@ -283,18 +328,39 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
         let room = Rect::from_min_max(card.min + vec2(CARD_PAD, CARD_PAD), pos2(card.right() - CARD_PAD, card.bottom() + 2000.0));
         let mut on_card = ui.new_child(UiBuilder::new().max_rect(room).layout(Layout::top_down(Align::Min)).id_salt("mesh-add-card"));
         on_card.set_clip_rect(card.intersect(ui.clip_rect()));
-        match cannot_pair(m) {
-            Some(why) => error_line(&mut on_card, &why),
-            None => match tab {
-                AddTab::Connect => connect(&mut on_card, state, a, now, &mut pick, out),
-                AddTab::Install => install(&mut on_card, state, a, now, out),
+        match tab {
+            AddTab::Tv => {
+                close |= a.tv.show_body(&mut on_card, state, out);
+            }
+            AddTab::Connect | AddTab::Install => match cannot_pair(m) {
+                Some(why) => error_line(&mut on_card, &why),
+                None => match tab {
+                    AddTab::Connect => connect(&mut on_card, state, a, now, &mut pick, out),
+                    AddTab::Install => install(&mut on_card, state, a, now, out),
+                    AddTab::Tv => unreachable!(),
+                },
             },
         }
         let drawn = HEADER_H + HEADER_GAP + on_card.min_rect().height() + 2.0 * CARD_PAD;
         ui.ctx().data_mut(|d| d.insert_temp(height_key, drawn));
+        if open && prev_content.is_none() && (drawn - content).abs() > 1.0 {
+            anim::snap_f32(&ctx, window_id().with("height"), drawn + WINDOW_INSETS);
+            ctx.request_discard("Fit add-device window to its content");
+        }
     });
     if to_tab != tab {
         a.tab = to_tab;
+        if to_tab == AddTab::Tv {
+            a.tv.focus = true;
+            a.tv_touched = true;
+        } else if tab == AddTab::Tv {
+            a.missing_since = Some(now);
+            let scope = wanted_scope(a);
+            if needs_invite(m, scope, wall) && m.can_pair() {
+                a.renewed_at = now;
+                out.push(Command::MeshCreateInvite { scope });
+            }
+        }
     }
     if open && (dismissed || close) {
         close_window(a, out);
@@ -327,6 +393,10 @@ fn close_window(a: &mut AddState, out: &mut Vec<Command>) {
     a.open = false;
     out.push(Command::MeshCancelInvite);
     out.push(Command::MeshClearPairing);
+    if a.tv_touched || a.tab == AddTab::Tv {
+        a.tv_touched = false;
+        out.push(Command::ClearTvPair);
+    }
 }
 
 /// What the pairing's state does to the window: a device joined with the
@@ -355,18 +425,27 @@ fn follow_pairing(a: &mut AddState, m: &MeshView, out: &mut Vec<Command>) {
 }
 
 /// The tabs and the close button. True when closed.
-fn header(ui: &mut Ui, tab: &mut AddTab) -> bool {
+fn header(ui: &mut Ui, loc: nikgob_core::i18n::Locale, tab: &mut AddTab, tv_working: bool) -> bool {
+    let t = nikgob_core::i18n::mesh_in(loc);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let mut right = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::right_to_left(Align::Center)).id_salt("mesh-add-header-right"));
     let closed = right
-        .add(IconButton::new(Icon::Close).size(Size::S).style(Style::Standard).tooltip(nikgob_core::i18n::mesh().close_esc).id_salt("mesh-add-close"))
+        .add(IconButton::new(Icon::Close).size(Size::S).style(Style::Standard).tooltip(t.close_esc).id_salt("mesh-add-close"))
         .clicked();
     let left = Rect::from_min_max(row.min, pos2((right.min_rect().left() - 12.0).max(row.left()), row.bottom()));
     let mut left = ui.new_child(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)).id_salt("mesh-add-header-left"));
-    let at = usize::from(*tab == AddTab::Install);
-    let t = nikgob_core::i18n::mesh();
-    if let Some(picked) = ConnectedGroup::new("mesh-add-tabs", &[t.connect, t.install]).show(&mut left, at) {
-        *tab = if picked == 0 { AddTab::Connect } else { AddTab::Install };
+    let at = match *tab {
+        AddTab::Connect => 0,
+        AddTab::Tv => 1,
+        AddTab::Install => 2,
+    };
+    let enabled = [!tv_working, true, !tv_working];
+    if let Some(picked) = ConnectedGroup::new("mesh-add-tabs", &[t.add_tab_device, t.kind_tv, t.install]).enabled(&enabled).show(&mut left, at) {
+        *tab = match picked {
+            0 => AddTab::Connect,
+            1 => AddTab::Tv,
+            _ => AddTab::Install,
+        };
     }
     closed
 }
@@ -1021,5 +1100,53 @@ mod tests {
         assert!(out.contains(&Command::MeshCancelInvite));
         open_pair(&ctx, &m, &mut mem, None, "gone", &mut out);
         assert_eq!(mem.pair.nearby, "pi", "no such device: nothing changes");
+    }
+
+    #[test]
+    fn tv_pair_pending_deep_link_auto_opens_unified_add_device_on_tv_tab() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut mem = MeshUi::default();
+        let mut state = ViewState::default();
+        state.tv_pair.pending_seq = 1;
+        state.pending_tv_pair_code = Some("482917".into());
+        let mut out = Vec::new();
+        let step = |t: f64, events: Vec<egui::Event>, mem: &mut MeshUi, out: &mut Vec<Command>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| window(ui, &state, mem, out));
+            done.textures_delta.clear();
+        };
+
+        step(0.1, vec![], &mut mem, &mut out);
+        assert!(mem.add.open);
+        assert_eq!(mem.add.tab, AddTab::Tv);
+        assert_eq!(mem.add.tv.code, "482 917");
+        assert!(out.is_empty(), "auto-open from deep link sends no premature commands: {out:?}");
+
+        // Escape dismisses cleanly and clears TV pair state.
+        step(
+            1.0,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            &mut mem,
+            &mut out,
+        );
+        assert!(!mem.add.open);
+        assert!(out.contains(&Command::ClearTvPair), "closing TV tab emits ClearTvPair: {out:?}");
     }
 }

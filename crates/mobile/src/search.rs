@@ -7,14 +7,14 @@
 //! answer with nothing in it says so.
 
 use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{common, mobile};
+use nikgob_core::i18n::{Locale, common, common_in, mobile, mobile_in};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{IconButton, SearchBar, Size, anim};
+use nikgob_md3e::components::{Button, IconButton, SearchBar, Size, Style, anim};
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_shapes::{MaterialShape, paint::fill_shape};
 use nikgob_view::{
-    Command, PrefPatch, QueueOrigin, Route, SearchAlbum, SearchAnswer, SearchArtist, SearchPlaylist, SearchTrack, SearchView, StreamPage,
-    TopResult, ViewState,
+    Command, PrefPatch, QueueOrigin, Route, SearchAlbum, SearchAnswer, SearchArtist, SearchPlaylist, SearchSources,
+    SearchTrack, SearchView, StreamPage, TopResult, ViewState,
 };
 
 use crate::parts::{self, PageOut, Picture};
@@ -22,7 +22,7 @@ use crate::rows::{self, Look};
 use crate::{PageFrame, text};
 
 /// The text rests this long before it is looked for.
-const DEBOUNCE: f64 = 0.18;
+const DEBOUNCE: f64 = 0.32;
 /// Idle time after the last edit before automatically saving a completed query.
 const HISTORY_IDLE: f64 = 1.6;
 /// Maximum recent searches kept in preferences.
@@ -40,6 +40,9 @@ pub struct Search {
     /// The library's hits as an answer while the merged one is on its way,
     /// and the state's revision they were made at.
     early: Option<(u64, SearchAnswer)>,
+    /// Already asked the runtime for unified (`SearchSources::all()`) search
+    /// and waiting for `state.search.sources` to catch up.
+    sources_sent: bool,
 }
 
 /// Inserts `query` at the front of `current` (case-insensitive dedup, capped at
@@ -166,8 +169,19 @@ impl Search {
         }
     }
 
+    fn ensure_sources(&mut self, state: &ViewState, out: &mut Vec<Command>) {
+        let wanted = SearchSources::all();
+        if state.search.sources == wanted {
+            self.sources_sent = false;
+        } else if !self.sources_sent {
+            self.sources_sent = true;
+            out.push(Command::SetSearchSources(wanted));
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, frame: PageFrame, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
         let mut page = PageOut::default();
+        self.ensure_sources(state, out);
         let ctx = ui.ctx().clone();
         let now = anim::now(&ctx);
         let rect = frame.rect;
@@ -237,10 +251,13 @@ impl Search {
         } else if self.early.as_ref().is_none_or(|(rev, _)| *rev != state.revision) {
             self.early = Some((state.revision, library_answer(view)));
         }
-        let offline = state.network_offline;
+        let offline = state.network_offline || state.prefs.offline_mode;
+        let loc = state.prefs.resolved_locale();
         let waiting = is_waiting(view, from, &self.sent, q, offline);
         let a = self.early.as_ref().map_or(&view.answer, |(_, early)| early);
         let mut interacted_result = false;
+        let mut offline_action = None;
+        let allow_web_prefetch = state.prefs.allow_bg_enrichment();
         crate::scroll(&cui, "phone-search-scroll", frame.reset).show(&mut cui, |ui| {
             // A scroll started by the finger puts the keyboard away.
             if ui.input(|i| i.pointer.is_decidedly_dragging()) {
@@ -251,10 +268,21 @@ impl Search {
                     parts::error(ui, e);
                 } else if waiting {
                     parts::loading(ui);
+                    if !offline && let Some(note) = &a.note {
+                        paint_note(ui, note);
+                    }
+                } else if offline {
+                    offline_action = offline_empty_state(ui, loc, state.prefs.offline_mode, state.network_offline);
+                    ui.add_space(24.0 + frame.bottom_pad);
+                } else if let Some(note) = &a.note {
+                    paint_note(ui, note);
                 } else {
                     parts::nothing(ui);
                 }
                 return;
+            }
+            if offline {
+                offline_results_banner(ui, loc, state.prefs.offline_mode);
             }
             let picks = || a.tracks.iter().map(SearchTrack::pick).collect();
             if let Some(top) = &a.top {
@@ -304,19 +332,30 @@ impl Search {
                         }
                     }
                     SearchTrack::Stream(t) => {
-                        let sub = match t.duration {
-                            Some(d) => format!("{} • {}", t.artist, text::duration(d)),
-                            None => t.artist.clone(),
-                        };
-                        if rows::simple(ui, r, Id::new(("search-stream", i)), t.cover_url.as_deref(), &t.title, &sub) {
-                            out.push(Command::PlaySearch { tracks: picks(), start: i, context: QueueOrigin::Search { service: None } });
+                        if crate::detail::stream_track_row(
+                            ui,
+                            r,
+                            Id::new(("search-stream", i)),
+                            t,
+                            false,
+                            i,
+                            None,
+                            state,
+                            || Command::PlaySearch { tracks: picks(), start: i, context: QueueOrigin::Search { service: None } },
+                            out,
+                            &mut page,
+                        ) {
                             interacted_result = true;
                         }
                     }
                 });
                 rows::prefetch_covers(ui, area, rows::ROW_H, a.tracks.len(), |i| match &a.tracks[i] {
-                    SearchTrack::Library(t) => t.cover.as_ref().map(|c| c.uri()),
-                    SearchTrack::Stream(t) => t.cover_url.clone(),
+                    SearchTrack::Library(t) => t
+                        .cover
+                        .as_ref()
+                        .filter(|c| allow_web_prefetch || c.web_url().is_none())
+                        .map(|c| c.uri()),
+                    SearchTrack::Stream(t) => allow_web_prefetch.then(|| t.cover_url.clone()).flatten(),
                 });
             }
             if !a.albums.is_empty() {
@@ -327,7 +366,9 @@ impl Search {
                     a.albums.len().min(9),
                     |ctx, i, sz| {
                         let (uri, _, _) = album_face(&a.albums[i]);
-                        if let Some(u) = uri {
+                        if let Some(u) = uri
+                            && (allow_web_prefetch || (!u.starts_with("https://") && !u.starts_with("http://")))
+                        {
                             nikgob_md3e::covers::prefetch(ctx, &u, sz);
                         }
                     },
@@ -349,7 +390,9 @@ impl Search {
                     a.artists.len().min(9),
                     |ctx, i, sz| {
                         let (uri, _) = artist_face(&a.artists[i]);
-                        if let Some(u) = uri {
+                        if let Some(u) = uri
+                            && (allow_web_prefetch || (!u.starts_with("https://") && !u.starts_with("http://")))
+                        {
                             nikgob_md3e::covers::prefetch(ctx, &u, sz);
                         }
                     },
@@ -375,7 +418,7 @@ impl Search {
                         }
                         SearchPlaylist::Stream(c) => {
                             let owner = c.owner.clone().unwrap_or_default();
-                            if parts::media_row(ui, Id::new(("search-pl", i)), None, &c.name, &owner, Picture::Square).clicked() {
+                            if parts::media_row(ui, Id::new(("search-pl", i)), c.cover_url.as_deref(), &c.name, &owner, Picture::Square).clicked() {
                                 page.nav = Some(Route::Stream(StreamPage::Playlist(c.remote.clone())));
                                 interacted_result = true;
                             }
@@ -383,11 +426,22 @@ impl Search {
                     }
                 }
             }
+            if !offline && let Some(note) = &a.note {
+                paint_note(ui, note);
+            }
             if !offline && let Some(e) = &a.error {
                 parts::error(ui, e);
             }
             ui.add_space(24.0 + frame.bottom_pad);
         });
+        if let Some(act) = offline_action {
+            self.early = None;
+            q.clone_into(&mut self.sent);
+            if act == OfflineAction::GoOnline {
+                out.push(Command::SetPref(PrefPatch::OfflineMode(false)));
+            }
+            out.push(Command::Search(q.to_owned()));
+        }
         if (record_history || interacted_result)
             && let Some(next) = push_history(&state.prefs.search_history, q)
         {
@@ -504,6 +558,110 @@ impl Search {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfflineAction {
+    Retry,
+    GoOnline,
+}
+
+fn offline_empty_copy(loc: Locale, offline_mode: bool) -> &'static str {
+    match (loc, offline_mode) {
+        (Locale::Ru, true) => "Включён автономный режим.\nПоиск только по библиотеке.",
+        (Locale::Ru, false) => "Нет подключения к сети.\nПоиск только по библиотеке.",
+        (Locale::En, true) => "Offline mode is on.\nOnly your library was searched.",
+        (Locale::En, false) => "No connection.\nOnly your library was searched.",
+    }
+}
+
+fn offline_banner_copy(loc: Locale, offline_mode: bool) -> &'static str {
+    match (loc, offline_mode) {
+        (Locale::Ru, true) => "Офлайн · только библиотека",
+        (Locale::Ru, false) => "Нет сети · только библиотека",
+        (Locale::En, true) => "Offline · library only",
+        (Locale::En, false) => "No connection · library only",
+    }
+}
+
+fn offline_empty_state(ui: &mut Ui, loc: Locale, offline_mode: bool, network_offline: bool) -> Option<OfflineAction> {
+    let s = Theme::get(ui.ctx()).scheme;
+    let width = ui.available_width();
+    let max_w = (width - 48.0).max(64.0);
+    let title_g = text::centred(ui, mobile_in(loc).nothing_found, TypeRole::TitleMedium.emphasized(), s.on_surface, max_w, 2);
+    let body_g = text::centred(ui, offline_empty_copy(loc, offline_mode), TypeRole::BodyMedium.style(), s.on_surface_variant, max_w, 4);
+    let top_h = 28.0 + 64.0 + 16.0 + title_g.size().y + 6.0 + body_g.size().y + 18.0;
+    let (area, _) = ui.allocate_exact_size(vec2(width, top_h), Sense::hover());
+    let badge = Rect::from_center_size(pos2(area.center().x, area.top() + 28.0 + 32.0), vec2(64.0, 64.0));
+    let cubics = MaterialShape::Cookie9Sided.polygon().cubics().to_vec();
+    fill_shape(ui.painter(), &cubics, badge, 0.0, s.secondary_container);
+    Icon::Search
+        .widget(false, s.on_secondary_container, 28.0)
+        .paint_at(ui, Rect::from_center_size(badge.center(), vec2(28.0, 28.0)));
+    let title_y = badge.bottom() + 16.0;
+    ui.painter().galley(pos2(area.center().x, title_y), title_g.clone(), s.on_surface);
+    ui.painter().galley(pos2(area.center().x, title_y + title_g.size().y + 6.0), body_g, s.on_surface_variant);
+
+    let mut action = None;
+    ui.vertical_centered(|ui| {
+        if ui
+            .add(
+                Button::new(common_in(loc).retry)
+                    .icon(Icon::Refresh)
+                    .style(Style::Tonal)
+                    .size(Size::S)
+                    .id_salt("phone-search-offline-retry"),
+            )
+            .clicked()
+        {
+            action = Some(OfflineAction::Retry);
+        }
+        if offline_mode && !network_offline {
+            ui.add_space(8.0);
+            let go_online = match loc {
+                Locale::Ru => "Выйти из автономного режима",
+                Locale::En => "Go online",
+            };
+            if ui
+                .add(Button::new(go_online).style(Style::Text).size(Size::S).id_salt("phone-search-go-online"))
+                .clicked()
+            {
+                action = Some(OfflineAction::GoOnline);
+            }
+        }
+    });
+    action
+}
+
+fn offline_results_banner(ui: &mut Ui, loc: Locale, offline_mode: bool) {
+    const ICON: f32 = 18.0;
+    const GAP: f32 = 8.0;
+    let s = Theme::get(ui.ctx()).scheme;
+    ui.add_space(4.0);
+    let width = ui.available_width();
+    let ink = s.on_secondary_container;
+    let max_w = (width - 2.0 * (16.0 + 14.0) - ICON - GAP).max(1.0);
+    let style = TypeRole::LabelLarge.style();
+    let label = text::centred(ui, offline_banner_copy(loc, offline_mode), style, ink, max_w, 2);
+    let height = (label.size().y + 16.0).max(36.0);
+    let (slot, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let pill = slot.shrink2(vec2(16.0, 0.0));
+    paint::container(ui.painter(), pill, Radii::all(18.0), s.secondary_container, Stroke::NONE);
+    let icon_center = pill.center() - vec2((GAP + label.size().x) * 0.5, 0.0);
+    let icon = Rect::from_center_size(icon_center, vec2(ICON, ICON));
+    Icon::LibraryMusic.widget(false, ink, ICON).paint_at(ui, icon);
+    let shift = nikgob_md3e::typography::para_shift(ui.ctx(), &style.text_format(ink));
+    let at = pill.center() + vec2((ICON + GAP) * 0.5, shift - label.size().y * 0.5);
+    ui.painter().galley(at, label, ink);
+    ui.add_space(6.0);
+}
+
+fn paint_note(ui: &mut Ui, note: &str) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let width = ui.available_width();
+    let g = text::centred(ui, note, TypeRole::BodySmall.style(), s.on_surface_variant, (width - 48.0).max(64.0), 3);
+    let (r, _) = ui.allocate_exact_size(vec2(width, g.size().y + 16.0), Sense::hover());
+    ui.painter().galley(pos2(r.center().x, r.top() + 8.0), g, s.on_surface_variant);
+}
+
 /// A song's picture and its line under the title.
 fn track_face(t: &SearchTrack) -> (Option<String>, String) {
     match t {
@@ -589,5 +747,192 @@ mod tests {
         assert!(!is_waiting(&v, Source::Library, "radiohead", "radiohead", true));
         assert!(is_waiting(&v, Source::Previous, "radiohead", "radiohead", true));
         assert!(is_waiting(&v, Source::Library, "radio", "radiohead", true));
+    }
+
+    #[test]
+    fn ensure_sources_enables_mixed_search_once_and_recovers_if_reset() {
+        let mut search = Search::default();
+        let mut state = ViewState::default();
+        assert!(!state.search.sources.mixed, "default SearchSources starts unmixed");
+
+        let mut out = Vec::new();
+        search.ensure_sources(&state, &mut out);
+        assert_eq!(out, vec![Command::SetSearchSources(SearchSources::all())]);
+
+        // Second frame while runtime has not applied it yet: no duplicate command.
+        out.clear();
+        search.ensure_sources(&state, &mut out);
+        assert!(out.is_empty());
+
+        // Runtime catches up: steady state emits nothing.
+        state.search.sources = SearchSources::all();
+        search.ensure_sources(&state, &mut out);
+        assert!(out.is_empty());
+
+        // If sources are ever changed away from all(), mobile re-enables mixed search.
+        state.search.sources = SearchSources::default();
+        search.ensure_sources(&state, &mut out);
+        assert_eq!(out, vec![Command::SetSearchSources(SearchSources::all())]);
+    }
+
+    #[test]
+    fn offline_copy_fits_a_360_dp_phone() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::new(nikgob_md3e::ColorScheme::baseline(false), false).install(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 800.0));
+        for loc in [Locale::Ru, Locale::En] {
+            for mode in [true, false] {
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        offline_results_banner(ui, loc, mode);
+                        let _ = offline_empty_state(ui, loc, mode, !mode);
+                    });
+                });
+                frame.textures_delta.clear();
+                for (copy, rows) in [(offline_banner_copy(loc, mode), 1), (offline_empty_copy(loc, mode), 2)] {
+                    let text = frame.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == copy => Some(t),
+                        _ => None,
+                    }).expect("offline message");
+                    assert!(!text.galley.elided, "{copy}");
+                    assert_eq!(text.galley.rows.len(), rows, "{copy}");
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    assert!(bounds.left() >= 24.0 && bounds.right() <= screen.right() - 24.0, "{bounds:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn offline_empty_search_explains_local_only_and_retries() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut search = Search::default();
+        search.query = "boards of canada".into();
+        search.sent = "boards of canada".into();
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_view::LangPref::En;
+        state.network_offline = true;
+        state.search.sources = SearchSources::all();
+        state.search.query = "boards of canada".into();
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 852.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>| {
+            t += 0.1;
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        search.show(ui, frame, &state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        let shapes = step(Vec::new());
+        let texts: Vec<String> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(txt) => Some(txt.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|x| x == "No connection.\nOnly your library was searched."), "{texts:?}");
+        let retry_pos = shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(txt) if txt.galley.text() == "Retry" => {
+                    Some(txt.galley.rect.translate(txt.pos.to_vec2()).center())
+                }
+                _ => None,
+            })
+            .expect("Retry button in offline empty search");
+
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![egui::Event::PointerMoved(retry_pos)]);
+        step(vec![click(retry_pos, true)]);
+        step(vec![click(retry_pos, false)]);
+        assert!(
+            out.contains(&Command::Search("boards of canada".into())),
+            "Retry button should re-run search: {out:?}"
+        );
+    }
+
+    #[test]
+    fn offline_search_with_local_hits_shows_local_only_banner() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut search = Search::default();
+        search.query = "kino".into();
+        search.sent = "kino".into();
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_view::LangPref::Ru;
+        state.prefs.offline_mode = true;
+        state.search.sources = SearchSources::all();
+        state.search.query = "kino".into();
+        state.search.tracks.push(nikgob_view::TrackRow {
+            id: nikgob_view::TrackId::new(),
+            title: "Группа крови".into(),
+            artist: "Кино".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        });
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 852.0));
+        let frame = PageFrame { rect: screen, top: 0.0, bottom_pad: 0.0, reset: false };
+        let mut out = Vec::new();
+        let mut done = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(screen), time: Some(0.1), ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    search.show(ui, frame, &state, &mut out);
+                });
+            },
+        );
+        done.textures_delta.clear();
+        let banner = done.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Офлайн · только библиотека" => Some(t),
+            _ => None,
+        }).expect("local-only banner");
+        assert!(!banner.galley.elided);
+        assert_eq!(banner.galley.rows.len(), 1);
+        assert!(banner.pos.x + banner.galley.rect.right() <= screen.right() - 29.0);
     }
 }

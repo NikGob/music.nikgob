@@ -227,28 +227,6 @@ pub fn track(ui: &mut Ui, rect: Rect, id: Id, t: &TrackRow, look: Look, state: &
     out
 }
 
-/// A plain row of a service's song (no menu of its own): its cover, its
-/// title over `sub`. True when tapped.
-pub fn simple(ui: &mut Ui, rect: Rect, id: Id, uri: Option<&str>, title: &str, sub: &str) -> bool {
-    let ctx = ui.ctx().clone();
-    let theme = Theme::get(&ctx);
-    let s = theme.scheme;
-    let g = gesture::row(ui, rect, id, false, false);
-    let pressed = g.response.is_pointer_button_down_on();
-    let layer = nikgob_md3e::components::anim::fraction(&ctx, id.with("layer"), if pressed { 0.10 } else { 0.0 }, theme.motion.fast_effects);
-    paint::state_layer(ui.painter(), rect, Radii::all(0.0), s.on_surface, layer);
-    let c = thumb_rect(rect);
-    phone::paint_cover(ui, c, uri, THUMB_R);
-    let x = rect.left() + TITLE_X;
-    let w = (rect.right() - 16.0 - x).max(16.0);
-    let ts = TypeRole::TitleSmall.emphasized();
-    let ss = TypeRole::BodySmall.style();
-    let top = rect.center().y - (ts.line_height + ss.line_height) * 0.5;
-    text::paint_line(ui, pos2(x, top), title, ts, s.on_surface, w);
-    text::paint_line(ui, pos2(x, top + ts.line_height), sub, ss, s.on_surface_variant, w);
-    g.tap
-}
-
 /// A disc divider above tracks of disc 1, 2, … on multi-disc albums.
 pub fn disc_header(ui: &mut Ui, disc: u32) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());

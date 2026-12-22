@@ -10,6 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nikgob_cloud_backup::gdrive::{DesktopClient, GoogleDrive, SignIn};
@@ -47,8 +48,15 @@ pub(crate) struct CloudBackupKeep {
     last_failed: bool,
     sign_in_cancel: Option<CancellationToken>,
     sync_cancel: Option<CancellationToken>,
-    /// Monotonic generation to ignore stale async callbacks after provider switch/disconnect.
-    epoch: u64,
+    /// In-flight `KeepMasters` release verification tokens cancelled by `cloud_cancel_all`.
+    verify_cancels: HashMap<u64, CancellationToken>,
+    next_verify_id: u64,
+    /// Monotonic generation shared with background tasks to reject stale callbacks,
+    /// receipt writes, and token rotations after switch/disconnect/disable/cancel.
+    epoch: Arc<AtomicU64>,
+    /// Monotonic target-identity generation bumped on provider/remote switch,
+    /// sign-in, disconnect, or disable (NOT on routine OAuth token rotation).
+    target_epoch: u64,
 }
 
 impl Default for CloudBackupKeep {
@@ -66,12 +74,56 @@ impl Default for CloudBackupKeep {
             last_failed: false,
             sign_in_cancel: None,
             sync_cancel: None,
-            epoch: 0,
+            verify_cancels: HashMap::new(),
+            next_verify_id: 0,
+            epoch: Arc::new(AtomicU64::new(0)),
+            target_epoch: 0,
         }
     }
 }
 
 impl CloudBackupKeep {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    fn epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.epoch)
+    }
+
+    fn bump_epoch(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    fn bump_target_epoch(&mut self) {
+        self.target_epoch = self.target_epoch.wrapping_add(1);
+    }
+
+    fn register_verify_cancel(&mut self) -> (u64, CancellationToken) {
+        self.next_verify_id = self.next_verify_id.wrapping_add(1);
+        let id = self.next_verify_id;
+        let tok = CancellationToken::new();
+        self.verify_cancels.insert(id, tok.clone());
+        (id, tok)
+    }
+
+    fn cancel_verify_all(&mut self) {
+        for (_, tok) in self.verify_cancels.drain() {
+            tok.cancel();
+        }
+    }
+
+    fn cancel_all(&mut self) {
+        if let Some(tok) = self.sign_in_cancel.take() {
+            tok.cancel();
+        }
+        if let Some(tok) = self.sync_cancel.take() {
+            tok.cancel();
+        }
+        self.cancel_verify_all();
+        self.bump_epoch();
+    }
+
     pub(crate) fn active_replica_id(&self) -> CloudReplicaId {
         match self.settings.provider {
             CloudProvider::GDrive => CloudReplicaId::GDrive,
@@ -92,6 +144,91 @@ impl CloudBackupKeep {
     /// Active cloud provider node ID if enabled AND configured.
     pub(crate) fn active_node_id(&self) -> Option<&'static str> {
         (self.settings.enabled && self.is_provider_configured()).then(|| self.active_replica_id().node_id())
+    }
+
+    /// Concrete active cloud target identity for `KeepMasters` watches:
+    /// binds to the actual configured remote/client plus `target_epoch`,
+    /// ensuring remote switches, disconnects, sign-ins, and disables always
+    /// invalidate in-flight verifications and moves without firing on routine
+    /// OAuth refresh-token rotations for the same signed-in account.
+    pub(crate) fn active_target_identity(&self) -> Option<String> {
+        if !self.settings.enabled || !self.is_provider_configured() {
+            return None;
+        }
+        match self.settings.provider {
+            CloudProvider::Rclone => Some(format!(
+                "{}:{}@{}",
+                CloudReplicaId::Rclone.node_id(),
+                self.settings.rclone_remote.trim(),
+                self.target_epoch
+            )),
+            CloudProvider::GDrive => Some(format!(
+                "{}:{}@{}",
+                CloudReplicaId::GDrive.node_id(),
+                self.settings.gdrive_client_id.as_deref().unwrap_or_default().trim(),
+                self.target_epoch
+            )),
+        }
+    }
+
+    /// Returns a rotated Google Drive refresh token to persist ONLY if `epoch`
+    /// still matches, Google Drive is still selected and connected, and the
+    /// token actually changed.
+    fn rotated_refresh_to_save(&self, epoch: u64, rotated: Option<String>) -> Option<String> {
+        if self.epoch() != epoch
+            || self.settings.provider != CloudProvider::GDrive
+            || self.settings.gdrive_refresh_token.is_none()
+        {
+            return None;
+        }
+        rotated.filter(|rot| self.settings.gdrive_refresh_token.as_deref() != Some(rot.as_str()))
+    }
+
+    /// Applies a completed `cloud_verify_for_release` callback on the worker
+    /// thread. Returns `None` when the callback belongs to a stale epoch or
+    /// target (writing zero receipts and zero refresh tokens); otherwise writes
+    /// verified/invalidated receipts into `lib` and returns `Some(rotated_token)`.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_verify_completion(
+        &mut self,
+        verify_id: u64,
+        epoch: u64,
+        target_identity: &str,
+        node_id: &'static str,
+        receipts: &[(String, Option<i64>)],
+        rotated: Option<String>,
+        lib: &Library,
+    ) -> Option<Option<String>> {
+        self.verify_cancels.remove(&verify_id);
+        if self.epoch() != epoch || self.active_target_identity().as_deref() != Some(target_identity) {
+            return None;
+        }
+        for (hash, verified_at) in receipts {
+            let _ = lib.note_replica(hash, node_id, *verified_at);
+        }
+        let rot = self.rotated_refresh_to_save(epoch, rotated);
+        Some(rot)
+    }
+
+    /// Applies a completed `cloud_start_sync` callback on the worker thread.
+    /// Returns `None` if `epoch` is stale (leaving any newer sync's cancel
+    /// handle and phase untouched); otherwise updates state and returns
+    /// `Some(rotated_token_to_save)`.
+    fn apply_sync_completion(&mut self, epoch: u64, summary: &SyncSummary) -> Option<Option<String>> {
+        if self.epoch() != epoch {
+            return None;
+        }
+        self.sync_cancel = None;
+        self.last_failed = summary.failed;
+        if summary.available_bytes.is_some() {
+            self.available_bytes = summary.available_bytes;
+        }
+        let rot = self.rotated_refresh_to_save(epoch, summary.rotated_refresh.clone());
+        if !summary.failed {
+            self.last_sync_unix = Some(unix_now());
+        }
+        self.phase = summary.phase.clone();
+        Some(rot)
     }
 
     /// Cloud node IDs that are currently inactive (disabled, disconnected, or not selected)
@@ -302,6 +439,10 @@ impl Worker {
         self.cloud.active_node_id()
     }
 
+    pub(crate) fn cloud_active_target_identity(&self) -> Option<String> {
+        self.cloud.active_target_identity()
+    }
+
     fn cloud_refresh_counts(&mut self) {
         let node = self.cloud.active_replica_id().node_id();
         let (covered, total) = count_master_coverage(&self.lib, node);
@@ -337,13 +478,7 @@ impl Worker {
     }
 
     fn cloud_cancel_all(&mut self) {
-        if let Some(tok) = self.cloud.sign_in_cancel.take() {
-            tok.cancel();
-        }
-        if let Some(tok) = self.cloud.sync_cancel.take() {
-            tok.cancel();
-        }
-        self.cloud.epoch = self.cloud.epoch.wrapping_add(1);
+        self.cloud.cancel_all();
     }
 
     fn cloud_masters_dir(&self) -> PathBuf {
@@ -363,9 +498,8 @@ impl Worker {
             return;
         }
         if !on {
-            if let Some(tok) = self.cloud.sync_cancel.take() {
-                tok.cancel();
-            }
+            self.cloud_cancel_all();
+            self.cloud.bump_target_epoch();
             self.cloud.phase = CloudBackupPhase::Idle;
         } else {
             self.cloud.last_attempt = None;
@@ -380,6 +514,7 @@ impl Worker {
             return;
         }
         self.cloud_cancel_all();
+        self.cloud.bump_target_epoch();
         if !self.cloud_save(|c| c.provider = provider) {
             return;
         }
@@ -411,6 +546,7 @@ impl Worker {
             return;
         }
         self.cloud_cancel_all();
+        self.cloud.bump_target_epoch();
         let _ = self.lib.clear_node_replicas(CloudReplicaId::Rclone.node_id());
         if !self.cloud_save(|c| c.rclone_remote = trimmed) {
             return;
@@ -440,6 +576,7 @@ impl Worker {
             None => self.cloud.settings.gdrive_client_secret.clone(),
         };
         self.cloud_cancel_all();
+        self.cloud.bump_target_epoch();
         if !self.cloud_save(|c| {
             c.provider = CloudProvider::GDrive;
             c.gdrive_client_id = Some(client_id.clone());
@@ -453,7 +590,7 @@ impl Worker {
         self.cloud.phase = CloudBackupPhase::SigningIn;
         self.cloud_publish();
 
-        let epoch = self.cloud.epoch;
+        let epoch = self.cloud.epoch();
         let later = self.later_tx.clone();
         let client = DesktopClient { client_id, client_secret: secret_to_use };
         self.streaming.rt.spawn(async move {
@@ -469,12 +606,13 @@ impl Worker {
             .await;
 
             let _ = later.send(Later::new("cloud gdrive sign-in", move |w| {
-                if w.cloud.epoch != epoch {
+                if w.cloud.epoch() != epoch {
                     return;
                 }
                 w.cloud.sign_in_cancel = None;
                 match result {
                     Ok((refresh, avail)) => {
+                        w.cloud.bump_target_epoch();
                         let _ = w.lib.clear_node_replicas(CloudReplicaId::GDrive.node_id());
                         w.cloud_save(|c| {
                             c.gdrive_refresh_token = Some(refresh);
@@ -505,7 +643,8 @@ impl Worker {
         if let Some(tok) = self.cloud.sign_in_cancel.take() {
             tok.cancel();
         }
-        self.cloud.epoch = self.cloud.epoch.wrapping_add(1);
+        self.cloud.cancel_verify_all();
+        self.cloud.bump_epoch();
         if matches!(self.cloud.phase, CloudBackupPhase::SigningIn) {
             self.cloud.phase = CloudBackupPhase::Idle;
             self.cloud_publish();
@@ -514,6 +653,7 @@ impl Worker {
 
     pub(crate) fn cloud_gdrive_disconnect(&mut self) {
         self.cloud_cancel_all();
+        self.cloud.bump_target_epoch();
         let _ = self.lib.clear_node_replicas(CloudReplicaId::GDrive.node_id());
         self.cloud_save(|c| {
             c.gdrive_refresh_token = None;
@@ -530,7 +670,8 @@ impl Worker {
         if let Some(tok) = self.cloud.sync_cancel.take() {
             tok.cancel();
         }
-        self.cloud.epoch = self.cloud.epoch.wrapping_add(1);
+        self.cloud.cancel_verify_all();
+        self.cloud.bump_epoch();
         if self.cloud.view().is_busy() {
             self.cloud.phase = CloudBackupPhase::Idle;
             self.cloud_publish();
@@ -583,10 +724,11 @@ impl Worker {
         self.cloud.phase = CloudBackupPhase::Scanning;
         self.cloud_publish();
 
-        let epoch = self.cloud.epoch;
+        let epoch = self.cloud.epoch();
+        let epoch_atomic = self.cloud.epoch_handle();
         let lib = self.lib.clone();
         let masters_dir = self.cloud_masters_dir();
-        let low_bandwidth = self.state.read().prefs.is_low_bandwidth();
+        let low_bandwidth = self.effective_low_bandwidth();
         let config = CloudConfig {
             low_bandwidth,
             upload_kbps: self.cloud.settings.upload_kbps,
@@ -594,25 +736,25 @@ impl Worker {
         let later = self.later_tx.clone();
 
         self.streaming.rt.spawn(async move {
-            let summary = run_sync_job(target, lib, masters_dir, config, trigger, cancel, later.clone(), epoch).await;
+            let summary = run_sync_job(
+                target,
+                lib,
+                masters_dir,
+                config,
+                trigger,
+                cancel,
+                later.clone(),
+                epoch,
+                epoch_atomic,
+            )
+            .await;
             let _ = later.send(Later::new("cloud backup finish", move |w| {
-                if w.cloud.epoch != epoch {
+                let Some(rotated) = w.cloud.apply_sync_completion(epoch, &summary) else {
                     return;
+                };
+                if let Some(rot) = rotated {
+                    w.cloud_save(|c| c.gdrive_refresh_token = Some(rot));
                 }
-                w.cloud.sync_cancel = None;
-                w.cloud.last_failed = summary.failed;
-                if summary.available_bytes.is_some() {
-                    w.cloud.available_bytes = summary.available_bytes;
-                }
-                if let Some(rotated) = summary.rotated_refresh
-                    && w.cloud.settings.gdrive_refresh_token.as_deref() != Some(rotated.as_str())
-                {
-                    w.cloud_save(|c| c.gdrive_refresh_token = Some(rotated));
-                }
-                if !summary.failed {
-                    w.cloud.last_sync_unix = Some(unix_now());
-                }
-                w.cloud.phase = summary.phase;
                 w.cloud_refresh_counts();
                 w.cloud_publish();
                 if summary.changed_replicas {
@@ -672,7 +814,9 @@ impl Worker {
         hashes: Vec<String>,
         done: impl FnOnce(&mut Worker, HashSet<String>, Option<String>) + Send + 'static,
     ) {
-        let Some(node_id) = self.cloud.active_node_id() else {
+        let (Some(node_id), Some(target_identity)) =
+            (self.cloud.active_node_id(), self.cloud.active_target_identity())
+        else {
             done(self, HashSet::new(), None);
             return;
         };
@@ -690,7 +834,9 @@ impl Worker {
         let lib = self.lib.clone();
         let masters_dir = self.cloud_masters_dir();
         let later = self.later_tx.clone();
-        let cancel = CancellationToken::new();
+        let (verify_id, cancel) = self.cloud.register_verify_cancel();
+        let epoch = self.cloud.epoch();
+        let epoch_atomic = self.cloud.epoch_handle();
 
         self.streaming.rt.spawn(async move {
             let local = tokio::task::spawn_blocking({
@@ -703,19 +849,32 @@ impl Worker {
             let by_hash: HashMap<String, Master> = local.into_iter().map(|m| (m.hash.clone(), m)).collect();
             let t = target.as_target();
             let mut verified = HashSet::new();
+            let mut receipt_updates: Vec<(String, Option<i64>)> = Vec::new();
             let mut failure: Option<String> = None;
 
             for hash in hashes {
+                if cancel.is_cancelled() || epoch_atomic.load(Ordering::Acquire) != epoch {
+                    verified.clear();
+                    receipt_updates.clear();
+                    failure = Some("cancelled".to_owned());
+                    break;
+                }
                 let Some(master) = by_hash.get(&hash) else {
                     continue;
                 };
                 match t.verify(&masters_dir, master, &cancel).await {
                     Ok(receipt) => {
-                        let _ = lib.note_replica(&receipt.file_hash, receipt.node_id, Some(receipt.verified_at));
+                        receipt_updates.push((receipt.file_hash, Some(receipt.verified_at)));
                         verified.insert(hash);
                     }
+                    Err(CloudError::Cancelled) => {
+                        verified.clear();
+                        receipt_updates.clear();
+                        failure = Some("cancelled".to_owned());
+                        break;
+                    }
                     Err(CloudError::Missing | CloudError::Integrity) => {
-                        let _ = lib.note_replica(&hash, node_id, None);
+                        receipt_updates.push((hash, None));
                     }
                     Err(e) => {
                         if failure.is_none() {
@@ -724,11 +883,25 @@ impl Worker {
                     }
                 }
             }
-            let rotated = target.rotated_refresh_token().await;
+            let rotated = if cancel.is_cancelled() || epoch_atomic.load(Ordering::Acquire) != epoch {
+                None
+            } else {
+                target.rotated_refresh_token().await
+            };
             let _ = later.send(Later::new("cloud verify for release", move |w| {
-                if let Some(rot) = rotated
-                    && w.cloud.settings.gdrive_refresh_token.as_deref() != Some(rot.as_str())
-                {
+                let Some(rot_to_save) = w.cloud.apply_verify_completion(
+                    verify_id,
+                    epoch,
+                    &target_identity,
+                    node_id,
+                    &receipt_updates,
+                    rotated,
+                    &w.lib,
+                ) else {
+                    done(w, HashSet::new(), Some("cancelled".to_owned()));
+                    return;
+                };
+                if let Some(rot) = rot_to_save {
                     w.cloud_save(|c| c.gdrive_refresh_token = Some(rot));
                 }
                 w.cloud_refresh_counts();
@@ -737,6 +910,30 @@ impl Worker {
             }));
         });
     }
+}
+
+fn sync_stale(cancel: &CancellationToken, epoch_atomic: &AtomicU64, epoch: u64) -> bool {
+    cancel.is_cancelled() || epoch_atomic.load(Ordering::Acquire) != epoch
+}
+
+fn early_metered_pause(
+    local: &[Master],
+    confirmed: &HashSet<String>,
+    config: CloudConfig,
+    trigger: Trigger,
+) -> Option<CloudBackupPhase> {
+    if !config.low_bandwidth || trigger != Trigger::Automatic {
+        return None;
+    }
+    let mut pending = 0usize;
+    let mut pending_bytes = 0u64;
+    for m in local {
+        if !confirmed.contains(&m.hash) {
+            pending += 1;
+            pending_bytes = pending_bytes.saturating_add(m.size_bytes);
+        }
+    }
+    Some(CloudBackupPhase::PausedMetered { pending, pending_bytes })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -749,6 +946,7 @@ async fn run_sync_job(
     cancel: CancellationToken,
     later: crossbeam_channel::Sender<Later>,
     epoch: u64,
+    epoch_atomic: Arc<AtomicU64>,
 ) -> SyncSummary {
     let t = target.as_target();
     let node_id = t.id().node_id();
@@ -761,22 +959,38 @@ async fn run_sync_job(
     .unwrap_or_default();
 
     let confirmed = lib.node_replica_hashes(node_id).unwrap_or_default();
+    // Pause automatic metered/low-bandwidth runs BEFORE listing or running
+    // remote hash verification (`rclone hashsum --download` can pull GiBs!).
+    if let Some(phase) = early_metered_pause(&local, &confirmed, config, trigger) {
+        return SyncSummary {
+            phase,
+            available_bytes: None,
+            rotated_refresh: None,
+            changed_replicas: false,
+            failed: false,
+        };
+    }
     let inventory = match t.list(&cancel).await {
         Ok(list) => list,
         Err(CloudError::Cancelled) => {
             return SyncSummary {
                 phase: CloudBackupPhase::Idle,
                 available_bytes: None,
-                rotated_refresh: target.rotated_refresh_token().await,
+                rotated_refresh: None,
                 changed_replicas: false,
                 failed: false,
             };
         }
         Err(e) => {
+            let rotated = if sync_stale(&cancel, &epoch_atomic, epoch) {
+                None
+            } else {
+                target.rotated_refresh_token().await
+            };
             return SyncSummary {
                 phase: CloudBackupPhase::Error(format_cloud_error(&e)),
                 available_bytes: None,
-                rotated_refresh: target.rotated_refresh_token().await,
+                rotated_refresh: rotated,
                 changed_replicas: false,
                 failed: true,
             };
@@ -787,10 +1001,15 @@ async fn run_sync_job(
     let plan = match BackupPlan::new(&local, &confirmed, Some(&inventory), available_bytes, config, trigger) {
         Ok(p) => p,
         Err(e) => {
+            let rotated = if sync_stale(&cancel, &epoch_atomic, epoch) {
+                None
+            } else {
+                target.rotated_refresh_token().await
+            };
             return SyncSummary {
                 phase: CloudBackupPhase::Error(format_cloud_error(&e)),
                 available_bytes,
-                rotated_refresh: target.rotated_refresh_token().await,
+                rotated_refresh: rotated,
                 changed_replicas: false,
                 failed: true,
             };
@@ -798,35 +1017,66 @@ async fn run_sync_job(
     };
 
     let mut changed_replicas = false;
-    for stale in &plan.invalidate {
-        if lib.note_replica(stale, node_id, None).is_ok() {
-            changed_replicas = true;
+    if !plan.invalidate.is_empty() {
+        if sync_stale(&cancel, &epoch_atomic, epoch) {
+            return SyncSummary {
+                phase: CloudBackupPhase::Idle,
+                available_bytes,
+                rotated_refresh: None,
+                changed_replicas,
+                failed: false,
+            };
         }
+        let invalidations = plan.invalidate.clone();
+        let _ = later.send(Later::new("cloud backup invalidate", move |w| {
+            if w.cloud.epoch() != epoch {
+                return;
+            }
+            for stale in invalidations {
+                let _ = w.lib.note_replica(&stale, node_id, None);
+            }
+        }));
+        changed_replicas = true;
     }
 
     let mut to_upload = plan.upload.clone();
     // Verify size-matched remote entries that lack a local confirmation receipt.
     for candidate in &plan.verify {
-        if cancel.is_cancelled() {
+        if sync_stale(&cancel, &epoch_atomic, epoch) {
             return SyncSummary {
                 phase: CloudBackupPhase::Idle,
                 available_bytes,
-                rotated_refresh: target.rotated_refresh_token().await,
+                rotated_refresh: None,
                 changed_replicas,
                 failed: false,
             };
         }
         match t.verify(&masters_dir, candidate, &cancel).await {
             Ok(receipt) => {
-                if lib.note_replica(&receipt.file_hash, receipt.node_id, Some(receipt.verified_at)).is_ok() {
-                    changed_replicas = true;
+                if sync_stale(&cancel, &epoch_atomic, epoch) {
+                    return SyncSummary {
+                        phase: CloudBackupPhase::Idle,
+                        available_bytes,
+                        rotated_refresh: None,
+                        changed_replicas,
+                        failed: false,
+                    };
                 }
+                let _ = later.send(Later::new("cloud backup verify receipt", move |w| {
+                    if w.cloud.epoch() != epoch {
+                        return;
+                    }
+                    let _ = w.lib.note_replica(&receipt.file_hash, receipt.node_id, Some(receipt.verified_at));
+                    w.cloud_refresh_counts();
+                    w.cloud_publish();
+                }));
+                changed_replicas = true;
             }
             Err(CloudError::Cancelled) => {
                 return SyncSummary {
                     phase: CloudBackupPhase::Idle,
                     available_bytes,
-                    rotated_refresh: target.rotated_refresh_token().await,
+                    rotated_refresh: None,
                     changed_replicas,
                     failed: false,
                 };
@@ -835,10 +1085,15 @@ async fn run_sync_job(
                 to_upload.push(candidate.clone());
             }
             Err(e) => {
+                let rotated = if sync_stale(&cancel, &epoch_atomic, epoch) {
+                    None
+                } else {
+                    target.rotated_refresh_token().await
+                };
                 return SyncSummary {
                     phase: CloudBackupPhase::Error(format_cloud_error(&e)),
                     available_bytes,
-                    rotated_refresh: target.rotated_refresh_token().await,
+                    rotated_refresh: rotated,
                     changed_replicas,
                     failed: true,
                 };
@@ -857,10 +1112,15 @@ async fn run_sync_job(
                 available_bytes,
             },
         };
+        let rotated = if sync_stale(&cancel, &epoch_atomic, epoch) {
+            None
+        } else {
+            target.rotated_refresh_token().await
+        };
         return SyncSummary {
             phase,
             available_bytes,
-            rotated_refresh: target.rotated_refresh_token().await,
+            rotated_refresh: rotated,
             changed_replicas,
             failed: false,
         };
@@ -868,11 +1128,11 @@ async fn run_sync_job(
 
     let total = to_upload.len();
     for (idx, master) in to_upload.iter().enumerate() {
-        if cancel.is_cancelled() {
+        if sync_stale(&cancel, &epoch_atomic, epoch) {
             return SyncSummary {
                 phase: CloudBackupPhase::Idle,
                 available_bytes,
-                rotated_refresh: target.rotated_refresh_token().await,
+                rotated_refresh: None,
                 changed_replicas,
                 failed: false,
             };
@@ -886,7 +1146,7 @@ async fn run_sync_job(
             }
             *guard = Instant::now();
             let _ = later_p.send(Later::new("cloud backup progress", move |w| {
-                if w.cloud.epoch != epoch {
+                if w.cloud.epoch() != epoch {
                     return;
                 }
                 w.cloud.phase = CloudBackupPhase::Syncing {
@@ -902,14 +1162,22 @@ async fn run_sync_job(
 
         match t.upload(&masters_dir, master, config, &progress, &cancel).await {
             Ok(receipt) => {
-                if lib.note_replica(&receipt.file_hash, receipt.node_id, Some(receipt.verified_at)).is_ok() {
-                    changed_replicas = true;
+                if sync_stale(&cancel, &epoch_atomic, epoch) {
+                    return SyncSummary {
+                        phase: CloudBackupPhase::Idle,
+                        available_bytes,
+                        rotated_refresh: None,
+                        changed_replicas,
+                        failed: false,
+                    };
                 }
+                changed_replicas = true;
                 let done_after = idx + 1;
                 let _ = later.send(Later::new("cloud backup file done", move |w| {
-                    if w.cloud.epoch != epoch {
+                    if w.cloud.epoch() != epoch {
                         return;
                     }
+                    let _ = w.lib.note_replica(&receipt.file_hash, receipt.node_id, Some(receipt.verified_at));
                     w.cloud_refresh_counts();
                     w.cloud.phase = CloudBackupPhase::Syncing {
                         done: done_after,
@@ -924,16 +1192,21 @@ async fn run_sync_job(
                 return SyncSummary {
                     phase: CloudBackupPhase::Idle,
                     available_bytes,
-                    rotated_refresh: target.rotated_refresh_token().await,
+                    rotated_refresh: None,
                     changed_replicas,
                     failed: false,
                 };
             }
             Err(e) => {
+                let rotated = if sync_stale(&cancel, &epoch_atomic, epoch) {
+                    None
+                } else {
+                    target.rotated_refresh_token().await
+                };
                 return SyncSummary {
                     phase: CloudBackupPhase::Error(format_cloud_error(&e)),
                     available_bytes,
-                    rotated_refresh: target.rotated_refresh_token().await,
+                    rotated_refresh: rotated,
                     changed_replicas,
                     failed: true,
                 };
@@ -941,10 +1214,15 @@ async fn run_sync_job(
         }
     }
 
+    let rotated = if sync_stale(&cancel, &epoch_atomic, epoch) {
+        None
+    } else {
+        target.rotated_refresh_token().await
+    };
     SyncSummary {
         phase: CloudBackupPhase::Idle,
         available_bytes,
-        rotated_refresh: target.rotated_refresh_token().await,
+        rotated_refresh: rotated,
         changed_replicas,
         failed: false,
     }
@@ -1013,5 +1291,271 @@ mod tests {
         assert_eq!(found[0].hash, hash);
         assert_eq!(found[0].rel_path, "Artist/Album/01 - Song.flac");
         assert_eq!(found[0].size_bytes, 17);
+    }
+
+    #[test]
+    fn rclone_remote_switch_cancels_verify_changes_identity_and_rejects_stale_receipts() {
+        let lib = Library::open_in_memory().unwrap();
+        let hash = "b".repeat(64);
+        let artist = lib.upsert_artist(&nikgob_core::model::Artist::new("Artist")).unwrap();
+        let credit = nikgob_core::model::ArtistCredit::single(artist.name.clone(), Some(artist.id));
+        let tr = lib.upsert_track(&nikgob_core::model::Track::new("Song", credit)).unwrap();
+        lib.put_master(&nikgob_core::model::Master {
+            track_id: tr.id,
+            codec: nikgob_core::model::Codec::Flac,
+            file_hash: hash.clone(),
+            size_bytes: 123,
+            origin: None,
+            file_path: None,
+            replicas: Vec::new(),
+        })
+        .unwrap();
+
+        let mut keep = CloudBackupKeep::default();
+        keep.settings.enabled = true;
+        keep.settings.provider = CloudProvider::Rclone;
+        keep.settings.rclone_remote = "remoteA:masters".into();
+
+        let epoch_a = keep.epoch();
+        let target_a = keep.active_target_identity().expect("active rclone target");
+        let (verify_id, verify_tok) = keep.register_verify_cancel();
+        assert!(!verify_tok.is_cancelled());
+
+        // Switch rclone remote from A -> B (mirrors `cloud_set_rclone_remote`).
+        keep.cancel_all();
+        keep.bump_target_epoch();
+        let _ = lib.clear_node_replicas(CloudReplicaId::Rclone.node_id());
+        keep.settings.rclone_remote = "remoteB:masters".into();
+
+        assert!(verify_tok.is_cancelled(), "remote switch must cancel in-flight verification");
+        assert_ne!(keep.epoch(), epoch_a);
+        let target_b = keep.active_target_identity().expect("active new rclone target");
+        assert_ne!(target_a, target_b, "KeepMasters watch identity must change across rclone remotes");
+
+        // Even switching back B -> A must produce a distinct target identity.
+        keep.cancel_all();
+        keep.bump_target_epoch();
+        keep.settings.rclone_remote = "remoteA:masters".into();
+        let target_a2 = keep.active_target_identity().expect("reactivated rclone target");
+        assert_ne!(target_a, target_a2);
+
+        // Late verification completion from remote A's epoch must write ZERO receipts.
+        let applied = keep.apply_verify_completion(
+            verify_id,
+            epoch_a,
+            &target_a,
+            CloudReplicaId::Rclone.node_id(),
+            &[(hash.clone(), Some(1_700_000_000_000))],
+            None,
+            &lib,
+        );
+        assert!(applied.is_none(), "stale verify callback must be rejected");
+        assert!(
+            lib.node_replica_hashes(CloudReplicaId::Rclone.node_id()).unwrap().is_empty(),
+            "stale verify callback must never write receipts into SQLite"
+        );
+    }
+
+    #[test]
+    fn gdrive_disconnect_and_account_switch_guard_refresh_token_and_receipts() {
+        let lib = Library::open_in_memory().unwrap();
+        let hash = "c".repeat(64);
+        let artist = lib.upsert_artist(&nikgob_core::model::Artist::new("Artist")).unwrap();
+        let credit = nikgob_core::model::ArtistCredit::single(artist.name.clone(), Some(artist.id));
+        let tr = lib.upsert_track(&nikgob_core::model::Track::new("Song", credit)).unwrap();
+        lib.put_master(&nikgob_core::model::Master {
+            track_id: tr.id,
+            codec: nikgob_core::model::Codec::Flac,
+            file_hash: hash.clone(),
+            size_bytes: 123,
+            origin: None,
+            file_path: None,
+            replicas: Vec::new(),
+        })
+        .unwrap();
+
+        let mut keep = CloudBackupKeep::default();
+        keep.settings.enabled = true;
+        keep.settings.provider = CloudProvider::GDrive;
+        keep.settings.gdrive_client_id = Some("cid-1".into());
+        keep.settings.gdrive_refresh_token = Some("refresh-old".into());
+
+        // Routine refresh-token rotation in the same epoch succeeds and keeps
+        // the KeepMasters watch target identity stable.
+        let epoch0 = keep.epoch();
+        let target0 = keep.active_target_identity().expect("active gdrive target");
+        let (vid0, _tok0) = keep.register_verify_cancel();
+        let rot = keep.apply_verify_completion(
+            vid0,
+            epoch0,
+            &target0,
+            CloudReplicaId::GDrive.node_id(),
+            &[(hash.clone(), Some(1_700_000_000_000))],
+            Some("refresh-rotated".into()),
+            &lib,
+        );
+        assert_eq!(rot, Some(Some("refresh-rotated".into())));
+        keep.settings.gdrive_refresh_token = Some("refresh-rotated".into());
+        assert_eq!(keep.active_target_identity().as_deref(), Some(target0.as_str()));
+        assert!(lib.node_replica_hashes(CloudReplicaId::GDrive.node_id()).unwrap().contains(&hash));
+
+        // Start another verify, then disconnect Google Drive mid-flight.
+        let epoch1 = keep.epoch();
+        let target1 = keep.active_target_identity().unwrap();
+        let (vid1, tok1) = keep.register_verify_cancel();
+        keep.cancel_all();
+        keep.bump_target_epoch();
+        let _ = lib.clear_node_replicas(CloudReplicaId::GDrive.node_id());
+        keep.settings.gdrive_refresh_token = None;
+
+        assert!(tok1.is_cancelled(), "disconnect must cancel in-flight verify");
+        assert_eq!(keep.active_target_identity(), None);
+
+        // Late callback from before disconnect must neither resurrect the token nor write receipts.
+        let late = keep.apply_verify_completion(
+            vid1,
+            epoch1,
+            &target1,
+            CloudReplicaId::GDrive.node_id(),
+            &[(hash.clone(), Some(1_700_000_000_123))],
+            Some("refresh-zombie".into()),
+            &lib,
+        );
+        assert!(late.is_none());
+        assert_eq!(keep.settings.gdrive_refresh_token, None);
+        assert!(lib.node_replica_hashes(CloudReplicaId::GDrive.node_id()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn disable_and_reenable_bumps_epoch_protecting_restarted_sync() {
+        let mut keep = CloudBackupKeep::default();
+        keep.settings.enabled = true;
+        keep.settings.provider = CloudProvider::GDrive;
+        keep.settings.gdrive_client_id = Some("cid".into());
+        keep.settings.gdrive_refresh_token = Some("tok".into());
+
+        // Start sync #1.
+        let sync1_tok = CancellationToken::new();
+        keep.sync_cancel = Some(sync1_tok.clone());
+        keep.phase = CloudBackupPhase::Scanning;
+        let epoch1 = keep.epoch();
+
+        // Disable cloud backup (mirrors `cloud_set_enabled(false)`).
+        keep.settings.enabled = false;
+        keep.cancel_all();
+        keep.bump_target_epoch();
+        keep.phase = CloudBackupPhase::Idle;
+        assert!(sync1_tok.is_cancelled());
+        assert!(keep.sync_cancel.is_none());
+        assert_ne!(keep.epoch(), epoch1);
+
+        // Quickly re-enable and start sync #2 before sync #1's callback lands.
+        keep.settings.enabled = true;
+        let sync2_tok = CancellationToken::new();
+        keep.sync_cancel = Some(sync2_tok.clone());
+        keep.phase = CloudBackupPhase::Scanning;
+        let epoch2 = keep.epoch();
+
+        // Late completion from cancelled sync #1 must be ignored completely.
+        let stale_summary = SyncSummary {
+            phase: CloudBackupPhase::Error("stale error".into()),
+            available_bytes: Some(0),
+            rotated_refresh: Some("stale-tok".into()),
+            changed_replicas: false,
+            failed: true,
+        };
+        assert!(keep.apply_sync_completion(epoch1, &stale_summary).is_none());
+        assert!(keep.sync_cancel.is_some(), "sync #2 cancel handle must not be clobbered");
+        assert!(!sync2_tok.is_cancelled());
+        assert_eq!(keep.phase, CloudBackupPhase::Scanning);
+
+        // Sync #2 completion at `epoch2` applies cleanly.
+        let fresh_summary = SyncSummary {
+            phase: CloudBackupPhase::Idle,
+            available_bytes: Some(42),
+            rotated_refresh: None,
+            changed_replicas: false,
+            failed: false,
+        };
+        assert!(keep.apply_sync_completion(epoch2, &fresh_summary).is_some());
+        assert!(keep.sync_cancel.is_none());
+        assert_eq!(keep.phase, CloudBackupPhase::Idle);
+        assert_eq!(keep.available_bytes, Some(42));
+    }
+
+    #[test]
+    fn runtime_cloud_commands_disable_enable_and_remote_switch_update_state_and_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        let mut settings = Settings::default();
+        settings.cloud.enabled = true;
+        settings.cloud.provider = CloudProvider::Rclone;
+        settings.cloud.rclone_remote = "remoteA:masters".into();
+        settings.save(&settings_path).unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let rt = crate::Runtime::start(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: Vec::new(),
+                library_dir: dir.path().join("Music"),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: Some(settings_path.clone()),
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(|| {}),
+        );
+
+        let wait_cloud = |what: &str, f: &dyn Fn(&CloudBackupView) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                {
+                    let s = rt.state();
+                    if f(&s.cloud_backup) {
+                        return;
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        wait_cloud("initial rclone config loaded", &|c| {
+            c.enabled && c.provider == CloudProvider::Rclone && c.rclone_remote == "remoteA:masters"
+        });
+
+        rt.send(nikgob_view::Command::CloudBackupSetRcloneRemote("remoteB:masters".into()));
+        wait_cloud("rclone remote switched to remoteB", &|c| c.rclone_remote == "remoteB:masters");
+
+        rt.send(nikgob_view::Command::CloudBackupSetEnabled(false));
+        wait_cloud("cloud backup disabled", &|c| !c.enabled && c.phase == CloudBackupPhase::Idle);
+
+        rt.send(nikgob_view::Command::CloudBackupSetEnabled(true));
+        wait_cloud("cloud backup re-enabled", &|c| c.enabled);
+
+        let saved = Settings::load(&settings_path).unwrap();
+        assert!(saved.cloud.enabled);
+        assert_eq!(saved.cloud.rclone_remote, "remoteB:masters");
+        rt.shutdown();
+    }
+
+    #[test]
+    fn early_metered_pause_halts_automatic_sync_before_remote_list_or_verify() {
+        let local = vec![
+            Master { hash: "a".repeat(64), rel_path: "a.flac".into(), size_bytes: 100 },
+            Master { hash: "b".repeat(64), rel_path: "b.flac".into(), size_bytes: 250 },
+        ];
+        let confirmed = HashSet::from(["a".repeat(64)]);
+        let metered = CloudConfig { low_bandwidth: true, upload_kbps: 0 };
+        let unmetered = CloudConfig { low_bandwidth: false, upload_kbps: 0 };
+
+        assert_eq!(
+            early_metered_pause(&local, &confirmed, metered, Trigger::Automatic),
+            Some(CloudBackupPhase::PausedMetered { pending: 1, pending_bytes: 250 }),
+        );
+        assert_eq!(early_metered_pause(&local, &confirmed, metered, Trigger::Manual), None);
+        assert_eq!(early_metered_pause(&local, &confirmed, unmetered, Trigger::Automatic), None);
     }
 }

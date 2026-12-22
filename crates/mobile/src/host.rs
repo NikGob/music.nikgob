@@ -16,7 +16,22 @@ use nikgob_view::{Command, MeshKind, Prefs, ViewState};
 
 use crate::bridge::{MediaNotice, NoticeTracker, RuntimeDispatch, SystemBridge};
 
-pub use nikgob_mesh::{rebind_sockets, set_socket_binder};
+pub use nikgob_mesh::SocketBinder;
+
+/// Registers a platform socket binder for both home-network mesh UDP sockets
+/// and non-loopback LAN API TCP listeners (e.g. Android physical Wi-Fi binding
+/// while a VPN is active).
+pub fn set_socket_binder(binder: SocketBinder) {
+    nikgob_mesh::set_socket_binder(Arc::clone(&binder));
+    nikgob_api::set_socket_binder(binder);
+}
+
+/// Re-invokes the registered socket binder on both open mesh UDP sockets and
+/// any active non-loopback API TCP listener.
+pub fn rebind_sockets() {
+    nikgob_mesh::rebind_sockets();
+    nikgob_api::rebind_sockets();
+}
 pub use nikgob_runtime::{WebLogin, WebLoginError};
 pub use nikgob_core::streaming::Service;
 pub use nikgob_view::InstallUpdateRequest;
@@ -50,6 +65,10 @@ pub struct PhoneConfig {
     /// internet at launch) without permanently disabling online lookups once
     /// connectivity returns.
     pub network_offline: bool,
+    /// Start with `ViewState::network_metered = true` (e.g., OS reports a
+    /// cellular or metered network at launch) so background crawlers and bulk
+    /// replication stay paused until unmetered connectivity returns.
+    pub network_metered: bool,
     /// Run without opening an audio output device (headless / screenshot runs).
     pub no_audio: bool,
     /// Launch Spotify PKCE in the platform browser. Returns false if unavailable.
@@ -70,6 +89,7 @@ impl PhoneConfig {
             enable_api: true,
             offline: false,
             network_offline: false,
+            network_metered: false,
             no_audio: false,
             spotify_browser: None,
             streams: None,
@@ -169,6 +189,7 @@ pub struct PhoneHost {
     pub window: Arc<Mutex<Option<egui::Context>>>,
     pub covers_cache_dir: PathBuf,
     offline: Arc<AtomicBool>,
+    metered: Arc<AtomicBool>,
     covers_offline: Arc<AtomicBool>,
     api: Mutex<Option<nikgob_api::ApiHandle>>,
     mesh: Mutex<Option<nikgob_mesh::MeshHandle>>,
@@ -274,6 +295,10 @@ impl PhoneHost {
                 background_compute: false,
                 userdata_export: false,
                 initial_network_offline: cfg.network_offline,
+                initial_network_metered: cfg.network_metered,
+                // Mobile downloads directly from Spotify/YouTube streams without
+                // FLAC/Qobuz/Tidal/Soulseek/Torrent acquisition or local masters.
+                stream_only_downloads: true,
                 ..RuntimeOptions::default()
             },
         );
@@ -282,7 +307,7 @@ impl PhoneHost {
         }
 
         let bridge = Arc::new(SystemBridge::new());
-        bridge.set_wake(repaint_only);
+        bridge.set_wake(Arc::clone(&repaint_only));
         bridge.attach_runtime(Arc::new(HandleDispatch(runtime.handle())));
 
         let api = if cfg.enable_api {
@@ -290,7 +315,7 @@ impl PhoneHost {
                 runtime: runtime.handle(),
                 library: library.clone(),
                 wake: api_wake.clone(),
-                media_roots: Vec::new(),
+                media_roots: vec![paths.covers_cache.clone()],
             }) {
                 Ok(a) => Some(a),
                 Err(e) => {
@@ -329,12 +354,18 @@ impl PhoneHost {
         };
 
         let offline = Arc::new(AtomicBool::new(cfg.network_offline));
+        let metered = Arc::new(AtomicBool::new(cfg.network_metered));
         let covers_offline = Arc::new(AtomicBool::new({
             let s = runtime.state();
-            cfg.offline || s.network_offline || s.prefs.offline_mode || !s.prefs.allow_bg_enrichment()
+            covers_offline_for(cfg.offline, &s)
         }));
         let notice_thread = spawn_notice_watcher(
-            runtime.handle(), Arc::clone(&notice), paths.covers_cache.clone(), Arc::clone(&covers_offline), cfg.offline,
+            runtime.handle(),
+            Arc::clone(&notice),
+            paths.covers_cache.clone(),
+            Arc::clone(&covers_offline),
+            Arc::clone(&repaint_only),
+            cfg.offline,
         );
 
         Ok(Self {
@@ -345,6 +376,7 @@ impl PhoneHost {
             window,
             covers_cache_dir: paths.covers_cache,
             offline,
+            metered,
             covers_offline,
             api: Mutex::new(api),
             mesh: Mutex::new(mesh),
@@ -376,12 +408,18 @@ impl PhoneHost {
         );
         nikgob_md3e::Theme::new(nikgob_md3e::ColorScheme::baseline(true), true).install(ctx);
         *self.window.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx.clone());
+        if let Some(m) = self.mesh.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            m.set_backgrounded(false);
+        }
     }
 
     /// Detaches the UI context when a surface is destroyed while background
     /// playback stays alive.
     pub fn detach_ui(&self) {
         *self.window.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(m) = self.mesh.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            m.set_backgrounded(true);
+        }
     }
 
     /// Updates platform internet connectivity state: stops web-cover HTTP
@@ -399,6 +437,19 @@ impl PhoneHost {
             }
             self.notice.republish();
         }
+    }
+
+    /// Updates whether the active network is metered (cellular / hotspot) so
+    /// the runtime and mesh can throttle background work and bulk replication.
+    pub fn set_network_metered(&self, metered: bool) {
+        self.metered.store(metered, Ordering::Release);
+        self.runtime.send(Command::SetNetworkMetered(metered));
+    }
+
+    /// Updates both online and metered network flags together.
+    pub fn set_network_state(&self, online: bool, metered: bool) {
+        self.set_network_online(online);
+        self.set_network_metered(metered);
     }
 
     /// Registers an interactive sign-in window handler (for example Android's
@@ -475,11 +526,16 @@ impl PhoneHost {
     }
 }
 
+fn covers_offline_for(disabled: bool, state: &ViewState) -> bool {
+    disabled || state.network_offline || state.prefs.offline_mode
+}
+
 fn spawn_notice_watcher(
     handle: RuntimeHandle,
     signal: Arc<NoticeSignal>,
     covers_cache_dir: PathBuf,
     covers_offline: Arc<AtomicBool>,
+    repaint: Arc<dyn Fn() + Send + Sync>,
     disabled: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -502,8 +558,11 @@ fn spawn_notice_watcher(
                 };
                 {
                     let s = handle.state();
-                    let blocked = disabled || s.network_offline || s.prefs.offline_mode || !s.prefs.allow_bg_enrichment();
-                    covers_offline.store(blocked, Ordering::Release);
+                    let blocked = covers_offline_for(disabled, &s);
+                    let was_blocked = covers_offline.swap(blocked, Ordering::AcqRel);
+                    if was_blocked && !blocked {
+                        repaint();
+                    }
                 }
                 let Some(sink) = sink else { continue };
                 if force {
@@ -599,7 +658,9 @@ fn import_setup(
     );
     cfg.masters_dir = prefs.masters_dir.clone();
     cfg.opus_bitrate_kbps = prefs.opus_bitrate;
-    cfg.skip_masters = prefs.phone_opus_only;
+    cfg.skip_masters = true;
+    cfg.stream_downloads_permanent = true;
+    cfg.work_dir = paths.data.join("tmp").join("cue");
     cfg.fetch_lyrics = !offline;
     cfg.fetch_cover_online = !offline;
     nikgob_runtime::ImportSetup {
@@ -739,11 +800,122 @@ mod tests {
     }
 
     #[test]
+    fn phone_downloads_spotify_and_youtube_without_flac_sources_or_masters() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = Prefs { like_downloads: false, ..Prefs::default() };
+        std::fs::write(dir.path().join("prefs.json"), serde_json::to_vec(&prefs).unwrap()).unwrap();
+        let mut cfg = PhoneConfig::new(dir.path().to_owned());
+        cfg.no_audio = true;
+        cfg.enable_mesh = false;
+        cfg.enable_api = false;
+        cfg.offline = true; // Disables external metadata HTTP while keeping stream services online.
+        let spotify = FakeService::spotify().logged_out();
+        let youtube = FakeService::youtube().logged_out();
+        let sp_song = spotify.tracks().into_iter().find(|t| t.id.id == "sp-discovery-1").unwrap();
+        let yt_song = youtube.tracks().into_iter().find(|t| t.id.id == "yt-michi-1").unwrap();
+        cfg.streams = Some(vec![Arc::new(spotify), Arc::new(youtube)]);
+
+        let host = PhoneHost::start(cfg).unwrap();
+        wait_for(&host, "stream-only download capability", |s| {
+            s.downloads.sources.is_empty() && s.downloads.wishlist.can_search
+        });
+
+        let sp_id = host.library.upsert_stream_track(&sp_song).unwrap();
+        let yt_id = host.library.upsert_stream_track(&yt_song).unwrap();
+        host.runtime.send(Command::DownloadTracks(vec![sp_id, yt_id]));
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let ready = [sp_id, yt_id].iter().all(|&id| {
+                host.library
+                    .active_source(id)
+                    .unwrap()
+                    .is_some_and(|s| s.kind.is_local() && s.quality_score > nikgob_core::model::score::SAVED_STREAM)
+            });
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for Spotify & YouTube mobile downloads");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        for id in [sp_id, yt_id] {
+            let row = host.library.get_track_row(id).unwrap().unwrap();
+            assert!(row.is_downloaded(), "track must be downloaded");
+            assert!(!row.is_temporary(), "mobile stream download must not be marked temporary");
+        }
+        assert!(host.runtime.state().downloads.sources.is_empty(), "no FLAC download sources on mobile");
+        let masters_dir = dir.path().join("Music").join(".musiclib").join("masters");
+        fn has_any_file(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else { return false };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() || (p.is_dir() && has_any_file(&p)) {
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(!has_any_file(&masters_dir), "mobile must never archive FLAC masters");
+        host.shutdown();
+    }
+
+    #[test]
     fn cover_texture_budget_scales_with_device_ram() {
         const GIB: u64 = 1u64 << 30;
         assert_eq!(cover_texture_budget_for_ram(2 * GIB), 96 << 20);
         assert_eq!(cover_texture_budget_for_ram(4 * GIB), 128 << 20);
         assert_eq!(cover_texture_budget_for_ram(6 * GIB), 224 << 20);
         assert_eq!(cover_texture_budget_for_ram(8 * GIB), 320 << 20);
+    }
+
+    #[test]
+    fn foreground_covers_stay_enabled_when_background_enrichment_is_disabled() {
+        let mut state = ViewState::default();
+        assert!(!covers_offline_for(false, &state));
+
+        // Disabling background enrichment or enabling low-bandwidth mode must
+        // NOT block on-demand visible artwork while online.
+        state.prefs.net_bg_enrichment = false;
+        assert!(!state.prefs.allow_bg_enrichment());
+        assert!(!covers_offline_for(false, &state));
+
+        state.prefs.net_bg_enrichment = true;
+        state.prefs.low_bandwidth = true;
+        assert!(!state.prefs.allow_bg_enrichment());
+        assert!(!covers_offline_for(false, &state));
+
+        // Explicit offline mode, platform network offline, or host-level
+        // offline config still block web cover fetches.
+        state.prefs.offline_mode = true;
+        assert!(covers_offline_for(false, &state));
+        state.prefs.offline_mode = false;
+        state.network_offline = true;
+        assert!(covers_offline_for(false, &state));
+        state.network_offline = false;
+        assert!(covers_offline_for(true, &state));
+    }
+
+    #[test]
+    fn phone_host_forwards_metered_network_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = PhoneConfig::new(dir.path().to_owned());
+        cfg.no_audio = true;
+        cfg.enable_mesh = false;
+        cfg.enable_api = false;
+        cfg.offline = true;
+        cfg.network_metered = true;
+        cfg.streams = Some(Vec::new());
+
+        let host = PhoneHost::start(cfg).unwrap();
+        assert!(host.runtime.state().network_metered, "initial network_metered must propagate to ViewState");
+
+        host.set_network_metered(false);
+        wait_for(&host, "network_metered false", |s| !s.network_metered);
+
+        host.set_network_state(true, true);
+        wait_for(&host, "network_metered true", |s| s.network_metered && !s.network_offline);
+
+        host.shutdown();
     }
 }

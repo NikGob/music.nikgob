@@ -60,11 +60,16 @@
         <service
             android:name=".MediaPlaybackService"
             android:exported="false"
-            android:foregroundServiceType="mediaPlayback|dataSync">
+            android:foregroundServiceType="mediaPlayback">
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON" />
             </intent-filter>
         </service>
+
+        <service
+            android:name=".DataSyncService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <receiver
             android:name="androidx.media.session.MediaButtonReceiver"

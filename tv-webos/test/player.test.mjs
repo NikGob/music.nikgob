@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import lib from '../js/player.js';
-const {Player,clock,lineAt}=lib;
+const {Player,WebAudioElement,clock,lineAt}=lib;
 
 const a={id:'a',local:true}, b={id:'b',local:true}, missing={id:'c',local:false};
 function fixture() {
@@ -216,4 +216,71 @@ test('repeat all returns to the first batch after paging and trimming TV history
   assert.equal(p.current,a);
   assert.deepEqual(offsets,[0,2,0]);
   p.close();
+});
+
+test('WebAudioElement decodes, seeks, pauses, resumes, adjusts gain and fires onended', async () => {
+  let now = 10;
+  let lastSource = null;
+  let lastGain = null;
+  const ctx = {
+    state: 'suspended',
+    get currentTime() { return now; },
+    async resume() { this.state = 'running'; },
+    async decodeAudioData() { return { duration: 120 }; },
+    createGain() {
+      lastGain = { gain: { value: 1 }, connect() {}, disconnect() {} };
+      return lastGain;
+    },
+    createBufferSource() {
+      lastSource = {
+        buffer: null,
+        startedAt: null,
+        stopped: false,
+        connect() {},
+        disconnect() {},
+        start(_when, offset) { this.startedAt = offset; },
+        stop() { this.stopped = true; }
+      };
+      return lastSource;
+    },
+    destination: {}
+  };
+  const fetcher = async () => ({ ok: true, status: 200, async arrayBuffer() { return new ArrayBuffer(16); } });
+  const events = [];
+  const el = new WebAudioElement(() => ctx, fetcher);
+  el.onwaiting = () => events.push('waiting');
+  el.onplaying = () => events.push('playing');
+  el.onpause = () => events.push('pause');
+  el.onended = () => events.push('ended');
+  el.volume = 0.6;
+  el.src = 'http://192.168.0.189:47210/v1/media/tracks/1/audio?token=nk_t';
+  await el.play();
+  assert.equal(ctx.state, 'running');
+  assert.equal(el.duration, 120);
+  assert.equal(el.paused, false);
+  assert.equal(lastSource.startedAt, 0);
+  assert.equal(lastGain.gain.value, 0.6);
+
+  now = 15.5;
+  assert.equal(el.currentTime, 5.5);
+  el.muted = true;
+  assert.equal(lastGain.gain.value, 0);
+  el.muted = false;
+  assert.equal(lastGain.gain.value, 0.6);
+
+  el.currentTime = 42;
+  assert.equal(lastSource.startedAt, 42);
+  now = 45;
+  el.pause();
+  assert.equal(el.paused, true);
+  assert.equal(el.currentTime, 71.5);
+
+  now = 50;
+  await el.play();
+  assert.equal(lastSource.startedAt, 71.5);
+  lastSource.onended();
+  assert.equal(el.ended, true);
+  assert.deepEqual(events, ['waiting', 'playing', 'playing', 'pause', 'playing', 'ended']);
+  el.removeAttribute('src');
+  assert.ok(Number.isNaN(el.duration));
 });

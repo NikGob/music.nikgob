@@ -102,8 +102,14 @@ fn enabled_shown(mem: &mut DevicesState, m: &MeshView, now: f64) -> bool {
 fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &mut MeshUi, out: &mut Vec<Command>) -> Option<String> {
     let m = &state.mesh;
     let s = Theme::get(ui.ctx()).scheme;
+    let guest_tvs: Vec<&nikgob_view::ApiTokenView> = state
+        .api
+        .tokens
+        .iter()
+        .filter(|t| !t.revoked && t.actor == nikgob_view::ApiActor::Guest)
+        .collect();
     let map = m.device_count() >= 2;
-    let n = m.device_count();
+    let n = m.device_count() + guest_tvs.len();
     let mut clicked = None;
     // A device seen for the first time after the list was drawn grows in.
     // The set is built again only when the devices changed, not every frame.
@@ -183,6 +189,32 @@ fn device_list(ui: &mut Ui, state: &ViewState, mem: &mut DevicesState, shared: &
         if r.clicked() {
             clicked = Some(d.id.clone());
         }
+    }
+    let loc = state.prefs.resolved_locale();
+    let (tv_sub, revoke_label) = match loc {
+        nikgob_core::i18n::Locale::Ru => ("Телевизор · Гостевой режим", "Отключить"),
+        nikgob_core::i18n::Locale::En => ("TV · Guest mode", "Disconnect"),
+    };
+    for (i, tv) in guest_tvs.iter().enumerate() {
+        let spec = Spec {
+            salt: format!("guest-tv-{}", tv.id),
+            kind: MeshKind::Tv,
+            look: Look { online: true, playing: false },
+            name: tv.name.clone(),
+            line: Some((tv_sub.to_owned(), false)),
+            position: Position::of(1 + m.nodes.len() + i, n),
+            transfer: None,
+            clickable: false,
+            fresh: false,
+        };
+        let _ = device_row(ui, &spec, |ui| {
+            if ui
+                .add(Button::new(revoke_label).style(Style::Text).size(Size::S).id_salt(("guest-tv-revoke", tv.id.as_str())))
+                .clicked()
+            {
+                out.push(Command::ApiRevokeToken(tv.id.clone()));
+            }
+        });
     }
     ui.spacing_mut().item_spacing.y = old;
     clicked
@@ -310,22 +342,10 @@ fn actions(ui: &mut Ui, state: &ViewState, on: bool, shared: &mut MeshUi, out: &
     ui.add_space(12.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        let add = Button::new(st.add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).enabled(m.can_pair()).id_salt("mesh-add-device");
+        let add = Button::new(st.add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("mesh-add-device");
         let r = ui.add(add);
         if r.clicked() {
             add_device::open(ui.ctx(), m, shared, Some(r.rect), AddTab::Connect, out);
-        }
-        if ui
-            .add(
-                Button::new(i18n::mesh().connect_tv)
-                    .icon(Icon::Tv)
-                    .style(Style::Outlined)
-                    .size(Size::S)
-                    .id_salt("mesh-connect-tv"),
-            )
-            .clicked()
-        {
-            crate::screens::tv_pair_dialog::request_open(ui.ctx());
         }
         if m.device_count() >= 2 {
             map = ui.add(Button::new(st.network_map).style(Style::Outlined).size(Size::S).id_salt("mesh-open-map")).clicked();
@@ -545,5 +565,84 @@ mod tests {
         state.mesh.nodes.push(MeshNodeView { id: "tv".into(), name: "TV".into(), kind: MeshKind::Tv, ..MeshNodeView::default() });
         frame(&ctx, 0.1, &state, &mut pages, &mut out);
         assert!(pages.net.devices.seen.contains("tv"));
+    }
+
+    #[test]
+    fn devices_page_has_no_standalone_tv_button_and_add_device_switches_to_tv() {
+        let ctx = context();
+        let state = view();
+        let mut pages = PageState::default();
+        let mut out = Vec::new();
+        let mut t = 0.0;
+        let mut step = |events: Vec<egui::Event>, pages: &mut PageState, out: &mut Vec<Command>| {
+            t += 0.25;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(900.0, 900.0))),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| {
+                super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: true, dev: false, opacity: 1.0, stage: false });
+                show(ui, &state, pages, out);
+            });
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        let shapes = step(vec![], &mut pages, &mut out);
+        let mut add_rect = None;
+        for s in &shapes {
+            if let egui::Shape::Text(txt) = &s.shape {
+                assert_ne!(
+                    txt.galley.text(),
+                    i18n::mesh().connect_tv,
+                    "no standalone TV button on Settings devices"
+                );
+                if txt.galley.text() == i18n::settings_tabs().add_device {
+                    add_rect = Some(txt.galley.rect.translate(txt.pos.to_vec2()));
+                }
+            }
+        }
+        let pos = add_rect.expect("Add device button text").center();
+        let click = |p: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![egui::Event::PointerMoved(pos)], &mut pages, &mut out);
+        step(vec![click(pos, true)], &mut pages, &mut out);
+        step(vec![click(pos, false)], &mut pages, &mut out);
+        assert!(add_device::is_open(&pages.mesh.add), "clicking Add device opens unified modal");
+
+        // Let modal open animation settle, then click «Телевизор» tab inside the unified modal.
+        let mut tv_tab_pos = None;
+        for _ in 0..8 {
+            let shapes = step(vec![], &mut pages, &mut out);
+            for s in &shapes {
+                if let egui::Shape::Text(txt) = &s.shape
+                    && txt.galley.text() == i18n::mesh().kind_tv
+                {
+                    tv_tab_pos = Some(txt.galley.rect.translate(txt.pos.to_vec2()).center());
+                }
+            }
+        }
+        let tv_pos = tv_tab_pos.expect("TV tab in unified Add device modal");
+        step(vec![egui::Event::PointerMoved(tv_pos)], &mut pages, &mut out);
+        step(vec![click(tv_pos, true)], &mut pages, &mut out);
+        step(vec![click(tv_pos, false)], &mut pages, &mut out);
+        let tv_shapes = step(vec![], &mut pages, &mut out);
+        let tv_texts: Vec<String> = tv_shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(txt) => Some(txt.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            tv_texts.iter().any(|txt| txt == i18n::mesh().connect_tv),
+            "switching to TV tab renders TV Quick Connect inside unified modal: {tv_texts:?}"
+        );
     }
 }

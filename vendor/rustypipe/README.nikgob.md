@@ -19,6 +19,11 @@ Copy of rustypipe 0.11.4 from crates.io (GPL-3.0, ThetaDev) with local patches:
    - Default missing `GridRenderer.items` and `MusicCarouselShelf.contents` (`#[serde(default)]`)
      so empty or trailing `music_saved_playlists` grid continuations deserialize cleanly instead of
      failing with `missing field items`.
+3. `src/client/music_search.rs`, `src/client/response/music_search.rs`, `src/client/response/music_item.rs`:
+   - Parse `musicResponsiveListItemRenderer` and `musicShelfRenderer` entries inside `itemSectionRenderer`
+     blocks returned by YouTube Music's updated main search layout (in addition to `showingResultsForRenderer`),
+     strip the localized track/video type prefix on two-/three-part mixed search subtitles, and inherit the
+     top artist card's `ArtistId` for artist-card sub-tracks that omit the artist in their subtitle.
 
 Wired in through `[patch.crates-io]` in the workspace Cargo.toml. Drop this copy once upstream
 releases a fix.

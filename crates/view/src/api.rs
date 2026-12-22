@@ -139,6 +139,20 @@ impl std::fmt::Debug for ApiTokenView {
     }
 }
 
+/// A paired Guest TV token gossiped across the owner's Mesh ring (hash only —
+/// never the plaintext secret) so any device in the ring (Pi, PC, Phone)
+/// accepts the same TV token and shows the TV in its Devices list.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SyncedGuestToken {
+    pub id: String,
+    pub name: String,
+    pub hash: String,
+    pub preset: ApiPreset,
+    pub created_ms: i64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
 /// A token the settings made: the secret stays with the dialog that shows
 /// it once, the runtime keeps this.
 #[derive(Clone, PartialEq, Eq)]

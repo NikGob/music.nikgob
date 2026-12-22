@@ -11,8 +11,15 @@ const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 const CONTROL_OR_SPACE_RE = /[\s\x00-\x1f\x7f]/;
 const DEFAULT_DEVICE_NAME = 'LG webOS TV';
 
+export interface TvPairHostEntry {
+	host: string;
+	label: string;
+	slot: TvPairSlot;
+}
+
 export interface TvPairApprovedPayload {
 	host: string;
+	hosts?: TvPairHostEntry[];
 	token: string;
 	label: string;
 	slot: TvPairSlot;
@@ -276,6 +283,24 @@ export class TvPairStore {
 			remote = rec.remote;
 		}
 
+		let hosts: TvPairHostEntry[] | undefined;
+		if (Array.isArray(rec.hosts)) {
+			const parsed: TvPairHostEntry[] = [];
+			for (const item of rec.hosts.slice(0, 12)) {
+				if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+				const hrec = item as Record<string, unknown>;
+				const h = validatePairHost(hrec.host);
+				if (!h || parsed.some((x) => x.host === h)) continue;
+				const hs: TvPairSlot =
+					typeof hrec.slot === 'string' && (TV_PAIR_SLOTS as readonly string[]).includes(hrec.slot)
+						? (hrec.slot as TvPairSlot)
+						: 'pc';
+				const hl = sanitizeShortText(hrec.label, '', 64) ?? '';
+				parsed.push({ host: h, label: hl, slot: hs });
+			}
+			if (parsed.length > 0) hosts = parsed;
+		}
+
 		const session = this.byCode.get(code);
 		const ts = this.now();
 		if (!session || session.expiresAt <= ts) {
@@ -288,7 +313,7 @@ export class TvPairStore {
 		}
 
 		session.status = 'approved';
-		session.payload = { host, token, label, slot, remote };
+		session.payload = hosts ? { host, hosts, token, label, slot, remote } : { host, token, label, slot, remote };
 		session.expiresAt = ts + this.approvedTtlMs;
 
 		return { ok: true };
@@ -324,6 +349,7 @@ export class TvPairStore {
 				ok: true,
 				status: 'approved',
 				host: payload.host,
+				...(payload.hosts ? { hosts: payload.hosts } : {}),
 				token: payload.token,
 				label: payload.label,
 				slot: payload.slot,

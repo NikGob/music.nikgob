@@ -1245,7 +1245,12 @@ fn track_web_url(service: Service, id: &str) -> Option<String> {
 impl crate::Worker {
     fn discord_enabled(&self) -> bool {
         let s = self.state.read();
-        s.prefs.discord_rpc && !s.prefs.low_bandwidth && !s.prefs.offline_mode && !s.network_offline && !self.offline
+        s.prefs.discord_rpc
+            && !s.prefs.low_bandwidth
+            && !s.network_metered
+            && !s.prefs.offline_mode
+            && !s.network_offline
+            && !self.offline
     }
 
     /// Syncs Discord RPC enablement, custom app id, and share page URL from current prefs/settings.

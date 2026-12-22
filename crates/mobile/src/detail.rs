@@ -438,6 +438,104 @@ fn album_lines(
     }
 }
 
+/// Draws one single-tap streaming track row and its ⋮ popup menu (Like, Play
+/// Next, Queue, Download, Save from YouTube, Album, Artist). Returns `true`
+/// when the user tapped, swiped, or picked a menu action.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_track_row(
+    ui: &mut Ui,
+    r: Rect,
+    row_id: Id,
+    t: &StreamTrackRow,
+    numbered: bool,
+    index: usize,
+    on_album: Option<&RemoteId>,
+    state: &ViewState,
+    play: impl FnOnce() -> Command,
+    out: &mut Vec<Command>,
+    page: &mut PageOut,
+) -> bool {
+    let mut interacted = false;
+    let o = rows::stream_track(ui, r, row_id, t, numbered, index, state);
+    if o.tap {
+        out.push(if o.playing { Command::TogglePlay } else { play() });
+        interacted = true;
+    }
+    if o.play_next {
+        out.push(Command::PlayStreamNext(vec![t.remote.clone()]));
+        interacted = true;
+    }
+    let open_key = row_id.with("st-menu-open");
+    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_key).unwrap_or(false));
+    if o.menu_toggle {
+        open = !open;
+    }
+    if open {
+        #[derive(Clone, Copy)]
+        enum Act {
+            Like,
+            Next,
+            Queue,
+            Download,
+            SaveYoutube,
+            Album,
+            Artist,
+        }
+        let mut menu = Menu::new(row_id.with("st-menu")).align_right(true);
+        let mut acts = Vec::new();
+        let like_lbl = if t.liked { i18n::menus().unlike } else { i18n::menus().like };
+        menu = menu.item(MenuItem::new(like_lbl).icon(Icon::Favorite));
+        acts.push(Act::Like);
+        menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic));
+        acts.push(Act::Next);
+        menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd));
+        acts.push(Act::Queue);
+        if !t.has_local || t.temporary {
+            menu = menu.item(MenuItem::new(menus().download).icon(Icon::Download));
+            acts.push(Act::Download);
+        }
+        if !t.has_local && phone::youtube_available(state) {
+            menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
+            acts.push(Act::SaveYoutube);
+        }
+        if t.album_id.as_ref().is_some_and(|a| on_album != Some(a)) {
+            menu = menu.item(MenuItem::new(menus().to_album).icon(Icon::Album));
+            acts.push(Act::Album);
+        }
+        if t.artist_id().is_some() {
+            menu = menu.item(MenuItem::new(menus().to_artist).icon(Icon::Person));
+            acts.push(Act::Artist);
+        }
+        if let Some(pick) = menu.popup(ui.ctx(), o.more_rect, &mut open)
+            && let Some(act) = acts.get(pick).copied()
+        {
+            interacted = true;
+            match act {
+                Act::Like => out.push(Command::LikeStream { track: t.remote.clone(), on: !t.liked }),
+                Act::Next => out.push(Command::PlayStreamNext(vec![t.remote.clone()])),
+                Act::Queue => out.push(Command::EnqueueStream(vec![t.remote.clone()])),
+                Act::Download => out.push(Command::DownloadStream { tracks: vec![t.remote.clone()] }),
+                Act::SaveYoutube => match t.track {
+                    Some(track_id) => out.push(Command::SaveTrackFromYoutube(track_id)),
+                    None => out.push(Command::SaveStreamFromYoutube(vec![t.remote.clone()])),
+                },
+                Act::Album => {
+                    if let Some(a) = &t.album_id {
+                        page.nav = Some(Route::Stream(StreamPage::Album(a.clone())));
+                    }
+                }
+                Act::Artist => {
+                    if let Some(a) = t.artist_id() {
+                        page.nav = Some(Route::Stream(StreamPage::Artist(a.clone())));
+                    }
+                }
+            }
+        }
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(open_key, open));
+    interacted
+}
+
 /// Renders single-tap service tracks with optional disc headers and a clean
 /// popup menu per row (Like, Play Next, Queue, Download, Album, Artist).
 #[allow(clippy::too_many_arguments)]
@@ -458,87 +556,12 @@ fn stream_track_list(
             tracks.iter().any(|t| t.disc_no.max(1) != d0)
         });
     let mut draw_row = |ui: &mut Ui, i: usize, r: Rect| {
-        let t = &tracks[i];
-        let row_id = Id::new((id, i));
-        let o = rows::stream_track(ui, r, row_id, t, numbered, i, state);
-        if o.tap {
-            out.push(if o.playing { Command::TogglePlay } else { play(i) });
-        }
-        if o.play_next {
-            out.push(Command::PlayStreamNext(vec![t.remote.clone()]));
-        }
-        let open_key = row_id.with("st-menu-open");
-        let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_key).unwrap_or(false));
-        if o.menu_toggle {
-            open = !open;
-        }
-        if open {
-            #[derive(Clone, Copy)]
-            enum Act {
-                Like,
-                Next,
-                Queue,
-                Download,
-                SaveYoutube,
-                Album,
-                Artist,
-            }
-            let mut menu = Menu::new(row_id.with("st-menu")).align_right(true);
-            let mut acts = Vec::new();
-            let like_lbl = if t.liked { i18n::menus().unlike } else { i18n::menus().like };
-            menu = menu.item(MenuItem::new(like_lbl).icon(Icon::Favorite));
-            acts.push(Act::Like);
-            menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic));
-            acts.push(Act::Next);
-            menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd));
-            acts.push(Act::Queue);
-            if !t.has_local || t.temporary {
-                menu = menu.item(MenuItem::new(menus().download).icon(Icon::Download));
-                acts.push(Act::Download);
-            }
-            if !t.has_local && phone::youtube_available(state) {
-                menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
-                acts.push(Act::SaveYoutube);
-            }
-            if t.album_id.as_ref().is_some_and(|a| on_album != Some(a)) {
-                menu = menu.item(MenuItem::new(menus().to_album).icon(Icon::Album));
-                acts.push(Act::Album);
-            }
-            if t.artist_id().is_some() {
-                menu = menu.item(MenuItem::new(menus().to_artist).icon(Icon::Person));
-                acts.push(Act::Artist);
-            }
-            if let Some(pick) = menu.popup(ui.ctx(), o.more_rect, &mut open)
-                && let Some(act) = acts.get(pick).copied()
-            {
-                match act {
-                    Act::Like => out.push(Command::LikeStream { track: t.remote.clone(), on: !t.liked }),
-                    Act::Next => out.push(Command::PlayStreamNext(vec![t.remote.clone()])),
-                    Act::Queue => out.push(Command::EnqueueStream(vec![t.remote.clone()])),
-                    Act::Download => out.push(Command::DownloadStream { tracks: vec![t.remote.clone()] }),
-                    Act::SaveYoutube => match t.track {
-                        Some(track_id) => out.push(Command::SaveTrackFromYoutube(track_id)),
-                        None => out.push(Command::SaveStreamFromYoutube(vec![t.remote.clone()])),
-                    },
-                    Act::Album => {
-                        if let Some(a) = &t.album_id {
-                            page.nav = Some(Route::Stream(StreamPage::Album(a.clone())));
-                        }
-                    }
-                    Act::Artist => {
-                        if let Some(a) = t.artist_id() {
-                            page.nav = Some(Route::Stream(StreamPage::Artist(a.clone())));
-                        }
-                    }
-                }
-            }
-        }
-        ui.ctx().data_mut(|d| d.insert_temp(open_key, open));
+        stream_track_row(ui, r, Id::new((id, i)), &tracks[i], numbered, i, on_album, state, || play(i), out, page);
     };
 
     if !multi_disc {
         let area = rows::list(ui, id, tracks.len(), rows::ROW_H, draw_row);
-        if !numbered {
+        if !numbered && state.prefs.allow_bg_enrichment() {
             rows::prefetch_covers(ui, area, rows::ROW_H, tracks.len(), |i| tracks[i].cover_url.clone());
         }
     } else {
@@ -1194,7 +1217,7 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
         }
         if !d.discography.albums.is_empty() {
             parts::section_head(ui, i18n_detail().not_in_library);
-            stream_album_grid(ui, "ar-disco", &d.discography.albums, &mut inner);
+            stream_album_grid(ui, "ar-disco", &d.discography.albums, state.prefs.allow_bg_enrichment(), &mut inner);
         }
     });
     bar.nav = inner.nav;
@@ -1202,14 +1225,20 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
     bar
 }
 
-fn stream_album_grid(ui: &mut Ui, id: &str, albums: &[impl Borrow<StreamAlbumCard>], inner: &mut PageOut) {
+fn stream_album_grid(
+    ui: &mut Ui,
+    id: &str,
+    albums: &[impl Borrow<StreamAlbumCard>],
+    allow_web_prefetch: bool,
+    inner: &mut PageOut,
+) {
     parts::grid2_prefetch(
         ui,
         id,
         albums.len(),
         |ctx, i, sz| {
             let a: &StreamAlbumCard = albums[i].borrow();
-            if let Some(u) = &a.cover_url {
+            if allow_web_prefetch && let Some(u) = &a.cover_url {
                 nikgob_md3e::covers::prefetch(ctx, u, sz);
             }
         },
@@ -1258,7 +1287,7 @@ pub fn stream(ui: &mut Ui, frame: PageFrame, target: &StreamPage, state: &ViewSt
         match target {
             StreamPage::Album(id) => stream_album_body(ui, frame.top, id, v, state, out, &mut inner),
             StreamPage::Playlist(id) => stream_playlist_body(ui, frame.top, id, v, state, out, &mut inner),
-            StreamPage::Artist(id) => stream_artist_body(ui, frame.top, id, v, out, &mut inner),
+            StreamPage::Artist(id) => stream_artist_body(ui, frame.top, id, v, state.prefs.allow_bg_enrichment(), out, &mut inner),
         }
     });
     bar.nav = inner.nav;
@@ -1496,6 +1525,7 @@ fn stream_artist_body(
     top: f32,
     id: &RemoteId,
     v: &nikgob_view::StreamPageView,
+    allow_web_prefetch: bool,
     out: &mut Vec<Command>,
     inner: &mut PageOut,
 ) {
@@ -1555,7 +1585,7 @@ fn stream_artist_body(
             continue;
         }
         parts::section_head(ui, label);
-        stream_album_grid(ui, salt, &list, inner);
+        stream_album_grid(ui, salt, &list, allow_web_prefetch, inner);
     }
 }
 

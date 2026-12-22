@@ -3,16 +3,16 @@
 
 #![allow(unsafe_code)]
 
-use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use android_activity::AndroidApp;
 use jni::objects::{Global, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jfloat, jint, jlong};
-use jni::{EnvUnowned, JavaVM, jni_sig, jni_str};
+use jni::{Env, EnvUnowned, JavaVM, jni_sig, jni_str};
 use nikgob_core::i18n::Locale;
 use nikgob_mobile::app::{MobileApp, PlatformHooks};
 use nikgob_mobile::bridge::SystemEvent;
@@ -29,15 +29,16 @@ struct JvmBridge {
 }
 
 static JVM: OnceLock<JvmBridge> = OnceLock::new();
-/// Process-wide player instance.
-static HOST: OnceLock<Arc<PhoneHost>> = OnceLock::new();
-/// Early system/media events received from JNI before `HOST` finished starting.
-static EARLY_EVENTS: Mutex<VecDeque<SystemEvent>> = Mutex::new(VecDeque::new());
+/// Process-wide player instance synchronized with pre-boot system events so no
+/// early event can ever be stranded during startup.
+static HOST_GATE: protocol::EventGate<PhoneHost> = protocol::EventGate::new();
+/// Serializes one-time `PhoneHost` startup between headless service boot and
+/// `MainActivity`'s `android_main` so `PhoneHost::start` can never double-init.
+static HOST_INIT_LOCK: Mutex<()> = Mutex::new(());
 /// Pending Android soft-keyboard IME and key events drained into `egui::RawInput`.
 static IME_EVENTS: Mutex<Vec<eframe::egui::Event>> = Mutex::new(Vec::new());
-/// Latest connectivity state reported by `MainActivity` before or after `HOST`
-/// boots: `0` = unknown, `1` = offline, `2` = online.
-static NETWORK_ONLINE: AtomicU8 = AtomicU8::new(0);
+/// Latest connectivity and metered state reported by Android before or after `HOST` boots.
+static CONNECTIVITY: protocol::ConnectivitySlot = protocol::ConnectivitySlot::new();
 
 static YT_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
 static SC_LOGIN: protocol::LoginWait = protocol::LoginWait::new();
@@ -84,6 +85,28 @@ fn init_jvm(app: &AndroidApp) -> Option<&'static JvmBridge> {
             None
         }
     }
+}
+
+fn init_jvm_from_env(
+    env: &mut Env<'_>,
+    bridge_class: &JClass<'_>,
+    app_context: &JObject<'_>,
+) -> jni::errors::Result<()> {
+    if JVM.get().is_some() {
+        return Ok(());
+    }
+    if !app_context.as_raw().is_null() {
+        let local_for_tls = env.new_local_ref(app_context)?;
+        if let Err(e) = rustls_platform_verifier::android::init_with_env(env, local_for_tls) {
+            log::warn!("rustls-platform-verifier init failed: {e}");
+        }
+    }
+    let vm = env.get_java_vm()?;
+    let global_class = env.new_global_ref(bridge_class)?;
+    if JVM.set(JvmBridge { vm, bridge_class: global_class }).is_ok() {
+        log::info!("android-jni: cached NativeBridge class (headless)");
+    }
+    Ok(())
 }
 
 fn call_bool(method: &jni::strings::JNIStr, value: bool) {
@@ -223,7 +246,7 @@ fn push_ime_event(ev: eframe::egui::Event) {
         }
         q.push(ev);
     }
-    if let Some(host) = HOST.get()
+    if let Some(host) = HOST_GATE.get()
         && let Some(ctx) = host.window.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
     {
         ctx.request_repaint();
@@ -364,24 +387,27 @@ impl eframe::App for AndroidAppShell {
     }
 }
 
-fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
-    if let Some(existing) = HOST.get() {
-        return Ok(Arc::clone(existing));
+fn ensure_host(data_dir: PathBuf) -> Result<Arc<PhoneHost>, String> {
+    if let Some(existing) = HOST_GATE.get() {
+        return Ok(existing);
     }
+    let _init_guard = HOST_INIT_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = HOST_GATE.get() {
+        return Ok(existing);
+    }
+
     // Bind home-network mesh UDP sockets directly to physical Wi-Fi before
     // PhoneHost starts iroh + mDNS, while streaming stays on the default route.
     nikgob_mobile::host::set_socket_binder(Arc::new(wifi_bind::bind_ports));
     // Fall back to Android's HttpURLConnection when Genius returns HTTP 403.
     nikgob_metadata::set_genius_http_fallback(android_http_get);
 
-    let data_dir = app
-        .internal_data_path()
-        .ok_or_else(|| "Android private data directory unavailable".to_owned())?;
     crate::logcat::set_crash_log_dir(&data_dir);
     let mut cfg = PhoneConfig::new(data_dir);
     cfg.device_name = query_device_model();
     cfg.spotify_browser = Some(open_spotify_url);
-    cfg.network_offline = NETWORK_ONLINE.load(Ordering::Acquire) == 1;
+    cfg.network_offline = CONNECTIVITY.initial_offline();
+    cfg.network_metered = CONNECTIVITY.initial_metered();
     let host = Arc::new(PhoneHost::start(cfg)?);
     host.set_web_login(
         Service::Youtube,
@@ -406,21 +432,28 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
             call_string(jni_str!("onMediaNotice"), &json);
         }
     })));
-    let _ = HOST.set(Arc::clone(&host));
-    let ready = HOST.get().map(Arc::clone).unwrap_or(host);
-    match NETWORK_ONLINE.load(Ordering::Acquire) {
-        1 => ready.set_network_online(false),
-        2 => ready.set_network_online(true),
-        _ => {}
+    let (ready, buffered) = HOST_GATE.publish(host);
+    let (online, metered) = CONNECTIVITY.load();
+    if let Some(online) = online {
+        ready.set_network_online(online);
     }
-    let buffered: Vec<SystemEvent> = {
-        let mut q = EARLY_EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
-        q.drain(..).collect()
-    };
+    if let Some(metered) = metered {
+        ready.set_network_metered(metered);
+    }
     for ev in buffered {
         ready.bridge.push(ev);
     }
     Ok(ready)
+}
+
+fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
+    if let Some(existing) = HOST_GATE.get() {
+        return Ok(existing);
+    }
+    let data_dir = app
+        .internal_data_path()
+        .ok_or_else(|| "Android private data directory unavailable".to_owned())?;
+    ensure_host(data_dir)
 }
 
 #[unsafe(no_mangle)]
@@ -456,14 +489,44 @@ pub fn android_main(app: AndroidApp) {
 }
 
 fn push_event(event: SystemEvent) {
-    if let Some(host) = HOST.get() {
-        host.bridge.push(event);
-    } else {
-        let mut q = EARLY_EVENTS.lock().unwrap_or_else(PoisonError::into_inner);
-        if q.len() >= 64 {
-            q.pop_front();
+    if let Some((host, ev)) = HOST_GATE.push_or_get(event) {
+        host.bridge.push(ev);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_isHostReady(
+    _env: EnvUnowned<'_>,
+    _class: JClass<'_>,
+) -> jboolean {
+    HOST_GATE.get().is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_startHostHeadless(
+    mut unowned_env: EnvUnowned<'_>,
+    bridge_class: JClass<'_>,
+    app_context: JObject<'_>,
+    data_dir: JString<'_>,
+) -> jboolean {
+    crate::logcat::init();
+    let dir: Option<String> = unowned_env
+        .with_env(|env| -> jni::errors::Result<Option<String>> {
+            init_jvm_from_env(env, &bridge_class, &app_context)?;
+            let path = data_dir.try_to_string(env)?;
+            Ok((!path.trim().is_empty()).then_some(path))
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>();
+    let Some(dir) = dir else {
+        log::error!("android-headless: invalid data directory");
+        return false;
+    };
+    match ensure_host(PathBuf::from(dir)) {
+        Ok(_) => true,
+        Err(e) => {
+            log::error!("android-headless: failed to start PhoneHost: {e}");
+            false
         }
-        q.push_back(event);
     }
 }
 
@@ -472,7 +535,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_shutdownHost(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
 ) {
-    if let Some(host) = HOST.get() {
+    if let Some(host) = HOST_GATE.get() {
         log::info!("android-lifecycle: shutting down PhoneHost cleanly");
         host.shutdown();
     }
@@ -618,7 +681,7 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_requestMediaNotice(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
 ) {
-    if let Some(host) = HOST.get() {
+    if let Some(host) = HOST_GATE.get() {
         host.republish_notice();
     }
 }
@@ -628,10 +691,12 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onConnectivityChanged(
     _env: EnvUnowned<'_>,
     _class: JClass<'_>,
     online: jboolean,
+    metered: jboolean,
 ) {
-    NETWORK_ONLINE.store(if online { 2 } else { 1 }, Ordering::Release);
-    if let Some(host) = HOST.get() {
+    let (online, metered) = CONNECTIVITY.record(online, metered);
+    if let Some(host) = HOST_GATE.get() {
         host.set_network_online(online);
+        host.set_network_metered(metered);
     }
 }
 

@@ -227,6 +227,9 @@ impl Worker {
     /// «Источники» (at start-up, whenever its settings are saved and when
     /// the switch moves), and puts its download source in or out.
     pub(crate) fn soulseek_apply(&mut self) {
+        if self.stream_only_downloads {
+            return;
+        }
         let mut s = self
             .settings_path
             .as_deref()
@@ -234,7 +237,8 @@ impl Worker {
             .map(|s| s.soulseek)
             .unwrap_or_default();
         let saved = s.enabled;
-        s.enabled = saved && self.state.read().prefs.source_on(SourceKey::Soulseek);
+        let blocked = self.effective_offline() || self.effective_low_bandwidth();
+        s.enabled = saved && !blocked && self.state.read().prefs.source_on(SourceKey::Soulseek);
         self.soulseek.apply(&s);
         self.sources.retain(|x| x.key() != SourceKey::Soulseek);
         if let Some(src) = self.soulseek.download_source() {

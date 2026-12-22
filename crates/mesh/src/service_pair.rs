@@ -108,7 +108,7 @@ impl ViewStamp {
     pub(super) fn of(st: &nikgob_view::ViewState) -> Self {
         let mut h = DefaultHasher::new();
         let mesh = &st.mesh;
-        (st.network_offline, mesh.enabled, &mesh.name_setting, mesh.ring_holder).hash(&mut h);
+        (st.network_offline, st.prefs.offline_mode, st.network_metered, st.prefs.low_bandwidth, mesh.enabled, &mesh.name_setting, mesh.ring_holder).hash(&mut h);
         for n in std::iter::once(&mesh.this).chain(&mesh.nodes) {
             (&n.id, &n.addr, n.sync.off, n.scope, n.profile, n.profile_updated_ms,
              n.pins.liked, &n.pins.playlists).hash(&mut h);
@@ -299,5 +299,23 @@ mod tests {
         });
         assert_eq!(hand_over(&paths, &t.encode(), Duration::from_secs(3)), Ok("PC".to_owned()));
         answer.join().unwrap();
+    }
+
+    #[test]
+    fn radio_diet_constants_and_view_stamp_track_metered_mode() {
+        assert_eq!(HEARTBEAT, Duration::from_secs(25));
+        assert_eq!(OFFLINE_AFTER, Duration::from_secs(75));
+        assert_eq!(service_links::dial_bounds(false), (DIAL_EVERY, DIAL_IDLE_MAX));
+        assert_eq!(service_links::dial_bounds(true), (DIAL_RELAXED, DIAL_RELAXED_MAX));
+
+        let mut st = nikgob_view::ViewState::default();
+        let a = ViewStamp::of(&st);
+        st.network_metered = true;
+        let b = ViewStamp::of(&st);
+        assert!(a.differs(&b), "ViewStamp must wake mesh on network_metered change");
+        st.network_metered = false;
+        st.prefs.low_bandwidth = true;
+        let c = ViewStamp::of(&st);
+        assert!(a.differs(&c), "ViewStamp must wake mesh on low_bandwidth change");
     }
 }

@@ -23,7 +23,7 @@ mod lock;
 mod wake;
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let mut asked: Option<PathBuf> = None;
@@ -286,6 +286,33 @@ fn usage(problem: &str) -> ! {
     std::process::exit(2);
 }
 
+/// Reloads `settings.toml` while holding `DataLock`, updates only
+/// `[streaming].spotify_client_id`, and saves it back atomically.
+/// Never falls back to `Settings::default()` on read/parse error so existing
+/// API tokens and secrets are never wiped or clobbered.
+fn save_spotify_client_id_locked(
+    _lock: &lock::DataLock,
+    settings_path: &Path,
+    client_id: &str,
+) -> Result<(), String> {
+    let mut settings = nikgob_core::settings::Settings::load(settings_path).map_err(|e| {
+        format!(
+            "cannot load {}: {e} (refusing to overwrite so existing tokens and secrets are preserved)",
+            settings_path.display()
+        )
+    })?;
+    settings.streaming.spotify_client_id = Some(client_id.to_owned());
+    settings
+        .save(settings_path)
+        .map_err(|e| format!("cannot save {}: {e}", settings_path.display()))
+}
+
+#[cfg(test)]
+fn save_spotify_client_id(settings_path: &Path, lock_path: &Path, client_id: &str) -> Result<(), String> {
+    let lock = lock::DataLock::acquire(lock_path)?;
+    save_spotify_client_id_locked(&lock, settings_path, client_id)
+}
+
 fn run_spotify_cmd(cfg: &config::Config, cmd: &str, words: &[String]) {
     use nikgob_core::settings::Settings;
     use nikgob_core::streaming::{Account, LoginInput, StreamService};
@@ -296,11 +323,39 @@ fn run_spotify_cmd(cfg: &config::Config, cmd: &str, words: &[String]) {
         eprintln!("nikgobd: {}: {e}", paths.data.display());
         std::process::exit(1);
     }
-    let mut settings = Settings::load(&paths.settings).unwrap_or_default();
+
+    // `spotify-login` mutates Spotify session state and `settings.toml`: take
+    // `DataLock` up front so it cannot race a running daemon or clobber tokens.
+    let login_lock = if cmd == "spotify-login" {
+        match lock::DataLock::acquire(&paths.lock) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("nikgobd: {e} (stop nikgobd before running spotify-login)");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
+
+    let loaded_settings = match Settings::load(&paths.settings) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            if cmd == "spotify-login" {
+                eprintln!(
+                    "nikgobd: cannot load {}: {e} (fix the file before running spotify-login; existing tokens and secrets were preserved)",
+                    paths.settings.display()
+                );
+                std::process::exit(1);
+            }
+            log::warn!("cannot load {}: {e}", paths.settings.display());
+            None
+        }
+    };
     let configured_id = cfg
         .spotify_client_id
         .clone()
-        .or_else(|| settings.streaming.spotify_client_id.clone());
+        .or_else(|| loaded_settings.and_then(|s| s.streaming.spotify_client_id));
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -372,8 +427,11 @@ fn run_spotify_cmd(cfg: &config::Config, cmd: &str, words: &[String]) {
                 match result {
                     Ok(()) => {
                         if let LoginInput::PersonalApp { client_id } = input {
-                            settings.streaming.spotify_client_id = Some(client_id);
-                            let _ = settings.save(&paths.settings);
+                            let guard = login_lock.as_ref().expect("spotify-login holds DataLock");
+                            if let Err(e) = save_spotify_client_id_locked(guard, &paths.settings, &client_id) {
+                                eprintln!("nikgobd: {e}");
+                                std::process::exit(1);
+                            }
                         }
                         println!("Spotify sign-in succeeded: {:?}", spotify.account());
                         if !playback {
@@ -567,5 +625,75 @@ async fn stopped() {
     {
         let _ = tokio::signal::ctrl_c().await;
         log::info!("interrupted");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nikgob_core::settings::{ApiActor, ApiPreset, ApiTokenRecord, Settings};
+
+    use super::*;
+
+    #[test]
+    fn save_spotify_client_id_refuses_while_daemon_holds_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        let lock_path = dir.path().join("nikgobd.lock");
+
+        let mut initial = Settings::default();
+        initial.streaming.spotify_client_id = Some("old-id".into());
+        initial.save(&settings_path).unwrap();
+
+        let daemon_lock = lock::DataLock::acquire(&lock_path).unwrap();
+        let err = save_spotify_client_id(&settings_path, &lock_path, "new-id")
+            .expect_err("must refuse when daemon holds DataLock");
+        assert!(err.contains("another nikgobd"), "{err}");
+        assert_eq!(
+            Settings::load(&settings_path).unwrap().streaming.spotify_client_id.as_deref(),
+            Some("old-id")
+        );
+        drop(daemon_lock);
+
+        save_spotify_client_id(&settings_path, &lock_path, "new-id").unwrap();
+        assert_eq!(
+            Settings::load(&settings_path).unwrap().streaming.spotify_client_id.as_deref(),
+            Some("new-id")
+        );
+    }
+
+    #[test]
+    fn save_spotify_client_id_reloads_fresh_settings_preserving_tokens_and_rejects_corrupt_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = dir.path().join("settings.toml");
+        let lock_path = dir.path().join("nikgobd.lock");
+
+        let mut on_disk = Settings::default();
+        on_disk.api.enabled = true;
+        on_disk.api.tokens.push(ApiTokenRecord {
+            id: "tok-concurrent".into(),
+            name: "Living Room TV".into(),
+            preset: ApiPreset::Full,
+            actor: ApiActor::Guest,
+            hash: "a".repeat(64),
+            created_ms: 1_700_000_000_000,
+            last_used_ms: None,
+            revoked_ms: None,
+        });
+        on_disk.save(&settings_path).unwrap();
+
+        save_spotify_client_id(&settings_path, &lock_path, "fresh-spotify-id").unwrap();
+        let reloaded = Settings::load(&settings_path).unwrap();
+        assert_eq!(reloaded.streaming.spotify_client_id.as_deref(), Some("fresh-spotify-id"));
+        assert!(reloaded.api.enabled);
+        assert_eq!(reloaded.api.tokens.len(), 1);
+        assert_eq!(reloaded.api.tokens[0].id, "tok-concurrent");
+
+        // Corrupt settings.toml must fail loudly and remain untouched on disk.
+        let corrupt = "[api]\n[[api.tokens]]\nid = \"keep\"\nuh_oh = [\n";
+        std::fs::write(&settings_path, corrupt).unwrap();
+        let err = save_spotify_client_id(&settings_path, &lock_path, "another-id")
+            .expect_err("must refuse to overwrite corrupt settings.toml");
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), corrupt);
     }
 }

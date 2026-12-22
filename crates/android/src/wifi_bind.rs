@@ -1,11 +1,11 @@
-//! Binds ONLY the home-network mesh UDP sockets (iroh QUIC + mDNS) directly
-//! to Android's physical Wi-Fi network via `<android/multinetwork.h>`
-//! `android_setsocknetwork`.
+//! Binds ONLY the home-network LAN sockets (mesh iroh QUIC + mDNS UDP, and
+//! non-loopback local API TCP listener) directly to Android's physical Wi-Fi
+//! network via `<android/multinetwork.h>` `android_setsocknetwork`.
 //!
 //! Streaming traffic (YouTube Music, Deezer, cover fetches) keeps using the
 //! default system route (so an active VPN continues to tunnel YouTube Music),
-//! while home LAN discovery and mesh sync reach the PC and Raspberry Pi
-//! directly over Wi-Fi even when a VPN is turned on.
+//! while home LAN discovery, mesh sync, and TV/LAN API access reach local
+//! devices directly over Wi-Fi even when a VPN is turned on.
 
 #![allow(unsafe_code)]
 
@@ -38,7 +38,7 @@ pub fn set_wifi_network(handle: u64, tailscale_active: bool) {
     nikgob_mobile::host::rebind_sockets();
 }
 
-/// Binds open UDP sockets in this process whose local port is in `ports` to
+/// Binds open UDP/TCP sockets in this process whose local port is in `ports` to
 /// the active physical Wi-Fi network (or clears their binding when Wi-Fi is off
 /// or when Tailscale VPN is active on non-mDNS sockets).
 pub fn bind_ports(ports: &[u16]) {
@@ -57,15 +57,15 @@ pub fn bind_ports(ports: &[u16]) {
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else { continue };
         let Ok(fd) = name.parse::<c_int>() else { continue };
-        let Some(port) = udp_local_port(fd) else { continue };
+        let Some(port) = socket_local_port(fd) else { continue };
         if !ports.contains(&port) {
             continue;
         }
-        // When Tailscale is active, keep iroh sockets unbound (handle=0) so
+        // When Tailscale is active, keep non-mDNS sockets unbound (handle=0) so
         // packets reach both LAN (wlan0) and Tailscale peers (tun0), while
         // still binding mDNS (5353) directly to Wi-Fi.
         let handle = if tailscale && port != 5353 { 0 } else { wifi };
-        // SAFETY: `fd` is an open UDP socket owned by this process and
+        // SAFETY: `fd` is an open UDP/TCP socket owned by this process and
         // `android_setsocknetwork` accepts `0` (NETWORK_UNSPECIFIED) or a
         // valid Android `net_handle_t` from `Network.getNetworkHandle()`.
         let rc = unsafe { android_setsocknetwork(handle, fd) };
@@ -78,12 +78,13 @@ pub fn bind_ports(ports: &[u16]) {
         }
     }
     log::info!(
-        "android-wifi: bound {bound} mesh UDP socket(s) (ports {ports:?}, wifi={wifi}, tailscale={tailscale}, failed={failed})"
+        "android-wifi: bound {bound} LAN socket(s) (ports {ports:?}, wifi={wifi}, tailscale={tailscale}, failed={failed})"
     );
 }
 
-/// Returns the local UDP port if `fd` is an open IPv4/IPv6 `SOCK_DGRAM` socket.
-fn udp_local_port(fd: c_int) -> Option<u16> {
+/// Returns the local port if `fd` is an open IPv4/IPv6 UDP (`SOCK_DGRAM`) or
+/// TCP (`SOCK_STREAM`) socket.
+fn socket_local_port(fd: c_int) -> Option<u16> {
     let mut sock_type: c_int = 0;
     let mut type_len = std::mem::size_of::<c_int>() as libc::socklen_t;
     // SAFETY: `sock_type` is valid writable storage of size `type_len`.
@@ -96,7 +97,7 @@ fn udp_local_port(fd: c_int) -> Option<u16> {
             &mut type_len,
         )
     };
-    if ok != 0 || sock_type != libc::SOCK_DGRAM {
+    if ok != 0 || (sock_type != libc::SOCK_DGRAM && sock_type != libc::SOCK_STREAM) {
         return None;
     }
 

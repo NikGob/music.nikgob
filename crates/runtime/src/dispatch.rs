@@ -57,15 +57,7 @@ impl Worker {
             return;
         }
         match c {
-            Command::TogglePlay => match self.status {
-                Status::Playing | Status::Buffering => self.pause(),
-                Status::Paused => self.resume(),
-                _ => {
-                    if let Some(e) = self.queue.current() {
-                        self.start(e);
-                    }
-                }
-            },
+            Command::TogglePlay => self.toggle_play(),
             Command::Play => self.resume(),
             Command::Pause => self.pause(),
             Command::Next => {
@@ -647,10 +639,22 @@ impl Worker {
             }
             Command::WrongFile(track) => self.wrong_file(track, None),
             Command::UndoWrongFile(track) => self.undo_wrong_file(track),
-            Command::FindBetter(track) => self.find_better(track),
+            Command::FindBetter(track) => {
+                if !self.stream_only_downloads {
+                    self.find_better(track);
+                }
+            }
             Command::TrackInfo(track) => self.track_info(track),
-            Command::FindBetterAlbum(release) => self.find_better_album(release),
-            Command::UndoBetterAlbum(release) => self.undo_better_album(release),
+            Command::FindBetterAlbum(release) => {
+                if !self.stream_only_downloads {
+                    self.find_better_album(release);
+                }
+            }
+            Command::UndoBetterAlbum(release) => {
+                if !self.stream_only_downloads {
+                    self.undo_better_album(release);
+                }
+            }
             Command::RefreshReleaseCover(release) => self.refresh_release_cover(release),
             Command::RefreshStreamAlbumCover(album) => self.refresh_stream_album_cover(album),
             Command::FakeToMp3(track) => self.fake_to_mp3(track),
@@ -695,6 +699,15 @@ impl Worker {
                     self.offline_state_changed();
                 }
             }
+            Command::SetNetworkMetered(metered) => {
+                let was_low = self.effective_low_bandwidth();
+                if self.state.read().network_metered != metered {
+                    self.publish(|s| s.network_metered = metered);
+                }
+                if was_low != self.effective_low_bandwidth() {
+                    self.low_bandwidth_state_changed();
+                }
+            }
             Command::MeshPicturesSynced => self.on_mesh_pictures_synced(),
             Command::HomeMore(row) => self.home_more(row),
             Command::HomeMoreFeed => self.home_more_feed(),
@@ -711,12 +724,36 @@ impl Worker {
                     self.mix_hidden(m);
                 }
             }
-            Command::MoveMastersDir(dir) => self.move_masters_dir(dir),
-            Command::SetIndexer { url, api_key } => self.set_indexer(url, api_key),
-            Command::SetSoulseek(form) => self.set_soulseek(form),
-            Command::SetSoulseekShare { share, upload_limit_kbps } => self.set_soulseek_share(share, upload_limit_kbps),
-            Command::SetSoulseekSlots(n) => self.set_soulseek_slots(n),
-            Command::CheckIndexer { url, api_key } => self.check_indexer(url, api_key),
+            Command::MoveMastersDir(dir) => {
+                if !self.stream_only_downloads {
+                    self.move_masters_dir(dir);
+                }
+            }
+            Command::SetIndexer { url, api_key } => {
+                if !self.stream_only_downloads {
+                    self.set_indexer(url, api_key);
+                }
+            }
+            Command::SetSoulseek(form) => {
+                if !self.stream_only_downloads {
+                    self.set_soulseek(form);
+                }
+            }
+            Command::SetSoulseekShare { share, upload_limit_kbps } => {
+                if !self.stream_only_downloads {
+                    self.set_soulseek_share(share, upload_limit_kbps);
+                }
+            }
+            Command::SetSoulseekSlots(n) => {
+                if !self.stream_only_downloads {
+                    self.set_soulseek_slots(n);
+                }
+            }
+            Command::CheckIndexer { url, api_key } => {
+                if !self.stream_only_downloads {
+                    self.check_indexer(url, api_key);
+                }
+            }
             Command::DismissToast(id) => {
                 self.publish(|s| s.toasts.retain(|t| t.id != id));
             }
@@ -733,9 +770,17 @@ impl Worker {
             Command::LastfmLogout => self.lastfm_logout(),
             Command::SetListenbrainzToken(token) => self.set_listenbrainz_token(&token),
             Command::OpenUrl(url) => self.open_url(url),
-            Command::OpenSourcesConfig => self.open_sources_config(),
+            Command::OpenSourcesConfig => {
+                if !self.stream_only_downloads {
+                    self.open_sources_config();
+                }
+            }
             Command::RealCovers(urls) => self.real_covers_wanted(urls),
-            Command::SearchTorrents(q) => self.search_torrents(q),
+            Command::SearchTorrents(q) => {
+                if !self.stream_only_downloads {
+                    self.search_torrents(q);
+                }
+            }
             c @ (Command::DownloadTorrent { .. }
             | Command::ListTorrentFiles(_)
             | Command::CloseTorrentFiles
@@ -834,6 +879,7 @@ impl Worker {
             | Command::ApiCreateToken(_)
             | Command::ApiRevokeToken(_)
             | Command::ApiRestoreToken(_)
+            | Command::ApiSyncGuestTokens(_)
             | Command::ApiStatus { .. }
             | Command::ApiTokensUsed(_)
             | Command::ApiRun { .. }

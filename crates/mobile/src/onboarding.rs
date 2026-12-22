@@ -175,6 +175,9 @@ impl Onboarding {
             }
         } else {
             out.push(Command::SetPref(PrefPatch::NamePrompt(false)));
+            if self.path.is_none() && state.prefs.library_only_downloaded {
+                out.push(Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false)));
+            }
         }
         out.push(Command::SetPref(PrefPatch::FirstRun(false)));
         self.closing = true;
@@ -1219,6 +1222,16 @@ mod tests {
         onb.finish(false, &state, &mut out);
         assert!(out.contains(&Command::SetPref(PrefPatch::FirstRun(false))));
         assert!(out.contains(&Command::SetPref(PrefPatch::NamePrompt(false))));
+        assert!(
+            out.contains(&Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false))),
+            "skipping before picking Local must not trap the user in downloaded-only mode"
+        );
         assert!(!onb.is_active(&state));
+
+        // Skipping after explicitly choosing Local preserves the downloaded-only filter.
+        let mut local_onb = Onboarding { path: Some(StartPath::Local), ..Default::default() };
+        let mut local_out = Vec::new();
+        local_onb.finish(false, &state, &mut local_out);
+        assert!(!local_out.contains(&Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false))));
     }
 }

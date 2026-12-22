@@ -15,6 +15,7 @@ import android.webkit.WebViewClient
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -113,6 +114,16 @@ class SoundCloudLoginActivity : AppCompatActivity() {
             root.setPadding(0, 0, 0, bars.bottom)
             insets
         }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val view = webView
+                if (view != null && view.canGoBack()) {
+                    view.goBack()
+                } else {
+                    finish()
+                }
+            }
+        })
         try {
             val view = WebView(this)
             webView = view
@@ -150,9 +161,24 @@ class SoundCloudLoginActivity : AppCompatActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        val view = webView
+        if (view != null && !delivered && !isFinishing) {
+            view.removeCallbacks(poll)
+            view.post(poll)
+        }
+    }
+
+    override fun onPause() {
+        webView?.removeCallbacks(poll)
+        super.onPause()
+    }
+
     private fun deliver(status: Int, cookie: String = "") {
         if (delivered) return
         delivered = true
+        webView?.removeCallbacks(poll)
         NativeBridge.onSoundCloudLoginResult(attemptId, status, cookie)
         finish()
     }

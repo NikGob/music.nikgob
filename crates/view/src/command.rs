@@ -208,6 +208,8 @@ pub enum Command {
     LoadHistory,
     /// Platform connectivity signal (`false` when OS has no internet access).
     SetNetworkOnline(bool),
+    /// Platform metered-network signal (`true` on cellular / metered links).
+    SetNetworkMetered(bool),
     /// From the mesh sync loop: new cover/photo files were written to disk so
     /// the runtime should invalidate cached cover paths and refresh UI views.
     MeshPicturesSynced,
@@ -614,6 +616,9 @@ pub enum Command {
     ApiRevokeToken(String),
     /// «Отменить» of a revoke.
     ApiRestoreToken(String),
+    /// From Mesh presence: Guest TV token hashes gossiped by another owner
+    /// device in the ring so the TV can connect to any node (Pi, PC, Phone).
+    ApiSyncGuestTokens(Vec<SyncedGuestToken>),
     /// From the API server: where it listens, or why it does not.
     ApiStatus { listening: Option<String>, error: Option<String> },
     /// From the API server: these tokens were used (id, unix ms), at most

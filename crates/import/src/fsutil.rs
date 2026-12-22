@@ -160,6 +160,85 @@ pub fn move_file_verified(from: &Path, to: &Path, expected_hash: Option<&str>) -
     Ok(hash)
 }
 
+/// Moves `from` to exactly `to` without replacing an existing file:
+/// same-volume hard link (then unlink `from`), else atomic no-replace rename
+/// (`MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows,
+/// `renameat2(..., RENAME_NOREPLACE)` / `renameatx_np(..., RENAME_EXCL)` on
+/// Linux/Android/macOS), else cross-volume copy into a `create_new` file,
+/// flushed (`sync_all`) and size-checked before removing `from`.
+/// Returns `AlreadyExists` if `to` already exists (leaving both files untouched)
+/// and `NotFound` if `from` does not exist.
+pub fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let (f, t) = (long_path(from), long_path(to));
+    let expected_size = fs::symlink_metadata(&f)?.len();
+    match fs::hard_link(&f, &t) {
+        Ok(()) => {
+            if let Err(e) = fs::remove_file(&f) {
+                let _ = fs::remove_file(&t);
+                return Err(e);
+            }
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    match rename_noreplace(&f, &t) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {}
+    }
+    let mut writer = fs::OpenOptions::new().write(true).create_new(true).open(&t)?;
+    let copied = (|| -> std::io::Result<u64> {
+        let mut reader = File::open(&f)?;
+        let n = std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        Ok(n)
+    })();
+    drop(writer);
+    match copied {
+        Ok(n) if n == expected_size && fs::metadata(&t).map(|m| m.len()).ok() == Some(expected_size) => {}
+        Ok(_) => {
+            let _ = fs::remove_file(&t);
+            return Err(std::io::Error::other("short copy while moving file"));
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&t);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::remove_file(&f) {
+        let _ = fs::remove_file(&t);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg_attr(windows, allow(unsafe_code))]
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (src, dst) = (wide(from), wide(to));
+        // SAFETY: both are NUL-terminated wide strings that outlive the call.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
+    }
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (from, to);
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "rename_noreplace unsupported"))
+    }
+}
+
 /// Moves `from` to exactly `to`, never replacing anything there: on one
 /// volume a hard link (the same file under its new name) and then the old
 /// name removed; otherwise a copy into `to` claimed with `create_new`,
@@ -668,6 +747,30 @@ mod tests {
             assert!(create_dir_inside(&root.join("Link").join("C"), &root).is_err());
             assert!(!out.join("C").exists());
         }
+    }
+
+    #[test]
+    fn move_new_never_overwrites_and_handles_missing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from.opus");
+        let to = dir.path().join("to.opus");
+        let missing = dir.path().join("missing.opus");
+
+        let err = move_new(&missing, &to).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert!(!to.exists());
+
+        std::fs::write(&from, b"trashed-audio").unwrap();
+        std::fs::write(&to, b"newer-audio").unwrap();
+        let err = move_new(&from, &to).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"newer-audio");
+        assert_eq!(std::fs::read(&from).unwrap(), b"trashed-audio");
+
+        std::fs::remove_file(&to).unwrap();
+        move_new(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(std::fs::read(&to).unwrap(), b"trashed-audio");
     }
 
     #[test]

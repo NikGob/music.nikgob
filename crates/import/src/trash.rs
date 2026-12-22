@@ -14,9 +14,9 @@ use nikgob_library::Library;
 use crate::config::ImportConfig;
 use crate::error::Result;
 use crate::fsutil::{
-    check_inside, create_dir_all, move_file, move_new_verified, prune_empty_dirs, remove_file, reserve_unique, unix_secs, ymd_from_unix,
+    check_inside, create_dir_all, move_file, move_new, move_new_verified, prune_empty_dirs, remove_file, reserve_unique, unix_secs, ymd_from_unix,
 };
-use crate::sanitize::{long_path, sanitize_component, truncate_chars};
+use crate::sanitize::{long_path, numbered_path, sanitize_component, truncate_chars};
 
 /// Retention of trashed files, days.
 pub const TRASH_DAYS: u32 = 30;
@@ -50,6 +50,84 @@ pub fn trash_file(trash_dir: &Path, file: &Path) -> Result<PathBuf> {
     Ok(target)
 }
 
+/// Moves `audio` (and its sibling `.lrc` sidecar, if present) into `trash_dir`
+/// under one shared collision suffix so `restore_track` and `purge_track`
+/// always locate the exact paired `.lrc` via `trashed_audio.with_extension("lrc")`.
+///
+/// When `audio` has no sibling `.lrc`, skips any candidate stem that already
+/// has an unrelated `.lrc` in `trash_dir` so restoring or purging `audio`
+/// cannot adopt or delete another track's lyrics.
+pub(crate) fn trash_file_with_lrc(trash_dir: &Path, audio: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    create_dir_all(trash_dir)?;
+    let base = trash_dir.join(dated_name(audio));
+    let lrc = audio.with_extension("lrc");
+    let has_lrc = lrc != audio && long_path(&lrc).exists();
+
+    let mut n = 1u32;
+    let (audio_target, lrc_target) = loop {
+        let audio_cand = if n == 1 { base.clone() } else { numbered_path(&base, n) };
+        let lrc_cand = audio_cand.with_extension("lrc");
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(long_path(&audio_cand))
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+                continue;
+            }
+            Err(e) => return Err(crate::error::ImportError::io(&audio_cand, e)),
+        }
+        if has_lrc {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(long_path(&lrc_cand))
+            {
+                Ok(_) => break (audio_cand, Some(lrc_cand)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = remove_file(&audio_cand);
+                    n += 1;
+                    continue;
+                }
+                Err(e) => {
+                    let _ = remove_file(&audio_cand);
+                    return Err(crate::error::ImportError::io(&lrc_cand, e));
+                }
+            }
+        } else if lrc_cand != audio_cand && long_path(&lrc_cand).exists() {
+            let _ = remove_file(&audio_cand);
+            n += 1;
+            continue;
+        } else {
+            break (audio_cand, None);
+        }
+    };
+
+    if let Err(e) = move_file(audio, &audio_target) {
+        let _ = remove_file(&audio_target);
+        if let Some(ref lrc_dst) = lrc_target {
+            let _ = remove_file(lrc_dst);
+        }
+        return Err(e);
+    }
+
+    let moved_lrc = match lrc_target {
+        Some(lrc_dst) => match move_file(&lrc, &lrc_dst) {
+            Ok(()) => Some(lrc_dst),
+            Err(e) => {
+                let _ = remove_file(&lrc_dst);
+                log::warn!("cannot trash lyrics {}: {e}", lrc.display());
+                None
+            }
+        },
+        None => None,
+    };
+
+    Ok((audio_target, moved_lrc))
+}
+
 /// Deletes a track into Trash: every live local file moves there, the sources
 /// are marked trashed and the track deleted, all with one timestamp, so the
 /// track leaves the library and [`restore_track`] knows what to bring back.
@@ -76,11 +154,7 @@ pub fn delete_track_to_trash(
         }
         let path = PathBuf::from(&source.locator);
         let dest = if long_path(&path).exists() {
-            let dest = trash_file(trash_dir, &path)?;
-            let lrc = path.with_extension("lrc");
-            if long_path(&lrc).exists() {
-                let _ = trash_file(trash_dir, &lrc);
-            }
+            let (dest, _) = trash_file_with_lrc(trash_dir, &path)?;
             Some(dest)
         } else {
             None
@@ -137,19 +211,30 @@ pub fn restore_track(library: &Library, track: TrackId) -> Result<RestoreReport>
         if let Some(dir) = orig.parent() {
             let _ = create_dir_all(dir);
         }
-        // Something new took the old path (an upgrade): never overwrite it.
-        let moved = long_path(&in_trash).exists()
-            && !long_path(&orig).exists()
-            && move_file(&in_trash, &orig).is_ok();
-        if !moved {
+        // Something new took the old path (an upgrade or concurrent import):
+        // move atomically without replacing any existing destination file.
+        if let Err(e) = move_new(&in_trash, &orig) {
+            log::warn!("restore_track: cannot restore {} to {}: {e}", in_trash.display(), orig.display());
             report.files_failed += 1;
             continue;
         }
         let lrc = in_trash.with_extension("lrc");
-        if long_path(&lrc).exists() {
-            let _ = move_file(&lrc, &orig.with_extension("lrc"));
+        let orig_lrc = orig.with_extension("lrc");
+        let lrc_restored = match move_new(&lrc, &orig_lrc) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                log::warn!("restore_track: lyrics {} stayed in Trash ({e})", lrc.display());
+                false
+            }
+        };
+        if let Err(e) = library.restore_source(entry.source.id) {
+            let _ = move_new(&orig, &in_trash);
+            if lrc_restored {
+                let _ = move_new(&orig_lrc, &lrc);
+            }
+            return Err(e.into());
         }
-        library.restore_source(entry.source.id)?;
         report.files_restored += 1;
     }
     library.undelete_track(track)?;
@@ -970,5 +1055,110 @@ mod tests {
         assert!(is_trash_name(Path::new("C:/Trash/2026-10-10 01 - Song.opus")));
         assert!(!is_trash_name(Path::new("C:/Music/A/B/01 - Song.opus")));
         assert!(!is_trash_name(Path::new("C:/Trash/2026-10-10")));
+    }
+
+    #[test]
+    fn restore_track_never_overwrites_existing_audio_or_lrc() {
+        use nikgob_core::model::{ArtistCredit, Codec, Source, SourceKind, Track};
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("Music");
+        let trash_dir = dir.path().join("Trash");
+        let album = lib_dir.join("Artist").join("Album");
+        std::fs::create_dir_all(&album).unwrap();
+        let audio = album.join("01 - Song.opus");
+        let lrc = album.join("01 - Song.lrc");
+        std::fs::write(&audio, b"old-audio").unwrap();
+        std::fs::write(&lrc, b"[00:01]old-lyrics").unwrap();
+
+        let lib = Library::open_in_memory().unwrap();
+        let track = lib.upsert_track(&Track::new("Song", ArtistCredit::single("Artist", None))).unwrap();
+        lib.add_source(&Source::new(track.id, SourceKind::LocalFile, audio.to_string_lossy(), Codec::Opus)).unwrap();
+
+        let trashed = delete_track_to_trash(&lib, &trash_dir, &lib_dir, track.id).unwrap();
+        assert_eq!(trashed.len(), 1);
+        assert!(!audio.exists() && !lrc.exists());
+        let trashed_lrc = trashed[0].with_extension("lrc");
+        assert!(trashed_lrc.exists());
+
+        // Destination audio is occupied by a newer file: restore must fail without overwriting.
+        std::fs::write(&audio, b"newer-audio").unwrap();
+        let report = restore_track(&lib, track.id).unwrap();
+        assert_eq!(report, RestoreReport { files_restored: 0, files_failed: 1 });
+        assert_eq!(std::fs::read(&audio).unwrap(), b"newer-audio");
+        assert_eq!(std::fs::read(&trashed[0]).unwrap(), b"old-audio");
+        assert_eq!(std::fs::read(&trashed_lrc).unwrap(), b"[00:01]old-lyrics");
+
+        // Delete again so we can test `.lrc` protection when audio path is free.
+        let at = lib.deleted_track_sources(track.id).unwrap();
+        assert!(at.is_empty(), "track was undeleted without restoring the blocked source");
+        // Mark track deleted at the source's existing trashed_at to re-test restore with free audio + occupied lrc.
+        let trash_entries = lib.list_trash().unwrap();
+        assert_eq!(trash_entries.len(), 1);
+        lib.mark_track_deleted(track.id, trash_entries[0].trashed_at).unwrap();
+        std::fs::remove_file(&audio).unwrap();
+        std::fs::write(&lrc, b"[00:01]newer-lyrics").unwrap();
+
+        let report = restore_track(&lib, track.id).unwrap();
+        assert_eq!(report, RestoreReport { files_restored: 1, files_failed: 0 });
+        assert_eq!(std::fs::read(&audio).unwrap(), b"old-audio");
+        assert_eq!(std::fs::read(&lrc).unwrap(), b"[00:01]newer-lyrics", "existing lyrics must not be overwritten");
+        assert_eq!(std::fs::read(&trashed_lrc).unwrap(), b"[00:01]old-lyrics", "trashed lyrics stay safely in Trash");
+    }
+
+    #[test]
+    fn delete_and_restore_keep_audio_and_lrc_paired_across_trash_collisions() {
+        use nikgob_core::model::{ArtistCredit, Codec, Source, SourceKind, Track};
+        let dir = tempfile::tempdir().unwrap();
+        let lib_dir = dir.path().join("Music");
+        let trash_dir = dir.path().join("Trash");
+        let lib = Library::open_in_memory().unwrap();
+
+        let make_track = |sub: &str, file: &str, audio_bytes: &[u8], lrc_bytes: Option<&[u8]>, codec: Codec| {
+            let folder = lib_dir.join(sub);
+            std::fs::create_dir_all(&folder).unwrap();
+            let audio = folder.join(file);
+            std::fs::write(&audio, audio_bytes).unwrap();
+            if let Some(lyrics) = lrc_bytes {
+                std::fs::write(audio.with_extension("lrc"), lyrics).unwrap();
+            }
+            let track = lib.upsert_track(&Track::new(sub, ArtistCredit::single("Artist", None))).unwrap();
+            lib.add_source(&Source::new(track.id, SourceKind::LocalFile, audio.to_string_lossy(), codec)).unwrap();
+            (track.id, audio)
+        };
+
+        // Case 1: Track A has no .lrc and takes the base name; Track B has the same filename + .lrc
+        // and collides on audio -> both audio and .lrc of Track B must get `(2)`.
+        let (t_a, audio_a) = make_track("AlbumA", "01 - Song.opus", b"audio-a", None, Codec::Opus);
+        let (t_b, audio_b) = make_track("AlbumB", "01 - Song.opus", b"audio-b", Some(b"[00:01]lyrics-b"), Codec::Opus);
+        let moved_a = delete_track_to_trash(&lib, &trash_dir, &lib_dir, t_a).unwrap();
+        let moved_b = delete_track_to_trash(&lib, &trash_dir, &lib_dir, t_b).unwrap();
+        assert_ne!(moved_a[0], moved_b[0]);
+        assert!(!moved_a[0].with_extension("lrc").exists(), "Track A had no lyrics");
+        assert_eq!(std::fs::read(moved_b[0].with_extension("lrc")).unwrap(), b"[00:01]lyrics-b");
+
+        // Restoring Track A must not adopt Track B's lyrics; restoring Track B must bring back Track B's lyrics.
+        assert_eq!(restore_track(&lib, t_a).unwrap(), RestoreReport { files_restored: 1, files_failed: 0 });
+        assert!(!audio_a.with_extension("lrc").exists());
+        assert_eq!(restore_track(&lib, t_b).unwrap(), RestoreReport { files_restored: 1, files_failed: 0 });
+        assert_eq!(std::fs::read(audio_b.with_extension("lrc")).unwrap(), b"[00:01]lyrics-b");
+
+        // Case 2: Track C (.mp3 + .lrc) is in Trash, then Track D (.opus + .lrc) collides only on `.lrc`,
+        // and Track E (.flac, no .lrc) must also skip the stem already owning Track C's `.lrc`.
+        let (t_c, audio_c) = make_track("AlbumC", "02 - Shared.mp3", b"audio-c", Some(b"[00:01]lyrics-c"), Codec::Mp3);
+        let (t_d, audio_d) = make_track("AlbumD", "02 - Shared.opus", b"audio-d", Some(b"[00:01]lyrics-d"), Codec::Opus);
+        let (t_e, audio_e) = make_track("AlbumE", "02 - Shared.flac", b"audio-e", None, Codec::Flac);
+        let moved_c = delete_track_to_trash(&lib, &trash_dir, &lib_dir, t_c).unwrap();
+        let moved_d = delete_track_to_trash(&lib, &trash_dir, &lib_dir, t_d).unwrap();
+        let moved_e = delete_track_to_trash(&lib, &trash_dir, &lib_dir, t_e).unwrap();
+        assert_eq!(std::fs::read(moved_c[0].with_extension("lrc")).unwrap(), b"[00:01]lyrics-c");
+        assert_eq!(std::fs::read(moved_d[0].with_extension("lrc")).unwrap(), b"[00:01]lyrics-d");
+        assert!(!moved_e[0].with_extension("lrc").exists(), "audio-only trash entry skips occupied .lrc stem");
+
+        assert_eq!(restore_track(&lib, t_e).unwrap(), RestoreReport { files_restored: 1, files_failed: 0 });
+        assert!(!audio_e.with_extension("lrc").exists());
+        assert_eq!(restore_track(&lib, t_d).unwrap(), RestoreReport { files_restored: 1, files_failed: 0 });
+        assert_eq!(std::fs::read(audio_d.with_extension("lrc")).unwrap(), b"[00:01]lyrics-d");
+        assert_eq!(restore_track(&lib, t_c).unwrap(), RestoreReport { files_restored: 1, files_failed: 0 });
+        assert_eq!(std::fs::read(audio_c.with_extension("lrc")).unwrap(), b"[00:01]lyrics-c");
     }
 }

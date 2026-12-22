@@ -165,6 +165,59 @@ fn data_saver_blocks_background_work_without_forcing_offline() {
 }
 
 #[test]
+fn metered_hidden_and_mobile_gate_background_crawlers_without_offline() {
+    let lib = nikgob_library::Library::open_in_memory().unwrap();
+    let prefs = v::Prefs { stream_analysis: true, youtube_enabled: true, ..v::Prefs::default() };
+    let (mut worker, _rx, _dir) = test_worker(lib, prefs);
+    let youtube = Arc::new(nikgob_core::streaming::FakeService::youtube());
+    worker.streams.push(youtube.clone());
+    let allowed = |w: &Worker| [
+        w.background_recs(),
+        w.background_enrichment(),
+        w.background_upgrades(),
+        w.background_sync(),
+    ];
+
+    assert_eq!(allowed(&worker), [true; 4]);
+    assert!(!worker.streams_idle());
+    assert!(worker.preview_room() > 0);
+
+    // OS metered network throttles all background crawlers & previews without forcing offline.
+    worker.user_command(v::Command::SetNetworkMetered(true));
+    assert!(worker.state.read().network_metered);
+    assert!(worker.effective_low_bandwidth());
+    assert!(!worker.effective_offline());
+    assert_eq!(allowed(&worker), [false; 4]);
+    assert_eq!(worker.preview_room(), 0);
+    worker.stream_tick();
+    worker.recs_tick();
+    assert!(worker.streaming.likes.is_empty());
+    assert_eq!(youtube.calls("liked"), 0);
+
+    // Returning to unmetered Wi-Fi restores background gates cleanly.
+    worker.user_command(v::Command::SetNetworkMetered(false));
+    assert!(!worker.state.read().network_metered);
+    assert!(!worker.effective_low_bandwidth());
+    assert_eq!(allowed(&worker), [true; 4]);
+    assert!(worker.preview_room() > 0);
+
+    // Hidden window (screen off / tray) pauses crawlers & enrichment even while Playing.
+    worker.status = v::Status::Playing;
+    worker.user_command(v::Command::WindowState { visible: false, focused: false });
+    assert!(worker.streams_idle(), "hidden window must stay idle even while audio plays");
+    assert!(!worker.background_enrichment(), "enrichment must suspend while screen/window is hidden");
+    worker.user_command(v::Command::WindowState { visible: true, focused: true });
+    assert!(!worker.streams_idle());
+    assert!(worker.background_enrichment());
+
+    // Mobile stream-only mode disables library-wide rec crawlers and stream analysis.
+    worker.stream_only_downloads = true;
+    assert!(!worker.background_recs(), "mobile disables library-wide rec crawlers");
+    assert_eq!(worker.preview_room(), 0, "mobile disables background stream analysis");
+    assert!(worker.background_sync(), "unmetered mobile keeps lightweight sync allowed");
+}
+
+#[test]
 fn plan_search_defers_when_all_retry_only_sources_are_paused_without_fanout() {
     let now = Instant::now();
     let now_ms = 1_000_000_000_000i64;

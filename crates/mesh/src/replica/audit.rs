@@ -8,7 +8,7 @@ use super::*;
 /// may go. Only on a device with a window (where the owner decides).
 pub(crate) async fn audit(sh: Arc<Shared>) {
     let Some(lib) = sh.library.clone() else { return };
-    if sh.headless {
+    if sh.headless || sh.kind() == MeshKind::Phone {
         return;
     }
     let mut next: HashMap<String, Instant> = HashMap::new();
@@ -146,7 +146,7 @@ pub(crate) async fn recheck(sh: Arc<Shared>, card: u64, hashes: Vec<String>, nee
 /// when it is not this device.
 pub(crate) async fn count_copies(sh: Arc<Shared>) {
     let Some(lib) = sh.library.clone() else { return };
-    if sh.headless {
+    if sh.headless || sh.kind() == MeshKind::Phone {
         return;
     }
     tokio::time::sleep(COPIES_FIRST).await;

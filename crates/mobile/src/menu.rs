@@ -133,6 +133,10 @@ impl TrackMenu {
         self.open || self.naming.is_some()
     }
 
+    pub fn is_visible(&self, now: f64) -> bool {
+        self.is_open() || self.height.value(now) > 0.004
+    }
+
     /// The open menu turns into the list of playlists (screenshot runs).
     pub fn open_picker(&mut self) {
         if self.open {
@@ -157,7 +161,7 @@ impl TrackMenu {
     }
 
     /// Draws the sheet; returns a page an item leads to.
-    pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, out: &mut Vec<Command>) -> Option<Route> {
+    pub fn show(&mut self, ctx: &Context, shell: &mut PhonePages, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> Option<Route> {
         let mut nav = None;
         if let Some(track_id) = self.naming {
             let mut open = true;
@@ -260,7 +264,7 @@ impl TrackMenu {
             ctx.request_repaint();
         }
         let h = screen.height() * k;
-        let rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), pos2(screen.right(), screen.bottom() + 40.0));
+        let rect = Rect::from_min_max(pos2(screen.left(), (screen.bottom() - h).max(min_top)), pos2(screen.right(), screen.bottom() + 40.0));
         let shown = (k / LOW).clamp(0.0, 1.0);
         let mut close = false;
         let mut act: Option<Act> = None;
@@ -286,7 +290,8 @@ impl TrackMenu {
             // Allow dragging the sheet from handle/header (up or down),
             // expanding from anywhere on the body while below max_k,
             // or pulling down on the list body when scrolled to the top.
-            let can_expand = (max_k - LOW) > 0.03 && k < max_k - 0.02;
+            let visible_k = (screen.bottom() - rect.top()) / screen.height().max(1.0);
+            let can_expand = (max_k - LOW) > 0.03 && k < max_k - 0.02 && rect.top() > min_top + 1.0;
             let (pressed, down, press_origin, pos, latest, pvy) = ctx.input(|i| {
                 (
                     i.pointer.primary_pressed(),
@@ -305,7 +310,7 @@ impl TrackMenu {
                 if in_header || can_expand || self.scroll_y <= 1.0 {
                     self.drag = Some(SheetDrag {
                         origin,
-                        from: k,
+                        from: visible_k,
                         in_header,
                         active: false,
                         last_y: 0.0,
@@ -565,6 +570,7 @@ fn body(
             .chain(std::iter::once((Icon::Add, m.new_playlist, Act::NewPlaylist)));
         let list = Rect::from_min_max(pos2(full.left(), y), full.max);
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        lui.set_clip_rect(list.intersect(ui.clip_rect()));
         let n = playlists.len() + 2;
         let so = crate::scroll_drag(&lui, "phone-menu-picker", false, scroll_drag).show(&mut lui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -575,6 +581,7 @@ fn body(
             }
             ui.add_space(16.0);
         });
+        crate::parts::scroll_divider(ui, list, so.state.offset.y);
         return (act, so.state.offset.y);
     }
     // The three connected tiles.
@@ -603,6 +610,7 @@ fn body(
     y += 12.0 + TILE_H + 12.0;
     let list = Rect::from_min_max(pos2(full.left(), y), full.max);
     let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(list));
+    lui.set_clip_rect(list.intersect(ui.clip_rect()));
     let so = crate::scroll_drag(&lui, "phone-menu-items", false, scroll_drag).show(&mut lui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         let mut first_group = true;
@@ -626,6 +634,7 @@ fn body(
         }
         ui.add_space(16.0);
     });
+    crate::parts::scroll_divider(ui, list, so.state.offset.y);
     (act, so.state.offset.y)
 }
 
@@ -744,7 +753,7 @@ mod tests {
         menu.entries = Some(vec![vec![]]);
         menu.close();
         let mut out = Vec::new();
-        assert!(menu.show(&Context::default(), &mut PhonePages::new(), &ViewState::default(), &mut out).is_none());
+        assert!(menu.show(&Context::default(), &mut PhonePages::new(), &ViewState::default(), 0.0, &mut out).is_none());
         assert!(menu.track.is_none() && menu.entries.is_none());
         assert!(out.is_empty());
     }
@@ -787,7 +796,7 @@ mod tests {
             let mut done = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
                 |ui| {
-                    let _ = menu.show(ui.ctx(), &mut shell, &state, &mut out);
+                    let _ = menu.show(ui.ctx(), &mut shell, &state, 0.0, &mut out);
                 },
             );
             done.textures_delta.clear();
@@ -871,7 +880,7 @@ mod tests {
             let mut done = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
                 |ui| {
-                    let _ = menu.show(ui.ctx(), &mut shell, &state, &mut out);
+                    let _ = menu.show(ui.ctx(), &mut shell, &state, 0.0, &mut out);
                 },
             );
             done.textures_delta.clear();

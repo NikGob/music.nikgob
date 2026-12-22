@@ -31,17 +31,39 @@ impl Worker {
         }
     }
 
-    fn after_buffering(&mut self) {
-        self.status = Status::Playing;
+    fn after_buffering_work(&mut self) {
         if let Some(e) = self.playing {
-            self.complete_playing(e.track);
-            self.complete_next();
+            if !self.track_settle_pending(e.track) {
+                self.complete_playing(e.track);
+                self.complete_next();
+            }
             if let Some((_, kind)) = self.playing_source {
                 self.spotify_copy_for(e, kind);
             }
             self.resolve_ahead();
         }
         self.radio_ask_deferred();
+    }
+
+    /// Audible start position for item `id`: failover position if present,
+    /// else on an audible-transport backend preserve any seek applied while
+    /// opening (e.g. `start_restored`), else `Duration::ZERO`.
+    fn start_position_for(&mut self, id: u64) -> Duration {
+        if let Some((failed, at)) = self.failover.take()
+            && failed == id
+        {
+            return at;
+        }
+        if self.audible_transport() {
+            let audible = self.playback.position();
+            if !audible.is_zero() {
+                return audible;
+            }
+            if !self.position.is_zero() && self.jumped_at.elapsed() < POSITION_SETTLE {
+                return self.position;
+            }
+        }
+        Duration::ZERO
     }
 
     pub(crate) fn playback_event(&mut self, ev: PlaybackEvent) {
@@ -58,21 +80,38 @@ impl Worker {
                     self.restarted = None;
                 }
                 if self.playing.map(|e| e.id) == Some(id) {
-                    if self.status == Status::Buffering {
-                        self.heard_tick();
-                        self.after_buffering();
+                    if self.status == Status::Paused && self.transport.pending() != Some(PendingTransport::Resume) {
+                        // User paused while the track was still opening: keep it paused.
+                        if let Some((failed, at)) = self.failover.take()
+                            && failed == id
+                        {
+                            self.position = at;
+                            self.position_at = Instant::now();
+                        }
+                        return;
                     }
-                    // A failover starts where the failed source stopped.
-                    self.position = match self.failover.take() {
-                        Some((failed, at)) if failed == id => at,
-                        _ => Duration::ZERO,
-                    };
+                    let was_buffering = self.status == Status::Buffering;
+                    let entered_playing = was_buffering || self.status == Status::Paused;
+                    if entered_playing {
+                        self.transport.clear();
+                        self.heard_tick();
+                        self.status = Status::Playing;
+                    }
+                    self.position = self.start_position_for(id);
                     self.position_at = Instant::now();
                     self.rate = self.speed;
+                    // Wake UI immediately before running post-buffering metadata/preload work.
+                    self.publish_transport();
+                    if entered_playing {
+                        self.after_buffering_work();
+                    }
                     self.scrobble_poll();
                     self.discord_update();
-                    self.publish_transport();
-                    self.maybe_prepare_deferred_next();
+                    if was_buffering && self.deferred_next {
+                        self.prepare_next(true);
+                    } else {
+                        self.maybe_prepare_deferred_next();
+                    }
                 }
             }
             PlaybackEvent::TrackChanged { from, to } => {
@@ -82,13 +121,27 @@ impl Worker {
                 if self.restarted == Some(to) {
                     self.restarted = None;
                     let _ = self.playback.take_next(to);
-                    if self.status == Status::Buffering {
+                    if self.status == Status::Paused && self.transport.pending() != Some(PendingTransport::Resume) {
+                        return;
+                    }
+                    let was_buffering = self.status == Status::Buffering;
+                    let entered_playing = was_buffering || self.status == Status::Paused;
+                    if entered_playing && self.playing.map(|e| e.id) == Some(to) {
+                        self.transport.clear();
                         self.heard_tick();
-                        self.after_buffering();
+                        self.status = Status::Playing;
+                        self.position = self.start_position_for(to);
+                        self.position_at = Instant::now();
+                        self.rate = self.speed;
+                        self.publish_transport();
+                        self.after_buffering_work();
                         self.scrobble_poll();
                         self.discord_update();
-                        self.publish_transport();
-                        self.maybe_prepare_deferred_next();
+                        if was_buffering && self.deferred_next {
+                            self.prepare_next(true);
+                        } else {
+                            self.maybe_prepare_deferred_next();
+                        }
                     }
                     return;
                 }
@@ -136,22 +189,30 @@ impl Worker {
                 // The engine plays it: a start report that never came (or
                 // was taken for another item) must not leave the player in
                 // Buffering, where the view freezes the position and the
-                // lyrics stop following the words.
+                // lyrics stop following the words. Ignore an immediate echo of
+                // `self.position` (e.g. `Command::Seek` while still opening).
                 if self.playing.map(|e| e.id) == Some(id)
                     && self.status == Status::Buffering
                     && position > Duration::ZERO
+                    && position != self.position
                 {
                     log::info!("item {id} plays without a start report; playing now");
                     self.restarted = None;
+                    self.transport.clear();
                     self.heard_tick();
-                    self.after_buffering();
+                    self.status = Status::Playing;
                     self.position = position;
                     self.position_at = Instant::now();
                     self.rate = self.speed;
+                    self.publish_transport();
+                    self.after_buffering_work();
                     self.scrobble_poll();
                     self.discord_update();
-                    self.publish_transport();
-                    self.maybe_prepare_deferred_next();
+                    if self.deferred_next {
+                        self.prepare_next(true);
+                    } else {
+                        self.maybe_prepare_deferred_next();
+                    }
                     return;
                 }
                 if self.playing.map(|e| e.id) == Some(id) {
@@ -160,7 +221,7 @@ impl Worker {
                     if self.status != Status::Playing {
                         self.position = position;
                         self.position_at = Instant::now();
-                        self.rate = self.speed;
+                        self.rate = 0.0;
                         return;
                     }
                     // The view extrapolates from its last publish and stops at
@@ -193,8 +254,66 @@ impl Worker {
                     self.maybe_prepare_deferred_next();
                 }
             }
+            PlaybackEvent::Paused => {
+                if !self.audible_transport() {
+                    return;
+                }
+                if self.playing.is_none() || self.playing_source.is_none() || self.status == Status::Stopped {
+                    self.transport.clear();
+                    return;
+                }
+                if self.status == Status::Buffering && !self.desired_paused() {
+                    // Late `Paused` from a superseded track while a new track opens.
+                    return;
+                }
+                let audible_pos = self.playback.position();
+                if self.status == Status::Paused {
+                    if self.transport.pending().is_none() && self.position != audible_pos {
+                        self.position = audible_pos;
+                        self.position_at = Instant::now();
+                        self.rate = 0.0;
+                        self.publish_transport();
+                    }
+                    return;
+                }
+                if self.transport.pending() == Some(PendingTransport::Pause) {
+                    self.transport.clear();
+                } else {
+                    // Engine paused briefly after a rapid Pause->Resume; mirror
+                    // audible silence while awaiting `Resumed` (or watchdog).
+                    self.transport.request(PendingTransport::Resume);
+                }
+                self.commit_paused(audible_pos);
+            }
+            PlaybackEvent::Resumed => {
+                if !self.audible_transport() {
+                    return;
+                }
+                if self.playing.is_none() || self.playing_source.is_none() || self.status == Status::Stopped {
+                    self.transport.clear();
+                    return;
+                }
+                if self.status == Status::Buffering {
+                    // Wait for audible `Started`/`TrackChanged` for the opening track.
+                    return;
+                }
+                if self.status == Status::Playing {
+                    if self.transport.pending() == Some(PendingTransport::Resume) {
+                        self.transport.clear();
+                    }
+                    return;
+                }
+                let audible_pos = self.playback.position();
+                if self.transport.pending() == Some(PendingTransport::Resume) {
+                    self.transport.clear();
+                } else if self.desired_paused() {
+                    // Engine resumed briefly before a rapid Resume->Pause took effect.
+                    self.transport.request(PendingTransport::Pause);
+                }
+                self.commit_resumed(audible_pos);
+            }
             // Taken as a position above.
-            PlaybackEvent::Paused | PlaybackEvent::Resumed | PlaybackEvent::PositionAt { .. } => {}
+            PlaybackEvent::PositionAt { .. } => {}
             PlaybackEvent::PausedElsewhere { id } => {
                 if self.playing.map(|e| e.id) == Some(id) {
                     log::info!("item {id} was paused from elsewhere; paused here");
@@ -208,7 +327,7 @@ impl Worker {
                     self.position = self.position_at_instant(now);
                     self.position_at = now;
                     self.speed = speed;
-                    self.rate = speed;
+                    self.rate = if self.status == Status::Playing { speed } else { 0.0 };
                     self.publish_transport();
                     self.prefer_ahead_again();
                     self.maybe_prepare_deferred_next();
@@ -350,7 +469,7 @@ impl Worker {
                         self.play_request(e, req, again, other);
                         self.position = Duration::ZERO;
                         self.position_at = Instant::now();
-                        self.rate = self.speed;
+                        self.rate = if self.status == Status::Playing { self.speed } else { 0.0 };
                         self.jumped_at = Instant::now();
                         self.seek_to_failover(e);
                         self.preload_next();
@@ -439,7 +558,8 @@ impl Worker {
         let radio = self.radio_view();
         let status = self.status;
         let now = Instant::now();
-        let (position, rate) = (self.position_at_instant(now), self.rate as f32);
+        let position = self.position_at_instant(now);
+        let rate = if status == Status::Playing { self.rate as f32 } else { 0.0 };
         let speed = self.speed as f32;
         let (volume, muted) = (self.volume, self.muted);
         let (shuffle, repeat) = (self.queue.shuffle, self.queue.repeat);
@@ -517,7 +637,8 @@ impl Worker {
         }
         let status = self.status;
         let now = Instant::now();
-        let (position, rate) = (self.position_at_instant(now), self.rate as f32);
+        let position = self.position_at_instant(now);
+        let rate = if status == Status::Playing { self.rate as f32 } else { 0.0 };
         let speed = self.speed as f32;
         let (volume, muted) = (self.volume, self.muted);
         let audio_service = self.playing_source.and_then(|(_, k)| k.service());
@@ -609,10 +730,13 @@ impl Worker {
             s.queue.current = row;
             s.info = info;
         });
-        if changed && let Some(t) = current.as_ref().map(|r| r.id) {
-            self.track_details(t);
-            self.kick_better_covers(Some(t));
-            self.complete_playing(t);
+        if changed {
+            if let Some(t) = current.as_ref().map(|r| r.id) {
+                self.schedule_track_settle(t);
+                self.track_details(t);
+            } else {
+                self.clear_track_settle();
+            }
         }
         // The info window of another track follows the library too.
         self.refresh_track_info();

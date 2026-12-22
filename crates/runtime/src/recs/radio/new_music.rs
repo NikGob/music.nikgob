@@ -434,7 +434,7 @@ impl Worker {
                 cached.extend(tracks);
                 continue;
             }
-            if self.effective_offline() || !self.state.read().prefs.allow_bg_recs() || self.pause_left(service).is_some() {
+            if self.effective_offline() || !self.allow_bg_recs() || self.pause_left(service).is_some() {
                 continue;
             }
             // The listener's YouTube Music first: held back, asked later.
@@ -467,7 +467,7 @@ impl Worker {
             for (svc, call, key, why, seed) in asks {
                 {
                     let s = state.read();
-                    if !s.prefs.allow_bg_recs() || s.prefs.offline_mode || s.network_offline {
+                    if s.network_metered || !s.prefs.allow_bg_recs() || s.prefs.offline_mode || s.network_offline {
                         break;
                     }
                     if s.player.status == v::Status::Buffering {

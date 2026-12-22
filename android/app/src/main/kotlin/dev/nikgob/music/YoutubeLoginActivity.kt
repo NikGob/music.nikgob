@@ -8,11 +8,13 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -29,11 +31,75 @@ class YoutubeLoginActivity : AppCompatActivity() {
         const val EXTRA_ATTEMPT_ID = "dev.nikgob.music.EXTRA_ATTEMPT_ID"
         private const val START_URL =
             "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        private const val COOKIE_POLL_MS = 500L
+
+        private val YOUTUBE_AUTH_COOKIES = setOf(
+            "SAPISID",
+            "LOGIN_INFO",
+            "SID",
+            "HSID",
+            "SSID",
+            "APISID",
+            "__Secure-1PSID",
+            "__Secure-3PSID",
+            "__Secure-1PAPISID",
+            "__Secure-3PAPISID",
+            "__Secure-1PSIDTS",
+            "__Secure-3PSIDTS",
+            "SIDCC",
+            "__Secure-1PSIDCC",
+            "__Secure-3PSIDCC",
+        )
+
+        private val YOUTUBE_ORIGINS = listOf(
+            "https://music.youtube.com" to ".youtube.com",
+            "https://www.youtube.com" to ".youtube.com",
+            "https://youtube.com" to ".youtube.com",
+            "https://accounts.google.com" to ".google.com",
+            "https://www.google.com" to ".google.com",
+            "https://google.com" to ".google.com",
+        )
+
+        // WebView shares its cookie jar with SoundCloud. Expire only YouTube
+        // and Google auth cookies so other streaming sign-ins remain intact.
+        fun clearCookies() {
+            val cm = CookieManager.getInstance()
+            for ((origin, parentDomain) in YOUTUBE_ORIGINS) {
+                val names = cm.getCookie("$origin/").orEmpty().split(';')
+                    .map { it.substringBefore('=').trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet() + YOUTUBE_AUTH_COOKIES
+                for (name in names) {
+                    val expired = "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0; Path=/; Secure"
+                    cm.setCookie("$origin/", expired)
+                    if (!name.startsWith("__Host-")) {
+                        cm.setCookie("$origin/", "$expired; Domain=$parentDomain")
+                    }
+                }
+                WebStorage.getInstance().deleteOrigin(origin)
+            }
+            cm.flush()
+        }
     }
 
     private var webView: WebView? = null
     private var attemptId: Long = 0L
     private var delivered = false
+
+    // A single-page sign-in on music.youtube.com can finish without navigating or firing onPageFinished.
+    private val poll = object : Runnable {
+        override fun run() {
+            val view = webView ?: return
+            if (delivered || isFinishing || isDestroyed) return
+            val currentUrl = view.url.orEmpty()
+            if (currentUrl.isNotEmpty()) {
+                checkUrl(currentUrl)
+            }
+            if (!delivered && !isFinishing && !isDestroyed) {
+                view.postDelayed(this, COOKIE_POLL_MS)
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -86,41 +152,71 @@ class YoutubeLoginActivity : AppCompatActivity() {
             insets
         }
 
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-
-        val wv = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
-            )
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            // Strip "; wv" marker so Google does not refuse embedded WebView sign-in.
-            settings.userAgentString = settings.userAgentString.replace("; wv", "")
-            cm.setAcceptThirdPartyCookies(this, true)
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): Boolean {
-                    request?.url?.toString()?.let { checkUrl(it) }
-                    return false
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    if (url != null) checkUrl(url)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                val view = webView
+                if (view != null && view.canGoBack()) {
+                    view.goBack()
+                } else {
+                    finish()
                 }
             }
-        }
-        webView = wv
+        })
 
-        root.addView(header)
-        root.addView(wv)
-        setContentView(root)
-        wv.loadUrl(START_URL)
+        try {
+            val cm = CookieManager.getInstance()
+            cm.setAcceptCookie(true)
+
+            val wv = WebView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f,
+                )
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                // Strip "; wv" marker so Google does not refuse embedded WebView sign-in.
+                settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                cm.setAcceptThirdPartyCookies(this, true)
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): Boolean {
+                        request?.url?.toString()?.let { checkUrl(it) }
+                        return false
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        if (url != null) checkUrl(url)
+                    }
+                }
+            }
+            webView = wv
+
+            root.addView(header)
+            root.addView(wv)
+            setContentView(root)
+            wv.loadUrl(START_URL)
+            wv.postDelayed(poll, COOKIE_POLL_MS)
+        } catch (_: RuntimeException) {
+            deliver(NativeBridge.LOGIN_ERROR, "")
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val view = webView
+        if (view != null && !delivered && !isFinishing) {
+            view.removeCallbacks(poll)
+            view.post(poll)
+        }
+    }
+
+    override fun onPause() {
+        webView?.removeCallbacks(poll)
+        super.onPause()
     }
 
     private fun checkUrl(url: String) {
@@ -130,37 +226,63 @@ class YoutubeLoginActivity : AppCompatActivity() {
         } catch (_: Throwable) {
             return
         }
+        val scheme = uri.scheme?.lowercase() ?: return
         val host = uri.host?.lowercase() ?: return
         val path = uri.path?.lowercase() ?: ""
-        if (host.contains("accounts.google.") && (path.contains("rejected") || path.contains("disallowed"))) {
+        if (scheme == "https" && host.contains("accounts.google.") && (path.contains("rejected") || path.contains("disallowed"))) {
             deliver(NativeBridge.LOGIN_REFUSED, "")
             return
         }
-        if (host == "music.youtube.com") {
+        if (scheme == "https" && host == "music.youtube.com") {
             val cm = CookieManager.getInstance()
             val cookies = cm.getCookie("https://music.youtube.com/") ?: ""
-            if (cookies.contains("SAPISID=") && cookies.contains("LOGIN_INFO=")) {
+            if (hasRequiredCookies(cookies)) {
                 cm.flush()
                 deliver(NativeBridge.LOGIN_OK, cookies)
             }
         }
     }
 
+    private fun hasRequiredCookies(cookieHeader: String): Boolean {
+        var hasSapisid = false
+        var hasLoginInfo = false
+        for (part in cookieHeader.split(';')) {
+            val trimmed = part.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq <= 0) continue
+            val name = trimmed.substring(0, eq).trim()
+            val value = trimmed.substring(eq + 1).trim()
+            if (value.isEmpty()) continue
+            if (name == "SAPISID") {
+                hasSapisid = true
+            } else if (name == "LOGIN_INFO") {
+                hasLoginInfo = true
+            }
+        }
+        return hasSapisid && hasLoginInfo
+    }
+
     private fun deliver(status: Int, cookies: String) {
         if (delivered) return
         delivered = true
+        webView?.removeCallbacks(poll)
         NativeBridge.onYoutubeLoginResult(attemptId, status, cookies)
         finish()
     }
 
     override fun onDestroy() {
         NativeBridge.detachLoginActivity(attemptId, this)
+        webView?.apply {
+            removeCallbacks(poll)
+            stopLoading()
+            (parent as? ViewGroup)?.removeView(this)
+            destroy()
+        }
+        webView = null
         if (!delivered && attemptId > 0L) {
             delivered = true
             NativeBridge.onYoutubeLoginResult(attemptId, NativeBridge.LOGIN_CLOSED, "")
         }
-        webView?.destroy()
-        webView = null
         super.onDestroy()
     }
 }

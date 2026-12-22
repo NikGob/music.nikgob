@@ -75,6 +75,11 @@ impl Shared {
             return Err(refuse("not a member", revoked));
         }
         self.learn_presence_addrs(peer, &presence);
+        if !presence.guest_tokens.is_empty()
+            && self.trusted_cert(peer).is_some_and(|c| c.scope == MeshScope::Owner)
+        {
+            self.rt.send(Command::ApiSyncGuestTokens(presence.guest_tokens.clone()));
+        }
         {
             let mut s = self.state.lock();
             let p = s.peers.entry(*peer).or_default();
@@ -172,6 +177,11 @@ impl Shared {
 
     pub(super) fn peer_presence(&self, peer: &PublicKey, presence: Presence) {
         self.learn_presence_addrs(peer, &presence);
+        if !presence.guest_tokens.is_empty()
+            && self.trusted_cert(peer).is_some_and(|c| c.scope == MeshScope::Owner)
+        {
+            self.rt.send(Command::ApiSyncGuestTokens(presence.guest_tokens.clone()));
+        }
         let (changed, sync_changed) = {
             let mut s = self.state.lock();
             let p = s.peers.entry(*peer).or_default();
@@ -197,11 +207,13 @@ impl Shared {
     }
 
     pub(super) fn dial_failed(&self, peer: &PublicKey) {
+        let relaxed = self.is_relaxed();
+        let cap = if relaxed { BACKOFF_RELAXED_MAX } else { BACKOFF_MAX };
         let mut s = self.state.lock();
         let p = s.peers.entry(*peer).or_default();
         p.dialing = false;
         p.fails = p.fails.saturating_add(1);
-        let wait = Duration::from_secs(1u64 << p.fails.min(6)).min(BACKOFF_MAX);
+        let wait = Duration::from_secs(1u64 << p.fails.min(9)).min(cap);
         p.retry_at = Some(Instant::now() + wait);
     }
 
@@ -325,7 +337,7 @@ impl Shared {
         let mut pres = self.presence.subscribe();
         let mut ring_rx = self.ring_rev.subscribe();
         let mut stop = node.stop.subscribe();
-        let mut beat = tokio::time::interval(HEARTBEAT);
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut heard = Instant::now();
         loop {
@@ -536,16 +548,24 @@ pub(super) async fn accept_loop(sh: Arc<Shared>, node: Arc<Node>) {
     }
 }
 
+pub(super) fn dial_bounds(relaxed: bool) -> (Duration, Duration) {
+    if relaxed {
+        (DIAL_RELAXED, DIAL_RELAXED_MAX)
+    } else {
+        (DIAL_EVERY, DIAL_IDLE_MAX)
+    }
+}
+
 pub(super) async fn dial_loop(sh: Arc<Shared>, node: Arc<Node>) {
     let mut stop = node.stop.subscribe();
-    let mut wait = DIAL_EVERY;
+    let mut wait = dial_bounds(sh.is_relaxed()).0;
     let mut first = true;
     loop {
         if !first {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = sh.dial_poke.notified() => {
-                    wait = DIAL_EVERY;
+                    wait = dial_bounds(sh.is_relaxed()).0;
                 }
                 _ = stop.changed() => break,
             }
@@ -555,19 +575,23 @@ pub(super) async fn dial_loop(sh: Arc<Shared>, node: Arc<Node>) {
                 break;
             }
         }
+        let relaxed = sh.is_relaxed();
         let to_dial = sh.to_dial();
         let dialed = !to_dial.is_empty();
         for (id, addrs) in to_dial {
             tokio::spawn(sh.clone().dial(node.clone(), id, addrs));
         }
         // Entries not heard of for a while: asked whether they still exist
-        // (the daemon reports them removed when they do not answer).
-        let stale = sh.state.lock().table.to_verify(Instant::now());
-        if let Some(d) = &node.mdns {
-            for full in stale {
-                let _ = d.verify(full, Duration::from_secs(3));
+        // (skipped while backgrounded or metered to avoid multicast radio wakeups).
+        if !relaxed {
+            let stale = sh.state.lock().table.to_verify(Instant::now());
+            if let Some(d) = &node.mdns {
+                for full in stale {
+                    let _ = d.verify(full, Duration::from_secs(3));
+                }
             }
         }
+        let (base_wait, max_wait) = dial_bounds(relaxed);
         let offline_idle = {
             let s = sh.state.lock();
             let offline_members = s.ring.as_ref().is_some_and(|r| {
@@ -577,10 +601,10 @@ pub(super) async fn dial_loop(sh: Arc<Shared>, node: Arc<Node>) {
             });
             !dialed && (s.subnets.is_empty() || !offline_members) && s.table.by_name.is_empty()
         };
-        if offline_idle {
-            wait = wait.saturating_mul(2).min(DIAL_IDLE_MAX);
+        if offline_idle || (relaxed && !dialed) {
+            wait = wait.max(base_wait).saturating_mul(2).min(max_wait);
         } else {
-            wait = DIAL_EVERY;
+            wait = base_wait;
         }
     }
 }

@@ -341,6 +341,18 @@ pub async fn audio(
     })
     .await?;
     let (file, path, sum) = found.ok_or_else(|| ApiError::not_found("The song's file is not here"))?;
+    let compat_wav = query_value(raw, "compat").as_deref() == Some("wav");
+    if compat_wav && path.extension().and_then(|e| e.to_str()).is_none_or(|e| !e.eq_ignore_ascii_case("wav")) {
+        drop(file);
+        let duration_ms = blocking({
+            let shared = sh.clone();
+            move || shared.lib.get_track(id).map_err(db).map(|t| t.and_then(|tr| tr.duration_ms))
+        })
+        .await
+        .ok()
+        .flatten();
+        return serve_wav_stream(path, duration_ms.map(i64::from), &headers).await;
+    }
     let mut r = serve_file(file, &path, &headers).await?;
     if let Some(ext) = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase)
         && let Ok(v) = HeaderValue::from_str(&ext)
@@ -351,6 +363,173 @@ pub async fn audio(
         && let Ok(v) = HeaderValue::from_str(&sum)
     {
         r.headers_mut().insert(HASH_HEADER, v);
+    }
+    Ok(r)
+}
+
+/// Builds a standard 44-byte RIFF/WAVE header for 16-bit signed little-endian PCM.
+fn wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
+    let block_align = channels * 2;
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let riff_size = if data_bytes == u32::MAX { u32::MAX } else { data_bytes.saturating_add(36) };
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    h[8..16].copy_from_slice(b"WAVEfmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes());
+    h[20..22].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    h[22..24].copy_from_slice(&channels.to_le_bytes());
+    h[24..28].copy_from_slice(&sample_rate.to_le_bytes());
+    h[28..32].copy_from_slice(&byte_rate.to_le_bytes());
+    h[32..34].copy_from_slice(&block_align.to_le_bytes());
+    h[34..36].copy_from_slice(&16u16.to_le_bytes());
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&data_bytes.to_le_bytes());
+    h
+}
+
+/// Progressively decodes `path` (Opus/FLAC/MP3/AAC/...) into a 16-bit PCM WAV
+/// stream with HTTP Range seek support so TV browsers (e.g. LG webOS) start
+/// playback in <500ms without buffering or decoding the entire track in RAM.
+pub(crate) async fn serve_wav_stream(
+    path: PathBuf,
+    fallback_duration_ms: Option<i64>,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut decoder = tokio::task::spawn_blocking(move || nikgob_audio::PcmDecoder::open(&path))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::internal(format!("decode failed: {e}")))?;
+
+    let sample_rate = decoder.sample_rate().max(8_000);
+    let channels = decoder.channels().clamp(1, 2);
+    let block_align = u64::from(channels) * 2;
+    let total_frames = decoder.total_frames().or_else(|| {
+        fallback_duration_ms
+            .filter(|&ms| ms > 0)
+            .map(|ms| (ms as u64).saturating_mul(u64::from(sample_rate)) / 1000)
+    });
+
+    let max_data = u64::from(u32::MAX - 36);
+    let known_data_bytes = total_frames.map(|f| f.saturating_mul(block_align).min(max_data));
+    let known_total_size = known_data_bytes.map(|d| 44 + d);
+
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let (status, start, end, total_size) = if let Some(size) = known_total_size {
+        match parse_range(range, size) {
+            Span::Full => (StatusCode::OK, 0, size - 1, Some(size)),
+            Span::Part(a, b) => (StatusCode::PARTIAL_CONTENT, a, b, Some(size)),
+            Span::Unsatisfiable => {
+                let mut r = Response::new(Body::empty());
+                *r.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+                if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                    r.headers_mut().insert(header::CONTENT_RANGE, v);
+                }
+                return Ok(r);
+            }
+        }
+    } else {
+        (StatusCode::OK, 0, u64::MAX, None)
+    };
+
+    let wav_hdr = wav_header(
+        sample_rate,
+        channels,
+        known_data_bytes.map_or(u32::MAX, |d| d as u32),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(8);
+
+    tokio::task::spawn_blocking(move || {
+        let mut remaining = if total_size.is_some() { end - start + 1 } else { u64::MAX };
+        let mut cursor = start;
+
+        // 1. Emit any requested slice of the 44-byte WAV header.
+        if cursor < 44 && remaining > 0 {
+            let take = ((44 - cursor).min(remaining)) as usize;
+            let slice = wav_hdr[cursor as usize..cursor as usize + take].to_vec();
+            if tx.blocking_send(Ok(axum::body::Bytes::from(slice))).is_err() {
+                return;
+            }
+            cursor += take as u64;
+            remaining = remaining.saturating_sub(take as u64);
+        }
+
+        if remaining == 0 {
+            return;
+        }
+
+        // 2. Seek to exact requested PCM frame when starting mid-track.
+        let pcm_offset = cursor.saturating_sub(44);
+        let seek_frame = pcm_offset / block_align;
+        let mut lead_skip = (pcm_offset % block_align) as usize;
+        if seek_frame > 0 && let Err(e) = decoder.seek(seek_frame) {
+            log::warn!("media: wav stream seek to frame {seek_frame} failed: {e}");
+            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+            return;
+        }
+
+        // 3. Stream decoded 16-bit PCM progressively in ~32 KiB chunks.
+        let mut pcm_buf = Vec::with_capacity(64 * 1024);
+        let mut out_chunk = Vec::with_capacity(32 * 1024);
+        while remaining > 0 {
+            pcm_buf.clear();
+            match decoder.read_i16_le(&mut pcm_buf) {
+                Ok(true) => {
+                    let mut slice = pcm_buf.as_slice();
+                    if lead_skip > 0 {
+                        if lead_skip >= slice.len() {
+                            lead_skip -= slice.len();
+                            continue;
+                        }
+                        slice = &slice[lead_skip..];
+                        lead_skip = 0;
+                    }
+                    let take = (slice.len() as u64).min(remaining) as usize;
+                    out_chunk.extend_from_slice(&slice[..take]);
+                    remaining = remaining.saturating_sub(take as u64);
+                    if out_chunk.len() >= 32 * 1024 || remaining == 0 {
+                        let bytes = axum::body::Bytes::from(std::mem::take(&mut out_chunk));
+                        if tx.blocking_send(Ok(bytes)).is_err() {
+                            return;
+                        }
+                    }
+                }
+                Ok(false) => break,
+                Err(e) => {
+                    log::warn!("media: wav stream decode error: {e}");
+                    break;
+                }
+            }
+        }
+        if !out_chunk.is_empty() && tx.blocking_send(Ok(axum::body::Bytes::from(out_chunk))).is_err() {
+            return;
+        }
+        // Pad any tiny container frame-count rounding difference so Content-Length stays exact.
+        if total_size.is_some() {
+            while remaining > 0 {
+                let take = remaining.min(16 * 1024) as usize;
+                if tx.blocking_send(Ok(axum::body::Bytes::from(vec![0u8; take]))).is_err() {
+                    return;
+                }
+                remaining -= take as u64;
+            }
+        }
+    });
+
+    let stream = futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx));
+    let mut r = Response::new(Body::from_stream(stream));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"));
+    if let Some(size) = total_size {
+        let len = end - start + 1;
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        if status == StatusCode::PARTIAL_CONTENT
+            && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{size}"))
+        {
+            h.insert(header::CONTENT_RANGE, v);
+        }
     }
     Ok(r)
 }

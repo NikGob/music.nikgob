@@ -35,7 +35,7 @@ pub(super) fn analyze_track(cfg: &ImportConfig, path: &Path, origin: SourceOrigi
     } else {
         (info.sample_rate, info.bit_depth)
     };
-    let score = if origin == SourceOrigin::Stream {
+    let score = if origin == SourceOrigin::Stream && !cfg.stream_downloads_permanent {
         nikgob_core::model::score::SAVED_STREAM
     } else if fake_lossless {
         // As what its content really is: an MP3 of about that bitrate.
@@ -267,7 +267,7 @@ pub(super) fn convert(inner: &Inner, a: &Analyzed, album_dir: &Path) -> Result<P
         .audio
         .spectrum
         .is_some_and(|r| nikgob_core::quality::clear_fake(r.verdict, r.cutoff_hz, r.steepness_db, hi_res));
-    let mp3 = (lossless && a.fake_lossless && clear && inner.cfg.convert_fake_lossless)
+    let mp3 = (!encode && lossless && a.fake_lossless && clear && inner.cfg.convert_fake_lossless)
         .then(Mp3Encoder::find)
         .flatten();
     let ext = if encode {
@@ -392,6 +392,69 @@ fn commit_locked(
     prep: &Prepared,
     cover: Option<&ProcessedCover>,
 ) -> Result<Committed> {
+    commit_locked_with(inner, a, id, prep, cover, |lib, src| lib.add_source(src))
+}
+
+/// Tracks SQLite catalog mutations performed during [`commit_locked_with`] so
+/// any error (including `add_source` or `register_master` failure) restores the
+/// database cleanly without leaving orphaned or mutated track/release rows.
+#[derive(Default)]
+struct DbRollback {
+    release_before: Option<Release>,
+    release_written: bool,
+    created_release: Option<ReleaseId>,
+    touched_artists: Vec<ArtistId>,
+    track_written: Option<TrackId>,
+    source_written: Option<SourceId>,
+}
+
+impl DbRollback {
+    fn undo(self, lib: &Library, store: &mut Store, before: Option<&Track>) {
+        if let Some(sid) = self.source_written
+            && let Err(e) = lib.forget_source(sid)
+        {
+            log::warn!("rollback: source {sid} stays: {e}");
+        }
+        if let Some(tid) = self.track_written {
+            let back = match before {
+                Some(t) => lib.put_track_back(t).map(|_| ()),
+                None => lib.forget_new_track(tid).map(|_| ()),
+            };
+            if let Err(e) = back {
+                log::warn!("rollback: track {tid} is not as it was: {e}");
+            }
+        }
+        if let Some(rid) = self.created_release {
+            if let Err(e) = lib.drop_empty_release(rid) {
+                log::warn!("rollback: empty release {rid} stays: {e}");
+            }
+        } else if self.release_written
+            && let Some(rb) = &self.release_before
+            && let Err(e) = lib.upsert_release(rb)
+        {
+            log::warn!("rollback: release {} is not as it was: {e}", rb.id);
+        }
+        for aid in self.touched_artists {
+            if let Err(e) = lib.drop_orphan_artist(aid) {
+                log::warn!("rollback: orphan artist {aid} stays: {e}");
+            }
+        }
+        // Albums and artists made now may be gone: read again.
+        *store = Store::new(lib.clone());
+    }
+}
+
+pub(super) fn commit_locked_with<F>(
+    inner: &Inner,
+    a: &Analyzed,
+    id: &Identity,
+    prep: &Prepared,
+    cover: Option<&ProcessedCover>,
+    add_source: F,
+) -> Result<Committed>
+where
+    F: FnOnce(&Library, &Source) -> nikgob_library::Result<Source>,
+{
     let cfg = &inner.cfg;
     let lib = &inner.library;
     let mut store = lock(&inner.store);
@@ -438,19 +501,16 @@ fn commit_locked(
     {
         let old_path = PathBuf::from(&old.locator);
         let trash_path = if long_path(&old_path).exists() {
-            let dest = trash_file(&cfg.trash_dir, &old_path)?;
+            let (dest, lrc_dest) = trash_file_with_lrc(&cfg.trash_dir, &old_path)?;
             log::info!("import: {} is replaced, the old file is in the Trash at {}", old_path.display(), dest.display());
             replaced.file = Some((old_path.clone(), dest.clone()));
-            let lrc = old_path.with_extension("lrc");
-            if long_path(&lrc).exists()
-                && let Ok(lrc_dest) = trash_file(&cfg.trash_dir, &lrc)
-            {
+            if let Some(lrc_dest) = lrc_dest {
                 // Confirmed files (an album's better copy) can be taken back
                 // later: where the lyrics went is kept for that.
                 if !a.targets.pinned.is_empty() {
                     crate::replaced::keep_replaced_lyrics(lib, old.id, &lrc_dest);
                 }
-                replaced.lrc = Some((lrc, lrc_dest));
+                replaced.lrc = Some((old_path.with_extension("lrc"), lrc_dest));
             }
             Some(dest.to_string_lossy().into_owned())
         } else {
@@ -473,6 +533,7 @@ fn commit_locked(
         return Err(e);
     }
 
+    let mut db_rb = DbRollback::default();
     let finish = (|| -> Result<Done> {
         // The master the track had, for a cancel (this import may register
         // its own over it).
@@ -493,8 +554,19 @@ fn commit_locked(
             None => None,
         };
 
+        let existing_release = store.find_release(id)?;
+        db_rb.release_before = match existing_release {
+            Some(rid) => lib.get_release(rid)?,
+            None => None,
+        };
         let release = store.ensure_release(id, cover_ref)?;
+        db_rb.release_written = true;
+        if existing_release.is_none() {
+            db_rb.created_release = Some(release.id);
+        }
+        db_rb.touched_artists.extend(release.artist_credit.artist_ids());
         let credit = store.track_credit(id)?;
+        db_rb.touched_artists.extend(credit.artist_ids());
         let mut track = Track::new(id.title.clone(), credit);
         track.id = track_id;
         track.recording_mbid = id.recording_mbid.clone();
@@ -505,6 +577,7 @@ fn commit_locked(
         track.track_no = id.track_no;
         track.duration_ms = Some(out_info.duration_ms());
         let track = lib.upsert_track(&track)?;
+        db_rb.track_written = Some(track.id);
 
         let mut source = Source::new(
             track.id,
@@ -521,7 +594,8 @@ fn commit_locked(
         source.file_hash = Some(file_hash);
         source.size_bytes = Some(size);
         source.origin = a.origin.clone();
-        let stored = lib.add_source(&source)?;
+        let stored = add_source(lib, &source)?;
+        db_rb.source_written = Some(stored.id);
         // What the check found, kept for the labels and the quality panel;
         // a converted file's check is of the original it was made from.
         if let Some(report) = &a.audio.spectrum {
@@ -575,18 +649,6 @@ fn commit_locked(
                     }
                     Err(e) => {
                         log::warn!("master of {} not registered, the import fails: {e}", a.master_path().display());
-                        if let Err(e) = lib.forget_source(stored.id) {
-                            log::warn!("the row of {} stays: {e}", dest.display());
-                        }
-                        let back = match &before {
-                            Some(t) => lib.put_track_back(t).map(|_| ()),
-                            None => lib.forget_new_track(track.id).map(|_| ()),
-                        };
-                        if let Err(e) = back {
-                            log::warn!("track {} is not as it was: {e}", track.id);
-                        }
-                        // Albums and artists made now may be gone: read again.
-                        *store = Store::new(lib.clone());
                         return Err(e);
                     }
                 }
@@ -624,16 +686,23 @@ fn commit_locked(
 
         // A lossy file taken from the Inbox now lives in the library; the
         // fake lossless file an MP3 was made from goes to the Trash.
+        // Lossless Inbox originals converted under `skip_masters` stay intact
+        // until the full import job finishes without cancellation.
+        let mut deferred_inbox_remove = None;
         if (!prep.converted || cfg.skip_masters) && a.path.starts_with(&cfg.inbox_dir) {
-            let gone = if prep.fake_mp3 {
-                trash_file(&cfg.trash_dir, &a.path).map(|to| {
-                    log::info!("import: {} came as an MP3, the fake FLAC is in the Trash at {}", a.path.display(), to.display());
-                })
+            if prep.converted && cfg.skip_masters {
+                deferred_inbox_remove = Some(a.path.clone());
             } else {
-                fsutil::remove_file(&a.path)
-            };
-            if let Err(e) = gone {
-                log::warn!("cannot remove imported {}: {e}", a.path.display());
+                let gone = if prep.fake_mp3 {
+                    trash_file(&cfg.trash_dir, &a.path).map(|to| {
+                        log::info!("import: {} came as an MP3, the fake FLAC is in the Trash at {}", a.path.display(), to.display());
+                    })
+                } else {
+                    fsutil::remove_file(&a.path)
+                };
+                if let Err(e) = gone {
+                    log::warn!("cannot remove imported {}: {e}", a.path.display());
+                }
             }
         }
         Ok(Done {
@@ -653,6 +722,7 @@ fn commit_locked(
                 sidecar_before,
                 sidecar_written,
                 superseded_master_files,
+                deferred_inbox_remove,
                 replaced: Replaced::default(),
             }),
         })
@@ -667,8 +737,12 @@ fn commit_locked(
         }
         Err(e) => {
             let _ = fsutil::remove_file(&dest);
+            db_rb.undo(lib, &mut store, before.as_ref());
             // The old file may have to come back to the very path just freed.
             replaced.undo(lib);
+            if let Some(dir) = dest.parent() {
+                fsutil::prune_empty_dirs(dir, &cfg.library_dir);
+            }
             Err(e)
         }
     }

@@ -4,7 +4,7 @@
 //! its copies of the library come along; the ring holder also what each
 //! device is to store, and any device whose copies the owner paused there.
 
-use nikgob_view::{MeshCopy, MeshKind, MeshPlaying, MeshProfile, MeshScope, MeshStorage, MeshTransfer, PlaylistId, Status, TrackRow, ViewState};
+use nikgob_view::{ApiActor, MeshCopy, MeshKind, MeshPlaying, MeshProfile, MeshScope, MeshStorage, MeshTransfer, PlaylistId, Status, SyncedGuestToken, TrackRow, ViewState};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -43,6 +43,10 @@ pub struct Presence {
     /// builds or when sync is unavailable).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_rev: Option<u64>,
+    /// Paired Guest TV tokens (hashes only, never plaintext secrets) gossiped
+    /// among owner devices so a TV can seamlessly fail over across Pi, PC, and Phone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guest_tokens: Vec<SyncedGuestToken>,
 }
 
 /// What a device stores: its profile, pins for «Избранное», and the unix ms
@@ -139,6 +143,20 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
             updated_ms: st.mesh.this.profile_updated_ms,
         });
     }
+    let guest_tokens: Vec<SyncedGuestToken> = st
+        .api
+        .tokens
+        .iter()
+        .filter(|t| t.actor == ApiActor::Guest && !t.id.is_empty() && !t.hash.is_empty())
+        .map(|t| SyncedGuestToken {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            hash: t.hash.clone(),
+            preset: t.preset,
+            created_ms: t.created_ms,
+            revoked: t.revoked,
+        })
+        .collect();
     Presence {
         name: name.to_owned(),
         kind,
@@ -153,6 +171,7 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         addrs: Vec::new(),
         peer_addrs: Vec::new(),
         sync_rev: None,
+        guest_tokens,
     }
 }
 
@@ -189,6 +208,7 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
         || old.addrs != new.addrs
         || old.peer_addrs != new.peer_addrs
         || old.sync_rev != new.sync_rev
+        || old.guest_tokens != new.guest_tokens
         || transfer_differs(&old.transfer, &new.transfer)
     {
         return true;

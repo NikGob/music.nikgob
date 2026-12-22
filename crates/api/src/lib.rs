@@ -552,6 +552,44 @@ pub(crate) fn bind_error_in(loc: nikgob_core::i18n::Locale, e: &std::io::Error, 
     }
 }
 
+/// Platform callback invoked with the active non-loopback local TCP port right
+/// after the API server binds or when the host asks to rebind sockets (e.g.
+/// Android binding the LAN API listener directly to physical Wi-Fi while a VPN
+/// is active).
+pub type SocketBinder = Arc<dyn Fn(&[u16]) + Send + Sync>;
+
+static SOCKET_BINDER: std::sync::Mutex<Option<SocketBinder>> = std::sync::Mutex::new(None);
+static ACTIVE_LAN_PORT: std::sync::Mutex<Option<u16>> = std::sync::Mutex::new(None);
+
+/// Registers a platform socket binder and invokes it immediately if a
+/// non-loopback API listener is already open.
+pub fn set_socket_binder(binder: SocketBinder) {
+    *SOCKET_BINDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(binder);
+    rebind_sockets();
+}
+
+/// Re-invokes the registered socket binder on the currently open non-loopback
+/// API listening port, if any.
+pub fn rebind_sockets() {
+    let binder = SOCKET_BINDER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let port = *ACTIVE_LAN_PORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let (Some(f), Some(p)) = (binder, port) {
+        f(&[p]);
+    }
+}
+
+fn record_bound_port(port: Option<u16>) {
+    *ACTIVE_LAN_PORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = port;
+    rebind_sockets();
+}
+
 /// A listening server.
 struct Server {
     addr: String,
@@ -564,6 +602,7 @@ impl Server {
     async fn bind(addr: &str, sh: Arc<Shared>) -> std::io::Result<Self> {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
+        record_bound_port((!local.ip().is_loopback()).then_some(local.port()));
         let (closing, closed) = watch::channel(false);
         let app = router(sh, Closing(closed.clone()));
         let mut stop = closed;
@@ -579,6 +618,7 @@ impl Server {
     }
 
     async fn stop(self) {
+        record_bound_port(None);
         let _ = self.closing.send(true);
         let mut task = self.task;
         if tokio::time::timeout(STOP_WAIT, &mut task).await.is_err() {

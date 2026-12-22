@@ -4,11 +4,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::time::Duration;
 
 use fastframe_audio::{Maintained, OpenError, Output, OutputOptions, Reason, Render};
 
 use crate::render::Renderer;
 use crate::shared::PlayClock;
+
+/// After an explicit pause fade completes on a live output device, keep the
+/// stream running silent this long before pausing OS callbacks so rapid
+/// Pause/Resume taps avoid blocking OS stream Stop/Start transitions.
+pub(crate) const PAUSE_WARM_WINDOW: Duration = Duration::from_millis(2500);
 
 /// The renderer behind a mutex so a failed `Output::open` (which consumes its
 /// renderer) can be retried with the same one. The audio callback only ever
@@ -60,6 +66,16 @@ pub(crate) trait Backend: Send {
     fn pause(&mut self);
     fn resume(&mut self);
     fn maintain(&mut self) -> Vec<BackendNote>;
+    /// Whether an active audio callback thread continuously drives `render`
+    /// (true for real audio devices; false for manual-pull offline devices).
+    fn callback_driven_transport(&self) -> bool {
+        true
+    }
+    /// How long to keep the device stream warm (rendering silence) after a
+    /// pause fade finishes before calling [`Self::pause`].
+    fn pause_warm_window(&self) -> Duration {
+        Duration::ZERO
+    }
 }
 
 /// The real thing: fastframe-audio's cpal output.
@@ -182,6 +198,10 @@ impl Backend for DeviceBackend {
         }
         notes
     }
+
+    fn pause_warm_window(&self) -> Duration {
+        PAUSE_WARM_WINDOW
+    }
 }
 
 /// A backend that plays nowhere: a test (or a node without a sound card)
@@ -209,5 +229,9 @@ impl Backend for OfflineBackend {
 
     fn maintain(&mut self) -> Vec<BackendNote> {
         Vec::new()
+    }
+
+    fn callback_driven_transport(&self) -> bool {
+        false
     }
 }

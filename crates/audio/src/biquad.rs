@@ -133,20 +133,28 @@ pub(crate) struct State {
 impl State {
     #[inline]
     pub(crate) fn tick(&mut self, c: &Coefs, x: f64) -> f64 {
+        let x = if x.is_finite() { x } else { 0.0 };
         let y = c.b0 * x + self.s1;
         self.s1 = c.b1 * x - c.a1 * y + self.s2;
         self.s2 = c.b2 * x - c.a2 * y;
-        y
+        if y.is_finite() && self.s1.is_finite() && self.s2.is_finite() {
+            y
+        } else {
+            self.s1 = 0.0;
+            self.s2 = 0.0;
+            0.0
+        }
     }
 
-    /// Drops a state that has decayed to nothing, before it reaches the
-    /// denormal range (where every operation costs a hundred times more).
+    /// Drops a state that has decayed to nothing (or become non-finite), before
+    /// it reaches the denormal range (where every operation costs a hundred
+    /// times more) or poisons subsequent samples.
     #[inline]
     pub(crate) fn settle(&mut self) {
-        if self.s1.abs() < 1e-30 {
+        if !self.s1.is_finite() || self.s1.abs() < 1e-30 {
             self.s1 = 0.0;
         }
-        if self.s2.abs() < 1e-30 {
+        if !self.s2.is_finite() || self.s2.abs() < 1e-30 {
             self.s2 = 0.0;
         }
     }
@@ -201,5 +209,31 @@ mod tests {
             last = s.tick(&c, 0.0);
         }
         assert!(last.abs() < 1e-9, "{last}");
+    }
+
+    #[test]
+    fn settle_and_tick_recover_from_non_finite_values() {
+        let mut s = State {
+            s1: f64::NAN,
+            s2: f64::INFINITY,
+        };
+        s.settle();
+        assert_eq!(s, State::default());
+
+        let mut s = State {
+            s1: f64::NEG_INFINITY,
+            s2: f64::NAN,
+        };
+        s.settle();
+        assert_eq!(s, State::default());
+
+        let c = Coefs::peaking(48_000.0, 1000.0, 1.41, 12.0);
+        let mut s = State::default();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let y = s.tick(&c, bad);
+            assert!(y.is_finite(), "non-finite output on {bad}: {y}");
+            let next = s.tick(&c, 0.25);
+            assert!(next.is_finite(), "poisoned after {bad}: {next}");
+        }
     }
 }

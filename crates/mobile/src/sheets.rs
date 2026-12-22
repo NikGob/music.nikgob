@@ -117,7 +117,7 @@ impl SleepSheet {
         let mut close_now = false;
         let mut picked: Option<SleepChoice> = None;
         let countdown_h = if countdown_text.is_some() { 36.0 } else { 0.0 };
-        let sheet_h = 36.0 + 32.0 + countdown_h + 48.0 + 54.0 + 52.0 + 50.0 + 60.0 + 20.0;
+        let sheet_h = 36.0 + 32.0 + countdown_h + 48.0 + 58.0 + 52.0 + 50.0 + 64.0 + 16.0;
 
         let mut open = self.open;
         let _ = BottomSheet::with_id(id)
@@ -192,7 +192,7 @@ impl SleepSheet {
                 let def_w = (def_g.size().x + def_icon_w + 32.0).min(inner_w);
                 let def_rect = Rect::from_center_size(def_row.center(), vec2(def_w, 36.0));
                 let def_id = id.with("set-default");
-                let def_resp = ui.interact(def_rect.expand2(vec2(4.0, 4.0)), def_id, Sense::click());
+                let def_resp = ui.interact(def_rect.expand2(vec2(4.0, 6.0)), def_id, Sense::click());
                 let def_radii = Radii::all(18.0);
                 let (def_fill, def_stroke, def_ink) = if is_default {
                     (s.secondary_container, Stroke::NONE, s.on_secondary_container)
@@ -236,26 +236,28 @@ impl SleepSheet {
                 }
 
                 // 5) Bottom action row: Reset (left) | Cancel, OK (right).
-                ui.add_space(20.0);
-                let (act_row, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
+                ui.add_space(16.0);
+                let (act_row, _) = ui.allocate_exact_size(vec2(inner_w, 48.0), Sense::hover());
                 let act_style = TypeRole::LabelLarge.emphasized();
+                let max_button = (inner_w - 12.0) / 3.0;
                 let reset_on = running.is_some();
                 let reset_ink = if reset_on { s.error } else { s.on_surface_variant.gamma_multiply(0.45) };
                 let rg = text::line(ui, m.sleep_reset, act_style, reset_ink, 110.0);
-                let reset_rect = Rect::from_min_size(pos2(act_row.left(), act_row.center().y - 18.0), vec2((rg.size().x + 20.0).max(64.0), 36.0));
+                let reset_w = (rg.size().x + 20.0).max(64.0).min(max_button);
+                let reset_rect = Rect::from_min_size(pos2(act_row.left(), act_row.center().y - 18.0), vec2(reset_w, 36.0));
                 if action_button(ui, reset_rect, id.with("reset"), m.sleep_reset, Color32::TRANSPARENT, reset_ink, reset_on) {
                     picked = Some(SleepChoice::Off);
                 }
 
                 let ok_g = text::line(ui, m.sleep_ok, act_style, s.on_primary, 88.0);
-                let ok_w = (ok_g.size().x + 28.0).max(64.0);
+                let ok_w = (ok_g.size().x + 28.0).max(64.0).min(max_button);
                 let ok_rect = Rect::from_min_size(pos2(act_row.right() - ok_w, act_row.center().y - 18.0), vec2(ok_w, 36.0));
                 if action_button(ui, ok_rect, id.with("ok"), m.sleep_ok, s.primary, s.on_primary, true) {
                     picked = Some(SleepChoice::Minutes(self.minutes));
                 }
 
                 let cancel_g = text::line(ui, m.sleep_cancel, act_style, s.primary, 100.0);
-                let cancel_w = (cancel_g.size().x + 20.0).max(64.0);
+                let cancel_w = (cancel_g.size().x + 20.0).max(64.0).min(inner_w - reset_w - ok_w - 12.0);
                 let cancel_rect = Rect::from_min_size(pos2(ok_rect.left() - 6.0 - cancel_w, act_row.center().y - 18.0), vec2(cancel_w, 36.0));
                 if action_button(ui, cancel_rect, id.with("cancel"), m.sleep_cancel, Color32::TRANSPARENT, s.primary, true) {
                     close_now = true;
@@ -282,7 +284,7 @@ impl SleepSheet {
         let ctx = ui.ctx().clone();
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
-        let (rect, resp) = ui.allocate_exact_size(vec2(width, 44.0), Sense::click_and_drag());
+        let (rect, resp) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click_and_drag());
         let pad = 8.0;
         let track_l = rect.left() + pad;
         let track_r = rect.right() - pad;
@@ -356,7 +358,7 @@ impl SleepSheet {
 fn dialog_pill(ui: &mut Ui, rect: Rect, id: Id, label: &str, selected: bool, enabled: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let resp = ui.interact(rect, id, if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(rect.expand2(vec2(0.0, 4.0)), id, if enabled { Sense::click() } else { Sense::hover() });
     let radii = Radii::all(rect.height() * 0.5);
     let alpha = if enabled { 1.0 } else { 0.38 };
     let (fill, ink) = if selected {
@@ -377,7 +379,7 @@ fn dialog_pill(ui: &mut Ui, rect: Rect, id: Id, label: &str, selected: bool, ena
 
 fn action_button(ui: &mut Ui, rect: Rect, id: Id, label: &str, fill: Color32, ink: Color32, enabled: bool) -> bool {
     let theme = Theme::get(ui.ctx());
-    let resp = ui.interact(rect.expand2(vec2(2.0, 4.0)), id, if enabled { Sense::click() } else { Sense::hover() });
+    let resp = ui.interact(rect.expand2(vec2(2.0, 6.0)), id, if enabled { Sense::click() } else { Sense::hover() });
     let radii = Radii::all(rect.height() * 0.5);
     if fill.a() > 0 {
         paint::container(ui.painter(), rect, radii, fill, Stroke::NONE);
@@ -428,6 +430,10 @@ impl LyricsSheet {
         self.open
     }
 
+    pub fn is_visible(&self, now: f64) -> bool {
+        self.is_open() || self.reveal.value(now) > 0.004
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.drag = None;
@@ -442,7 +448,7 @@ impl LyricsSheet {
     }
 
     /// Draws the sheet. Returns `true` when the user tapped «Настройки текста».
-    pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) -> bool {
+    pub fn show(&mut self, ctx: &Context, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> bool {
         let now = anim::now(ctx);
         let theme = Theme::get(ctx);
         let s = theme.scheme;
@@ -471,7 +477,7 @@ impl LyricsSheet {
         let searching = l.loading || l.sources.iter().any(|o| o.state == LyricsAvail::Loading);
 
         let screen = ctx.content_rect();
-        let h = (screen.height() * 0.84).min(740.0).min((screen.height() - 24.0).max(160.0));
+        let h = (screen.height() * 0.84).min(740.0).min((screen.bottom() - min_top).max(1.0));
         let top = screen.bottom() - h * k.min(1.0);
         let rect = Rect::from_min_max(pos2(screen.left(), top), pos2(screen.right(), screen.bottom() + 40.0));
         let shown = k.clamp(0.0, 1.0);
@@ -840,6 +846,7 @@ impl LyricsSheet {
                 if !pin_watching {
                     self.scroll_y = so.state.offset.y;
                 }
+                crate::parts::scroll_divider(ui, body, so.state.offset.y);
             });
 
         if close_now {
@@ -881,7 +888,7 @@ fn sheet_segmented_row(ui: &mut Ui, id: Id, i: usize, n: usize, label: &str, opt
     for (k, opt) in options.iter().enumerate() {
         let sel = k == selected;
         let slice = Rect::from_min_size(pos2(bar.left() + k as f32 * (w + gap), bar.top()), vec2(w, bar.height()));
-        let resp = ui.interact(slice, id.with(k), Sense::click());
+        let resp = ui.interact(slice.expand2(vec2(0.0, 4.0)), id.with(k), Sense::click());
         let radii = Radii::sides(if k == 0 || sel { full } else { inner_r }, if k + 1 == count || sel { full } else { inner_r });
         let (bg, fg) = if sel { (s.secondary, s.on_secondary) } else { (s.secondary_container, s.on_secondary_container) };
         let bg = anim::color(ui.ctx(), id.with((k, "bg")), bg, theme.motion.fast_effects);
@@ -984,7 +991,8 @@ fn sheet_lead_row(ui: &mut Ui, id: Id, i: usize, n: usize, label: &str, lead: f3
 fn step_circle_btn(ui: &mut Ui, rect: Rect, id: Id, glyph: &str, enabled: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let resp = ui.interact(rect.expand(4.0), id, if enabled { Sense::click() } else { Sense::hover() });
+    let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let resp = ui.interact(hit, id, if enabled { Sense::click() } else { Sense::hover() });
     let alpha = if enabled { 1.0 } else { 0.38 };
     let radii = Radii::all(rect.width() * 0.5);
     paint::container(ui.painter(), rect, radii, s.secondary_container.gamma_multiply(alpha), Stroke::NONE);
@@ -1014,8 +1022,9 @@ fn sheet_row(
 ) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H + ROW_GAP), Sense::hover());
-    let card = Rect::from_min_size(slot.min, vec2(slot.width(), ROW_H));
+    let h = if sub.is_some() { SUB_ROW_H } else { ROW_H };
+    let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), h + ROW_GAP), Sense::hover());
+    let card = Rect::from_min_size(slot.min, vec2(slot.width(), h));
     let resp = ui.interact(card, id, if enabled { Sense::click() } else { Sense::hover() });
     let radii = row_radii(i, n);
     let alpha = if enabled { 1.0 } else { 0.42 };

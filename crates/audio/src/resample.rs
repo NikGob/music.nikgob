@@ -70,7 +70,8 @@ impl StreamResampler {
     /// Feeds interleaved frames; appends whatever output is ready to `out`.
     pub(crate) fn process(&mut self, input: &[f32], out: &mut Vec<f32>) -> Result<(), DecodeError> {
         debug_assert!(!self.finished);
-        self.inbuf.extend_from_slice(input);
+        self.inbuf
+            .extend(input.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
         let ch = self.channels;
         loop {
             let need = self.rs.input_frames_next();
@@ -147,7 +148,11 @@ impl StreamResampler {
         self.delay_left -= skip;
         let mut take = frames - skip;
         take = take.min(limit.saturating_sub(self.out_total) as usize);
-        out.extend_from_slice(&self.outbuf[skip * ch..(skip + take) * ch]);
+        out.extend(
+            self.outbuf[skip * ch..(skip + take) * ch]
+                .iter()
+                .map(|&s| if s.is_finite() { s } else { 0.0 }),
+        );
         self.out_total += take as u64;
     }
 

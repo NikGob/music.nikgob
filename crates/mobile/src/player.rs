@@ -40,6 +40,7 @@ const MINI_RADIUS: f32 = MINI_H / 2.0;
 /// Its trailing circles (♥, next) and the touch each one has.
 const MINI_BUTTON: f32 = 40.0;
 const MINI_TOUCH: f32 = 48.0;
+const MINI_TEXT_GAP: f32 = 12.0;
 /// A sideways drag this long changes the song.
 const SKIP: f32 = 44.0;
 
@@ -106,6 +107,8 @@ enum CoverFx {
 /// What the player asked for this frame.
 #[derive(Default)]
 pub struct PlayerOut {
+    /// Bounds of the moving header while its controls are visible.
+    pub header: Option<Rect>,
     pub queue: bool,
     pub queue_drag: Option<QueueDrag>,
     pub sleep: bool,
@@ -113,6 +116,29 @@ pub struct PlayerOut {
     pub output: bool,
     pub menu: bool,
     pub nav: Option<Route>,
+}
+
+/// Brief grace before showing a loading spinner on `Status::Buffering`, so a
+/// short local track switch freezes playback animations cleanly without
+/// flashing a single-frame spinner.
+const BUFFERING_SPINNER_DELAY_S: f64 = 0.15;
+
+fn buffering_spinner_due(since: &mut Option<f64>, buffering: bool, now: f64) -> (bool, Option<f64>) {
+    if !buffering {
+        *since = None;
+        return (false, None);
+    }
+    let start = *since.get_or_insert(now);
+    let elapsed = now - start;
+    if elapsed < 0.0 {
+        *since = Some(now);
+        return (false, Some(BUFFERING_SPINNER_DELAY_S));
+    }
+    if elapsed + 1e-6 >= BUFFERING_SPINNER_DELAY_S {
+        (true, None)
+    } else {
+        (false, Some(BUFFERING_SPINNER_DELAY_S - elapsed))
+    }
 }
 
 pub struct Player {
@@ -131,9 +157,11 @@ pub struct Player {
     last_cover_tap: Option<(f64, Pos2)>,
     /// Active visual feedback overlay from a cover double-tap.
     cover_fx: Option<(CoverFx, f64)>,
-    /// A play or pause pressed here (what it asked, when), shown until the
-    /// player catches up.
+    /// A play or pause pressed for a remote Connect target (what it asked,
+    /// when), shown until the peer catches up. Never armed for local playback.
     pending_play: Option<(bool, f64)>,
+    pending_play_track: Option<TrackId>,
+    buffering_since: Option<f64>,
 }
 
 impl Default for Player {
@@ -149,6 +177,8 @@ impl Default for Player {
             last_cover_tap: None,
             cover_fx: None,
             pending_play: None,
+            pending_play_track: None,
+            buffering_since: None,
         }
     }
 }
@@ -189,23 +219,31 @@ struct Column {
 }
 
 const META_H: f32 = 2.0 * 48.0;
+const CONTROL_D: f32 = 40.0;
+const HEADER_H: f32 = 48.0;
+const HEADER_PAD: f32 = 6.0;
+
+fn quality_text_width(width: f32, elapsed: f32, total: f32) -> f32 {
+    // Keep the label centered, with 6 dp inside its pill and 8 dp outside.
+    (width - 2.0 * (elapsed.max(total) + 6.0 + 8.0)).max(0.0)
+}
 
 fn player_column(screen: Rect, inset_top: f32, inset_bottom: f32) -> Column {
     let pad = 24.0;
     let col = Rect::from_min_max(
-        pos2(screen.left() + pad, screen.top() + inset_top + 6.0),
+        pos2(screen.left() + pad, screen.top() + inset_top + HEADER_PAD),
         pos2(screen.right() - pad, screen.bottom() - inset_bottom - 16.0),
     );
-    let header = Rect::from_min_size(col.min, vec2(col.width(), 48.0));
+    let header = Rect::from_min_size(col.min, vec2(col.width(), HEADER_H));
     // Measure how much extra height a tall (20:9) screen has beyond a full-width
     // square cover and distribute a modest portion across the lower gaps so there
     // is never an awkward empty void under the cover.
-    let base_non_stage = header.height() + 12.0 + 18.0 + META_H + 12.0 + seek_block_h() + SEEK_GAP + TRANSPORT_H + 22.0 + 40.0;
+    let base_non_stage = header.height() + 12.0 + 18.0 + META_H + 12.0 + seek_block_h() + SEEK_GAP + TRANSPORT_H + 22.0 + CONTROL_D;
     let extra = (col.height() - base_non_stage - col.width()).max(0.0);
     let transport_gap = 22.0 + (extra * 0.14).min(12.0);
     let seek_gap = SEEK_GAP + (extra * 0.10).min(10.0);
     let meta_gap = 12.0 + (extra * 0.08).min(8.0);
-    let bottom = Rect::from_min_max(pos2(col.left(), col.bottom() - 40.0), col.max);
+    let bottom = Rect::from_min_max(pos2(col.left(), col.bottom() - CONTROL_D), col.max);
     let transport = Rect::from_min_max(
         pos2(col.left(), bottom.top() - transport_gap - TRANSPORT_H),
         pos2(col.right(), bottom.top() - transport_gap),
@@ -352,26 +390,55 @@ impl Player {
         self.expand.release(k, v / span.max(1.0), if open { 1.0 } else { 0.0 }, spring(state), now);
     }
 
-    /// The capsule over the navigation bar, at `rect`; `span`: how far it
-    /// travels to the top of the screen; `gesture_floor`: y-coordinate below
-    /// which drags belong to the OS home/recents gesture and are ignored.
-    /// The status to draw at `now`: a play or pause pressed here shows as
-    /// done until the player says so or the press goes stale.
-    fn shown_status(&mut self, now: f64, status: Status) -> Status {
-        let truth = matches!(status, Status::Playing | Status::Buffering);
+    fn clear_pending_play(&mut self) {
+        self.pending_play = None;
+        self.pending_play_track = None;
+    }
+
+    /// The status to draw at `now`: local playback follows the audible runtime
+    /// status directly; remote Connect targets keep optimistic feedback until
+    /// the peer catches up or it goes stale, never masking `Status::Buffering`.
+    fn shown_status(&mut self, now: f64, state: &ViewState) -> Status {
+        let status = state.player.status;
+        let track = state.player.current.as_ref().map(|t| t.id);
+        if state.target.is_none() || track != self.pending_play_track || status == Status::Buffering {
+            self.clear_pending_play();
+            return status;
+        }
+        let truth = status == Status::Playing;
         let shown = nikgob_md3e::screens::settle_pending_play(&mut self.pending_play, truth, now);
         match self.pending_play {
             Some(_) if shown => Status::Playing,
             Some(_) => Status::Paused,
-            None => status,
+            None => {
+                self.pending_play_track = None;
+                status
+            }
         }
     }
 
-    /// Plays or pauses: the button turns at once and the player is told.
-    fn press_play(&mut self, now: f64, status: Status, out: &mut Vec<Command>) {
-        let shown = self.shown_status(now, status);
-        let playing = matches!(shown, Status::Playing | Status::Buffering);
-        self.pending_play = Some((!playing, now));
+    /// Whether a loading spinner should be shown on `Status::Buffering` at
+    /// `now`, waiting out [`BUFFERING_SPINNER_DELAY_S`] so short local skips
+    /// never flash a spinner.
+    fn buffering_spinner(&mut self, ctx: &egui::Context, now: f64, status: Status) -> bool {
+        let (due, rem) = buffering_spinner_due(&mut self.buffering_since, status == Status::Buffering, now);
+        if let Some(wait) = rem {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        due
+    }
+
+    /// Plays or pauses: sends `Command::TogglePlay`, arming optimistic feedback
+    /// only when driving a remote Connect target.
+    fn press_play(&mut self, now: f64, state: &ViewState, out: &mut Vec<Command>) {
+        if state.target.is_some() && state.player.status != Status::Buffering {
+            let shown = self.shown_status(now, state);
+            let playing = matches!(shown, Status::Playing | Status::Buffering);
+            self.pending_play = Some((!playing, now));
+            self.pending_play_track = state.player.current.as_ref().map(|t| t.id);
+        } else {
+            self.clear_pending_play();
+        }
         out.push(Command::TogglePlay);
     }
 
@@ -432,8 +499,10 @@ impl Player {
                 Some(Axis::Side) => {
                     let dx = ctx.input(|i| i.pointer.total_drag_delta()).map_or(d.last_delta.x, |p| p.x);
                     if dx < -SKIP || vel.x < -gesture::FLING {
+                        self.clear_pending_play();
                         out.push(Command::Next);
                     } else if dx > SKIP || vel.x > gesture::FLING {
+                        self.clear_pending_play();
                         out.push(Command::Previous);
                     }
                 }
@@ -459,36 +528,37 @@ impl Player {
         // surface container at the right, with a 1 dp outline around it.
         let points = paint::rounded_rect_points(rect, radii);
         ui.painter().add(egui::Shape::mesh(gradient(&points, rect, mini_fill(&s))));
-        paint::container(ui.painter(), rect, radii, egui::Color32::TRANSPARENT, Stroke::new(1.0, s.outline.gamma_multiply(0.25)));
+        paint::container(ui.painter(), rect, radii, egui::Color32::TRANSPARENT, Stroke::new(1.0, s.outline.gamma_multiply(0.32)));
         let content = rect.shrink2(vec2(8.0, 8.0));
         let [like, next] = mini_buttons(content);
         let p = &state.player;
-        let status = self.shown_status(now, p.status);
+        let status = self.shown_status(now, state);
+        let show_spinner = self.buffering_spinner(&ctx, now, status);
         let rest_ring = Rect::from_min_size(pos2(content.left(), content.center().y - 24.0), vec2(48.0, 48.0));
         // Smoothly fade and gently scale the circular cover as it nears the
         // rounded pill edges so it never suffers harsh vertical slicing.
         let cover_alpha = (1.0 - (dx.abs() / (SKIP * 1.15))).clamp(0.0, 1.0);
         let cover_scale = 0.78 + 0.22 * cover_alpha;
-        let cover_dx = if dx < 0.0 { dx * 0.28 } else { dx * 0.70 };
+        let cover_dx = if dx < 0.0 { dx * 0.20 } else { dx * 0.70 };
         let ring = Rect::from_center_size(rest_ring.center() + vec2(cover_dx, 0.0), rest_ring.size() * cover_scale);
         let cover_tapped = if cover_alpha > 0.01 {
             let mut cui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt("phone-mini-cover-ui"));
             cui.set_clip_rect(rect.shrink2(vec2(2.0, 2.0)).intersect(ui.clip_rect()));
             cui.multiply_opacity(cover_alpha);
-            mini_cover(&mut cui, ring, t.cover.as_ref().map(|c| c.uri()).as_deref(), p.fraction_now(), status)
+            mini_cover(&mut cui, ring, t.cover.as_ref().map(|c| c.uri()).as_deref(), p.fraction_now(), status, show_spinner)
         } else {
             false
         };
-        // Pill-safe text strip with fixed horizontal soft-fade bounds so title
-        // and artist glide cleanly during swipes without rectangular cuts.
-        let strip = Rect::from_min_max(pos2(rect.left() + 12.0, content.top()), pos2(like.left() - 8.0, content.bottom()));
+        // Keep both lines clear of the shrinking cover until it fades away.
+        let strip_left = if cover_alpha > 0.01 { ring.right() + 4.0 } else { rect.left() + 12.0 };
+        let strip = Rect::from_min_max(pos2(strip_left, content.top()), pos2(like.left() - 8.0, content.bottom()));
         let mut inner = ui.new_child(UiBuilder::new().max_rect(strip).id_salt("phone-mini-strip"));
         inner.set_clip_rect(strip.intersect(ui.clip_rect()));
         let swipe_fade = (1.0 - (dx.abs() / (SKIP * 2.4)).min(0.32)).clamp(0.68, 1.0);
         inner.multiply_opacity(swipe_fade);
-        let rest_tx = rest_ring.right() + 16.0;
+        let rest_tx = rest_ring.right() + MINI_TEXT_GAP;
         let tw = (strip.right() - rest_tx).max(16.0);
-        let tx = rest_tx + dx;
+        let tx = rest_tx + if dx < 0.0 { dx * 0.44 } else { dx };
         let swiping = dx.abs() > 0.5;
         let text_clip_x = if swiping { (strip.left(), strip.right()) } else { (rest_tx, strip.right()) };
         let title = TypeRole::TitleSmall.emphasized();
@@ -524,7 +594,7 @@ impl Player {
             }
             sx += 16.0;
             sub_rem = (sub_rem - 16.0).max(8.0);
-            let pg = text::line(&inner, format!("{} • ", target.name), sub, s.primary, sub_rem);
+            let pg = text::line(&inner, target.name.as_str(), sub, s.primary, sub_rem * 0.60);
             let pw = pg.size().x;
             let ppos = pos2(sx, ty + title.line_height);
             let pclip = Rect::from_min_max(pos2(strip.left(), ppos.y - 2.0), pos2(strip.right(), ppos.y + sub.line_height + 4.0)).intersect(inner.clip_rect());
@@ -538,8 +608,12 @@ impl Player {
             } else {
                 inner.painter().with_clip_rect(pclip).galley(ppos, pg, s.primary);
             }
-            sx += pw;
-            sub_rem = (sub_rem - pw).max(8.0);
+            let dot = pos2(sx + pw + 6.0, ppos.y + sub.line_height * 0.5);
+            if !t.artist.is_empty() {
+                inner.painter().circle_filled(dot, 1.25, muted);
+            }
+            sx += pw + 12.0;
+            sub_rem = (sub_rem - pw - 12.0).max(8.0);
         }
         let artist_g = text::line(&inner, t.artist.clone(), sub, muted, sub_rem);
         let artist_pos = pos2(sx, ty + title.line_height);
@@ -559,11 +633,12 @@ impl Player {
             out.push(Command::Like(LikeTarget::Track(t.id), !t.liked));
         }
         if outlined_icon(&mut ui, next, Id::new("phone-mini-next"), Icon::SkipNext, false) && !mini_drag_ended {
+            self.clear_pending_play();
             out.push(Command::Next);
         }
         // The ring plays or pauses; a tap anywhere else opens the player.
         if cover_tapped && !mini_drag_ended && dx.abs() < 2.0 {
-            self.press_play(now, p.status, out);
+            self.press_play(now, state, out);
         } else if tapped {
             self.open(now, state);
         }
@@ -636,6 +711,7 @@ impl Player {
         if !overlay_open && pressed && self.drag.is_none() && k_start > 0.45
             && let Some(origin) = press_origin
             && screen.contains(origin)
+            && !crate::over_snackbar(&ctx, origin)
             && origin.y < gesture_floor
             && !rest.seek_exclude.contains(origin)
             && !(lyr > 0.5 && rest.lyrics_area.contains(origin))
@@ -702,15 +778,17 @@ impl Player {
                             // «previous» a previous one within the restart
                             // threshold (the runtime restarts past 3 s).
                             let has_next = !state.queue.next.is_empty() || state.player.repeat == Repeat::All;
-                            let has_prev = state.player.position <= Duration::from_secs(3)
+                            let has_prev = state.player.position_now() <= Duration::from_secs(3)
                                 && (!state.queue.prev.is_empty() || state.player.repeat == Repeat::All);
                             if dx < -SKIP || vel.x < -gesture::FLING {
+                                self.clear_pending_play();
                                 out.push(Command::Next);
                                 if has_next {
                                     self.swiped = -1.0;
                                     self.swiped_at = now;
                                 }
                             } else if dx > SKIP || vel.x > gesture::FLING {
+                                self.clear_pending_play();
                                 out.push(Command::Previous);
                                 if has_prev {
                                     self.swiped = 1.0;
@@ -813,33 +891,37 @@ impl Player {
         // Top header (⌄, context line, output picker): visible in cover mode,
         // fades completely away in lyrics mode so the lyrics canvas stays clean.
         let p = &state.player;
-        let status = self.shown_status(now, p.status);
+        let status = self.shown_status(now, state);
+        let show_spinner = self.buffering_spinner(&ctx, now, status);
         let hdr_alpha = (1.0 - lyr * 1.8).clamp(0.0, 1.0);
         if hdr_alpha > 0.01 {
+            o.header = Some(header);
             let mut hui = ui.new_child(UiBuilder::new().max_rect(header).id_salt("phone-np-hdr-fade"));
             hui.multiply_opacity(hdr_alpha);
-            let close = Rect::from_center_size(pos2(header.left() + 24.0, header.center().y), vec2(36.0, 36.0));
+            let close = Rect::from_center_size(pos2(header.left() + 24.0, header.center().y), egui::Vec2::splat(CONTROL_D));
             if circle_button(&mut hui, close, id.with("close"), Icon::ExpandMore, false) && !dragging_axis {
                 self.close(now, state);
             }
-            let where_rect = Rect::from_center_size(pos2(header.right() - 24.0, header.center().y), vec2(36.0, 36.0));
+            let where_rect = Rect::from_center_size(pos2(header.right() - 24.0, header.center().y), egui::Vec2::splat(CONTROL_D));
             let where_icon = state.target.as_ref().map_or(Icon::SpeakerGroup, |t| phone::device_icon(t.kind));
             if circle_button(&mut hui, where_rect, id.with("where"), where_icon, state.target.is_some()) && !dragging_axis {
                 o.output = true;
             }
             let line = p.cached_context().0;
             let lw = header.width() - 2.0 * 48.0;
-            let g = text::line(&hui, line, TypeRole::LabelLarge.style(), s.on_surface_variant, lw);
+            let g = text::line(&hui, line, TypeRole::LabelLarge.style(), s.on_surface_variant, lw - 16.0);
             let gr = Rect::from_center_size(header.center(), g.size());
-            let hit = Rect::from_center_size(header.center(), vec2((gr.width() + 16.0).clamp(48.0, lw.max(48.0)), 48.0));
-            let link = hui.interact(hit, id.with("context"), Sense::click());
-            hui.painter().galley(gr.min, g, s.on_surface_variant);
-            if !dragging_axis && link.clicked()
-                && let Some(r) = p.context_page.clone()
-            {
-                o.nav = Some(r);
-                self.close(now, state);
+            if let Some(route) = &p.context_page {
+                let hit = Rect::from_center_size(header.center(), vec2((gr.width() + 16.0).clamp(48.0, lw.max(48.0)), HEADER_H));
+                let link = hui.interact(hit, id.with("context"), Sense::click());
+                let press = link_press(&hui, &link, !dragging_axis);
+                paint::state_layer(hui.painter(), hit.shrink2(vec2(0.0, 6.0)), Radii::all(18.0), s.on_surface, 0.10 * press);
+                if !dragging_axis && link.clicked() {
+                    o.nav = Some(route.clone());
+                    self.close(now, state);
+                }
             }
+            hui.painter().galley(gr.min, g, s.on_surface_variant);
         }
 
         // The lyrics canvas (clean centered lyrics over tinted gradient).
@@ -866,6 +948,7 @@ impl Player {
             }
             self.track = Some(t.id);
             self.swiped = 0.0;
+            self.clear_pending_play();
         }
         // No next song came (the end of the queue): the cover comes back.
         if self.swiped != 0.0 && now - self.swiped_at > 1.2 {
@@ -908,6 +991,11 @@ impl Player {
         let spinning = self.paint_cover(&ui, cover, lyr, state, status, env.bass);
         if lyr > 0.5 {
             let cover_tap = ui.interact(cover.expand(4.0), id.with("lyr-cover-tap"), Sense::click());
+            let press = link_press(&ui, &cover_tap, !dragging_axis);
+            let frame = Radii::all(10.0);
+            let stroke = Stroke::new(1.0, s.outline_variant.gamma_multiply(0.42 * lyr));
+            paint::container(ui.painter(), cover, frame, egui::Color32::TRANSPARENT, stroke);
+            paint::state_layer(ui.painter(), cover, frame, egui::Color32::BLACK, 0.18 * press);
             if !dragging_axis && cover_tap.clicked() {
                 self.lyrics = false;
                 self.lyrics_fullscreen = false;
@@ -935,24 +1023,28 @@ impl Player {
         let mid_y = ty + title_style.line_height + gap * 0.5;
         let tr = Rect::from_min_max(pos2(meta_rect.left(), (ty - 8.0).min(meta_rect.top())), pos2(meta_rect.left() + tw, mid_y));
         let ar = Rect::from_min_max(pos2(meta_rect.left(), mid_y), pos2(meta_rect.left() + tw, (ay + sub_style.line_height + 8.0).max(meta_rect.bottom())));
+        let album_link = ui.interact(tr, id.with("album"), Sense::click());
+        let album_press = link_press(&ui, &album_link, !dragging_axis && t.release_id.is_some());
         nikgob_md3e::components::marquee::paint_moving(
             &ui,
             pos2(meta_rect.left(), ty),
             id.with(("title", in_lyrics)),
             t.title.clone(),
             title_style,
-            s.on_surface,
+            s.on_surface.gamma_multiply(1.0 - 0.22 * album_press),
             tw,
             playing,
         );
-        let album_link = ui.interact(tr, id.with("album"), Sense::click());
         if !dragging_axis && album_link.clicked()
             && let Some(r) = t.release_id
         {
             o.nav = Some(Route::Release(r));
             self.close(now, state);
         }
-        let quiet = s.on_surface.gamma_multiply(0.72);
+        let artist_link = ui.interact(ar, id.with("artist"), Sense::click());
+        let artist = t.artist_id();
+        let artist_press = link_press(&ui, &artist_link, !dragging_axis && artist.is_some());
+        let quiet = s.on_surface.gamma_multiply(0.72 - 0.16 * artist_press);
         nikgob_md3e::components::marquee::paint_moving(
             &ui,
             pos2(meta_rect.left(), ay),
@@ -963,9 +1055,8 @@ impl Player {
             tw,
             playing,
         );
-        let artist_link = ui.interact(ar, id.with("artist"), Sense::click());
         if !dragging_axis && artist_link.clicked()
-            && let Some(a) = t.artist_id()
+            && let Some(a) = artist
         {
             o.nav = Some(Route::Artist(a));
             self.close(now, state);
@@ -1015,15 +1106,20 @@ impl Player {
         let shown = so.dragging.map_or_else(|| p.position_now(), |v| dur.mul_f32(v.clamp(0.0, 1.0)));
         let times_y = progress.top() + SEEK_HANDLE + SEEK_AIR;
         let ts = TypeRole::LabelMedium.style();
-        ui.painter().text(pos2(progress.left(), times_y), egui::Align2::LEFT_TOP, text::duration(shown), ts.font_id(), s.on_surface_variant);
-        if p.duration.is_some() {
-            ui.painter().text(pos2(progress.right(), times_y), egui::Align2::RIGHT_TOP, text::duration(dur), ts.font_id(), s.on_surface_variant);
-        }
+        let elapsed = ui.painter().text(pos2(progress.left(), times_y), egui::Align2::LEFT_TOP, text::duration(shown), ts.font_id(), s.on_surface_variant);
+        let total_w = p.duration.map_or(0.0, |d| {
+            ui.painter().text(pos2(progress.right(), times_y), egui::Align2::RIGHT_TOP, text::duration(d), ts.font_id(), s.on_surface_variant).width()
+        });
+        let quality_w = quality_text_width(progress.width(), elapsed.width(), total_w);
         if lyr < 0.5
+            && quality_w >= 24.0
             && let Some(q) = nikgob_view::player_quality_label(state)
         {
-            let g = text::line(&ui, q, ts, s.on_surface_variant, progress.width() * 0.5);
-            ui.painter().galley(pos2(progress.center().x - g.size().x * 0.5, times_y), g, s.on_surface_variant);
+            let g = text::line(&ui, q, ts, s.on_surface_variant, quality_w);
+            let center = pos2(progress.center().x, times_y + seek_time() * 0.5);
+            let pill = Rect::from_center_size(center, vec2(g.size().x.min(quality_w) + 12.0, seek_time()));
+            paint::container(ui.painter(), pill, Radii::all(seek_time() * 0.5), s.on_surface.gamma_multiply(0.06), Stroke::NONE);
+            ui.painter().with_clip_rect(pill).galley(center - g.size() * 0.5, g, s.on_surface_variant);
         }
 
         // Transport row + bottom 5-button connected bar + ⋮: keep full resting
@@ -1035,13 +1131,19 @@ impl Player {
             cui.set_clip_rect(controls_clip);
             cui.multiply_opacity(controls_vis.powf(1.5));
             let allow_clicks = !dragging_axis && controls_vis >= 0.7;
-            if let Some(act) = transport_row(&mut cui, transport, id.with("transport"), status)
+            if let Some(act) = transport_row(&mut cui, transport, id.with("transport"), status, show_spinner)
                 && allow_clicks
             {
                 match act {
-                    Transport::Previous => out.push(Command::Previous),
-                    Transport::Play => self.press_play(now, p.status, out),
-                    Transport::Next => out.push(Command::Next),
+                    Transport::Previous => {
+                        self.clear_pending_play();
+                        out.push(Command::Previous);
+                    }
+                    Transport::Play => self.press_play(now, state, out),
+                    Transport::Next => {
+                        self.clear_pending_play();
+                        out.push(Command::Next);
+                    }
                 }
             }
 
@@ -1055,11 +1157,8 @@ impl Player {
                 Toggle { icon: Icon::Lyrics, on: self.lyrics, enabled: true },
                 Toggle { icon: repeat_icon, on: p.repeat != Repeat::Off, enabled: true },
             ];
-            let row_h = 38.0;
-            let more_d = 40.0;
-            let row_w = (bottom.width() - more_d - 12.0).max(180.0);
-            let row_y = bottom.center().y;
-            let row = Rect::from_min_size(pos2(bottom.left(), row_y - row_h * 0.5), vec2(row_w, row_h));
+            let row_w = (bottom.width() - CONTROL_D - 12.0).max(180.0);
+            let row = Rect::from_min_size(bottom.min, vec2(row_w, bottom.height()));
             if allow_clicks {
                 match toggles(&mut cui, row, id.with("row"), &row_items, ToggleRow::Row) {
                     Some(0) => o.queue = true,
@@ -1077,8 +1176,8 @@ impl Player {
             } else {
                 let _ = toggles(&mut cui, row, id.with("row"), &row_items, ToggleRow::Row);
             }
-            let more = Rect::from_center_size(pos2(bottom.right() - more_d * 0.5, row_y), vec2(more_d, more_d));
-            if bottom_circle_button(&mut cui, more, id.with("more"), Icon::MoreVert) && allow_clicks {
+            let more = Rect::from_min_max(pos2(bottom.right() - CONTROL_D, bottom.top()), bottom.max);
+            if circle_button(&mut cui, more, id.with("more"), Icon::MoreVert, false) && allow_clicks {
                 o.menu = true;
             }
         }
@@ -1103,32 +1202,40 @@ impl Player {
         ui.ctx().request_repaint();
         let t = (age / DUR).clamp(0.0, 1.0);
         let alpha = if t < 0.2 { t / 0.2 } else { 1.0 - ((t - 0.2) / 0.8) };
-        let scale = 0.85 + 0.25 * (1.0 - (1.0 - t).powi(3));
+        let scale = if Theme::get(ui.ctx()).reduced_motion { 1.0 } else { 1.0 - 0.18 * (1.0 - t).powi(3) };
         let p = ui.painter();
+        let radius = (cover.width() * 0.22).min(36.0) * scale;
+        let offset = match fx {
+            CoverFx::SeekBack => -0.25,
+            CoverFx::SeekFwd => 0.25,
+            CoverFx::Like(_) => 0.0,
+        };
+        let center = cover.center() + vec2(cover.width() * offset, 0.0);
+        let badge = Rect::from_center_size(center, egui::Vec2::splat(2.0 * radius));
+        let fill = egui::Color32::from_black_alpha((156.0 * alpha) as u8);
+        let stroke = Stroke::new(1.0, egui::Color32::WHITE.gamma_multiply(0.16 * alpha));
+        paint::container_smooth(p, badge, Radii::all(radius), fill, stroke);
         match fx {
             CoverFx::SeekBack | CoverFx::SeekFwd => {
                 let back = fx == CoverFx::SeekBack;
-                let cx = if back { cover.left() + cover.width() * 0.24 } else { cover.right() - cover.width() * 0.24 };
-                let center = pos2(cx, cover.center().y);
-                let r = 34.0 * scale;
-                p.circle_filled(center, r, egui::Color32::from_black_alpha((150.0 * alpha) as u8));
                 let fg = egui::Color32::WHITE.gamma_multiply(alpha);
                 let label = if back { "−10" } else { "+10" };
-                let icon = if back { Icon::SkipPrevious } else { Icon::SkipNext };
-                icon.widget(true, fg, 22.0).paint_at(ui, Rect::from_center_size(pos2(center.x, center.y - 10.0), vec2(22.0, 22.0)));
+                let stacked = radius >= 24.0;
+                if stacked {
+                    let icon = if back { Icon::SkipPrevious } else { Icon::SkipNext };
+                    icon.widget(true, fg, 22.0).paint_at(ui, Rect::from_center_size(center - vec2(0.0, 10.0), vec2(22.0, 22.0)));
+                }
                 let st = TypeRole::LabelLarge.emphasized();
-                p.text(pos2(center.x, center.y + 11.0), egui::Align2::CENTER_CENTER, label, st.font_id(), fg);
+                let at = if stacked { center + vec2(0.0, 11.0) } else { center };
+                p.text(at, egui::Align2::CENTER_CENTER, label, st.font_id(), fg);
             }
             CoverFx::Like(liked) => {
-                let center = cover.center();
-                let r = 38.0 * scale;
-                p.circle_filled(center, r, egui::Color32::from_black_alpha((145.0 * alpha) as u8));
                 let color = if liked {
                     crate::detail::LIKE_RED.gamma_multiply(alpha)
                 } else {
                     egui::Color32::WHITE.gamma_multiply(alpha)
                 };
-                let sz = 36.0 * scale;
+                let sz = radius;
                 Icon::Favorite.widget(liked, color, sz).paint_at(ui, Rect::from_center_size(center, vec2(sz, sz)));
             }
         }
@@ -1208,78 +1315,151 @@ fn gradient(points: &[Pos2], rect: Rect, fill: [egui::Color32; 2]) -> egui::Mesh
     mesh
 }
 
-/// The mini player's cover: a 40 dp circle in a 48 dp ring of the
-/// progress. It is the play button: paused, the cover is dimmed with a
-/// white ▶ over it; waiting, the loading indicator. Tapped: true.
-fn mini_cover(ui: &mut Ui, ring: Rect, uri: Option<&str>, fraction: f32, status: Status) -> bool {
+/// The track and progress share one centerline. At rest the 3 dp stroke
+/// spans radii 21..24, leaving 1.5 dp around the artwork.
+struct MiniRing {
+    center: Pos2,
+    radius: f32,
+    stroke: f32,
+    art_d: f32,
+}
+
+impl MiniRing {
+    fn new(ring: Rect) -> Self {
+        let scale = ring.width() / 48.0;
+        let stroke = 3.0 * scale;
+        Self { center: ring.center(), radius: (ring.width() - stroke) * 0.5, stroke, art_d: 39.0 * scale }
+    }
+
+    fn shape(&self, fraction: f32, color: egui::Color32, feather: f32) -> egui::Shape {
+        let c = self.center;
+        let r = self.radius;
+        if fraction <= 0.0 {
+            return egui::Shape::Noop;
+        }
+        if fraction * std::f32::consts::TAU * r < feather * 0.5 {
+            return paint::smooth_disc(c - vec2(0.0, r), self.stroke * 0.5, color, feather);
+        }
+        let points = arc(c, r, fraction);
+        if fraction >= CLOSED_RING {
+            return paint::ribbon(&points, self.stroke, true, color, feather);
+        }
+        // Clockwise in screen coordinates, (-ty, tx) points inward.
+        let normals: Vec<_> = points.iter().map(|&p| (c - p) / r).collect();
+        paint::ribbon_with_normals(&points, &normals, self.stroke, color, feather, self.stroke * 0.5)
+    }
+}
+
+/// Keep the artwork on the same subpixel center as the ring. Image::paint_at
+/// snaps both edges to pixels, which can move an odd-sized cover off center.
+fn mini_art(ui: &Ui, art: Rect, uri: Option<&str>, feather: f32, show_note: bool) {
+    let texture = uri.and_then(|uri| {
+        let tex = nikgob_md3e::covers::texture(ui.ctx(), uri, art.size(), 1.0)?;
+        Some((tex, nikgob_md3e::covers::fade_alpha(ui.ctx(), uri)))
+    });
+    let fade = texture.as_ref().map_or(0.0, |(_, alpha)| *alpha);
+    let radius = art.width() * 0.5;
+    if fade < 0.999 {
+        let s = Theme::get(ui.ctx()).scheme;
+        ui.painter().add(paint::smooth_disc(art.center(), radius, s.secondary_container, feather));
+        if show_note {
+            let ink = s.on_secondary_container.gamma_multiply(1.0 - fade);
+            Icon::MusicNote.widget(true, ink, 16.0).paint_at(ui, Rect::from_center_size(art.center(), vec2(16.0, 16.0)));
+        }
+    }
+    if let Some((tex, alpha)) = texture {
+        let size = tex.size.max(egui::Vec2::splat(1.0));
+        let side = size.x.min(size.y);
+        let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(side / size.x, side / size.y));
+        let rim = arc(art.center(), radius, 1.0);
+        let mesh = paint::textured_polygon(&rim, art, uv, tex.id, feather, &|_, _| true);
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(alpha);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// The ring is also the play/pause button.
+fn mini_cover(ui: &mut Ui, ring: Rect, uri: Option<&str>, fraction: f32, status: Status, show_spinner: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let id = Id::new("phone-mini-cover");
     let resp = ui.interact(ring, id, Sense::click());
-    let c = ring.center();
-    let stroke = (ring.width() * (3.0 / 48.0)).clamp(1.5, 3.0);
-    let r = (ring.width() - stroke) * 0.5;
-    ui.painter().circle_stroke(c, r, Stroke::new(stroke, s.on_surface.gamma_multiply(0.12)));
+    let geometry = MiniRing::new(ring);
+    let c = geometry.center;
+    let feather = 1.0 / ui.painter().pixels_per_point();
     let f = fraction.clamp(0.0, 1.0);
+    if f < CLOSED_RING {
+        ui.painter().add(geometry.shape(1.0, s.on_surface.gamma_multiply(0.14), feather));
+    }
     if f > 0.0 {
-        ui.painter().add(egui::Shape::line(arc(c, r, f), Stroke::new(stroke, s.primary)));
+        ui.painter().add(geometry.shape(f, s.primary, feather));
     }
     let press = anim::fraction(ui.ctx(), id.with("press"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, theme.motion.fast_spatial);
-    let art_d = (ring.width() * (40.0 / 48.0)).max(8.0);
-    let art = Rect::from_center_size(c, vec2(art_d, art_d)).shrink(2.0 * press);
-    phone::paint_cover(ui, art, uri, art.width() * 0.5);
-    let icon_d = (ring.width() * 0.5).max(8.0);
-    match status {
-        Status::Buffering => {
-            crate::parts::put(ui, Rect::from_center_size(c, vec2(icon_d, icon_d)), LoadingIndicator::new().color(s.primary).size(icon_d));
-        }
-        Status::Playing => {}
-        _ => {
-            ui.painter().circle_filled(c, art.width() * 0.5, egui::Color32::from_black_alpha(90));
-            Icon::PlayArrow.widget(true, egui::Color32::WHITE, icon_d).paint_at(ui, Rect::from_center_size(c, vec2(icon_d, icon_d)));
-        }
+    let art = Rect::from_center_size(c, egui::Vec2::splat(geometry.art_d)).shrink(2.0 * press.clamp(0.0, 1.0));
+    let active = status == Status::Playing || (status == Status::Buffering && !show_spinner);
+    mini_art(ui, art, uri, feather, active);
+    let dim = if status == Status::Buffering && show_spinner {
+        0.46
+    } else if active {
+        0.0
+    } else {
+        0.38
+    };
+    let dim = anim::fraction(ui.ctx(), id.with("dim"), dim, theme.motion.fast_effects);
+    if dim > 0.001 {
+        ui.painter().add(paint::smooth_disc(c, art.width() * 0.5, egui::Color32::from_black_alpha((255.0 * dim) as u8), feather));
+    }
+    let icon_d = ring.width() * 0.5;
+    let icon = Rect::from_center_size(c, egui::Vec2::splat(icon_d));
+    if status == Status::Buffering && show_spinner {
+        crate::parts::put(ui, icon, LoadingIndicator::new().color(egui::Color32::WHITE).size(icon_d));
+    } else if !active {
+        Icon::PlayArrow.widget(true, egui::Color32::WHITE, icon_d).paint_at(ui, icon);
     }
     resp.clicked()
 }
 
-/// The points of a ring's arc from the top, clockwise, `f` of the way.
-fn arc(c: egui::Pos2, r: f32, f: f32) -> Vec<egui::Pos2> {
-    let n = ((64.0 * f).ceil() as usize).max(2);
-    (0..=n)
+const CLOSED_RING: f32 = 0.999;
+const RING_STEPS: usize = 128;
+
+/// From twelve o'clock clockwise. A closed ribbon connects the last
+/// vertex back to the first itself, an open one needs both endpoints.
+fn arc(c: Pos2, r: f32, f: f32) -> Vec<Pos2> {
+    let closed = f >= CLOSED_RING;
+    let span = if closed { 1.0 } else { f };
+    let steps = ((RING_STEPS as f32 * span).ceil() as usize).max(1);
+    let count = steps + usize::from(!closed);
+    (0..count)
         .map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * f * i as f32 / n as f32;
-            egui::Pos2::new(c.x + r * a.cos(), c.y + r * a.sin())
+            let a = std::f32::consts::TAU * span * (i as f32 / steps as f32);
+            c + vec2(a.sin(), -a.cos()) * r
         })
         .collect()
 }
 
 /// An icon in a thin circle (the mini player's trailing buttons), drawn
 /// `MINI_BUTTON` wide and touched `MINI_TOUCH` wide; `on` fills a heart in
-/// red (or other icons in the primary colour). Tapped: true.
+/// red. Tapped: true.
 fn outlined_icon(ui: &mut Ui, circle: Rect, id: Id, icon: Icon, on: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let resp = ui.interact(circle.expand((MINI_TOUCH - MINI_BUTTON) * 0.5), id, Sense::click());
     let radii = Radii::all(circle.width() * 0.5);
     let heart_on = icon == Icon::Favorite && on;
-    let border = if heart_on { crate::detail::LIKE_RED.gamma_multiply(0.55) } else { s.on_surface.gamma_multiply(0.25) };
-    let fill = if heart_on { crate::detail::LIKE_RED.gamma_multiply(0.14) } else { egui::Color32::TRANSPARENT };
+    let active = anim::fraction(ui.ctx(), id.with("active"), if heart_on { 1.0 } else { 0.0 }, theme.motion.fast_effects);
+    let border = lerp_color(s.on_surface.gamma_multiply(0.28), crate::detail::LIKE_RED.gamma_multiply(0.60), active);
+    let fill = lerp_color(s.surface_container_high.gamma_multiply(0.35), crate::detail::LIKE_RED.gamma_multiply(0.16), active);
     paint::container(ui.painter(), circle, radii, fill, Stroke::new(1.0, border));
     let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
     paint::state_layer(ui.painter(), circle, radii, s.on_surface, layer);
-    let color = if heart_on {
-        crate::detail::LIKE_RED
-    } else if on {
-        s.primary
-    } else {
-        s.on_surface.gamma_multiply(0.75)
-    };
+    let color = lerp_color(s.on_surface_variant, crate::detail::LIKE_RED, active);
     icon.widget(on, color, 20.0).paint_at(ui, Rect::from_center_size(circle.center(), vec2(20.0, 20.0)));
     resp.clicked()
 }
 
-/// The transport row's height, a toggle's width (the bottom row's height
-/// is 38), the ♥ | share pair's drawn size, the lyrics `[ ] | •••` paired
+/// The transport row's height, a toggle's width, the ♥ | share pair's
+/// drawn size, the lyrics `[ ] | •••` paired
 /// capsule's size, and the touch each square had before it shrank to [`TOGGLE`].
 const TRANSPORT_H: f32 = 68.0;
 const TOGGLE: f32 = 42.0;
@@ -1295,9 +1475,7 @@ fn np_title() -> TypeStyle {
     TypeStyle { size: 20.0, ..TypeRole::TitleLarge.emphasized() }
 }
 
-/// Lifted tonal surface and crisp subtle outline shared by the bottom 5-button
-/// bar (off state) and the circular `⋮` button so they pop over dark cover
-/// ambient backgrounds.
+/// Lifted surface shared by the header, bottom toggles and overflow button.
 fn bottom_control_surface(theme: &Theme) -> (egui::Color32, Stroke) {
     let s = theme.scheme;
     let base = lerp_color(s.surface_container_highest, s.on_surface, 0.06);
@@ -1306,32 +1484,23 @@ fn bottom_control_surface(theme: &Theme) -> (egui::Color32, Stroke) {
     (fill, stroke)
 }
 
-/// Circular `⋮` button paired with the bottom segmented control bar.
-fn bottom_circle_button(ui: &mut Ui, rect: Rect, id: Id, icon: Icon) -> bool {
-    let theme = Theme::get(ui.ctx());
-    let s = theme.scheme;
-    let resp = ui.interact(rect.expand(4.0), id, Sense::click());
-    let radii = Radii::all(rect.width() * 0.5);
-    let (fill, stroke) = bottom_control_surface(&theme);
-    paint::container(ui.painter(), rect, radii, fill, stroke);
-    let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
-    paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
-    icon.widget(false, s.on_surface, 22.0).paint_at(ui, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)));
-    resp.clicked()
+fn link_press(ui: &Ui, resp: &egui::Response, enabled: bool) -> f32 {
+    let target = if enabled && resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    anim::fraction(ui.ctx(), resp.id.with("press"), target, Theme::get(ui.ctx()).motion.fast_effects)
 }
 
-/// A 36 or 40 dp filled circle with an icon (the player's ⌄, «Где играть»
-/// and ⋮); `on` in the primary colour. Tapped: true.
+/// A 40 dp control with a 48 dp touch target for ⌄, output and ⋮.
 fn circle_button(ui: &mut Ui, rect: Rect, id: Id, icon: Icon, on: bool) -> bool {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
     let resp = ui.interact(Rect::from_center_size(rect.center(), vec2(48.0, 48.0)), id, Sense::click());
     let radii = Radii::all(rect.width() * 0.5);
-    let (fill, ink) = if on { (s.primary, s.on_primary) } else { (s.surface_container_highest, s.on_surface) };
-    paint::container(ui.painter(), rect, radii, fill, Stroke::NONE);
+    let (fill, stroke) = if on { (s.primary, Stroke::NONE) } else { bottom_control_surface(&theme) };
+    let ink = if on { s.on_primary } else { s.on_surface };
+    paint::container(ui.painter(), rect, radii, fill, stroke);
     let layer = anim::fraction(ui.ctx(), id.with("l"), if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 }, theme.motion.fast_effects);
     paint::state_layer(ui.painter(), rect, radii, ink, layer);
-    icon.widget(on, ink, 24.0).paint_at(ui, Rect::from_center_size(rect.center(), vec2(24.0, 24.0)));
+    icon.widget(on, ink, 22.0).paint_at(ui, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)));
     resp.clicked()
 }
 
@@ -1437,7 +1606,7 @@ fn toggles(ui: &mut Ui, rect: Rect, id: Id, items: &[Toggle], look: ToggleRow) -
         let hit = if matches!(look, ToggleRow::Pair | ToggleRow::LyricsPair) {
             pair_touch(r, gap, rect.right(), i + 1 == n)
         } else {
-            r.expand2(vec2(1.0, 5.0))
+            r.expand2(vec2(gap * 0.5, 4.0))
         };
         let resp = ui.interact(hit, id.with(i), if t.enabled { Sense::click() } else { Sense::hover() });
         let k = anim::fraction(ui.ctx(), id.with(("on", i)), if t.on { 1.0 } else { 0.0 }, theme.motion.fast_effects);
@@ -1517,7 +1686,7 @@ pub(crate) fn transport_widths(room: f32, weights: [f32; 3]) -> [f32; 3] {
 /// Previous, play and next as one connected row `rect` tall: the sides are
 /// tonal pills, play is primary and turns from a pill into a rounded
 /// square while it plays; the button held grows on a spring.
-fn transport_row(ui: &mut Ui, rect: Rect, id: Id, status: Status) -> Option<Transport> {
+fn transport_row(ui: &mut Ui, rect: Rect, id: Id, status: Status, show_spinner: bool) -> Option<Transport> {
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
@@ -1527,7 +1696,7 @@ fn transport_row(ui: &mut Ui, rect: Rect, id: Id, status: Status) -> Option<Tran
     let weights: [f32; 3] = std::array::from_fn(|i| anim::f32(&ctx, id.with(("w", i)), target[i], theme.motion.fast_spatial).max(0.1));
     let room = rect.width() - 2.0 * gap;
     let widths = transport_widths(room, weights);
-    let playing = status == Status::Playing;
+    let active_btn = matches!(status, Status::Playing | Status::Buffering);
     let mut x = rect.left();
     let mut now_pressed = None;
     let mut tapped = None;
@@ -1540,7 +1709,7 @@ fn transport_row(ui: &mut Ui, rect: Rect, id: Id, status: Status) -> Option<Tran
         }
         let h = rect.height();
         let (fill, ink, radius) = if i == 1 {
-            let target = if playing { 20.0 } else { h * 0.5 };
+            let target = if active_btn { 20.0 } else { h * 0.5 };
             (s.primary, s.on_primary, anim::f32(&ctx, id.with("play-r"), target, theme.motion.fast_spatial).clamp(4.0, h * 0.5))
         } else {
             (s.primary_container.gamma_multiply(0.8), s.on_primary_container, h * 0.5)
@@ -1554,10 +1723,10 @@ fn transport_row(ui: &mut Ui, rect: Rect, id: Id, status: Status) -> Option<Tran
         match i {
             0 => Icon::SkipPrevious.widget(true, ink, size).paint_at(ui, c),
             2 => Icon::SkipNext.widget(true, ink, size).paint_at(ui, c),
-            _ if status == Status::Buffering => {
+            _ if status == Status::Buffering && show_spinner => {
                 crate::parts::put(ui, c, LoadingIndicator::new().color(ink).size(size));
             }
-            _ => (if playing { Icon::Pause } else { Icon::PlayArrow }).widget(true, ink, size).paint_at(ui, c),
+            _ => (if active_btn { Icon::Pause } else { Icon::PlayArrow }).widget(true, ink, size).paint_at(ui, c),
         }
         if resp.clicked() {
             tapped = Some([Transport::Previous, Transport::Play, Transport::Next][i]);
@@ -1635,8 +1804,8 @@ mod tests {
         assert_eq!(next.center().y, content.center().y);
         // Their touches stay within the pill.
         assert!(next.expand((MINI_TOUCH - MINI_BUTTON) * 0.5).right() <= pill.right());
-        // The title, 16 dp after the ring, keeps more than 100 dp at 360.
-        let tx = content.left() + 48.0 + 16.0;
+        // The title keeps more than 100 dp at 360.
+        let tx = content.left() + 48.0 + MINI_TEXT_GAP;
         assert!(like.left() - 8.0 - tx > 100.0);
     }
 
@@ -1670,6 +1839,7 @@ mod tests {
         assert_eq!(segmented_radii(0, 5, false, 38.0).0, [19.0, 6.0, 6.0, 19.0]);
         assert_eq!(segmented_radii(3, 5, true, 38.0).0, [8.0, 8.0, 8.0, 8.0]);
         assert_eq!(segmented_radii(4, 5, false, 38.0).0, [6.0, 19.0, 19.0, 6.0]);
+        assert_eq!(segmented_radii(0, 5, false, CONTROL_D).0, [20.0, 6.0, 6.0, 20.0]);
     }
 
     #[test]
@@ -1734,6 +1904,72 @@ mod tests {
         assert!((a[0].y + 10.0).abs() < 1e-4 && a[0].x.abs() < 1e-4);
         let last = a[a.len() - 1];
         assert!((last.y - 10.0).abs() < 1e-3, "half way is the bottom");
+    }
+
+    #[test]
+    fn mini_ring_keeps_the_art_track_and_progress_concentric() {
+        let center = pos2(44.0, 668.0);
+        for scale in [1.0, 0.91, 0.78] {
+            let rect = Rect::from_center_size(center, egui::Vec2::splat(48.0 * scale));
+            let ring = MiniRing::new(rect);
+            let inner = ring.radius - ring.stroke * 0.5;
+            let outer = ring.radius + ring.stroke * 0.5;
+            assert!(ring.center.distance(center) < 0.001);
+            assert!((outer - rect.width() * 0.5).abs() < 1e-4);
+            assert!((inner - ring.art_d * 0.5 - 1.5 * scale).abs() < 1e-4);
+            if scale == 1.0 {
+                assert_eq!((inner, ring.radius, outer), (21.0, 22.5, 24.0));
+                assert_eq!(MINI_RADIUS - outer, 8.0);
+            }
+            for f in [0.01, 0.37, 0.998, 0.999, 1.0] {
+                let points = arc(center, ring.radius, f);
+                let egui::Shape::Mesh(mesh) = ring.shape(f, egui::Color32::WHITE, 0.5) else { panic!("missing ribbon") };
+                // The visible edge is halfway through each feather, between
+                // the transparent rim and the solid core.
+                for (p, section) in points.iter().zip(mesh.vertices.chunks_exact(4)) {
+                    let inside = section[0].pos.lerp(section[1].pos, 0.5);
+                    let outside = section[2].pos.lerp(section[3].pos, 0.5);
+                    assert!((p.distance(center) - ring.radius).abs() < 0.001);
+                    assert!((inside.distance(center) - inner).abs() < 0.001);
+                    assert!((outside.distance(center) - outer).abs() < 0.001);
+                    assert!(rect.contains(inside) && rect.expand(0.001).contains(outside));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_arcs_include_both_ends_and_closed_rings_wrap_once() {
+        let c = Pos2::ZERO;
+        let quarter = arc(c, 22.5, 0.25);
+        assert_eq!(quarter.len(), RING_STEPS / 4 + 1);
+        assert_eq!(quarter[0], pos2(0.0, -22.5));
+        assert!(quarter.last().unwrap().distance(pos2(22.5, 0.0)) < 1e-4);
+        let full = arc(c, 22.5, 1.0);
+        assert_eq!(full.len(), RING_STEPS);
+        assert_eq!(arc(c, 22.5, 0.999), full);
+        assert!(full[0].distance(full[RING_STEPS - 1]) > 1.0);
+        let ring = MiniRing::new(Rect::from_center_size(c, vec2(48.0, 48.0)));
+        let shape = |f| ring.shape(f, egui::Color32::WHITE, 0.5);
+        assert!(matches!(shape(0.0), egui::Shape::Noop));
+        let egui::Shape::Mesh(dot) = shape(0.0001) else { panic!("missing start dot") };
+        assert_eq!(dot.vertices[0].pos, quarter[0]);
+        let egui::Shape::Mesh(open) = shape(0.25) else { panic!("missing arc") };
+        let caps = &open.vertices[quarter.len() * 4..];
+        assert!(caps.iter().any(|v| v.pos.x < -1.0));
+        assert!(caps.iter().any(|v| v.pos.y > 1.0));
+        let egui::Shape::Mesh(closed) = shape(0.999) else { panic!("missing ring") };
+        assert_eq!(closed.vertices.len(), RING_STEPS * 4);
+    }
+
+    #[test]
+    fn centered_quality_reserves_both_timestamp_widths_and_pill_padding() {
+        for (elapsed, total) in [(49.0, 55.0), (74.0, 42.0), (80.0, 0.0)] {
+            let width = quality_text_width(312.0, elapsed, total);
+            let margin = (312.0 - width - 12.0) * 0.5;
+            assert!(width > 0.0 && margin >= elapsed + 8.0 && margin >= total + 8.0);
+        }
+        assert_eq!(quality_text_width(132.0, 60.0, 60.0), 0.0);
     }
 
     #[test]
@@ -1974,6 +2210,141 @@ mod tests {
         assert_eq!(player.expand.target(), 1.0, "releasing at the top edge must settle OPEN, not snap closed");
         assert!(player.is_open());
         assert!(!player.mini_drag_active());
+    }
+
+    fn sample_track(title: &str) -> nikgob_view::TrackRow {
+        nikgob_view::TrackRow {
+            id: TrackId::new(),
+            title: title.into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: nikgob_view::ArtistLinks::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: Some(Duration::from_secs(180)),
+            quality: None,
+            source: None,
+            has_local: true,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
+
+    fn sample_remote() -> nikgob_view::RemoteTarget {
+        nikgob_view::RemoteTarget {
+            node_id: "pi".into(),
+            name: "Raspberry Pi".into(),
+            kind: nikgob_view::MeshKind::Pi,
+            link: nikgob_view::RemoteLink::Live,
+            volume: 0.8,
+            muted: false,
+            how: nikgob_view::RemoteHow::Attached,
+        }
+    }
+
+    #[test]
+    fn local_play_press_follows_audible_status_while_remote_keeps_pending_feedback() {
+        let mut player = Player::default();
+        let mut state = ViewState::default();
+        state.player.current = Some(sample_track("Track A"));
+        state.player.status = Status::Playing;
+        let mut out = Vec::new();
+
+        // Local playback: press_play emits TogglePlay without flipping UI optimistically.
+        player.press_play(1.0, &state, &mut out);
+        assert_eq!(out, vec![Command::TogglePlay]);
+        assert_eq!(player.pending_play, None);
+        assert_eq!(player.shown_status(1.01, &state), Status::Playing);
+
+        // Remote target: press_play shows Paused until echoed, never masks Buffering,
+        // and clears immediately when the track switches.
+        state.target = Some(sample_remote());
+        out.clear();
+        player.press_play(2.0, &state, &mut out);
+        assert_eq!(out, vec![Command::TogglePlay]);
+        assert_eq!(player.shown_status(2.05, &state), Status::Paused);
+
+        state.player.status = Status::Buffering;
+        assert_eq!(player.shown_status(2.06, &state), Status::Buffering);
+        assert_eq!(player.pending_play, None);
+
+        state.player.status = Status::Playing;
+        player.press_play(3.0, &state, &mut out);
+        assert_eq!(player.shown_status(3.05, &state), Status::Paused);
+        state.player.current = Some(sample_track("Track B"));
+        assert_eq!(player.shown_status(3.06, &state), Status::Playing);
+        assert_eq!(player.pending_play, None);
+    }
+
+    #[test]
+    fn buffering_spinner_grace_suppresses_short_local_skips_and_shows_on_stalls() {
+        let ctx = egui::Context::default();
+        let mut player = Player::default();
+        assert!(!player.buffering_spinner(&ctx, 1.00, Status::Buffering));
+        assert!(!player.buffering_spinner(&ctx, 1.05, Status::Buffering));
+        assert!(player.buffering_spinner(&ctx, 1.15, Status::Buffering));
+        assert!(!player.buffering_spinner(&ctx, 1.20, Status::Playing));
+        assert_eq!(player.buffering_since, None);
+    }
+
+    #[test]
+    fn swipe_right_on_cover_does_not_slide_out_past_extrapolated_three_seconds() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let mut state = ViewState::default();
+        state.player.current = Some(sample_track("Current"));
+        state.player.status = Status::Playing;
+        state.player.position = Duration::from_secs(1);
+        state.player.at = std::time::Instant::now() - Duration::from_secs(4);
+        state.player.rate = 1.0;
+        state.queue.prev.push(nikgob_view::QueueEntry {
+            entry: 1,
+            track: sample_track("Prev"),
+            why: None,
+            guest: false,
+        });
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        let mini_rect = Rect::from_min_size(pos2(12.0, 700.0), vec2(368.0, MINI_H));
+        let env = MobileEnv::default();
+        let mut player = Player::default();
+        player.expand.hold(1.0, 0.0);
+        let mut t = 0.0;
+        let mut out = Vec::new();
+        let mut step = |events: Vec<egui::Event>| {
+            t += 0.016;
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |ui| {
+                    player.full(ui, screen, mini_rect, &env, false, &state, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+        };
+
+        step(Vec::new());
+        let start = pos2(140.0, 260.0);
+        let end = pos2(260.0, 260.0);
+        step(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        step(vec![egui::Event::PointerMoved(pos2(180.0, 260.0))]);
+        step(vec![egui::Event::PointerMoved(end)]);
+        step(vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }]);
+
+        assert!(out.contains(&Command::Previous), "swipe right still emits Previous: {out:?}");
+        assert_eq!(player.swiped, 0.0, "extrapolated position > 3s restarts track instead of sliding cover out");
     }
 }
 

@@ -206,3 +206,39 @@ test('Quick Connect pairing helpers start, poll, format code and build TV URL', 
   const p3 = await pollPairing('pid_123', 'sec_456', req, undefined, 'https://relay.test');
   assert.equal(p3.status, 'expired');
 });
+
+test('connectLocalDaemon binds localhost daemon and uses LAN peers for cover fallbacks', async () => {
+  const { isLocalHost, connectLocalDaemon, LOCAL_DAEMON } = api;
+  assert.equal(isLocalHost('127.0.0.1:47210'), true);
+  assert.equal(isLocalHost('http://localhost:47210'), true);
+  assert.equal(isLocalHost('http://192.168.0.157:47210'), false);
+
+  const calls = [];
+  const req = async url => {
+    calls.push(url);
+    if (url.endsWith('/v1/token')) {
+      return Response.json({
+        ...guest,
+        rights: ['read', 'player', 'queue', 'volume', 'media'],
+        hosts: [
+          { host: 'http://192.168.0.157:47210', label: 'Raspberry Pi', slot: 'pi' },
+          { host: 'http://192.168.0.106:47210', label: 'Nik-PCv2', slot: 'pc' }
+        ]
+      });
+    }
+    if (url.endsWith('/v1/state')) return Response.json(state);
+    return new Response('not found', { status: 404 });
+  };
+
+  const res = await connectLocalDaemon([{ host: 'http://192.168.0.106:47210', label: 'PC', slot: 'pc' }], 'nk_tvtok', req);
+  assert.equal(res.localDaemon, true);
+  assert.equal(res.active.host, LOCAL_DAEMON);
+  assert.equal(res.client.base, LOCAL_DAEMON);
+  assert.deepEqual(res.client.coverBases, ['http://192.168.0.157:47210', 'http://192.168.0.106:47210']);
+  assert.deepEqual(res.client.coverUrls({ cover: '/v1/media/albums/alb1/cover' }), [
+    'http://192.168.0.157:47210/v1/media/albums/alb1/cover?token=nk_tvtok',
+    'http://192.168.0.106:47210/v1/media/albums/alb1/cover?token=nk_tvtok',
+    'http://127.0.0.1:47210/v1/media/albums/alb1/cover?token=nk_tvtok'
+  ]);
+  assert.equal(calls[0], 'http://127.0.0.1:47210/v1/token');
+});

@@ -770,8 +770,26 @@ mod tests {
         loader_inner.offline.store(true, Ordering::Release);
         let ctx = egui::Context::default();
         assert!(loader.load(&ctx, "https://example.com/uncached.jpg").is_err());
+        {
+            let s = lock(&loader_inner.state);
+            assert!(s.queue.is_empty(), "must not enqueue HTTP downloads while offline");
+            assert!(matches!(s.slots.get("https://example.com/uncached.jpg"), Some(Slot::Offline)));
+        }
+
+        // Once back online (even with background enrichment off), the previously
+        // offline visible cover immediately transitions out of `Slot::Offline`.
+        loader_inner.offline.store(false, Ordering::Release);
+        assert!(matches!(
+            loader.load(&ctx, "https://example.com/uncached.jpg"),
+            Ok(BytesPoll::Pending { .. })
+        ));
         let s = lock(&loader_inner.state);
-        assert!(s.queue.is_empty(), "must not enqueue HTTP downloads while offline");
-        assert!(matches!(s.slots.get("https://example.com/uncached.jpg"), Some(Slot::Offline)));
+        assert!(
+            matches!(
+                s.slots.get("https://example.com/uncached.jpg"),
+                Some(Slot::Queued { .. } | Slot::Fetching { .. } | Slot::Failed { .. })
+            ),
+            "online foreground load must leave Slot::Offline"
+        );
     }
 }

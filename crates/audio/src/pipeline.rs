@@ -21,7 +21,7 @@ use crate::openers::{Openers, Start as Open};
 use crate::render::{Mark, Start};
 use crate::resample::StreamResampler;
 use crate::shared::{LogLimiter, Shared, frames_to_ns, ns_to_frames};
-use crate::types::{DecodeError, ItemFx, ItemSource, PlayItem, Speed, gcd};
+use crate::types::{DecodeError, ItemFx, ItemSource, PlayItem, ReuseKey, Speed, gcd};
 
 #[path = "pipeline_stream.rs"]
 mod pipeline_stream;
@@ -181,6 +181,8 @@ pub(crate) struct Decoder {
     awaiting_next_cmd: bool,
     /// Id of that pending next item.
     pending_next_id: Option<u64>,
+    /// Source identity of that pending next item, for promotion on `Play`.
+    pending_next_key: Option<ReuseKey>,
     /// A change of speed, tone and reverb asked for an item that is still
     /// opening: applied when it is open.
     pending_fx: Option<(u64, ItemFx)>,
@@ -250,6 +252,7 @@ impl Decoder {
             pending_next_file: false,
             awaiting_next_cmd: false,
             pending_next_id: None,
+            pending_next_key: None,
             pending_fx: None,
             pending_gain: None,
             events,
@@ -370,6 +373,7 @@ impl Decoder {
                 self.next = None;
                 self.release_next();
                 self.pending_next_slot = None;
+                self.pending_next_key = None;
             }
             DecCmd::Seek {
                 pos,
@@ -391,6 +395,7 @@ impl Decoder {
                 self.drop_pending_seek();
                 self.release_next();
                 self.pending_next_slot = None;
+                self.pending_next_key = None;
                 self.last_gen = gen_id;
                 self.cur = None;
                 self.next = None;
@@ -516,6 +521,7 @@ impl Decoder {
             }
         } else if self.pending_next == Some(token) {
             self.pending_next = None;
+            self.pending_next_key = None;
             if cancelled(self.pending_next_slot.take().as_ref()) {
                 // Superseded by a SetNext / ClearNext / Play / Stop that is
                 // still on its way through the control thread: hold the
@@ -536,14 +542,96 @@ impl Decoder {
     }
 
     fn play(&mut self, item: PlayItem, gen_id: u64, slot: Option<Arc<Slot>>) {
+        let want_key = item.reuse_key();
+        let matched_next = want_key.as_ref().is_some_and(|k| {
+            self.next
+                .as_ref()
+                .is_some_and(|n| n.item.reuse_key.as_ref() == Some(k) && !n.item.cancelled())
+        });
+        let matched_pending_next = !matched_next
+            && want_key.as_ref().is_some_and(|k| {
+                self.pending_next.is_some()
+                    && self.pending_next_key.as_ref() == Some(k)
+                    && !cancelled(self.pending_next_slot.as_ref())
+            });
+        let promoted_next = if matched_next { self.next.take() } else { None };
+        let promoted_pending = if matched_pending_next {
+            let token = self.pending_next.take();
+            let pslot = self.pending_next_slot.take();
+            self.pending_next_file = false;
+            self.pending_next_id = None;
+            self.pending_next_key = None;
+            token.map(|t| (t, pslot))
+        } else {
+            None
+        };
+
         self.awaiting_next_cmd = false;
         self.release_play();
         self.pending_play_slot = None;
-        self.release_next();
-        self.pending_next_slot = None;
+        if promoted_pending.is_none() {
+            self.release_next();
+            self.pending_next_slot = None;
+            self.pending_next_key = None;
+        }
         self.pending_fx = None;
         self.pending_gain = None;
         self.drop_pending_seek();
+
+        // Reuse an already-preloaded `self.next` when manual Next/Play targets
+        // the exact same source (avoids re-opening disk files or streams).
+        if let Some(mut next) = promoted_next {
+            let chained_into_it = self.cur.as_ref().is_some_and(|c| {
+                c.stream
+                    .as_ref()
+                    .is_some_and(|s| s.chained && s.chain_id == Some(next.id()))
+            });
+            let fx_changed = next.item.fx != item.fx;
+            if fx_changed {
+                next.item.set_fx(item.fx);
+                next.fx = None;
+                next.fx_cfg = None;
+            }
+            next.item.gain_db = if item.gain_db.is_finite() {
+                item.gain_db.clamp(-60.0, 30.0)
+            } else {
+                0.0
+            };
+            next.glide = None;
+            let needs_rewind = chained_into_it || next.produced > 0 || next.start_src > 0;
+            if needs_rewind {
+                next.rewind();
+            } else if fx_changed {
+                next.stream = None;
+            }
+            if !next.stalled {
+                self.next = None;
+                self.start_active(next, gen_id);
+                return;
+            }
+            if let Some(s) = &next.item.slot {
+                s.cancel();
+            }
+        }
+
+        // Adopt an in-flight `pending_next` open for the same item/source.
+        if let Some((token, pslot)) = promoted_pending {
+            self.xfade = None;
+            self.next = None;
+            self.cur = None;
+            self.push_flush(self.last_gen, None);
+            self.pending_play = Some((token, gen_id, item.id));
+            self.pending_play_slot = pslot;
+            self.pending_fx = Some((item.id, item.fx));
+            let gain_db = if item.gain_db.is_finite() {
+                item.gain_db.clamp(-60.0, 30.0)
+            } else {
+                0.0
+            };
+            self.pending_gain = Some((item.id, gain_db));
+            return;
+        }
+
         if item.source.is_stream() {
             // Cut what plays now and start the stream once it is open. The
             // silence keeps the old generation, so until the start the
@@ -569,11 +657,14 @@ impl Decoder {
     }
 
     fn start_item(&mut self, item: Item, gen_id: u64) {
+        self.start_active(Active::new(item), gen_id);
+    }
+
+    fn start_active(&mut self, active: Active, gen_id: u64) {
         let _ = self.events.send(DecEvent::Opened {
-            id: item.id,
-            duration: item.duration(),
+            id: active.item.id,
+            duration: active.item.duration(),
         });
-        let active = Active::new(item);
         let start = active.start_at(0, true);
         self.last_gen = gen_id;
         self.play_gen = gen_id;
@@ -603,6 +694,7 @@ impl Decoder {
             self.next = None;
             self.pending_next_file = matches!(item.source, ItemSource::File(_));
             self.pending_next_id = Some(item.id);
+            self.pending_next_key = item.reuse_key();
             self.release_next();
             self.pending_next = Some(self.open_async(item, slot.clone()));
             self.pending_next_slot = slot;
@@ -610,6 +702,7 @@ impl Decoder {
         }
         self.release_next();
         self.pending_next_slot = None;
+        self.pending_next_key = None;
         self.accept_next(Item::open(item, slot));
     }
 

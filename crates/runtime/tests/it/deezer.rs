@@ -491,3 +491,82 @@ fn liking_and_unliking_from_search_updates_mixed_answer_and_stream_rows() {
         })
     });
 }
+
+#[test]
+fn cyrillic_query_finds_latin_artist_on_deezer_and_ranks_their_tracks_above_title_matches() {
+    let lib = Library::open_in_memory().unwrap();
+    // Library also has a local track by MORGENSHTERN (found by library transliteration).
+    let a_lib = lib.upsert_artist(&Artist::new("MORGENSHTERN")).unwrap();
+    let t_lib = lib
+        .upsert_track(&Track::new(
+            "Я КОГДА-НИБУДЬ УЙДУ",
+            ArtistCredit::single("MORGENSHTERN", Some(a_lib.id)),
+        ))
+        .unwrap();
+    lib.add_source(&Source::new(t_lib.id, SourceKind::LocalFile, "Music/morgen.opus", Codec::Opus))
+        .unwrap();
+
+    // Deezer has random Cyrillic tracks literally titled «Моргенштерн», while
+    // the real artist and hits are indexed in Latin as «Morgenshtern».
+    let deezer = Arc::new(
+        FakeService::deezer()
+            .with_artist("morgen", "Morgenshtern")
+            .with_track("junk-1", "Моргенштерн", "ERM", 150)
+            .with_track("junk-2", "Моргенштерн", "СВИНЮНЮ", 172)
+            .with_track("morgen-1", "Последняя Любовь", "Morgenshtern", 163)
+            .with_track("morgen-2", "DINERO", "Morgenshtern", 158),
+    );
+    let youtube = Arc::new(FakeService::youtube().logged_out());
+    let r = rig(&lib, vec![youtube, deezer.clone()]);
+    let a = search_all(&r, "моргенштерн");
+
+    assert!(
+        matches!(
+            &a.top,
+            Some(TopResult::Artist(SearchArtist::Library(x))) if x.name.eq_ignore_ascii_case("Morgenshtern")
+        ) || matches!(
+            &a.top,
+            Some(TopResult::Artist(SearchArtist::Stream(x))) if x.name.eq_ignore_ascii_case("Morgenshtern")
+        ),
+        "top result must be the artist, not a random track titled «Моргенштерн»: {:?}",
+        a.top
+    );
+    let top_titles = titles(&a);
+    let pos = |title: &str| {
+        top_titles
+            .iter()
+            .position(|t| t == title)
+            .unwrap_or_else(|| panic!("missing «{title}» in {top_titles:?}"))
+    };
+    assert!(
+        pos("Я КОГДА-НИБУДЬ УЙДУ") < pos("Моргенштерн")
+            && pos("Последняя Любовь") < pos("Моргенштерн")
+            && pos("DINERO") < pos("Моргенштерн"),
+        "artist's own songs (library and Deezer) must appear before unrelated tracks titled «Моргенштерн»: {top_titles:?}"
+    );
+
+    // Same query with an empty library: Deezer's Latin transliteration fallback
+    // alone finds the artist and promotes their tracks above the title-matching noise.
+    let empty_lib = Library::open_in_memory().unwrap();
+    let r_empty = rig(&empty_lib, vec![Arc::new(FakeService::youtube().logged_out()), deezer.clone()]);
+    let a_empty = search_all(&r_empty, "моргенштерн");
+    assert!(
+        matches!(&a_empty.top, Some(TopResult::Artist(SearchArtist::Stream(x))) if x.name == "Morgenshtern"),
+        "Deezer translit fallback must pick Morgenshtern as top artist even without library hits: {:?}",
+        a_empty.top
+    );
+    let empty_titles = titles(&a_empty);
+    let epos = |title: &str| empty_titles.iter().position(|t| t == title).unwrap();
+    assert!(
+        epos("Последняя Любовь") < epos("Моргенштерн") && epos("DINERO") < epos("Моргенштерн"),
+        "Deezer artist tracks must beat title noise: {empty_titles:?}"
+    );
+
+    // Multi-word Cyrillic query for a Latin artist + Latin track.
+    let a2 = search_all(&r_empty, "моргенштерн динеро");
+    assert!(
+        matches!(&a2.top, Some(TopResult::Track(t)) if t.title() == "DINERO"),
+        "expected DINERO as top result: {:?}",
+        a2.top
+    );
+}

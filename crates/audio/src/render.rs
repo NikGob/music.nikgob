@@ -28,10 +28,13 @@ use crate::shared::{CursorSnapshot, PlayClock, Shared, frames_to_ns, ns_to_frame
 use crate::types::Speed;
 
 /// Length of the de-click ramps around flushes.
-const DECLICK_MS: u32 = 8;
+const DECLICK_MS: u32 = 5;
 /// Fade before the device is paused / after it resumes.
-const PAUSE_FADE_MS: u32 = 12;
-const RESUME_FADE_MS: u32 = 10;
+const PAUSE_FADE_MS: u32 = 8;
+const RESUME_FADE_MS: u32 = 6;
+/// Maximum prebuffer demanded by the starting gate before a newly started or
+/// seeked item begins sounding, even when a backend asks for a larger block.
+const START_PREBUFFER_MS: u32 = 12;
 /// Volume smoothing time constant.
 const VOLUME_TAU_MS: f32 = 8.0;
 /// Level above which the soft limiter starts to bend the signal (about -1 dBFS).
@@ -82,15 +85,36 @@ pub(crate) struct Mark {
 /// What the callback tells the control thread.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum CbEvent {
-    Started(u64),
+    Started {
+        id: u64,
+        offset_frames: usize,
+    },
     Changed {
         from: u64,
         to: u64,
+        offset_frames: usize,
     },
     /// The item ended and nothing followed it.
-    Ended(u64),
-    /// The pause fade finished: the device may be paused now.
-    PauseReady,
+    Ended {
+        id: u64,
+        offset_frames: usize,
+    },
+    /// The pause fade finished: silence begins at `offset_frames`.
+    PauseReady {
+        offset_frames: usize,
+    },
+    /// Audio resumed rendering after a pause at `offset_frames`.
+    Resumed {
+        offset_frames: usize,
+    },
+    /// Equalizer filters finished ringing out after pause.
+    EqRingDone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PendingAnnounce {
+    Started(u64),
+    Changed { from: u64, to: u64 },
 }
 
 struct Pending {
@@ -128,6 +152,8 @@ pub(crate) struct Renderer {
     env_step: f32,
     pausing: bool,
     holding: bool,
+    seen_pause_gen: u32,
+    seen_resume_gen: u32,
     pending: Option<Pending>,
 
     vol: f32,
@@ -146,12 +172,19 @@ pub(crate) struct Renderer {
     pause_frames: u64,
     resume_frames: u64,
     dropout_frames: u64,
+    start_prebuffer_frames: usize,
     /// The device buffer asked for, in frames (0: unknown).
     device_buffer_frames: u64,
     /// The envelope is fading out (or out) because the ring ran short.
     dropout: bool,
     /// A flush started the current item and none of it has sounded yet.
     fresh: bool,
+    /// Deferred `Started`/`Changed` emitted when the item's first real audio
+    /// frame enters the output buffer (never while `starting` writes silence).
+    pending_announce: Option<PendingAnnounce>,
+    /// True after leaving `holding` on resume until the first resumed audio
+    /// frame renders into the output buffer.
+    resume_due: bool,
     /// When the previous callback of steady playback came, and the frames
     /// it took.
     last_callback: Option<(Instant, usize)>,
@@ -159,8 +192,8 @@ pub(crate) struct Renderer {
     /// for all of it then had drained.
     asks_in_parts: bool,
     eq: Eq,
-    /// The pause fade is done but the device was not told yet.
-    pause_ready_due: bool,
+    /// Waiting for EQ filter state to finish ringing out into silence.
+    eq_ring_done_due: bool,
 }
 
 impl Renderer {
@@ -196,6 +229,8 @@ impl Renderer {
             env_step: 1.0,
             pausing: false,
             holding: false,
+            seen_pause_gen: 0,
+            seen_resume_gen: 0,
             pending: None,
             vol,
             vol_k: 1.0,
@@ -209,13 +244,16 @@ impl Renderer {
             pause_frames: 1,
             resume_frames: 1,
             dropout_frames: 1,
+            start_prebuffer_frames: 1,
             device_buffer_frames: 0,
             dropout: false,
             fresh: false,
+            pending_announce: None,
+            resume_due: false,
             last_callback: None,
             asks_in_parts: false,
             eq: Eq::new(),
-            pause_ready_due: false,
+            eq_ring_done_due: false,
         }
     }
 
@@ -262,40 +300,63 @@ impl Renderer {
 
     fn update_control(&mut self) {
         let want_pause = self.sh.pause_req.load(Ordering::Acquire);
-        if want_pause && !self.pausing {
+        let pause_gen = self.sh.pause_gen.load(Ordering::Acquire);
+        let resume_gen = self.sh.resume_gen.load(Ordering::Acquire);
+        if want_pause && (!self.pausing || pause_gen != self.seen_pause_gen) {
+            self.seen_pause_gen = pause_gen;
+            self.seen_resume_gen = resume_gen;
             self.pausing = true;
             self.dropout = false;
-            self.env_target = 0.0;
-            self.env_step = self.env.max(0.001) / self.pause_frames as f32;
-            if self.cur.is_none() || self.env <= 0.0 {
+            self.resume_due = false;
+            if self.holding || self.cur.is_none() || self.env <= 0.0 {
                 self.env = 0.0;
-                self.enter_hold();
+                self.enter_hold(0);
+            } else {
+                self.env_target = 0.0;
+                self.env_step = self.env.max(0.001) / self.pause_frames as f32;
             }
-        } else if !want_pause && self.pausing {
-            self.pausing = false;
-            self.holding = false;
-            self.env_target = 1.0;
-            self.env_step = 1.0 / self.resume_frames as f32;
-            self.moving = false;
-            self.pause_ready_due = false;
-            if !self.eq.ringing() {
-                // Whatever the filters hold is from before the pause.
-                self.eq.reset();
+        } else if !want_pause && (self.pausing || resume_gen != self.seen_resume_gen) {
+            self.seen_pause_gen = pause_gen;
+            let gen_changed = resume_gen != self.seen_resume_gen;
+            self.seen_resume_gen = resume_gen;
+            let was_holding = self.holding;
+            if self.pausing {
+                self.pausing = false;
+                self.holding = false;
+                self.env_target = 1.0;
+                self.env_step = 1.0 / self.resume_frames as f32;
+                self.moving = false;
+                self.eq_ring_done_due = false;
+                if !self.eq.ringing() {
+                    // Whatever the filters hold is from before the pause.
+                    self.eq.reset();
+                }
+            }
+            if was_holding || gen_changed {
+                self.resume_due = true;
             }
         }
     }
 
-    fn enter_hold(&mut self) {
+    fn enter_hold(&mut self, offset_frames: usize) {
         self.holding = true;
         self.moving = false;
-        // Reported once the equalizer has rung out (see `render`).
-        self.pause_ready_due = true;
-        self.publish_cursor(0);
+        self.resume_due = false;
+        // Audible pause happens right as the fade hits silence; do NOT block
+        // PauseReady on the 250 ms EQ filter ring-out tail.
+        self.push_event(CbEvent::PauseReady { offset_frames });
+        if self.eq.ringing() {
+            self.eq_ring_done_due = true;
+        } else {
+            self.eq_ring_done_due = false;
+            self.push_event(CbEvent::EqRingDone);
+        }
+        self.publish_cursor(offset_frames);
     }
 
     /// Applies queued flush marks. Only the newest matters: everything the
     /// older ones described is stale too.
-    fn drain_flush_marks(&mut self) {
+    fn drain_flush_marks(&mut self, offset_frames: usize) {
         loop {
             let queued = self.marks.slots();
             if queued == 0 {
@@ -314,7 +375,7 @@ impl Renderer {
             match last {
                 Some((i, mark)) => {
                     chunk.commit(i + 1);
-                    self.apply_flush(mark);
+                    self.apply_flush(mark, offset_frames);
                     // More may have arrived meanwhile; look again.
                 }
                 None => {
@@ -329,7 +390,7 @@ impl Renderer {
         }
     }
 
-    fn apply_flush(&mut self, mark: Mark) {
+    fn apply_flush(&mut self, mark: Mark, offset_frames: usize) {
         let immediate = if self.awaiting_sync {
             self.awaiting_sync = false;
             true
@@ -361,10 +422,10 @@ impl Renderer {
             }
         }
         self.pending = None;
-        self.do_flush(mark);
+        self.do_flush(mark, offset_frames);
     }
 
-    fn do_flush(&mut self, mark: Mark) {
+    fn do_flush(&mut self, mark: Mark, offset_frames: usize) {
         let stale = mark.at.saturating_sub(self.popped) as usize;
         let stale = stale.min(self.ring.slots());
         if stale > 0
@@ -373,52 +434,112 @@ impl Renderer {
             chunk.commit_all();
         }
         self.popped = self.popped.max(mark.at.min(self.popped + stale as u64));
+        let replaces_item = match mark.start {
+            None => true,
+            Some(s) => s.announce || self.cur != Some(s.id),
+        };
+        if replaces_item {
+            self.resume_due = false;
+        }
         self.cur_frames = 0;
         self.moving = false;
-        self.announce(mark.ended, mark.start);
+        self.schedule_announce(mark.ended, mark.start, offset_frames);
         self.cur = mark.start.map(|s| s.id);
         self.base_ns = mark.start.map_or(0, |s| s.pos_ns);
         self.speed = mark.start.map_or(Speed::ONE, |s| s.speed);
         self.fresh = mark.start.is_some();
         self.dropout = false;
+        self.eq.reset();
         if mark.start.is_some() && !self.pausing && !self.holding {
             self.env = 0.0;
             self.env_target = 1.0;
             self.env_step = 1.0 / self.declick_frames as f32;
         }
         self.applied_gen = mark.gen_id;
-        self.publish_cursor(0);
+        self.publish_cursor(offset_frames);
     }
 
-    /// Emits the events a change of audible item implies.
-    fn announce(&mut self, ended: Option<u64>, start: Option<Start>) {
+    fn flush_pending_announce(&mut self, offset_frames: usize) {
+        if let Some(ev) = self.pending_announce.take() {
+            match ev {
+                PendingAnnounce::Started(id) => {
+                    self.push_event(CbEvent::Started { id, offset_frames });
+                }
+                PendingAnnounce::Changed { from, to } => {
+                    self.push_event(CbEvent::Changed {
+                        from,
+                        to,
+                        offset_frames,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Queues the `Started` / `Changed` event implied by a transition so it
+    /// fires when the first real sample of the new item enters the output
+    /// buffer, or emits `Ended` immediately at `offset_frames`.
+    fn schedule_announce(&mut self, ended: Option<u64>, start: Option<Start>, offset_frames: usize) {
+        // If a previously queued item never rendered a single audible frame
+        // before being superseded, preserve what was actually heard before it.
+        let heard_cur = match self.pending_announce {
+            Some(PendingAnnounce::Started(_)) => None,
+            Some(PendingAnnounce::Changed { from, .. }) => Some(from),
+            None => self.cur,
+        };
         match (ended, start) {
-            (Some(from), Some(s)) => self.push_event(CbEvent::Changed { from, to: s.id }),
-            (Some(id), None) => self.push_event(CbEvent::Ended(id)),
+            (Some(from), Some(s)) => {
+                if self.pending_announce.is_some() {
+                    self.flush_pending_announce(offset_frames);
+                }
+                self.pending_announce = Some(PendingAnnounce::Changed { from, to: s.id });
+            }
+            (Some(id), None) => {
+                if self.pending_announce.is_some() {
+                    self.flush_pending_announce(offset_frames);
+                }
+                self.push_event(CbEvent::Ended { id, offset_frames });
+            }
             // Another item than the audible one is always a track change,
             // even on a reconfiguration flush: that flush swallowed the
             // boundary mark which would have announced it.
-            (None, Some(s)) => match self.cur {
-                Some(from) if from != s.id => self.push_event(CbEvent::Changed { from, to: s.id }),
+            (None, Some(s)) => match heard_cur {
+                Some(from) if from != s.id => {
+                    self.pending_announce = Some(PendingAnnounce::Changed { from, to: s.id });
+                }
                 // The same id played anew (a restart, or the next source of
                 // the same queue entry): a start the listener must hear of.
-                Some(_) if s.announce => self.push_event(CbEvent::Started(s.id)),
+                Some(_) if s.announce => {
+                    self.pending_announce = Some(PendingAnnounce::Started(s.id));
+                }
                 Some(_) => {}
-                None if s.announce => self.push_event(CbEvent::Started(s.id)),
+                None if s.announce => {
+                    self.pending_announce = Some(PendingAnnounce::Started(s.id));
+                }
                 None => {}
             },
-            _ => {}
+            (None, None) => {
+                self.pending_announce = None;
+            }
         }
     }
 
     fn apply_boundary(&mut self, mark: Mark, offset_frames: usize) {
-        self.announce(mark.ended, mark.start);
+        let reset_eq = mark.skip_to.is_some()
+            || mark
+                .start
+                .is_some_and(|s| self.cur != Some(s.id) || mark.ended.is_some());
+        self.schedule_announce(mark.ended, mark.start, offset_frames);
         self.cur = mark.start.map(|s| s.id);
         self.base_ns = mark.start.map_or(0, |s| s.pos_ns);
         self.speed = mark.start.map_or(Speed::ONE, |s| s.speed);
         self.cur_frames = 0;
+        if reset_eq {
+            self.eq.reset();
+        }
         if mark.start.is_none() {
             self.moving = false;
+            self.resume_due = false;
             self.sh
                 .end_frame
                 .store(self.rendered + offset_frames as u64, Ordering::Release);
@@ -441,15 +562,20 @@ impl Renderer {
     }
 
     /// The fade-out before a flush ran its course: perform the flush.
-    fn finish_pending(&mut self) {
+    fn finish_pending(&mut self, offset_frames: usize) {
         if let Some(p) = self.pending.take() {
-            self.do_flush(p.mark);
+            self.do_flush(p.mark, offset_frames);
         }
     }
 
     /// Applies envelope, tap, volume and limiter to one segment of freshly
     /// read samples.
     fn shape(&mut self, seg: &mut [f32]) {
+        for s in seg.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         let ch = self.ch;
         if self.env != 1.0 || self.env_target != 1.0 {
             for frame in seg.chunks_exact_mut(ch) {
@@ -556,14 +682,28 @@ impl Renderer {
         if !steady {
             return;
         }
+        let Some((previous, given)) = previous else {
+            self.last_callback = Some((now, frames));
+            let buffer = self.device_buffer_frames;
+            if !(buffer > 0 && frames as u64 * 10 >= buffer * 9) {
+                self.asks_in_parts = true;
+            }
+            return;
+        };
+        let gap = now.saturating_duration_since(previous);
+        if gap < Duration::from_micros(500) {
+            // Same OS callback sliced by `max_block_frames`: coalesce into
+            // the running callback batch so small tail slices do not distort
+            // the expected callback period.
+            self.last_callback = Some((previous, given + frames));
+            return;
+        }
         self.last_callback = Some((now, frames));
         let buffer = self.device_buffer_frames;
         let whole = buffer > 0 && frames as u64 * 10 >= buffer * 9;
         if !whole {
             self.asks_in_parts = true;
         }
-        let Some((previous, given)) = previous else { return };
-        let gap = now.saturating_duration_since(previous);
         // What the previous callback gave plays for this long.
         let period = Duration::from_secs_f64(given as f64 / f64::from(self.rate.max(1)));
         let drained = whole && self.asks_in_parts;
@@ -625,12 +765,16 @@ pub(crate) fn dropout_frames(rate: u32) -> u64 {
 /// Transparent below the knee, smoothly bends towards +-1.0 above it.
 #[inline]
 fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
     let a = x.abs();
     if a <= LIMITER_KNEE {
         x
     } else {
         let room = 1.0 - LIMITER_KNEE;
-        (LIMITER_KNEE + room * ((a - LIMITER_KNEE) / room).tanh()).copysign(x)
+        let y = (LIMITER_KNEE + room * ((a - LIMITER_KNEE) / room).tanh()).copysign(x);
+        if y.is_finite() { y } else { 0.0 }
     }
 }
 
@@ -653,6 +797,8 @@ impl Render for Renderer {
         self.pause_frames = u64::from(rate) * u64::from(PAUSE_FADE_MS) / 1000;
         self.resume_frames = u64::from(rate) * u64::from(RESUME_FADE_MS) / 1000;
         self.dropout_frames = dropout_frames(rate);
+        self.start_prebuffer_frames =
+            ((u64::from(rate) * u64::from(START_PREBUFFER_MS)) / 1000).max(1) as usize;
         self.declick_frames = self.declick_frames.max(1);
         self.pause_frames = self.pause_frames.max(1);
         self.resume_frames = self.resume_frames.max(1);
@@ -703,20 +849,20 @@ impl Render for Renderer {
         // An item that has not sounded yet waits for a whole block.
         let mut starting = false;
         while w < frames {
-            self.drain_flush_marks();
+            self.drain_flush_marks(w);
             if self.awaiting_sync || self.holding {
                 break;
             }
-            // A new item (a start, a seek) sounds once a whole block is
-            // ready, or its end is: a first chunk followed by silence
-            // stutters, and the decoder was only just told to begin. The
-            // same goes for the rest of a block a flush cut short.
+            // A new item (a start, a seek) waits for up to a small prebuffer
+            // cap (or the rest of the current block, whichever is smaller),
+            // never demanding a full giant OS callback buffer up front.
+            let start_need = (frames - w).min(self.start_prebuffer_frames);
             if (w == 0 || self.fresh)
                 && self.cur.is_some()
                 && self.cur_frames == 0
                 && self.pending.is_none()
                 && self.marks.slots() == 0
-                && self.ring.slots() < (frames - w) * ch + reserve
+                && self.ring.slots() < start_need * ch + reserve
             {
                 starting = true;
                 break;
@@ -727,7 +873,7 @@ impl Render for Renderer {
             if let Some(p) = &self.pending {
                 limit = p.fade_end_at.saturating_sub(self.popped);
                 if limit == 0 {
-                    self.finish_pending();
+                    self.finish_pending(w);
                     continue;
                 }
             } else if let Ok(&mark) = self.marks.peek() {
@@ -742,12 +888,15 @@ impl Render for Renderer {
                         // The callback was already past the join when the
                         // decoder decided: what plays is the old beginning,
                         // which goes the way a seek does, behind a fade.
-                        Some(to) if mark.at < self.popped => self.apply_flush(Mark {
-                            at: to,
-                            flush: true,
-                            skip_to: None,
-                            ..mark
-                        }),
+                        Some(to) if mark.at < self.popped => self.apply_flush(
+                            Mark {
+                                at: to,
+                                flush: true,
+                                skip_to: None,
+                                ..mark
+                            },
+                            w,
+                        ),
                         Some(to) => {
                             self.apply_boundary(mark, w);
                             self.skip_to(to);
@@ -786,6 +935,13 @@ impl Render for Renderer {
             self.popped += n as u64;
 
             let seg_frames = n / ch;
+            if self.pending_announce.is_some() {
+                self.flush_pending_announce(w);
+            }
+            if self.resume_due && !self.pausing {
+                self.resume_due = false;
+                self.push_event(CbEvent::Resumed { offset_frames: w });
+            }
             if self.cur.is_some() && !self.moving {
                 self.moving = true;
                 self.publish_cursor(w);
@@ -796,11 +952,17 @@ impl Render for Renderer {
             w += seg_frames;
 
             if self.pausing && !self.holding && self.env <= 0.0 {
-                self.enter_hold();
+                self.enter_hold(w);
             }
         }
 
         if w < frames {
+            if self.pausing && !self.holding {
+                // No further audio to fade (empty/stalled ring): silence starts
+                // at `w`, so commit hold immediately instead of stalling.
+                self.env = 0.0;
+                self.enter_hold(w);
+            }
             out[w * ch..].fill(0.0);
             self.sh.tap.write_interleaved(&out[w * ch..frames * ch], ch);
             // What the equalizer's filters still hold rings out into the
@@ -829,12 +991,15 @@ impl Render for Renderer {
         } else if out.len() > frames * ch {
             out[frames * ch..].fill(0.0);
         }
+        for s in out.iter_mut() {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
         self.rendered += frames as u64;
-        // The device may stop asking for audio once the fade is rendered
-        // and nothing rings on.
-        if self.pause_ready_due && !self.eq.ringing() {
-            self.pause_ready_due = false;
-            self.push_event(CbEvent::PauseReady);
+        if self.eq_ring_done_due && !self.eq.ringing() {
+            self.eq_ring_done_due = false;
+            self.push_event(CbEvent::EqRingDone);
         }
 
         let pos = self.item_pos_ns();
@@ -1090,5 +1255,205 @@ mod tests {
         assert!(soft_limit(10.0) <= 1.0);
         assert!(soft_limit(-10.0) >= -1.0);
         assert!((soft_limit(0.89) - 0.89).abs() < 1e-6);
+        assert_eq!(soft_limit(f32::NAN), 0.0);
+        assert_eq!(soft_limit(f32::INFINITY), 0.0);
+        assert_eq!(soft_limit(f32::NEG_INFINITY), 0.0);
+    }
+
+    fn enable_bass_boost(sh: &Shared) {
+        sh.eq_gains[0].store(12.0f32.to_bits(), Ordering::Relaxed);
+        sh.eq_preamp.store(0.0f32.to_bits(), Ordering::Relaxed);
+        sh.eq_on.store(true, Ordering::Relaxed);
+        sh.eq_gen.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[test]
+    fn non_finite_ring_samples_never_poison_eq_or_reach_output() {
+        let (mut r, mut ring_tx, _marks, sh) = playing(0);
+        enable_bass_boost(&sh);
+        for i in 0..4096 {
+            let s = match i {
+                20 => f32::NAN,
+                21 => f32::INFINITY,
+                40 => f32::NEG_INFINITY,
+                _ => 0.25,
+            };
+            ring_tx.push(s).unwrap();
+        }
+        let mut out = vec![0.0f32; 512];
+        for _ in 0..6 {
+            r.render(&mut out);
+            assert!(
+                out.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                "non-finite or out-of-range sample reached output"
+            );
+        }
+        assert!(out[500..].iter().any(|s| s.abs() > 0.1), "output stayed dead after NaN");
+    }
+
+    #[test]
+    fn eq_state_resets_on_track_boundary_and_flush() {
+        let sh = Arc::new(Shared::new());
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
+        let (events_tx, _events_rx) = rtrb::RingBuffer::new(16);
+        let mut r = Renderer::new(
+            ring_rx,
+            marks_rx,
+            events_tx,
+            Arc::clone(&sh),
+            Arc::new(OnceLock::new()),
+        );
+        r.configure(48_000, 2);
+        enable_bass_boost(&sh);
+
+        let push_sine = |ring: &mut Producer<f32>, frames: usize| {
+            for i in 0..frames {
+                let s = (0.5 * (std::f64::consts::TAU * 32.0 * i as f64 / 48_000.0).sin()) as f32;
+                ring.push(s).unwrap();
+                ring.push(s).unwrap();
+            }
+        };
+
+        // Track 1: 4096 frames (8192 samples) of loud 32 Hz sine.
+        marks_tx.push(flush_to(&sh, 0, 1, 7)).unwrap();
+        push_sine(&mut ring_tx, 4096);
+        // Boundary track change to Track 2 at sample 8192.
+        marks_tx
+            .push(Mark {
+                at: 8192,
+                flush: false,
+                skip_to: None,
+                cfg_gen: sh.cfg_gen.load(Ordering::Acquire),
+                gen_id: 1,
+                ended: Some(7),
+                start: Some(Start {
+                    id: 8,
+                    pos_ns: 0,
+                    announce: true,
+                    speed: Speed::ONE,
+                }),
+            })
+            .unwrap();
+        // Track 2 begins with 1024 frames (2048 samples) of silence, then 4096 frames of sine.
+        for _ in 0..2048 {
+            ring_tx.push(0.0).unwrap();
+        }
+        push_sine(&mut ring_tx, 4096);
+
+        let mut out = vec![0.0f32; 1024];
+        let mut peak_t1 = 0.0f32;
+        for _ in 0..8 {
+            r.render(&mut out);
+            peak_t1 = peak_t1.max(out.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+        }
+        assert!(peak_t1 > 0.1, "track 1 did not sound");
+
+        // Crossing into Track 2 must reset EQ so Track 1's 32 Hz filter state does not bleed.
+        r.render(&mut out);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "EQ state bled across track boundary: max {}",
+            out.iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        );
+
+        // Advance through remaining silence and charge EQ again with Track 2's sine.
+        for _ in 0..5 {
+            r.render(&mut out);
+        }
+
+        // Flush to Track 3 (pure silence) at sample 18432 (end of Track 2's buffered sine).
+        marks_tx.push(flush_to(&sh, 18_432, 2, 9)).unwrap();
+        for _ in 0..4096 {
+            ring_tx.push(0.0).unwrap();
+        }
+        let mut flush_out = vec![0.0f32; 2048];
+        r.render(&mut flush_out);
+        // First 480 samples (5 ms declick) fade Track 2 out; after do_flush, Track 3 must be silent.
+        assert!(
+            flush_out[480..].iter().all(|&s| s == 0.0),
+            "EQ state bled across flush: max {}",
+            flush_out[480..].iter().fold(0.0f32, |m, s| m.max(s.abs()))
+        );
+        r.render(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn started_waits_for_first_audio_and_starting_gate_is_capped() {
+        let sh = Arc::new(Shared::new());
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
+        let (events_tx, mut events_rx) = rtrb::RingBuffer::new(16);
+        let mut r = Renderer::new(
+            ring_rx,
+            marks_rx,
+            events_tx,
+            Arc::clone(&sh),
+            Arc::new(OnceLock::new()),
+        );
+        r.configure(48_000, 2);
+        marks_tx.push(flush_to(&sh, 0, 1, 7)).unwrap();
+        // Less than 12 ms + reserve: starting gate holds silence and MUST NOT emit Started yet.
+        push(&mut ring_tx, 400 * 2);
+        let mut big = vec![0.0f32; 4320 * 2]; // 90 ms callback
+        r.render(&mut big);
+        assert!(big.iter().all(|&s| s == 0.0));
+        assert!(events_rx.pop().is_err(), "Started must not emit while starting outputs silence");
+
+        // Push enough to reach 12 ms (576 frames) + reserve (72 frames) = 648 frames,
+        // far less than the full 90 ms (4320 frames) callback.
+        push(&mut ring_tx, 300 * 2);
+        r.render(&mut big);
+        assert!(big[..1000].iter().any(|&s| s != 0.0), "starting gate should cap at 12 ms");
+        assert_eq!(
+            events_rx.pop().unwrap(),
+            CbEvent::Started {
+                id: 7,
+                offset_frames: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn pause_ready_does_not_wait_for_eq_ring_out_and_resumed_fires_on_audio() {
+        let sh = Arc::new(Shared::new());
+        let (mut ring_tx, ring_rx) = rtrb::RingBuffer::new(1 << 16);
+        let (mut marks_tx, marks_rx) = rtrb::RingBuffer::new(16);
+        let (events_tx, mut events_rx) = rtrb::RingBuffer::new(32);
+        let mut r = Renderer::new(
+            ring_rx,
+            marks_rx,
+            events_tx,
+            Arc::clone(&sh),
+            Arc::new(OnceLock::new()),
+        );
+        r.configure(48_000, 2);
+        enable_bass_boost(&sh);
+        marks_tx.push(flush_to(&sh, 0, 1, 7)).unwrap();
+        push(&mut ring_tx, 16_000);
+
+        let mut out = vec![0.0f32; 512 * 2];
+        r.render(&mut out);
+        assert!(matches!(events_rx.pop(), Ok(CbEvent::Started { id: 7, .. })));
+
+        // Explicit pause: 8 ms fade (384 frames) fits in one 512-frame block.
+        // PauseReady must fire IMMEDIATELY despite 250 ms EQ ring_out still active!
+        sh.pause_req.store(true, Ordering::Release);
+        r.render(&mut out);
+        let ev = events_rx.pop().expect("PauseReady must fire immediately after 8 ms fade");
+        assert!(
+            matches!(ev, CbEvent::PauseReady { offset_frames } if offset_frames <= 400),
+            "unexpected event: {ev:?}"
+        );
+        assert!(events_rx.pop().is_err(), "EqRingDone should still be pending");
+
+        // Resume: Resumed must fire on the first rendered resumed audio block.
+        sh.pause_req.store(false, Ordering::Release);
+        r.render(&mut out);
+        assert_eq!(
+            events_rx.pop().unwrap(),
+            CbEvent::Resumed { offset_frames: 0 }
+        );
     }
 }

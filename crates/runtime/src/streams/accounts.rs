@@ -146,20 +146,36 @@ impl Worker {
     }
 
     /// A service just connected is switched on (a fresh install ships
-    /// Spotify off): what the user connected is what plays and searches.
+    /// Spotify off) and clears local-only filters so the connected service's
+    /// tracks appear in Library, mixes and playback.
     fn switch_on(&mut self, service: Service) {
         let mut prefs = self.state.read().prefs.clone();
-        if prefs.service_enabled(service) {
-            return;
+        let mut changed = false;
+        if !prefs.service_enabled(service) {
+            log::info!("{service}: switched on by its login");
+            match service {
+                Service::Spotify => prefs.spotify_enabled = true,
+                Service::Youtube => prefs.youtube_enabled = true,
+                Service::Deezer => prefs.deezer_enabled = true,
+                Service::Soundcloud => prefs.soundcloud_enabled = true,
+            }
+            changed = true;
         }
-        log::info!("{service}: switched on by its login");
-        match service {
-            Service::Spotify => prefs.spotify_enabled = true,
-            Service::Youtube => prefs.youtube_enabled = true,
-            Service::Deezer => prefs.deezer_enabled = true,
-            Service::Soundcloud => prefs.soundcloud_enabled = true,
+        if prefs.library_only_downloaded {
+            prefs.library_only_downloaded = false;
+            changed = true;
         }
-        self.set_prefs(Box::new(prefs));
+        if prefs.mixes_downloaded_only {
+            prefs.mixes_downloaded_only = false;
+            changed = true;
+        }
+        if prefs.offline_mode {
+            prefs.offline_mode = false;
+            changed = true;
+        }
+        if changed {
+            self.set_prefs(Box::new(prefs));
+        }
     }
 
     /// What a finished login says. A Spotify account without the playback
@@ -258,5 +274,100 @@ impl Worker {
         if tell {
             self.toast_ok(err.saved, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use nikgob_core::streaming::{FakeService, LoginInput, Service, StreamService};
+    use nikgob_library::Library;
+    use nikgob_view::{Command, Prefs, TrackSort};
+
+    use crate::{NullPlayback, Runtime, RuntimeConfig};
+
+    fn wait_for(rt: &Runtime, what: &str, pred: impl Fn(&nikgob_view::ViewState) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !pred(&rt.state()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    #[test]
+    fn youtube_login_clears_local_only_filters_and_exposes_stream_tracks() {
+        // Case 1: Prefs::first_start() has youtube_enabled = true AND library_only_downloaded = true.
+        let dir = tempfile::tempdir().unwrap();
+        let yt = Arc::new(FakeService::youtube().logged_out());
+        let rt = Runtime::start(
+            RuntimeConfig {
+                library: Library::open_in_memory().unwrap(),
+                library_dir: dir.path().join("Music"),
+                prefs: Prefs::first_start(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+                streams: vec![yt as Arc<dyn StreamService>],
+            },
+            Box::new(NullPlayback),
+            Arc::new(|| {}),
+        );
+        assert!(rt.state().prefs.youtube_enabled);
+        assert!(rt.state().prefs.library_only_downloaded);
+
+        rt.send(Command::StreamLogin {
+            service: Service::Youtube,
+            input: LoginInput::Cookies(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tv".into()),
+        });
+        wait_for(&rt, "youtube logged in and downloaded-only cleared", |s| {
+            s.account(Service::Youtube).is_some_and(|a| a.account.is_logged_in())
+                && !s.prefs.library_only_downloaded
+                && !s.prefs.mixes_downloaded_only
+                && !s.prefs.offline_mode
+        });
+        wait_for(&rt, "pulled youtube likes in library", |s| {
+            s.library.playlists.iter().any(|p| p.track_count > 0)
+        });
+        rt.send(Command::LoadTracks { offset: 0, limit: 50, sort: TrackSort::default() });
+        wait_for(&rt, "non-downloaded youtube tracks visible in library", |s| {
+            s.library.tracks.iter().any(|t| !t.has_local)
+        });
+
+        // Case 2: Local-only setup (youtube disabled, downloaded-only + offline enabled).
+        let dir2 = tempfile::tempdir().unwrap();
+        let yt2 = Arc::new(FakeService::youtube().logged_out());
+        let local_prefs = Prefs {
+            youtube_enabled: false,
+            library_only_downloaded: true,
+            mixes_downloaded_only: true,
+            offline_mode: true,
+            ..Prefs::default()
+        };
+        let rt2 = Runtime::start(
+            RuntimeConfig {
+                library: Library::open_in_memory().unwrap(),
+                library_dir: dir2.path().join("Music"),
+                prefs: local_prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+                streams: vec![yt2 as Arc<dyn StreamService>],
+            },
+            Box::new(NullPlayback),
+            Arc::new(|| {}),
+        );
+        rt2.send(Command::StreamLogin {
+            service: Service::Youtube,
+            input: LoginInput::Cookies(".youtube.com\tTRUE\t/\tTRUE\t0\tSAPISID\tv".into()),
+        });
+        wait_for(&rt2, "youtube re-enabled and all local-only flags cleared", |s| {
+            s.account(Service::Youtube).is_some_and(|a| a.account.is_logged_in())
+                && s.prefs.youtube_enabled
+                && !s.prefs.library_only_downloaded
+                && !s.prefs.mixes_downloaded_only
+                && !s.prefs.offline_mode
+        });
     }
 }

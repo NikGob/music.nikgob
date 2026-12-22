@@ -1082,3 +1082,69 @@ async fn a_master_that_cannot_be_registered_fails_the_import_and_keeps_the_origi
     assert_eq!(m.file_hash, blake3::hash(&bytes).to_hex().to_string());
     assert!(!wav.exists(), "the Inbox file goes once its master's row is there");
 }
+
+/// Under `skip_masters`, lossless Inbox originals must NOT be unlinked per-track
+/// mid-job: cancelling after the first track commits rolls back the transcoded
+/// Opus file and DB rows while keeping every lossless Inbox original intact.
+/// Only a completed (non-cancelled) job unlinks the deferred Inbox originals.
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_masters_defers_inbox_deletion_until_job_commits_without_cancel() {
+    let mut root = Root::new();
+    root.cfg.skip_masters = true;
+    root.cfg.max_parallel = 1;
+    let (importer, lib) = importer(&root);
+
+    let wav1 = root.inbox("01.wav");
+    let wav2 = root.inbox("02.wav");
+    write_wav(&wav1, &broadband(RATE, 3.0, 41), RATE);
+    write_wav(&wav2, &broadband(RATE, 3.0, 42), RATE);
+    tags::write_tags(&wav1, &TagSet { track_no: Some(1), ..song_tags("Первая") }).unwrap();
+    tags::write_tags(&wav2, &TagSet { track_no: Some(2), ..song_tags("Вторая") }).unwrap();
+    let bytes1 = std::fs::read(&wav1).unwrap();
+    let bytes2 = std::fs::read(&wav2).unwrap();
+
+    // 1. Start multi-file import and cancel as soon as track 1 commits.
+    let mut job = importer.import_paths(vec![root.cfg.inbox_dir.clone()], SourceOrigin::Inbox);
+    let mut saw_imported = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let cancelled_flag = loop {
+        let ev = tokio::time::timeout_at(deadline, job.next())
+            .await
+            .expect("import job timed out")
+            .expect("event stream ended before Finished");
+        match ev {
+            ImportEvent::Imported { .. } if !saw_imported => {
+                saw_imported = true;
+                // Mid-job: both lossless Inbox originals must still be present!
+                assert!(wav1.is_file(), "first lossless Inbox file must stay until job completion");
+                assert!(wav2.is_file(), "second lossless Inbox file must stay until job completion");
+                importer.cancel(job.id);
+            }
+            ImportEvent::Finished { cancelled, imported, .. } => {
+                assert_eq!(imported, 0, "cancelled job reports 0 imported");
+                break cancelled;
+            }
+            _ => {}
+        }
+    };
+    assert!(saw_imported, "first track should have committed before cancellation");
+    assert!(cancelled_flag, "job should finish as cancelled");
+
+    // Both lossless Inbox originals remain byte-for-byte intact; library has 0 tracks.
+    assert_eq!(std::fs::read(&wav1).unwrap(), bytes1);
+    assert_eq!(std::fs::read(&wav2).unwrap(), bytes2);
+    assert_eq!(lib.count_tracks(TrackFilter::All).unwrap(), 0);
+    let album = root.cfg.library_dir.join("Кино").join("1988 - Группа крови");
+    assert!(!album.exists(), "rolled back transcoded files and empty album folder removed from library");
+
+    // 2. Re-running without cancellation commits both tracks and then unlinks both Inbox originals.
+    let events = importer
+        .import_paths(vec![root.cfg.inbox_dir.clone()], SourceOrigin::Inbox)
+        .wait()
+        .await;
+    assert!(failures(&events).is_empty(), "{events:?}");
+    assert_eq!(imported(&events).len(), 2, "{events:?}");
+    assert_eq!(lib.count_tracks(TrackFilter::All).unwrap(), 2);
+    assert!(!wav1.exists(), "completed job unlinks deferred lossless Inbox original 1");
+    assert!(!wav2.exists(), "completed job unlinks deferred lossless Inbox original 2");
+}

@@ -49,12 +49,12 @@ use tokio::sync::{Notify, Semaphore};
 /// 2 KB for ten seconds of AAC).
 const HEAD: u64 = 8 * 1024;
 /// Segment heads fetched at once.
-const HEADS_IN_FLIGHT: usize = 16;
+const HEADS_IN_FLIGHT: usize = 6;
 /// Initial segment heads probed before publishing the layout so long mixes
 /// start immediately instead of waiting for hundreds of HEAD/range requests.
 const INITIAL_HEADS: usize = 4;
 /// Extra segment heads kept probed ahead of the active playback window.
-const HEAD_AHEAD: usize = 8;
+const HEAD_AHEAD: usize = 4;
 /// Sentinel length returned for `SeekFrom::End(0)` while later segment sizes
 /// are still unprobed, so fragmented MP4 demuxers do not truncate at the
 /// initial probed prefix.
@@ -70,7 +70,7 @@ const EXPIRY_MARGIN: u64 = 60;
 /// Seconds of whole segments kept behind the reader, and downloaded and
 /// kept ahead of it.
 const KEEP_BEHIND: f64 = 60.0;
-const KEEP_AHEAD: f64 = 60.0;
+const KEEP_AHEAD: f64 = 40.0;
 /// Rounds of retries of one segment head before the stream fails.
 const HEAD_ROUNDS: u32 = 3;
 /// How often the idle download looks at the reader again.
@@ -1041,10 +1041,10 @@ mod tests {
     }
 
     #[test]
-    fn the_window_keeps_a_minute_each_way() {
+    fn the_window_keeps_bounded_cushion_around_reader() {
         let d = vec![10.0; 40];
-        assert_eq!(window(&d, 20), (14, 25));
-        assert_eq!(window(&d, 0), (0, 5));
+        assert_eq!(window(&d, 20), (14, 23));
+        assert_eq!(window(&d, 0), (0, 3));
         assert_eq!(window(&d, 39), (33, 39));
         assert_eq!(window(&[3.0], 5), (0, 0));
     }

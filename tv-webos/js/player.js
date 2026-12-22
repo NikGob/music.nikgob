@@ -28,6 +28,229 @@
     return Math.max(0, Math.min(ms, state.track && state.track.duration_ms || Infinity));
   }
 
+  function isWebOS() {
+    const ua = typeof navigator !== 'undefined' && navigator && navigator.userAgent || '';
+    return /\bWeb0S\b|\bSmartTV\b/i.test(ua);
+  }
+
+  let sharedAudioCtx = null;
+  function getAudioContext() {
+    const Ctor = root.AudioContext || root.webkitAudioContext;
+    if (!Ctor) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === 'closed') sharedAudioCtx = new Ctor();
+    return sharedAudioCtx;
+  }
+
+  // LG webOS <audio> stalls on audio/ogg (.opus) and enforces --max-activated-media-players=1.
+  // Web Audio API decodes Opus/FLAC/MP3/AAC natively via Chromium FFmpeg with clean seek/volume.
+  class WebAudioElement {
+    constructor(getCtx = getAudioContext, fetcher = (u, o) => fetch(u, o)) {
+      this._getCtx = getCtx;
+      this._fetch = fetcher;
+      this._src = '';
+      this._volume = 1;
+      this._muted = false;
+      this._buffer = null;
+      this._source = null;
+      this._gain = null;
+      this._offset = 0;
+      this._startedAt = 0;
+      this._playing = false;
+      this._ended = false;
+      this._loading = null;
+      this._abort = null;
+      this._tick = null;
+      this._gen = 0;
+      this.error = null;
+      this.preload = 'none';
+      this.onplaying = this.onpause = this.onwaiting = this.onerror = null;
+      this.ontimeupdate = this.onended = null;
+    }
+
+    get src() { return this._src; }
+    set src(url) {
+      this._reset(true);
+      this._src = String(url || '');
+    }
+    get duration() { return this._buffer ? this._buffer.duration : NaN; }
+    get paused() { return !this._playing; }
+    get ended() { return this._ended; }
+    get volume() { return this._volume; }
+    set volume(v) {
+      this._volume = Math.max(0, Math.min(1, Number(v) || 0));
+      this._syncGain();
+    }
+    get muted() { return this._muted; }
+    set muted(m) {
+      this._muted = Boolean(m);
+      this._syncGain();
+    }
+    get currentTime() {
+      const ctx = this._getCtx();
+      let pos = this._offset;
+      if (this._playing && ctx) pos += Math.max(0, ctx.currentTime - this._startedAt);
+      return this._buffer ? Math.max(0, Math.min(pos, this._buffer.duration)) : Math.max(0, pos);
+    }
+    set currentTime(sec) {
+      const target = Math.max(0, Number(sec) || 0);
+      const clamped = this._buffer ? Math.min(target, this._buffer.duration) : target;
+      const wasPlaying = this._playing;
+      this._stopNode();
+      this._offset = clamped;
+      this._ended = false;
+      if (wasPlaying && this._buffer) this._startNode();
+    }
+
+    _syncGain() {
+      if (this._gain) this._gain.gain.value = this._muted ? 0 : this._volume;
+    }
+
+    _stopNode() {
+      clearInterval(this._tick);
+      this._tick = null;
+      if (this._source) {
+        this._source.onended = null;
+        try { this._source.stop(); } catch (_) {}
+        try { this._source.disconnect(); } catch (_) {}
+        this._source = null;
+      }
+      if (this._gain) {
+        try { this._gain.disconnect(); } catch (_) {}
+        this._gain = null;
+      }
+      this._playing = false;
+    }
+
+    _reset(dropBuffer) {
+      ++this._gen;
+      if (this._abort) {
+        try { this._abort.abort(); } catch (_) {}
+        this._abort = null;
+      }
+      this._loading = null;
+      this._stopNode();
+      this._offset = 0;
+      this._ended = false;
+      this.error = null;
+      if (dropBuffer) this._buffer = null;
+    }
+
+    _startNode() {
+      const ctx = this._getCtx();
+      if (!ctx || !this._buffer) return;
+      this._stopNode();
+      const src = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      src.buffer = this._buffer;
+      gain.gain.value = this._muted ? 0 : this._volume;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      const gen = this._gen;
+      const offset = Math.max(0, Math.min(this._offset, this._buffer.duration));
+      this._source = src;
+      this._gain = gain;
+      this._offset = offset;
+      this._startedAt = ctx.currentTime;
+      this._playing = true;
+      this._ended = false;
+      src.onended = () => {
+        if (gen !== this._gen || src !== this._source) return;
+        this._stopNode();
+        this._offset = this._buffer ? this._buffer.duration : this._offset;
+        this._ended = true;
+        if (this.onended) this.onended();
+      };
+      src.start(0, offset);
+      this._tick = setInterval(() => {
+        if (gen === this._gen && this._playing && this.ontimeupdate) this.ontimeupdate();
+      }, 250);
+      if (this.onplaying) this.onplaying();
+    }
+
+    async play() {
+      if (!this._src) return;
+      const ctx = this._getCtx();
+      if (!ctx) {
+        this.error = { code: 4, message: 'No AudioContext' };
+        if (this.onerror) this.onerror();
+        throw new Error('No AudioContext');
+      }
+      if (this._playing) return;
+      if (this._buffer) {
+        if (this._ended) this._offset = 0;
+        if (ctx.state === 'suspended') await ctx.resume();
+        this._startNode();
+        return;
+      }
+      const gen = this._gen;
+      const url = this._src;
+      if (this.onwaiting) this.onwaiting();
+      if (!this._loading) {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        this._abort = ctrl;
+        this._loading = (async () => {
+          const opts = { credentials: 'omit', cache: 'no-store' };
+          if (ctrl) opts.signal = ctrl.signal;
+          const fetchFn = this._fetch;
+          const res = await fetchFn(url, opts);
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          const raw = await res.arrayBuffer();
+          if (gen !== this._gen) return null;
+          return await new Promise((resolve, reject) => {
+            try {
+              const p = ctx.decodeAudioData(raw, resolve, reject);
+              if (p && typeof p.then === 'function') p.then(resolve, reject);
+            } catch (e) { reject(e); }
+          });
+        })();
+      }
+      try {
+        const buf = await this._loading;
+        if (gen !== this._gen || !buf) return;
+        this._loading = null;
+        this._abort = null;
+        this._buffer = buf;
+        if (ctx.state === 'suspended') await ctx.resume();
+        if (gen !== this._gen) return;
+        this._startNode();
+      } catch (e) {
+        if (gen !== this._gen || (e && e.name === 'AbortError')) return;
+        this._loading = null;
+        this._abort = null;
+        this.error = { code: 4, message: String(e && e.message || e) };
+        if (this.onerror) this.onerror();
+        throw e;
+      }
+    }
+
+    pause() {
+      if (this._playing) {
+        const pos = this.currentTime;
+        this._stopNode();
+        this._offset = pos;
+        if (this.onpause) this.onpause();
+      } else if (this._abort) {
+        this._reset(false);
+        if (this.onpause) this.onpause();
+      }
+    }
+
+    removeAttribute(attr) {
+      if (attr === 'src') {
+        this._reset(true);
+        this._src = '';
+      }
+    }
+
+    load() {
+      if (!this._src) this._reset(true);
+    }
+  }
+
+  function defaultMakeAudio() {
+    return new Audio();
+  }
+
   function release(audio) {
     audio.onplaying = audio.onpause = audio.onwaiting = audio.onerror = null;
     audio.ontimeupdate = audio.onended = null;
@@ -37,8 +260,12 @@
   }
 
   class Player {
-    constructor(api, remote, change, error, makeAudio = () => new Audio()) {
-      Object.assign(this, { api, remote, change, error, makeAudio });
+    constructor(api, remote, change, error, makeAudio = defaultMakeAudio, onFailover = null) {
+      Object.assign(this, { api, remote, change, error, makeAudio, onFailover });
+      this.webos = isWebOS() && makeAudio === defaultMakeAudio;
+      this.allowPreload = !this.webos;
+      this.triedWebAudio = false;
+      this.triedFailover = false;
       this.status = 'stopped';
       this.order = this.tracks = [];
       this.index = -1;
@@ -182,17 +409,21 @@
           }
         });
       }
-      if (!next || this.spare) return;
+      if (!next || this.spare || !this.allowPreload) return;
       const audio = this.makeAudio();
       audio.preload = 'auto';
       audio.src = this.api.audio(next.id);
       this.spare = audio;
     }
 
-    select(index) {
+    select(index, useWebAudio = false) {
       if (!this.tracks[index] || this.closed) return;
-      const reuse = this.spare && index === this.index + 1 && !this.spare.error;
-      const audio = reuse ? this.spare : this.makeAudio();
+      if (!useWebAudio) {
+        this.triedWebAudio = false;
+        this.triedFailover = false;
+      }
+      const reuse = !useWebAudio && this.spare && index === this.index + 1 && !this.spare.error;
+      const audio = useWebAudio ? new WebAudioElement() : (reuse ? this.spare : this.makeAudio());
       if (this.audio) release(this.audio);
       if (this.spare && !reuse) release(this.spare);
       this.spare = null;
@@ -210,13 +441,39 @@
       audio.ontimeupdate = () => this.prepare();
       audio.onended = () => this.repeat === 'one' ? this.select(this.index) : this.advance();
       audio.onerror = () => this.failed(audio);
-      if (!reuse) audio.src = this.api.audio(this.current.id);
+      if (!reuse) audio.src = this.api.audio(this.current.id, this.webos && !useWebAudio ? 'wav' : undefined);
       update('buffering');
       this.play();
     }
 
     failed(audio) {
       if (audio !== this.audio || this.status === 'error') return;
+      // 1. Try automatic decentralized failover to another live host in the Mesh ring (e.g. Phone -> Pi/PC).
+      if (this.onFailover && !this.triedFailover && !this.closed) {
+        this.triedFailover = true;
+        const idx = this.index;
+        const gen = this.generation;
+        Promise.resolve(this.onFailover()).then(switched => {
+          if (this.closed || gen !== this.generation) return;
+          if (switched) {
+            this.select(idx);
+          } else if (this.webos && !this.triedWebAudio && getAudioContext()) {
+            this.triedWebAudio = true;
+            this.select(idx, true);
+          } else {
+            this.status = 'error';
+            this.error({ code: 'streamError' });
+            this.change();
+          }
+        });
+        return;
+      }
+      // 2. Fallback to WebAudio if talking to an older host without ?compat=wav.
+      if (this.webos && !this.triedWebAudio && getAudioContext()) {
+        this.triedWebAudio = true;
+        this.select(this.index, true);
+        return;
+      }
       this.status = 'error';
       this.error({ code: 'streamError' });
       this.change();
@@ -303,7 +560,7 @@
     }
   }
 
-  const lib = { Player, clock, lineAt, wordAt, shuffled };
+  const lib = { Player, WebAudioElement, clock, lineAt, wordAt, shuffled };
   if (typeof module !== 'undefined') module.exports = lib;
   else root.TVPlayer = lib;
 })(globalThis);

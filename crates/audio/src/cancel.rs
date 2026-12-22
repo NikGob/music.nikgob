@@ -28,6 +28,8 @@
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::types::ReuseKey;
+
 /// Makes the reads of a [`ByteSource`](crate::ByteSource) that wait for
 /// bytes give up: called with `true`, a read waiting now returns an error
 /// at once, and so does every later read that would have to wait, until
@@ -59,17 +61,38 @@ struct State {
 /// What the engine knows about the reads of one item; see the module docs.
 pub(crate) struct Slot {
     state: Mutex<State>,
+    reuse_key: Option<ReuseKey>,
 }
 
 impl Slot {
     /// A slot for an item; `started` for an item that plays at once.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(started: bool) -> Arc<Self> {
+        Self::with_key(started, None)
+    }
+
+    /// A slot tagged with `reuse_key` so an unstarted next slot can be promoted
+    /// to started by [`Held::cancel_all_or_promote`] instead of cancelled.
+    pub(crate) fn with_key(started: bool, reuse_key: Option<ReuseKey>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 started,
                 ..State::default()
             }),
+            reuse_key,
         })
+    }
+
+    fn promote_if_matches(&self, key: &ReuseKey) -> bool {
+        if self.reuse_key.as_ref() != Some(key) {
+            return false;
+        }
+        let mut st = self.lock();
+        if st.cancelled || st.started {
+            return false;
+        }
+        st.started = true;
+        true
     }
 
     // The interrupter is called under this lock, so a cancel, an interrupt
@@ -223,6 +246,31 @@ impl Held<'_> {
         for s in self.0.drain(..) {
             s.cancel();
         }
+        self.0.extend(then);
+    }
+
+    /// Like [`Self::cancel_all`], except an unstarted next slot whose reuse
+    /// key matches `reuse` is promoted to started instead of cancelled so the
+    /// decoder can reuse its already-opened file or stream.
+    pub(crate) fn cancel_all_or_promote(
+        &mut self,
+        reuse: Option<&ReuseKey>,
+        then: Option<Arc<Slot>>,
+    ) {
+        let mut kept = Vec::new();
+        let mut promoted = false;
+        for s in self.0.drain(..) {
+            if !promoted
+                && let Some(key) = reuse
+                && s.promote_if_matches(key)
+            {
+                kept.push(s);
+                promoted = true;
+            } else {
+                s.cancel();
+            }
+        }
+        *self.0 = kept;
         self.0.extend(then);
     }
 

@@ -4,6 +4,37 @@ use super::retry::{offers_of_json, status_rank};
 /// How long a stopped download's folder waits after its task ended.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
+/// Returns `true` when `i` is an obsolete legacy FLAC/torrent/upgrade/non-stream
+/// wishlist entry that should be pruned in `stream_only_downloads` mode, while
+/// preserving all active/waiting/failed/dismissed YouTube & Spotify stream saves.
+fn is_legacy_non_stream_wish(i: &WishlistItem) -> bool {
+    if i.origin == WishlistOrigin::Upgrade
+        || i.candidates_json.is_some()
+        || matches!(i.status, WishlistStatus::New | WishlistStatus::NoTorrent)
+        || i.scope == WishlistScope::Album
+        || i.track_id.is_none()
+    {
+        return true;
+    }
+    if let Some(note) = i.note.as_deref().and_then(nikgob_core::i18n::status::wish_note_of) {
+        return matches!(
+            note,
+            WishNote::NotFound
+                | WishNote::HasCopy
+                | WishNote::Searching
+                | WishNote::FoundBetter
+                | WishNote::NotSure
+                | WishNote::OwnTorrent
+                | WishNote::SourcesSilent
+                | WishNote::NothingBetter
+                | WishNote::KeptFile
+                | WishNote::KeptFiles
+                | WishNote::FilesBack
+        );
+    }
+    false
+}
+
 impl Worker {
 
     // ------------------------------------------------------------- results
@@ -32,6 +63,17 @@ impl Worker {
         self.streaming.wish.upgrade_have.clear();
         if let Some(item) = self.streaming.wish.saving.remove(path) {
             let _ = std::fs::remove_file(path);
+            if self.stream_only_downloads {
+                self.streaming.wish.from.remove(&item);
+                self.set_item(item, |i| {
+                    i.status = WishlistStatus::Done;
+                    i.next_try_at = None;
+                    i.note = Some(note_code(WishNote::Done));
+                });
+                self.wish_line_drop(item);
+                self.publish_wishlist();
+                return;
+            }
             self.set_item(item, |i| {
                 i.status = WishlistStatus::NoTorrent;
                 i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
@@ -234,6 +276,18 @@ impl Worker {
                         || self.lib.recording_has_file(t).unwrap_or(false)
                 });
                 if !local {
+                    if self.stream_only_downloads {
+                        if item.status == WishlistStatus::Downloading {
+                            self.streaming.wish.from.remove(&id);
+                            self.set_item(id, |i| {
+                                i.status = WishlistStatus::Failed;
+                                i.next_try_at = None;
+                                i.note = Some(note_code(WishNote::SaveFailed));
+                            });
+                            self.publish_wishlist();
+                        }
+                        return;
+                    }
                     let mut status = item.status;
                     if status == WishlistStatus::Confirm && files_wait_note(item.note.as_deref()) {
                         self.set_item(id, |i| i.status = WishlistStatus::Downloading);
@@ -449,6 +503,16 @@ impl Worker {
     pub(crate) fn wish_import_failed(&mut self, path: &Path) {
         if let Some(item) = self.streaming.wish.saving.remove(path) {
             let _ = std::fs::remove_file(path);
+            if self.stream_only_downloads {
+                self.streaming.wish.from.remove(&item);
+                self.set_item(item, |i| {
+                    i.status = WishlistStatus::Failed;
+                    i.next_try_at = None;
+                    i.note = Some(note_code(WishNote::SaveFailed));
+                });
+                self.publish_wishlist();
+                return;
+            }
             self.set_item(item, |i| {
                 i.status = WishlistStatus::NoTorrent;
                 i.note = Some(note_code(WishNote::SaveFailed));
@@ -494,6 +558,49 @@ impl Worker {
         }));
     }
 
+    /// Removes subdirectories/files under `downloads/.sources` that are no
+    /// longer referenced by any pending confirmation item or album-copy wait.
+    fn prune_unused_source_dirs(&self, albums: &[WishlistId], pending_wishes: &HashSet<WishlistId>, pending_paths: &[PathBuf]) {
+        let Some(svc) = &self.import else { return };
+        let root = svc.config().downloads_dir.join(SOURCES_DIR);
+        let mut waiting: HashSet<String> = pending_wishes.iter().map(ToString::to_string).collect();
+        waiting.extend(albums.iter().map(ToString::to_string));
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let referenced_by_path = pending_paths.iter().any(|p| p == &path || p.starts_with(&path));
+            if !waiting.contains(&name) && !referenced_by_path {
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    /// Pending confirmation wishlist IDs and staged file paths across both the
+    /// active importer and persisted `confirm_item` rows.
+    fn pending_confirm_refs(&self) -> (HashSet<WishlistId>, Vec<PathBuf>) {
+        let mut wishes = HashSet::new();
+        let mut paths = Vec::new();
+        if let Some(svc) = &self.import {
+            for p in svc.pending() {
+                if let Some(w) = p.wishlist {
+                    wishes.insert(w);
+                }
+                paths.push(p.path);
+            }
+        }
+        for row in self.lib.confirm_items().unwrap_or_default() {
+            if let Some(w) = row.wishlist {
+                wishes.insert(w);
+            }
+            paths.push(PathBuf::from(row.path));
+        }
+        (wishes, paths)
+    }
+
     /// After a restart: searches that were running start over, and so do
     /// downloads of sources other than torrents (they do not go on), whose
     /// folders go unless files of them wait in «Подтверди».
@@ -501,9 +608,62 @@ impl Worker {
     /// What turned the downloads away before goes on ([`backoff`]): the
     /// pauses of the sources, the retries in a row, the day's searches.
     pub(crate) fn wish_restart(&mut self) {
-        self.load_backoff();
-        // Copies of albums that waited for «Заменить» (their folders stay).
         let albums = self.album_waiting();
+        let (pending_wishes, pending_paths) = self.pending_confirm_refs();
+        if self.stream_only_downloads {
+            // Prune only obsolete legacy FLAC/torrent/upgrade/non-stream wishes
+            // from older versions; preserve pending confirmations and all
+            // YouTube/Spotify stream-save entries across restarts.
+            let mut settle_confirms = Vec::new();
+            for i in self.lib.list_wishlist().unwrap_or_default() {
+                if i.status == WishlistStatus::Done {
+                    continue;
+                }
+                if pending_wishes.contains(&i.id) || albums.contains(&i.id) {
+                    continue;
+                }
+                if i.status == WishlistStatus::Confirm && files_wait_note(i.note.as_deref()) {
+                    settle_confirms.push(i.id);
+                    continue;
+                }
+                if is_legacy_non_stream_wish(&i) || self.torrent_of(i.id) {
+                    self.wish_line_drop(i.id);
+                    let _ = self.lib.delete_wishlist_item(i.id);
+                    continue;
+                }
+                // Reconcile interrupted in-flight stream saves back to a
+                // retryable state (or Done if the local file already landed).
+                if matches!(i.status, WishlistStatus::Searching | WishlistStatus::Downloading) {
+                    let has_local = i.track_id.is_some_and(|t| {
+                        self.lib
+                            .active_source(t)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|s| s.kind.is_local())
+                    });
+                    if has_local {
+                        self.set_item(i.id, |item| {
+                            item.status = WishlistStatus::Done;
+                            item.next_try_at = None;
+                            item.note = Some(note_code(WishNote::Done));
+                        });
+                        self.wish_line_drop(i.id);
+                    } else {
+                        self.set_item(i.id, |item| {
+                            item.status = WishlistStatus::Waiting;
+                            item.next_try_at = None;
+                            item.note = None;
+                        });
+                    }
+                }
+            }
+            self.prune_unused_source_dirs(&albums, &pending_wishes, &pending_paths);
+            for id in settle_confirms {
+                self.wish_settle(id);
+            }
+            return;
+        }
+        self.load_backoff();
         for i in self.lib.list_wishlist_by_status(WishlistStatus::Searching).unwrap_or_default() {
             self.set_item(i.id, |i| i.status = WishlistStatus::New);
         }
@@ -515,17 +675,7 @@ impl Worker {
                 });
             }
         }
-        if let Some(svc) = &self.import {
-            let root = svc.config().downloads_dir.join(SOURCES_DIR);
-            let mut waiting: Vec<String> = svc.pending().iter().filter_map(|p| p.wishlist.map(|w| w.to_string())).collect();
-            waiting.extend(albums.iter().map(ToString::to_string));
-            for dir in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-                let name = dir.file_name().to_string_lossy().into_owned();
-                if !waiting.contains(&name) {
-                    let _ = std::fs::remove_dir_all(dir.path());
-                }
-            }
-        }
+        self.prune_unused_source_dirs(&albums, &pending_wishes, &pending_paths);
         // Files that waited in «Подтверди» may be gone since.
         let probed = self.lib.cache_get(PROBED_KEY).ok().flatten().is_some();
         for i in self.lib.list_wishlist_by_status(WishlistStatus::Confirm).unwrap_or_default() {

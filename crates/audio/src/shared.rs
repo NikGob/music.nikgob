@@ -32,11 +32,11 @@ impl PlayClock {
     }
 
     /// Between rendering a sample and the device playing it, as the device
-    /// last said (zero for the manual clock).
+    /// last said (zero for the manual clock unless configured in tests).
     pub(crate) fn latency(&self) -> Duration {
         match self {
             Self::Device(clock) => clock.latency(),
-            Self::Manual(_) => Duration::ZERO,
+            Self::Manual(clock) => Duration::from_nanos(clock.latency_ns.load(Ordering::Acquire)),
         }
     }
 }
@@ -45,11 +45,20 @@ impl PlayClock {
 #[derive(Debug, Default)]
 pub struct ManualClock {
     nanos: AtomicU64,
+    latency_ns: AtomicU64,
 }
 
 impl ManualClock {
     pub(crate) fn set(&self, nanos: u64) {
         self.nanos.store(nanos, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_latency(&self, latency: Duration) {
+        self.latency_ns.store(
+            u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Release,
+        );
     }
 }
 
@@ -153,6 +162,12 @@ pub(crate) struct Shared {
     pub crossfade_ms: AtomicU32,
     /// The listener asked for pause: the callback fades out and holds.
     pub pause_req: AtomicBool,
+    /// Monotonic generation bumped on every pause request so sub-callback
+    /// Pause->Resume->Pause sequences still trigger a fresh `PauseReady`.
+    pub pause_gen: AtomicU32,
+    /// Monotonic generation bumped on every resume request so sub-callback
+    /// Resume->Pause->Resume sequences still trigger a fresh `Resumed`.
+    pub resume_gen: AtomicU32,
     // --- equalizer: the values first, then `eq_gen`, which the callback
     // watches ---
     pub eq_on: AtomicBool,
@@ -208,6 +223,8 @@ impl Shared {
             normalization: AtomicBool::new(true),
             crossfade_ms: AtomicU32::new(0),
             pause_req: AtomicBool::new(false),
+            pause_gen: AtomicU32::new(0),
+            resume_gen: AtomicU32::new(0),
             eq_on: AtomicBool::new(false),
             eq_gains: std::array::from_fn(|_| AtomicU32::new(0f32.to_bits())),
             eq_preamp: AtomicU32::new(0f32.to_bits()),
@@ -228,7 +245,8 @@ impl Shared {
     }
 
     pub(crate) fn volume_gain(&self) -> f32 {
-        f32::from_bits(self.volume.load(Ordering::Relaxed))
+        let v = f32::from_bits(self.volume.load(Ordering::Relaxed));
+        if v.is_finite() { v.clamp(0.0, 4.0) } else { 1.0 }
     }
 
     /// Asks the callback to glide the duck to the linear `gain` (clamped to

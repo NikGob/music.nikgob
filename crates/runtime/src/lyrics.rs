@@ -1192,7 +1192,7 @@ impl Worker {
     }
 
     fn maybe_load_caption_languages(&mut self, track: TrackId) {
-        if self.effective_offline() || self.state.read().prefs.low_bandwidth {
+        if self.effective_offline() || self.effective_low_bandwidth() {
             return;
         }
         let targets = self.lyrics_stream_targets(track, None);
@@ -1286,6 +1286,7 @@ impl Worker {
         tags: Option<&nikgob_import::tags::TagSet>,
     ) {
         let offline = self.effective_offline();
+        let defer_online = self.track_settle_pending(track);
         if let Some(tl) = self.import.as_ref().and_then(|s| s.lyrics_cache.get(&track))
             && tl.cache_usable()
         {
@@ -1310,7 +1311,7 @@ impl Worker {
             if let Some(svc) = self.import.as_mut() {
                 touch(&mut svc.lyrics_order, track);
             }
-            if !offline && self.state.read().prefs.lyrics_from_streams {
+            if !offline && !defer_online && self.state.read().prefs.lyrics_from_streams {
                 self.maybe_load_caption_languages(track);
             }
             self.publish(|s| s.lyrics = view);
@@ -1343,7 +1344,7 @@ impl Worker {
         if self.import.is_some() {
             self.cache_lyrics(track, tl.clone());
         }
-        if !offline {
+        if !offline && !defer_online {
             self.start_lyrics_lookups(track, false);
             if tl.has_youtube {
                 self.maybe_load_caption_languages(track);
@@ -1355,9 +1356,45 @@ impl Worker {
         self.check_if_playing(track);
     }
 
+    /// Fires the online lyrics and caption-language lookups deferred during
+    /// skip-settle once the user stays on `track`.
+    pub(crate) fn start_settled_lyrics(&mut self, track: TrackId) {
+        if self.effective_offline() {
+            return;
+        }
+        // If local file tags are still loading off-thread, `track_details`
+        // will run `load_lyrics` once they arrive (with settle already over).
+        if self.details_waiting.as_ref().is_some_and(|(_, t)| *t == track) {
+            return;
+        }
+        let (has_youtube, has_pending) = self
+            .import
+            .as_ref()
+            .and_then(|s| s.lyrics_cache.get(&track))
+            .map_or((false, false), |tl| (tl.has_youtube, !tl.pending.is_empty()));
+        if has_pending {
+            self.start_lyrics_lookups(track, false);
+        }
+        if has_youtube && self.state.read().prefs.lyrics_from_streams {
+            self.maybe_load_caption_languages(track);
+        }
+        if let Some(view) = self
+            .import
+            .as_ref()
+            .and_then(|s| s.lyrics_cache.get(&track))
+            .map(|tl| tl.view(track))
+        {
+            self.publish(|s| {
+                if s.lyrics.track == Some(track) {
+                    s.lyrics = view;
+                }
+            });
+        }
+    }
+
     /// After a check: when no text with timing fits, Genius is asked too.
     pub(crate) fn start_lyrics_lookups_again(&mut self, track: TrackId) {
-        if self.effective_offline() || self.state.read().prefs.low_bandwidth {
+        if self.effective_offline() || self.effective_low_bandwidth() {
             return;
         }
         let Some(tl) = self.import.as_mut().and_then(|s| s.lyrics_cache.get_mut(&track)) else { return };
@@ -1430,7 +1467,7 @@ impl Worker {
             .and_then(|s| s.lyrics_cache.get(&track))
             .and_then(|tl| tl.caption_lang.clone());
         let streams = self.lyrics_stream_targets(track, caption_lang);
-        let low_bandwidth = self.state.read().prefs.low_bandwidth;
+        let low_bandwidth = self.effective_low_bandwidth();
         let Some(svc) = self.import.as_mut() else { return };
         let Some(meta) = svc.metadata() else { return };
         let sources = {

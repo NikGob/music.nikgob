@@ -1,6 +1,7 @@
-//! Quick Connect TV pairing modal dialog for Desktop MD3E.
+//! Quick Connect TV pairing UI for Desktop MD3E (embedded inside the unified
+//! «Добавить устройство» modal and shared with the Mobile bottom sheet).
 //!
-//! Opened from Settings → Mesh-сеть → Устройства, from the Network Map page, or
+//! Opened from the «Телевизор» tab inside «Добавить устройство», or
 //! automatically when a `nikgob://tv-pair?code=...` / `https://music.nikgob.com/tv?code=...`
 //! deep link arrives.
 
@@ -11,7 +12,7 @@ use nikgob_view::{Command, TvPairStatus, ViewState};
 use crate::{
     Icon, Theme, TypeRole,
     components::{
-        Button, ConnectedGroup, Dialog, LoadingIndicator, Size, Style, TextField, anim, paint, paint::Radii, text_plain,
+        Button, Dialog, LoadingIndicator, Size, Style, TextField, anim, paint, paint::Radii, text_plain,
     },
 };
 
@@ -19,7 +20,11 @@ fn open_request_key() -> Id {
     Id::new("md3e-tv-pair-open-request")
 }
 
-/// Requests the Quick Connect TV pairing dialog (or mobile sheet) to open.
+fn add_device_request_key() -> Id {
+    Id::new("md3e-add-device-open-request")
+}
+
+/// Requests the Quick Connect TV pairing UI to open directly on the TV tab.
 pub fn request_open(ctx: &Context) {
     ctx.data_mut(|d| d.insert_temp(open_request_key(), true));
 }
@@ -27,6 +32,16 @@ pub fn request_open(ctx: &Context) {
 /// Consumes a pending open request from [`request_open`].
 pub fn take_open_request(ctx: &Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(open_request_key())).unwrap_or(false)
+}
+
+/// Requests the unified Mobile Add Device sheet to open on the Device tab.
+pub fn request_open_add_device(ctx: &Context) {
+    ctx.data_mut(|d| d.insert_temp(add_device_request_key(), true));
+}
+
+/// Consumes a pending open request from [`request_open_add_device`].
+pub fn take_open_add_device_request(ctx: &Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(add_device_request_key())).unwrap_or(false)
 }
 
 /// Formats up to 6 ASCII digits from `raw` as `"123 456"` for crisp display.
@@ -224,83 +239,77 @@ pub fn pair_feedback(ui: &mut Ui, m: &MeshStrings, status: &TvPairStatus) {
     }
 }
 
-/// Presentation state for the Desktop Quick Connect TV pairing dialog.
+/// Reusable Desktop TV Quick Connect form state embedded inside the unified
+/// «Добавить устройство» window (and [`TvPairDialog`]).
 #[derive(Default)]
-pub struct TvPairDialog {
-    open: bool,
-    code: String,
-    remote: bool,
-    focus: bool,
+pub struct TvPairForm {
+    pub code: String,
+    pub remote: bool,
+    pub focus: bool,
     seen_pending_seq: u64,
 }
 
-impl TvPairDialog {
-    pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
-        if take_open_request(ctx) {
-            self.open = true;
-            self.code.clear();
-            self.remote = false;
-            self.focus = true;
-            out.push(Command::ClearTvPair);
-        }
+impl TvPairForm {
+    /// Clears entered code and mode, optionally focusing the code field once active.
+    pub fn reset(&mut self, focus: bool) {
+        self.code.clear();
+        self.remote = false;
+        self.focus = focus;
+    }
+
+    /// Consumes a newly arrived `state.pending_tv_pair_code` deep link,
+    /// pre-filling the 3+3 code and returning `true` so the host opens directly
+    /// on the TV tab.
+    pub fn take_pending(&mut self, state: &ViewState) -> bool {
         if let Some(code) = state.pending_tv_pair_code.as_deref()
             && state.tv_pair.pending_seq != self.seen_pending_seq
         {
             self.seen_pending_seq = state.tv_pair.pending_seq;
             let (_, display) = format_six_digits(code);
             self.code = display;
-            self.open = true;
             self.focus = false;
+            true
+        } else {
+            false
         }
-        if !self.open {
-            return;
-        }
+    }
 
+    /// Renders the Desktop TV Quick Connect body (header, 3+3 tactile digit
+    /// tiles, playback/remote toggle, privacy & status feedback, and action row).
+    /// Returns `true` when the user clicked Cancel or Done to close the host modal.
+    pub fn show_body(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) -> bool {
         let loc = state.prefs.resolved_locale();
         let m = mesh_in(loc);
         let c = common_in(loc);
         let status = &state.tv_pair.status;
         let working = matches!(status, TvPairStatus::Working);
         let done = matches!(status, TvPairStatus::Done { .. });
-        let mut open = self.open;
         let mut submit = false;
         let mut close_now = false;
         let mut reset_other = false;
 
-        let res = Dialog::new("md3e-tv-pair-dialog", "").max_width(440.0).show_with(ctx, &mut open, |ui| {
-            // Reuse the shell's empty headline row for the custom emblem header.
-            ui.add_space(-ui.min_rect().height());
-            pair_header(ui, m, done);
-            let mut ready = false;
-            if !done {
-                (ready, submit) =
-                    pair_entry(ui, &mut self.code, m.tv_pair_code_label, std::mem::take(&mut self.focus), working);
-                ui.add_space(20.0);
-                let labels = [m.tv_pair_mode_tv, m.tv_pair_mode_remote];
-                if let Some(picked) = ConnectedGroup::new("tv-pair-mode", &labels)
-                    .size(Size::S)
-                    .enabled(&[!working; 2])
-                    .equal_width((ui.available_width() - 2.0) * 0.5)
-                    .show(ui, usize::from(self.remote))
-                {
-                    self.remote = picked == 1;
-                }
+        pair_header(ui, m, done);
+        let mut ready = false;
+        if !done {
+            // Only consume pending focus once the enclosing modal is interactive.
+            let focus = if ui.is_enabled() { std::mem::take(&mut self.focus) } else { false };
+            (ready, submit) = pair_entry(ui, &mut self.code, m.tv_pair_code_label, focus, working);
+            self.remote = false;
+        }
+        pair_feedback(ui, m, status);
+        ui.add_space(20.0);
+        let row = vec2(ui.available_width(), Size::S.height());
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            if done {
+                close_now = ui.add(Button::new(m.tv_pair_done).id_salt("tv-pair-done")).clicked();
+                reset_other =
+                    ui.add(Button::new(m.tv_pair_other_code).style(Style::Text).id_salt("tv-pair-other")).clicked();
+            } else {
+                let connect = Button::new(m.connect).enabled(ready).emphasized(true).id_salt("tv-pair-submit");
+                submit |= ui.add(connect).clicked() && ready;
+                close_now = ui.add(Button::new(c.cancel).style(Style::Text).id_salt("tv-pair-cancel")).clicked();
             }
-            pair_feedback(ui, m, status);
-            ui.add_space(20.0);
-            let row = vec2(ui.available_width(), Size::S.height());
-            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if done {
-                    close_now = ui.add(Button::new(m.tv_pair_done).id_salt("tv-pair-done")).clicked();
-                    reset_other =
-                        ui.add(Button::new(m.tv_pair_other_code).style(Style::Text).id_salt("tv-pair-other")).clicked();
-                } else {
-                    let connect = Button::new(m.connect).enabled(ready).emphasized(true).id_salt("tv-pair-submit");
-                    submit |= ui.add(connect).clicked() && ready;
-                    close_now = ui.add(Button::new(c.cancel).style(Style::Text).id_salt("tv-pair-cancel")).clicked();
-                }
-            });
         });
 
         if submit {
@@ -316,7 +325,42 @@ impl TvPairDialog {
             self.code.clear();
             self.focus = true;
             out.push(Command::ClearTvPair);
-        } else if close_now || res.dismissed || !open {
+        }
+        close_now
+    }
+}
+
+/// Presentation state for the standalone Desktop Quick Connect TV pairing dialog.
+#[derive(Default)]
+pub struct TvPairDialog {
+    open: bool,
+    form: TvPairForm,
+}
+
+impl TvPairDialog {
+    pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
+        if take_open_request(ctx) {
+            self.open = true;
+            self.form.reset(true);
+            out.push(Command::ClearTvPair);
+        }
+        if self.form.take_pending(state) {
+            self.open = true;
+        }
+        if !self.open {
+            return;
+        }
+
+        let mut open = self.open;
+        let mut close_now = false;
+
+        let res = Dialog::new("md3e-tv-pair-dialog", "").max_width(440.0).show_with(ctx, &mut open, |ui| {
+            // Reuse the shell's empty headline row for the custom emblem header.
+            ui.add_space(-ui.min_rect().height());
+            close_now = self.form.show_body(ui, state, out);
+        });
+
+        if close_now || res.dismissed || !open {
             self.open = false;
             out.push(Command::ClearTvPair);
         }
@@ -358,7 +402,7 @@ mod tests {
             let mut out = Vec::new();
             let mut rendered = ctx.run_ui(input, |ui| dlg.show(ui.ctx(), &state, &mut out));
             rendered.textures_delta.clear();
-            (dlg.code.clone(), out)
+            (dlg.form.code.clone(), out)
         };
         let key = |key| egui::Event::Key {
             key,
@@ -404,7 +448,7 @@ mod tests {
         let mut done = ctx.run_ui(input, |ui| dlg.show(ui.ctx(), &state, &mut out));
         done.textures_delta.clear();
         assert!(dlg.open);
-        assert_eq!(dlg.code, "482 917");
+        assert_eq!(dlg.form.code, "482 917");
         assert!(out.is_empty());
     }
 }

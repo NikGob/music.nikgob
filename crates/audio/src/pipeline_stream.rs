@@ -20,12 +20,15 @@ pub(crate) struct Item {
     pub(super) speed: Speed,
     /// What the player knows about its reads (see [`crate::cancel`]).
     pub(super) slot: Option<Arc<Slot>>,
+    /// Source identity for reusing a preloaded next item on manual `Play`.
+    pub(super) reuse_key: Option<ReuseKey>,
 }
 
 impl Item {
     pub(super) fn open(item: PlayItem, slot: Option<Arc<Slot>>) -> Result<Self, (u64, DecodeError)> {
         let id = item.id;
         let fx = item.fx;
+        let reuse_key = item.reuse_key();
         let mut hint = item.duration_hint;
         let mut gain_db = item.gain_db;
         let src: Box<dyn FrameSource> = match item.source {
@@ -71,6 +74,7 @@ impl Item {
             fx,
             speed: Speed::new(fx.speed),
             slot,
+            reuse_key,
         })
         .inspect(|item| {
             if let Some(s) = &item.slot {
@@ -200,7 +204,7 @@ impl Stream {
         } else {
             None
         };
-        let post = (item.keeps_formants() && needs_resample).then(|| {
+        let post = item.keeps_formants().then(|| {
             let speed = item.speed.num as f32 / item.speed.den as f32;
             Formant::new(cfg.rate, cfg.channels, speed)
         });
@@ -373,7 +377,7 @@ impl Stream {
                 ReadStatus::Eof => {
                     let next = chain.as_deref();
                     let can_chain = !self.chained
-                        && self.resampler.is_some()
+                        && (self.resampler.is_some() || self.post.is_some())
                         && next.is_some_and(|n| {
                             n.src_rate == item.src_rate
                                 && n.src_channels == item.src_channels
@@ -609,7 +613,7 @@ impl Active {
         // Device format changes are handled by prepare and apply_fx.
         if let Some(stream) = &mut self.stream {
             let ratio = self.item.ratio(stream.cfg.rate);
-            if stream.ratio == ratio && stream.post.is_some() == (self.item.keeps_formants() && ratio.0 != ratio.1) {
+            if stream.ratio == ratio && stream.post.is_some() == self.item.keeps_formants() {
                 stream.reset();
             } else {
                 self.stream = None;

@@ -787,7 +787,10 @@ impl Worker {
     /// `current` (the track that started); what was looked at in this run
     /// is not looked at again.
     pub(crate) fn kick_better_covers(&mut self, current: Option<TrackId>) {
-        if self.effective_offline() || !self.state.read().prefs.allow_bg_enrichment() {
+        if self.effective_offline() || !self.allow_bg_enrichment() {
+            return;
+        }
+        if self.stream_only_downloads && current.is_none() {
             return;
         }
         let Some(meta) = self.import.as_ref().filter(|s| s.config().fetch_cover_online).and_then(|s| s.metadata()) else {
@@ -811,12 +814,22 @@ impl Worker {
         let lib = self.lib.clone();
         let root = self.res.root().to_owned();
         let ready = self.enrichment_ready.subscribe();
+        let gate = Arc::clone(&self.enrich_gate);
         let delay = self.streaming.schedule.jittered(START);
         self.streaming.spawn_reporting(move |tx| crate::enrich::run_when_ready(ready, async move {
-            if sweep_run {
+            let _permit = if sweep_run {
                 tokio::time::sleep(delay).await;
                 crate::quiet::free().await;
-            }
+                match gate.acquire_owned().await {
+                    Ok(p) => Some(p),
+                    Err(_) => {
+                        asked.lock().1 = false;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let wants = {
                 let (lib, root, asked) = (lib.clone(), root.clone(), asked.clone());
                 tokio::task::spawn_blocking(move || {

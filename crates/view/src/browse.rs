@@ -394,6 +394,8 @@ pub struct ViewState {
     pub history: HistoryView,
     /// True when the platform reports no network connectivity (e.g. Android offline).
     pub network_offline: bool,
+    /// True when the active network is metered (e.g. Android cellular / hotspot).
+    pub network_metered: bool,
     /// Interactive export import preview dialog ([`Command::PreviewExportFiles`]).
     pub export_preview: Option<ExportPreviewView>,
     /// Albums that look like editions of one album, offered to merge.

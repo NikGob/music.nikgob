@@ -126,13 +126,17 @@ pub fn show(
             }
         }
         if btn(ui, "bar-prev", Icon::SkipPrevious, label, 26.0, true, tr.prev_tooltip).clicked() {
+            chrome.clear_pending_play();
             chrome::press_previous(ui.ctx(), state, out);
         }
         let mut playing = p.status == Status::Playing && !super::output::lost(state);
-        let mut buffering = p.status == Status::Buffering || super::output::reconnecting(state);
-        // A press the player has not shown yet shows at once.
-        if let Some(target) = chrome.pending_play() {
-            (playing, buffering) = (target, false);
+        let raw_buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+        let buffering = chrome.buffering_spinner(&ctx, state);
+        // Remote Connect presses may show ahead of peer echo (never masking Buffering).
+        if !raw_buffering
+            && let Some(target) = chrome.pending_play_for(state)
+        {
+            playing = target;
         }
         let tip = if buffering { tr.buffering_tip } else { tr.play_pause_tip };
         let (play_rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
@@ -140,7 +144,7 @@ pub fn show(
         let play = if buffering {
             liquid::icon_button_blank(ui, play_rect, play_id, tip)
         } else {
-            liquid::icon_button(ui, play_rect, play_id, if playing { Icon::Pause } else { Icon::PlayArrow }, label, 32.0, true, tip)
+            liquid::icon_button(ui, play_rect, play_id, if playing || raw_buffering { Icon::Pause } else { Icon::PlayArrow }, label, 32.0, true, tip)
         };
         if buffering {
             common::buffering_overlay(ui, play.rect, egui::Color32::TRANSPARENT, label);
@@ -149,6 +153,7 @@ pub fn show(
             chrome.toggle_play(&ctx, state, out);
         }
         if btn(ui, "bar-next", Icon::SkipNext, label, 26.0, true, tr.next_tooltip).clicked() {
+            chrome.clear_pending_play();
             out.push(Command::Next);
         }
         if buttons.repeat {

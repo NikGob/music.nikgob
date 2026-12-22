@@ -686,6 +686,7 @@ impl eframe::App for Window {
             let faked: Option<nikgob_view::ViewState> = None;
             let draw = nikgob_md3e::prof::scope("frame");
             let shown = faked.as_ref().unwrap_or(&*state);
+            web_images::WebImages::set_offline(ui.ctx(), shown.prefs.offline_mode || shown.network_offline);
             if compact {
                 let wants_kbd = ui.ctx().egui_wants_keyboard_input();
                 let back_pressed = ui.ctx().input_mut(|i| {

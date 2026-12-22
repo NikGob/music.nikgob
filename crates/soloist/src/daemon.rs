@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::client::{self, Shared};
@@ -28,6 +28,8 @@ const RECONNECT_WINDOW: Duration = Duration::from_secs(30);
 pub const EXIT_EXPIRED: i32 = 10;
 /// Soloist's own output kept per run, at most.
 const LOG_LIMIT: usize = 1 << 20;
+/// Maximum bytes read into a single line chunk before processing without waiting for `\n`.
+const MAX_LINE_BYTES: usize = 64 * 1024;
 
 pub struct Launch {
     pub exe: PathBuf,
@@ -109,7 +111,7 @@ pub async fn run(launch: &Launch, live: &Shared, hooks: &Hooks, mut stop: watch:
         Err(e) => return Outcome::Failed(format!("spawn: {e}")),
     };
     let bad_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    keep_output(&launch.data_dir.join("soloist-output.log"), &launch.key, &mut child, bad_key.clone()).await;
+    let _ = keep_output(&launch.data_dir.join("soloist-output.log"), &launch.key, &mut child, bad_key.clone()).await;
     (hooks.process)(child.id());
     log::info!("soloist: started (pid {:?})", child.id());
 
@@ -202,33 +204,76 @@ pub fn says_bad_key(line: &str) -> bool {
 }
 
 /// Drains the child's output into `path` (a full pipe would stall it), with
-/// the key replaced, at most [`LOG_LIMIT`] per run.
-async fn keep_output(path: &Path, key: &str, child: &mut tokio::process::Child, bad_key: Arc<std::sync::atomic::AtomicBool>) {
-    let Ok(file) = tokio::fs::File::create(path).await else {
-        return;
+/// the key replaced, at most [`LOG_LIMIT`] per run. Even if the log file cannot
+/// be created, both pipes are still taken and drained to prevent pipe deadlock
+/// while keeping key-rejection detection working.
+async fn keep_output(
+    path: &Path,
+    key: &str,
+    child: &mut tokio::process::Child,
+    bad_key: Arc<std::sync::atomic::AtomicBool>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let file = match tokio::fs::File::create(path).await {
+        Ok(f) => Some(Arc::new(tokio::sync::Mutex::new((f, 0usize)))),
+        Err(e) => {
+            log::warn!("soloist: failed to create output log {}: {e}", path.display());
+            None
+        }
     };
-    let file = Arc::new(tokio::sync::Mutex::new((file, 0usize)));
     let streams: [Option<Box<dyn tokio::io::AsyncRead + Unpin + Send>>; 2] = [
         child.stdout.take().map(|s| Box::new(s) as _),
         child.stderr.take().map(|s| Box::new(s) as _),
     ];
+    let mut handles = Vec::with_capacity(2);
     for s in streams.into_iter().flatten() {
         let (file, key, bad_key) = (file.clone(), key.to_owned(), bad_key.clone());
-        tokio::spawn(async move {
-            let mut lines = tokio::io::BufReader::new(s).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if says_bad_key(&line) {
-                    bad_key.store(true, std::sync::atomic::Ordering::Release);
-                }
-                let line = format!("{}\n", if key.is_empty() { line } else { line.replace(&key, "<key>") });
-                let mut f = file.lock().await;
-                if f.1 + line.len() <= LOG_LIMIT {
-                    f.1 += line.len();
-                    let _ = f.0.write_all(line.as_bytes()).await;
-                    let _ = f.0.flush().await;
-                }
+        handles.push(tokio::spawn(async move {
+            drain_stream(s, file, key, bad_key).await;
+        }));
+    }
+    handles
+}
+
+async fn drain_stream(
+    s: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+    file: Option<Arc<tokio::sync::Mutex<(tokio::fs::File, usize)>>>,
+    key: String,
+    bad_key: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut reader = tokio::io::BufReader::new(s);
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match (&mut reader)
+            .take(MAX_LINE_BYTES as u64)
+            .read_until(b'\n', &mut raw)
+            .await
+        {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        while matches!(raw.last(), Some(b'\n' | b'\r')) {
+            raw.pop();
+        }
+        let line = String::from_utf8_lossy(&raw);
+        if says_bad_key(&line) {
+            bad_key.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Some(file) = &file {
+            let redacted = if key.is_empty() {
+                line
+            } else {
+                std::borrow::Cow::Owned(line.replace(&key, "<key>"))
+            };
+            let mut f = file.lock().await;
+            let write_len = redacted.len() + 1;
+            if f.1 + write_len <= LOG_LIMIT {
+                f.1 += write_len;
+                let _ = f.0.write_all(redacted.as_bytes()).await;
+                let _ = f.0.write_all(b"\n").await;
+                let _ = f.0.flush().await;
             }
-        });
+        }
     }
 }
 
@@ -284,5 +329,93 @@ mod tests {
         assert!(says_bad_key("error: Developer key revoked"));
         assert!(!says_bad_key("03:27:33.762 I [/f:462 ] ready, device_name=x"));
         assert!(!says_bad_key("03:27:33.741 E [/f:47 ] Unable to open settings file for reading"));
+    }
+
+    #[tokio::test]
+    async fn keep_output_drains_pipes_without_deadlock_when_log_create_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Creating a file at an existing directory path always fails across platforms.
+        let unwritable_log = dir.path();
+
+        let payload = "x".repeat(800);
+        #[cfg(windows)]
+        let mut cmd = {
+            let script = format!(
+                "for /L %i in (1,1,120) do @(echo {payload} & echo {payload} 1>&2) & echo error: api key rejected 1>&2"
+            );
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", &script]).creation_flags(NO_WINDOW);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let script = format!(
+                "i=0; while [ $i -lt 120 ]; do printf '%s\\n' '{payload}'; printf '%s\\n' '{payload}' >&2; i=$((i+1)); done; printf 'error: api key rejected\\n' >&2"
+            );
+            let mut c = tokio::process::Command::new("sh");
+            c.args(["-c", &script]);
+            c
+        };
+
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let bad_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handles = keep_output(unwritable_log, "secret-key", &mut child, bad_key.clone()).await;
+        assert!(child.stdout.is_none(), "stdout pipe must be taken");
+        assert!(child.stderr.is_none(), "stderr pipe must be taken");
+        assert_eq!(handles.len(), 2);
+
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("child deadlocked on full output pipe")
+            .unwrap();
+        assert!(status.success(), "child failed: {status}");
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(5), h)
+                .await
+                .expect("drain task hung")
+                .unwrap();
+        }
+        assert!(
+            bad_key.load(std::sync::atomic::Ordering::Acquire),
+            "bad-key detection must still work without log file"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_stream_redacts_key_and_survives_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("soloist-output.log");
+        let file = tokio::fs::File::create(&log_path).await.unwrap();
+        let shared = Arc::new(tokio::sync::Mutex::new((file, 0usize)));
+        let bad_key = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let (mut tx, rx) = tokio::io::duplex(256);
+        let task = tokio::spawn(drain_stream(
+            Box::new(rx),
+            Some(shared),
+            "super-secret".into(),
+            bad_key.clone(),
+        ));
+        tx.write_all(b"starting with super-secret token\n").await.unwrap();
+        tx.write_all(&[0xff, 0xfe, b' ', b'b', b'i', b'n', b'\n']).await.unwrap();
+        tx.write_all(b"error: api key invalid\n").await.unwrap();
+        drop(tx);
+
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("drain task hung")
+            .unwrap();
+        assert!(bad_key.load(std::sync::atomic::Ordering::Acquire));
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        assert!(logged.contains("starting with <key> token"));
+        assert!(!logged.contains("super-secret"));
+        assert!(logged.contains("error: api key invalid"));
     }
 }

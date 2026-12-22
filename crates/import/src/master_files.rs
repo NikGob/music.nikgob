@@ -64,6 +64,9 @@ pub const BACKUP_KEEP: usize = 7;
 const MASTER_TEMP: &str = ".nikgob-master-";
 /// Temporary files of a database copy.
 const DB_TEMP: &str = ".nikgob-db-";
+/// Claim markers written during fallback publication so crash recovery can
+/// remove an incomplete 0-byte/truncated destination file left by a dead PID.
+const CLAIM_TEMP: &str = ".nikgob-claim-";
 const TEMP_END: &str = ".part";
 
 /// `[24-96]` for a hi-res file (more than 16 bits, or more than 48 kHz),
@@ -201,10 +204,19 @@ fn candidate(target: &Path, n: u32) -> PathBuf {
 
 /// Flushes the folder's entries to the disk where that is a thing one can
 /// ask for (not on Windows, where NTFS journals its names and a file's own
-/// flush is what there is). A flush that fails is an error.
+/// flush is what there is). A flush that fails is an error, except on
+/// filesystems (Android FUSE/external storage, Linux exFAT/FAT/FUSE) where
+/// directory fsync is unsupported.
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(dir).and_then(|d| d.sync_all()).map_err(fsutil::io_err(dir))?;
+    if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+        let unsupported = matches!(e.kind(), ErrorKind::InvalidInput | ErrorKind::Unsupported)
+            || (cfg!(target_os = "android") && e.kind() == ErrorKind::PermissionDenied);
+        if unsupported {
+            return Ok(());
+        }
+        return Err(fsutil::io_err(dir)(e));
+    }
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -344,7 +356,7 @@ fn stage_temp(src: &Path, dir: &Path, size: u64, hash: Option<&str>) -> Result<P
 /// ([`sync_dir`]): a flush that fails takes the new name back (no row has
 /// it yet) and is an error. False when the name is taken; `tmp` stays for
 /// the caller then.
-fn link_new(tmp: &Path, to: &Path) -> Result<bool> {
+fn link_new(tmp: &Path, to: &Path, expected_hash: Option<&str>) -> Result<bool> {
     match fs::hard_link(long_path(tmp), long_path(to)) {
         Ok(()) => {
             if let Err(e) = fs::remove_file(long_path(tmp)) {
@@ -354,7 +366,9 @@ fn link_new(tmp: &Path, to: &Path) -> Result<bool> {
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
         Err(link) => {
-            if !move_new(tmp, to).map_err(|e| ImportError::Other(format!("{}: no link ({link}), no move: {e}", to.display())))? {
+            if !move_new_with_hash(tmp, to, expected_hash)
+                .map_err(|e| ImportError::Other(format!("{}: no link ({link}), no move: {e}", to.display())))?
+            {
                 return Ok(false);
             }
         }
@@ -370,13 +384,32 @@ fn link_new(tmp: &Path, to: &Path) -> Result<bool> {
 
 /// Moves `tmp` to `to` only while `to` is not there, the check and the move
 /// one step of the system's (Windows: `MoveFileExW` without
-/// `MOVEFILE_REPLACE_EXISTING`, written through). False when the name is
-/// taken. Elsewhere there is no such step a disk without links has: an
-/// error, `tmp` stays.
-#[allow(unsafe_code)]
+/// `MOVEFILE_REPLACE_EXISTING`, written through; Linux/Android/macOS:
+/// `renameat2(..., RENAME_NOREPLACE)` / `renameatx_np(..., RENAME_EXCL)`).
+/// False when the name is taken. On Unix filesystems (Android FUSE/sdcardfs,
+/// Linux exFAT/FAT32/FUSE) where neither hard links nor `RENAME_NOREPLACE`
+/// are supported, falls back to claiming `to` with `O_CREAT | O_EXCL` before
+/// atomically swapping or verified-copying `tmp` into place.
+#[cfg(test)]
 fn move_new(tmp: &Path, to: &Path) -> std::io::Result<bool> {
+    move_new_with_hash(tmp, to, None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn should_fallback_to_claim(e: rustix::io::Errno) -> bool {
+    use rustix::io::Errno;
+    matches!(
+        e,
+        Errno::NOSYS | Errno::INVAL | Errno::PERM | Errno::ACCESS | Errno::XDEV
+    ) || e == Errno::OPNOTSUPP
+        || e == Errno::NOTSUP
+}
+
+#[cfg_attr(windows, allow(unsafe_code))]
+fn move_new_with_hash(tmp: &Path, to: &Path, expected_hash: Option<&str>) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
+        let _ = expected_hash;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
         let wide = |p: &Path| long_path(p).as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
@@ -388,10 +421,120 @@ fn move_new(tmp: &Path, to: &Path) -> std::io::Result<bool> {
         let e = std::io::Error::last_os_error();
         if e.kind() == ErrorKind::AlreadyExists { Ok(false) } else { Err(e) }
     }
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
     {
-        let _ = (tmp, to);
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, tmp, CWD, to, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(true),
+            Err(Errno::EXIST) => Ok(false),
+            Err(e) if should_fallback_to_claim(e) => move_new_claim_with(tmp, to, expected_hash, true),
+            Err(e) => Err(std::io::Error::from(e)),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (tmp, to, expected_hash);
         Err(std::io::Error::new(ErrorKind::Unsupported, "the disk has no hard links"))
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ClaimMarker {
+    name: String,
+    size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hash: Option<String>,
+}
+
+/// Writes a small flushed claim marker naming `to` right after `create_new`
+/// succeeded, so `clean_stale_temps` can remove a 0-byte or truncated partial
+/// destination if the process crashes before publication finishes.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
+fn write_claim_marker(to: &Path, size: u64, hash: Option<&str>) -> Option<PathBuf> {
+    use std::io::Write;
+    let dir = to.parent()?;
+    let name = to.file_name()?.to_str()?.to_owned();
+    let (marker_path, mut file) = new_temp(dir, CLAIM_TEMP).ok()?;
+    let rec = ClaimMarker {
+        name,
+        size,
+        hash: hash.map(str::to_owned),
+    };
+    let bytes = serde_json::to_vec(&rec).ok()?;
+    if file.write_all(&bytes).and_then(|()| file.sync_all()).is_err() {
+        let _ = fs::remove_file(long_path(&marker_path));
+        return None;
+    }
+    Some(marker_path)
+}
+
+/// Fallback for Unix filesystems (Android FUSE/sdcardfs, Linux exFAT/FAT32/FUSE)
+/// where both `hard_link` and `renameat2(RENAME_NOREPLACE)` are denied or
+/// unsupported: atomically claims `to` with `create_new` so an existing file is
+/// never overwritten, records a crash-recovery claim marker, and swaps `tmp`
+/// into place via `rename` (or verified, flushed copy with cleanup on error).
+#[cfg(test)]
+fn move_new_claim(tmp: &Path, to: &Path) -> std::io::Result<bool> {
+    move_new_claim_with(tmp, to, None, true)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", test))]
+fn move_new_claim_with(
+    tmp: &Path,
+    to: &Path,
+    expected_hash: Option<&str>,
+    try_rename: bool,
+) -> std::io::Result<bool> {
+    let expected_size = fs::metadata(long_path(tmp))?.len();
+    let hash = match expected_hash {
+        Some(h) if !h.is_empty() => Some(h.to_ascii_lowercase()),
+        _ => fsutil::hash_file(tmp).ok(),
+    };
+    match File::options().write(true).create_new(true).open(long_path(to)) {
+        Ok(file) => drop(file),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let marker = write_claim_marker(to, expected_size, hash.as_deref());
+    let clear_marker = |marker: &Option<PathBuf>| {
+        if let Some(m) = marker {
+            let _ = fs::remove_file(long_path(m));
+        }
+    };
+    if try_rename && fs::rename(long_path(tmp), long_path(to)).is_ok() {
+        clear_marker(&marker);
+        return Ok(true);
+    }
+    let copied = (|| -> std::io::Result<()> {
+        let mut reader = File::open(long_path(tmp))?;
+        let mut writer = File::options().write(true).truncate(true).open(long_path(to))?;
+        let written = std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        if written != expected_size || fs::metadata(long_path(to))?.len() != expected_size {
+            return Err(std::io::Error::other("short copy while publishing master"));
+        }
+        if let Some(ref h) = hash
+            && !fsutil::hash_file(to).ok().is_some_and(|g| g.eq_ignore_ascii_case(h))
+        {
+            return Err(std::io::Error::other("hash mismatch while publishing master"));
+        }
+        Ok(())
+    })();
+    match copied {
+        Ok(()) => {
+            clear_marker(&marker);
+            if let Err(e) = fs::remove_file(long_path(tmp)) {
+                log::warn!("masters: the temporary {} stays: {e}", tmp.display());
+            }
+            Ok(true)
+        }
+        Err(copy_err) => {
+            let _ = fs::remove_file(long_path(to));
+            clear_marker(&marker);
+            Err(copy_err)
+        }
     }
 }
 
@@ -433,7 +576,7 @@ pub fn place_master(src: &Path, target: &Path, hash: &str) -> Result<Placed> {
                 t
             }
         };
-        match link_new(&staged, &to) {
+        match link_new(&staged, &to, Some(hash)) {
             Ok(true) => {
                 tmp = None;
                 // The folders made for it are on the disk too, or the copy
@@ -499,7 +642,7 @@ pub fn keep_cover(album_dir: &Path, cover: &Path) -> bool {
     let kept = (|| -> Result<bool> {
         let size = fsutil::file_size(cover)?;
         let tmp = stage_temp(cover, album_dir, size, None)?;
-        let linked = link_new(&tmp, &to);
+        let linked = link_new(&tmp, &to, None);
         if !matches!(linked, Ok(true)) {
             let _ = fsutil::remove_file(&tmp);
         }
@@ -667,7 +810,7 @@ struct Temp<'a> {
 /// `<prefix><host>-<pid>-<n>.part`, the host 8 lower-case hex digits, both
 /// numbers decimal.
 fn temp_of(name: &str) -> Option<Temp<'_>> {
-    [MASTER_TEMP, DB_TEMP].into_iter().find_map(|prefix| {
+    [MASTER_TEMP, DB_TEMP, CLAIM_TEMP].into_iter().find_map(|prefix| {
         let mid = name.strip_prefix(prefix)?.strip_suffix(TEMP_END)?;
         let (host, rest) = mid.split_once('-')?;
         let (pid, n) = rest.split_once('-')?;
@@ -678,6 +821,35 @@ fn temp_of(name: &str) -> Option<Temp<'_>> {
         }
         Some(Temp { prefix, host, pid: pid.parse().ok()? })
     })
+}
+
+/// If a dead process left a claim marker for `to` in `dir`, removes `to` only
+/// when it is still incomplete (0-byte claim or truncated copy that does not
+/// match the recorded size/hash); a completed matching file is kept intact.
+fn recover_stale_claim(dir: &Path, marker: &Path) {
+    let Ok(raw) = fs::read(long_path(marker)) else { return };
+    let Ok(rec) = serde_json::from_slice::<ClaimMarker>(&raw) else { return };
+    let mut comps = Path::new(&rec.name).components();
+    let single_normal = matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none();
+    if !single_normal {
+        return;
+    }
+    let target = dir.join(&rec.name);
+    let is_plain_file = fs::symlink_metadata(long_path(&target)).is_ok_and(|m| m.file_type().is_file());
+    if !is_plain_file {
+        return;
+    }
+    let complete = match rec.hash.as_deref() {
+        Some(h) if !h.is_empty() => same_content(&target, rec.size, h),
+        _ => rec.size > 0 && fsutil::file_size(&target).ok() == Some(rec.size),
+    };
+    if !complete {
+        if let Err(e) = fs::remove_file(long_path(&target)) {
+            log::warn!("masters: incomplete claimed {} stays: {e}", target.display());
+        } else {
+            log::info!("masters: removed incomplete claimed file {}", target.display());
+        }
+    }
 }
 
 /// What [`clean_stale_temps`] did.
@@ -716,7 +888,11 @@ pub fn clean_stale_temps(root: &Path) -> Cleaned {
                 continue;
             }
             let Some(temp) = temp_of(&name).filter(|_| kind.is_file()) else { continue };
-            let here = if temp.prefix == DB_TEMP { in_backup && depth == 1 } else { !in_backup };
+            let here = match temp.prefix {
+                DB_TEMP => in_backup && depth == 1,
+                CLAIM_TEMP => !in_backup || depth == 1,
+                _ => !in_backup,
+            };
             if !here {
                 continue;
             }
@@ -727,6 +903,9 @@ pub fn clean_stale_temps(root: &Path) -> Cleaned {
             if pid_alive(temp.pid) {
                 out.live += 1;
                 continue;
+            }
+            if temp.prefix == CLAIM_TEMP {
+                recover_stale_claim(dir, &path);
             }
             match fs::remove_file(long_path(&path)) {
                 Ok(()) => out.removed += 1,
@@ -810,7 +989,7 @@ pub fn copy_database(lib: &Library, root: &Path, day: &str, keep: usize) -> Resu
         lib.backup_to(&tmp).map_err(|e| ImportError::Other(format!("{}: {e}", to.display())))?;
         // Flushed through a handle that may write (Windows flushes no other).
         File::options().write(true).open(long_path(&tmp)).and_then(|f| f.sync_all()).map_err(fsutil::io_err(&tmp))?;
-        link_new(&tmp, &to)
+        link_new(&tmp, &to, None)
     })();
     match made {
         Ok(true) => {}
@@ -1111,14 +1290,15 @@ mod tests {
         let other = album.join("02 - Other.flac");
         write(&other, b"other");
         let tmp = stage_temp(&target, &album, 8, Some(&hash)).unwrap();
-        assert!(!link_new(&tmp, &other).unwrap());
+        assert!(!link_new(&tmp, &other, Some(&hash)).unwrap());
         assert_eq!(fs::read(&other).unwrap(), b"other", "never written over");
         assert!(tmp.exists());
     }
 
     /// Where a disk has no links: the move the system refuses onto a taken
-    /// name (Windows), or nothing at all (elsewhere); never a file written
-    /// over, never an empty file left at the name, the temporary kept.
+    /// name (Windows, Linux, Android, macOS), or nothing at all (elsewhere);
+    /// never a file written over, never an empty file left at the name, the
+    /// temporary kept.
     #[test]
     fn without_links_a_name_is_never_written_over() {
         let dir = tempfile::tempdir().unwrap();
@@ -1127,7 +1307,7 @@ mod tests {
         write(&tmp, b"new");
         write(&other, b"other");
         let free = dir.path().join("free.flac");
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux", target_os = "android", target_os = "macos")) {
             assert!(!move_new(&tmp, &other).unwrap());
             assert_eq!(fs::read(&other).unwrap(), b"other");
             assert!(tmp.exists());
@@ -1137,6 +1317,114 @@ mod tests {
         } else {
             assert!(move_new(&tmp, &free).is_err());
             assert!(tmp.exists() && !free.exists());
+        }
+    }
+
+    #[test]
+    fn move_new_claim_never_overwrites_and_moves_to_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("t.part");
+        let other = dir.path().join("taken.flac");
+        write(&tmp, b"new");
+        write(&other, b"other");
+        let free = dir.path().join("free.flac");
+        assert!(!move_new_claim(&tmp, &other).unwrap());
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+        assert!(tmp.exists());
+        assert!(move_new_claim(&tmp, &free).unwrap());
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        assert!(!tmp.exists());
+        assert_eq!(files_in(dir.path()), vec!["free.flac", "taken.flac"], "no claim marker left behind");
+    }
+
+    #[test]
+    fn move_new_claim_copy_fallback_verifies_cleans_errors_and_recovers_crash_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("m");
+        let album = root.join("Artist").join("Album");
+        fs::create_dir_all(&album).unwrap();
+
+        // 1. Copy-and-sync path (simulating a filesystem where rename over the claim fails).
+        let tmp = album.join("staged.part");
+        let payload = b"lossless-master-bytes";
+        let hash = hash_of(payload);
+        write(&tmp, payload);
+        let free = album.join("01 - Track.flac");
+        assert!(move_new_claim_with(&tmp, &free, Some(&hash), false).unwrap());
+        assert_eq!(fs::read(&free).unwrap(), payload);
+        assert!(!tmp.exists());
+        assert_eq!(files_in(&album), vec!["01 - Track.flac"], "claim marker cleaned up");
+
+        // 2. Hash mismatch in copy path must delete `to`, clean up marker, and keep `tmp`.
+        let bad_tmp = album.join("bad.part");
+        write(&bad_tmp, payload);
+        let bad_dest = album.join("02 - Bad.flac");
+        let wrong_hash = hash_of(b"different");
+        assert!(move_new_claim_with(&bad_tmp, &bad_dest, Some(&wrong_hash), false).is_err());
+        assert!(!bad_dest.exists(), "partial/mismatched canonical file must be removed");
+        assert!(bad_tmp.exists(), "temp file kept for caller cleanup");
+        let _ = fs::remove_file(&bad_tmp);
+
+        // 3. Missing source must fail before creating a 0-byte file at `to`.
+        let missing = album.join("missing.part");
+        let untouched = album.join("03 - Missing.flac");
+        assert!(move_new_claim_with(&missing, &untouched, None, false).is_err());
+        assert!(!untouched.exists());
+
+        // 4. Crash recovery (`clean_stale_temps`): a dead PID's claim removes 0-byte/truncated
+        // targets, while preserving a target that already finished matching the recorded hash.
+        let gone = Gone::new(3_999_999_991);
+        let partial = album.join("04 - Partial.flac");
+        write(&partial, b"loss");
+        let partial_marker = album.join(gone.temp(CLAIM_TEMP, 1));
+        write(
+            &partial_marker,
+            &serde_json::to_vec(&ClaimMarker {
+                name: "04 - Partial.flac".into(),
+                size: payload.len() as u64,
+                hash: Some(hash.clone()),
+            })
+            .unwrap(),
+        );
+
+        let complete = album.join("05 - Complete.flac");
+        write(&complete, payload);
+        let complete_marker = album.join(gone.temp(CLAIM_TEMP, 2));
+        write(
+            &complete_marker,
+            &serde_json::to_vec(&ClaimMarker {
+                name: "05 - Complete.flac".into(),
+                size: payload.len() as u64,
+                hash: Some(hash),
+            })
+            .unwrap(),
+        );
+
+        let cleaned = clean_stale_temps(&root);
+        assert_eq!(cleaned, Cleaned { removed: 2, live: 0 });
+        assert!(!partial.exists(), "truncated file from dead claim removed so canonical name is free");
+        assert!(!partial_marker.exists());
+        assert_eq!(fs::read(&complete).unwrap(), payload, "completed file kept intact");
+        assert!(!complete_marker.exists());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn rename_noreplace_fallback_covers_exfat_fuse_and_cross_device_errnos() {
+        use rustix::io::Errno;
+        for e in [
+            Errno::PERM,
+            Errno::ACCESS,
+            Errno::NOSYS,
+            Errno::INVAL,
+            Errno::XDEV,
+            Errno::OPNOTSUPP,
+            Errno::NOTSUP,
+        ] {
+            assert!(should_fallback_to_claim(e), "{e:?} should fall back to move_new_claim");
+        }
+        for e in [Errno::NOENT, Errno::NOTDIR, Errno::IO] {
+            assert!(!should_fallback_to_claim(e), "{e:?} should not fall back");
         }
     }
 

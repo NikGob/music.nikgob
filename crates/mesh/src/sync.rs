@@ -846,6 +846,7 @@ pub(crate) async fn run(sh: Arc<Shared>) {
         }
         if (run_maintenance || fetch_more)
             && !picture_peers.is_empty()
+            && !sh.is_metered_or_low_bandwidth()
             && let Some(dir) = library
         {
             let fetched = fetch_pictures(&sh, &mut pace, &lib, &dir, &picture_peers, &mut fetching).await;

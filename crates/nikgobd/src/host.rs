@@ -48,19 +48,7 @@ impl Host {
         }
         let lock = DataLock::acquire(&paths.lock)?;
         let library = Library::open(&paths.db).map_err(|e| format!("cannot open the library at {}: {e}", paths.db.display()))?;
-        let mut settings = Settings::load(&paths.settings).unwrap_or_else(|e| {
-            log::warn!("{e}; going on without it");
-            Settings::default()
-        });
-        apply_api(&mut settings, cfg, &paths.settings);
-        if let Some(id) = &cfg.spotify_client_id
-            && settings.streaming.spotify_client_id.as_deref() != Some(id.as_str())
-        {
-            settings.streaming.spotify_client_id = Some(id.clone());
-            if let Err(e) = settings.save(&paths.settings) {
-                log::warn!("cannot save Spotify client id to {}: {e}", paths.settings.display());
-            }
-        }
+        let settings = load_and_apply_settings(cfg, &paths.settings)?;
         let mut prefs = prefs_for(&paths, cfg, nikgob_audio::output_device_names().unwrap_or_else(|e| {
             log::warn!("audio devices: {e}");
             Vec::new()
@@ -164,9 +152,37 @@ fn real_streams(data_dir: &Path, spotify_client_id: Option<String>) -> Vec<Arc<d
     vec![build_spotify(data_dir, spotify_client_id)]
 }
 
-/// The config's API switch, address and port over `[api]` of settings.toml,
-/// saved before the runtime reads it.
-fn apply_api(settings: &mut Settings, cfg: &Config, path: &Path) {
+/// Loads `settings.toml` (a missing file starts from defaults) and persists any
+/// `nikgobd.toml` overrides for `[api]` and `[streaming].spotify_client_id`.
+///
+/// Fails loudly on read or parse errors instead of falling back to defaults so
+/// an invalid or transiently unreadable `settings.toml` is never overwritten
+/// (which would wipe stored API tokens and streaming/cloud secrets).
+fn load_and_apply_settings(cfg: &Config, path: &Path) -> Result<Settings, String> {
+    let mut settings = Settings::load(path).map_err(|e| {
+        format!(
+            "cannot load {}: {e} (refusing to overwrite with defaults so existing tokens and secrets are preserved)",
+            path.display()
+        )
+    })?;
+    let mut dirty = apply_api(&mut settings, cfg);
+    if let Some(id) = &cfg.spotify_client_id
+        && settings.streaming.spotify_client_id.as_deref() != Some(id.as_str())
+    {
+        settings.streaming.spotify_client_id = Some(id.clone());
+        dirty = true;
+    }
+    if dirty
+        && let Err(e) = settings.save(path)
+    {
+        log::warn!("cannot save settings to {}: {e}", path.display());
+    }
+    Ok(settings)
+}
+
+/// Applies the config's API switch, address and port over `[api]` of settings.toml.
+/// Returns `true` if any `[api]` field changed.
+fn apply_api(settings: &mut Settings, cfg: &Config) -> bool {
     let before = (settings.api.enabled, settings.api.address.clone(), settings.api.port);
     settings.api.enabled = cfg.api;
     if let Some(a) = &cfg.api_address {
@@ -175,11 +191,7 @@ fn apply_api(settings: &mut Settings, cfg: &Config, path: &Path) {
     if let Some(p) = cfg.api_port {
         settings.api.port = p;
     }
-    if before != (settings.api.enabled, settings.api.address.clone(), settings.api.port)
-        && let Err(e) = settings.save(path)
-    {
-        log::warn!("cannot save the API settings to {}: {e}", path.display());
-    }
+    before != (settings.api.enabled, settings.api.address.clone(), settings.api.port)
 }
 
 /// The prefs of the data dir (a first start's when there are none yet)
@@ -248,5 +260,66 @@ mod tests {
         assert_eq!(read_prefs(&path), Prefs::first_start());
         std::fs::write(&path, b"{ not json").unwrap();
         assert_eq!(read_prefs(&path), Prefs::first_start());
+    }
+
+    #[test]
+    fn corrupt_settings_fails_loudly_without_overwriting_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let broken = "[api]\nenabled = true\n[[api.tokens]]\nid = \"keep-me\"\nnot_valid_toml = [\n";
+        std::fs::write(&path, broken).unwrap();
+
+        let cfg = Config {
+            api: true,
+            api_port: Some(48_000),
+            spotify_client_id: Some("client-123".into()),
+            ..Config::default()
+        };
+        let err = load_and_apply_settings(&cfg, &path).expect_err("corrupt settings must fail startup");
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            broken,
+            "corrupt settings.toml must remain untouched on disk"
+        );
+    }
+
+    #[test]
+    fn valid_settings_applies_overrides_while_preserving_tokens_and_secrets() {
+        use nikgob_core::settings::{ApiActor, ApiPreset, ApiTokenRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let mut initial = Settings::default();
+        initial.api.tokens.push(ApiTokenRecord {
+            id: "tok-1".into(),
+            name: "Assistant".into(),
+            preset: ApiPreset::Control,
+            actor: ApiActor::Assistant,
+            hash: "0".repeat(64),
+            created_ms: 1_700_000_000_000,
+            last_used_ms: None,
+            revoked_ms: None,
+        });
+        initial.soulseek.password = "keep-slsk-secret".into();
+        initial.save(&path).unwrap();
+
+        let cfg = Config {
+            api: true,
+            api_port: Some(47_299),
+            spotify_client_id: Some("sp-client-id".into()),
+            ..Config::default()
+        };
+        let loaded = load_and_apply_settings(&cfg, &path).unwrap();
+        assert!(loaded.api.enabled);
+        assert_eq!(loaded.api.port, 47_299);
+        assert_eq!(loaded.streaming.spotify_client_id.as_deref(), Some("sp-client-id"));
+
+        let on_disk = Settings::load(&path).unwrap();
+        assert_eq!(on_disk.api.tokens.len(), 1);
+        assert_eq!(on_disk.api.tokens[0].id, "tok-1");
+        assert_eq!(on_disk.soulseek.password, "keep-slsk-secret");
+        assert_eq!(on_disk.api.port, 47_299);
+        assert_eq!(on_disk.streaming.spotify_client_id.as_deref(), Some("sp-client-id"));
     }
 }

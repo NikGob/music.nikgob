@@ -994,7 +994,7 @@ impl Worker {
             self.publish(|s| s.prefs.sound_neural = Some(mode));
             self.save_prefs();
         }
-        let neural = if !ready && (self.effective_offline() || !p.allow_bg_previews()) {
+        let neural = if !ready && (self.effective_offline() || !self.allow_bg_previews()) {
             Neural::default()
         } else {
             Neural::of(mode)

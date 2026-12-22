@@ -188,7 +188,13 @@ impl Importer {
             self.finish_import(&ctx, analyzed, identity).await
         }
         .await;
-        lock(&self.inner.active).remove(&path);
+        let (result, keep_active) = match result {
+            Ok((o, keep)) => (Ok(o), keep),
+            Err(e) => (Err(e), false),
+        };
+        if !keep_active {
+            lock(&self.inner.active).remove(&path);
+        }
         match result {
             Ok(o) => Ok(o),
             Err(e) => {

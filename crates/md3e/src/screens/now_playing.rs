@@ -196,9 +196,9 @@ pub fn show_on(
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
     let p = &state.player;
-    // A play or pause pressed here shows at once, before the player says so.
-    let pending = if stage.live { chrome.pending_play() } else { None };
-    let playing = pending.unwrap_or(p.status == Status::Playing);
+    // Local playback follows audible state; remote targets may show pending_play.
+    let pending = if stage.live { chrome.pending_play_for(state) } else { None };
+    let playing = pending.unwrap_or(p.status == Status::Playing && !super::output::lost(state));
     let mut closed = false;
     let levels_bass = stage.bass(pages.levels_bass);
     let bands = stage.bands(&chrome.bands);
@@ -590,7 +590,7 @@ pub fn show_on(
             chrome.show_toggled(&ctx, state);
         }
         if step.unshow {
-            chrome.pending_play = None;
+            chrome.clear_pending_play();
         }
         delayed = step.delayed;
         step.fire
@@ -1275,9 +1275,12 @@ fn info(
     // Another device's music while its link is lost is not shown as
     // playing; while its state comes late, the loading indicator.
     let mut playing = p.status == Status::Playing && !super::output::lost(state);
-    let mut buffering = p.status == Status::Buffering || super::output::reconnecting(state);
-    if let Some(target) = chrome.pending_play().filter(|_| stage.live) {
-        (playing, buffering) = (target, false);
+    let raw_buffering = p.status == Status::Buffering || super::output::reconnecting(state);
+    let buffering = if stage.live { chrome.buffering_spinner(&ctx, state) } else { raw_buffering };
+    if !raw_buffering
+        && let Some(target) = chrome.pending_play_for(state).filter(|_| stage.live)
+    {
+        playing = target;
     }
     let current = p.current.as_ref();
     let col = rect;
@@ -1532,7 +1535,7 @@ fn info(
         .size(hero_size)
         .style(Style::Filled)
         .shape(BtnShape::Round)
-        .selected(playing || buffering)
+        .selected(playing || raw_buffering)
         .filled_icon(true)
         .tooltip(nikgob_core::i18n::player().play_tip);
     if on_glass && buffering {
@@ -1586,6 +1589,9 @@ fn info(
         out.push(if wave { Command::OtherVibe } else { Command::ToggleShuffle });
     }
     if r[prev].clicked() {
+        if stage.live {
+            chrome.clear_pending_play();
+        }
         chrome::press_previous(&ctx, state, out);
     }
     if buffering {
@@ -1605,6 +1611,9 @@ fn info(
         }
     }
     if r[prev + 2].clicked() {
+        if stage.live {
+            chrome.clear_pending_play();
+        }
         out.push(Command::Next);
     }
     if buttons.repeat && r[prev + 3].clicked() {

@@ -7,6 +7,16 @@ use std::time::{Duration, Instant};
 
 pub use crate::cancel::Interrupter;
 
+/// Identifies the underlying media source of a [`PlayItem`] so
+/// [`Player::play`](crate::Player::play) can reuse an already-preloaded
+/// matching [`Player::set_next`](crate::Player::set_next) item without
+/// reopening it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReuseKey {
+    File { id: u64, path: PathBuf },
+    Stream { id: u64, key: String },
+}
+
 /// What the engine plays. The `id` is opaque to the engine and comes back in
 /// every [`Event`] that concerns the item.
 pub struct PlayItem {
@@ -24,6 +34,9 @@ pub struct PlayItem {
     pub duration_hint: Option<Duration>,
     /// Speed, tone and reverb of this item ([`ItemFx::default`]: none).
     pub fx: ItemFx,
+    /// Optional stable identity for [`ItemSource::Stream`] reuse across
+    /// `set_next` -> `play`.
+    pub(crate) source_key: Option<String>,
 }
 
 /// How one item is changed on its way out: played faster or slower (the
@@ -150,6 +163,7 @@ impl PlayItem {
             gain_db: 0.0,
             duration_hint: None,
             fx: ItemFx::default(),
+            source_key: None,
         }
     }
 
@@ -162,6 +176,7 @@ impl PlayItem {
             gain_db: 0.0,
             duration_hint,
             fx: ItemFx::default(),
+            source_key: None,
         }
     }
 
@@ -175,6 +190,7 @@ impl PlayItem {
             gain_db: 0.0,
             duration_hint: None,
             fx: ItemFx::default(),
+            source_key: None,
         }
     }
 
@@ -197,6 +213,29 @@ impl PlayItem {
     pub fn with_duration_hint(mut self, hint: Duration) -> Self {
         self.duration_hint = Some(hint);
         self
+    }
+
+    /// Sets an opaque source key for [`ItemSource::Stream`] items so manual
+    /// [`Player::play`](crate::Player::play) can promote a matching preloaded
+    /// [`Player::set_next`](crate::Player::set_next) stream without reopening.
+    #[must_use]
+    pub fn with_source_key(mut self, key: impl Into<String>) -> Self {
+        self.source_key = Some(key.into());
+        self
+    }
+
+    pub(crate) fn reuse_key(&self) -> Option<ReuseKey> {
+        match &self.source {
+            ItemSource::File(path) => Some(ReuseKey::File {
+                id: self.id,
+                path: path.clone(),
+            }),
+            ItemSource::Stream(_) => self.source_key.as_ref().map(|key| ReuseKey::Stream {
+                id: self.id,
+                key: key.clone(),
+            }),
+            ItemSource::Pcm(_) => None,
+        }
     }
 }
 

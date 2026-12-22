@@ -37,10 +37,68 @@
   let prefs = {};
   try { prefs = JSON.parse(localStorage.getItem('tv1')) || {}; } catch (_) {}
   let lang = prefs.lang === 'en' ? 'en' : 'ru', slot = prefs.slot || 'pc';
-  let api, player, remote = false, session = false, view, history = [], draft, searchLang;
+  let api, player, remote = false, localDaemon = false, session = false, view, history = [], draft, searchLang;
   let revision = 0, connecting, pairState = null, timer, idle, queuePage, queueRevision = 0, queueRows;
-  let lyrics = [], lastLine, lastWord, shownId, lyricPage = 0, previewTimer;
-  let picks = [], page, rows = [], pending = false;
+  let lyrics = [], lastLine, lastWord, shownId, lastAutoNowId = null, lyricPage = 0, previewTimer;
+  let picks = [], page, rows = [], pending = false, manualSetup = false, failingOver = null;
+
+  function migrateLegacyPool() {
+    if (prefs.pool && prefs.pool.token && Array.isArray(prefs.pool.hosts) && prefs.pool.hosts.length) return;
+    const order = ['pi', 'pc', 'phone'];
+    const entries = order
+      .map(k => prefs[k] && prefs[k].host && prefs[k].token ? { slot: k, host: prefs[k].host.trim(), token: prefs[k].token.trim(), label: prefs[k].label || '' } : null)
+      .filter(Boolean);
+    if (!entries.length) return;
+    const primary = entries.find(e => e.slot === slot) || entries[0];
+    const sameToken = entries.filter(e => e.token === primary.token);
+    prefs.pool = {
+      token: primary.token,
+      hosts: TVApi.mergeHostList(sameToken.map(e => ({ host: e.host, label: e.label, slot: e.slot }))),
+      active: primary.host
+    };
+  }
+  migrateLegacyPool();
+
+  function hostDisplayLabel(entry) {
+    if (!entry) return '';
+    if (entry.label && entry.label.trim()) return entry.label.trim();
+    return t(entry.slot || 'pc') || entry.host.replace(/^https?:\/\//i, '');
+  }
+
+  function orderedPoolHosts(preferHost) {
+    if (!prefs.pool || !Array.isArray(prefs.pool.hosts)) return [];
+    const list = prefs.pool.hosts.slice();
+    const target = preferHost || prefs.pool.active;
+    if (target) {
+      list.sort((a, b) => (a.host === target ? -1 : b.host === target ? 1 : 0));
+    }
+    return list;
+  }
+
+  async function failoverHost() {
+    if (!prefs.pool || !prefs.pool.token || !Array.isArray(prefs.pool.hosts) || prefs.pool.hosts.length < 2) return false;
+    if (failingOver) return failingOver;
+    failingOver = (async () => {
+      const currentBase = api ? api.base : '';
+      const others = prefs.pool.hosts.filter(h => h.host !== currentBase);
+      if (!others.length) return false;
+      try {
+        const res = await TVApi.connectPool(others, prefs.pool.token, fetch, undefined, 3000);
+        api = res.client;
+        if (player) player.api = api;
+        prefs.pool.hosts = res.hosts;
+        prefs.pool.active = res.active.host;
+        save();
+        toast(t('switchedTo') + ' ' + hostDisplayLabel(res.active));
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        failingOver = null;
+      }
+    })();
+    return failingOver;
+  }
   const t = key => translate(key, lang);
   const name = item => item.title || item.name;
   const artist = item => (item.artists || []).join(', ');
@@ -50,13 +108,17 @@
     const target = nodes.find(el => el.dataset.do === cmd) || nodes[0];
     if (target) target.focus({ preventScroll: true });
   }
-  function toast(msg) {
+  function toast(msg, ms = 4200) {
     clearTimeout(timer);
     $('#toast').textContent = msg;
     $('#toast').hidden = false;
-    timer = setTimeout(() => { $('#toast').hidden = true; }, 4200);
+    timer = setTimeout(() => { $('#toast').hidden = true; }, ms);
   }
-  const fail = e => toast(t(e.code) || t('error') + ' ' + (e.status || ''));
+  const fail = (e, host = '') => {
+    const base = t(e.code) || t('error') + ' ' + (e.status || '');
+    const cleanHost = String(host || '').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    toast(cleanHost ? base + ' (' + cleanHost + ')' : base, cleanHost ? 9000 : 4200);
+  };
   function save() {
     prefs.lang = lang;
     try { localStorage.setItem('tv1', JSON.stringify(prefs)); } catch (_) { toast(t('storage')); }
@@ -76,16 +138,27 @@
       '<img src="assets/mark.svg" alt=""></div></div><i>✦</i><i>✦</i><i>✦</i></div>';
   }
   function cover(item, cls = '') {
-    const src = api.cover(item);
+    const urls = api.coverUrls ? api.coverUrls(item) : (api.cover(item) ? [api.cover(item)] : []);
+    const src = urls[0] || '';
+    const fallbacks = urls.slice(1).join('|');
     const hue = String(item.id || name(item)).split('').reduce((n,c) => n + c.charCodeAt(0), 0) % 5;
     return '<span class="cover tone' + hue + ' ' + cls + '">' + icon('note') +
-      (src ? '<img decoding="async" alt="" src="' + esc(src) + '">' : '') + '</span>';
+      (src ? '<img decoding="async" alt="" src="' + esc(src) + '"' +
+        (fallbacks ? ' data-fallbacks="' + esc(fallbacks) + '"' : '') + '>' : '') + '</span>';
   }
   document.addEventListener('error', e => {
-    if (e.target.matches && e.target.matches('.cover img')) e.target.remove();
+    if (!e.target.matches || !e.target.matches('.cover img')) return;
+    const rest = (e.target.dataset.fallbacks || '').split('|').filter(Boolean);
+    if (rest.length) {
+      e.target.dataset.fallbacks = rest.slice(1).join('|');
+      e.target.src = rest[0];
+    } else {
+      e.target.remove();
+    }
   }, true);
 
   function hasSavedHost() {
+    if (prefs.pool && prefs.pool.token && Array.isArray(prefs.pool.hosts) && prefs.pool.hosts.length) return true;
     return ['pc', 'pi', 'phone'].some(k => prefs[k] && prefs[k].host && prefs[k].token &&
       prefs[k].host.trim() && prefs[k].token.trim());
   }
@@ -114,7 +187,7 @@
       '<b></b>↩ &nbsp;' + t('back') :
       ['home','search','queue','settings'].map((key,i) => '<span><i class="c' + i + '"></i>' + t(key) + '</span>').join('') +
       '<b></b><span id="connection">' + (player && player.offline ? t('offline') : '') +
-      '</span>' + icon(remote ? 'remote' : 'tv') + t(remote ? 'remote' : 'tv');
+      '</span>' + icon(remote && !localDaemon ? 'remote' : 'tv') + t(remote && !localDaemon ? 'remote' : 'tv');
   }
 
   function go(next, replace = false) {
@@ -265,6 +338,37 @@
     }
   }
 
+  function activateConnection(linked, token, fallbackSlot) {
+    if (player) player.close();
+    api = linked.client;
+    localDaemon = Boolean(linked.localDaemon);
+    remote = localDaemon;
+    slot = localDaemon ? 'tv' : (linked.active.slot || fallbackSlot || slot);
+    const savedHosts = linked.hosts && linked.hosts.length ? linked.hosts : (prefs.pool && prefs.pool.hosts || []);
+    const activeHost = localDaemon ? (savedHosts[0] && savedHosts[0].host || linked.active.host) : linked.active.host;
+    prefs.pool = { token, hosts: savedHosts, active: activeHost };
+    if (!localDaemon) {
+      prefs[slot] = { host: linked.active.host, token, remote: false, label: linked.active.label || '' };
+      prefs.slot = slot;
+    }
+    save();
+    draft = null;
+    manualSetup = false;
+    session = localDaemon;
+    lastAutoNowId = null;
+    player = new TVPlayer.Player(api, remote, changed, fail, undefined, localDaemon ? null : failoverHost);
+    if (localDaemon) {
+      player.follow(linked.state);
+      if (linked.state && linked.state.track && linked.state.status !== 'stopped') {
+        lastAutoNowId = linked.state.track.id;
+        history = [];
+        go({ type: 'now' }, true);
+        return;
+      }
+    }
+    home();
+  }
+
   async function completePairing(st, res) {
     st.connecting = true;
     clearTimeout(st.pollTimer);
@@ -274,29 +378,23 @@
     const attempt = new AbortController();
     st.controller = attempt;
     const targetSlot = ['pc', 'pi', 'phone'].includes(res.slot) ? res.slot : 'pc';
-    const isRemote = Boolean(res.remote);
+    const candidates = TVApi.mergeHostList(res.hosts, [{ host: res.host, label: res.label || '', slot: targetSlot }]);
     try {
-      const client = new TVApi.Api(res.host, res.token);
-      const state = await client.connect(isRemote, attempt);
+      let linked = null;
+      try {
+        linked = await TVApi.connectLocalDaemon(candidates, res.token, fetch, attempt, 1500);
+      } catch (_) {}
+      if (!linked) {
+        linked = await TVApi.connectPool(candidates, res.token, fetch, attempt, 4000);
+      }
       if (pairState !== st || st.rev !== revision) return;
       stopPairing();
-      if (player) player.close();
-      api = client;
-      slot = targetSlot;
-      remote = isRemote;
-      prefs[slot] = { host: res.host, token: res.token, remote: isRemote, label: res.label || '' };
-      prefs.slot = slot;
-      save();
-      draft = null;
-      session = false;
-      player = new TVPlayer.Player(api, remote, changed, fail);
-      if (remote) player.follow(state);
-      home();
+      activateConnection(linked, res.token, targetSlot);
     } catch (e) {
       if (pairState !== st || st.rev !== revision) return;
-      draft = { host: res.host || '', token: res.token || '', remote: isRemote };
+      draft = { host: e.host || res.host || '', token: res.token || '', remote: false };
       slot = targetSlot;
-      fail(e);
+      fail(e, e.host || res.host);
       startPairSession(st.rev);
     }
   }
@@ -308,64 +406,92 @@
     render();
   }
   function setup() {
-    if (!draft) draft = Object.assign({ host: '', token: '', remote: false }, prefs[slot]);
+    if (!draft) {
+      const activeEntry = prefs.pool && prefs.pool.hosts.find(h => h.host === prefs.pool.active);
+      draft = activeEntry
+        ? { host: activeEntry.host, token: prefs.pool.token, remote: false }
+        : Object.assign({ host: '', token: '', remote: false }, prefs[slot]);
+    }
+    const hasPool = Boolean(prefs.pool && prefs.pool.token && prefs.pool.hosts && prefs.pool.hosts.length);
+    if (hasPool && !manualSetup) {
+      const hosts = prefs.pool.hosts;
+      const rowsHtml = hosts.map((h, i) => {
+        const isCurrent = api ? api.base === h.host : prefs.pool.active === h.host;
+        const subtitle = (isCurrent ? t('activeHost') + ' · ' : '') + h.host.replace(/^https?:\/\//i, '');
+        return button('hostpick-' + i, icon(h.slot || 'pc') + '<strong>' + esc(hostDisplayLabel(h)) +
+          '</strong><small>' + esc(subtitle) + '</small>', 'row' + (isCurrent ? ' active' : ''));
+      }).join('');
+      main.innerHTML = '<section class="poster">' + vinyl() + '<p>' + t('netAuto') + '</p></section>' +
+        '<section class="form"><h1>' + t('netHosts') + '</h1>' +
+        '<div class="list">' + rowsHtml + '</div>' +
+        '<div class="actions">' +
+        button('pair', icon('qr') + t('pairByCode'), 'primary') +
+        button('manualMode', t('manualEntry')) +
+        button('forget', t('disconnectTv')) + '</div></section>';
+      focus(view.focus || 'hostpick-0');
+      return;
+    }
     const field = (key, symbol, hint) => '<label>' + t(key) + '<span>' + icon(symbol) +
       '<input readonly autocomplete="off" spellcheck="false" data-do="' + key + '" type="' +
       (key === 'token' ? 'password' : 'text') + '" placeholder="' + hint + '" maxlength="128"></span></label>';
     main.innerHTML = '<section class="poster">' + vinyl() + '<p>' + t('privacy') + '</p></section>' +
       '<section class="form"><h1>' + t('connect') + '</h1><p>' + t('intro') + '</p>' +
-      button('pair', icon('qr') + t('pairByCode'), 'pair-entry') + '<div class="slots">' +
-      ['pc','pi','phone'].map(k => button('slot-' + k, icon(k) + t(k) + (prefs[k] ? ' •' : ''),
-        k === slot ? 'selected' : '')).join('') + '</div>' + field('host', 'tv', '192.168.1.10:47210') +
-      field('token', 'lock', 'nk_…') + '<div class="modes">' +
-      ['tv', 'remote'].map(k => button(k, icon(k) + t(k), (k === 'remote') === draft.remote ? 'selected' : '')).join('') +
-      '</div><div class="actions">' + button('connect', t('test') + icon('right'), 'primary') +
-      (prefs[slot] ? button('forget', t('forget')) : '') + '</div></section>';
+      button('pair', icon('qr') + t('pairByCode'), 'pair-entry') +
+      field('host', 'tv', '192.168.0.157:47210') +
+      field('token', 'lock', 'nk_…') +
+      '<div class="actions">' + button('connect', t('test') + icon('right'), 'primary') +
+      (hasPool ? button('poolMode', t('back')) : '') + '</div></section>';
     $('[data-do=host]').value = draft.host;
     $('[data-do=token]').value = draft.token;
-    focus(view.focus || (prefs[slot] ? 'connect' : 'host'));
+    focus(view.focus || (draft.host && draft.token ? 'connect' : 'host'));
   }
 
   function readDraft() {
-    draft.host = $('[data-do=host]').value.trim();
-    draft.token = $('[data-do=token]').value.trim();
+    const h = $('[data-do=host]'), tk = $('[data-do=token]');
+    if (h) draft.host = h.value.trim();
+    if (tk) draft.token = tk.value.trim();
   }
 
   function cancelConnect() {
     if (connecting) connecting.abort();
     connecting = null;
-    $('[data-do=connect]').textContent = t('test');
-    $('.form h1').textContent = t('connect');
+    const btn = $('[data-do=connect]');
+    if (btn) btn.textContent = t('test');
+    const h1 = $('.form h1');
+    if (h1) h1.textContent = manualSetup ? t('connect') : t('netHosts');
+  }
+
+  async function connectPoolList(hosts, token, tryLocal = true) {
+    if (connecting) return;
+    const attempt = new AbortController();
+    connecting = attempt;
+    const h1 = $('.form h1');
+    if (h1) h1.textContent = t('checking');
+    const btn = $('[data-do=connect]');
+    if (btn) btn.textContent = t('cancel');
+    try {
+      let linked = null;
+      if (tryLocal) {
+        try {
+          linked = await TVApi.connectLocalDaemon(hosts, token, fetch, attempt, 1500);
+        } catch (_) {}
+      }
+      if (!linked) {
+        linked = await TVApi.connectPool(hosts, token, fetch, attempt, 4000);
+      }
+      if (connecting !== attempt) return;
+      connecting = null;
+      activateConnection(linked, token, slot);
+    } catch (e) {
+      if (connecting !== attempt) return;
+      cancelConnect();
+      fail(e, e.host || (hosts[0] && hosts[0].host));
+    }
   }
 
   async function connect() {
     readDraft();
-    if (connecting) return;
-    const attempt = new AbortController();
-    connecting = attempt;
-    $('.form h1').textContent = t('checking');
-    $('[data-do=connect]').textContent = t('cancel');
-    try {
-      const client = new TVApi.Api(draft.host, draft.token);
-      const state = await client.connect(draft.remote, attempt);
-      if (connecting !== attempt) return;
-      connecting = null;
-      if (player) player.close();
-      api = client;
-      remote = draft.remote;
-      prefs[slot] = Object.assign({}, draft);
-      prefs.slot = slot;
-      save();
-      draft = null;
-      session = false;
-      player = new TVPlayer.Player(api, remote, changed, fail);
-      if (remote) player.follow(state);
-      home();
-    } catch (e) {
-      if (connecting !== attempt) return;
-      cancelConnect();
-      fail(e);
-    }
+    return connectPoolList([{ host: draft.host, label: '', slot }], draft.token);
   }
 
   function home() {
@@ -377,6 +503,12 @@
       button('kind-' + k, t(k), k === view.kind ? 'selected' : '')).join('') + '</div>';
   }
   function loadingError(e) {
+    if ((e.code === 'network' || e.code === 'timeout') && prefs.pool && prefs.pool.hosts && prefs.pool.hosts.length > 1) {
+      const id = revision;
+      failoverHost().then(switched => {
+        if (switched && id === revision) render();
+      });
+    }
     main.innerHTML = '<div class="center"><h2>' + esc(t(e.code) || t('error')) + '</h2>' +
       button('retry', t('retry'), 'primary') + '</div>';
     focus('retry');
@@ -597,9 +729,15 @@
       (Number.isFinite(player.volume) ? Math.round(player.volume * 100) + '%' : '');
   }
   function changed() {
-    if (remote && (player.offline || player.status === 'stopped')) session = false;
+    if (remote && !localDaemon && (player.offline || player.status === 'stopped')) session = false;
     if ($('#connection')) $('#connection').textContent = player.offline ? t('offline') : '';
     if (!drawer.hidden && !remote) showQueue(false);
+    if (localDaemon && player.current && ['playing', 'buffering'].includes(player.status) &&
+        player.current.id !== lastAutoNowId && view && view.type === 'home') {
+      lastAutoNowId = player.current.id;
+      openNow();
+      return;
+    }
     if (!view || view.type !== 'now') return;
     updateControls();
     const track = player.current;
@@ -630,11 +768,28 @@
   }
   async function loadTrack(id, rev) {
     const current = () => rev === revision && shownId === id;
+    const peerClients = () => (localDaemon && api.coverBases || []).map(b => new TVApi.Api(b, api.token, fetch));
     if (remote && api.rights.includes('media')) {
-      api.track(id).then(x => { if (current()) $('.sleeve').innerHTML = cover(x); }).catch(() => {});
+      (async () => {
+        let info = await api.track(id).catch(() => null);
+        if (!info || !info.cover) {
+          for (const peer of peerClients()) {
+            const alt = await peer.track(id).catch(() => null);
+            if (alt && alt.cover) { info = alt; break; }
+          }
+        }
+        if (info && current()) $('.sleeve').innerHTML = cover(info);
+      })();
     }
     try {
-      const data = await api.lyrics(id);
+      let data = await api.lyrics(id).catch(() => null);
+      if (!data && localDaemon) {
+        for (const peer of peerClients()) {
+          data = await peer.lyrics(id).catch(() => null);
+          if (data) break;
+        }
+      }
+      if (!data) throw new Error('noLyrics');
       if (!current()) return;
       const lines = (data.lines || []).filter(l => !l.background);
       lyrics = data.timing === 'none' ? [] : lines;
@@ -819,24 +974,31 @@
       readDraft();
       if (cmd === 'pair') return go({ type: 'pair' });
       if (key === 'slot') return chooseSlot(arg);
+      if (key === 'hostpick' && prefs.pool && prefs.pool.hosts[i]) {
+        const picked = prefs.pool.hosts[i];
+        return connectPoolList(orderedPoolHosts(picked.host), prefs.pool.token, TVApi.isLocalHost(picked.host));
+      }
+      if (cmd === 'manualMode') { manualSetup = true; view.focus = 'host'; return render(); }
+      if (cmd === 'poolMode') { manualSetup = false; view.focus = 'hostpick-0'; return render(); }
       if (cmd === 'lang') {
         lang = lang === 'ru' ? 'en' : 'ru';
         save();
         view.focus = 'lang';
-      } else if (cmd === 'tv' || cmd === 'remote') {
-        draft.remote = cmd === 'remote';
-        view.focus = cmd;
       } else if (cmd === 'connect') return connect();
       else if (cmd === 'forget') {
-        delete prefs[slot];
+        delete prefs.pool;
+        delete prefs.pc;
+        delete prefs.pi;
+        delete prefs.phone;
         save();
-        if (player && prefs.slot === slot) {
+        if (player) {
           player.close();
           player = api = null;
           history = [];
         }
-        view.focus = 'host';
-        return chooseSlot(slot);
+        manualSetup = false;
+        draft = null;
+        return go({ type: 'pair' }, true);
       } else return;
       return render();
     }
@@ -852,7 +1014,7 @@
       case 'home': home(); break;
       case 'library': browse(view.kind || 'album'); break;
       case 'search': search(); break;
-      case 'setup': draft = null; go({type:'setup'}); break;
+      case 'setup': draft = null; manualSetup = false; go({type:'setup'}); break;
       case 'now': openNow(); break;
       case 'queue': showQueue(); break;
       case 'dim': manualDim = true; tv.classList.add('dim'); break;
@@ -985,10 +1147,10 @@
   if (!hasSavedHost()) {
     go({ type: 'pair' }, true);
   } else {
-    if (!prefs[slot] || !prefs[slot].host || !prefs[slot].token) {
-      slot = ['pc', 'pi', 'phone'].find(k => prefs[k] && prefs[k].host && prefs[k].token) || slot;
-    }
+    migrateLegacyPool();
     go({ type: 'setup' }, true);
-    if (prefs[slot] && draft.host && draft.token && draft.host.trim() && draft.token.trim()) connect();
+    if (prefs.pool && prefs.pool.token && prefs.pool.hosts && prefs.pool.hosts.length) {
+      connectPoolList(orderedPoolHosts(), prefs.pool.token);
+    }
   }
 })();

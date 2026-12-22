@@ -4,6 +4,14 @@
   const kinds = ['track', 'album', 'artist', 'playlist'];
   const PAIR_API_BASE = 'https://music-api.nikgob.com';
   const PAIR_WEB_BASE = 'https://music.nikgob.com/tv';
+  const LOCAL_DAEMON = 'http://127.0.0.1:47210';
+
+  function isLocalHost(input) {
+    try {
+      const h = new URL(origin(input)).hostname;
+      return h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
+    } catch (_) { return false; }
+  }
   class ApiError extends Error {
     constructor(code, status = 0, message = code) {
       super(message);
@@ -43,9 +51,11 @@
       if (!this.token || /\s/.test(this.token)) throw new ApiError('unauthorized');
       this.request = (url, options) => request(url, options);
       this.rights = [];
+      this.hosts = [];
+      this.coverBases = [];
     }
 
-    async json(path, body, method, controller = new AbortController()) {
+    async json(path, body, method, controller = new AbortController(), timeoutMs = 9000) {
       const headers = { Authorization: 'Bearer ' + this.token };
       const options = { headers, signal: controller.signal, credentials: 'omit',
         redirect: 'error', cache: 'no-store', referrerPolicy: 'same-origin' };
@@ -54,7 +64,7 @@
         options.method = method || 'POST';
         options.body = JSON.stringify(body);
       } else if (method) options.method = method;
-      const timer = setTimeout(() => controller.abort(), 9000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const response = await this.request(this.base + '/v1/' + path, options);
         const data = await response.json().catch(() => null);
@@ -67,29 +77,44 @@
       } finally { clearTimeout(timer); }
     }
 
-    async connect(remote, controller) {
+    async connect(remote, controller, timeoutMs = 9000) {
       this.rights = [];
-      const info = await this.json('token', undefined, 'GET', controller);
+      this.hosts = [];
+      const info = await this.json('token', undefined, 'GET', controller, timeoutMs);
       if (info.actor !== 'guest' || !Array.isArray(info.rights) || info.rights.includes('library'))
         throw new ApiError('guestOnly');
       if (!info.rights.includes('read') || !info.rights.includes(remote ? 'player' : 'media'))
         throw new ApiError(remote ? 'needPlayer' : 'needMedia');
-      const state = stateOf(await this.json('state', undefined, 'GET', controller));
+      const state = stateOf(await this.json('state', undefined, 'GET', controller, timeoutMs));
       this.rights = info.rights;
+      if (Array.isArray(info.hosts)) {
+        this.hosts = info.hosts
+          .filter(h => h && typeof h.host === 'string' && h.host.trim())
+          .map(h => ({ host: h.host.trim(), label: String(h.label || ''), slot: String(h.slot || 'pc') }));
+      }
       return state;
     }
 
-    tokenUrl(path) {
-      return this.base + '/v1/' + path + '?token=' + enc(this.token);
+    tokenUrl(path, base = this.base) {
+      return base + '/v1/' + path + '?token=' + enc(this.token);
     }
-    audio(id) {
+    audio(id, compat) {
       if (!this.rights.includes('media')) throw new ApiError('needMedia');
-      return this.tokenUrl('media/tracks/' + enc(id) + '/audio');
+      return this.tokenUrl('media/tracks/' + enc(id) + '/audio') + (compat ? '&compat=' + enc(compat) : '');
+    }
+    coverUrls(item) {
+      // Only accept relative album paths. A service cover may redirect.
+      const m = item && /^\/v1\/media\/albums\/([a-zA-Z0-9_-]+)\/cover$/.exec(item.cover);
+      if (!m || !this.rights.includes('media')) return [];
+      const rel = 'media/albums/' + m[1] + '/cover';
+      const bases = [];
+      for (const b of (this.coverBases || []).concat([this.base])) {
+        if (b && !bases.includes(b)) bases.push(b);
+      }
+      return bases.map(b => this.tokenUrl(rel, b));
     }
     cover(item) {
-      // Only accept relative album paths. A service cover may redirect.
-      const m = /^\/v1\/media\/albums\/([a-zA-Z0-9_-]+)\/cover$/.exec(item.cover);
-      return m && this.rights.includes('media') ? this.tokenUrl('media/albums/' + m[1] + '/cover') : '';
+      return this.coverUrls(item)[0] || '';
     }
     playlists() { return this.json('playlists').then(list); }
     async browse(kind, offset = 0, limit = 6, localOnly = false) {
@@ -230,7 +255,75 @@
     return clean.length === 6 ? clean.slice(0, 3) + ' ' + clean.slice(3) : clean;
   }
 
-  const api = { Api, ApiError, stateOf, origin, PAIR_API_BASE, PAIR_WEB_BASE, startPairing, pollPairing, pairUrl, formatCode };
+  function mergeHostList(primary, extra) {
+    const out = [];
+    const seen = new Set();
+    for (const list of [primary || [], extra || []]) {
+      for (const item of list) {
+        if (!item || !item.host) continue;
+        let norm;
+        try { norm = origin(item.host); } catch (_) { continue; }
+        if (seen.has(norm)) continue;
+        seen.add(norm);
+        out.push({
+          host: norm,
+          label: String(item.label || ''),
+          slot: ['tv', 'pc', 'pi', 'phone'].includes(item.slot) ? item.slot : 'pc'
+        });
+      }
+    }
+    return out;
+  }
+
+  async function connectPool(hosts, token, request = fetch, outerController, perHostTimeoutMs = 3500) {
+    const list = mergeHostList(hosts);
+    if (!list.length) throw new ApiError('address');
+    let lastErr = new ApiError('timeout');
+    let lastHost = list[0].host;
+    for (const entry of list) {
+      if (outerController && outerController.signal.aborted) throw new ApiError('timeout');
+      const ctrl = new AbortController();
+      const onOuterAbort = () => ctrl.abort();
+      if (outerController) outerController.signal.addEventListener('abort', onOuterAbort, { once: true });
+      try {
+        const client = new Api(entry.host, token, request);
+        const state = await client.connect(false, ctrl, perHostTimeoutMs);
+        const merged = mergeHostList(client.hosts, list);
+        const active = merged.find(h => h.host === client.base) || entry;
+        return { client, state, active, hosts: merged };
+      } catch (e) {
+        lastErr = e;
+        lastHost = entry.host;
+        if (e instanceof ApiError && ['guestOnly', 'needMedia', 'needPlayer'].includes(e.code)) {
+          e.host = entry.host;
+          throw e;
+        }
+      } finally {
+        if (outerController) outerController.signal.removeEventListener('abort', onOuterAbort);
+      }
+    }
+    lastErr.host = lastHost;
+    throw lastErr;
+  }
+
+  async function connectLocalDaemon(hosts, token, request = fetch, outerController, timeoutMs = 1500) {
+    if (outerController && outerController.signal.aborted) throw new ApiError('timeout');
+    const ctrl = new AbortController();
+    const onOuterAbort = () => ctrl.abort();
+    if (outerController) outerController.signal.addEventListener('abort', onOuterAbort, { once: true });
+    try {
+      const client = new Api(LOCAL_DAEMON, token, request);
+      const state = await client.connect(true, ctrl, timeoutMs);
+      const remoteHosts = mergeHostList(client.hosts, hosts).filter(h => !isLocalHost(h.host));
+      client.coverBases = remoteHosts.map(h => h.host);
+      const active = { host: LOCAL_DAEMON, label: 'LG webOS TV', slot: 'tv' };
+      return { client, state, active, hosts: remoteHosts, localDaemon: true };
+    } finally {
+      if (outerController) outerController.signal.removeEventListener('abort', onOuterAbort);
+    }
+  }
+
+  const api = { Api, ApiError, stateOf, origin, PAIR_API_BASE, PAIR_WEB_BASE, LOCAL_DAEMON, isLocalHost, startPairing, pollPairing, pairUrl, formatCode, mergeHostList, connectPool, connectLocalDaemon };
   if (typeof module !== 'undefined') module.exports = api;
   else root.TVApi = api;
 })(globalThis);

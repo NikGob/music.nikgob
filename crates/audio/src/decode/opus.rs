@@ -92,9 +92,12 @@ impl OpusPackets {
         let end = frames.saturating_sub(trim_end).max(start);
         let slice = &self.buf[start * ch..end * ch];
         if (self.head.gain - 1.0).abs() > f32::EPSILON {
-            out.extend(slice.iter().map(|s| s * self.head.gain));
+            out.extend(slice.iter().map(|&s| {
+                let y = s * self.head.gain;
+                if y.is_finite() { y } else { 0.0 }
+            }));
         } else {
-            out.extend_from_slice(slice);
+            out.extend(slice.iter().map(|&s| if s.is_finite() { s } else { 0.0 }));
         }
         Ok(end - start)
     }

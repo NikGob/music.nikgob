@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nikgob_core::cover_frame;
 use nikgob_core::model::{
-    Codec, Master, Palette, ReleaseId, Source, SourceId, SourceKind, SourceOrigin, Track, TrackId, quality_score,
+    ArtistId, Codec, Master, Palette, Release, ReleaseId, Source, SourceId, SourceKind, SourceOrigin, Track, TrackId, quality_score,
 };
 use nikgob_library::Library;
 use nikgob_metadata::Metadata;
@@ -48,7 +48,7 @@ use crate::spectrum::Verdict;
 use crate::quality::{Mp3Encoder, check_of, file_stamp};
 use crate::store::Store;
 use crate::tags::{self, FileInfo, TagSet};
-use crate::trash::trash_file;
+use crate::trash::{trash_file, trash_file_with_lrc};
 
 mod confirm;
 mod cover;
@@ -62,7 +62,7 @@ use masters::{Undo, register_master, roll_back};
 pub use masters::{RelocateReport, master_writes, relocate_masters};
 
 #[cfg(test)]
-use commit::Replaced;
+use commit::{Replaced, commit_locked_with};
 #[cfg(test)]
 use cover::{cut_bars, large_web_cover};
 
@@ -614,11 +614,31 @@ impl Importer {
         let _ = std::fs::remove_dir_all(long_path(&work));
         let journal = lock(&self.inner.journal).remove(&ctx.job.0).unwrap_or_default();
         let cancelled = lock(&self.inner.cancelled).remove(&ctx.job.0);
+        let deferred_inbox: Vec<PathBuf> = journal
+            .iter()
+            .filter_map(|u| u.deferred_inbox_remove.clone())
+            .collect();
         if cancelled {
             let inner = self.inner.clone();
             let undone = tokio::task::spawn_blocking(move || roll_back(&inner, journal)).await.unwrap_or(0);
             log::info!("import job {}: cancelled, {undone} files taken back", ctx.job.0);
             imported = 0;
+        } else if !deferred_inbox.is_empty() {
+            let to_remove = deferred_inbox.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                for path in to_remove {
+                    if let Err(e) = fsutil::remove_file(&path) {
+                        log::warn!("cannot remove imported {}: {e}", path.display());
+                    }
+                }
+            })
+            .await;
+        }
+        if !deferred_inbox.is_empty() {
+            let mut active = lock(&self.inner.active);
+            for path in &deferred_inbox {
+                active.remove(path);
+            }
         }
         ctx.emit(ImportEvent::Finished {
             job: ctx.job,
@@ -735,11 +755,13 @@ impl Importer {
             a.apply(&mut identity, &base);
         }
         let path = analyzed.path.clone();
-        let outcome = match self.finish_import(ctx, analyzed, identity).await {
-            Ok(o) => o,
-            Err(e) => self.failed(ctx, &path, &e),
+        let (outcome, keep_active) = match self.finish_import(ctx, analyzed, identity).await {
+            Ok(res) => res,
+            Err(e) => (self.failed(ctx, &path, &e), false),
         };
-        lock(&self.inner.active).remove(&path);
+        if !keep_active {
+            lock(&self.inner.active).remove(&path);
+        }
         outcome
     }
 
@@ -1048,13 +1070,15 @@ impl Importer {
         (ready, parked, settled)
     }
 
-    /// Steps 4..9 for an identified file.
+    /// Steps 4..9 for an identified file. Returns `(outcome, keep_active)` where
+    /// `keep_active` is `true` when an Inbox original stays in `active` until
+    /// `run_job` finishes deferred removal or cancellation rollback.
     async fn finish_import(
         &self,
         ctx: &Ctx,
         analyzed: Analyzed,
         identity: Identity,
-    ) -> Result<FileOutcome> {
+    ) -> Result<(FileOutcome, bool)> {
         let inner = self.inner.clone();
         let path = analyzed.path.clone();
         ctx.stage(&path, Stage::Deciding);
@@ -1066,7 +1090,7 @@ impl Importer {
         };
         if let Decision::Duplicate(e) = &early {
             let kept = e.track.id;
-            return Ok(self.report_duplicate(ctx, &analyzed, kept));
+            return Ok((self.report_duplicate(ctx, &analyzed, kept), false));
         }
         // Another song's audio is not imported as this one: refused before
         // any work is spent on it (the commit asks again).
@@ -1100,7 +1124,7 @@ impl Importer {
         let cover = self.prepare_cover(&analyzed, &identity, &album_dir).await;
 
         if self.is_cancelled(ctx.job) {
-            return Ok(FileOutcome::Skipped);
+            return Ok((FileOutcome::Skipped, false));
         }
         ctx.stage(&path, Stage::Converting);
         let prepared = {
@@ -1114,7 +1138,7 @@ impl Importer {
             if let Some(dir) = prepared.tmp.parent() {
                 fsutil::prune_empty_dirs(dir, &inner.cfg.library_dir);
             }
-            return Ok(FileOutcome::Skipped);
+            return Ok((FileOutcome::Skipped, false));
         }
         ctx.stage(&path, Stage::Tagging);
         let committed = {
@@ -1122,13 +1146,31 @@ impl Importer {
             blocking(move || commit(&i, &a, &id, &prepared, c.as_ref())).await?
         };
         match committed {
-            Committed::Duplicate { kept } => Ok(self.report_duplicate(ctx, &analyzed, kept)),
+            Committed::Duplicate { kept } => Ok((self.report_duplicate(ctx, &analyzed, kept), false)),
             Committed::Imported(mut done) => {
                 // Kept while the job runs: a cancel takes it back.
-                if let Some(undo) = done.undo.take()
-                    && let Some(list) = lock(&inner.journal).get_mut(&ctx.job.0)
-                {
-                    list.push(undo);
+                let (keep_active, remove_now) = if let Some(undo) = done.undo.take() {
+                    let deferred = undo.deferred_inbox_remove.clone();
+                    let mut journals = lock(&inner.journal);
+                    if let Some(list) = journals.get_mut(&ctx.job.0) {
+                        list.push(undo);
+                        (deferred.is_some(), None)
+                    } else {
+                        // Standalone confirmation resolution outside a running job:
+                        // no multi-file cancellation rollback will run, so remove now.
+                        (false, deferred)
+                    }
+                } else {
+                    (false, None)
+                };
+                if let Some(inbox_path) = remove_now {
+                    let _ = blocking(move || {
+                        if let Err(e) = fsutil::remove_file(&inbox_path) {
+                            log::warn!("cannot remove imported {}: {e}", inbox_path.display());
+                        }
+                        Ok(())
+                    })
+                    .await;
                 }
                 ctx.stage(&path, Stage::Deriving);
                 // Its row is written with its file ([`register_master`]).
@@ -1141,10 +1183,13 @@ impl Importer {
                     track_id: done.track_id,
                     upgraded: done.upgraded,
                 });
-                Ok(FileOutcome::Imported {
-                    track_id: done.track_id,
-                    upgraded: done.upgraded,
-                })
+                Ok((
+                    FileOutcome::Imported {
+                        track_id: done.track_id,
+                        upgraded: done.upgraded,
+                    },
+                    keep_active,
+                ))
             }
         }
     }

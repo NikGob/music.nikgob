@@ -309,6 +309,15 @@ pub async fn guard(State(sh): State<Arc<Shared>>, mut req: Request, next: Next) 
     next.run(req).await
 }
 
+/// A reachable home-LAN host in the Mesh ring returned to Guest TV clients so
+/// the TV can automatically fail over across Pi, PC, and Phone.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+pub struct TvHostInfo {
+    pub host: String,
+    pub label: String,
+    pub slot: String,
+}
+
 /// `GET /v1/token`: the token of the request.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, utoipa::ToSchema)]
 pub struct TokenInfo {
@@ -321,6 +330,10 @@ pub struct TokenInfo {
     /// What it may do: `read`, `player`, `queue`, `volume`, `duck`,
     /// `output`, `media`, `library`.
     pub rights: Vec<String>,
+    /// Live home-LAN hosts in the Mesh ring (ordered Pi -> PC -> Phone) so TV
+    /// clients automatically keep their failover pool fresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<TvHostInfo>,
 }
 
 /// A preset or an actor as its serde name.
@@ -335,14 +348,92 @@ pub fn token_info(c: &Caller) -> TokenInfo {
         preset: name_of(&c.preset),
         actor: name_of(&c.actor),
         rights: Right::ALL.iter().filter(|r| allowed(c, **r)).map(|r| r.key().to_owned()).collect(),
+        hosts: Vec::new(),
     }
+}
+
+fn parse_lan_v4(raw: &str) -> Option<std::net::Ipv4Addr> {
+    let s = raw.trim();
+    let ip = s
+        .parse::<std::net::Ipv4Addr>()
+        .ok()
+        .or_else(|| s.parse::<std::net::SocketAddr>().ok().and_then(|a| match a {
+            std::net::SocketAddr::V4(v4) => Some(*v4.ip()),
+            std::net::SocketAddr::V6(_) => None,
+        }))
+        .or_else(|| s.split(':').next().and_then(|h| h.parse::<std::net::Ipv4Addr>().ok()))?;
+    let o = ip.octets();
+    let cgnat = o[0] == 100 && (o[1] & 0xc0) == 64;
+    let ics = o[0] == 192 && o[1] == 168 && o[2] == 137;
+    (ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !cgnat && !ics).then_some(ip)
+}
+
+fn ring_hosts_from_state(st: &nikgob_view::ViewState) -> Vec<TvHostInfo> {
+    use nikgob_view::MeshKind;
+    let port = st.api.port;
+    let slot_of = |k: MeshKind| match k {
+        MeshKind::Phone => "phone",
+        MeshKind::Pi | MeshKind::Server => "pi",
+        MeshKind::Pc | MeshKind::Tv => "pc",
+    };
+    let rank_of = |k: MeshKind, online: bool| {
+        let kr = match k {
+            MeshKind::Pi | MeshKind::Server => 0u8,
+            MeshKind::Pc => 1,
+            MeshKind::Phone => 2,
+            MeshKind::Tv => 3,
+        };
+        (u8::from(!online), kr)
+    };
+    let mut ranked: Vec<((u8, u8), TvHostInfo)> = Vec::new();
+    let mut push = |addr: Option<&str>, name: &str, kind: MeshKind, online: bool| {
+        if kind == MeshKind::Tv {
+            return;
+        }
+        let Some(ip) = addr.and_then(parse_lan_v4) else { return };
+        let label = if name.trim().is_empty() { slot_of(kind).to_owned() } else { name.trim().chars().take(48).collect() };
+        ranked.push((
+            rank_of(kind, online),
+            TvHostInfo { host: format!("http://{ip}:{port}"), label, slot: slot_of(kind).to_owned() },
+        ));
+    };
+    let self_addr = if !st.api.address.trim().is_empty() {
+        Some(st.api.address.as_str())
+    } else {
+        st.mesh.this.addr.as_deref()
+    };
+    let self_name = if !st.mesh.name_setting.trim().is_empty() {
+        st.mesh.name_setting.as_str()
+    } else {
+        st.mesh.this.name.as_str()
+    };
+    push(self_addr, self_name, st.mesh.this.kind, true);
+    for node in &st.mesh.nodes {
+        push(node.addr.as_deref(), &node.name, node.kind, node.online);
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.host.cmp(&b.1.host)));
+    let mut out = Vec::new();
+    for (_, entry) in ranked {
+        if !out.iter().any(|h: &TvHostInfo| h.host == entry.host) {
+            out.push(entry);
+        }
+    }
+    out
 }
 
 /// Who the token is and what it may do (the MCP server shows its tools by
 /// it).
 #[utoipa::path(get, path = "/v1/token", tag = "player", responses((status = 200, body = TokenInfo)), security(("bearer" = [])))]
-pub async fn whoami(axum::Extension(caller): axum::Extension<Caller>) -> crate::error::Json<TokenInfo> {
-    crate::error::Json(token_info(&caller))
+pub async fn whoami(
+    State(sh): State<Arc<Shared>>,
+    axum::Extension(caller): axum::Extension<Caller>,
+) -> crate::error::Json<TokenInfo> {
+    let mut info = token_info(&caller);
+    if caller.actor == ApiActor::Guest {
+        let st = sh.rt.state();
+        info.hosts = ring_hosts_from_state(&st);
+    }
+    crate::error::Json(info)
 }
 
 #[cfg(test)]

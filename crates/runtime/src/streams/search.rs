@@ -453,6 +453,54 @@ impl Worker {
                     }
                 }
             }
+            // Deezer does not transliterate Cyrillic queries on its own (e.g.
+            // «моргенштерн» misses «Morgenshtern», «кизару» misses «Kizaru»,
+            // «моргенштерн аристократ» returns nothing). When a Cyrillic query
+            // of 4+ letters found no strong track, or a single-word query found
+            // no exact artist, fall back to its Latin transliteration.
+            if service == Service::Deezer
+                && let Some(lat) = rank::cyrillic_to_latin(&q)
+                && let Ok(r) = &mut result
+            {
+                let rq = rank::Query::new(&q);
+                let has_exact_artist = r
+                    .artists
+                    .iter()
+                    .any(|a| rq.artist(&a.name) >= rank::TOP_EXACT_ARTIST);
+                let has_good_track = r.tracks.iter().any(|t| {
+                    let names: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
+                    rq.track(&t.title, &names, t.album.as_ref().map(|a| a.title.as_str()), t.kind) >= 0.75
+                });
+                if !has_good_track {
+                    match svc.search_top(&lat, Arc::new(|_| {})).await {
+                        Ok(extra) => merge_front(r, extra),
+                        Err(e) => log::debug!("search #{seq}: {service} translit «{lat}» failed: {e}"),
+                    }
+                } else if rq.word_count() == 1 && !has_exact_artist {
+                    match svc.search_kind(&lat, SearchKind::Artists).await {
+                        Ok(artists_res)
+                            if artists_res
+                                .artists
+                                .iter()
+                                .any(|a| rq.artist(&a.name) >= rank::TOP_EXACT_ARTIST) =>
+                        {
+                            let (songs, albums) = tokio::join!(
+                                svc.search_kind(&lat, SearchKind::Songs),
+                                svc.search_kind(&lat, SearchKind::Albums),
+                            );
+                            let extra = StreamSearch {
+                                tracks: songs.map(|x| x.tracks).unwrap_or_default(),
+                                albums: albums.map(|x| x.albums).unwrap_or_default(),
+                                artists: artists_res.artists,
+                                playlists: Vec::new(),
+                            };
+                            merge_front(r, extra);
+                        }
+                        Ok(_) => {}
+                        Err(e) => log::debug!("search #{seq}: {service} translit artists «{lat}» failed: {e}"),
+                    }
+                }
+            }
             match &result {
                 Ok(r) => log::debug!(
                     "search #{seq}: {service} answered in {} ms: {} tracks, {} albums, {} artists, {} playlists",
@@ -602,10 +650,14 @@ impl Worker {
             rebuilt.elapsed().as_millis()
         );
         // Learnt after the section is out: library writes never delay it.
-        if !partial && let Ok(r) = &result {
+        // Tracks are kept in memory on partial answers too so tapping an
+        // already-visible search hit plays right away.
+        if let Ok(r) = &result {
             self.streaming.learn(&r.tracks);
-            for a in &r.albums {
-                self.learn_album(a);
+            if !partial {
+                for a in &r.albums {
+                    self.learn_album(a);
+                }
             }
         }
     }
@@ -781,11 +833,13 @@ impl Worker {
         for (i, row) in lib_rows.into_iter().enumerate() {
             let Some((_, key)) = lib_keys.iter().find(|(id, _)| *id == row.id) else { continue };
             let score = q.track(&row.title, &[row.artist.as_str()], row.album.as_deref(), TrackKind::Song);
+            let original_song = q.is_original_song(&row.title, TrackKind::Song);
             groups.push(Group {
                 key: key.clone(),
                 lib: Some(row.id),
                 row: v::SearchTrack::Library(row),
                 score,
+                original_song,
                 pos: i,
                 origin: 0,
                 prio: 0,
@@ -820,12 +874,14 @@ impl Worker {
                 };
                 let names: Vec<&str> = t.artists.iter().map(|a| a.name.as_str()).collect();
                 let score = q.track(&t.title, &names, t.album.as_ref().map(|a| a.title.as_str()), t.kind);
+                let original_song = q.is_original_song(&t.title, t.kind);
                 let prio = self.play_prio(*service, t.kind);
                 let found = groups
                     .iter_mut()
                     .find(|g| g.key.same(&key) || (linked.is_some() && g.lib == linked));
                 if let Some(g) = found {
                     g.score = g.score.max(score);
+                    g.original_song |= original_song;
                     g.merge(*service, prio, t, linked, &shown, self);
                     continue;
                 }
@@ -835,6 +891,7 @@ impl Worker {
                     lib: linked,
                     row: v::SearchTrack::Stream(row),
                     score,
+                    original_song,
                     pos: i,
                     origin: origin + 1,
                     prio,
@@ -973,6 +1030,46 @@ impl Worker {
                 rank::Top::Album(i) => TopKey::Album(albums[i].4.0.clone(), albums[i].4.1.clone()),
             });
         }
+        // When an artist is the top result, promote that artist's own clean
+        // official songs and albums ahead of unrelated tracks/albums whose
+        // title merely equals the artist's name (e.g. random tracks titled
+        // «Моргенштерн» when searching «моргенштерн»).
+        let top_artist_key: Option<String> = if settled {
+            match &st.frozen_top {
+                Some(TopKey::Artist(k)) => Some(k.clone()),
+                _ => None,
+            }
+        } else {
+            let t_scores: Vec<f64> = track_order.iter().map(|&i| groups[i].score).collect();
+            let a_scores: Vec<f64> = artists.iter().map(|x| x.1).collect();
+            let al_scores: Vec<f64> = albums.iter().map(|x| x.1).collect();
+            match rank::top(&a_scores, &t_scores, &al_scores) {
+                Some(rank::Top::Artist(i)) => Some(artists[i].4.clone()),
+                _ => None,
+            }
+        };
+        if let Some(top_key) = top_artist_key {
+            let mut tracks_boosted = false;
+            for g in &mut groups {
+                if g.original_song && g.key.artist == top_key {
+                    g.score += 0.40;
+                    tracks_boosted = true;
+                }
+            }
+            if tracks_boosted {
+                track_order.sort_by_key(|&i| (std::cmp::Reverse(quant(groups[i].score)), groups[i].origin, groups[i].pos));
+            }
+            let mut albums_boosted = false;
+            for al in &mut albums {
+                if al.4.1 == top_key {
+                    al.1 += 0.80;
+                    albums_boosted = true;
+                }
+            }
+            if albums_boosted {
+                albums.sort_by_key(|x| (std::cmp::Reverse(bucket(x.1)), x.2, x.3));
+            }
+        }
         if settled && first_pick {
             let top_track = match &st.frozen_top {
                 Some(TopKey::Track(k)) => track_order.iter().position(|&i| groups[i].key.same(k)),
@@ -1072,6 +1169,8 @@ struct Group {
     row: v::SearchTrack,
     /// The best score of its copies.
     score: f64,
+    /// True when at least one copy is a clean official song take.
+    original_song: bool,
     /// Its place in the first source that had it.
     pos: usize,
     /// That source: 0 the library, then [`MERGE_ORDER`].
@@ -1126,6 +1225,27 @@ fn fold_yo(s: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+/// Prepends `extra`'s tracks, albums, artists and playlists ahead of `dst`'s
+/// existing entries (deduplicated by remote id).
+fn merge_front(dst: &mut StreamSearch, extra: StreamSearch) {
+    fn prepend_unique<T>(dst: &mut Vec<T>, mut front: Vec<T>, id_of: impl Fn(&T) -> &RemoteId) {
+        if front.is_empty() {
+            return;
+        }
+        let existing = std::mem::take(dst);
+        for item in existing {
+            if !front.iter().any(|x| id_of(x) == id_of(&item)) {
+                front.push(item);
+            }
+        }
+        *dst = front;
+    }
+    prepend_unique(&mut dst.tracks, extra.tracks, |x| &x.id);
+    prepend_unique(&mut dst.albums, extra.albums, |x| &x.id);
+    prepend_unique(&mut dst.artists, extra.artists, |x| &x.id);
+    prepend_unique(&mut dst.playlists, extra.playlists, |x| &x.id);
 }
 
 /// The tracks of a query and of its «ё» spellings as one list: taken in

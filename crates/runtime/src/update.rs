@@ -476,7 +476,7 @@ impl Worker {
 
     /// Periodic hook invoked on the worker's 5-second tick.
     pub(crate) fn updater_tick(&mut self) {
-        if self.effective_offline() || self.state.read().prefs.is_low_bandwidth() || nikgob_view::dev::profile() {
+        if self.effective_offline() || self.effective_low_bandwidth() || nikgob_view::dev::profile() {
             return;
         }
         if !self.updater.due_for_auto_check(Instant::now()) {

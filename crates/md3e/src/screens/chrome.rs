@@ -8,7 +8,7 @@ use egui::{
     Area, Context, Id, Key, Modifiers, Order, Rect, Response, Sense, Stroke, Ui, UiBuilder, Vec2,
     pos2, vec2,
 };
-use nikgob_view::{Command, LikeTarget, NpSlot, Route, TrackRow, ViewState};
+use nikgob_view::{Command, LikeTarget, NpSlot, Route, TrackId, TrackRow, ViewState};
 
 use super::{
     PaneTab,
@@ -143,15 +143,43 @@ pub struct Chrome {
     ask: Option<Ask>,
     ask_text: String,
     vol: Volume,
-    /// A play or pause asked from the interface that the player has not
-    /// shown yet: what to show (playing), and when it was asked. The play
-    /// buttons and the cover show it at once ([`settle_pending_play`]).
+    /// A play or pause asked from the interface for a remote Connect target
+    /// that the peer has not echoed yet: what to show (playing), and when it
+    /// was asked ([`settle_pending_play`]). Never armed for local playback.
     pub pending_play: Option<(bool, f64)>,
+    pending_play_track: Option<TrackId>,
+    buffering_since: Option<f64>,
 }
 
-/// How long a play or pause asked from the interface shows before the
-/// player has said so; past it, what the player says.
+/// How long a play or pause asked for a remote target shows before the peer
+/// has echoed it; past it, what the peer says.
 pub const PENDING_PLAY_S: f64 = 0.8;
+
+/// Brief grace before showing a loading spinner on `Status::Buffering`, so a
+/// short local track switch freezes playback animations without flashing a
+/// single-frame spinner.
+pub const BUFFERING_SPINNER_DELAY_S: f64 = 0.15;
+
+/// Tracks when `buffering` began and reports whether the loading spinner is
+/// due at `now`, along with any remaining grace seconds for scheduling a
+/// repaint.
+pub(crate) fn buffering_spinner_due(since: &mut Option<f64>, buffering: bool, now: f64) -> (bool, Option<f64>) {
+    if !buffering {
+        *since = None;
+        return (false, None);
+    }
+    let start = *since.get_or_insert(now);
+    let elapsed = now - start;
+    if elapsed < 0.0 {
+        *since = Some(now);
+        return (false, Some(BUFFERING_SPINNER_DELAY_S));
+    }
+    if elapsed + 1e-6 >= BUFFERING_SPINNER_DELAY_S {
+        (true, None)
+    } else {
+        (false, Some(BUFFERING_SPINNER_DELAY_S - elapsed))
+    }
+}
 
 /// Whether the player shows itself playing: playing (not another device's
 /// that lost its link) or still opening the stream, as the play button
@@ -193,30 +221,85 @@ pub fn press_previous(ctx: &Context, state: &ViewState, out: &mut Vec<Command>) 
 impl Chrome {
     // ---- play and pause -------------------------------------------------
 
-    /// Once a frame, before anything draws the play state: a press the
-    /// player has caught up with (or that went stale) is let go.
-    pub fn settle_play(&mut self, ctx: &Context, state: &ViewState) {
-        let now = ctx.input(|i| i.time);
-        settle_pending_play(&mut self.pending_play, plays(state), now);
+    /// Clears any optimistic remote play/pause state (e.g. on skip or track change).
+    pub fn clear_pending_play(&mut self) {
+        self.pending_play = None;
+        self.pending_play_track = None;
     }
 
-    /// The press the player has not shown yet, if any: what to show.
+    /// Once a frame, before anything draws the play state: a remote press the
+    /// peer has caught up with (or that was superseded by a track change,
+    /// buffering, local playback, or timeout) is let go, and buffering grace is
+    /// advanced.
+    pub fn settle_play(&mut self, ctx: &Context, state: &ViewState) {
+        let now = ctx.input(|i| i.time);
+        let track = state.player.current.as_ref().map(|t| t.id);
+        let raw_buffering = state.player.status == nikgob_view::Status::Buffering
+            || super::output::reconnecting(state);
+        if state.target.is_none() || track != self.pending_play_track || raw_buffering {
+            self.clear_pending_play();
+        } else {
+            settle_pending_play(&mut self.pending_play, plays(state), now);
+            if self.pending_play.is_none() {
+                self.pending_play_track = None;
+            }
+        }
+        let _ = self.buffering_spinner(ctx, state);
+    }
+
+    /// The press the remote peer has not echoed yet, if any: what to show.
     pub fn pending_play(&self) -> Option<bool> {
         self.pending_play.map(|(target, _)| target)
     }
 
-    /// The play button turns at once, before the player hears of it (the
-    /// command itself may follow later, as a tap on the cover's does).
-    pub fn show_toggled(&mut self, ctx: &Context, state: &ViewState) {
-        if state.player.current.is_none() && state.queue.next.is_empty() {
-            return;
+    /// Optimistic play/pause override for `state`: only active for a remote
+    /// Connect target, never masking `Status::Buffering` or a track switch.
+    pub fn pending_play_for(&self, state: &ViewState) -> Option<bool> {
+        if state.target.is_none()
+            || state.player.status == nikgob_view::Status::Buffering
+            || super::output::reconnecting(state)
+            || self.pending_play_track != state.player.current.as_ref().map(|t| t.id)
+        {
+            return None;
         }
-        let shown = self.pending_play().unwrap_or_else(|| plays(state));
-        self.pending_play = Some((!shown, ctx.input(|i| i.time)));
+        self.pending_play()
     }
 
-    /// Plays or pauses from the interface (the play buttons, Space): the
-    /// button turns at once and the player is told.
+    /// Whether the loading spinner should show for `state` this frame: remote
+    /// reconnects appear immediately, while `Status::Buffering` waits out the
+    /// brief [`BUFFERING_SPINNER_DELAY_S`] grace so fast local skips never
+    /// flash a spinner.
+    pub fn buffering_spinner(&mut self, ctx: &Context, state: &ViewState) -> bool {
+        if super::output::reconnecting(state) {
+            self.buffering_since = None;
+            return true;
+        }
+        let now = ctx.input(|i| i.time);
+        let buffering = state.player.status == nikgob_view::Status::Buffering;
+        let (due, rem) = buffering_spinner_due(&mut self.buffering_since, buffering, now);
+        if let Some(wait) = rem {
+            ctx.request_repaint_after(Duration::from_secs_f64(wait));
+        }
+        due
+    }
+
+    /// Optimistically flips the play button only when controlling a remote
+    /// Connect target; local playback waits for audible state confirmation.
+    pub fn show_toggled(&mut self, ctx: &Context, state: &ViewState) {
+        if state.target.is_none()
+            || state.player.status == nikgob_view::Status::Buffering
+            || super::output::reconnecting(state)
+            || (state.player.current.is_none() && state.queue.next.is_empty())
+        {
+            self.clear_pending_play();
+            return;
+        }
+        let shown = self.pending_play_for(state).unwrap_or_else(|| plays(state));
+        self.pending_play = Some((!shown, ctx.input(|i| i.time)));
+        self.pending_play_track = state.player.current.as_ref().map(|t| t.id);
+    }
+
+    /// Plays or pauses from the interface (the play buttons, Space).
     pub fn toggle_play(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
         self.show_toggled(ctx, state);
         out.push(Command::TogglePlay);
@@ -1025,8 +1108,6 @@ fn paint_vslider(ui: &Ui, rect: Rect, value: f32, max_vol: f32, pressed: bool, h
 mod tests {
     use super::*;
 
-    use nikgob_view::TrackId;
-
     /// A press shows at once, holds until the player shows the same, and
     /// lets go after [`PENDING_PLAY_S`] when the player never does.
     #[test]
@@ -1051,8 +1132,21 @@ mod tests {
         assert!(!plays(&state));
     }
 
-    /// The play buttons and Space turn the button before the player hears of
-    /// them; two presses in a row come back to what plays.
+    fn remote_target() -> nikgob_view::RemoteTarget {
+        nikgob_view::RemoteTarget {
+            node_id: "pi".into(),
+            name: "Raspberry Pi".into(),
+            kind: nikgob_view::MeshKind::Pi,
+            link: nikgob_view::RemoteLink::Live,
+            volume: 0.8,
+            muted: false,
+            how: nikgob_view::RemoteHow::Attached,
+        }
+    }
+
+    /// Local playback never arms optimistic `pending_play`; remote Connect
+    /// targets arm it, undo on double-toggle, never mask `Buffering`, and clear
+    /// on track changes.
     #[test]
     fn toggling_shows_the_other_state_and_a_second_toggle_undoes_it() {
         let ctx = Context::default();
@@ -1061,15 +1155,61 @@ mod tests {
         let mut out = Vec::new();
         chrome.toggle_play(&ctx, &state, &mut out);
         assert_eq!(chrome.pending_play(), None, "nothing to play: nothing shown");
+
+        // Local playback stays locked to audible ViewState.player.status.
         state.player.current = Some(track(true, false));
         state.player.status = nikgob_view::Status::Playing;
         chrome.toggle_play(&ctx, &state, &mut out);
-        assert_eq!(chrome.pending_play(), Some(false), "paused at once");
+        assert_eq!(chrome.pending_play(), None, "local playback must not flip optimistically");
+        assert_eq!(chrome.pending_play_for(&state), None);
+
+        // Remote Connect target keeps optimistic feedback until echoed.
+        state.target = Some(remote_target());
         chrome.toggle_play(&ctx, &state, &mut out);
-        assert_eq!(chrome.pending_play(), Some(true));
+        assert_eq!(chrome.pending_play_for(&state), Some(false), "remote pause shows at once");
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play_for(&state), Some(true));
         chrome.settle_play(&ctx, &state);
         assert_eq!(chrome.pending_play(), None, "back to what plays");
-        assert_eq!(out.iter().filter(|c| matches!(c, Command::TogglePlay)).count(), 3);
+
+        // Remote pending_play never masks Buffering and clears on track switch.
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play_for(&state), Some(false));
+        state.player.status = nikgob_view::Status::Buffering;
+        assert_eq!(chrome.pending_play_for(&state), None, "Buffering must never be masked");
+        chrome.settle_play(&ctx, &state);
+        assert_eq!(chrome.pending_play(), None);
+
+        state.player.status = nikgob_view::Status::Playing;
+        chrome.toggle_play(&ctx, &state, &mut out);
+        assert_eq!(chrome.pending_play_for(&state), Some(false));
+        state.player.current = Some(track(true, false));
+        assert_eq!(chrome.pending_play_for(&state), None, "track switch invalidates pending_play");
+        chrome.settle_play(&ctx, &state);
+        assert_eq!(chrome.pending_play(), None);
+
+        assert_eq!(out.iter().filter(|c| matches!(c, Command::TogglePlay)).count(), 6);
+    }
+
+    #[test]
+    fn buffering_spinner_waits_out_short_local_grace_before_showing() {
+        let mut since = None;
+        let (show, rem) = buffering_spinner_due(&mut since, true, 1.00);
+        assert!(!show);
+        assert!((rem.unwrap() - BUFFERING_SPINNER_DELAY_S).abs() < 1e-6);
+
+        let (show, rem) = buffering_spinner_due(&mut since, true, 1.04);
+        assert!(!show, "40 ms local track switch must not flash a spinner");
+        assert!(rem.is_some());
+
+        let (show, rem) = buffering_spinner_due(&mut since, true, 1.15);
+        assert!(show, "long buffering shows spinner once grace elapses");
+        assert_eq!(rem, None);
+
+        let (show, rem) = buffering_spinner_due(&mut since, false, 1.20);
+        assert!(!show);
+        assert_eq!(rem, None);
+        assert_eq!(since, None);
     }
 
     use crate::screens::pages::{LibraryRowsOf, TrackAct as A, library_track_rows, widgets::{SubId, row_acts, row_items, sub_rows}};

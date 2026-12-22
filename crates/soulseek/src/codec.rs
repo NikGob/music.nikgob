@@ -3,8 +3,15 @@
 //! connection type uses.
 
 use std::io::{self, Read as _, Write as _};
+use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+/// Chunk size used when reading frame payloads incrementally so a 4-byte
+/// length prefix alone can never trigger an immediate multi-megabyte allocation.
+pub(crate) const FRAME_READ_CHUNK: usize = 8 * 1024;
 
 /// The message did not parse: too short, or a count that cannot be right.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -210,16 +217,217 @@ pub fn frame_u8(code: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Reads one length-prefixed frame (code included), refusing frames longer
-/// than `limit`.
+/// Shared aggregate byte budget for concurrently buffered peer frames.
+pub struct FrameBudget {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl FrameBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<FrameReservation> {
+        let mut res = FrameReservation {
+            budget: Arc::clone(self),
+            bytes: 0,
+        };
+        if res.grow(bytes) {
+            Some(res)
+        } else {
+            None
+        }
+    }
+}
+
+/// RAII reservation against a [`FrameBudget`]; released automatically on drop.
+pub struct FrameReservation {
+    budget: Arc<FrameBudget>,
+    bytes: usize,
+}
+
+impl FrameReservation {
+    fn grow(&mut self, extra: usize) -> bool {
+        if extra == 0 {
+            return true;
+        }
+        let mut cur = self.budget.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(extra) else {
+                return false;
+            };
+            if next > self.budget.limit {
+                return false;
+            }
+            match self
+                .budget
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    self.bytes += extra;
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+}
+
+impl Drop for FrameReservation {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
+/// A frame buffer paired with its [`FrameBudget`] reservation.
+pub struct BudgetedFrame {
+    buf: Vec<u8>,
+    _reservation: Option<FrameReservation>,
+}
+
+impl Deref for BudgetedFrame {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+/// Reads `len` bytes incrementally into `buf` (which may already hold `prefix`
+/// bytes) without ever pre-allocating `len` before payload bytes arrive.
+async fn read_body_incremental<R: AsyncRead + Unpin>(
+    r: &mut R,
+    buf: &mut Vec<u8>,
+    len: usize,
+    reservation: &mut Option<FrameReservation>,
+) -> io::Result<()> {
+    while buf.len() < len {
+        let remaining = len - buf.len();
+        let start = buf.len();
+        let free = buf.capacity().saturating_sub(start);
+        let step = if free > 0 {
+            remaining.min(free).min(FRAME_READ_CHUNK)
+        } else {
+            remaining.min(FRAME_READ_CHUNK)
+        };
+        let needed = start + step;
+        if buf.capacity() < needed {
+            let target_cap = buf
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(len);
+            if let Some(res) = reservation.as_mut() {
+                let extra = target_cap.saturating_sub(res.bytes);
+                if !res.grow(extra) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        "peer frame memory budget exceeded",
+                    ));
+                }
+            }
+            buf.reserve_exact(target_cap - buf.len());
+        }
+        buf.resize(needed, 0);
+        let n = r.read(&mut buf[start..needed]).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "early eof"));
+        }
+        buf.truncate(start + n);
+    }
+    Ok(())
+}
+
+/// Reads one length-prefixed frame (code included) incrementally, refusing
+/// frames longer than `limit` and never pre-allocating `len` up front.
 pub async fn read_frame<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> io::Result<Vec<u8>> {
     let len = r.read_u32_le().await? as usize;
     if len > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
     }
-    let mut buf = vec![0; len];
-    r.read_exact(&mut buf).await?;
+    let mut buf = Vec::new();
+    let mut no_budget = None;
+    read_body_incremental(r, &mut buf, len, &mut no_budget).await?;
     Ok(buf)
+}
+
+/// Reads one length-prefixed frame incrementally under a shared [`FrameBudget`].
+pub async fn read_frame_budgeted<R: AsyncRead + Unpin>(
+    r: &mut R,
+    limit: usize,
+    budget: &Arc<FrameBudget>,
+) -> io::Result<BudgetedFrame> {
+    let len = r.read_u32_le().await? as usize;
+    if len > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
+    }
+    let mut reservation = Some(budget.reserve(0).expect("zero reservation"));
+    let mut buf = Vec::new();
+    read_body_incremental(r, &mut buf, len, &mut reservation).await?;
+    Ok(BudgetedFrame {
+        buf,
+        _reservation: reservation,
+    })
+}
+
+/// Reads a `u32`-coded peer frame incrementally under a shared [`FrameBudget`],
+/// checking a per-message-code limit immediately after reading the 4-byte code
+/// and before allocating for the payload.
+pub async fn read_peer_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+    max_limit: usize,
+    budget: &Arc<FrameBudget>,
+    limit_for_code: impl Fn(u32) -> usize,
+) -> io::Result<BudgetedFrame> {
+    let len = r.read_u32_le().await? as usize;
+    if len > max_limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("frame of {len} bytes")));
+    }
+    if len < 4 {
+        let mut reservation = Some(budget.reserve(0).expect("zero reservation"));
+        let mut buf = Vec::new();
+        read_body_incremental(r, &mut buf, len, &mut reservation).await?;
+        return Ok(BudgetedFrame {
+            buf,
+            _reservation: reservation,
+        });
+    }
+    let mut hdr = [0u8; 4];
+    r.read_exact(&mut hdr).await?;
+    let code = u32::from_le_bytes(hdr);
+    let code_limit = limit_for_code(code).min(max_limit);
+    if len > code_limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("peer message {code} frame of {len} bytes exceeds limit {code_limit}"),
+        ));
+    }
+    let initial_cap = len.min(FRAME_READ_CHUNK).max(4);
+    let mut reservation = Some(budget.reserve(initial_cap).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::OutOfMemory, "peer frame memory budget exceeded")
+    })?);
+    let mut buf = Vec::with_capacity(initial_cap);
+    buf.extend_from_slice(&hdr);
+    read_body_incremental(r, &mut buf, len, &mut reservation).await?;
+    Ok(BudgetedFrame {
+        buf,
+        _reservation: reservation,
+    })
 }
 
 pub async fn write_all<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> io::Result<()> {
@@ -301,5 +509,79 @@ mod tests {
         let frame = frame_u32(1, &w.into_inner());
         assert_eq!(&frame[..8], &[0x48, 0, 0, 0, 1, 0, 0, 0]);
         assert_eq!(frame.len(), 0x48 + 4);
+    }
+
+    #[tokio::test]
+    async fn read_frame_does_not_preallocate_huge_frame_on_eof_or_stall() {
+        // 4-byte prefix claiming 16 MiB followed by only 16 bytes then EOF:
+        // incremental reading must stay within a 32 KiB budget instead of
+        // trying to allocate 16 MiB up front.
+        let claimed: u32 = 16 << 20;
+        let mut wire = claimed.to_le_bytes().to_vec();
+        wire.extend_from_slice(&[0xAB; 16]);
+
+        let budget = Arc::new(FrameBudget::new(32 * 1024));
+        let mut cur = &wire[..];
+        let err = read_frame_budgeted(&mut cur, 32 << 20, &budget).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(budget.used(), 0, "budget must be fully released on error");
+
+        // Plain read_frame also rejects cleanly on EOF without huge allocation.
+        let mut cur2 = &wire[..];
+        let err2 = read_frame(&mut cur2, 32 << 20).await.unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn read_frame_budgeted_enforces_aggregate_cap_and_releases_on_drop() {
+        let payload = vec![0x5Au8; 20 * 1024];
+        let mut wire = (payload.len() as u32).to_le_bytes().to_vec();
+        wire.extend_from_slice(&payload);
+
+        let budget = Arc::new(FrameBudget::new(32 * 1024));
+        let mut cur1 = &wire[..];
+        let frame1 = read_frame_budgeted(&mut cur1, 64 * 1024, &budget).await.unwrap();
+        assert_eq!(&*frame1, payload.as_slice());
+        assert!(budget.used() >= payload.len());
+
+        // Second concurrent 20 KiB frame exceeds the 32 KiB aggregate budget.
+        let mut cur2 = &wire[..];
+        let err = read_frame_budgeted(&mut cur2, 64 * 1024, &budget).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+
+        // Dropping the first frame frees the budget completely.
+        drop(frame1);
+        assert_eq!(budget.used(), 0);
+
+        let mut cur3 = &wire[..];
+        let frame3 = read_frame_budgeted(&mut cur3, 64 * 1024, &budget).await.unwrap();
+        assert_eq!(&*frame3, payload.as_slice());
+        drop(frame3);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_peer_frame_enforces_per_code_limit() {
+        let budget = Arc::new(FrameBudget::new(1 << 20));
+        let limit_for = |code: u32| if code == 9 { 512 * 1024 } else { 64 * 1024 };
+
+        // Control frame (code 43) claiming 300 KiB must be rejected after reading only header.
+        let mut bad = (300_000u32).to_le_bytes().to_vec();
+        bad.extend_from_slice(&43u32.to_le_bytes());
+        let mut cur = &bad[..];
+        let err = read_peer_frame(&mut cur, 1 << 20, &budget, limit_for).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(budget.used(), 0);
+
+        // Search response frame (code 9) of 100 KiB succeeds under the same limit function.
+        let body = vec![0x33u8; 100_000];
+        let ok_wire = frame_u32(9, &body);
+        let mut cur_ok = &ok_wire[..];
+        let frame = read_peer_frame(&mut cur_ok, 1 << 20, &budget, limit_for).await.unwrap();
+        let (code, got_body) = split_u32(&frame).unwrap();
+        assert_eq!(code, 9);
+        assert_eq!(got_body, body.as_slice());
+        drop(frame);
+        assert_eq!(budget.used(), 0);
     }
 }

@@ -161,6 +161,10 @@ pub trait Playback: Send {
     fn available(&self) -> bool {
         true
     }
+    /// Whether this backend reports audible-timed `Paused`/`Resumed`/`Started`/`TrackChanged` events.
+    fn audible_transport(&self) -> bool {
+        false
+    }
 }
 
 /// A backend that plays nothing (tests, or when no device is available).
@@ -227,11 +231,20 @@ pub struct RuntimeOptions {
     /// connection, so `ViewState::network_offline` starts `true` before
     /// `start_enrich()` and `start_streams()` run.
     pub initial_network_offline: bool,
+    /// True when the host knows at startup that the active network is metered
+    /// (e.g. Android cellular / hotspot), so `ViewState::network_metered` starts
+    /// `true` and heavy background network passes stay paused.
+    pub initial_network_metered: bool,
     /// True when launched unattended via OS sign-in `--autostart` (minimized
     /// to tray): defers heavy startup builds, disk walks, background compute,
     /// and enrichment until the window opens or an interactive/playback
     /// command arrives.
     pub autostart: bool,
+    /// True on mobile/Android: disables FLAC/lossless acquisition sources
+    /// (Qobuz, Tidal, Monochrome, Junkyard, Soulseek, torrents, Prowlarr,
+    /// background quality upgrades, and FLAC master archiving) and routes
+    /// downloads directly through stream saving (YouTube / Spotify).
+    pub stream_only_downloads: bool,
 }
 
 impl Default for RuntimeOptions {
@@ -240,7 +253,9 @@ impl Default for RuntimeOptions {
             background_compute: true,
             userdata_export: true,
             initial_network_offline: false,
+            initial_network_metered: false,
             autostart: false,
+            stream_only_downloads: false,
         }
     }
 }
@@ -323,6 +338,7 @@ impl Runtime {
         let state = Arc::new(RwLock::new(ViewState {
             prefs: initial_prefs,
             network_offline: options.initial_network_offline,
+            network_metered: options.initial_network_metered,
             home: nikgob_view::HomeView { loading: true, ..Default::default() },
             ..ViewState::default()
         }));
@@ -331,11 +347,8 @@ impl Runtime {
             std::thread::Builder::new()
                 .name("nikgob-runtime".into())
                 .spawn(move || {
-                    let mut w = Worker::new(config, playback, state, wake, in_tx);
+                    let mut w = Worker::new_with(config, playback, state, wake, in_tx, options);
                     w.streaming.schedule = schedule;
-                    w.compute = options.background_compute;
-                    w.userdata_export = options.userdata_export;
-                    w.autostart_deferred = options.autostart;
                     if options.autostart {
                         w.streaming.set_initial_hidden();
                     }

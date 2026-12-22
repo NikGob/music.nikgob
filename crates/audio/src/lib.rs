@@ -139,3 +139,77 @@ pub use types::{
     ByteSource, DecodeError, Event, Interrupter, ItemFx, ItemSource, PcmError, PcmRead, PcmSource,
     PlayItem, Reverb, SpawnError, StreamOpener,
 };
+
+/// Sample-accurate seekable PCM file decoder for progressive streaming transcode
+/// (e.g. serving `.opus` / `.flac` / `.mp3` as standard `audio/wav` to TVs).
+pub struct PcmDecoder {
+    inner: decode::SymphoniaSource,
+    scratch: Vec<f32>,
+}
+
+impl PcmDecoder {
+    /// Opens an audio file (Opus, FLAC, MP3, AAC/M4A, Vorbis, WAV, AIFF, ...).
+    pub fn open(path: &std::path::Path) -> Result<Self, DecodeError> {
+        let inner = decode::open_file(path)?;
+        Ok(Self { inner, scratch: Vec::with_capacity(8192) })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        decode::FrameSource::sample_rate(&self.inner)
+    }
+
+    pub fn channels(&self) -> u16 {
+        decode::FrameSource::channels(&self.inner).clamp(1, 2) as u16
+    }
+
+    pub fn source_channels(&self) -> usize {
+        decode::FrameSource::channels(&self.inner)
+    }
+
+    pub fn total_frames(&self) -> Option<u64> {
+        decode::FrameSource::total_frames(&self.inner)
+    }
+
+    /// Seeks to sample-accurate `frame` on the playable timeline.
+    pub fn seek(&mut self, frame: u64) -> Result<(), DecodeError> {
+        decode::FrameSource::seek(&mut self.inner, frame)
+    }
+
+    /// Reads the next chunk of decoded frames as interleaved 16-bit little-endian
+    /// PCM (mono or stereo, downmixing >2 channels to stereo), appending bytes to
+    /// `out`. Returns `Ok(true)` if any bytes were produced, `Ok(false)` at EOF.
+    pub fn read_i16_le(&mut self, out: &mut Vec<u8>) -> Result<bool, DecodeError> {
+        let src_ch = self.source_channels().max(1);
+        let dst_ch = usize::from(self.channels());
+        loop {
+            self.scratch.clear();
+            match decode::FrameSource::read(&mut self.inner, &mut self.scratch)? {
+                decode::ReadStatus::Data => {
+                    if self.scratch.is_empty() {
+                        continue;
+                    }
+                    let frames = self.scratch.len() / src_ch;
+                    out.reserve(frames * dst_ch * 2);
+                    if src_ch == dst_ch {
+                        for &s in &self.scratch {
+                            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            out.extend_from_slice(&v.to_le_bytes());
+                        }
+                    } else {
+                        for f in self.scratch.chunks_exact(src_ch) {
+                            let l = (f[0].clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            let r = (f.get(1).copied().unwrap_or(f[0]).clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            out.extend_from_slice(&l.to_le_bytes());
+                            if dst_ch == 2 {
+                                out.extend_from_slice(&r.to_le_bytes());
+                            }
+                        }
+                    }
+                    return Ok(true);
+                }
+                decode::ReadStatus::Pending => continue,
+                decode::ReadStatus::Eof => return Ok(false),
+            }
+        }
+    }
+}

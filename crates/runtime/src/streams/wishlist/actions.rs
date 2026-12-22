@@ -35,6 +35,18 @@ impl Worker {
     }
 
     pub(crate) fn wish_download(&mut self, select: &v::WishlistSelect) {
+        if self.stream_only_downloads {
+            let mut tracks = Vec::new();
+            for item in self.select(select) {
+                if matches!(item.status, WishlistStatus::Waiting | WishlistStatus::NoTorrent | WishlistStatus::Failed) {
+                    tracks.extend(self.targets_of(&item));
+                }
+            }
+            if !tracks.is_empty() {
+                self.save_tracks_from_youtube_checked(&tracks);
+            }
+            return;
+        }
         let mut n = 0;
         for item in self.select(select) {
             if matches!(item.status, WishlistStatus::Waiting | WishlistStatus::NoTorrent | WishlistStatus::Failed) {
@@ -163,6 +175,16 @@ impl Worker {
     /// `Command::WishlistUndoDismiss`: a «Не качать» of items of several
     /// kinds taken back at once.
     pub(crate) fn wish_undo_dismiss(&mut self, restore: &[WishlistId], tracks: &[TrackId], albums: &[ReleaseId]) {
+        if self.stream_only_downloads {
+            for &r in albums {
+                self.save_release_from_youtube(r);
+            }
+            if !tracks.is_empty() {
+                self.save_tracks_from_youtube_checked(tracks);
+            }
+            self.refresh_stream_page();
+            return;
+        }
         for &r in albums {
             let _ = self.wish_release_now(r);
         }
@@ -196,6 +218,10 @@ impl Worker {
     }
 
     pub(crate) fn wish_retry(&mut self, id: WishlistId) {
+        if self.stream_only_downloads {
+            self.wish_save_from_youtube(id);
+            return;
+        }
         self.streaming.wish.later.remove(&id);
         self.streaming.wish.retry_only.remove(&id);
         self.streaming.wish.asked.remove(&id);
@@ -230,6 +256,20 @@ impl Worker {
     /// Everything not found (or only saved from YouTube) is searched for
     /// again, in every source that is on now.
     pub(crate) fn wish_retry_all(&mut self, manual: bool) {
+        if self.stream_only_downloads {
+            let mut tracks = Vec::new();
+            for status in [WishlistStatus::NoTorrent, WishlistStatus::Failed] {
+                for item in self.lib.list_wishlist_by_status(status).unwrap_or_default() {
+                    if item.origin != WishlistOrigin::Upgrade {
+                        tracks.extend(self.targets_of(&item));
+                    }
+                }
+            }
+            if !tracks.is_empty() {
+                self.save_tracks_from_youtube_checked(&tracks);
+            }
+            return;
+        }
         let now = Self::now();
         let mut n = 0;
         for status in [WishlistStatus::NoTorrent, WishlistStatus::Failed] {
@@ -370,6 +410,39 @@ impl Worker {
             .collect()
     }
 
+    /// Transitions a pending YouTube-save wishlist item out of `Searching`/`Waiting`
+    /// when YouTube resolution could not complete (rate limit, missing track, or
+    /// service disabled), so it never wedges in `Searching`.
+    pub(crate) fn fail_youtube_save_resolve(&mut self, id: WishlistId, reason: Option<String>, toast: bool) {
+        let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
+        if matches!(item.status, WishlistStatus::Searching | WishlistStatus::Waiting) {
+            if self.stream_only_downloads {
+                self.set_item(id, |i| {
+                    i.status = WishlistStatus::Failed;
+                    i.next_try_at = None;
+                    i.note = Some(note_code(WishNote::SaveFailed));
+                });
+                let what = self.item_title(id);
+                let err = reason
+                    .clone()
+                    .unwrap_or_else(|| nikgob_core::i18n::errors_in(self.locale()).not_found_on_youtube.to_owned());
+                self.wish_line(id, what, StoredLine::SavingFromYoutube.encode(), Some(err));
+            } else {
+                self.set_item(id, |i| {
+                    i.status = WishlistStatus::NoTorrent;
+                    i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                    i.note = Some(note_code(WishNote::SaveFailed));
+                });
+            }
+            self.publish_wishlist();
+        }
+        if toast {
+            let msg = reason
+                .unwrap_or_else(|| nikgob_core::i18n::errors_in(self.locale()).not_found_on_youtube.to_owned());
+            self.toast_err(msg, None);
+        }
+    }
+
     fn start_track_youtube_save(
         &mut self,
         id: WishlistId,
@@ -384,7 +457,10 @@ impl Worker {
             return YoutubeSaveStart::Downloading;
         }
         if self.streaming.save_after_resolve.get(&track) == Some(&id) {
-            return YoutubeSaveStart::Resolving;
+            if self.is_resolving_on(track, Service::Youtube) || self.is_retrying_on(track, Service::Youtube) {
+                return YoutubeSaveStart::Resolving;
+            }
+            self.streaming.save_after_resolve.remove(&track);
         }
         let source = self
             .lib
@@ -398,24 +474,37 @@ impl Worker {
             let just_resolved = item.as_ref().is_some_and(|i| {
                 i.status == WishlistStatus::Searching && i.note.as_deref() == Some(WishNote::SavingYoutube.code())
             });
-            if !just_resolved && self.can_resolve(track) {
+            if !just_resolved && self.can_resolve(track) && self.begin_resolve(track) {
                 self.set_item(id, |i| {
                     i.status = WishlistStatus::Searching;
                     i.note = Some(note_code(WishNote::SavingYoutube));
                 });
                 self.streaming.save_after_resolve.insert(track, id);
-                self.begin_resolve(track);
                 if toast_each {
                     self.toast_work(nikgob_core::i18n::errors_in(self.locale()).finding_on_youtube, None);
                 }
                 return YoutubeSaveStart::Resolving;
             }
+            if self.streaming.save_after_resolve.get(&track) == Some(&id) {
+                self.streaming.save_after_resolve.remove(&track);
+            }
             if item.as_ref().is_some_and(|i| matches!(i.status, WishlistStatus::Searching | WishlistStatus::Waiting)) {
-                self.set_item(id, |i| {
-                    i.status = WishlistStatus::NoTorrent;
-                    i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
-                    i.note = Some(note_code(WishNote::SaveFailed));
-                });
+                if self.stream_only_downloads {
+                    self.set_item(id, |i| {
+                        i.status = WishlistStatus::Failed;
+                        i.next_try_at = None;
+                        i.note = Some(note_code(WishNote::SaveFailed));
+                    });
+                    let what = self.item_title(id);
+                    let err = nikgob_core::i18n::errors_in(self.locale()).not_found_on_youtube.to_owned();
+                    self.wish_line(id, what, StoredLine::SavingFromYoutube.encode(), Some(err));
+                } else {
+                    self.set_item(id, |i| {
+                        i.status = WishlistStatus::NoTorrent;
+                        i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                        i.note = Some(note_code(WishNote::SaveFailed));
+                    });
+                }
             }
             if toast_each {
                 self.toast_err(nikgob_core::i18n::errors_in(self.locale()).not_found_on_youtube, None);
@@ -448,7 +537,8 @@ impl Worker {
         &mut self,
         tracks: &[TrackId],
         yt: Arc<dyn nikgob_core::streaming::StreamService>,
-    ) {
+        announce: bool,
+    ) -> bool {
         let mut seen = HashSet::new();
         let targets: Vec<TrackId> = tracks
             .iter()
@@ -457,14 +547,16 @@ impl Worker {
             .filter(|t| !self.lib.get_track_row(*t).ok().flatten().is_some_and(|r| r.is_downloaded()))
             .collect();
         if targets.is_empty() {
-            self.toast_info(nikgob_core::i18n::errors_in(self.locale()).everything_downloaded, None);
-            return;
+            if announce {
+                self.toast_info(nikgob_core::i18n::errors_in(self.locale()).everything_downloaded, None);
+            }
+            return false;
         }
         if targets.len() == 1 {
             let track = targets[0];
-            let Some(wid) = self.ensure_track_wish_for_youtube(track) else { return };
-            let res = self.start_track_youtube_save(wid, track, yt, None, true);
-            if res == YoutubeSaveStart::Downloading {
+            let Some(wid) = self.ensure_track_wish_for_youtube(track) else { return false };
+            let res = self.start_track_youtube_save(wid, track, yt, None, announce);
+            if announce && res == YoutubeSaveStart::Downloading {
                 let loc = self.locale();
                 let open = nikgob_core::i18n::common_in(loc).open;
                 self.toast_open(
@@ -476,7 +568,7 @@ impl Worker {
             }
             self.publish_wishlist();
             self.publish_running();
-            return;
+            return res != YoutubeSaveStart::NotFound;
         }
         let limit = Arc::new(tokio::sync::Semaphore::new(4));
         let (mut started, mut resolving) = (0usize, 0usize);
@@ -490,33 +582,100 @@ impl Worker {
         }
         self.publish_wishlist();
         self.publish_running();
-        let loc = self.locale();
-        let err = nikgob_core::i18n::errors_in(loc);
         let total = started + resolving;
-        if total == 0 {
-            self.toast_err(err.not_found_on_youtube, None);
-        } else if started == 0 {
-            self.toast_work(err.finding_on_youtube, None);
-        } else {
-            let open = nikgob_core::i18n::common_in(loc).open;
-            let text = format!(
-                "{}: {}",
-                nikgob_core::i18n::downloads_in(loc).save_from_youtube,
-                nikgob_core::i18n::tracks_count_in(loc, total as u64)
-            );
-            self.toast_open(
-                v::ToastKind::Info,
-                text,
-                open,
-                v::Link::Route(v::Route::Downloads(v::DownloadsTab::Active)),
-            );
+        if announce {
+            let loc = self.locale();
+            let err = nikgob_core::i18n::errors_in(loc);
+            if total == 0 {
+                self.toast_err(err.not_found_on_youtube, None);
+            } else if started == 0 {
+                self.toast_work(err.finding_on_youtube, None);
+            } else {
+                let open = nikgob_core::i18n::common_in(loc).open;
+                let text = format!(
+                    "{}: {}",
+                    nikgob_core::i18n::downloads_in(loc).save_from_youtube,
+                    nikgob_core::i18n::tracks_count_in(loc, total as u64)
+                );
+                self.toast_open(
+                    v::ToastKind::Info,
+                    text,
+                    open,
+                    v::Link::Route(v::Route::Downloads(v::DownloadsTab::Active)),
+                );
+            }
         }
+        total > 0
+    }
+
+    pub(super) fn save_tracks_from_youtube_checked(&mut self, tracks: &[TrackId]) {
+        if self.effective_offline() {
+            self.toast_err(nikgob_core::i18n::update_in(self.locale()).offline, None);
+            return;
+        }
+        let err = nikgob_core::i18n::errors_in(self.locale());
+        let Some(yt) = self.service(Service::Youtube) else {
+            self.toast_err(err.youtube_disabled, None);
+            return;
+        };
+        self.save_tracks_from_youtube(tracks, yt, true);
+    }
+
+    pub(super) fn save_tracks_from_youtube_auto(&mut self, tracks: &[TrackId]) -> bool {
+        if self.effective_offline() {
+            return false;
+        }
+        let Some(yt) = self.service(Service::Youtube) else {
+            return false;
+        };
+        self.save_tracks_from_youtube(tracks, yt, false)
+    }
+
+    pub(super) fn save_release_from_youtube_auto(&mut self, release: ReleaseId) -> bool {
+        if self.effective_offline() {
+            return false;
+        }
+        let Some(yt) = self.service(Service::Youtube) else {
+            return false;
+        };
+        let tracks = self.release_tracks_for_youtube(release, true);
+        if tracks.is_empty() {
+            return false;
+        }
+        let started = self.save_tracks_from_youtube(&tracks, yt, false);
+        if started {
+            self.refresh_stream_page();
+        }
+        started
+    }
+
+    pub(super) fn save_whole_release_from_youtube(&mut self, release: ReleaseId) {
+        if self.effective_offline() {
+            self.toast_err(nikgob_core::i18n::update_in(self.locale()).offline, None);
+            return;
+        }
+        let err = nikgob_core::i18n::errors_in(self.locale());
+        let Some(yt) = self.service(Service::Youtube) else {
+            self.toast_err(err.youtube_disabled, None);
+            return;
+        };
+        let tracks = self.release_tracks_for_youtube(release, false);
+        if tracks.is_empty() {
+            self.toast_info(err.everything_downloaded, None);
+            return;
+        }
+        self.save_tracks_from_youtube(&tracks, yt, true);
     }
 
     pub(crate) fn wish_save_from_youtube(&mut self, id: WishlistId) {
         let Some(item) = self.lib.get_wishlist_item(id).ok().flatten() else { return };
         let err = nikgob_core::i18n::errors_in(self.locale());
         let Some(yt) = self.service(Service::Youtube) else {
+            if item.status == WishlistStatus::Searching
+                && item.note.as_deref() == Some(WishNote::SavingYoutube.code())
+            {
+                self.fail_youtube_save_resolve(id, Some(err.youtube_disabled.to_owned()), false);
+            }
             self.toast_err(err.youtube_disabled, None);
             return;
         };
@@ -535,13 +694,13 @@ impl Worker {
                 self.toast_info(err.everything_downloaded, None);
                 return;
             }
-            if matches!(item.status, WishlistStatus::Waiting | WishlistStatus::Failed) {
+            if !self.stream_only_downloads && matches!(item.status, WishlistStatus::Waiting | WishlistStatus::Failed) {
                 self.set_item(id, |i| {
                     i.status = WishlistStatus::NoTorrent;
                     i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
                 });
             }
-            self.save_tracks_from_youtube(&tracks, yt);
+            self.save_tracks_from_youtube(&tracks, yt, true);
             return;
         }
         let Some(track) = item.track_id else {
@@ -558,15 +717,14 @@ impl Worker {
     }
 
     pub(crate) fn save_track_from_youtube(&mut self, track: TrackId) {
-        let err = nikgob_core::i18n::errors_in(self.locale());
-        let Some(yt) = self.service(Service::Youtube) else {
-            self.toast_err(err.youtube_disabled, None);
-            return;
-        };
-        self.save_tracks_from_youtube(&[track], yt);
+        self.save_tracks_from_youtube_checked(&[track]);
     }
 
     pub(crate) fn save_release_from_youtube(&mut self, release: ReleaseId) {
+        if self.effective_offline() {
+            self.toast_err(nikgob_core::i18n::update_in(self.locale()).offline, None);
+            return;
+        }
         let err = nikgob_core::i18n::errors_in(self.locale());
         let Some(yt) = self.service(Service::Youtube) else {
             self.toast_err(err.youtube_disabled, None);
@@ -577,11 +735,15 @@ impl Worker {
             self.toast_info(err.everything_downloaded, None);
             return;
         }
-        self.save_tracks_from_youtube(&tracks, yt);
+        self.save_tracks_from_youtube(&tracks, yt, true);
         self.refresh_stream_page();
     }
 
     pub(crate) fn save_stream_from_youtube(&mut self, remotes: &[nikgob_core::streaming::RemoteId]) {
+        if self.effective_offline() {
+            self.toast_err(nikgob_core::i18n::update_in(self.locale()).offline, None);
+            return;
+        }
         let err = nikgob_core::i18n::errors_in(self.locale());
         let Some(yt) = self.service(Service::Youtube) else {
             self.toast_err(err.youtube_disabled, None);
@@ -596,7 +758,7 @@ impl Worker {
             return;
         }
         let ids = self.upsert_streams(&known);
-        self.save_tracks_from_youtube(&ids, yt);
+        self.save_tracks_from_youtube(&ids, yt, true);
         self.refresh_stream_page();
     }
 
@@ -619,22 +781,53 @@ impl Worker {
                     wishlist: Some(id),
                     ..ImportTargets::default()
                 };
-                if self.import_for(vec![path.clone()], StoredLine::SavingFromYoutube.encode(), SourceOrigin::Stream, targets) {
+                let title = if self.stream_only_downloads {
+                    self.item_title(id)
+                } else {
+                    StoredLine::SavingFromYoutube.encode()
+                };
+                if self.import_for(vec![path.clone()], title, SourceOrigin::Stream, targets) {
                     self.streaming.wish.saving.insert(path, id);
                 } else {
-                    // The import did not take it: the copy goes, the item is
-                    // «не нашёл» (searched again in a week).
+                    // The import did not take it: the copy goes.
                     let _ = std::fs::remove_file(&path);
-                    self.set_item(id, |i| {
-                        i.status = WishlistStatus::NoTorrent;
-                        i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
-                        i.note = Some(note_code(if quiet { WishNote::NotFound } else { WishNote::SaveFailed }));
-                    });
+                    if self.stream_only_downloads {
+                        self.set_item(id, |i| {
+                            i.status = WishlistStatus::Failed;
+                            i.next_try_at = None;
+                            i.note = Some(note_code(WishNote::SaveFailed));
+                        });
+                        let what = self.item_title(id);
+                        let err = nikgob_core::i18n::errors_in(self.locale()).import_unavailable.to_owned();
+                        self.wish_line(id, what, StoredLine::SavingFromYoutube.encode(), Some(err));
+                    } else {
+                        self.set_item(id, |i| {
+                            i.status = WishlistStatus::NoTorrent;
+                            i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                            i.note = Some(note_code(if quiet { WishNote::NotFound } else { WishNote::SaveFailed }));
+                        });
+                    }
                     self.publish_wishlist();
                 }
             }
             Err(e) => {
                 log::warn!("saving from YouTube: {e}");
+                if self.stream_only_downloads {
+                    let loc = self.locale();
+                    let msg = nikgob_core::i18n::ErrorStrings::youtube_save_failed_in(loc, &super::super::error_text_in(&e, loc));
+                    if !quiet {
+                        self.toast_err(msg.clone(), None);
+                    }
+                    let what = self.item_title(id);
+                    self.wish_line(id, what, StoredLine::SavingFromYoutube.encode(), Some(msg));
+                    self.set_item(id, |i| {
+                        i.status = WishlistStatus::Failed;
+                        i.next_try_at = None;
+                        i.note = Some(note_code(WishNote::SaveFailed));
+                    });
+                    self.publish_wishlist();
+                    return;
+                }
                 // A save the fallback started by itself is quiet: no toast,
                 // and the item just stays «не нашёл» as it would have been.
                 if quiet {
@@ -657,7 +850,9 @@ impl Worker {
             }
         }
         // A slot freed: the next queued fallback save may start.
-        self.yt_fallback_next();
+        if !self.stream_only_downloads {
+            self.yt_fallback_next();
+        }
     }
 
     pub(crate) fn wish_attach(&mut self, id: WishlistId, what: v::WishlistAttach) {
@@ -678,6 +873,7 @@ impl Worker {
                 let targets = self.item_targets(&item, false);
                 self.import_for(vec![dir], StoredLine::ImportForWishlist.encode(), SourceOrigin::Inbox, targets)
             }
+            v::WishlistAttach::TorrentFile(_) | v::WishlistAttach::Magnet(_) if self.stream_only_downloads => false,
             v::WishlistAttach::TorrentFile(path) => match std::fs::read(&path) {
                 Ok(bytes) => {
                     self.add_payload_for(TorrentPayload::TorrentFile(bytes), None, None, Some(id));
@@ -865,5 +1061,405 @@ mod youtube_save_tests {
                     .is_some_and(|s| s.kind.is_local() && s.quality_score == score::SAVED_STREAM)
             })
         });
+    }
+
+    #[test]
+    fn stream_only_downloads_routes_commands_to_youtube_and_cleans_stale_flac_wishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let yt = FakeService::youtube().logged_out();
+        let sp = FakeService::spotify().logged_out();
+
+        // Pre-populate stale FLAC / Upgrade wishlist rows as an upgraded Android install would have.
+        let mut stale_flac = WishlistItem::new(WishlistStatus::New, nikgob_library::now_ms());
+        stale_flac.origin = WishlistOrigin::Manual;
+        stale_flac.title = Some("самокрутки".into());
+        stale_flac.artist = Some("CUPSIZE".into());
+        lib.put_wishlist_item(&stale_flac).unwrap();
+        let mut stale_upgrade = WishlistItem::new(WishlistStatus::NoTorrent, nikgob_library::now_ms());
+        stale_upgrade.origin = WishlistOrigin::Upgrade;
+        stale_upgrade.title = Some("old mp3".into());
+        lib.put_wishlist_item(&stale_upgrade).unwrap();
+
+        let sp_tracks: Vec<TrackId> = ["sp-discovery-1", "sp-discovery-2"]
+            .iter()
+            .map(|id| {
+                let t = sp.tracks().into_iter().find(|t| t.id.id == *id).unwrap();
+                lib.upsert_stream_track(&t).unwrap()
+            })
+            .collect();
+        let sp_release = lib.get_track(sp_tracks[0]).unwrap().unwrap().release_id.unwrap();
+        let single_yt = yt.tracks().into_iter().find(|t| t.id.id == "yt-michi-1").unwrap();
+        let single_id = lib.upsert_stream_track(&single_yt).unwrap();
+
+        let mut cfg = crate::ImportConfig::with_root(dir.path());
+        cfg.skip_masters = true;
+        cfg.stream_downloads_permanent = true;
+        for d in [&cfg.library_dir, &cfg.inbox_dir, &cfg.downloads_dir, &cfg.trash_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let rt = crate::Runtime::start_with(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: vec![Arc::new(yt), Arc::new(sp)],
+                library_dir: cfg.library_dir.clone(),
+                prefs: v::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: Some(crate::ImportSetup {
+                    config: cfg,
+                    metadata: None,
+                    watch_inbox: false,
+                    torrent_state_dir: dir.path().join("torrent-state"),
+                    torrent_offline: true,
+                    models_dir: None,
+                }),
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(|| {}),
+            crate::StreamSchedule::default(),
+            crate::RuntimeOptions {
+                stream_only_downloads: true,
+                background_compute: false,
+                userdata_export: false,
+                ..crate::RuntimeOptions::default()
+            },
+        );
+
+        wait_state(&rt, "stream-only mode initialized", |s| {
+            s.downloads.sources.is_empty() && s.downloads.wishlist.can_search
+        });
+        assert!(lib.get_wishlist_item(stale_flac.id).unwrap().is_none(), "stale FLAC wish must be cleaned");
+        assert!(lib.get_wishlist_item(stale_upgrade.id).unwrap().is_none(), "stale upgrade wish must be cleaned");
+
+        rt.send(Command::DownloadRelease(sp_release));
+        rt.send(Command::DownloadTracks(vec![single_id]));
+        let all = [sp_tracks[0], sp_tracks[1], single_id];
+        wait_until("all Spotify & YouTube downloads saved permanently", || {
+            all.iter().all(|&t| {
+                lib.active_source(t)
+                    .unwrap()
+                    .is_some_and(|s| s.kind.is_local() && s.quality_score > score::SAVED_STREAM)
+            })
+        });
+        wait_until("wishlist items settled as Done (not NoTorrent)", || {
+            all.iter().all(|&t| {
+                lib.wishlist_for_track(t)
+                    .unwrap()
+                    .iter()
+                    .all(|w| w.status == WishlistStatus::Done)
+            })
+        });
+        rt.shutdown();
+    }
+
+    #[test]
+    fn stream_only_restart_preserves_pending_confirmations_and_stream_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let yt = FakeService::youtube().logged_out();
+        let sp = FakeService::spotify().logged_out();
+
+        let sp_tracks: Vec<TrackId> = [
+            "sp-discovery-1",
+            "sp-discovery-2",
+            "sp-discovery-3",
+            "sp-discovery-4",
+            "sp-gruppa-1",
+        ]
+        .iter()
+        .map(|id| {
+            let t = sp.tracks().into_iter().find(|t| t.id.id == *id).unwrap();
+            lib.upsert_stream_track(&t).unwrap()
+        })
+        .collect();
+        let sp_release = lib.get_track(sp_tracks[0]).unwrap().unwrap().release_id.unwrap();
+
+        let mut cfg = crate::ImportConfig::with_root(dir.path());
+        cfg.skip_masters = true;
+        cfg.stream_downloads_permanent = true;
+        for d in [&cfg.library_dir, &cfg.inbox_dir, &cfg.downloads_dir, &cfg.trash_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        // Legacy obsolete rows that MUST be pruned.
+        let mut stale_flac = WishlistItem::new(WishlistStatus::New, nikgob_library::now_ms());
+        stale_flac.origin = WishlistOrigin::Manual;
+        stale_flac.title = Some("legacy flac".into());
+        lib.put_wishlist_item(&stale_flac).unwrap();
+
+        let mut stale_upgrade = WishlistItem::new(WishlistStatus::NoTorrent, nikgob_library::now_ms());
+        stale_upgrade.origin = WishlistOrigin::Upgrade;
+        stale_upgrade.track_id = Some(sp_tracks[0]);
+        lib.put_wishlist_item(&stale_upgrade).unwrap();
+
+        let mut stale_album = WishlistItem::new(WishlistStatus::NoTorrent, nikgob_library::now_ms());
+        stale_album.scope = WishlistScope::Album;
+        stale_album.release_id = Some(sp_release);
+        lib.put_wishlist_item(&stale_album).unwrap();
+
+        // Stream-save items that MUST survive restart (interrupted ones reconciled to retryable Waiting).
+        let mut waiting_save = WishlistItem::new(WishlistStatus::Waiting, nikgob_library::now_ms());
+        waiting_save.track_id = Some(sp_tracks[0]);
+        lib.put_wishlist_item(&waiting_save).unwrap();
+
+        let mut failed_save = WishlistItem::new(WishlistStatus::Failed, nikgob_library::now_ms());
+        failed_save.track_id = Some(sp_tracks[1]);
+        failed_save.note = Some(note_code(WishNote::SaveFailed));
+        lib.put_wishlist_item(&failed_save).unwrap();
+
+        let mut interrupted_dl = WishlistItem::new(WishlistStatus::Downloading, nikgob_library::now_ms());
+        interrupted_dl.track_id = Some(sp_tracks[2]);
+        interrupted_dl.note = Some(note_code(WishNote::SavingYoutube));
+        lib.put_wishlist_item(&interrupted_dl).unwrap();
+
+        let mut interrupted_search = WishlistItem::new(WishlistStatus::Searching, nikgob_library::now_ms());
+        interrupted_search.track_id = Some(sp_tracks[3]);
+        interrupted_search.note = Some(note_code(WishNote::SavingYoutube));
+        lib.put_wishlist_item(&interrupted_search).unwrap();
+
+        // Pending confirmation item + staged file in `downloads/.sources/<wid>/staged.opus`:
+        // both DB row and staged file MUST survive stream-only restart!
+        let mut confirm_wish = WishlistItem::new(WishlistStatus::Confirm, nikgob_library::now_ms());
+        confirm_wish.track_id = Some(sp_tracks[4]);
+        confirm_wish.note = Some(note_code(WishNote::FilesWait));
+        lib.put_wishlist_item(&confirm_wish).unwrap();
+
+        let sources_root = cfg.downloads_dir.join(SOURCES_DIR);
+        let staged_dir = sources_root.join(confirm_wish.id.to_string());
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        let staged_file = staged_dir.join("staged.opus");
+        std::fs::write(&staged_file, b"staged audio payload").unwrap();
+        let payload = serde_json::json!({
+            "origin": SourceOrigin::Stream,
+            "targets": ImportTargets {
+                wishlist: Some(confirm_wish.id),
+                ..ImportTargets::default()
+            },
+            "tags": {
+                "title": "Staged Song",
+                "artist": "Кино",
+                "album": null,
+                "year": null,
+                "track_no": null,
+                "duration_ms": null,
+                "quality": null
+            },
+            "choices": [{ "kind": "tags" }],
+            "job_started": null
+        })
+        .to_string();
+        lib.put_confirm_item(&staged_file.to_string_lossy(), Some(confirm_wish.id), &payload).unwrap();
+
+        // Unreferenced stale directory in `downloads/.sources` should still be cleaned up.
+        let orphan_dir = sources_root.join("orphan-stale-download");
+        std::fs::create_dir_all(&orphan_dir).unwrap();
+        std::fs::write(orphan_dir.join("junk.flac"), b"junk").unwrap();
+
+        let rt = crate::Runtime::start_with(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: vec![Arc::new(yt), Arc::new(sp)],
+                library_dir: cfg.library_dir.clone(),
+                prefs: v::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: Some(crate::ImportSetup {
+                    config: cfg,
+                    metadata: None,
+                    watch_inbox: false,
+                    torrent_state_dir: dir.path().join("torrent-state"),
+                    torrent_offline: true,
+                    models_dir: None,
+                }),
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(|| {}),
+            crate::StreamSchedule::default(),
+            crate::RuntimeOptions {
+                stream_only_downloads: true,
+                background_compute: false,
+                userdata_export: false,
+                ..crate::RuntimeOptions::default()
+            },
+        );
+
+        wait_state(&rt, "stream-only startup wishlist loaded", |s| s.downloads.wishlist.loaded);
+
+        assert!(lib.get_wishlist_item(stale_flac.id).unwrap().is_none(), "legacy New wish must be pruned");
+        assert!(lib.get_wishlist_item(stale_upgrade.id).unwrap().is_none(), "legacy Upgrade wish must be pruned");
+        assert!(lib.get_wishlist_item(stale_album.id).unwrap().is_none(), "legacy Album wish must be pruned");
+
+        assert_eq!(
+            lib.get_wishlist_item(waiting_save.id).unwrap().map(|i| i.status),
+            Some(WishlistStatus::Waiting),
+            "waiting stream save must survive restart"
+        );
+        let kept_failed = lib.get_wishlist_item(failed_save.id).unwrap().expect("failed stream save must survive");
+        assert_eq!(kept_failed.status, WishlistStatus::Failed);
+        assert_eq!(kept_failed.note.as_deref(), Some(WishNote::SaveFailed.code()));
+
+        assert_eq!(
+            lib.get_wishlist_item(interrupted_dl.id).unwrap().map(|i| i.status),
+            Some(WishlistStatus::Waiting),
+            "interrupted Downloading stream save must reconcile to retryable Waiting"
+        );
+        assert_eq!(
+            lib.get_wishlist_item(interrupted_search.id).unwrap().map(|i| i.status),
+            Some(WishlistStatus::Waiting),
+            "interrupted Searching stream save must reconcile to retryable Waiting"
+        );
+
+        assert_eq!(
+            lib.get_wishlist_item(confirm_wish.id).unwrap().map(|i| i.status),
+            Some(WishlistStatus::Confirm),
+            "pending confirmation wishlist item must survive restart"
+        );
+        assert!(staged_file.exists(), "staged confirmation file in downloads/.sources must survive restart");
+        assert!(!orphan_dir.exists(), "unreferenced orphan directory in downloads/.sources should be pruned");
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn save_after_resolve_recovers_from_short_and_long_rate_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let yt = Arc::new(FakeService::youtube().logged_out());
+        let sp = Arc::new(FakeService::spotify().logged_out());
+
+        let t_short = lib
+            .upsert_stream_track(&sp.tracks().into_iter().find(|t| t.id.id == "sp-discovery-1").unwrap())
+            .unwrap();
+        let t_long = lib
+            .upsert_stream_track(&sp.tracks().into_iter().find(|t| t.id.id == "sp-discovery-2").unwrap())
+            .unwrap();
+
+        let (rt, _cfg) = rig(
+            &lib,
+            vec![Arc::clone(&yt) as Arc<dyn StreamService>, Arc::clone(&sp) as Arc<dyn StreamService>],
+            dir.path(),
+        );
+
+        // 1) Short rate-limit pause while NOT playing: retries automatically and saves track.
+        yt.rate_limit_next("find_isrc", 1, Some(Duration::from_millis(40)));
+        rt.send(Command::SaveTrackFromYoutube(t_short));
+        wait_until("short rate-limited YouTube save retried and landed locally", || {
+            lib.active_source(t_short)
+                .unwrap()
+                .is_some_and(|s| s.kind.is_local() && s.quality_score == score::SAVED_STREAM)
+        });
+
+        // 2) Long rate-limit pause (> SHORT_WAIT): clears save_after_resolve and leaves Searching,
+        // so a subsequent user retry succeeds instead of wedging forever in Resolving.
+        yt.rate_limit_next("find_isrc", 1, Some(Duration::from_secs(600)));
+        rt.send(Command::SaveTrackFromYoutube(t_long));
+        wait_until("long rate-limited YouTube save exited Searching", || {
+            lib.wishlist_for_track(t_long)
+                .unwrap()
+                .iter()
+                .any(|w| w.status == WishlistStatus::NoTorrent && w.note.as_deref() == Some(WishNote::SaveFailed.code()))
+        });
+        let wid = lib.wishlist_for_track(t_long).unwrap()[0].id;
+        rt.send(Command::WishlistSaveFromYoutube(wid));
+        wait_until("retry after long rate-limit resolves and saves locally", || {
+            lib.active_source(t_long)
+                .unwrap()
+                .is_some_and(|s| s.kind.is_local() && s.quality_score == score::SAVED_STREAM)
+        });
+
+        rt.shutdown();
+    }
+
+    #[test]
+    fn save_after_resolve_handles_concurrent_spotify_resolve_and_missing_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let yt = Arc::new(FakeService::youtube().logged_out());
+        let sp = Arc::new(FakeService::spotify());
+        let dz = Arc::new(FakeService::deezer());
+
+        // Delay Spotify lookup so it stays in flight while we request a YouTube save.
+        sp.delay("find_isrc", Duration::from_millis(800));
+        sp.delay("search_kind", Duration::from_millis(800));
+
+        // Use `dz-discovery-4` (not in FakeService's LIKED/PLAYLISTS/RECENT), so startup
+        // likes sync does not pre-attach a Spotify source before playback starts.
+        let dz_track = lib
+            .upsert_stream_track(&dz.tracks().into_iter().find(|t| t.id.id == "dz-discovery-4").unwrap())
+            .unwrap();
+
+        let cfg = crate::ImportConfig::with_root(dir.path());
+        for d in [&cfg.library_dir, &cfg.inbox_dir, &cfg.downloads_dir, &cfg.trash_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let initial_prefs = v::Prefs {
+            youtube_enabled: false,
+            spotify_enabled: true,
+            ..v::Prefs::default()
+        };
+        let rt = crate::Runtime::start(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: vec![
+                    Arc::clone(&yt) as Arc<dyn StreamService>,
+                    Arc::clone(&sp) as Arc<dyn StreamService>,
+                    Arc::clone(&dz) as Arc<dyn StreamService>,
+                ],
+                library_dir: cfg.library_dir.clone(),
+                prefs: initial_prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: Some(crate::ImportSetup {
+                    config: cfg,
+                    metadata: None,
+                    watch_inbox: false,
+                    torrent_state_dir: dir.path().join("torrent-state"),
+                    torrent_offline: true,
+                    models_dir: None,
+                }),
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(|| {}),
+        );
+
+        // Start playback with YouTube disabled -> triggers an in-flight Spotify lookup for `dz_track`.
+        rt.send(Command::PlayTracks {
+            tracks: vec![dz_track],
+            start: 0,
+            context: v::QueueOrigin::Library,
+        });
+        wait_until("Spotify lookup in flight for dz_track", || {
+            sp.calls("find_isrc") + sp.calls("search_kind") > 0
+        });
+
+        // Re-enable YouTube and trigger SaveTrackFromYoutube while Spotify lookup is still running.
+        rt.send(Command::SetPrefs(Box::new(v::Prefs {
+            youtube_enabled: true,
+            spotify_enabled: true,
+            ..v::Prefs::default()
+        })));
+        wait_state(&rt, "youtube pref enabled", |s| s.prefs.youtube_enabled);
+
+        rt.send(Command::SaveTrackFromYoutube(dz_track));
+        wait_until("YouTube save resolved and downloaded despite concurrent Spotify resolve", || {
+            lib.active_source(dz_track)
+                .unwrap()
+                .is_some_and(|s| s.kind.is_local() && s.quality_score == score::SAVED_STREAM)
+        });
+
+        // Missing track (`lookup_of` returns None): must transition cleanly instead of wedging in Searching.
+        let mut missing_wish = WishlistItem::new(WishlistStatus::Waiting, nikgob_library::now_ms());
+        missing_wish.track_id = Some(TrackId::new());
+        missing_wish.title = Some("Ghost Track".into());
+        lib.put_wishlist_item(&missing_wish).unwrap();
+        rt.send(Command::WishlistSaveFromYoutube(missing_wish.id));
+        wait_until("missing track wish transitions out of Waiting/Searching cleanly", || {
+            lib.get_wishlist_item(missing_wish.id)
+                .unwrap()
+                .is_some_and(|w| w.status == WishlistStatus::NoTorrent)
+        });
+
+        rt.shutdown();
     }
 }

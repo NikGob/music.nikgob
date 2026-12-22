@@ -190,6 +190,7 @@ struct Worker {
     /// mistaken for a gapless repeat-one loop of the same entry.
     restarted: Option<u64>,
     status: Status,
+    transport: playback::TransportSync,
     position: Duration,
     position_at: Instant,
     /// How fast `position` moves from `position_at` (1 normal; a little off
@@ -349,6 +350,13 @@ struct Worker {
     better_asked: better_covers::Asked,
     /// Real art of the stream tracks' video thumbnails on screen.
     stream_covers: stream_covers::StreamCovers,
+    /// Shared single-permit gate serializing library-wide background enrichment
+    /// sweeps (`backfill_lyrics`, `run_photos`, `run_names`, `kick_better_covers`)
+    /// so desktop startup does not run 4 network sweeps concurrently.
+    enrich_gate: Arc<tokio::sync::Semaphore>,
+    /// Deferred online metadata/lyrics/cover fan-out for the currently shown
+    /// track, cancelled automatically on rapid Next/Previous skips.
+    track_settle: Option<(TrackId, Instant)>,
     /// The album the queue plays (and the queue's generation then, and
     /// whether it plays whole): its tracks the services add later join the
     /// queue when it plays whole; playing the user's songs of it, only a
@@ -403,6 +411,9 @@ struct Worker {
     /// Deferred cold `--autostart` mode: heavy startup builds, disk scans, and
     /// background compute wait until the window opens or playback/commands wake it.
     autostart_deferred: bool,
+    /// Mobile/Android stream-only download mode ([`RuntimeOptions::stream_only_downloads`]):
+    /// no FLAC/lossless web sources, torrents, Soulseek, Prowlarr, or quality upgrades.
+    pub(crate) stream_only_downloads: bool,
     /// The sound lowered for a while ([`duck`]).
     duck: duck::DuckState,
     /// The local API's settings and the tokens' uses ([`api`]).
@@ -521,6 +532,7 @@ enum Msg {
 }
 
 impl Worker {
+    #[cfg(test)]
     fn new(
         config: RuntimeConfig,
         playback: Box<dyn Playback>,
@@ -528,6 +540,18 @@ impl Worker {
         wake: Arc<dyn Fn() + Send + Sync>,
         internal: Sender<Internal>,
     ) -> Self {
+        Self::new_with(config, playback, state, wake, internal, RuntimeOptions::default())
+    }
+
+    fn new_with(
+        config: RuntimeConfig,
+        playback: Box<dyn Playback>,
+        state: Arc<RwLock<ViewState>>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        internal: Sender<Internal>,
+        options: RuntimeOptions,
+    ) -> Self {
+        let stream_only_downloads = options.stream_only_downloads;
         let (torrent_state, torrent_offline) = config
             .import
             .as_ref()
@@ -551,7 +575,10 @@ impl Worker {
         let (upd_etag, upd_skipped) = update::load_updater_meta(&config.library);
         let updater = update::Updater::new(updates_dir, upd_etag, upd_skipped);
         let internal_tx = internal.clone();
-        let import_online = config.prefs.allow_bg_enrichment() && !config.prefs.offline_mode && !state.read().network_offline;
+        let import_online = {
+            let s = state.read();
+            !s.network_metered && config.prefs.allow_bg_enrichment() && !config.prefs.offline_mode && !s.network_offline
+        };
         let import = config
             .import
             .and_then(|setup| ImportService::start(setup, config.library.clone(), internal, import_online));
@@ -586,10 +613,23 @@ impl Worker {
 
         }
         config.library.set_album_likes_tracks(config.prefs.album_like_tracks);
-        let web = search::web_sources_from(config.settings_path.as_deref());
-        let sources_mtime = config.settings_path.as_ref().and_then(|p| {
-            std::fs::metadata(nikgob_sources::config::beside(p)).and_then(|m| m.modified()).ok()
-        });
+        let web = if stream_only_downloads {
+            nikgob_sources::WebSources::empty()
+        } else {
+            search::web_sources_from(config.settings_path.as_deref())
+        };
+        let sources_mtime = if stream_only_downloads {
+            None
+        } else {
+            config.settings_path.as_ref().and_then(|p| {
+                std::fs::metadata(nikgob_sources::config::beside(p)).and_then(|m| m.modified()).ok()
+            })
+        };
+        let indexer = if stream_only_downloads {
+            None
+        } else {
+            search::indexer_from(config.settings_path.as_deref())
+        };
         let (later_tx, later_rx) = crossbeam_channel::unbounded();
         let mut res = Resolver::new(config.library.clone(), config.library_dir);
         res.notify_collages(later_tx.clone());
@@ -607,6 +647,7 @@ impl Worker {
             playing: None,
             restarted: None,
             status: Status::Stopped,
+            transport: playback::TransportSync::default(),
             position: Duration::ZERO,
             position_at: Instant::now(),
             rate: 1.0,
@@ -654,7 +695,7 @@ impl Worker {
             history_seq: 0,
             offline: false,
             export_preview_seq: 0,
-            indexer: search::indexer_from(config.settings_path.as_deref()),
+            indexer,
             sources: web.list,
             khinsider: web.khinsider,
             qobuz: web.qobuz,
@@ -682,6 +723,8 @@ impl Worker {
             cover_refresh: Default::default(),
             better_asked: Default::default(),
             stream_covers: Default::default(),
+            enrich_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            track_settle: None,
             album_queue: None,
             recs,
             soulseek,
@@ -704,9 +747,10 @@ impl Worker {
             sleep: Default::default(),
             storage: Default::default(),
             db_copies: Default::default(),
-            compute: true,
-            userdata_export: true,
-            autostart_deferred: false,
+            compute: options.background_compute,
+            userdata_export: options.userdata_export,
+            autostart_deferred: options.autostart,
+            stream_only_downloads,
             duck: Default::default(),
             api: Default::default(),
             mesh: Default::default(),
@@ -735,19 +779,45 @@ impl Worker {
         s.network_offline || s.prefs.offline_mode
     }
 
+    /// Data Saver preference OR an OS-reported metered/cellular network.
+    pub(crate) fn effective_low_bandwidth(&self) -> bool {
+        let s = self.state.read();
+        s.prefs.is_low_bandwidth() || s.network_metered
+    }
+
+    pub(crate) fn allow_bg_recs(&self) -> bool {
+        let s = self.state.read();
+        !s.network_metered && s.prefs.allow_bg_recs()
+    }
+
+    pub(crate) fn allow_bg_enrichment(&self) -> bool {
+        let s = self.state.read();
+        !s.network_metered && s.prefs.allow_bg_enrichment()
+    }
+
+    pub(crate) fn allow_bg_upgrades(&self) -> bool {
+        let s = self.state.read();
+        !s.network_metered && s.prefs.allow_bg_upgrades()
+    }
+
+    pub(crate) fn allow_bg_previews(&self) -> bool {
+        let s = self.state.read();
+        !s.network_metered && s.prefs.allow_bg_previews()
+    }
+
     fn background_ready(&self) -> bool {
         !self.autostart_deferred && !self.effective_offline() && self.status != Status::Buffering
     }
 
     fn background_recs(&self) -> bool {
-        self.background_ready() && self.state.read().prefs.allow_bg_recs()
+        !self.stream_only_downloads && self.background_ready() && self.allow_bg_recs()
     }
 
     fn background_enrichment(&self) -> bool {
-        self.background_ready() && self.state.read().prefs.allow_bg_enrichment()
+        self.background_ready() && self.window_visible() && self.allow_bg_enrichment()
     }
 
-    fn update_enrichment(&self) {
+    pub(crate) fn update_enrichment(&self) {
         let ready = self.background_enrichment();
         self.enrichment_ready.send_if_modified(|previous| {
             let changed = *previous != ready;
@@ -757,16 +827,50 @@ impl Worker {
     }
 
     fn background_upgrades(&self) -> bool {
-        self.background_ready() && self.state.read().prefs.allow_bg_upgrades()
+        self.background_ready() && self.allow_bg_upgrades()
     }
 
     fn background_sync(&self) -> bool {
-        self.background_ready() && !self.state.read().prefs.low_bandwidth
+        self.background_ready() && !self.effective_low_bandwidth()
     }
 
     /// Recheck delayed work against the latest published state before sending.
     fn sync_allowed(s: &ViewState) -> bool {
-        !s.prefs.low_bandwidth && !s.prefs.offline_mode && !s.network_offline && s.player.status != Status::Buffering
+        !s.prefs.low_bandwidth
+            && !s.network_metered
+            && !s.prefs.offline_mode
+            && !s.network_offline
+            && s.player.status != Status::Buffering
+    }
+
+    /// Schedules online per-track enrichment after a short settle delay so
+    /// rapid Next/Previous skipping does not fire lyrics/cover/metadata storms.
+    pub(crate) fn schedule_track_settle(&mut self, track: TrackId) {
+        const SKIP_SETTLE: Duration = Duration::from_millis(1500);
+        self.track_settle = Some((track, Instant::now() + SKIP_SETTLE));
+    }
+
+    pub(crate) fn clear_track_settle(&mut self) {
+        self.track_settle = None;
+    }
+
+    pub(crate) fn track_settle_pending(&self, track: TrackId) -> bool {
+        self.track_settle.is_some_and(|(t, _)| t == track)
+    }
+
+    pub(crate) fn run_track_settle(&mut self) {
+        let Some((track, _)) = self.track_settle.take() else {
+            return;
+        };
+        if self.state.read().player.current.as_ref().map(|r| r.id) != Some(track) {
+            return;
+        }
+        self.start_settled_lyrics(track);
+        self.kick_better_covers(Some(track));
+        self.complete_playing(track);
+        if self.status == Status::Playing {
+            self.complete_next();
+        }
     }
 
     fn run(&mut self, rx: Receiver<Msg>, pb: Receiver<PlaybackEvent>, internal: Receiver<Internal>) {
@@ -791,10 +895,14 @@ impl Worker {
         if !self.autostart_deferred {
             self.export_if_stale();
         }
-        self.load_torrent_history();
+        if !self.stream_only_downloads {
+            self.load_torrent_history();
+        }
         self.publish_downloads();
-        self.resume_torrents();
-        self.soulseek_apply();
+        if !self.stream_only_downloads {
+            self.resume_torrents();
+            self.soulseek_apply();
+        }
         self.update_enrichment();
         if !self.autostart_deferred {
             self.start_enrich();
@@ -803,10 +911,14 @@ impl Worker {
         self.offer_editions();
         self.wish_restart();
         self.publish_sources();
-        self.wake_for_new_builtin_sources();
+        if !self.stream_only_downloads {
+            self.wake_for_new_builtin_sources();
+        }
         self.api_load();
         self.mesh_load();
-        self.cloud_backup_load();
+        if !self.stream_only_downloads {
+            self.cloud_backup_load();
+        }
         self.init_updater_state();
         self.start_streams();
         if self.autostart_deferred {
@@ -825,7 +937,19 @@ impl Worker {
                 None => crossbeam_channel::never(),
             };
             let mesh_reload = self.mesh.reload_at.map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+            let transport_due = self.transport.deadline().map_or_else(crossbeam_channel::never, crossbeam_channel::at);
+            let track_settle_due = self
+                .track_settle
+                .map_or_else(crossbeam_channel::never, |(_, at)| crossbeam_channel::at(at));
             select! {
+                recv(transport_due) -> _ => {
+                    self.turn.begin(|| "transport reconcile".to_owned());
+                    self.reconcile_transport();
+                },
+                recv(track_settle_due) -> _ => {
+                    self.turn.begin(|| "track settle".to_owned());
+                    self.run_track_settle();
+                },
                 recv(mesh_reload) -> _ => {
                     self.turn.begin(|| "mesh refresh".to_owned());
                     self.mesh_reload();
@@ -837,20 +961,24 @@ impl Worker {
                     }
                     Ok(Msg::Service(s)) => self.services.push(s),
                     Ok(Msg::Indexer(i)) => {
-                        self.turn.begin(|| "the indexer".to_owned());
-                        self.indexer = Some(i);
-                        self.publish_sources();
-                        self.wish_sources_ready();
-                        self.wish_tick();
+                        if !self.stream_only_downloads {
+                            self.turn.begin(|| "the indexer".to_owned());
+                            self.indexer = Some(i);
+                            self.publish_sources();
+                            self.wish_sources_ready();
+                            self.wish_tick();
+                        }
                     }
                     Ok(Msg::Source(s)) => {
-                        self.turn.begin(|| "a source".to_owned());
-                        // One per kind: a new one of a kind replaces the old.
-                        self.sources.retain(|x| x.key() != s.key());
-                        self.sources.push(s);
-                        self.publish_sources();
-                        self.wish_sources_ready();
-                        self.wish_tick();
+                        if !self.stream_only_downloads {
+                            self.turn.begin(|| "a source".to_owned());
+                            // One per kind: a new one of a kind replaces the old.
+                            self.sources.retain(|x| x.key() != s.key());
+                            self.sources.push(s);
+                            self.publish_sources();
+                            self.wish_sources_ready();
+                            self.wish_tick();
+                        }
                     }
                     Ok(Msg::ShareBase(base)) => self.set_share_base(&base),
                     Ok(Msg::GraphMetadata(m)) => self.set_graph_metadata(*m),
@@ -902,17 +1030,21 @@ impl Worker {
                     self.turn.begin(|| "the second's poll".to_owned());
                     self.soloist_poll();
                     self.turn.lap("soloist");
-                    self.poll_torrents();
-                    self.turn.lap("torrents");
-                    self.poll_share();
-                    self.turn.lap("sharing");
+                    if !self.stream_only_downloads {
+                        self.poll_torrents();
+                        self.turn.lap("torrents");
+                        self.poll_share();
+                        self.turn.lap("sharing");
+                    }
                     self.wish_poll_direct();
                     self.turn.lap("wishes");
                     self.maybe_prepare_deferred_next();
                     self.sleep_poll();
                     self.scrobble_poll();
                     self.storage_poll();
-                    self.db_copy_poll();
+                    if !self.stream_only_downloads {
+                        self.db_copy_poll();
+                    }
                     self.turn.lap("sleep and storage");
                 },
                 recv(ticker) -> _ => {
@@ -933,10 +1065,14 @@ impl Worker {
                     self.turn.lap("mesh");
                     self.replica_tick();
                     self.turn.lap("replica");
-                    self.reload_sources_file();
+                    if !self.stream_only_downloads {
+                        self.reload_sources_file();
+                    }
                     self.scrobble_retry_due();
                     self.updater_tick();
-                    self.cloud_backup_tick();
+                    if !self.stream_only_downloads {
+                        self.cloud_backup_tick();
+                    }
                 }
             }
             self.update_enrichment();

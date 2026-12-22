@@ -166,6 +166,9 @@ jobs:
           fi
           cargo ndk -P 26 -t arm64-v8a check -p nikgob-android
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
       - name: Compile Kotlin shell
         working-directory: android
         run: |

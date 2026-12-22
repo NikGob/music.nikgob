@@ -304,6 +304,9 @@ impl Worker {
 
     /// Starts the client if there are downloads or seeds left from before.
     pub(crate) fn resume_torrents(&mut self) {
+        if self.stream_only_downloads {
+            return;
+        }
         // Inbox torrents a cut run left staged go back under their names.
         if let Some(svc) = &self.import {
             crate::inbox_torrents::give_back_leftovers(&svc.config().inbox_dir);
@@ -315,13 +318,11 @@ impl Worker {
     }
 
     pub(crate) fn resume_online_torrents(&mut self) {
-        if self.effective_offline() {
+        if self.stream_only_downloads || self.effective_offline() {
             return;
         }
-        let (low_bandwidth, no_seed) = {
-            let s = self.state.read();
-            (s.prefs.low_bandwidth, s.prefs.no_seed)
-        };
+        let low_bandwidth = self.effective_low_bandwidth();
+        let no_seed = self.state.read().prefs.no_seed;
         if low_bandwidth {
             return;
         }
@@ -379,7 +380,11 @@ impl Worker {
     }
 
     fn start_torrents(&mut self) {
-        if self.torrents.starting || self.torrents.shutting_down || self.torrents.client.is_some() {
+        if self.stream_only_downloads
+            || self.torrents.starting
+            || self.torrents.shutting_down
+            || self.torrents.client.is_some()
+        {
             return;
         }
         let (Some(cfg), Some(svc)) = (self.torrent_config(), self.import.as_ref()) else {
@@ -394,10 +399,8 @@ impl Worker {
         };
         self.torrents.starting = true;
         let offline = self.torrents.offline || self.effective_offline();
-        let (low_bandwidth, no_seed) = {
-            let s = self.state.read();
-            (s.prefs.low_bandwidth, s.prefs.no_seed)
-        };
+        let low_bandwidth = self.effective_low_bandwidth();
+        let no_seed = self.state.read().prefs.no_seed;
         let tx = svc.internal();
         svc.spawn(async move {
             let net = nikgob_torrent::NetOptions::for_session(offline, low_bandwidth, no_seed);
@@ -439,6 +442,27 @@ impl Worker {
     // ------------------------------------------------------------- commands
 
     pub(crate) fn torrent_command(&mut self, c: Command) {
+        // Direct stream downloads and import jobs share `PauseJob` / `CancelJob`
+        // with torrents and must remain controllable even in stream-only mode.
+        match c {
+            Command::PauseJob(id, _) if crate::running::job_kind(id) == crate::running::JobKind::Direct => return,
+            Command::CancelJob(id) if crate::running::job_kind(id) == crate::running::JobKind::Direct => {
+                self.cancel_run(id);
+                return;
+            }
+            Command::PauseJob(id, _) if id & crate::IMPORT_ID != 0 => {
+                self.toast_info(nikgob_core::i18n::errors_in(self.locale()).import_no_pause, None);
+                return;
+            }
+            Command::CancelJob(id) if id & crate::IMPORT_ID != 0 => {
+                self.cancel_import(id & !crate::IMPORT_ID);
+                return;
+            }
+            _ => {}
+        }
+        if self.stream_only_downloads {
+            return;
+        }
         match c {
             Command::DownloadTorrent { result, files } => self.download_result(result, files),
             Command::ListTorrentFiles(result) => self.list_files(result),
@@ -465,17 +489,6 @@ impl Worker {
                     self.toast_err(nikgob_core::i18n::errors_in(self.locale()).not_a_magnet, None);
                 }
             }
-            // Import jobs (folders, files) are never paused; a cancel stops
-            // one and takes back what it added. Their ids are not torrent
-            // ids and must never reach the torrent client.
-            // A download of another source is never paused here (its row
-            // has no pause); a cancel turns its item down.
-            Command::PauseJob(id, _) if crate::running::job_kind(id) == crate::running::JobKind::Direct => {}
-            Command::CancelJob(id) if crate::running::job_kind(id) == crate::running::JobKind::Direct => self.cancel_run(id),
-            Command::PauseJob(id, _) if id & crate::IMPORT_ID != 0 => {
-                self.toast_info(nikgob_core::i18n::errors_in(self.locale()).import_no_pause, None);
-            }
-            Command::CancelJob(id) if id & crate::IMPORT_ID != 0 => self.cancel_import(id & !crate::IMPORT_ID),
             Command::PauseJob(id, pause) => self.with_client(Box::new(move |w, c| {
                 w.spawn_torrent_op(async move {
                     if pause { c.pause(id).await } else { c.resume(id).await }.map_err(|e| e.to_string())

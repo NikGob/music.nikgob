@@ -676,11 +676,12 @@ impl Worker {
         self.publish_wishlist();
     }
 
-    /// The window is hidden and nothing plays: the periodic network work
-    /// waits (F20 of the request audit).
+    /// The window is hidden (screen off, minimized to tray): periodic background
+    /// crawlers wait even while audio plays so locked-screen / tray listening
+    /// never runs library-wide sweeps. Active playback features (`wave_waits`,
+    /// queue progression) run independently.
     pub(crate) fn streams_idle(&self) -> bool {
         !self.streaming.window_visible
-            && !matches!(self.status, v::Status::Playing | v::Status::Buffering)
     }
 
     /// Every 5 s: accounts while logging in, the like checks, playlist
@@ -699,7 +700,7 @@ impl Worker {
         }
         self.turn.lap("sync");
         if !idle {
-            if !quiet && self.background_enrichment() {
+            if !quiet && !self.stream_only_downloads && self.background_enrichment() {
                 self.tracklist_tick();
                 self.turn.lap("tracklists");
                 self.enrich_tick();
@@ -707,7 +708,7 @@ impl Worker {
             }
             self.likes_tick();
             self.turn.lap("likes");
-            if !quiet && self.background_enrichment() {
+            if !quiet && !self.stream_only_downloads && self.background_enrichment() {
                 self.clips_tick();
                 self.turn.lap("clips");
             }
@@ -724,7 +725,7 @@ impl Worker {
             self.wish_sources_ready();
             self.wish_tick();
             self.turn.lap("wishes");
-            if !idle && !quiet {
+            if !idle && !quiet && !self.stream_only_downloads {
                 self.upgrade_tick();
                 self.turn.lap("upgrades");
             }

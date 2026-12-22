@@ -36,6 +36,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 log.workspace = true
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"] }
 sha2 = "0.10"
+if-addrs = "0.15"
 thread-priority = "3"
 # mimalloc's collect of a worker's own heap after a burst (heap.rs).
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"], optional = true }

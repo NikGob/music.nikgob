@@ -14,7 +14,7 @@ use nikgob_md3e::tokens::Elevation;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{Command, Route, TrackRow, ViewState};
 
-use nikgob_core::i18n::{common, mobile};
+use nikgob_core::i18n::{Locale, common, common_in, mobile};
 
 use crate::gesture::{self, Sprung};
 use crate::rows::{self, Look, ROW_H};
@@ -31,6 +31,8 @@ const HEAD_BUTTON: f32 = 48.0;
 const AUTO_SCROLL_ZONE: f32 = 48.0;
 /// Max edge auto-scroll speed (dp/s).
 const AUTO_SCROLL_SPEED: f32 = 360.0;
+/// Seconds the inline Clear Queue confirmation stays armed before reverting.
+const CLEAR_CONFIRM_S: f64 = 4.5;
 
 #[derive(Clone, Copy, Debug)]
 struct Reorder {
@@ -87,6 +89,8 @@ pub struct QueueSheet {
     last_order: Vec<u64>,
     naming: bool,
     name: String,
+    /// Deadline (`anim::now`) while the header shows an inline Clear Queue confirmation.
+    clear_confirm_until: Option<f64>,
 }
 
 impl Default for QueueSheet {
@@ -109,6 +113,7 @@ impl Default for QueueSheet {
             last_order: Vec::new(),
             naming: false,
             name: String::new(),
+            clear_confirm_until: None,
         }
     }
 }
@@ -154,9 +159,14 @@ impl QueueSheet {
         self.open || self.naming
     }
 
+    pub fn is_visible(&self, now: f64) -> bool {
+        self.is_open() || self.height.value(now) > 0.004
+    }
+
     pub fn open(&mut self, ctx: &Context) {
         self.open = true;
         self.external_drag = None;
+        self.clear_confirm_until = None;
         let now = anim::now(ctx);
         let spring = Theme::get(ctx).motion.default_spatial;
         self.height.go(LOW, spring, now);
@@ -172,6 +182,7 @@ impl QueueSheet {
         // settling in the background; the sheet still paints while it does.
         self.open = false;
         self.naming = false;
+        self.clear_confirm_until = None;
         self.sheet_drag = None;
         self.external_drag = None;
         self.reorder = None;
@@ -234,7 +245,7 @@ impl QueueSheet {
     }
 
     /// Draws the sheet; a long press on a row asks for its menu.
-    pub fn show(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) -> Option<(TrackRow, Route)> {
+    pub fn show(&mut self, ctx: &Context, state: &ViewState, min_top: f32, out: &mut Vec<Command>) -> Option<(TrackRow, Route)> {
         if self.naming {
             let mut open = true;
             let m = mobile();
@@ -286,6 +297,7 @@ impl QueueSheet {
         }
         if self.height.target() == 0.0 && self.height.settled(now) && !ext_moving {
             self.open = false;
+            self.clear_confirm_until = None;
             self.reorder = None;
             self.pending_drop = None;
             self.auto_scroll_target = None;
@@ -298,7 +310,7 @@ impl QueueSheet {
             return None;
         }
         let h = screen.height() * k;
-        let rect = Rect::from_min_max(pos2(screen.left(), screen.bottom() - h), pos2(screen.right(), screen.bottom() + 40.0));
+        let rect = Rect::from_min_max(pos2(screen.left(), (screen.bottom() - h).max(min_top)), pos2(screen.right(), screen.bottom() + 40.0));
         let mut menu = None;
         let mut close = false;
         let shown = (k / LOW).clamp(0.0, 1.0);
@@ -325,7 +337,8 @@ impl QueueSheet {
             // Allow dragging the sheet by its handle/header (up or down),
             // expanding from anywhere on the list body while below full height,
             // or pulling down directly on the song list when scrolled to the top.
-            let can_expand = k < HIGH - 0.02;
+            let visible_k = (screen.bottom() - rect.top()) / screen_h;
+            let can_expand = k < HIGH - 0.02 && rect.top() > min_top + 1.0;
             let (pressed, down, press_origin, pos, latest, pvy) = ctx.input(|i| {
                 (
                     i.pointer.primary_pressed(),
@@ -336,17 +349,27 @@ impl QueueSheet {
                     i.pointer.velocity().y,
                 )
             });
+            let has_next = !state.queue.next.is_empty();
+            if !has_next || self.clear_confirm_until.is_some_and(|until| now >= until) {
+                self.clear_confirm_until = None;
+            }
+            let confirming_clear = self.clear_confirm_until.is_some();
+            if let Some(until) = self.clear_confirm_until {
+                ctx.request_repaint_after(Duration::from_secs_f64((until - now).clamp(0.05, 0.25)));
+            }
             if !ext_moving && pressed && self.reorder.is_none()
                 && let Some(origin) = press_origin
                 && rect.contains(origin)
             {
                 let in_header = origin.y < head.bottom();
-                let on_head_buttons = in_header && origin.y >= strip.bottom() && origin.x >= head.right() - 3.0 * HEAD_BUTTON;
+                let on_head_buttons = in_header
+                    && origin.y >= strip.bottom()
+                    && (confirming_clear || origin.x >= head.right() - 3.0 * HEAD_BUTTON);
                 let on_reorder_handle = !in_header && origin.x >= rect.right() - 54.0;
                 if !on_head_buttons && !on_reorder_handle && (in_header || can_expand || self.scroll_y <= 1.0) {
                     self.sheet_drag = Some(SheetDrag {
                         origin,
-                        from: k,
+                        from: visible_k,
                         in_header,
                         active: false,
                         last_y: 0.0,
@@ -404,6 +427,9 @@ impl QueueSheet {
                 }
             }
             let dragging_sheet = self.sheet_drag.is_some_and(|d| d.active);
+            if dragging_sheet {
+                self.clear_confirm_until = None;
+            }
             let suppress_clicks = dragging_sheet || ended_sheet_drag;
 
             paint::container(
@@ -432,50 +458,128 @@ impl QueueSheet {
                 }
             }
             let loc = state.prefs.resolved_locale();
-            let count_dur = if total_count == 0 {
-                String::new()
-            } else if total_dur >= Duration::from_secs(60) {
-                format!("{} • {}", text::tracks_in(loc, total_count), text::total_in(loc, total_dur))
-            } else if !total_dur.is_zero() {
-                format!("{} • {}", text::tracks_in(loc, total_count), text::duration(total_dur))
+            if confirming_clear && self.clear_confirm_until.is_some() {
+                let bar = head.shrink2(vec2(0.0, 4.0));
+                paint::container(
+                    ui.painter(),
+                    bar,
+                    Radii::all(18.0),
+                    s.error_container.gamma_multiply(if theme.dark { 0.28 } else { 0.72 }),
+                    Stroke::new(1.0, s.error.gamma_multiply(0.32)),
+                );
+                let cancel_r = Rect::from_center_size(pos2(bar.right() - 24.0, bar.center().y), vec2(48.0, 48.0));
+                if crate::parts::put(ui, cancel_r, IconButton::new(Icon::Close).id_salt("phone-queue-clear-cancel")).clicked()
+                    && !suppress_clicks
+                {
+                    self.clear_confirm_until = None;
+                }
+                let clear_lbl = common_in(loc).clear;
+                let pill_style = TypeRole::LabelLarge.emphasized();
+                let clear_g = text::line(ui, clear_lbl, pill_style, s.on_error, 100.0);
+                let prompt_x = bar.left() + 14.0;
+                let prompt_title = format!("{} {}?", clear_lbl, text::tracks_in(loc, state.queue.next.len() as u64));
+                let pt_style = TypeRole::TitleSmall.emphasized();
+                let pill_right = cancel_r.left() - 4.0;
+                let room = pill_right - prompt_x - 8.0;
+                let label_w = clear_g.size().x + 24.0;
+                // Drop the decorative trash icon before shortening the track count.
+                let full_w = (label_w + 24.0).max(84.0);
+                let mut prompt = text::line(ui, &prompt_title, pt_style, s.on_error_container, room - full_w);
+                let show_icon = !prompt.elided;
+                let pill_w = if show_icon { full_w } else { label_w.max(64.0) };
+                let prompt_w = room - pill_w;
+                if !show_icon {
+                    prompt = text::line(ui, prompt_title, pt_style, s.on_error_container, prompt_w);
+                }
+                let pill_rect = Rect::from_min_size(
+                    pos2(pill_right - pill_w, bar.center().y - 18.0),
+                    vec2(pill_w, 36.0),
+                );
+                let pill_hit = Rect::from_center_size(pill_rect.center(), vec2(pill_w, 48.0));
+                let confirm_id = Id::new("phone-queue-clear-confirm");
+                let confirm_resp = ui.interact(pill_hit, confirm_id, Sense::click());
+                let pill_radii = Radii::all(18.0);
+                paint::container(ui.painter(), pill_rect, pill_radii, s.error, Stroke::NONE);
+                let press_layer = anim::fraction(
+                    ui.ctx(),
+                    confirm_id.with("l"),
+                    if confirm_resp.is_pointer_button_down_on() { 0.14 } else { 0.0 },
+                    theme.motion.fast_effects,
+                );
+                paint::state_layer(ui.painter(), pill_rect, pill_radii, s.on_error, press_layer);
+                let icon_w = if show_icon { 24.0 } else { 0.0 };
+                let content_w = icon_w + clear_g.size().x;
+                let cx = pill_rect.center().x - content_w * 0.5;
+                if show_icon {
+                    Icon::Delete
+                        .widget(false, s.on_error, 18.0)
+                        .paint_at(ui, Rect::from_center_size(pos2(cx + 9.0, pill_rect.center().y), vec2(18.0, 18.0)));
+                }
+                ui.painter().galley(
+                    pos2(cx + icon_w, pill_rect.center().y - clear_g.size().y * 0.5),
+                    clear_g,
+                    s.on_error,
+                );
+                if confirm_resp.clicked() && !suppress_clicks {
+                    self.clear_confirm_until = None;
+                    out.push(Command::ClearQueue);
+                }
+
+                let prompt_sub = match loc {
+                    Locale::Ru => "Нажми ещё раз",
+                    Locale::En => "Tap Clear again",
+                };
+                let ps_style = TypeRole::BodySmall.style();
+                let block_h = pt_style.line_height + 1.0 + ps_style.line_height;
+                let ty = bar.center().y - block_h * 0.5;
+                ui.painter().galley(pos2(prompt_x, ty), prompt, s.on_error_container);
+                text::paint_line(ui, pos2(prompt_x, ty + pt_style.line_height + 1.0), prompt_sub, ps_style, s.on_surface_variant, prompt_w);
             } else {
-                text::tracks_in(loc, total_count)
-            };
-            let sub = match (kind_prefix, count_dur.is_empty()) {
-                (Some(k), false) => format!("{k} • {count_dur}"),
-                (Some(k), true) => k.to_owned(),
-                (None, _) => count_dur,
-            };
-            let btn_w = HEAD_BUTTON;
-            let btn_y = head.center().y - btn_w * 0.5;
-            let clear = Rect::from_min_size(pos2(head.right() - btn_w, btn_y), vec2(btn_w, btn_w));
-            let save = clear.translate(vec2(-btn_w, 0.0));
-            let shuffle = save.translate(vec2(-btn_w, 0.0));
-            let title_style = TypeRole::TitleMedium.emphasized();
-            let sub_style = TypeRole::BodySmall.style();
-            let text_w = (shuffle.left() - head.left() - 8.0).max(24.0);
-            if sub.is_empty() {
-                text::paint_line(ui, pos2(head.left(), head.center().y - title_style.line_height * 0.5), title, title_style, s.on_surface, text_w);
-            } else {
-                let block_h = title_style.line_height + 2.0 + sub_style.line_height;
-                let ty = head.center().y - block_h * 0.5;
-                text::paint_line(ui, pos2(head.left(), ty), title, title_style, s.on_surface, text_w);
-                text::paint_line(ui, pos2(head.left(), ty + title_style.line_height + 2.0), &sub, sub_style, s.on_surface_variant, text_w);
-            }
-            let shuffle_btn = IconButton::new(Icon::Shuffle)
-                .style(if state.player.shuffle { Style::Filled } else { Style::Standard })
-                .selected(state.player.shuffle)
-                .id_salt("phone-queue-shuffle");
-            if crate::parts::put(ui, shuffle, shuffle_btn).clicked() && !suppress_clicks {
-                out.push(Command::ToggleShuffle);
-            }
-            let has_next = !state.queue.next.is_empty();
-            if crate::parts::put(ui, save, IconButton::new(Icon::PlaylistAdd).enabled(state.queue.current.is_some()).id_salt("phone-queue-save")).clicked() && !suppress_clicks {
-                self.name.clear();
-                self.naming = true;
-            }
-            if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked() && !suppress_clicks {
-                out.push(Command::ClearQueue);
+                let count_dur = if total_count == 0 {
+                    String::new()
+                } else if total_dur >= Duration::from_secs(60) {
+                    format!("{} • {}", text::tracks_in(loc, total_count), text::total_in(loc, total_dur))
+                } else if !total_dur.is_zero() {
+                    format!("{} • {}", text::tracks_in(loc, total_count), text::duration(total_dur))
+                } else {
+                    text::tracks_in(loc, total_count)
+                };
+                let sub = match (kind_prefix, count_dur.is_empty()) {
+                    (Some(k), false) => format!("{k} • {count_dur}"),
+                    (Some(k), true) => k.to_owned(),
+                    (None, _) => count_dur,
+                };
+                let btn_w = HEAD_BUTTON;
+                let btn_y = head.center().y - btn_w * 0.5;
+                let clear = Rect::from_min_size(pos2(head.right() - btn_w, btn_y), vec2(btn_w, btn_w));
+                let save = clear.translate(vec2(-btn_w, 0.0));
+                let shuffle = save.translate(vec2(-btn_w, 0.0));
+                let title_style = TypeRole::TitleMedium.emphasized();
+                let sub_style = TypeRole::BodySmall.style();
+                let text_w = (shuffle.left() - head.left() - 8.0).max(24.0);
+                if sub.is_empty() {
+                    text::paint_line(ui, pos2(head.left(), head.center().y - title_style.line_height * 0.5), title, title_style, s.on_surface, text_w);
+                } else {
+                    let block_h = title_style.line_height + 2.0 + sub_style.line_height;
+                    let ty = head.center().y - block_h * 0.5;
+                    text::paint_line(ui, pos2(head.left(), ty), title, title_style, s.on_surface, text_w);
+                    text::paint_line(ui, pos2(head.left(), ty + title_style.line_height + 2.0), &sub, sub_style, s.on_surface_variant, text_w);
+                }
+                let shuffle_btn = IconButton::new(Icon::Shuffle)
+                    .style(if state.player.shuffle { Style::Filled } else { Style::Standard })
+                    .selected(state.player.shuffle)
+                    .id_salt("phone-queue-shuffle");
+                if crate::parts::put(ui, shuffle, shuffle_btn).clicked() && !suppress_clicks {
+                    out.push(Command::ToggleShuffle);
+                }
+                if crate::parts::put(ui, save, IconButton::new(Icon::PlaylistAdd).enabled(state.queue.current.is_some()).id_salt("phone-queue-save")).clicked() && !suppress_clicks {
+                    self.name.clear();
+                    self.naming = true;
+                }
+                if crate::parts::put(ui, clear, IconButton::new(Icon::Delete).enabled(has_next).id_salt("phone-queue-clear")).clicked() && !suppress_clicks {
+                    self.clear_confirm_until = Some(now + CLEAR_CONFIRM_S);
+                    ctx.request_repaint();
+                }
             }
             let bottom_inset = nikgob_md3e::components::sheet::bottom_inset(ctx);
             let list_bottom = (screen.bottom() - bottom_inset).max(head.bottom() + 1.0);
@@ -516,6 +620,7 @@ impl QueueSheet {
             if !pin_watching {
                 self.scroll_y = so.state.offset.y;
             }
+            crate::parts::scroll_divider(ui, list, so.state.offset.y);
             // Edge auto-scroll moves the list under the axis lock's feet:
             // keep its anchor with the real offset, or releasing the handle
             // teleports the list back to where the drag was pinned.
@@ -563,6 +668,16 @@ impl QueueSheet {
             self.reorder = None;
             self.pending_drop = None;
             self.last_order.clear();
+            self.shifts.clear();
+            self.prev_y.clear();
+            if viewport.height() >= 84.0 {
+                let center = viewport.center();
+                let icon = Rect::from_center_size(center - vec2(0.0, 18.0), vec2(44.0, 44.0));
+                Icon::QueueMusic.widget(false, s.primary, 44.0).paint_at(ui, icon);
+                let label = nikgob_core::i18n::screens_in(state.prefs.resolved_locale()).nothing_next;
+                let g = text::centred(ui, label, TypeRole::TitleMedium.style(), s.on_surface_variant, viewport.width() - 32.0, 1);
+                ui.painter().galley(center + vec2(0.0, 16.0), g, s.on_surface_variant);
+            }
             return None;
         }
 
@@ -739,14 +854,17 @@ impl QueueSheet {
                 if o.tap && !it.is_current
                     && let Some(entry) = it.entry
                 {
+                    self.clear_confirm_until = None;
                     out.push(Command::PlayQueueEntry(entry));
                 }
                 if o.remove && !it.is_current
                     && let Some(entry) = it.entry
                 {
+                    self.clear_confirm_until = None;
                     out.push(Command::RemoveFromQueue(entry));
                 }
                 if o.menu {
+                    self.clear_confirm_until = None;
                     menu = Some((it.track.clone(), Route::Home));
                 }
             }
@@ -804,6 +922,7 @@ impl QueueSheet {
         }
 
         if let Some(r) = started {
+            self.clear_confirm_until = None;
             self.pending_drop = None;
             self.reorder = Some(r);
             // The lift fade springs up from zero on each pick, not from
@@ -953,7 +1072,7 @@ mod tests {
                 egui::RawInput { screen_rect: Some(screen), time: Some(*t), events, ..Default::default() },
                 |ui| {
                     nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
-                    sheet.show(ui.ctx(), &state, &mut out);
+                    sheet.show(ui.ctx(), &state, 0.0, &mut out);
                 },
             );
             done.textures_delta.clear();
@@ -1018,6 +1137,35 @@ mod tests {
 
     const SCREEN: Rect = Rect { min: egui::Pos2::ZERO, max: egui::Pos2 { x: 392.0, y: 852.0 } };
 
+    #[test]
+    fn empty_queue_centers_its_message_below_the_header_and_toast() {
+        let ctx = test_ctx();
+        let state = ViewState::default();
+        let mut sheet = QueueSheet::default();
+        sheet.open(&ctx);
+        sheet.height.hold(HIGH, 0.0);
+        let mut out = Vec::new();
+        let mut frame = egui::FullOutput::default();
+        let min_top = 116.0;
+        nikgob_md3e::components::sheet::set_bottom_inset(&ctx, 24.0);
+        for time in [0.0, 0.05, 0.1] {
+            frame = ctx.run_ui(egui::RawInput { screen_rect: Some(SCREEN), time: Some(time), ..Default::default() }, |ui| {
+                let _ = sheet.show(ui.ctx(), &state, min_top, &mut out);
+            });
+            frame.textures_delta.clear();
+        }
+        let sheet_rect = ctx.read_response(Id::new("phone-queue-bg")).expect("queue sheet").rect;
+        assert_eq!(sheet_rect.top(), min_top);
+        let label = nikgob_core::i18n::screens_in(state.prefs.resolved_locale()).nothing_next;
+        let message = frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+            _ => None,
+        }).expect("empty queue message");
+        let middle = (min_top + HANDLE_H + HEAD_H + SCREEN.bottom() - 24.0) * 0.5;
+        assert!(message.distance(pos2(SCREEN.center().x, middle + 16.0)) < 1.0);
+        assert!(out.is_empty());
+    }
+
     /// Runs one frame of the sheet on `state`; returns what it asked for.
     fn step(ctx: &egui::Context, sheet: &mut QueueSheet, state: &ViewState, t: &mut f64, events: Vec<egui::Event>) -> Vec<Command> {
         *t += 0.016;
@@ -1026,7 +1174,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(SCREEN), time: Some(*t), events, ..Default::default() },
             |ui| {
                 nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
-                sheet.show(ui.ctx(), state, &mut out);
+                sheet.show(ui.ctx(), state, 0.0, &mut out);
             },
         );
         done.textures_delta.clear();
@@ -1199,6 +1347,131 @@ mod tests {
             sheet.scroll_y
         );
         assert_eq!(sheet.last_order, vec![1, 2, 3, 4, 5, 6], "the history, the current track and what comes next");
+    }
+
+    #[test]
+    fn clear_confirmation_fits_a_narrow_phone_in_both_languages() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 800.0));
+        for (language, dark, title, hint) in [
+            (nikgob_view::LangPref::Ru, false, "Очистить 128 треков?", "Нажми ещё раз"),
+            (nikgob_view::LangPref::En, true, "Clear 128 tracks?", "Tap Clear again"),
+        ] {
+            let ctx = test_ctx();
+            let scheme = nikgob_md3e::ColorScheme::baseline(dark);
+            Theme::new(scheme, dark).install(&ctx);
+            let mut state = ViewState::default();
+            state.prefs.language = language;
+            state.queue.next.extend((1..=128).map(|i| queue_entry(i, i as u32)));
+            let mut sheet = QueueSheet::default();
+            sheet.open(&ctx);
+            sheet.height.hold(HIGH, 0.0);
+            sheet.clear_confirm_until = Some(CLEAR_CONFIRM_S);
+            let mut out = Vec::new();
+            let mut frame = egui::FullOutput::default();
+            for time in [0.0, 0.1] {
+                frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() }, |ui| {
+                    let _ = sheet.show(ui.ctx(), &state, 0.0, &mut out);
+                });
+                frame.textures_delta.clear();
+            }
+            let confirm = ctx.read_response(Id::new("phone-queue-clear-confirm")).expect("Clear").rect;
+            assert!(confirm.height() >= 48.0 && confirm.right() <= screen.right() - 8.0 - 48.0);
+            for label in [title, hint] {
+                let text = frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+                    _ => None,
+                }).expect("confirmation text");
+                assert!(!text.galley.elided, "{label}");
+                let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                assert!(bounds.left() >= 28.0 && bounds.right() <= confirm.left() - 7.0, "{label}: {bounds:?}");
+            }
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn clear_queue_requires_inline_confirmation_and_supports_cancel_and_timeout() {
+        let ctx = test_ctx();
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_view::LangPref::En;
+        state.queue.current = Some(track_row(0));
+        state.queue.current_entry = Some(10);
+        for k in 1..=3 {
+            state.queue.next.push(queue_entry(10 + k, k as u32));
+        }
+
+        let mut sheet = QueueSheet::default();
+        sheet.open = true;
+        sheet.height.hold(HIGH, 0.0);
+        let mut t = 0.0;
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+
+        let sheet_rect = ctx.read_response(Id::new("phone-queue-bg")).expect("queue sheet").rect;
+        let head = Rect::from_min_size(
+            pos2(sheet_rect.left() + 16.0, sheet_rect.top() + HANDLE_H),
+            vec2(sheet_rect.width() - 24.0, HEAD_H),
+        );
+        let clear_pos = pos2(head.right() - HEAD_BUTTON * 0.5, head.center().y);
+        let cancel_pos = pos2(head.right() - 24.0, head.center().y);
+
+        let mut out = Vec::new();
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, move_to(clear_pos)));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, press(clear_pos)));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, release(clear_pos)));
+        assert!(out.is_empty(), "single tap on trash must NOT emit ClearQueue immediately: {out:?}");
+        assert!(sheet.clear_confirm_until.is_some(), "single tap must arm inline confirmation");
+
+        // Render confirmation state, verify upcoming track count prompt, and tap Cancel.
+        t += 0.016;
+        let mut confirm_frame = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(SCREEN), time: Some(t), ..Default::default() },
+            |ui| {
+                nikgob_md3e::update_drag_axis(ui.ctx(), 6.0);
+                sheet.show(ui.ctx(), &state, 0.0, &mut out);
+            },
+        );
+        confirm_frame.textures_delta.clear();
+        let texts: Vec<String> = confirm_frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(txt) => Some(txt.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|x| x == "Clear 3 tracks?"), "{texts:?}");
+
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, move_to(cancel_pos)));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, press(cancel_pos)));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, release(cancel_pos)));
+        assert!(out.is_empty(), "cancelling must not emit ClearQueue: {out:?}");
+        assert!(sheet.clear_confirm_until.is_none(), "cancel must disarm confirmation");
+
+        // Re-arm and advance time past CLEAR_CONFIRM_S -> auto-reverts without clearing.
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        step(&ctx, &mut sheet, &state, &mut t, move_to(clear_pos));
+        step(&ctx, &mut sheet, &state, &mut t, press(clear_pos));
+        step(&ctx, &mut sheet, &state, &mut t, release(clear_pos));
+        assert!(sheet.clear_confirm_until.is_some());
+        t += CLEAR_CONFIRM_S + 0.5;
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, Vec::new()));
+        assert!(out.is_empty());
+        assert!(sheet.clear_confirm_until.is_none(), "confirmation must auto-expire");
+
+        // Re-arm and tap the Confirm pill -> emits Command::ClearQueue.
+        step(&ctx, &mut sheet, &state, &mut t, move_to(clear_pos));
+        step(&ctx, &mut sheet, &state, &mut t, press(clear_pos));
+        step(&ctx, &mut sheet, &state, &mut t, release(clear_pos));
+        step(&ctx, &mut sheet, &state, &mut t, Vec::new());
+        let confirm_rect = ctx
+            .read_response(Id::new("phone-queue-clear-confirm"))
+            .expect("inline confirm pill")
+            .rect;
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, move_to(confirm_rect.center())));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, press(confirm_rect.center())));
+        out.extend(step(&ctx, &mut sheet, &state, &mut t, release(confirm_rect.center())));
+        assert_eq!(out, vec![Command::ClearQueue]);
+        assert!(sheet.clear_confirm_until.is_none());
     }
 }
 

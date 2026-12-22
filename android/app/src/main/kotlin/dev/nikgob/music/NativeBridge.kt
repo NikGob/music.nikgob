@@ -1,18 +1,25 @@
 package dev.nikgob.music
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.webkit.CookieManager
+import android.util.Log
 import androidx.browser.customtabs.CustomTabColorSchemeParams
 import androidx.browser.customtabs.CustomTabsIntent
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Thin JNI boundary between Android OS components and libnikgob_android.so.
@@ -41,6 +48,9 @@ object NativeBridge {
     private const val HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val noticeSeq = AtomicLong(0L)
+    @Volatile
+    private var appContext: Context? = null
     @Volatile
     private var activityRef: WeakReference<MainActivity> = WeakReference(null)
     @Volatile
@@ -56,13 +66,216 @@ object NativeBridge {
     private var serviceRef: WeakReference<MediaPlaybackService> = WeakReference(null)
     @Volatile
     private var lastNoticeJson: String? = null
+    private val hostBootLock = Any()
+    @Volatile
+    private var hostBootInFlight = false
+    @Volatile
+    private var sslCertDirPrepared = false
+    @Volatile
+    private var connectivityReported = false
 
     init {
         System.loadLibrary("nikgob_android")
     }
 
+    fun initContext(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    fun ensureSslCertDir() {
+        if (sslCertDirPrepared) return
+        // librespot uses rustls-native-certs. Its Unix discovery misses Android's CA store.
+        runCatching {
+            val roots = listOf("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
+                .firstOrNull { File(it).canRead() }
+            if (roots != null) android.system.Os.setenv("SSL_CERT_DIR", roots, false)
+        }
+        sslCertDirPrepared = true
+    }
+
+    internal fun markConnectivityReported() {
+        connectivityReported = true
+    }
+
+    internal fun isNetworkOnline(cm: ConnectivityManager): Boolean {
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return isCapsOnline(cm, caps)
+    }
+
+    internal fun isNetworkMetered(cm: ConnectivityManager): Boolean {
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return safeIsActiveNetworkMetered(cm, defaultValue = false)
+        return isCapsMetered(cm, caps)
+    }
+
+    internal fun isCapsOnline(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) return false
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return true
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true
+        // VPN / local TUN profiles (including DPI-bypass tunnels) may omit
+        // NET_CAPABILITY_VALIDATED even when internet works; treat the VPN as
+        // online whenever an underlying non-VPN network has internet capability
+        // and is not behind a captive portal.
+        return hasUnderlyingInternetNetwork(cm)
+    }
+
+    internal fun isCapsMetered(cm: ConnectivityManager, caps: NetworkCapabilities): Boolean {
+        if (!isCapsOnline(cm, caps)) return false
+        // Some VPN / local TUN apps clear or set NET_CAPABILITY_NOT_METERED
+        // regardless of the actual radio beneath them; inspect underlying
+        // non-VPN internet networks so VPN-over-LTE stays metered and
+        // VPN-over-Wi-Fi stays unmetered.
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            return isUnderlyingNetworkMetered(cm, caps)
+        }
+        if (isCapsExplicitlyUnmetered(caps)) return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return true
+        return safeIsActiveNetworkMetered(cm, defaultValue = true)
+    }
+
+    private fun isCapsExplicitlyUnmetered(caps: NetworkCapabilities): Boolean =
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED))
+
+    private fun safeIsActiveNetworkMetered(cm: ConnectivityManager, defaultValue: Boolean): Boolean =
+        try {
+            cm.isActiveNetworkMetered
+        } catch (_: Throwable) {
+            defaultValue
+        }
+
+    private fun isUnderlyingNetworkMetered(cm: ConnectivityManager, vpnCaps: NetworkCapabilities): Boolean {
+        @Suppress("DEPRECATION")
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Throwable) {
+            return !isCapsExplicitlyUnmetered(vpnCaps) && safeIsActiveNetworkMetered(cm, defaultValue = true)
+        }
+        var foundUnderlying = false
+        for (net in networks) {
+            val c = cm.getNetworkCapabilities(net) ?: continue
+            if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            ) {
+                foundUnderlying = true
+                if (isCapsExplicitlyUnmetered(c)) {
+                    return false
+                }
+            }
+        }
+        return if (foundUnderlying) {
+            true
+        } else {
+            !isCapsExplicitlyUnmetered(vpnCaps) && safeIsActiveNetworkMetered(cm, defaultValue = true)
+        }
+    }
+
+    private fun hasUnderlyingInternetNetwork(cm: ConnectivityManager): Boolean {
+        @Suppress("DEPRECATION")
+        val networks = try {
+            cm.allNetworks
+        } catch (_: Throwable) {
+            return false
+        }
+        for (net in networks) {
+            val c = cm.getNetworkCapabilities(net) ?: continue
+            if (c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !c.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun prepareProcessEnvironment(appCtx: Context) {
+        ensureSslCertDir()
+        if (!connectivityReported) {
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                connectivityReported = true
+                val online = isNetworkOnline(cm)
+                val metered = online && isNetworkMetered(cm)
+                onConnectivityChanged(online, metered)
+            }
+        }
+    }
+
+    /**
+     * Ensures the Rust `PhoneHost` is booted when a background media button or
+     * notification action wakes the process after process death without
+     * [MainActivity]. Safe to call concurrently with `android_main`.
+     */
+    fun ensureHostStarted(context: Context) {
+        val appCtx = context.applicationContext
+        appContext = appCtx
+        prepareProcessEnvironment(appCtx)
+        if (isHostReady()) return
+        synchronized(hostBootLock) {
+            if (hostBootInFlight || isHostReady()) return
+            hostBootInFlight = true
+        }
+        val dataDir = appCtx.filesDir?.absolutePath
+        if (dataDir.isNullOrEmpty()) {
+            synchronized(hostBootLock) {
+                hostBootInFlight = false
+            }
+            Log.e("nikgob", "media-bridge: filesDir unavailable for headless host boot")
+            return
+        }
+        Thread({
+            try {
+                val ok = startHostHeadless(appCtx, dataDir)
+                Log.i("nikgob", "media-bridge: headless host boot finished ok=$ok")
+                if (ok) {
+                    requestMediaNotice()
+                }
+            } catch (t: Throwable) {
+                Log.e("nikgob", "media-bridge: headless host boot failed: ${t.message}")
+            } finally {
+                synchronized(hostBootLock) {
+                    hostBootInFlight = false
+                }
+            }
+        }, "nikgob-host-boot").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun onExplicitStop() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            serviceRef.get()?.handleExplicitStop()
+        } else {
+            mainHandler.post { serviceRef.get()?.handleExplicitStop() }
+        }
+    }
+
     fun attachActivity(activity: MainActivity?) {
+        if (activity != null) {
+            appContext = activity.applicationContext
+        }
         activityRef = WeakReference(activity)
+    }
+
+    fun onActivityForeground(activity: MainActivity) {
+        appContext = activity.applicationContext
+        val cached = lastNoticeJson
+        val svc = serviceRef.get()
+        if (svc != null) {
+            svc.onAppEnteredForeground()
+        } else {
+            val needsFgs = cached != null && shouldUseMediaForegroundStart(cached)
+            ensurePlaybackServiceRunning(allowForeground = needsFgs)
+        }
+        if (cached != null) {
+            applySyncFromNotice(activity, cached, mediaHoldingForeground = isServiceInForeground())
+        }
     }
 
     fun detachActivity(activity: MainActivity) {
@@ -91,15 +304,94 @@ object NativeBridge {
 
     fun hasService(): Boolean = serviceRef.get() != null
 
-    fun attachService(service: MediaPlaybackService?) {
+    fun isServiceInForeground(): Boolean = serviceRef.get()?.isInForeground() == true
+
+    fun attachService(service: MediaPlaybackService) {
+        appContext = service.applicationContext
         serviceRef = WeakReference(service)
         val cached = lastNoticeJson
-        if (service != null && cached != null) {
-            mainHandler.post { service.applyNoticeJson(cached) }
+        if (cached != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                service.applyNoticeJson(cached)
+            } else {
+                mainHandler.post {
+                    if (serviceRef.get() === service) {
+                        val latest = lastNoticeJson ?: cached
+                        service.applyNoticeJson(latest)
+                    }
+                }
+            }
+        }
+    }
+
+    fun detachService(service: MediaPlaybackService) {
+        if (serviceRef.get() === service) {
+            serviceRef = WeakReference(null)
+        }
+    }
+
+    internal fun ensurePlaybackServiceRunning(allowForeground: Boolean) {
+        if (hasService()) return
+        val ctx = activityRef.get() ?: appContext ?: return
+        val intent = Intent(ctx, MediaPlaybackService::class.java)
+        if (allowForeground) {
+            intent.putExtra(MediaPlaybackService.EXTRA_ENSURE_FOREGROUND, true)
+        }
+        try {
+            if (allowForeground) {
+                ContextCompat.startForegroundService(ctx, intent)
+            } else {
+                ctx.startService(intent)
+            }
+        } catch (t: Throwable) {
+            if (allowForeground) {
+                try {
+                    ctx.startService(Intent(ctx, MediaPlaybackService::class.java))
+                } catch (t2: Throwable) {
+                    Log.w("nikgob", "media-bridge: failed to start MediaPlaybackService: ${t.message} / ${t2.message}")
+                }
+            }
+        }
+    }
+
+    private fun shouldUseMediaForegroundStart(json: String): Boolean {
+        return try {
+            val obj = JSONObject(json)
+            val active = obj.optBoolean("active", false)
+            val playing = obj.optBoolean("playing", false)
+            val buffering = obj.optBoolean("buffering", false)
+            active && (playing || buffering)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isMediaActive(json: String): Boolean {
+        return try {
+            JSONObject(json).optBoolean("active", false)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun applySyncFromNotice(context: Context, json: String, mediaHoldingForeground: Boolean) {
+        try {
+            val obj = JSONObject(json)
+            DataSyncService.updateSyncState(
+                context = context,
+                syncActive = obj.optBoolean("sync_active", false),
+                done = obj.optLong("sync_done", 0L),
+                total = obj.optLong("sync_total", 0L),
+                speed = obj.optLong("sync_speed", 0L),
+                mediaHoldingForeground = mediaHoldingForeground,
+            )
+        } catch (_: Throwable) {
         }
     }
 
     // --- Kotlin -> Rust ---
+    @JvmStatic external fun isHostReady(): Boolean
+    @JvmStatic external fun startHostHeadless(context: Context, dataDir: String): Boolean
     @JvmStatic external fun shutdownHost()
     @JvmStatic external fun onWifiNetwork(networkHandle: Long, tailscaleActive: Boolean)
     @JvmStatic external fun onSoundCloudLoginResult(attemptId: Long, status: Int, cookie: String)
@@ -114,7 +406,7 @@ object NativeBridge {
     @JvmStatic external fun onReducedMotion(reduced: Boolean)
     @JvmStatic external fun onLowMemory()
     @JvmStatic external fun requestMediaNotice()
-    @JvmStatic external fun onConnectivityChanged(online: Boolean)
+    @JvmStatic external fun onConnectivityChanged(online: Boolean, metered: Boolean)
     @JvmStatic external fun onImePreedit(text: String)
     @JvmStatic external fun onImeCommit(text: String)
     @JvmStatic external fun onImeDeleteSurrounding(before: Int, after: Int)
@@ -182,12 +474,22 @@ object NativeBridge {
     @JvmStatic
     fun onMediaNotice(json: String) {
         lastNoticeJson = json
+        val seq = noticeSeq.incrementAndGet()
         mainHandler.post {
+            if (noticeSeq.get() != seq) return@post
+            val latest = lastNoticeJson ?: json
             val svc = serviceRef.get()
             if (svc != null) {
-                svc.applyNoticeJson(json)
+                svc.applyNoticeJson(latest)
             } else {
-                activityRef.get()?.ensurePlaybackServiceStarted()
+                val ctx = activityRef.get() ?: appContext
+                if (ctx != null) {
+                    applySyncFromNotice(ctx, latest, mediaHoldingForeground = false)
+                }
+                val mediaFgs = shouldUseMediaForegroundStart(latest)
+                if (mediaFgs || isMediaActive(latest) || hasActivity()) {
+                    ensurePlaybackServiceRunning(allowForeground = mediaFgs)
+                }
             }
         }
     }
@@ -381,13 +683,6 @@ object NativeBridge {
 
     @JvmStatic
     fun clearYoutubeCookies() {
-        mainHandler.post {
-            try {
-                val cm = CookieManager.getInstance()
-                cm.removeAllCookies(null)
-                cm.flush()
-            } catch (_: Throwable) {
-            }
-        }
+        mainHandler.post { runCatching { YoutubeLoginActivity.clearCookies() } }
     }
 }

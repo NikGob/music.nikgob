@@ -162,7 +162,7 @@ mod tests {
         assert!(gains.len() as u64 > frames - 1000, "it took its time: {} frames", gains.len());
         assert!((g.gain() - 0.99).abs() < 1e-5, "{}", g.gain());
         assert!(gains.windows(2).all(|w| w[1] <= w[0]));
-        assert!(gains.iter().all(|&x| x >= 0.99 - 1e-5 && x <= 1.0));
+        assert!(gains.iter().all(|&x| (0.99 - 1e-5..=1.0).contains(&x)));
         // Halfway it is about halfway (on the level's scale).
         let mid = gains[gains.len() / 2];
         assert!(mid < 0.9999 && mid > 0.991, "{mid}");

@@ -146,13 +146,20 @@ fn apply(view: &mut ApiView, api: &ApiSettings, configurable: bool) {
     view.configurable = configurable;
 }
 
+/// A revoked Guest TV token stays tombstoned for 7 days so mesh gossip from
+/// offline peers cannot resurrect a disconnected TV.
+const GUEST_REVOKED_KEPT_MS: i64 = 7 * 24 * 3600 * 1000;
+
 /// The revoked tokens that may go for good at `now` (unix ms): their
 /// snackbar is gone (`undo_up` says whose is up) and they were revoked at
-/// least [`REVOKED_KEPT_MS`] ago.
+/// least [`REVOKED_KEPT_MS`] ago (or [`GUEST_REVOKED_KEPT_MS`] for synced Guest TVs).
 pub(crate) fn purgeable(tokens: &[ApiTokenRecord], now: i64, undo_up: impl Fn(&str) -> bool) -> Vec<String> {
     tokens
         .iter()
-        .filter(|t| t.revoked_ms.is_some_and(|at| now - at >= REVOKED_KEPT_MS) && !undo_up(&t.id))
+        .filter(|t| {
+            let keep = if t.actor == ApiActor::Guest { GUEST_REVOKED_KEPT_MS } else { REVOKED_KEPT_MS };
+            t.revoked_ms.is_some_and(|at| now - at >= keep) && !undo_up(&t.id)
+        })
         .map(|t| t.id.clone())
         .collect()
 }
@@ -170,8 +177,11 @@ impl Worker {
                 return;
             }
         };
+        let now = nikgob_library::now_ms();
         let before = settings.api.tokens.len();
-        settings.api.tokens.retain(|t| t.revoked_ms.is_none());
+        settings.api.tokens.retain(|t| {
+            t.revoked_ms.is_none_or(|at| t.actor == ApiActor::Guest && now - at < GUEST_REVOKED_KEPT_MS)
+        });
         if settings.api.tokens.len() != before
             && let Err(e) = settings.save(&path)
         {
@@ -350,6 +360,55 @@ impl Worker {
                         true
                     }
                     None => false,
+                });
+            }
+            Command::ApiSyncGuestTokens(incoming) => {
+                if self.is_guest() || incoming.is_empty() {
+                    return;
+                }
+                let at = nikgob_library::now_ms();
+                let _ = self.api_save(move |a| {
+                    let mut changed = false;
+                    let mut added_live = false;
+                    for tok in incoming {
+                        let name = tok.name.trim();
+                        if tok.id.is_empty()
+                            || name.is_empty()
+                            || nikgob_core::api_token::Hashed::parse(&tok.hash).is_none()
+                        {
+                            continue;
+                        }
+                        if let Some(existing) = a.tokens.iter_mut().find(|t| t.id == tok.id) {
+                            if existing.actor == ApiActor::Guest && tok.revoked && existing.revoked_ms.is_none() {
+                                existing.revoked_ms = Some(at);
+                                changed = true;
+                            }
+                        } else if !tok.revoked {
+                            a.tokens.push(ApiTokenRecord {
+                                id: tok.id,
+                                name: name.chars().take(48).collect(),
+                                preset: tok.preset,
+                                actor: ApiActor::Guest,
+                                hash: tok.hash,
+                                created_ms: tok.created_ms,
+                                last_used_ms: None,
+                                revoked_ms: None,
+                            });
+                            changed = true;
+                            added_live = true;
+                        }
+                    }
+                    if added_live {
+                        a.enabled = true;
+                        let trimmed = a.address.trim();
+                        if trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost") {
+                            a.address.clear();
+                        }
+                        if a.address.trim().is_empty() && a.access == nikgob_core::settings::ApiAccess::Local {
+                            a.access = nikgob_core::settings::ApiAccess::Network;
+                        }
+                    }
+                    changed
                 });
             }
             Command::ApiStatus { listening, error } => {
