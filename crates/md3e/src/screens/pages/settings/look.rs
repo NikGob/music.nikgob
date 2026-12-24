@@ -26,7 +26,7 @@ pub(super) fn show(ui: &mut Ui, p: &mut Prefs, out: &mut Vec<Command>) {
     menu(ui, Id::Scheme, p);
     segments(ui, Id::Contrast, p);
     segments(ui, Id::DesignStyle, p);
-    if rows::shown(ui.ctx(), Id::DesignStyle) {
+    if p.design.glass() && rows::shown(ui.ctx(), Id::DesignStyle) {
         let s = Theme::get(ui.ctx()).scheme;
         let warn = i18n::settings_tabs_in(rows::current_locale(ui.ctx())).glass_early_beta;
         ui.horizontal_top(|ui| {
@@ -91,11 +91,12 @@ fn track_screen(ui: &mut Ui, p: &mut Prefs) {
     group(ui, st.g_track_screen);
     // Строго · Живо · Максимум · Свои: while one is under the pointer the
     // rows show what it would give (and keep none of it).
+    let saved_cover_shape = p.cover_shape;
     let mut preview = preset::row(ui, Area::Track, p);
     let p: &mut Prefs = preview.as_mut().unwrap_or(p);
     sub(ui, st.g_cover);
     segments(ui, Id::CoverShape, p);
-    shapes(ui, p);
+    shapes(ui, p, saved_cover_shape);
     switch(ui, Id::CoverSpin, &mut p.cover_spin);
     let spin = p.cover_spin;
     child(ui, !spin, |ui| {
@@ -161,43 +162,50 @@ fn track_screen(ui: &mut Ui, p: &mut Prefs) {
 }
 
 /// The grid of shapes under «Форма обложки»: the random one's pool, or the
-/// one shape; nothing for the square cover.
-fn shapes(ui: &mut Ui, p: &mut Prefs) {
-    match p.cover_shape {
+/// one shape; nothing for the square cover. Driven by `saved_shape` so
+/// hovering a Track preset tile never inserts or collapses the grid.
+fn shapes(ui: &mut Ui, p: &mut Prefs, saved_shape: CoverShape) {
+    let square = p.cover_shape == CoverShape::Original;
+    match saved_shape {
         CoverShape::Original => {}
         CoverShape::Random => {
             let pool = now_playing::random_pool(&p.random_shapes);
             let all = pool.len() == CoverShape::shapes().len();
-            item(ui, Id::ShapeRange, |ui| {
-                let mut every = false;
-                let picked = shape_grid(ui, Id::ShapeRange, |c| pool.contains(&c), |ui| {
-                    every = !all && ui.add(Button::new(i18n::common().all).style(Style::Outlined).id_salt("set-shapes-all")).clicked();
-                });
-                if every {
-                    p.random_shapes.clear();
-                } else if let Some(c) = picked {
-                    let mut next: Vec<CoverShape> = pool.clone();
-                    if let Some(i) = next.iter().position(|x| *x == c) {
-                        // At least one shape stays.
-                        if next.len() > 1 {
-                            next.remove(i);
+            dimmed(ui, square, |ui| {
+                item(ui, Id::ShapeRange, |ui| {
+                    let mut every = false;
+                    let picked = shape_grid(ui, Id::ShapeRange, |c| pool.contains(&c), |ui| {
+                        every = !all && ui.add(Button::new(i18n::common().all).style(Style::Outlined).id_salt("set-shapes-all")).clicked();
+                    });
+                    if every {
+                        p.random_shapes.clear();
+                    } else if let Some(c) = picked {
+                        let mut next: Vec<CoverShape> = pool.clone();
+                        if let Some(i) = next.iter().position(|x| *x == c) {
+                            // At least one shape stays.
+                            if next.len() > 1 {
+                                next.remove(i);
+                            }
+                        } else {
+                            next.push(c);
                         }
-                    } else {
-                        next.push(c);
+                        p.random_shapes = if next.len() == CoverShape::shapes().len() {
+                            Vec::new()
+                        } else {
+                            CoverShape::shapes().iter().copied().filter(|x| next.contains(x)).collect()
+                        };
                     }
-                    p.random_shapes = if next.len() == CoverShape::shapes().len() {
-                        Vec::new()
-                    } else {
-                        CoverShape::shapes().iter().copied().filter(|x| next.contains(x)).collect()
-                    };
-                }
+                });
             });
         }
-        current => {
-            item(ui, Id::ShapePick, |ui| {
-                if let Some(c) = shape_grid(ui, Id::ShapePick, |c| c == current, |_| {}) {
-                    p.cover_shape = c;
-                }
+        _ => {
+            let current = p.cover_shape;
+            dimmed(ui, square, |ui| {
+                item(ui, Id::ShapePick, |ui| {
+                    if let Some(c) = shape_grid(ui, Id::ShapePick, |c| c == current, |_| {}) {
+                        p.cover_shape = c;
+                    }
+                });
             });
         }
     }

@@ -118,7 +118,8 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
     let s = &st.downloads.storage;
     let storage = s.known.then(|| MeshStorage { used: s.music(), free: s.disks.first().map_or(0, |d| d.free) });
     let holder = st.mesh.ring_holder;
-    let mut assign: Vec<Assigned> = if holder {
+    let is_owner = st.mesh.paired && st.mesh.this.scope == MeshScope::Owner;
+    let mut assign: Vec<Assigned> = if holder || is_owner {
         st.mesh
             .nodes
             .iter()
@@ -134,7 +135,10 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
     } else {
         Vec::new()
     };
-    if !st.mesh.this.id.is_empty() && st.mesh.this.scope == MeshScope::Owner {
+    if !st.mesh.this.id.is_empty()
+        && st.mesh.this.scope == MeshScope::Owner
+        && !assign.iter().any(|a| a.node == st.mesh.this.id)
+    {
         assign.push(Assigned {
             node: st.mesh.this.id.clone(),
             profile: st.mesh.this.profile,
@@ -147,7 +151,12 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         .api
         .tokens
         .iter()
-        .filter(|t| t.actor == ApiActor::Guest && !t.id.is_empty() && !t.hash.is_empty())
+        .filter(|t| {
+            t.actor == ApiActor::Guest
+                && !t.id.is_empty()
+                && !t.hash.is_empty()
+                && !st.api.pending_token_ids.iter().any(|p| p == &t.id)
+        })
         .map(|t| SyncedGuestToken {
             id: t.id.clone(),
             name: t.name.clone(),
@@ -391,5 +400,41 @@ mod tests {
         assert!(differs(&base, &with_rev));
         assert!(differs(&with_rev, &Presence { sync_rev: Some(43), ..base }));
         assert!(!differs(&with_rev, &with_rev));
+    }
+
+    #[test]
+    fn any_paired_owner_broadcasts_assign_while_keeping_holder_flag_accurate() {
+        let mut st = ViewState::default();
+        st.mesh.paired = true;
+        st.mesh.ring_holder = false;
+        st.mesh.this.id = "laptop".into();
+        st.mesh.this.scope = MeshScope::Owner;
+        st.mesh.this.profile = MeshProfile::Library;
+        st.mesh.this.profile_updated_ms = 200;
+        st.mesh.nodes = vec![
+            nikgob_view::MeshNodeView {
+                id: "pi".into(),
+                scope: MeshScope::Owner,
+                profile: MeshProfile::Full,
+                profile_updated_ms: 150,
+                ..nikgob_view::MeshNodeView::default()
+            },
+            nikgob_view::MeshNodeView {
+                id: "tv".into(),
+                scope: MeshScope::Guest,
+                ..nikgob_view::MeshNodeView::default()
+            },
+        ];
+        let p = of_view(&st, "Laptop", MeshKind::Pc, "0.2.4", 1);
+        assert!(!p.holder, "holder flag stays false for soft-migration detection");
+        assert_eq!(p.assign.len(), 2);
+        assert!(p.assign.iter().any(|a| a.node == "pi" && a.profile == MeshProfile::Full && a.updated_ms == 150));
+        assert!(p.assign.iter().any(|a| a.node == "laptop" && a.profile == MeshProfile::Library && a.updated_ms == 200));
+
+        // A paired Guest broadcasts no assignments at all.
+        st.mesh.this.scope = MeshScope::Guest;
+        let gp = of_view(&st, "TV", MeshKind::Tv, "0.2.4", 1);
+        assert!(!gp.holder);
+        assert!(gp.assign.is_empty());
     }
 }

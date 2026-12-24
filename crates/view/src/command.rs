@@ -674,6 +674,15 @@ pub enum Command {
     MeshCancelInvite,
     /// Joins the ring of the device that made `ticket`.
     MeshJoin { ticket: String },
+    /// Generates a brand-new ring key on this Owner device, creating a fresh
+    /// single-member ring and disconnecting/locking out all old peers.
+    MeshRotateKey,
+    /// Leaves the current Mesh ring on this device (Owner or Guest), wiping
+    /// local ring files and generating a fresh 6-digit pairing code.
+    MeshLeave,
+    /// Dismisses [`ViewState::pending_mesh_join`] (a QR / deep-link invite confirmation)
+    /// only if its `seq` matches, preventing a stale dismiss from wiping a newly arrived invite.
+    ClearPendingMeshJoin { seq: u64 },
     /// A device's name here (`None`: this device, `[mesh] name`).
     MeshRename { node_id: Option<String>, name: String },
     /// «Забыть»: gone at once with «Отменить» in the snackbar; revoked in
@@ -816,4 +825,13 @@ pub enum Command {
     },
     /// Resets [`ViewState::tv_pair`] status and clears [`ViewState::pending_tv_pair_code`].
     ClearTvPair,
+
+    // Diagnostic logs export & short-link upload
+    /// Stores (or clears when empty) the diagnostic log upload key in `settings.toml`.
+    SetLogUploadKey(String),
+    /// Collects scrubbed diagnostic logs (≤ 10 MiB) and uploads them for a short link.
+    ExportLogsUpload,
+    /// Collects scrubbed diagnostic logs (≤ 10 MiB) and writes them to `Some(path)`,
+    /// or `<log_dir>/music-nikgob-log-<timestamp>.log` when `None`.
+    ExportLogsSave(Option<PathBuf>),
 }

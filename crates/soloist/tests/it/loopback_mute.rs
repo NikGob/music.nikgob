@@ -3,14 +3,13 @@
 //! audio engine; the parent captures it by process id, then mutes the
 //! child's session and turns its volume to 0, measuring the captured level
 //! each time. Run by hand (it needs an output device):
-//! `cargo test -p nikgob-soloist --test loopback_mute -- --ignored --nocapture`.
+//! `cargo test -p nikgob-soloist --test it loopback_mute:: -- --ignored --nocapture`.
 //!
 //! Result on Windows 11 26200 (2026-11-06): open -63 dBFS, muted -inf,
 //! volume 0 -inf, restored -63. The session's mute and volume act before
 //! process loopback, so Soloist's output is never muted or set to 0; a
 //! small level above 0 is a plain factor the capture undoes (see the crate
 //! docs and `ROUTED_LEVEL`).
-#![cfg(windows)]
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -88,7 +87,7 @@ fn level(capture: &ProcessCapture, secs: f32) -> (f32, u64) {
 fn session_mute_and_process_loopback() {
     let exe = std::env::current_exe().unwrap();
     let mut child = Command::new(exe)
-        .args(["--exact", "tone_child", "--ignored", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "loopback_mute::tone_child", "--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD, "1")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

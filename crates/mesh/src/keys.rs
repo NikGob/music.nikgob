@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use iroh::SecretKey;
+use iroh::{PublicKey, SecretKey};
 
 /// Where the mesh keeps its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +29,12 @@ impl MeshPaths {
         self.dir.join("ring.key")
     }
 
+    /// Temporary backup of the previous `ring.key` written during key rotation
+    /// so a crash between `ring.key` and `ring.json` writes is recoverable.
+    pub fn ring_key_backup(&self) -> PathBuf {
+        self.dir.join("ring.key.prev")
+    }
+
     pub fn ring(&self) -> PathBuf {
         self.dir.join("ring.json")
     }
@@ -45,18 +51,21 @@ pub(crate) fn random32() -> std::io::Result<[u8; 32]> {
     Ok(b)
 }
 
-/// Writes `bytes` to `path` through a temporary file beside it (mode 0600
-/// on unix when `private`), then renames it over.
+/// Writes `bytes` to `path` through a unique `O_EXCL` temporary file beside it
+/// (mode 0600 on unix when `private`), then renames it over.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| std::io::Error::other(format!("no randomness: {e}")))?;
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".{}.tmp", std::process::id()));
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), crate::ring::hex(&salt)));
     let tmp = PathBuf::from(tmp);
+    let mut created = false;
     let result = (|| {
         let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         if private {
             use std::os::unix::fs::OpenOptionsExt;
@@ -65,16 +74,33 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io:
         #[cfg(not(unix))]
         let _ = private;
         let mut f = opts.open(&tmp)?;
+        created = true;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        sync_parent_dir(path);
+        Ok(())
     })();
-    if result.is_err() {
+    if created && result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
+
+/// Flushes directory metadata on Unix after an atomic rename or removal so
+/// key/ring state updates survive sudden power loss.
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) {
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) {}
 
 /// A key file: 32 raw bytes.
 pub(crate) fn read_key(path: &Path) -> std::io::Result<Option<SecretKey>> {
@@ -98,6 +124,51 @@ pub(crate) fn new_key(path: &Path) -> std::io::Result<SecretKey> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
+/// Persists `key` to `ring.key` atomically with mode 0600 on unix.
+pub(crate) fn write_ring_key(paths: &MeshPaths, key: &SecretKey) -> std::io::Result<()> {
+    write_atomic(&paths.ring_key(), &key.to_bytes(), true)
+}
+
+/// Persists `key` to `ring.key.prev` atomically with mode 0600 on unix.
+pub(crate) fn write_ring_key_backup(paths: &MeshPaths, key: &SecretKey) -> std::io::Result<()> {
+    write_atomic(&paths.ring_key_backup(), &key.to_bytes(), true)
+}
+
+/// Removes `ring.key` from disk if present.
+pub(crate) fn remove_ring_key(paths: &MeshPaths) {
+    let p = paths.ring_key();
+    match std::fs::remove_file(&p) {
+        Ok(()) => {
+            sync_parent_dir(&p);
+            log::info!("mesh: removed {}", p.display());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("mesh: cannot remove {}: {e}", p.display()),
+    }
+}
+
+/// Removes `ring.key.prev` from disk if present.
+pub(crate) fn remove_ring_key_backup(paths: &MeshPaths) {
+    let p = paths.ring_key_backup();
+    match std::fs::remove_file(&p) {
+        Ok(()) => {
+            sync_parent_dir(&p);
+            log::info!("mesh: removed {}", p.display());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("mesh: cannot remove {}: {e}", p.display()),
+    }
+}
+
+/// Decodes a hex-encoded 32-byte Ed25519 ring key and verifies its public half
+/// matches `expected_public`. Never logs secret bytes.
+pub(crate) fn decode_ring_key(raw: &str, expected_public: &PublicKey) -> Option<SecretKey> {
+    let bytes = crate::ring::unhex(raw)?;
+    let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
+    let rk = SecretKey::from_bytes(&arr);
+    (rk.public() == *expected_public).then_some(rk)
+}
+
 /// This instance's key, made on the first start.
 pub fn node_key(paths: &MeshPaths) -> std::io::Result<SecretKey> {
     match read_key(&paths.node_key())? {
@@ -111,14 +182,32 @@ pub fn node_key(paths: &MeshPaths) -> std::io::Result<SecretKey> {
 }
 
 /// This instance is no longer in its ring: the ring's files go (the node
-/// key stays: it is still this device).
-pub(crate) fn wipe_ring(paths: &MeshPaths) {
-    for p in [paths.ring(), paths.ring_key()] {
+/// key stays: it is still this device). Returns the first non-`NotFound` I/O
+/// error if any file could not be removed.
+pub(crate) fn wipe_ring(paths: &MeshPaths) -> std::io::Result<()> {
+    let mut first_err: Option<std::io::Error> = None;
+    let mut removed_any = false;
+    for p in [paths.ring(), paths.ring_key(), paths.ring_key_backup()] {
         match std::fs::remove_file(&p) {
-            Ok(()) => log::info!("mesh: removed {}", p.display()),
+            Ok(()) => {
+                removed_any = true;
+                log::info!("mesh: removed {}", p.display());
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => log::warn!("mesh: cannot remove {}: {e}", p.display()),
+            Err(e) => {
+                log::warn!("mesh: cannot remove {}: {e}", p.display());
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
+    }
+    if removed_any {
+        sync_parent_dir(&paths.ring());
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -178,5 +267,77 @@ mod tests {
         write_code(&paths, None);
         assert_eq!(read_pair_code(dir.path()), None);
         write_code(&paths, None);
+    }
+
+    #[test]
+    fn ring_key_decode_write_and_remove_verify_public_key_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = MeshPaths::of(dir.path());
+        let rk = SecretKey::from_bytes(&[42u8; 32]);
+        let other = SecretKey::from_bytes(&[99u8; 32]);
+        let hex_rk = crate::ring::hex(&rk.to_bytes());
+
+        let decoded = decode_ring_key(&hex_rk, &rk.public()).expect("valid ring key");
+        assert_eq!(decoded.public(), rk.public());
+        assert!(decode_ring_key(&hex_rk, &other.public()).is_none(), "mismatched public key");
+        assert!(decode_ring_key(&hex_rk[..62], &rk.public()).is_none(), "short key");
+        assert!(decode_ring_key(&format!("{hex_rk}00"), &rk.public()).is_none(), "long key");
+        assert!(decode_ring_key("not-hex", &rk.public()).is_none());
+
+        write_ring_key(&paths, &decoded).unwrap();
+        assert_eq!(read_key(&paths.ring_key()).unwrap().unwrap().public(), rk.public());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(paths.ring_key()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        remove_ring_key(&paths);
+        assert!(!paths.ring_key().exists());
+        // Removing an already-absent ring.key is a silent no-op.
+        remove_ring_key(&paths);
+    }
+
+    #[test]
+    fn write_atomic_handles_concurrent_same_process_writes_without_temp_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mesh").join("secret.bin");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4u8 {
+            let p = path.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for round in 0..8u8 {
+                    let payload = [i.wrapping_add(round); 32];
+                    // On Windows concurrent renames to the exact same target can briefly
+                    // return PermissionDenied; retry transient target rename contention
+                    // while asserting temp-file creation never collides (AlreadyExists).
+                    let mut attempts = 0;
+                    loop {
+                        match write_atomic(&p, &payload, true) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempts < 10 => {
+                                attempts += 1;
+                                std::thread::yield_now();
+                            }
+                            Err(e) => panic!("unexpected write_atomic error: {e}"),
+                        }
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(std::fs::read(&path).unwrap().len(), 32);
+        // No leftover temp files in directory.
+        let leftover: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover temp files: {leftover:?}");
     }
 }

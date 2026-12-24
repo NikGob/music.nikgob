@@ -26,6 +26,7 @@ pub struct SettingsStrings {
     pub lang_en_help: &'static str,
     pub mesh_keep_masters_note: &'static str,
     pub g_updates: &'static str,
+    pub g_diagnostics: &'static str,
     pub g_network_traffic: &'static str,
 }
 
@@ -50,6 +51,7 @@ pub static RU: SettingsStrings = SettingsStrings {
     lang_en_help: "Интерфейс на английском языке.",
     mesh_keep_masters_note: "Предлагать убрать в Корзину, когда есть копия",
     g_updates: "Обновления",
+    g_diagnostics: "Логи",
     g_network_traffic: "Сеть и трафик",
 };
 
@@ -74,6 +76,7 @@ pub static EN: SettingsStrings = SettingsStrings {
     lang_en_help: "English interface.",
     mesh_keep_masters_note: "Offer to move FLAC to Trash once backed up",
     g_updates: "Updates",
+    g_diagnostics: "Logs",
     g_network_traffic: "Network and traffic",
 };
 
@@ -165,7 +168,7 @@ pub struct SettingsChoices {
     pub preset_recs: [ChoiceText; 3],
     pub preset_lyrics: [ChoiceText; 6],
     pub preset_track: [ChoiceText; 3],
-    pub preset_sources: [ChoiceText; 2],
+    pub preset_sources: [ChoiceText; 3],
     pub preset_seeding: [ChoiceText; 3],
     pub preset_load: [ChoiceText; 3],
     pub theme: [ChoiceText; 3],
@@ -240,7 +243,8 @@ pub static CHOICES_RU: SettingsChoices = SettingsChoices {
         ch("Максимум", "Случайные фигуры, кольцо, свечение под звук и фигуры на фоне."),
     ],
     preset_sources: [
-        ch("Обычно", "Всё, кроме Soulseek, Squidify и SoundCloud."),
+        ch("Ничего", "Все источники выключены — только стриминг."),
+        ch("Обычно", "Всё, кроме Soulseek, Squidify, SoundCloud и Monochrome."),
         ch("Всё", "Все источники."),
     ],
     preset_seeding: [
@@ -533,7 +537,8 @@ pub static CHOICES_EN: SettingsChoices = SettingsChoices {
         ch("Maximum", "Random cover shapes, a ring, sound-reactive glow and background shapes."),
     ],
     preset_sources: [
-        ch("Standard", "Everything except Soulseek, Squidify and SoundCloud."),
+        ch("Off", "All download sources disabled — streaming only."),
+        ch("Usual", "Everything except Soulseek, Squidify, SoundCloud and Monochrome."),
         ch("All", "Every source."),
     ],
     preset_seeding: [
@@ -984,6 +989,7 @@ pub struct SettingsRowLabels {
     pub net_bg_upgrades: &'static str,
     pub net_bg_previews: &'static str,
     pub app_updates: &'static str,
+    pub diagnostic_logs: &'static str,
     pub cloud_backup_enabled: &'static str,
     pub cloud_backup_provider: &'static str,
     pub cloud_backup_account: &'static str,
@@ -1214,6 +1220,7 @@ pub static ROW_LABELS_RU: SettingsRowLabels = SettingsRowLabels {
     net_bg_upgrades: "Улучшение качества и повторные поиски",
     net_bg_previews: "Анализ стримов и фрагменты песен",
     app_updates: "Обновления",
+    diagnostic_logs: "Логи",
     cloud_backup_enabled: "Резервная копия в облаке",
     cloud_backup_provider: "Хранилище",
     cloud_backup_account: "Подключение и синхронизация",
@@ -1444,6 +1451,7 @@ pub static ROW_LABELS_EN: SettingsRowLabels = SettingsRowLabels {
     net_bg_upgrades: "Quality upgrades and retries",
     net_bg_previews: "Stream analysis and previews",
     app_updates: "Updates",
+    diagnostic_logs: "Logs",
     cloud_backup_enabled: "Back up FLAC masters to cloud",
     cloud_backup_provider: "Storage backend",
     cloud_backup_account: "Account and sync",
@@ -1757,6 +1765,7 @@ pub struct SettingsRowHelp {
     pub net_bg_upgrades: &'static str,
     pub net_bg_previews: &'static str,
     pub app_updates: &'static str,
+    pub diagnostic_logs: &'static str,
     pub cloud_backup_enabled: &'static str,
     pub cloud_backup_provider: &'static str,
     pub cloud_backup_account: &'static str,
@@ -2017,6 +2026,7 @@ pub static ROW_HELP_RU: SettingsRowHelp = SettingsRowHelp {
     net_bg_upgrades: "Автоматически искать записи лучшего качества и повторять поиск для списка загрузок.",
     net_bg_previews: "Загружать аудио для фонового анализа звучания и оценки новых треков.",
     app_updates: "Проверяет новые релизы на GitHub при запуске и раз в час. В режиме экономии трафика или офлайн автопроверка приостанавливается.",
+    diagnostic_logs: "Собирает очищенные логи приложения и отчёты о сбоях (до 10 МБ) для отправки по короткой ссылке или сохранения в файл. Личные пути, IP-адреса, email и ключи удаляются автоматически.",
     cloud_backup_enabled: "Автоматически выгружает оригиналы FLAC с проверкой контрольных сумм BLAKE3/SHA-256. Подтверждённые облачные копии учитываются в правиле хранения оригиналов на ПК.",
     cloud_backup_provider: "Google Диск хранит архив в скрытой папке приложения (appDataFolder). rclone позволяет использовать любой заранее настроенный удалённый диск (S3, Яндекс Диск, WebDAV и т.д.).",
     cloud_backup_account: "Подключение к Google Диску через браузер или путь rclone вида remote:folder. Кнопка запускает ручную сверку и выгрузку даже в режиме экономии трафика.",
@@ -2277,6 +2287,7 @@ pub static ROW_HELP_EN: SettingsRowHelp = SettingsRowHelp {
     net_bg_upgrades: "Automatically look for better recordings and retry wishlist searches.",
     net_bg_previews: "Download audio for background sound analysis and to evaluate new tracks.",
     app_updates: "Checks GitHub Releases on startup and once per hour. Automatic checks pause in Data saver or offline mode.",
+    diagnostic_logs: "Collects scrubbed app logs and crash reports (up to 10 MB) to upload as a short link or save locally. User paths, IP addresses, emails and keys are automatically removed.",
     cloud_backup_enabled: "Automatically backs up lossless FLAC masters with BLAKE3/SHA-256 verification. Verified cloud copies count toward the local master retention policy.",
     cloud_backup_provider: "Google Drive stores backups in a private app-only folder (appDataFolder). rclone lets you target any pre-configured remote (S3, WebDAV, etc.).",
     cloud_backup_account: "Browser sign-in for Google Drive or an rclone target like remote:folder. Manual sync runs immediately even in Data saver mode.",

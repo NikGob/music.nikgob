@@ -832,6 +832,196 @@ fn artist_radio_is_mostly_the_artist() {
     assert_eq!(own, 14, "70% of 20");
 }
 
+/// Offline (`local_only(true)`) artist radio where 1 heavily-listened 10-track
+/// album dominates affinity while 2 other downloaded albums (3–4 tracks each)
+/// sit alongside it: picks come fairly from ALL 3 albums, no single album
+/// dominates 5/6 of the first 6 tracks, and no two consecutive tracks share an
+/// album when other albums exist (with or without sound vectors).
+#[test]
+fn offline_artist_radio_spreads_across_all_downloaded_albums() {
+    let mut tracks: Vec<TrackInfo> = Vec::new();
+    // Album 1 (heavily listened, 10 tracks, local)
+    for i in 0..10u128 {
+        tracks.push(info(i, &[7], Some(101)));
+    }
+    // Album 2 (4 tracks, local, unheard)
+    for i in 10..14u128 {
+        tracks.push(info(i, &[7], Some(102)));
+    }
+    // Album 3 (3 tracks, local, unheard)
+    for i in 14..17u128 {
+        tracks.push(info(i, &[7], Some(103)));
+    }
+    // Album 4 (5 tracks, NOT downloaded — must be excluded under local_only)
+    for i in 17..22u128 {
+        let mut t = info(i, &[7], Some(104));
+        t.local = false;
+        tracks.push(t);
+    }
+    // Other downloaded artists around the library.
+    for i in 100..120u128 {
+        tracks.push(info(i, &[200 + (i - 100) as u32], Some(500 + i)));
+    }
+    let cat = Catalog::new(tracks);
+
+    // Co-listening between artist 7 and other downloaded artists (e.g. similar
+    // artists in the user's offline library), plus heavy listening + likes on
+    // Album 1 only (2 days ago, so not resting under no_repeat_ms).
+    let mut events = Vec::new();
+    let mut likes = Vec::new();
+    let mut ts = NOW - 2 * crate::taste::DAY_MS;
+    for i in 0..10u128 {
+        likes.push(tid(i));
+        for _ in 0..5 {
+            events.push(Play::new(tid(i), ts, EventType::Start, Some(0)));
+            ts += 200_000;
+            events.push(Play::new(tid(i), ts, EventType::Complete, Some(200_000)));
+        }
+    }
+    for other in 100..106u128 {
+        events.push(Play::new(tid(0), ts, EventType::Start, Some(0)));
+        ts += 200_000;
+        events.push(Play::new(tid(0), ts, EventType::Complete, Some(200_000)));
+        events.push(Play::new(tid(other), ts, EventType::Start, Some(0)));
+        ts += 200_000;
+        events.push(Play::new(tid(other), ts, EventType::Complete, Some(200_000)));
+    }
+    let taste = Taste::build(&cat, &TasteInput { events, likes, ..Default::default() }, NOW);
+
+    let mut idx_vec = VectorIndex::with_weights([1.0; DIM]);
+    for i in 0..10u128 {
+        // Album 1 tightly clustered together in bliss space.
+        idx_vec.insert(tid(i), point(0.0, i as f32 * 0.02));
+    }
+    for i in 10..14u128 {
+        idx_vec.insert(tid(i), point(1.2, (i - 10) as f32 * 0.05));
+    }
+    for i in 14..17u128 {
+        idx_vec.insert(tid(i), point(2.2, (i - 14) as f32 * 0.05));
+    }
+    for i in 100..120u128 {
+        idx_vec.insert(tid(i), point(3.0 + (i - 100) as f32 * 0.1, 0.5));
+    }
+    let idx_empty = VectorIndex::new();
+
+    for (label, idx) in [("with_vectors", &idx_vec), ("without_vectors", &idx_empty)] {
+        let recs = Recs::new(&cat, &taste, idx).local_only(true);
+        let mut radio = RadioState::new(RadioSeed::Artist(aid(7)));
+        let picks = radio.extend(&recs, 12, &RadioParams { new_share: 0.2, seed: 5 });
+        assert_eq!(picks.len(), 12, "{label}");
+
+        let albums: Vec<Option<nikgob_core::model::ReleaseId>> = picks
+            .iter()
+            .map(|p| {
+                let Item::Track(id) = p.item else { panic!("{label}: stream picked in local_only") };
+                let info = cat.get(id).unwrap();
+                assert!(info.local, "{label}: non-local track picked");
+                assert_ne!(info.release, Some(rid(104)), "{label}: undownloaded album picked");
+                info.release
+            })
+            .collect();
+
+        let count_in = |slice: &[Option<nikgob_core::model::ReleaseId>], alb: u128| {
+            slice.iter().filter(|r| **r == Some(rid(alb))).count()
+        };
+        let (c1, c2, c3) = (count_in(&albums, 101), count_in(&albums, 102), count_in(&albums, 103));
+        assert!(c1 >= 2 && c2 >= 2 && c3 >= 2, "{label}: expected all 3 albums represented fairly, got ({c1}, {c2}, {c3}) in {albums:?}");
+        assert!(c1 <= 4, "{label}: Album 1 must not dominate, got {c1} of 12 in {albums:?}");
+
+        let first6 = &albums[..6];
+        let a1_first6 = count_in(first6, 101);
+        assert!(a1_first6 <= 2, "{label}: Album 1 dominated first 6 ({a1_first6}/6): {first6:?}");
+        let distinct_own_first6: HashSet<_> = first6
+            .iter()
+            .copied()
+            .filter(|r| matches!(*r, Some(x) if x == rid(101) || x == rid(102) || x == rid(103)))
+            .collect();
+        assert!(distinct_own_first6.len() >= 2, "{label}: first 6 should span multiple albums of artist: {first6:?}");
+
+        for (pos, w) in albums.windows(2).enumerate() {
+            if let (Some(a), Some(b)) = (w[0], w[1]) {
+                assert_ne!(a, b, "{label}: consecutive same-album tracks at {pos}..={}: {albums:?}", pos + 1);
+            }
+        }
+    }
+}
+
+/// Artist with only 2 albums (10 heavily-listened tracks + 4 unheard tracks):
+/// balanced spread across both albums (4+4 out of 8 own picks, not 7+1 or 6+2)
+/// and no back-to-back same-album tracks when alternating is possible.
+#[test]
+fn artist_radio_with_two_albums_balances_fairly() {
+    let mut tracks: Vec<TrackInfo> = (0..10u128).map(|i| info(i, &[7], Some(201))).collect();
+    tracks.extend((10..14u128).map(|i| info(i, &[7], Some(202))));
+    let mut events = Vec::new();
+    let mut likes = Vec::new();
+    let mut ts = NOW - 2 * crate::taste::DAY_MS;
+    for i in 0..10u128 {
+        likes.push(tid(i));
+        for _ in 0..4 {
+            events.push(Play::new(tid(i), ts, EventType::Start, Some(0)));
+            ts += 200_000;
+            events.push(Play::new(tid(i), ts, EventType::Complete, Some(200_000)));
+        }
+    }
+
+    // Case 1: with other co-listened artists in library (`want_own = 8` out of 12).
+    let mut with_others = tracks.clone();
+    with_others.extend((100..115u128).map(|i| info(i, &[300 + (i - 100) as u32], Some(600 + i))));
+    let cat = Catalog::new(with_others);
+    let mut events_with_co = events.clone();
+    for other in 100..106u128 {
+        events_with_co.push(Play::new(tid(0), ts, EventType::Start, Some(0)));
+        ts += 200_000;
+        events_with_co.push(Play::new(tid(0), ts, EventType::Complete, Some(200_000)));
+        events_with_co.push(Play::new(tid(other), ts, EventType::Start, Some(0)));
+        ts += 200_000;
+        events_with_co.push(Play::new(tid(other), ts, EventType::Complete, Some(200_000)));
+    }
+    let taste = Taste::build(&cat, &TasteInput { events: events_with_co, likes: likes.clone(), ..Default::default() }, NOW);
+    let idx = VectorIndex::new();
+    let recs = Recs::new(&cat, &taste, &idx).local_only(true);
+    let mut radio = RadioState::new(RadioSeed::Artist(aid(7)));
+    let picks = radio.extend(&recs, 12, &RadioParams { new_share: 0.0, seed: 3 });
+    assert_eq!(picks.len(), 12);
+    let albums: Vec<Option<nikgob_core::model::ReleaseId>> = picks
+        .iter()
+        .map(|p| match p.item {
+            Item::Track(id) => cat.get(id).unwrap().release,
+            Item::Stream(_) => panic!("unexpected stream"),
+        })
+        .collect();
+    let c1 = albums.iter().filter(|r| **r == Some(rid(201))).count();
+    let c2 = albums.iter().filter(|r| **r == Some(rid(202))).count();
+    assert_eq!((c1, c2), (4, 4), "expected balanced 4+4 across the artist's 2 albums: {albums:?}");
+    for (pos, w) in albums.windows(2).enumerate() {
+        if let (Some(a), Some(b)) = (w[0], w[1]) {
+            assert_ne!(a, b, "consecutive same-album tracks at {pos}: {albums:?}");
+        }
+    }
+
+    // Case 2: single-artist offline library (only those 2 albums, 10 + 4 tracks).
+    let solo_cat = Catalog::new(tracks);
+    let solo_taste = Taste::build(&solo_cat, &TasteInput { events, likes, ..Default::default() }, NOW);
+    let solo_recs = Recs::new(&solo_cat, &solo_taste, &idx).local_only(true);
+    let mut solo_radio = RadioState::new(RadioSeed::Artist(aid(7)));
+    let solo_picks = solo_radio.extend(&solo_recs, 10, &RadioParams { new_share: 0.0, seed: 3 });
+    assert_eq!(solo_picks.len(), 10);
+    let solo_albums: Vec<Option<nikgob_core::model::ReleaseId>> = solo_picks
+        .iter()
+        .map(|p| match p.item {
+            Item::Track(id) => solo_cat.get(id).unwrap().release,
+            Item::Stream(_) => panic!("unexpected stream"),
+        })
+        .collect();
+    let sc1 = solo_albums.iter().filter(|r| **r == Some(rid(201))).count();
+    let sc2 = solo_albums.iter().filter(|r| **r == Some(rid(202))).count();
+    assert_eq!((sc1, sc2), (6, 4), "all 4 tracks of album 2 used in 10-track batch: {solo_albums:?}");
+    for (pos, w) in solo_albums[..8].windows(2).enumerate() {
+        assert_ne!(w[0], w[1], "first 8 tracks should alternate cleanly before album 2 runs out at {pos}: {solo_albums:?}");
+    }
+}
+
 #[test]
 fn moods_take_their_tail_and_skip_dislikes() {
     // Energy grows with the track number (tempo, ZCR, centroid,

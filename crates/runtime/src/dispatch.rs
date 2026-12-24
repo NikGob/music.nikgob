@@ -897,6 +897,9 @@ impl Worker {
             | Command::MeshCreateInvite { .. }
             | Command::MeshCancelInvite
             | Command::MeshJoin { .. }
+            | Command::MeshRotateKey
+            | Command::MeshLeave
+            | Command::ClearPendingMeshJoin { .. }
             | Command::MeshRename { .. }
             | Command::MeshForget { .. }
             | Command::MeshSetProfile { .. }
@@ -947,6 +950,9 @@ impl Worker {
             Command::CloudBackupRestore { hash } => self.cloud_backup_restore(hash),
             Command::ApproveTvPair { code, remote, target_host } => self.approve_tv_pair(code, remote, target_host),
             Command::ClearTvPair => self.clear_tv_pair(),
+            Command::SetLogUploadKey(key) => self.set_log_upload_key(key),
+            Command::ExportLogsUpload => self.export_logs_upload(),
+            Command::ExportLogsSave(target) => self.export_logs_save(target),
             Command::ReplicaRecheck { .. } => log::warn!("replica: a recheck goes to the mesh, not to the worker"),
         }
     }
@@ -1092,6 +1098,10 @@ pub(crate) fn guest_blocked(c: &Command) -> bool {
             | Command::SetPrefs(_)
             | Command::SetOutputDevice(_)
             | Command::LoadDiscography(_)
+            | Command::SetLogUploadKey(_)
+            | Command::ExportLogsUpload
+            | Command::ExportLogsSave(_)
+            | Command::MeshRotateKey
     ) || matches!(
         c,
         Command::PlayPlaylist { id, .. } | Command::PlayPlaylistNext(id) | Command::EnqueuePlaylist(id)
@@ -1141,5 +1151,8 @@ mod guest_tests {
         assert!(!guest_blocked(&Command::Search("kino".into())));
         assert!(!guest_blocked(&Command::LoadRelease(r)));
         assert!(!guest_blocked(&Command::MeshSetScope { node_id: "self".into(), scope: nikgob_view::MeshScope::Owner }));
+        assert!(guest_blocked(&Command::MeshRotateKey));
+        assert!(!guest_blocked(&Command::MeshLeave));
+        assert!(!guest_blocked(&Command::ClearPendingMeshJoin { seq: 1 }));
     }
 }

@@ -6,6 +6,7 @@ pub mod button;
 pub mod group;
 pub mod nav_bar;
 pub mod paint;
+pub mod qr;
 pub mod rail;
 pub mod slider;
 pub mod toolbar;

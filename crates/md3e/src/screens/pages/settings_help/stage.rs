@@ -1,9 +1,10 @@
 
+#[cfg(test)]
 use nikgob_core::i18n::Locale;
 use nikgob_view::{self as v, Prefs};
+#[cfg(test)]
 use nikgob_core::i18n::settings::{
     fmt_days_in, fmt_gb_in, fmt_one_decimal_in, settings_misc_in,
-    settings_row_labels_in,
 };
 
 use super::super::home::Section;
@@ -159,7 +160,7 @@ pub fn preset_rows(f: v::presets::Field) -> Vec<SettingId> {
         F::RadioExplore => vec![S::RadioExplore],
         F::RadioUnheard => vec![S::RadioUnheard],
         F::Source(k) => vec![S::DownloadSource(k)],
-        F::NoSeed => vec![S::NoSeed],
+        F::NoSeed => vec![S::Preset(v::presets::Area::Seeding)],
         F::SeedLimitGb => vec![S::SeedLimit],
         F::SeedDays => vec![S::SeedDays],
         F::SeedRatio => vec![S::SeedRatio],
@@ -183,54 +184,8 @@ pub fn preset_rows(f: v::presets::Field) -> Vec<SettingId> {
     }
 }
 
-/// A field's name in a preset's card (shorter than its row's, and never
-/// the same for two fields of one area).
-pub(super) fn field_label_in(loc: Locale, f: v::presets::Field) -> &'static str {
-    use v::presets::Field as F;
-    let l = settings_row_labels_in(loc);
-    let m = settings_misc_in(loc);
-    match f {
-        F::CoverShape => l.cover_shape,
-        F::CoverSpin => m.field_cover_spin,
-        F::CoverPulse => l.cover_pulse,
-        F::Ring => l.ring,
-        F::RingBeat => m.field_ring_beat,
-        F::SpinRing => m.field_spin_ring,
-        F::Ambient => l.ambient,
-        F::BgShapes => l.bg_shapes,
-        F::ProgressWave => m.field_progress_wave,
-        F::MixesDownloadedOnly => m.field_mixes_downloaded,
-        F::RadioNewShare => m.field_new,
-        F::RadioNewShareBy => m.field_new_by_kind,
-        F::MixesWithNew => m.field_mixes_with_new,
-        F::RadioExplore => l.radio_explore,
-        F::RadioUnheard => m.field_unheard,
-        F::Source(k) => k.display_name(),
-        F::NoSeed => l.no_seed,
-        F::SeedLimitGb => m.field_limit,
-        F::SeedDays => m.field_term,
-        F::SeedRatio => l.seed_ratio,
-        F::FpsLimit => m.field_frames,
-        F::TrayKeepWindow => m.field_tray,
-        F::AutoDownloadLimit => m.field_auto_downloads,
-        F::StreamAnalysis => m.field_stream_analysis,
-        F::LyricsSeparate => l.lyrics_separate,
-        F::LyricsDeep => m.field_deep_subtitles,
-        F::LyricsStyle => l.lyrics_style,
-        F::LyricsUnit => m.field_step,
-        F::LyricsLightSpeed => l.light_speed,
-        F::LyricsSmooth => l.lyrics_smooth,
-        F::LyricsWaveJump => l.wave_jump,
-        F::LyricsJumpSpeed => l.jump_speed,
-        F::LyricsLift => l.lyrics_lift,
-        F::LyricsDim => m.field_dim,
-        F::LyricsGlow => l.lyrics_glow,
-        F::LyricsCascade => m.field_cascade,
-        F::LyricsSoftEdges => l.lyrics_soft_edges,
-    }
-}
-
 /// A value a preset writes, as its card shows it.
+#[cfg(test)]
 pub(super) fn field_text_in(loc: Locale, f: v::presets::Field, value: &v::presets::FieldValue) -> String {
     use v::presets::FieldValue as V;
     // A choice: the label its row shows for it.

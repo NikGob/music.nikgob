@@ -6,7 +6,7 @@
 //!
 //! `NIKGOB_AUTOPLAY_DB=<a library>/library.sqlite NIKGOB_AUTOPLAY_SEED=<track id>
 //! [NIKGOB_AUTOPLAY_WORK=<dir>] [NIKGOB_AUTOPLAY_OUT=<file>] cargo test -p
-//! nikgob --test real_autoplay -- --ignored --nocapture`
+//! nikgob --test it real_autoplay:: -- --ignored --nocapture`
 //!
 //! The library given is copied (with its journal) into the work folder the
 //! first time and only the copy is opened (graph rows put into it stay for

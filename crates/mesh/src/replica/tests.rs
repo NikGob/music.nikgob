@@ -254,14 +254,18 @@
     }
 
     fn song(lib: &Library) -> Track {
+        album_song(lib, "Группа крови", 1)
+    }
+
+    fn album_song(lib: &Library, title: &str, number: u32) -> Track {
         let artist = lib.upsert_artist(&Artist::new("Кино")).unwrap();
         let credit = ArtistCredit::single(artist.name.clone(), Some(artist.id));
         let mut r = Release::new("Группа крови", credit.clone());
         r.year = Some(1988);
         let release = lib.upsert_release(&r).unwrap();
-        let mut t = Track::new("Группа крови", credit);
+        let mut t = Track::new(title, credit);
         t.release_id = Some(release.id);
-        t.track_no = 1;
+        t.track_no = number;
         lib.upsert_track(&t).unwrap()
     }
 
@@ -324,12 +328,23 @@
         assert_eq!(put_in_place(&part, &elsewhere, &hash, bytes.len() as u64, &library, tight), Err(Failed::NoRoom));
         assert!(part.exists() && !elsewhere.exists());
 
+        // A numbered copy also counts if an earlier name becomes free.
+        let later = placed.with_file_name("01 - Группа крови (3).opus");
+        std::fs::rename(&placed, &later).unwrap();
+        let again = put_in_place(&part, &target, &hash, bytes.len() as u64, &library, tight).unwrap();
+        assert_eq!(again, (later, false));
+        assert!(!part.exists() && !placed.exists());
+
         // The same file at the name already: taken as it is.
         std::fs::write(&target, &bytes).unwrap();
         std::fs::write(&part, &bytes).unwrap();
         let again = put_in_place(&part, &target, &hash, bytes.len() as u64, &library, Room::default()).unwrap();
         assert_eq!(again, (target.clone(), false), "not moved: the file was there");
         assert!(!part.exists());
+    }
+
+    fn flac_master(track: TrackId, bytes: &[u8]) -> MasterItem {
+        MasterItem { hash: blake3::hash(bytes).to_hex().to_string(), codec: "flac".into(), size: bytes.len() as u64, tracks: vec![track] }
     }
 
     /// A master of one track goes by name into the masters folder, a disc
@@ -349,17 +364,197 @@
         assert!(placed.starts_with(&masters) && placed.parent() != Some(masters.as_path()), "by name: {}", placed.display());
         let by_name = placed.to_string_lossy().into_owned();
         assert_eq!(lib.get_master(t.id).unwrap().unwrap().file_path.as_deref(), Some(by_name.as_str()));
+        std::fs::write(&part, &bytes).unwrap();
+        let tight = Room { keep: u64::MAX, others: 0 };
+        assert_eq!(place_master(&lib, &masters, "me", &item, &part, "flac", tight).unwrap(), placed);
+        assert!(!part.exists());
 
         let image = b"fLaC image".to_vec();
         let ihash = blake3::hash(&image).to_hex().to_string();
         std::fs::write(&part, &image).unwrap();
-        let disc = MasterItem { hash: ihash.clone(), codec: "flac".into(), size: image.len() as u64, tracks: vec![TrackId::new(), TrackId::new()] };
+        let other = album_song(&lib, "Song", 2);
+        let disc = MasterItem { hash: ihash.clone(), codec: "flac".into(), size: image.len() as u64, tracks: vec![t.id, other.id, TrackId::new()] };
         let flat = place_master(&lib, &masters, "me", &disc, &part, "flac", Room::default()).unwrap();
         assert_eq!(flat, masters.join(format!("{ihash}.flac")));
+        assert_eq!(lib.get_master(t.id).unwrap().unwrap().file_hash, hash, "the conflicting track keeps its own master");
+        let registered = lib.get_master(other.id).unwrap().unwrap();
+        assert_eq!(registered.file_hash, ihash);
+        assert!(registered.file_path.is_none());
         let (here, pending) = masters_on_disk(&lib, &masters, &mut Rehash { files: 0, bytes: 0 }).unwrap();
         assert!(pending.is_empty(), "their hashes noted when they were put there");
-        assert!(here.contains(&ihash), "its copy, though its tracks are not here yet");
+        assert!(here.contains(&ihash), "the image is held even with only one track registered");
         assert!(here.contains(&hash));
+    }
+
+    #[test]
+    fn place_master_stores_flat_when_track_already_has_different_master_hash() {
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let root = tempfile::tempdir().unwrap();
+        let masters = root.path().join("masters");
+        let part = root.path().join("m.part");
+        let t = album_song(&lib, "Song", 1);
+        let old = flac_master(t.id, b"fLaC A");
+        let new = flac_master(t.id, b"fLaC B");
+        assert!(lib.can_name_master(t.id, &old.hash).unwrap());
+        std::fs::write(&part, b"fLaC A").unwrap();
+        let named = place_master(&lib, &masters, &me, &old, &part, "flac", Room::default()).unwrap();
+        assert_eq!(named.file_name().unwrap(), "01 - Song.flac");
+        assert!(lib.can_name_master(t.id, &old.hash).unwrap());
+        assert!(!lib.can_name_master(t.id, &new.hash).unwrap());
+
+        let flat = masters.join(format!("{}.flac", new.hash));
+        let lists = HashMap::from([("pc".to_owned(), (Instant::now(), vec![new.clone()]))]);
+        for room in [Room::default(), Room { keep: u64::MAX, others: 0 }] {
+            std::fs::write(&part, b"fLaC B").unwrap();
+            assert_eq!(place_master(&lib, &masters, &me, &new, &part, "flac", room).unwrap(), flat);
+            assert!(!part.exists());
+            assert_eq!(std::fs::read(&flat).unwrap(), b"fLaC B");
+            assert_eq!(std::fs::read(&named).unwrap(), b"fLaC A");
+            assert_eq!(std::fs::read_dir(named.parent().unwrap()).unwrap().count(), 1, "no numbered copies");
+            assert_eq!(std::fs::read_dir(&masters).unwrap().count(), 2, "one artist folder and one flat master");
+            assert_eq!(lib.master_paths().unwrap(), [(old.hash.clone(), Some(named.to_string_lossy().into_owned()))]);
+            assert_eq!(lib.copies_of_hash(&new.hash).unwrap(), (Vec::new(), true), "the peer check looks for the flat copy");
+
+            let (held, pending) = masters_on_disk(&lib, &masters, &mut Rehash { files: 0, bytes: 0 }).unwrap();
+            assert!(pending.is_empty(), "both files have cached hashes");
+            assert_eq!(held, HashSet::from([old.hash.clone(), new.hash.clone()]));
+            assert!(plan_masters(&lists, &held).is_empty(), "no download on the next plan");
+            assert_eq!(masters_progress(&lists, &held), (new.size, new.size));
+            assert_eq!(masters_bytes(&[(new.hash.clone(), new.size)], &lib.replica_hashes(&me).unwrap()), (new.size, new.size));
+        }
+    }
+
+    #[test]
+    fn place_master_stores_flat_when_track_is_not_in_the_catalog_yet() {
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let root = tempfile::tempdir().unwrap();
+        let masters = root.path().join("masters");
+        let part = root.path().join("m.part");
+        let track = TrackId::new();
+        let item = flac_master(track, b"fLaC first");
+        assert!(!lib.can_name_master(track, &item.hash).unwrap());
+        let flat = masters.join(format!("{}.flac", item.hash));
+        for _ in 0..2 {
+            std::fs::write(&part, b"fLaC first").unwrap();
+            assert_eq!(place_master(&lib, &masters, &me, &item, &part, "flac", Room::default()).unwrap(), flat);
+            assert!(!part.exists());
+            assert_eq!(std::fs::read_dir(&masters).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&flat).unwrap(), b"fLaC first");
+            assert!(lib.master_paths().unwrap().is_empty());
+            assert_eq!(lib.copies_of_hash(&item.hash).unwrap(), (Vec::new(), true));
+            let (held, pending) = masters_on_disk(&lib, &masters, &mut Rehash { files: 0, bytes: 0 }).unwrap();
+            assert!(pending.is_empty());
+            assert_eq!(held, HashSet::from([item.hash.clone()]));
+        }
+    }
+
+    /// Simulate a competing write after the name was chosen. The pulled
+    /// file may already be at that name, or we may have to put it there.
+    #[test]
+    fn place_master_recovers_when_the_named_track_changes_before_registration() {
+        for already_there in [false, true] {
+            let lib = Library::open_in_memory().unwrap();
+            let me = lib.device_id().0;
+            let root = tempfile::tempdir().unwrap();
+            let masters = root.path().join("masters");
+            let part = root.path().join("m.part");
+            let t = song(&lib);
+            let item = flac_master(t.id, b"fLaC racing");
+            assert!(lib.can_name_master(t.id, &item.hash).unwrap());
+            let layout = nikgob_import::master_files::layout_of_track(&lib, t.id).unwrap();
+            let named = nikgob_import::master_files::master_target(&masters, &layout, None, "flac").unwrap();
+            if already_there {
+                std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+                std::fs::write(&named, b"fLaC racing").unwrap();
+            }
+            let other = flac_master(t.id, b"fLaC other");
+            assert_eq!(lib.put_pulled_masters(&other, None, &me).unwrap(), 1);
+            let flat = masters.join(format!("{}.flac", item.hash));
+            for _ in 0..2 {
+                std::fs::write(&part, b"fLaC racing").unwrap();
+                let placed = io::place_master_at(&lib, &masters, &me, &item, &part, "flac", Room::default(), Some(&named)).unwrap();
+                assert_eq!(placed, flat);
+                assert!(!part.exists());
+                assert_eq!(std::fs::read(&flat).unwrap(), b"fLaC racing");
+                assert_eq!(named.exists(), already_there, "only a file we installed may be moved");
+                if already_there {
+                    assert_eq!(std::fs::read(&named).unwrap(), b"fLaC racing");
+                }
+                assert_eq!(lib.get_master(t.id).unwrap().unwrap().file_hash, other.hash);
+                assert!(lib.replica_verified(&item.hash, &me).unwrap().is_some(), "receipt written after flat fallback succeeds");
+                assert_eq!(lib.copies_of_hash(&item.hash).unwrap(), (Vec::new(), true));
+                let (held, pending) = masters_on_disk(&lib, &masters, &mut Rehash { files: 0, bytes: 0 }).unwrap();
+                assert_eq!(held, HashSet::from([item.hash.clone()]));
+                assert!(pending.is_empty(), "the final flat path was stamped");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_flat_fallback_returns_the_download_to_its_part() {
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let root = tempfile::tempdir().unwrap();
+        let masters = root.path().join("masters");
+        let part = root.path().join("m.part");
+        let item = flac_master(TrackId::new(), b"fLaC A");
+        let named = masters.join("Album").join("01 - Song.flac");
+        let flat = masters.join(format!("{}.flac", item.hash));
+        std::fs::create_dir_all(&masters).unwrap();
+        std::fs::write(&flat, b"fLaC B").unwrap();
+        std::fs::write(&part, b"fLaC A").unwrap();
+        let result = io::place_master_at(&lib, &masters, &me, &item, &part, "flac", Room::default(), Some(&named));
+        assert!(matches!(result, Err(Failed::Bad(_))));
+        assert!(!named.exists());
+        assert_eq!(std::fs::read(&flat).unwrap(), b"fLaC B", "never replace another file");
+        assert_eq!(std::fs::read(&part).unwrap(), b"fLaC A", "the verified download can be retried");
+        assert!(lib.replica_verified(&item.hash, &me).unwrap().is_none());
+    }
+
+    #[test]
+    fn failed_flat_fallback_never_writes_or_clobbers_replica_receipt() {
+        // Case 1: colliding flat file fails `put_flat` after moving to `named`;
+        // a pre-existing verified receipt must neither be updated nor deleted.
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let root = tempfile::tempdir().unwrap();
+        let masters = root.path().join("masters");
+        let part = root.path().join("m.part");
+        let item = flac_master(TrackId::new(), b"fLaC A");
+        let named = masters.join("Album").join("01 - Song.flac");
+        let flat = masters.join(format!("{}.flac", item.hash));
+        std::fs::create_dir_all(&masters).unwrap();
+        std::fs::write(&flat, b"fLaC B").unwrap();
+        std::fs::write(&part, b"fLaC A").unwrap();
+        lib.note_replica(&item.hash, &me, Some(42)).unwrap();
+
+        let result = io::place_master_at(&lib, &masters, &me, &item, &part, "flac", Room::default(), Some(&named));
+        assert!(matches!(result, Err(Failed::Bad(_))));
+        assert!(!named.exists());
+        assert_eq!(std::fs::read(&part).unwrap(), b"fLaC A");
+        assert_eq!(lib.replica_verified(&item.hash, &me).unwrap(), Some(42), "pre-existing receipt untouched when put_flat fails");
+
+        // Case 2: reused named file + `NoRoom` during `put_flat`; no receipt is written before `put_flat` succeeds.
+        let lib2 = Library::open_in_memory().unwrap();
+        let me2 = lib2.device_id().0;
+        let root2 = tempfile::tempdir().unwrap();
+        let masters2 = root2.path().join("masters");
+        let part2 = root2.path().join("m.part");
+        let named2 = masters2.join("Album").join("01 - Song.flac");
+        let flat2 = masters2.join(format!("{}.flac", item.hash));
+        std::fs::create_dir_all(named2.parent().unwrap()).unwrap();
+        std::fs::write(&named2, b"fLaC A").unwrap();
+        std::fs::write(&part2, b"fLaC A").unwrap();
+        let tight = Room { keep: u64::MAX, others: 0 };
+
+        let result2 = io::place_master_at(&lib2, &masters2, &me2, &item, &part2, "flac", tight, Some(&named2));
+        assert_eq!(result2, Err(Failed::NoRoom));
+        assert!(!flat2.exists());
+        assert_eq!(std::fs::read(&named2).unwrap(), b"fLaC A");
+        assert_eq!(std::fs::read(&part2).unwrap(), b"fLaC A");
+        assert!(lib2.replica_verified(&item.hash, &me2).unwrap().is_none(), "no premature receipt before put_flat");
     }
 
     /// What this device holds is what is on its disk, the very file: a

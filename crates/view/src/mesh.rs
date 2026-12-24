@@ -568,6 +568,16 @@ pub struct MeshInvite {
     pub scope: MeshScope,
 }
 
+/// A Mesh invite ticket arrived via QR / deep link (`nikgob://pair...` or
+/// `https://music.nikgob.com/pair#...`), waiting for explicit user confirmation
+/// before joining.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingMeshJoin {
+    pub ticket: String,
+    pub host_hint: Option<String>,
+    pub seq: u64,
+}
+
 /// «Межсеть → Устройства».
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshView {

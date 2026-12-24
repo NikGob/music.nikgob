@@ -38,6 +38,32 @@ pub struct Settings {
     pub api: ApiSettings,
     pub mesh: MeshSettings,
     pub cloud: CloudBackupSettings,
+    #[serde(default, skip_serializing_if = "DiagnosticsSettings::is_empty")]
+    pub diagnostics: DiagnosticsSettings,
+}
+
+/// Diagnostic log upload configuration (`[diagnostics]` in `settings.toml`).
+/// The upload key lives only here — never in `prefs.json`, Mesh sync, userdata export, or logs.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DiagnosticsSettings {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub log_upload_key: String,
+}
+
+impl DiagnosticsSettings {
+    pub fn is_empty(&self) -> bool {
+        self.log_upload_key.trim().is_empty()
+    }
+}
+
+impl fmt::Debug for DiagnosticsSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted = if self.log_upload_key.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("DiagnosticsSettings")
+            .field("log_upload_key", &redacted)
+            .finish()
+    }
 }
 
 /// Active cloud backup provider for FLAC masters (`[cloud]`).
@@ -118,6 +144,10 @@ pub struct MeshSettings {
     pub profile: Option<String>,
     /// Unix ms when this device's own profile or pins were last changed here.
     pub profile_updated_ms: i64,
+    /// Unix ms of the latest profile/pins edit per remote peer node id so
+    /// remote edits survive restarts without reverting to `updated_ms = 0`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_updated: std::collections::BTreeMap<String, i64>,
 }
 
 impl Default for MeshSettings {
@@ -129,6 +159,7 @@ impl Default for MeshSettings {
             pins: Vec::new(),
             profile: None,
             profile_updated_ms: 0,
+            profile_updated: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -597,11 +628,25 @@ impl Settings {
         let tmp = temp_path(path);
         let written = (|| {
             // A name of this write alone: two writers never share it.
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(&tmp, path)
+            std::fs::rename(&tmp, path)?;
+            #[cfg(unix)]
+            if let Some(dir) = path.parent()
+                && let Ok(d) = std::fs::File::open(dir)
+            {
+                let _ = d.sync_all();
+            }
+            Ok(())
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -688,6 +733,7 @@ mod tests {
                 }],
                 profile: Some("library".into()),
                 profile_updated_ms: 1_763_300_000_999,
+                profile_updated: std::collections::BTreeMap::from([("ab12".into(), 1_763_300_001_234)]),
             },
             cloud: CloudBackupSettings {
                 enabled: true,
@@ -697,6 +743,9 @@ mod tests {
                 gdrive_refresh_token: Some("gdrive-refresh-val".into()),
                 rclone_remote: "gdrive:music-masters".into(),
                 upload_kbps: 1500,
+            },
+            diagnostics: DiagnosticsSettings {
+                log_upload_key: "diag-upload-secret".into(),
             },
         }
     }
@@ -757,6 +806,7 @@ username = \"me\"
         assert!(!dbg.contains("api-hash-secret"));
         assert!(!dbg.contains("gdrive-secret-val"));
         assert!(!dbg.contains("gdrive-refresh-val"));
+        assert!(!dbg.contains("diag-upload-secret"));
         assert!(dbg.contains("navi-user"));
         assert!(dbg.contains("localhost:9696"));
     }
@@ -839,5 +889,28 @@ username = \"me\"
         assert_eq!(omitted.cloud.upload_kbps, CLOUD_UPLOAD_KBPS_DEFAULT);
         let unlimited: Settings = toml::from_str("[cloud]\nupload_kbps = 0\n").unwrap();
         assert_eq!(unlimited.cloud.upload_kbps, 0);
+    }
+
+    #[test]
+    fn diagnostics_section_round_trips_and_omits_when_empty() {
+        let empty_text = toml::to_string(&Settings::default()).unwrap();
+        assert!(!empty_text.contains("[diagnostics]"), "{empty_text}");
+        assert!(!empty_text.contains("log_upload_key"), "{empty_text}");
+
+        let omitted: Settings = toml::from_str("[api]\nenabled = false\n").unwrap();
+        assert!(omitted.diagnostics.is_empty());
+
+        let path = temp_path("diagnostics");
+        let s = Settings {
+            diagnostics: DiagnosticsSettings {
+                log_upload_key: "secret-diag-key".into(),
+            },
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[diagnostics]"), "{text}");
+        assert_eq!(Settings::load(&path).unwrap().diagnostics, s.diagnostics);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }

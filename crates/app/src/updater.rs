@@ -26,6 +26,7 @@ use nikgob_view::InstallUpdateRequest;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ApplyOutcome {
     /// Detached swapper spawned; the app should quit immediately so the binary unlocks.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     Restarting,
     /// Explicitly opened the external GitHub release page (when no local binary was requested).
     OpenedExternal,

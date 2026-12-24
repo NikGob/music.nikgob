@@ -104,6 +104,10 @@ pub(crate) struct ApiKeep {
     /// goes to [`Self::skipped`].
     pub(crate) in_run: bool,
     pub(crate) skipped: Vec<String>,
+    /// In-flight TV pairing Guest tokens kept strictly in memory until relay
+    /// approval succeeds (never written to `settings.toml` or gossiped over
+    /// Mesh while pending, while accepted by the local HTTP API).
+    pub(crate) pending_tv_tokens: Vec<ApiTokenView>,
 }
 
 /// What a device event says of the sound: `Some(true)` it comes out,
@@ -135,20 +139,164 @@ fn token_view(t: &ApiTokenRecord) -> ApiTokenView {
     }
 }
 
-/// `api` of settings.toml into the view; where the server listens (its
-/// own report) and the sync point stay.
-fn apply(view: &mut ApiView, api: &ApiSettings, configurable: bool) {
+/// `api` of settings.toml plus any in-flight `pending` TV pairing tokens into
+/// the view; where the server listens (its own report) and the sync point stay.
+fn apply(view: &mut ApiView, api: &ApiSettings, pending: &[ApiTokenView], configurable: bool) {
     view.enabled = api.enabled;
     view.access = api.access;
     view.address = api.address.trim().to_owned();
     view.port = api.port;
-    view.tokens = api.tokens.iter().map(token_view).collect();
+    let mut tokens: Vec<ApiTokenView> = api.tokens.iter().map(token_view).collect();
+    let mut pending_ids: Vec<String> = Vec::new();
+    for p in pending {
+        if !tokens.iter().any(|t| t.id == p.id) {
+            tokens.push(p.clone());
+            pending_ids.push(p.id.clone());
+        }
+    }
+    view.tokens = tokens;
+    view.pending_token_ids = pending_ids;
     view.configurable = configurable;
 }
 
-/// A revoked Guest TV token stays tombstoned for 7 days so mesh gossip from
+/// A revoked Guest TV token stays tombstoned for 30 days so mesh gossip from
 /// offline peers cannot resurrect a disconnected TV.
-const GUEST_REVOKED_KEPT_MS: i64 = 7 * 24 * 3600 * 1000;
+const GUEST_REVOKED_KEPT_MS: i64 = 30 * 24 * 3600 * 1000;
+/// Cap on tombstoned Guest tokens retained in settings.toml to prevent unbounded growth.
+const MAX_GUEST_TOMBSTONES: usize = 128;
+
+/// Normalized device-name key for deduplicating Guest TV tokens (trimmed,
+/// lowercased).
+pub(crate) fn guest_token_name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Tombstones superseded active [`ApiActor::Guest`] tokens that share the same
+/// normalized device name, keeping only the single newest token per name
+/// (deterministically ordered by `(created_ms, id)` so every owner peer in the
+/// Mesh ring converges on the exact same winner). Returns `true` if any token
+/// was revoked.
+pub(crate) fn dedupe_guest_tokens(tokens: &mut [ApiTokenRecord], now: i64) -> bool {
+    let mut winners: std::collections::HashMap<String, (i64, String)> = std::collections::HashMap::new();
+    for t in tokens.iter() {
+        if t.actor != ApiActor::Guest || t.revoked_ms.is_some() {
+            continue;
+        }
+        let key = guest_token_name_key(&t.name);
+        if key.is_empty() {
+            continue;
+        }
+        let rank = (t.created_ms, t.id.clone());
+        match winners.get(&key) {
+            Some(best) if *best >= rank => {}
+            _ => {
+                winners.insert(key, rank);
+            }
+        }
+    }
+    let mut changed = false;
+    for t in tokens.iter_mut() {
+        if t.actor != ApiActor::Guest || t.revoked_ms.is_some() {
+            continue;
+        }
+        let key = guest_token_name_key(&t.name);
+        if let Some((_, win_id)) = winners.get(&key)
+            && *win_id != t.id
+        {
+            t.revoked_ms = Some(now);
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Merges Guest TV tokens gossiped over Mesh presence into `api`, deduplicating
+/// active tokens that share the same normalized device name and tombstoning
+/// stale zombie arrivals that are strictly older than an already-known token
+/// for the same device. Returns `(changed, added_live)`.
+pub(crate) fn merge_synced_guest_tokens(
+    api: &mut ApiSettings,
+    incoming: Vec<nikgob_view::SyncedGuestToken>,
+    now: i64,
+) -> (bool, bool) {
+    let mut changed = false;
+    let mut added_live = false;
+    for tok in incoming {
+        let name = tok.name.trim();
+        if tok.id.is_empty()
+            || name.is_empty()
+            || nikgob_core::api_token::Hashed::parse(&tok.hash).is_none()
+        {
+            continue;
+        }
+        if let Some(existing) = api.tokens.iter_mut().find(|t| t.id == tok.id) {
+            if existing.actor == ApiActor::Guest && tok.revoked && existing.revoked_ms.is_none() {
+                existing.revoked_ms = Some(now);
+                changed = true;
+            }
+        } else if tok.revoked {
+            // Persist incoming revoked tombstones even for unknown ids so an
+            // offline third Owner peer cannot resurrect the revoked TV token later.
+            api.tokens.push(ApiTokenRecord {
+                id: tok.id,
+                name: name.chars().take(48).collect(),
+                preset: tok.preset,
+                actor: ApiActor::Guest,
+                hash: tok.hash,
+                created_ms: tok.created_ms,
+                last_used_ms: None,
+                revoked_ms: Some(now),
+            });
+            changed = true;
+        } else {
+            let key = guest_token_name_key(name);
+            let superseded = !key.is_empty()
+                && api.tokens.iter().any(|t| {
+                    t.actor == ApiActor::Guest
+                        && guest_token_name_key(&t.name) == key
+                        && (t.created_ms, t.id.as_str()) > (tok.created_ms, tok.id.as_str())
+                });
+            api.tokens.push(ApiTokenRecord {
+                id: tok.id,
+                name: name.chars().take(48).collect(),
+                preset: tok.preset,
+                actor: ApiActor::Guest,
+                hash: tok.hash,
+                created_ms: tok.created_ms,
+                last_used_ms: None,
+                revoked_ms: superseded.then_some(now),
+            });
+            changed = true;
+            if !superseded {
+                added_live = true;
+            }
+        }
+    }
+    if dedupe_guest_tokens(&mut api.tokens, now) {
+        changed = true;
+    }
+    // Keep at most `MAX_GUEST_TOMBSTONES` most recently revoked Guest tombstones
+    // (evicting the oldest `revoked_ms` first so revoking a long-lived older
+    // token never immediately drops its fresh tombstone).
+    let tombstone_count = api.tokens.iter().filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_some()).count();
+    if tombstone_count > MAX_GUEST_TOMBSTONES {
+        let mut tombstones: Vec<(i64, i64, String)> = api
+            .tokens
+            .iter()
+            .filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_some())
+            .map(|t| (t.revoked_ms.unwrap_or(0), t.created_ms, t.id.clone()))
+            .collect();
+        tombstones.sort();
+        let drop_ids: std::collections::HashSet<String> = tombstones
+            .into_iter()
+            .take(tombstone_count - MAX_GUEST_TOMBSTONES)
+            .map(|(_, _, id)| id)
+            .collect();
+        api.tokens.retain(|t| !drop_ids.contains(&t.id));
+        changed = true;
+    }
+    (changed, added_live)
+}
 
 /// The revoked tokens that may go for good at `now` (unix ms): their
 /// snackbar is gone (`undo_up` says whose is up) and they were revoked at
@@ -182,13 +330,62 @@ impl Worker {
         settings.api.tokens.retain(|t| {
             t.revoked_ms.is_none_or(|at| t.actor == ApiActor::Guest && now - at < GUEST_REVOKED_KEPT_MS)
         });
-        if settings.api.tokens.len() != before
+        let deduped = dedupe_guest_tokens(&mut settings.api.tokens, now);
+        if (settings.api.tokens.len() != before || deduped)
             && let Err(e) = settings.save(&path)
         {
             log::warn!("api: revoked tokens not removed: {e}");
         }
         let api = settings.api;
-        self.publish(move |s| apply(&mut s.api, &api, true));
+        let pending = self.api.pending_tv_tokens.clone();
+        self.publish(move |s| apply(&mut s.api, &api, &pending, true));
+    }
+
+    /// Adds an in-flight TV pairing token to memory and publishes it into
+    /// `ViewState.api` (`tokens` + `pending_token_ids`) without persisting it
+    /// to `settings.toml` or exposing it to Mesh gossip.
+    pub(crate) fn add_pending_tv_token(&mut self, token: ApiTokenView) {
+        self.api.pending_tv_tokens.retain(|t| t.id != token.id);
+        self.api.pending_tv_tokens.push(token.clone());
+        let pending_id = token.id.clone();
+        self.publish(move |s| {
+            s.api.tokens.retain(|t| t.id != pending_id);
+            s.api.tokens.push(token);
+            if !s.api.pending_token_ids.iter().any(|p| p == &pending_id) {
+                s.api.pending_token_ids.push(pending_id);
+            }
+        });
+    }
+
+    /// Drops an in-flight TV pairing token from memory and `ViewState.api`.
+    pub(crate) fn remove_pending_tv_token(&mut self, token_id: &str) {
+        let before = self.api.pending_tv_tokens.len();
+        self.api.pending_tv_tokens.retain(|t| t.id != token_id);
+        let target = token_id.to_owned();
+        let in_view = { self.state.read().api.pending_token_ids.iter().any(|p| p == &target) };
+        if self.api.pending_tv_tokens.len() != before || in_view {
+            self.publish(move |s| {
+                if s.api.pending_token_ids.iter().any(|p| p == &target) {
+                    s.api.pending_token_ids.retain(|p| p != &target);
+                    s.api.tokens.retain(|t| t.id != target);
+                }
+            });
+        }
+    }
+
+    /// Drops all in-flight TV pairing tokens from memory and `ViewState.api`.
+    pub(crate) fn clear_pending_tv_tokens(&mut self) {
+        let in_view = { !self.state.read().api.pending_token_ids.is_empty() };
+        if self.api.pending_tv_tokens.is_empty() && !in_view {
+            return;
+        }
+        self.api.pending_tv_tokens.clear();
+        self.publish(|s| {
+            if !s.api.pending_token_ids.is_empty() {
+                let ids = std::mem::take(&mut s.api.pending_token_ids);
+                s.api.tokens.retain(|t| !ids.iter().any(|id| id == &t.id));
+            }
+        });
     }
 
     /// Whether sound can come out, into the view: the engine started, and
@@ -265,7 +462,8 @@ impl Worker {
         self.api.used_unsaved = false;
         self.api.used_saved_at = Some(Instant::now());
         let api = settings.api;
-        self.publish(move |s| apply(&mut s.api, &api, true));
+        let pending = self.api.pending_tv_tokens.clone();
+        self.publish(move |s| apply(&mut s.api, &api, &pending, true));
         Ok(true)
     }
 
@@ -368,36 +566,7 @@ impl Worker {
                 }
                 let at = nikgob_library::now_ms();
                 let _ = self.api_save(move |a| {
-                    let mut changed = false;
-                    let mut added_live = false;
-                    for tok in incoming {
-                        let name = tok.name.trim();
-                        if tok.id.is_empty()
-                            || name.is_empty()
-                            || nikgob_core::api_token::Hashed::parse(&tok.hash).is_none()
-                        {
-                            continue;
-                        }
-                        if let Some(existing) = a.tokens.iter_mut().find(|t| t.id == tok.id) {
-                            if existing.actor == ApiActor::Guest && tok.revoked && existing.revoked_ms.is_none() {
-                                existing.revoked_ms = Some(at);
-                                changed = true;
-                            }
-                        } else if !tok.revoked {
-                            a.tokens.push(ApiTokenRecord {
-                                id: tok.id,
-                                name: name.chars().take(48).collect(),
-                                preset: tok.preset,
-                                actor: ApiActor::Guest,
-                                hash: tok.hash,
-                                created_ms: tok.created_ms,
-                                last_used_ms: None,
-                                revoked_ms: None,
-                            });
-                            changed = true;
-                            added_live = true;
-                        }
-                    }
+                    let (changed, added_live) = merge_synced_guest_tokens(a, incoming, at);
                     if added_live {
                         a.enabled = true;
                         let trimmed = a.address.trim();
@@ -697,12 +866,47 @@ mod tests {
     fn the_view_has_no_secret_and_keeps_the_report() {
         let api = ApiSettings { enabled: true, tokens: vec![record("a", Some(5))], ..ApiSettings::default() };
         let mut view = ApiView { listening: Some("127.0.0.1:47210".into()), synced: 7, ..ApiView::default() };
-        apply(&mut view, &api, true);
+        apply(&mut view, &api, &[], true);
         assert!(view.enabled && view.configurable);
         assert_eq!(view.listening.as_deref(), Some("127.0.0.1:47210"));
         assert_eq!(view.synced, 7);
         assert!(view.tokens[0].revoked);
+        assert!(view.pending_token_ids.is_empty());
         assert_eq!(view.live_tokens().count(), 0);
+    }
+
+    #[test]
+    fn pending_tv_tokens_expose_local_auth_without_mutating_settings_or_dedupe() {
+        let mut api = ApiSettings {
+            enabled: true,
+            tokens: vec![guest_record("live_tv", "LG webOS TV", 100, None)],
+            ..ApiSettings::default()
+        };
+        let pending = ApiTokenView {
+            id: "pending_tv".into(),
+            name: "LG webOS TV".into(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            actor: ApiActor::Guest,
+            created_ms: 500,
+            last_used_ms: None,
+            revoked: false,
+            hash: "bb".repeat(32),
+        };
+        let mut view = ApiView::default();
+        apply(&mut view, &api, std::slice::from_ref(&pending), true);
+        assert_eq!(view.pending_token_ids, vec!["pending_tv"]);
+        assert_eq!(view.live_tokens().count(), 2, "local HTTP auth accepts both live and in-flight token");
+        assert!(!dedupe_guest_tokens(&mut api.tokens, 600), "pending token is not in settings.toml and cannot supersede live_tv");
+        assert_eq!(api.tokens.len(), 1);
+        assert_eq!(api.tokens[0].id, "live_tv");
+        assert!(api.tokens[0].revoked_ms.is_none());
+
+        // On failure or stale tv_pair_gen, clearing pending restores view cleanly.
+        apply(&mut view, &api, &[], true);
+        assert!(view.pending_token_ids.is_empty());
+        assert_eq!(view.tokens.len(), 1);
+        assert_eq!(view.tokens[0].id, "live_tv");
+        assert!(!view.tokens[0].revoked);
     }
 
     /// A download of the API waits as a yes-or-no card of its own bit, its
@@ -726,5 +930,151 @@ mod tests {
         assert_eq!(en.origin, "Request from “Claude”");
         assert_eq!((en.accept_label.as_str(), en.skip_label.as_str()), ("Download", "Don't download"));
         assert_eq!(en.options[1].label, "C — D");
+    }
+
+    fn guest_record(id: &str, name: &str, created_ms: i64, revoked_ms: Option<i64>) -> ApiTokenRecord {
+        ApiTokenRecord {
+            id: id.into(),
+            name: name.into(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            actor: ApiActor::Guest,
+            hash: "aa".repeat(32),
+            created_ms,
+            last_used_ms: None,
+            revoked_ms,
+        }
+    }
+
+    #[test]
+    fn dedupe_guest_tokens_keeps_newest_per_device_name_and_preserves_others() {
+        let mut tokens = vec![
+            guest_record("old1", "LG webOS TV", 100, None),
+            guest_record("newest", "lg webos tv ", 300, None),
+            guest_record("old2", "LG webOS TV", 200, None),
+            guest_record("bed", "Bedroom TV", 150, None),
+            record("owner1", None),
+            record("owner2", None),
+        ];
+        tokens[4].name = "LG webOS TV".into();
+        tokens[5].name = "LG webOS TV".into();
+
+        assert!(dedupe_guest_tokens(&mut tokens, 999));
+        let active_guests: Vec<&str> = tokens
+            .iter()
+            .filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_none())
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(active_guests, vec!["newest", "bed"]);
+        assert_eq!(tokens[0].revoked_ms, Some(999));
+        assert_eq!(tokens[2].revoked_ms, Some(999));
+        assert!(tokens[4].revoked_ms.is_none() && tokens[5].revoked_ms.is_none(), "non-guest tokens untouched");
+        assert!(!dedupe_guest_tokens(&mut tokens, 1000), "idempotent on second pass");
+    }
+
+    #[test]
+    fn synced_guest_tokens_converge_to_single_winner_and_tombstone_zombies() {
+        let hash = nikgob_core::api_token::hash("nk_test_secret_123456");
+        let make_synced = |id: &str, name: &str, created_ms: i64, revoked: bool| nikgob_view::SyncedGuestToken {
+            id: id.into(),
+            name: name.into(),
+            hash: hash.clone(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            created_ms,
+            revoked,
+        };
+
+        // Peer A starts with older local token, receives newer token from Peer B.
+        let mut peer_a = ApiSettings {
+            tokens: vec![guest_record("tok_old", "LG webOS TV", 100, None)],
+            ..ApiSettings::default()
+        };
+        let (changed, added_live) = merge_synced_guest_tokens(&mut peer_a, vec![make_synced("tok_new", "LG webOS TV", 200, false)], 500);
+        assert!(changed && added_live);
+        let live_a: Vec<&str> = peer_a.tokens.iter().filter(|t| t.revoked_ms.is_none()).map(|t| t.id.as_str()).collect();
+        assert_eq!(live_a, vec!["tok_new"]);
+        assert_eq!(peer_a.tokens.iter().find(|t| t.id == "tok_old").unwrap().revoked_ms, Some(500));
+
+        // Peer B starts with newer token (old one was already purged), then receives
+        // a lagging zombie from Peer C: zombie is tombstoned immediately, never activated.
+        let mut peer_b = ApiSettings {
+            tokens: vec![guest_record("tok_new", "LG webOS TV", 200, None)],
+            ..ApiSettings::default()
+        };
+        let (changed, added_live) = merge_synced_guest_tokens(&mut peer_b, vec![make_synced("tok_zombie", "LG webOS TV", 50, false)], 600);
+        assert!(changed);
+        assert!(!added_live, "superseded zombie must not count as a new live token");
+        let live_b: Vec<&str> = peer_b.tokens.iter().filter(|t| t.revoked_ms.is_none()).map(|t| t.id.as_str()).collect();
+        assert_eq!(live_b, vec!["tok_new"]);
+        assert_eq!(peer_b.tokens.iter().find(|t| t.id == "tok_zombie").unwrap().revoked_ms, Some(600));
+
+        // Unknown-id revoked tombstone from Peer A must be persisted on Peer C so a
+        // later live gossip from a lagging offline Peer D cannot resurrect it.
+        let mut peer_c = ApiSettings::default();
+        let (changed, added_live) = merge_synced_guest_tokens(&mut peer_c, vec![make_synced("tok_revoked", "LG webOS TV", 300, true)], 700);
+        assert!(changed && !added_live);
+        assert_eq!(peer_c.tokens.iter().find(|t| t.id == "tok_revoked").unwrap().revoked_ms, Some(700));
+        let (changed2, added_live2) = merge_synced_guest_tokens(&mut peer_c, vec![make_synced("tok_revoked", "LG webOS TV", 300, false)], 800);
+        assert!(!changed2 && !added_live2);
+        assert!(peer_c.tokens.iter().find(|t| t.id == "tok_revoked").unwrap().revoked_ms.is_some());
+    }
+
+    #[test]
+    fn tombstone_cap_evicts_oldest_revocations_and_retains_freshly_revoked_older_token() {
+        let hash = nikgob_core::api_token::hash("nk_tombstone_test_secret");
+        let make_synced = |id: &str, name: &str, created_ms: i64, revoked: bool| nikgob_view::SyncedGuestToken {
+            id: id.into(),
+            name: name.into(),
+            hash: hash.clone(),
+            preset: nikgob_core::settings::ApiPreset::Full,
+            created_ms,
+            revoked,
+        };
+
+        let mut api = ApiSettings::default();
+        for i in 0..MAX_GUEST_TOMBSTONES {
+            api.tokens.push(guest_record(
+                &format!("tomb_{i:03}"),
+                &format!("Old TV {i}"),
+                5_000 + i as i64,
+                Some(100 + i as i64),
+            ));
+        }
+        // Long-lived older token created at t=1, revoked freshly at t=9999.
+        api.tokens.push(guest_record("old_tv", "Living Room TV", 1, None));
+
+        let (changed, added_live) = merge_synced_guest_tokens(
+            &mut api,
+            vec![make_synced("old_tv", "Living Room TV", 1, true)],
+            9_999,
+        );
+        assert!(changed && !added_live);
+        let tomb_count = api.tokens.iter().filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_some()).count();
+        assert_eq!(tomb_count, MAX_GUEST_TOMBSTONES);
+        assert_eq!(
+            api.tokens.iter().find(|t| t.id == "old_tv").and_then(|t| t.revoked_ms),
+            Some(9_999),
+            "freshly revoked older token must not be immediately evicted"
+        );
+        assert!(
+            !api.tokens.iter().any(|t| t.id == "tomb_000"),
+            "oldest revocation (revoked_ms=100) must be evicted first"
+        );
+
+        // Unknown-id incoming tombstone for another older token at t=10_000 evicts tomb_001.
+        let (changed2, added_live2) = merge_synced_guest_tokens(
+            &mut api,
+            vec![make_synced("older_unknown", "Den TV", 2, true)],
+            10_000,
+        );
+        assert!(changed2 && !added_live2);
+        assert_eq!(
+            api.tokens.iter().find(|t| t.id == "older_unknown").and_then(|t| t.revoked_ms),
+            Some(10_000)
+        );
+        assert_eq!(
+            api.tokens.iter().find(|t| t.id == "old_tv").and_then(|t| t.revoked_ms),
+            Some(9_999)
+        );
+        assert!(!api.tokens.iter().any(|t| t.id == "tomb_001"));
     }
 }

@@ -45,6 +45,19 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nikgob" />
             </intent-filter>
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="music.nikgob.com"
+                    android:pathPrefix="/pair" />
+                <data
+                    android:scheme="https"
+                    android:host="music.nikgob.com"
+                    android:pathPrefix="/tv" />
+            </intent-filter>
         </activity>
 
         <activity

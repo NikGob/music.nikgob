@@ -1016,6 +1016,7 @@ impl Resolver {
                 })
                 .collect(),
             listen_again: h.v2.listen_again.iter().map(|t| self.track_in(t, loc)).collect(),
+            listen_again_playlists: h.v2.listen_again_playlists.iter().map(|p| self.playlist(p)).collect(),
             from_library: h
                 .v2
                 .from_library

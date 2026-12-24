@@ -1193,6 +1193,7 @@ fn main() -> eframe::Result {
         schedule,
         RuntimeOptions {
             autostart: at_sign_in && !beside,
+            log_dir: Some(logfile::dir()),
             ..RuntimeOptions::default()
         },
     );

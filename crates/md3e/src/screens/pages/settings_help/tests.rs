@@ -60,9 +60,9 @@
             S::ShowBitrate, S::NpVolume, S::HiddenMixes,
             // Core services, streaming, downloads & mesh.
             S::SpotifyEnabled, S::Spotify, S::SpotifyPlayback, S::ImportSpotify, S::ImportFiles, S::StreamCache,
-            S::LikeDownload, S::NoSeed, S::DownloadLimit,
+            S::LikeDownload, S::Preset(v::presets::Area::Seeding), S::DownloadLimit,
             S::DownloadSource(v::SourceKey::Bandcamp),
-            S::MeshEnabled, S::MeshDevices, S::LowBandwidth, S::AppUpdates,
+            S::MeshEnabled, S::MeshDevices, S::LowBandwidth, S::AppUpdates, S::DiagnosticLogs,
             S::DownloadToasts, S::Trash,
         ] {
             assert_eq!(id.level(), Level::Simple, "{id:?}");
@@ -138,6 +138,7 @@
             (S::ApiEnabled, TAB_SYSTEM),
             (S::ApiTokens, TAB_SYSTEM),
             (S::AppUpdates, TAB_SYSTEM),
+            (S::DiagnosticLogs, TAB_SYSTEM),
             (S::LowBandwidth, TAB_SYSTEM),
             (S::NetBgPreviews, TAB_SYSTEM),
             (S::FirstRun, TAB_SYSTEM),
@@ -241,28 +242,38 @@
         assert_eq!(nikgob_core::i18n::locale(), before_global);
     }
 
-    /// A preset row's options are its presets: each one picked reads back,
-    /// values of the user's own read as «Свои» (the button after them), and
-    /// its card's table names the values as the rows do.
+    /// Presets preview the settings below them and have no help button.
     #[test]
-    fn presets_are_choices_and_their_cards_read() {
-        use v::presets::{Area, Field, FieldValue};
+    fn presets_round_trip_without_a_help_button() {
+        use v::presets::Area;
+        let ctx = egui::Context::default();
         for area in Area::ALL.into_iter().filter(|a| !a.names().is_empty()) {
             let id = SettingId::Preset(area);
-            assert_eq!(id.choices().len(), area.names().len(), "{area:?}");
-            for (i, c) in id.choices().iter().enumerate() {
-                assert_eq!(c.label, area.names()[i]);
+            for loc in [Locale::Ru, Locale::En] {
+                let labels: Vec<_> = id.choices_in(loc).iter().map(|c| c.label).collect();
+                assert_eq!(labels, area.names_in(loc), "{area:?} {loc:?}");
+            }
+            for i in 0..area.names().len() {
                 let mut p = Prefs::default();
                 id.choose(&mut p, i);
                 assert_eq!(id.chosen(&p), i, "{area:?} {i}");
             }
             assert_eq!(id.level(), Level::Simple);
             assert_eq!(preset_title(area), id.label());
-            assert!(matches!(base_body(id), Body::Table));
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                item(ui, id, id.label(), |ui| ui.add_space(40.0));
+            }).drop_without_applying_deltas();
+            assert_eq!(drawn_rows(&ctx).1[0].button, Rect::NOTHING);
+            assert!(ctx.read_response(egui::Id::new(("settings-help-btn", id))).is_none());
         }
         let mut own = Prefs::first_start();
         own.fps_limit = 75;
         assert_eq!(SettingId::Preset(Area::Load).chosen(&own), 3, "«Свои»");
+    }
+
+    #[test]
+    fn preset_field_values_use_the_settings_units() {
+        use v::presets::{Field, FieldValue};
         assert_eq!(field_text_in(Locale::Ru, Field::SeedRatio, &FieldValue::F32(0.0)), "без предела");
         assert_eq!(field_text_in(Locale::Ru, Field::SeedLimitGb, &FieldValue::U32(0)), "без лимита");
         assert_eq!(field_text_in(Locale::Ru, Field::SeedRatio, &FieldValue::F32(3.5)), "3,5");
@@ -272,6 +283,80 @@
         assert_eq!(field_text_in(Locale::Ru, Field::LyricsUnit, &FieldValue::U8(nikgob_view::LYRICS_BY_SYLLABLES)), "Слоги");
         assert_eq!(field_text_in(Locale::Ru, Field::LyricsLift, &FieldValue::F32(0.0)), "0 %");
         assert_eq!(field_text_in(Locale::Ru, Field::LyricsLightSpeed, &FieldValue::F32(0.55)), "55 %");
+    }
+
+    #[test]
+    fn help_options_are_read_only_and_the_rest_of_the_row_dismisses() {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+        crate::Theme::default().install(&ctx);
+        let id = SettingId::UpgradeEvery;
+        assert_eq!(base_body(id), Body::All);
+        let prefs = Prefs::default();
+        let loc = prefs.resolved_locale();
+        let choices = id.choices_in(loc);
+        let other = choices[(id.chosen(&prefs) + 1) % choices.len()].label;
+        let mut time = 0.0;
+        let mut enabled = false;
+        let mut run = |events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840.0, 900.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut dismissed = false;
+            let mut output = ctx.run_ui(input, |ui| {
+                item(ui, id, id.label_in(loc), |ui| {
+                    ui.horizontal(|ui| {
+                        help_button(ui, id);
+                        ui.allocate_exact_size(vec2(580.0, 56.0), egui::Sense::hover());
+                        let switch = ui.add(crate::components::Switch::new(&mut enabled));
+                        report_control(ui.ctx(), switch.rect);
+                    });
+                });
+                dismissed = crate::components::slider::press_dismisses(ui.ctx());
+                finish(ui, &prefs, false);
+            });
+            output.textures_delta.clear();
+            let option = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == other => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            });
+            (option, dismissed, enabled)
+        };
+        let click = |pos, pressed| vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ];
+        run(vec![]);
+        let row = &drawn_rows(&ctx).1[0];
+        run(click(row.button.center(), true));
+        run(click(row.button.center(), false));
+        run(vec![]);
+        let option = run(vec![]).0.expect("option explanation");
+        assert!(!run(click(option, true)).1);
+        assert!(run(click(option, false)).0.is_some());
+        let area = egui::Id::new("settings-help-pinned-card");
+        assert!(ctx.read_response(area.with(("opt", 0usize))).is_none());
+        let above = row.button.center() + vec2(120.0, 0.0);
+        assert!(row.rect.contains(above) && !row.button.contains(above));
+        assert_eq!(run(click(above, true)), (None, true, false));
+        assert!(run(click(above, false)).0.is_none());
+
+        run(click(row.button.center(), true));
+        run(click(row.button.center(), false));
+        run(vec![]);
+        assert!(run(vec![]).0.is_some());
+        let switch = row.control.unwrap().center();
+        assert_eq!(run(click(switch, true)), (None, true, false));
+        assert!(!run(click(switch, false)).2, "dismissing help toggled a switch");
+        run(click(switch, true));
+        assert!(run(click(switch, false)).2, "the next click should work");
     }
 
     /// The new knobs of the track screen know their stage part, and the

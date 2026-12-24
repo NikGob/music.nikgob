@@ -13,8 +13,8 @@
 //! ```
 //!
 //! The download key is derived one way from the invite shown now
-//! ([`download_key`]): it opens the files and nothing else. The line, read
-//! off this computer's screen, pins the script by its SHA-256 (made here
+//! ([`download_key`]): it opens the files and nothing else. The command
+//! copied from the player pins the script by its SHA-256 (made here
 //! over the very bytes the API serves for that key: [`install_script`]);
 //! the script pins each build it offers by its SHA-256 and checks the
 //! download before unpacking it. The ticket goes to the script as its
@@ -46,16 +46,21 @@ pub fn nikgobd_tarball(version: &str, arch: &str) -> String {
     format!("nikgobd-{version}-linux-{arch}.tar.gz")
 }
 
+/// The full Linux desktop player built by release-linux.sh.
+pub fn linux_desktop_tarball(version: &str) -> String {
+    format!("music.nikgob-{version}-linux-x86_64.tar.gz")
+}
+
 /// The Windows program of `version`.
 pub fn windows_exe(version: &str) -> String {
     format!("music.nikgob-{version}.exe")
 }
 
-/// Whether `name` is one of the files a device may download: a tarball of
-/// `version` for a known architecture, or the Windows program of `version`.
-/// Nothing else (no other version, no path) is ever served.
+/// Only desktop and headless builds of this exact version may be downloaded.
 pub fn servable(name: &str, version: &str) -> bool {
-    name == windows_exe(version) || LINUX_ARCHES.iter().any(|a| name == nikgobd_tarball(version, a))
+    name == windows_exe(version)
+        || name == linux_desktop_tarball(version)
+        || LINUX_ARCHES.iter().any(|a| name == nikgobd_tarball(version, a))
 }
 
 /// Where the builds are: `NIKGOB_RELEASES`, else `releases/` next to the
@@ -278,6 +283,17 @@ pub fn windows_url(host: &str, key: &str, version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_desktop_download_is_distinct_from_the_daemon() {
+        let name = linux_desktop_tarball("1.2.3");
+        assert_eq!(name, "music.nikgob-1.2.3-linux-x86_64.tar.gz");
+        assert_ne!(name, nikgobd_tarball("1.2.3", "x86_64"));
+        assert!(servable(&name, "1.2.3"));
+        assert!(!servable(&name, "1.2.4"));
+        assert!(!servable(&format!("../{name}"), "1.2.3"));
+        assert!(!servable("music.nikgob-1.2.3-linux-aarch64.tar.gz", "1.2.3"));
+    }
 
     #[test]
     fn only_this_version_of_known_builds_is_served() {

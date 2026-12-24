@@ -1,4 +1,4 @@
-//! «Межсеть»: the devices of the home ([`super::devices`]) and cloud FLAC
+//! Mesh settings, the link to the device map ([`super::devices`]) and cloud FLAC
 //! backup. Local REST API / MCP UI helpers also live here ([`show_api`]) and
 //! are rendered inside «Система» so «Mesh-сеть» stays focused on devices and
 //! backups.
@@ -13,7 +13,7 @@ use nikgob_view::{
 };
 
 use super::super::PageState;
-use super::super::settings_help::SettingId as Id;
+use super::super::settings_help::{self, SettingId as Id};
 use super::rows::{Note, child, dimmed, group, row, row_note};
 use super::services::copy_button;
 use crate::{
@@ -156,7 +156,9 @@ fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, 
     row(ui, Id::CloudBackupProvider, |ui| {
         let labels = [t.cloud_provider_gdrive, t.cloud_provider_rclone];
         let at = usize::from(cloud.provider == CloudProvider::Rclone);
-        if let Some(n) = super::super::connected(ui, egui::Id::new("cloud-provider"), &labels, at, &[]).0
+        let (pick, rects) = super::super::connected(ui, egui::Id::new("cloud-provider"), &labels, at, &[]);
+        settings_help::report_choices(ui.ctx(), rects);
+        if let Some(n) = pick
             && n != at
         {
             out.push(Command::CloudBackupSetProvider(if n == 0 { CloudProvider::GDrive } else { CloudProvider::Rclone }));
@@ -298,15 +300,6 @@ fn cloud_backup_group(ui: &mut Ui, cloud: &CloudBackupView, mem: &mut NetState, 
                         out.push(Command::CloudBackupSetUploadLimit(kbps));
                         mem.cloud_limit_draft = kbps.to_string();
                     }
-                }
-                let default_kbps = nikgob_core::settings::CLOUD_UPLOAD_KBPS_DEFAULT;
-                if cloud.upload_kbps != default_kbps
-                    && ui
-                        .add(Button::new(i18n::common().reset).style(Style::Text).size(Size::S).id_salt("cloud-limit-reset"))
-                        .clicked()
-                {
-                    out.push(Command::CloudBackupSetUploadLimit(default_kbps));
-                    mem.cloud_limit_draft = default_kbps.to_string();
                 }
             });
         });
@@ -473,7 +466,9 @@ fn access_row(ui: &mut Ui, api: &ApiView, out: &mut Vec<Command>) {
     row_note(ui, Id::ApiAccess, explicit.map(Note::Value), |ui| {
         let at = usize::from(!api.local_only());
         let labels = i18n::settings_tabs::api_access_in(i18n::locale());
-        if let Some(n) = super::super::connected(ui, egui::Id::new("api-access"), &labels, at, &[]).0
+        let (pick, rects) = super::super::connected(ui, egui::Id::new("api-access"), &labels, at, &[]);
+        settings_help::report_choices(ui.ctx(), rects);
+        if let Some(n) = pick
             && n != at
         {
             out.push(Command::SetApiAccess(if n == 0 { ApiAccess::Local } else { ApiAccess::Network }));
@@ -961,8 +956,8 @@ mod tests {
         assert_eq!(ready(1), ("Голосовой ассистент", ApiPreset::Control, ApiActor::Assistant));
     }
 
-    /// Mesh tab draws ONLY devices & cloud backup; API rows live in System
-    /// via `show_api` and still pulse on token use.
+    /// Only the switch and Mesh shortcut are visible in Simple mode.
+    /// Deep adds the local FLAC policy and all four cloud backup rows.
     #[test]
     fn the_tab_draws_its_rows() {
         let ctx = egui::Context::default();
@@ -992,13 +987,17 @@ mod tests {
                 ..Default::default()
             };
             let mut done = ctx.run_ui(input, |ui| {
-                super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: true, dev: false, opacity: 1.0, stage: false });
+                super::super::rows::set_mode(ui.ctx(), super::super::rows::Mode { deep: frame > 0, dev: false, opacity: 1.0, stage: false });
                 show(ui, &state, &mut pages, &mut out);
             });
             done.textures_delta.clear();
+            if frame == 0 {
+                let simple: Vec<_> = super::super::settings_help::drawn_rows(&ctx).1.into_iter().map(|r| r.id).collect();
+                assert_eq!(simple, [Id::MeshEnabled, Id::MeshDevices]);
+            }
         }
         let drawn: Vec<Id> = super::super::settings_help::drawn_rows(&ctx).1.into_iter().map(|r| r.id).collect();
-        for id in [
+        assert_eq!(drawn, [
             Id::MeshEnabled,
             Id::MeshDevices,
             Id::MeshKeepMasters,
@@ -1006,9 +1005,7 @@ mod tests {
             Id::CloudBackupProvider,
             Id::CloudBackupAccount,
             Id::CloudBackupLimit,
-        ] {
-            assert!(drawn.contains(&id), "{id:?}: {drawn:?}");
-        }
+        ]);
         for moved in [Id::LowBandwidth, Id::NetBgPreviews, Id::AppUpdates, Id::ApiEnabled, Id::ApiTokens] {
             assert!(!drawn.contains(&moved), "{moved:?} moved to System: {drawn:?}");
         }

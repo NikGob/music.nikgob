@@ -349,10 +349,14 @@ impl Prefs {
                 .max()
                 .map_or(0, |p| p + 1);
             // Soulseek needs the user's own account, Squidify's owner
-            // keeps downloads closed to guests, and SoundCloud's originals
-            // come through the user's own SoundCloud sign-in: off until
-            // switched on.
-            out.insert(at, SourceSwitch { key: *k, on: !matches!(*k, SourceKey::Soulseek | SourceKey::Squidify | SourceKey::Soundcloud) });
+            // keeps downloads closed to guests, SoundCloud's originals
+            // come through the user's own SoundCloud sign-in, and the
+            // public Monochrome instance requires a session for downloads:
+            // off until switched on.
+            out.insert(at, SourceSwitch {
+                key: *k,
+                on: !matches!(*k, SourceKey::Soulseek | SourceKey::Squidify | SourceKey::Soundcloud | SourceKey::Monochrome),
+            });
         }
         out
     }

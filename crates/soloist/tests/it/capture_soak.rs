@@ -5,10 +5,8 @@
 //! It reports the output's underruns, the added delay (capture prebuffer +
 //! the engine's ring + the device) and the process' CPU, then the same for
 //! the tone played straight by the engine as the baseline. By hand:
-//! `cargo test -p nikgob-soloist --test capture_soak -- --ignored --nocapture`
+//! `cargo test -p nikgob-soloist --test it capture_soak:: -- --ignored --nocapture`
 //! (`SOAK_SECS`, default 180).
-#![cfg(windows)]
-#![allow(unsafe_code)]
 
 use std::process::{Command as Process, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,7 +161,7 @@ fn capture_through_the_engine() {
     let secs: u64 = std::env::var("SOAK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(180);
     let exe = std::env::current_exe().unwrap();
     let mut child = Process::new(exe)
-        .args(["--exact", "soak_child", "--ignored", "--nocapture", "--test-threads=1"])
+        .args(["--exact", "capture_soak::soak_child", "--ignored", "--nocapture", "--test-threads=1"])
         .env(CHILD, (secs + 60).to_string())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -8,7 +8,7 @@
 //!
 //! `NIKGOB_GRAPH_DB=<a library>/library.sqlite [NIKGOB_GRAPH_WORK=<dir>]
 //! [NIKGOB_GRAPH_FETCH=40] [NIKGOB_GRAPH_OUT=<dir>] cargo test -p nikgob
-//! --test real_graph -- --ignored --nocapture`
+//! --test it real_graph:: -- --ignored --nocapture`
 //!
 //! The library given is never opened: it is copied (with its journal) into
 //! the work folder (by default `nikgob-real-graph` in the temp folder) the

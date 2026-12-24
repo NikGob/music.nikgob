@@ -1,5 +1,5 @@
 //! Against Spotify's real CDN and build (run by hand, ~10 MB download):
-//! `cargo test -p nikgob-soloist --test official_build -- --ignored --nocapture`.
+//! `cargo test -p nikgob-soloist --test it official_build:: -- --ignored --nocapture`.
 //! Downloads and unpacks the official build through the manager, gives it a
 //! made-up key, and checks it starts, opens its API and waits to be chosen
 //! in a Spotify app (the pairing step), then that quitting stops it. No

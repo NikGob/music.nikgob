@@ -26,7 +26,7 @@ use crate::wire::{read_frame, write_frame};
 pub const TRIES: u32 = 5;
 
 /// What the ring gives a new member.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     /// The ring's public key (hex).
     pub ring: String,
@@ -34,6 +34,22 @@ pub struct Grant {
     pub cert: Cert,
     pub members: Vec<Cert>,
     pub revoked: Vec<Revocation>,
+    /// The ring's Ed25519 signing key (hex of 32 bytes), shared ONLY when
+    /// `cert.scope == MeshScope::Owner` (never for `MeshScope::Guest`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ring_key: Option<String>,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("ring", &self.ring)
+            .field("cert", &self.cert)
+            .field("members", &self.members)
+            .field("revoked", &self.revoked)
+            .field("ring_key", &self.ring_key.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,7 +464,13 @@ pub(crate) mod tests {
             let cert = Cert::issue(&self.ring_key, joiner, name, kind, MeshScope::Owner, 20);
             let mut ring = self.ring.lock().unwrap();
             ring.admit(cert.clone());
-            Ok(Grant { ring: ring.public.to_string(), cert, members: ring.members.clone(), revoked: ring.revoked.clone() })
+            Ok(Grant {
+                ring: ring.public.to_string(),
+                cert,
+                members: ring.members.clone(),
+                revoked: ring.revoked.clone(),
+                ring_key: Some(hex(&self.ring_key.to_bytes())),
+            })
         }
         fn take_code(&self) -> Result<String, Refusal> {
             let mut c = self.code.lock().unwrap();
@@ -593,5 +615,37 @@ pub(crate) mod tests {
         assert!(same(&tag(b"k", "a", "m", &key(1).public(), &key(2).public(), b"x", b"y"), &tag(b"k", "a", "m", &key(1).public(), &key(2).public(), b"x", b"y")));
         assert!(!same(&tag(b"k", "a", "m", &key(1).public(), &key(2).public(), b"x", b"y"), &tag(b"k", "b", "m", &key(1).public(), &key(2).public(), b"x", b"y")));
         assert!(!same("zz", "zz"));
+    }
+
+    #[test]
+    fn grant_ring_key_is_backward_compatible_and_redacted_in_debug() {
+        let rk = key(1);
+        let pi = key(3).public();
+        let cert = Cert::issue(&rk, &pi, "Pi", MeshKind::Pi, MeshScope::Owner, 20);
+        let secret_hex = hex(&rk.to_bytes());
+
+        let guest_grant = Grant {
+            ring: rk.public().to_string(),
+            cert: cert.clone(),
+            members: vec![cert.clone()],
+            revoked: Vec::new(),
+            ring_key: None,
+        };
+        let legacy_json = serde_json::to_string(&guest_grant).unwrap();
+        assert!(!legacy_json.contains("ring_key"), "omitted when None: {legacy_json}");
+        let parsed_legacy: Grant = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(parsed_legacy.ring_key, None);
+
+        let owner_grant = Grant {
+            ring_key: Some(secret_hex.clone()),
+            ..guest_grant
+        };
+        let owner_json = serde_json::to_string(&owner_grant).unwrap();
+        let back: Grant = serde_json::from_str(&owner_json).unwrap();
+        assert_eq!(back.ring_key.as_deref(), Some(secret_hex.as_str()));
+
+        let dbg = format!("{owner_grant:?}");
+        assert!(!dbg.contains(&secret_hex), "Debug output must never leak ring_key");
+        assert!(dbg.contains("<redacted>"));
     }
 }

@@ -160,14 +160,41 @@ pub(crate) async fn count_copies(sh: Arc<Shared>) {
     }
 }
 
-/// What the ring holder gives the devices to store: this device's word
-/// when it holds the ring, else the holder's heard on a link now (none:
-/// the holder is away, and nothing is counted here).
-fn holder_assign(sh: &Shared) -> Option<Vec<Assigned>> {
-    if sh.state.lock().ring_key.is_some() {
-        return Some(sh.presence.borrow().assign.clone());
+/// Merges storage assignments across local + online `Owner` presences,
+/// selecting the entry with the highest `(updated_ms, holder, publisher_node_id)`
+/// per target node so all Owner devices converge deterministically.
+fn merge_assigns(presences: &[(String, crate::presence::Presence)]) -> Vec<Assigned> {
+    let mut best: HashMap<String, (Assigned, bool, String)> = HashMap::new();
+    for (publisher, p) in presences {
+        for a in &p.assign {
+            let replace = match best.get(&a.node) {
+                None => true,
+                Some((cur, cur_holder, cur_pub)) => {
+                    (a.updated_ms, p.holder, publisher.as_str())
+                        > (cur.updated_ms, *cur_holder, cur_pub.as_str())
+                }
+            };
+            if replace {
+                best.insert(a.node.clone(), (a.clone(), p.holder, publisher.clone()));
+            }
+        }
     }
-    owner_presences(sh).into_iter().find(|p| p.holder).map(|p| p.assign)
+    let mut out: Vec<Assigned> = best.into_values().map(|(a, _, _)| a).collect();
+    out.sort_by(|a, b| a.node.cmp(&b.node));
+    out
+}
+
+/// Merged storage assignments across this Owner device's presence and all
+/// online Owner peers (using deterministic LWW per node). `None` if this
+/// device is not a paired Owner.
+fn holder_assign(sh: &Shared) -> Option<Vec<Assigned>> {
+    let is_owner = sh.state.lock().ring.as_ref().is_some_and(|r| r.me.scope == MeshScope::Owner);
+    if !is_owner {
+        return None;
+    }
+    let mut presences = vec![(sh.key.public().to_string(), sh.presence.borrow().clone())];
+    presences.extend(owner_presences_with_id(sh));
+    Some(merge_assigns(&presences))
 }
 
 /// One count: every owner device the holder gave a storing profile, what
@@ -211,5 +238,74 @@ async fn count_copies_once(sh: &Arc<Shared>, lib: &Library) -> Result<(), String
     }
     sh.set_copies(copies);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presence::Presence;
+
+    #[test]
+    fn merge_assigns_picks_highest_updated_ms_across_all_owners() {
+        let local = Presence {
+            holder: false,
+            assign: vec![
+                Assigned { node: "pi".into(), profile: MeshProfile::Library, updated_ms: 100, ..Assigned::default() },
+                Assigned { node: "phone".into(), profile: MeshProfile::SoundOnly, updated_ms: 0, ..Assigned::default() },
+            ],
+            ..Presence::default()
+        };
+        let owner_b = Presence {
+            holder: true,
+            assign: vec![
+                Assigned { node: "pi".into(), profile: MeshProfile::Full, updated_ms: 250, ..Assigned::default() },
+                Assigned { node: "phone".into(), profile: MeshProfile::Favorites { cap_bytes: 8 << 30 }, updated_ms: 0, ..Assigned::default() },
+                Assigned { node: "srv".into(), profile: MeshProfile::Full, updated_ms: 50, ..Assigned::default() },
+            ],
+            ..Presence::default()
+        };
+        let owner_c = Presence {
+            holder: false,
+            assign: vec![
+                Assigned { node: "pi".into(), profile: MeshProfile::SoundOnly, updated_ms: 150, ..Assigned::default() },
+                Assigned { node: "srv".into(), profile: MeshProfile::Library, updated_ms: 300, ..Assigned::default() },
+            ],
+            ..Presence::default()
+        };
+        let merged = merge_assigns(&[
+            ("owner_a".into(), local),
+            ("owner_b".into(), owner_b),
+            ("owner_c".into(), owner_c),
+        ]);
+        let by_node: HashMap<&str, &Assigned> = merged.iter().map(|a| (a.node.as_str(), a)).collect();
+        assert_eq!(by_node["pi"].profile, MeshProfile::Full);
+        assert_eq!(by_node["pi"].updated_ms, 250);
+        assert_eq!(by_node["phone"].profile, MeshProfile::Favorites { cap_bytes: 8 << 30 });
+        assert_eq!(by_node["srv"].profile, MeshProfile::Library);
+        assert_eq!(by_node["srv"].updated_ms, 300);
+
+        // Equal (updated_ms, holder) breaks ties deterministically by publisher node_id,
+        // independent of input order so concurrent Owners never diverge.
+        let tie_a = (
+            "node_1".to_owned(),
+            Presence {
+                holder: true,
+                assign: vec![Assigned { node: "pi".into(), profile: MeshProfile::Library, updated_ms: 500, ..Assigned::default() }],
+                ..Presence::default()
+            },
+        );
+        let tie_b = (
+            "node_2".to_owned(),
+            Presence {
+                holder: true,
+                assign: vec![Assigned { node: "pi".into(), profile: MeshProfile::Full, updated_ms: 500, ..Assigned::default() }],
+                ..Presence::default()
+            },
+        );
+        let ab = merge_assigns(&[tie_a.clone(), tie_b.clone()]);
+        let ba = merge_assigns(&[tie_b, tie_a]);
+        assert_eq!(ab, ba);
+        assert_eq!(ab[0].profile, MeshProfile::Full, "higher publisher node_id wins deterministically");
+    }
 }
 

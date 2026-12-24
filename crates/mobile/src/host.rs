@@ -299,6 +299,7 @@ impl PhoneHost {
                 // Mobile downloads directly from Spotify/YouTube streams without
                 // FLAC/Qobuz/Tidal/Soulseek/Torrent acquisition or local masters.
                 stream_only_downloads: true,
+                log_dir: Some(paths.data.join("logs")),
                 ..RuntimeOptions::default()
             },
         );

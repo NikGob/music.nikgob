@@ -42,8 +42,11 @@ static LYRICS_EN: [&str; 6] = [
 ];
 static TRACK_RU: [&str; 3] = [view_in(Locale::Ru).preset_track_0, view_in(Locale::Ru).preset_track_1, view_in(Locale::Ru).preset_track_2];
 static TRACK_EN: [&str; 3] = [view_in(Locale::En).preset_track_0, view_in(Locale::En).preset_track_1, view_in(Locale::En).preset_track_2];
-static SOURCES_RU: [&str; 2] = [view_in(Locale::Ru).preset_sources_0, view_in(Locale::Ru).preset_sources_1];
-static SOURCES_EN: [&str; 2] = [view_in(Locale::En).preset_sources_0, view_in(Locale::En).preset_sources_1];
+const SOURCE_PRESETS: usize = 3;
+static SOURCES_RU: [&str; SOURCE_PRESETS] =
+    [view_in(Locale::Ru).preset_sources_0, view_in(Locale::Ru).preset_sources_1, view_in(Locale::Ru).preset_sources_2];
+static SOURCES_EN: [&str; SOURCE_PRESETS] =
+    [view_in(Locale::En).preset_sources_0, view_in(Locale::En).preset_sources_1, view_in(Locale::En).preset_sources_2];
 static SEEDING_RU: [&str; 3] =
     [view_in(Locale::Ru).preset_seeding_0, view_in(Locale::Ru).preset_seeding_1, view_in(Locale::Ru).preset_seeding_2];
 static SEEDING_EN: [&str; 3] =
@@ -163,7 +166,7 @@ const RECS_FIELDS: [Field; 6] = [
     Field::RadioUnheard,
 ];
 
-const SOURCE_FIELDS: [Field; 14] = [
+const SOURCE_FIELDS: [Field; SourceKey::ALL.len()] = [
     Field::Source(SourceKey::Torrents),
     Field::Source(SourceKey::Khinsider),
     Field::Source(SourceKey::Zophar),
@@ -326,10 +329,9 @@ const RECS: [RecsRow; 3] = [
     (false, RadioNewShare::More, true, RadioExplore::Sometimes, RadioUnheard::More),
 ];
 
-/// «Откуда качать»: which presets switch a source on («Обычно», «Всё»).
-/// Values that match neither (the old «Законное»: Bandcamp and Internet
-/// Archive alone) are «Свои».
-const fn source_row(k: SourceKey) -> [bool; 2] {
+/// Source switches in the order «Ничего», «Обычно», «Всё».
+/// Other combinations, including the old «Законное», are «Свои».
+const fn source_row(k: SourceKey) -> [bool; SOURCE_PRESETS] {
     match k {
         SourceKey::Bandcamp
         | SourceKey::Archive
@@ -338,11 +340,10 @@ const fn source_row(k: SourceKey) -> [bool; 2] {
         | SourceKey::Zophar
         | SourceKey::Qobuz
         | SourceKey::Tidal
-        | SourceKey::Monochrome
         | SourceKey::Dogmazic
         | SourceKey::JioSaavn
-        | SourceKey::Junkyard => [true, true],
-        SourceKey::Soulseek | SourceKey::Squidify | SourceKey::Soundcloud => [false, true],
+        | SourceKey::Junkyard => [false, true, true],
+        SourceKey::Soulseek | SourceKey::Squidify | SourceKey::Soundcloud | SourceKey::Monochrome => [false, false, true],
     }
 }
 
@@ -435,7 +436,7 @@ impl Area {
                 ]);
             }
             Self::Sources => {
-                if n < 2 {
+                if n < SOURCE_PRESETS {
                     out.extend(SOURCE_FIELDS.iter().map(|&f| {
                         let Field::Source(k) = f else { unreachable!("only sources here") };
                         (f, V::Bool(source_row(k)[n]))
@@ -497,6 +498,12 @@ impl Area {
         let mut out = p.clone();
         for (f, v) in self.values(n) {
             f.set(&mut out, &v);
+        }
+        // «Ничего» / «Off» switches downloads to streaming-only mode: stop
+        // likes from queuing download wishes while every source is off,
+        // without coupling «Обычно» / «Всё» matching to `like_downloads`.
+        if self == Self::Sources && n == 0 {
+            out.like_downloads = false;
         }
         out
     }
@@ -755,7 +762,7 @@ mod tests {
         let p = Prefs::first_start();
         assert_eq!(Area::Recs.current(&p), Some(1), "Сбалансировано");
         assert_eq!(Area::Track.current(&p), Some(2), "Максимум");
-        assert_eq!(Area::Sources.current(&p), Some(0), "Обычно");
+        assert_eq!(Area::Sources.current(&p), Some(1), "Обычно");
         assert_eq!(Area::Seeding.current(&p), Some(1), "Обычно");
         assert_eq!(Area::Load.current(&p), Some(2), "Быстро");
         assert_eq!(Area::Lyrics.current(&p), Some(0), "Караоке");
@@ -768,7 +775,7 @@ mod tests {
     fn the_old_defaults_are_where_the_plan_says() {
         let p = Prefs::default();
         assert_eq!(Area::Track.current(&p), Some(1), "Живо");
-        assert_eq!(Area::Sources.current(&p), Some(0), "Обычно");
+        assert_eq!(Area::Sources.current(&p), Some(1), "Обычно");
         assert_eq!(Area::Recs.current(&p), None, "mixes without new music");
         assert_eq!(Area::Seeding.current(&p), None, "ratio 2.0");
         assert_eq!(Area::Load.current(&p), None, "60 frames");
@@ -894,10 +901,61 @@ mod tests {
             let q = Area::Sources.with(&p, n);
             assert_eq!(keys(&q), keys(&p));
         }
-        let usual = Area::Sources.with(&p, 0);
-        assert!(usual.source_on(SourceKey::Archive) && usual.source_on(SourceKey::Torrents));
-        assert!(!usual.source_on(SourceKey::Soulseek) && !usual.source_on(SourceKey::Squidify));
-        assert!(usual.source_on(SourceKey::Dogmazic) && !usual.source_on(SourceKey::Soundcloud));
+    }
+
+    #[test]
+    fn source_presets_cover_every_switch() {
+        let area = Area::Sources;
+        assert_eq!(area.names_in(Locale::Ru), ["Ничего", "Обычно", "Всё"]);
+        assert_eq!(area.names_in(Locale::En), ["Off", "Usual", "All"]);
+        assert!(area.values(3).is_empty());
+
+        let all = area.with(&Prefs::default(), 2);
+        let off = area.with(&all, 0);
+        let usual = area.with(&off, 1);
+        for key in SourceKey::ALL {
+            assert!(all.source_on(key), "{key:?}");
+            assert!(!off.source_on(key), "{key:?}");
+            let enabled = !matches!(key, SourceKey::Soulseek | SourceKey::Squidify | SourceKey::Soundcloud | SourceKey::Monochrome);
+            assert_eq!(usual.source_on(key), enabled, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn sources_off_preset_disables_like_downloads_without_coupling_other_presets() {
+        let area = Area::Sources;
+        let base = Prefs { like_downloads: true, ..Prefs::first_start() };
+
+        // Preview (`with`) and `apply` of «Ничего» / «Off» both disable `like_downloads`.
+        let preview_off = area.with(&base, 0);
+        assert!(!preview_off.like_downloads);
+        assert_eq!(area.current(&preview_off), Some(0));
+
+        let mut p = base.clone();
+        area.apply(&mut p, 0);
+        assert!(!p.like_downloads);
+        assert!(SourceKey::ALL.iter().all(|&k| !p.source_on(k)));
+        assert_eq!(area.current(&p), Some(0));
+
+        // «Обычно» and «Всё» leave `like_downloads` untouched and still match regardless of its value.
+        for n in [1, 2] {
+            let mut from_false = p.clone();
+            area.apply(&mut from_false, n);
+            assert!(!from_false.like_downloads, "preset {n} must not force like_downloads on");
+            assert_eq!(area.current(&from_false), Some(n));
+
+            let mut from_true = base.clone();
+            area.apply(&mut from_true, n);
+            assert!(from_true.like_downloads, "preset {n} must keep like_downloads on");
+            assert_eq!(area.current(&from_true), Some(n));
+        }
+
+        // Changing `like_downloads` never turns «Ничего», «Обычно», or «Всё» into «Свои».
+        for n in 0..area.names().len() {
+            let preset = area.with(&base, n);
+            assert_eq!(area.current(&Prefs { like_downloads: true, ..preset.clone() }), Some(n));
+            assert_eq!(area.current(&Prefs { like_downloads: false, ..preset }), Some(n));
+        }
     }
 
     /// The switches of the old «Законное» (Bandcamp and Internet Archive
@@ -913,8 +971,8 @@ mod tests {
         assert_eq!(Area::Sources.current(&p), None);
         assert!(Area::Sources.custom_shown(&p));
         let lawful = p.clone();
-        Area::Sources.apply(&mut p, 0);
-        assert_eq!(Area::Sources.current(&p), Some(0));
+        Area::Sources.apply(&mut p, 1);
+        assert_eq!(Area::Sources.current(&p), Some(1));
         let back = Area::Sources.custom(&p).expect("kept for «Свои»");
         assert_eq!(Area::Sources.snapshot(&back), Area::Sources.snapshot(&lawful));
     }

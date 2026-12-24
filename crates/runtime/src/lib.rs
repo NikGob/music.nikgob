@@ -29,6 +29,7 @@ mod import;
 mod inbox_torrents;
 mod library_load;
 mod library_search;
+mod logs_export;
 mod lyrics;
 mod mesh;
 mod connect;
@@ -275,6 +276,7 @@ struct Worker {
     prefs_failing: bool,
     prefs_path: Option<PathBuf>,
     settings_path: Option<PathBuf>,
+    log_dir: Option<PathBuf>,
     exported_rev: u64,
     last_export: Instant,
     /// Coalescing background userdata exporter (`prefs_ops::UserdataExporter`).
@@ -685,6 +687,7 @@ impl Worker {
             prefs_failing: false,
             prefs_path: config.prefs_path,
             settings_path: config.settings_path.clone(),
+            log_dir: options.log_dir,
             exported_rev: 0,
             last_export: Instant::now(),
             userdata_exporter: prefs_ops::UserdataExporter::default(),
@@ -916,6 +919,7 @@ impl Worker {
         }
         self.api_load();
         self.mesh_load();
+        self.logs_export_load();
         if !self.stream_only_downloads {
             self.cloud_backup_load();
         }

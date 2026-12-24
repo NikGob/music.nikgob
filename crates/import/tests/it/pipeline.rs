@@ -1,6 +1,4 @@
-mod common;
-
-use common::*;
+use crate::common::*;
 use nikgob_core::model::{Codec, SourceKind, SourceOrigin};
 use nikgob_import::tags::{self, TagSet};
 use nikgob_import::{

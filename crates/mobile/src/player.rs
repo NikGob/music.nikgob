@@ -224,8 +224,8 @@ const HEADER_H: f32 = 48.0;
 const HEADER_PAD: f32 = 6.0;
 
 fn quality_text_width(width: f32, elapsed: f32, total: f32) -> f32 {
-    // Keep the label centered, with 6 dp inside its pill and 8 dp outside.
-    (width - 2.0 * (elapsed.max(total) + 6.0 + 8.0)).max(0.0)
+    // Keep the label centered, with 8 dp breathing room from each timestamp.
+    (width - 2.0 * (elapsed.max(total) + 8.0)).max(0.0)
 }
 
 fn player_column(screen: Rect, inset_top: f32, inset_bottom: f32) -> Column {
@@ -1106,9 +1106,10 @@ impl Player {
         let shown = so.dragging.map_or_else(|| p.position_now(), |v| dur.mul_f32(v.clamp(0.0, 1.0)));
         let times_y = progress.top() + SEEK_HANDLE + SEEK_AIR;
         let ts = TypeRole::LabelMedium.style();
-        let elapsed = ui.painter().text(pos2(progress.left(), times_y), egui::Align2::LEFT_TOP, text::duration(shown), ts.font_id(), s.on_surface_variant);
+        let time_center = times_y + seek_time() * 0.5;
+        let elapsed = ui.painter().text(pos2(progress.left(), time_center), egui::Align2::LEFT_CENTER, text::duration(shown), ts.font_id(), s.on_surface_variant);
         let total_w = p.duration.map_or(0.0, |d| {
-            ui.painter().text(pos2(progress.right(), times_y), egui::Align2::RIGHT_TOP, text::duration(d), ts.font_id(), s.on_surface_variant).width()
+            ui.painter().text(pos2(progress.right(), time_center), egui::Align2::RIGHT_CENTER, text::duration(d), ts.font_id(), s.on_surface_variant).width()
         });
         let quality_w = quality_text_width(progress.width(), elapsed.width(), total_w);
         if lyr < 0.5
@@ -1116,10 +1117,8 @@ impl Player {
             && let Some(q) = nikgob_view::player_quality_label(state)
         {
             let g = text::line(&ui, q, ts, s.on_surface_variant, quality_w);
-            let center = pos2(progress.center().x, times_y + seek_time() * 0.5);
-            let pill = Rect::from_center_size(center, vec2(g.size().x.min(quality_w) + 12.0, seek_time()));
-            paint::container(ui.painter(), pill, Radii::all(seek_time() * 0.5), s.on_surface.gamma_multiply(0.06), Stroke::NONE);
-            ui.painter().with_clip_rect(pill).galley(center - g.size() * 0.5, g, s.on_surface_variant);
+            let center = pos2(progress.center().x, time_center);
+            ui.painter().galley(center - g.size() * 0.5, g, s.on_surface_variant);
         }
 
         // Transport row + bottom 5-button connected bar + ⋮: keep full resting
@@ -1963,12 +1962,13 @@ mod tests {
     }
 
     #[test]
-    fn centered_quality_reserves_both_timestamp_widths_and_pill_padding() {
+    fn centered_quality_reserves_both_timestamp_widths() {
         for (elapsed, total) in [(49.0, 55.0), (74.0, 42.0), (80.0, 0.0)] {
             let width = quality_text_width(312.0, elapsed, total);
-            let margin = (312.0 - width - 12.0) * 0.5;
+            let margin = (312.0 - width) * 0.5;
             assert!(width > 0.0 && margin >= elapsed + 8.0 && margin >= total + 8.0);
         }
+        assert_eq!(quality_text_width(136.0, 60.0, 60.0), 0.0);
         assert_eq!(quality_text_width(132.0, 60.0, 60.0), 0.0);
     }
 

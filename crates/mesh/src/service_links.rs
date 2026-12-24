@@ -17,6 +17,18 @@ use super::*;
 impl Shared {
     // ------------------------------------------------------------ links
 
+    pub(super) fn peer_heartbeat(&self, peer: &PublicKey) -> Duration {
+        let ver = self
+            .state
+            .lock()
+            .peers
+            .get(peer)
+            .and_then(|p| p.presence.as_ref())
+            .map(|pr| pr.version.clone())
+            .unwrap_or_default();
+        heartbeat_for_version(&ver)
+    }
+
     pub(super) fn hello(&self, peer: &PublicKey) -> Option<Ctl> {
         let presence = self.presence_for(peer, self.presence.borrow().clone());
         let s = self.state.lock();
@@ -24,32 +36,87 @@ impl Shared {
         Some(Ctl::Hello { ring: r.public.to_string(), certs: r.members.clone(), revoked: r.revoked.clone(), presence })
     }
 
-    pub(super) fn ring_msg(&self) -> Option<Ctl> {
+    /// Whether `peer` is a trusted `Owner` device that does not yet hold
+    /// `ring.key` (`!presence.holder`) and we hold the matching key to send it.
+    pub(super) fn needs_ring_key(&self, peer: &PublicKey) -> bool {
         let s = self.state.lock();
-        s.ring.as_ref().map(|r| Ctl::Ring { certs: r.members.clone(), revoked: r.revoked.clone() })
+        let Some(r) = s.ring.as_ref() else { return false };
+        if r.me.scope != MeshScope::Owner || r.me_revoked() {
+            return false;
+        }
+        let Some(rk) = s.ring_key.as_ref() else { return false };
+        if rk.public() != r.public {
+            return false;
+        }
+        r.trusted(peer).is_some_and(|c| c.scope == MeshScope::Owner)
+            && s.peers.get(peer).and_then(|p| p.presence.as_ref()).is_some_and(|pr| !pr.holder)
+    }
+
+    /// Builds a `Ctl::Ring` frame for `peer` in `ring_pub`, attaching
+    /// `ring_key` ONLY when `include_key_if_needed` is true and `peer` is a
+    /// trusted `Owner` whose latest presence reports `!holder`.
+    /// Returns `None` if this device left or rotated away from `ring_pub`.
+    pub(super) fn ring_msg_for(&self, peer: &PublicKey, ring_pub: &PublicKey, include_key_if_needed: bool) -> Option<Ctl> {
+        let s = self.state.lock();
+        let r = s.ring.as_ref().filter(|r| r.public == *ring_pub)?;
+        let ring_key = if include_key_if_needed
+            && r.me.scope == MeshScope::Owner
+            && !r.me_revoked()
+            && let Some(rk) = s.ring_key.as_ref()
+            && rk.public() == r.public
+            && r.trusted(peer).is_some_and(|c| c.scope == MeshScope::Owner)
+            && s.peers.get(peer).and_then(|p| p.presence.as_ref()).is_some_and(|pr| !pr.holder)
+        {
+            Some(hex(&rk.to_bytes()))
+        } else {
+            None
+        };
+        Some(Ctl::Ring {
+            certs: r.members.clone(),
+            revoked: r.revoked.clone(),
+            ring_key,
+        })
     }
 
     /// Takes a peer's news of the ring. Whether the link goes on (the peer
     /// still trusted, this device not forgotten).
     pub(super) fn ring_news(&self, peer: &PublicKey, certs: &[Cert], revoked: &[Revocation]) -> bool {
-        let (changed, me_revoked, trusted) = {
+        let (ring_pub, changed, me_revoked, trusted, demoted) = {
             let mut s = self.state.lock();
             let Some(r) = s.ring.as_mut() else { return false };
+            let ring_pub = r.public;
             let changed = r.merge(certs, revoked);
-            let out = (changed, r.me_revoked(), r.trusted(peer).is_some());
+            let me_revoked = r.me_revoked();
+            let me_is_owner = r.me.scope == MeshScope::Owner;
+            let trusted = r.trusted(peer).is_some();
+            let mut demoted = false;
+            if !me_revoked && !me_is_owner {
+                if s.ring_key.is_some() || s.invite.is_some() {
+                    s.ring_key = None;
+                    s.invite = None;
+                    demoted = true;
+                }
+                if demoted || changed {
+                    keys::remove_ring_key(&self.paths);
+                }
+            }
             // News from the ring counts even when it cannot be written (a
             // revocation must not wait for the disk); the others tell it
             // again after a restart.
             if changed && let Err(e) = self.save_ring(&s) {
                 log::error!("mesh: cannot write ring.json: {e}");
             }
-            out
+            (ring_pub, changed, me_revoked, trusted, demoted)
         };
         if me_revoked {
-            self.forgotten();
+            self.forgotten(ring_pub);
             return false;
         }
-        if changed {
+        if demoted {
+            log::warn!("mesh: demoted to guest; removed local ring.key");
+            self.sync_presence_holder(false);
+        }
+        if changed || demoted {
             self.bump_ring();
             self.sync_poke.notify_one();
             self.replica.poke.notify_one();
@@ -59,17 +126,70 @@ impl Shared {
         trusted
     }
 
+    /// Accepts a soft-migrated `ring_key` sent in `Ctl::Ring` after `ring_news`
+    /// succeeded, enforcing all Owner / sender / key-match / mode-0600 checks.
+    pub(super) fn accept_migrated_ring_key(&self, peer: &PublicKey, raw: &str) -> bool {
+        let accepted = {
+            let mut s = self.state.lock();
+            let Some(r) = s.ring.as_ref() else { return false };
+            if r.me.scope != MeshScope::Owner || r.me_revoked() {
+                return false;
+            }
+            if !r.trusted(peer).is_some_and(|c| c.scope == MeshScope::Owner) {
+                return false;
+            }
+            if s.ring_key.is_some() {
+                return false;
+            }
+            let Some(rk) = keys::decode_ring_key(raw, &r.public) else {
+                log::warn!("mesh: rejected invalid ring key from {}", peer.fmt_short());
+                return false;
+            };
+            if let Err(e) = keys::write_ring_key(&self.paths, &rk) {
+                log::error!("mesh: cannot write ring.key: {e}");
+                return false;
+            }
+            s.ring_key = Some(rk);
+            true
+        };
+        if accepted {
+            log::info!("mesh: received ring key from owner peer {}", peer.fmt_short());
+            self.sync_presence_holder(true);
+            self.notify();
+        }
+        accepted
+    }
+
+    /// Processes an incoming `Ctl::Ring`: merges `certs` and `revoked` FIRST,
+    /// then accepts an optional soft-migration `ring_key` if all guards pass.
+    pub(super) fn handle_ring_msg(
+        &self,
+        peer: &PublicKey,
+        certs: &[Cert],
+        revoked: &[Revocation],
+        ring_key: Option<&str>,
+    ) -> bool {
+        if !self.ring_news(peer, certs, revoked) {
+            return false;
+        }
+        if let Some(raw) = ring_key {
+            self.accept_migrated_ring_key(peer, raw);
+        }
+        true
+    }
+
     /// A peer's first message: the same ring, a member's certificate.
-    pub(super) fn check_hello(&self, peer: &PublicKey, msg: Ctl) -> Result<(), Ctl> {
+    pub(super) fn check_hello(&self, peer: &PublicKey, msg: Ctl) -> Result<PublicKey, Ctl> {
         let refuse = |reason: &str, revoked: Vec<Revocation>| Ctl::Refuse { reason: reason.to_owned(), revoked };
         let Ctl::Hello { ring, certs, revoked, presence } = msg else { return Err(refuse("protocol", Vec::new())) };
-        {
+        let ring_pub = {
             let s = self.state.lock();
             let Some(r) = s.ring.as_ref() else { return Err(refuse("in no ring", Vec::new())) };
             if parse_id(&ring) != Some(r.public) {
                 return Err(refuse("another ring", Vec::new()));
             }
-        }
+            r.public
+        };
         if !self.ring_news(peer, &certs, &revoked) {
             let revoked = self.state.lock().ring.as_ref().map(|r| r.revoked.clone()).unwrap_or_default();
             return Err(refuse("not a member", revoked));
@@ -82,29 +202,33 @@ impl Shared {
         }
         {
             let mut s = self.state.lock();
+            if !s.ring.as_ref().is_some_and(|r| r.public == ring_pub) {
+                return Err(refuse("another ring", Vec::new()));
+            }
             let p = s.peers.entry(*peer).or_default();
             p.presence = Some(presence);
             p.last_seen_ms = Some(now_ms());
         }
         self.replica.poke.notify_one();
         self.notify();
-        Ok(())
+        Ok(ring_pub)
     }
 
     /// A refusal's revocations: this device may have been forgotten.
     pub(super) fn refused(&self, revoked: &[Revocation]) {
-        let (changed, me_revoked) = {
+        let (ring_pub, changed, me_revoked) = {
             let mut s = self.state.lock();
             let Some(r) = s.ring.as_mut() else { return };
+            let ring_pub = r.public;
             let changed = r.merge(&[], revoked);
             let me_revoked = r.me_revoked();
             if changed && let Err(e) = self.save_ring(&s) {
                 log::error!("mesh: cannot write ring.json: {e}");
             }
-            (changed, me_revoked)
+            (ring_pub, changed, me_revoked)
         };
         if me_revoked {
-            self.forgotten();
+            self.forgotten(ring_pub);
         } else if changed {
             self.bump_ring();
             self.notify();
@@ -120,11 +244,14 @@ impl Shared {
     }
 
     /// A new link with `peer`: its number, or `None` when the link there is
-    /// the one to keep (the one dialled by the smaller id).
-    pub(super) fn register_link(&self, peer: &PublicKey, outgoing: bool) -> Option<u64> {
+    /// the one to keep (the one dialled by the smaller id) or the ring changed.
+    pub(super) fn register_link(&self, peer: &PublicKey, ring_pub: &PublicKey, outgoing: bool) -> Option<u64> {
         let me = self.key.public();
         let preferred = |out: bool| if out { me < *peer } else { *peer < me };
         let mut s = self.state.lock();
+        if !s.ring.as_ref().is_some_and(|r| r.public == *ring_pub && !r.me_revoked() && r.trusted(peer).is_some()) {
+            return None;
+        }
         s.next_link += 1;
         let n = s.next_link;
         let p = s.peers.entry(*peer).or_default();
@@ -252,7 +379,7 @@ impl Shared {
     }
 
     pub(super) async fn dial(self: Arc<Self>, node: Arc<Node>, id: PublicKey, addrs: Vec<SocketAddr>) {
-        let opened: Result<(Connection, SendStream, RecvStream), String> = async {
+        let opened: Result<(Connection, PublicKey, SendStream, RecvStream), String> = async {
             let conn = connect(&node.ep, id, &addrs, ALPN_CTL).await?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
             let hello = self.hello(&id).ok_or("in no ring")?;
@@ -261,31 +388,32 @@ impl Shared {
                 Ok(r) => r.map_err(|e| e.to_string())?,
                 Err(_) => return Err("timed out".to_owned()),
             };
-            match reply {
+            let ring_pub = match reply {
                 Ctl::Refuse { reason, revoked } => {
                     self.refused(&revoked);
                     conn.close(VarInt::from_u32(0), b"refused");
                     return Err(format!("refused: {reason}"));
                 }
-                hello @ Ctl::Hello { .. } => {
-                    if self.check_hello(&id, hello).is_err() {
+                hello @ Ctl::Hello { .. } => match self.check_hello(&id, hello) {
+                    Ok(pub_key) => pub_key,
+                    Err(_) => {
                         conn.close(VarInt::from_u32(0), b"refused");
                         return Err("not a member".to_owned());
                     }
-                }
+                },
                 _ => return Err("protocol".to_owned()),
-            }
-            Ok((conn, send, recv))
+            };
+            Ok((conn, ring_pub, send, recv))
         }
         .await;
         match opened {
-            Ok((conn, send, recv)) => {
+            Ok((conn, ring_pub, send, recv)) => {
                 if let Some(a) = addrs.first()
                     && let Some(p) = self.state.lock().peers.get_mut(&id)
                 {
                     p.addr = Some(*a);
                 }
-                self.run_link(node, conn, id, send, recv, true).await;
+                self.run_link(node, conn, id, ring_pub, send, recv, true).await;
             }
             Err(e) => {
                 log::debug!("mesh: dialling {} failed: {e}", id.fmt_short());
@@ -306,22 +434,34 @@ impl Shared {
                 return;
             }
         };
-        if let Err(refusal) = self.check_hello(&peer, hello) {
-            let _ = write_frame(&mut send, &refusal).await;
-            wind_down(&conn, &mut send, &mut recv).await;
-            return;
-        }
+        let ring_pub = match self.check_hello(&peer, hello) {
+            Ok(pub_key) => pub_key,
+            Err(refusal) => {
+                let _ = write_frame(&mut send, &refusal).await;
+                wind_down(&conn, &mut send, &mut recv).await;
+                return;
+            }
+        };
         self.remember_addr(&peer, from);
         let Some(mine) = self.hello(&peer) else { return };
         if write_frame(&mut send, &mine).await.is_err() {
             return;
         }
         drop(permit);
-        self.run_link(node, conn, peer, send, recv, false).await;
+        self.run_link(node, conn, peer, ring_pub, send, recv, false).await;
     }
 
-    pub(super) async fn run_link(self: Arc<Self>, node: Arc<Node>, conn: Connection, peer: PublicKey, mut send: SendStream, mut recv: RecvStream, outgoing: bool) {
-        let Some(n) = self.register_link(&peer, outgoing) else {
+    pub(super) async fn run_link(
+        self: Arc<Self>,
+        node: Arc<Node>,
+        conn: Connection,
+        peer: PublicKey,
+        ring_pub: PublicKey,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        outgoing: bool,
+    ) {
+        let Some(n) = self.register_link(&peer, &ring_pub, outgoing) else {
             conn.close(VarInt::from_u32(0), b"duplicate");
             return;
         };
@@ -337,19 +477,55 @@ impl Shared {
         let mut pres = self.presence.subscribe();
         let mut ring_rx = self.ring_rev.subscribe();
         let mut stop = node.stop.subscribe();
-        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+        let mut sent_ring_key = false;
+        let mut open = true;
+        // Soft migration: if this authenticated Owner peer lacks `ring.key`
+        // (`!presence.holder`), send a targeted `Ctl::Ring` carrying it once.
+        if self.needs_ring_key(&peer)
+            && let Some(msg) = self.ring_msg_for(&peer, &ring_pub, true)
+        {
+            if !write_ctl(&mut send, &msg).await {
+                open = false;
+            } else if matches!(&msg, Ctl::Ring { ring_key: Some(_), .. }) {
+                sent_ring_key = true;
+            }
+        }
+        let mut beat_every = self.peer_heartbeat(&peer);
+        let mut beat = tokio::time::interval_at(tokio::time::Instant::now() + beat_every, beat_every);
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut heard = Instant::now();
-        loop {
+        while open {
             tokio::select! {
                 f = rx.recv() => {
                     let Some(f) = f else { break };
                     heard = Instant::now();
                     self.peer_heard(&peer);
                     match f {
-                        Ctl::Presence { presence } => self.peer_presence(&peer, presence),
-                        Ctl::Ring { certs, revoked } => {
-                            if !self.ring_news(&peer, &certs, &revoked) {
+                        Ctl::Presence { presence } => {
+                            let peer_is_holder = presence.holder;
+                            let want_beat = heartbeat_for_version(&presence.version);
+                            if want_beat != beat_every {
+                                beat_every = want_beat;
+                                beat = tokio::time::interval_at(tokio::time::Instant::now() + beat_every, beat_every);
+                                beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            }
+                            self.peer_presence(&peer, presence);
+                            if peer_is_holder {
+                                sent_ring_key = false;
+                            } else if !sent_ring_key
+                                && self.needs_ring_key(&peer)
+                                && let Some(msg) = self.ring_msg_for(&peer, &ring_pub, true)
+                            {
+                                if !write_ctl(&mut send, &msg).await {
+                                    break;
+                                }
+                                if matches!(&msg, Ctl::Ring { ring_key: Some(_), .. }) {
+                                    sent_ring_key = true;
+                                }
+                            }
+                        }
+                        Ctl::Ring { certs, revoked, ring_key } => {
+                            if !self.handle_ring_msg(&peer, &certs, &revoked, ring_key.as_deref()) {
                                 break;
                             }
                         }
@@ -370,9 +546,17 @@ impl Shared {
                         break;
                     }
                     ring_rx.borrow_and_update();
-                    let Some(msg) = self.ring_msg() else { break };
+                    let Some(msg) = self.ring_msg_for(&peer, &ring_pub, !sent_ring_key) else {
+                        // Left the ring or rotated to a new ring key: close immediately.
+                        break;
+                    };
                     if !write_ctl(&mut send, &msg).await {
                         break;
+                    }
+                    if matches!(&msg, Ctl::Ring { ring_key: Some(_), .. }) {
+                        sent_ring_key = true;
+                    } else if !self.trusted_cert(&peer).is_some_and(|c| c.scope == MeshScope::Owner) {
+                        sent_ring_key = false;
                     }
                     if self.trusted_cert(&peer).is_none() {
                         // Forgotten: it hears of its revocation first.
@@ -626,6 +810,44 @@ pub(super) async fn browse_loop(sh: Arc<Shared>, node: Arc<Node>, rx: mdns_sd::R
             sh.dial_poke.notify_one();
             sh.notify();
         }
+    }
+}
+
+/// Parses a `major.minor.patch` prefix (ignoring an optional leading `v` and
+/// any `-pre` / `+build` suffix).
+fn parse_semver_triple(version: &str) -> Option<(u32, u32, u32)> {
+    let core = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// Returns [`LEGACY_HEARTBEAT`] (5 s) for peers older than `0.2.4` (whose
+/// `OFFLINE_AFTER` is still 15 s) or unknown versions, and [`HEARTBEAT`] (25 s)
+/// for `0.2.4+` peers.
+pub(super) fn heartbeat_for_version(version: &str) -> Duration {
+    match parse_semver_triple(version) {
+        Some(v) if v >= (0, 2, 4) => HEARTBEAT,
+        _ => LEGACY_HEARTBEAT,
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_heartbeat_keeps_legacy_peers_alive_and_relaxes_024_plus() {
+        assert_eq!(heartbeat_for_version(""), LEGACY_HEARTBEAT);
+        assert_eq!(heartbeat_for_version("0.2.3"), LEGACY_HEARTBEAT);
+        assert_eq!(heartbeat_for_version("v0.2.3-rc1"), LEGACY_HEARTBEAT);
+        assert_eq!(heartbeat_for_version("0.2.4"), HEARTBEAT);
+        assert_eq!(heartbeat_for_version("0.2.4-dev"), HEARTBEAT);
+        assert_eq!(heartbeat_for_version("0.3.0"), HEARTBEAT);
+        assert_eq!(heartbeat_for_version("1.0.0"), HEARTBEAT);
     }
 }
 

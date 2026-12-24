@@ -188,11 +188,11 @@ fn sound_model(ui: &mut Ui, state: &ViewState, p: &mut Prefs) {
     let note = (mode.library() && m.failed).then_some(Note::Error(i18n::settings_tabs().model_failed));
     row_note(ui, Id::SoundNeural, note, |ui| {
         if let Some(f) = progress {
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(200.0, 48.0), egui::Sense::hover());
-            let mut col = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
-            col.spacing_mut().item_spacing.y = 6.0;
-            rows::choice_menu(&mut col, Id::SoundNeural, p);
-            crate::components::wavy_progress(&mut col, ("set-progress", Id::SoundNeural), f, 96.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                rows::choice_menu(ui, Id::SoundNeural, p);
+                crate::components::wavy_progress(ui, ("set-progress", Id::SoundNeural), f, 96.0);
+            });
         } else {
             rows::choice_menu(ui, Id::SoundNeural, p);
         }
@@ -211,7 +211,8 @@ fn dislikes(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState) {
     group(ui, i18n::settings_tabs().g_dislikes);
     switch(ui, Id::DislikeButton, &mut p.dislike_button);
     switch(ui, Id::DislikeSkips, &mut p.dislike_skips);
-    switch(ui, Id::DislikeSkipEverywhere, &mut p.dislike_skip_everywhere);
+    let skips = p.dislike_skips;
+    child(ui, !skips, |ui| switch(ui, Id::DislikeSkipEverywhere, &mut p.dislike_skip_everywhere));
     row(ui, Id::Marks, |ui| {
         if ui.add(Button::new(i18n::common().open).style(Style::Outlined).size(Size::S).id_salt("set-marks")).clicked() {
             pages.pending_nav = Some(Route::Marks);

@@ -157,7 +157,7 @@ impl Worker {
             return;
         }
         let _ = self.lib.cache_put(KEY, Self::now(), SIG);
-        for key in [SourceKey::Monochrome, SourceKey::Zophar, SourceKey::JioSaavn, SourceKey::Junkyard] {
+        for key in [SourceKey::Zophar, SourceKey::JioSaavn, SourceKey::Junkyard] {
             if self.state.read().prefs.source_on(key) {
                 self.streaming.wish.enabled.insert(key);
             }

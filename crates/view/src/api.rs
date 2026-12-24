@@ -63,6 +63,10 @@ pub struct ApiView {
     /// A token the dialog sent that was not kept (its id, why): the dialog
     /// shows the error instead of the secret.
     pub token_failed: Option<(String, String)>,
+    /// Newly minted Guest TV token ids whose relay approval is still in flight:
+    /// accepted by the local API if the TV connects right away, but withheld
+    /// from Mesh gossip until relay approval succeeds.
+    pub pending_token_ids: Vec<String>,
 }
 
 impl Default for ApiView {
@@ -79,6 +83,7 @@ impl Default for ApiView {
             synced: 0,
             skipped: Vec::new(),
             token_failed: None,
+            pending_token_ids: Vec::new(),
         }
     }
 }

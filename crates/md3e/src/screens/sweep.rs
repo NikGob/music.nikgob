@@ -389,7 +389,7 @@ fn spec(id: SettingId) -> Spec {
         S::SoulseekShare | S::SoulseekUpload => {
             Spec::Fixed(Kind::Switch, "kept in settings.toml and needs a Soulseek account; shown as the data dir has it")
         }
-        S::NoSeed => Spec::Switch(|p| &mut p.no_seed),
+        S::NoSeed => Spec::Fixed(Kind::Switch, "controlled by the Seeding preset; no separate row in Settings"),
         S::SeedLimit => Spec::Count(|p| &mut p.seed_limit_gb, 0.0, 500.0, 5.0),
         S::SeedDays => Spec::Count(|p| &mut p.seed_days, 1.0, 90.0, 1.0),
         S::SeedRatio => Spec::Slider(|p| &mut p.seed_ratio, 0.0, 5.0, 0.5),
@@ -413,6 +413,7 @@ fn spec(id: SettingId) -> Spec {
         S::NetBgUpgrades => Spec::Switch(|p| &mut p.net_bg_upgrades),
         S::NetBgPreviews => Spec::Switch(|p| &mut p.net_bg_previews),
         S::AppUpdates => Spec::Fixed(Kind::Action, "checks GitHub Releases; never triggered by the sweep"),
+        S::DiagnosticLogs => Spec::Fixed(Kind::Action, "collects, saves or uploads diagnostic logs; never triggered by the sweep"),
         S::CloudBackupEnabled => Spec::Fixed(Kind::Switch, "kept in settings.toml; the sweep never starts cloud uploads"),
         S::CloudBackupProvider => Spec::Fixed(Segments, "kept in settings.toml; the sweep never switches cloud backend"),
         S::CloudBackupAccount => Spec::Fixed(Kind::Action, "kept in settings.toml; browser OAuth and rclone stay manual"),
@@ -930,7 +931,7 @@ mod tests {
             | S::GraphOpenData | S::GraphPersonal | S::LibraryAsTaste | S::DislikeInRecs | S::DemoProfile | S::FirstRun | S::CoverSpinSpeed
             | S::CoverPulseStrength | S::HomeSections | S::Preset(_) | S::ApiEnabled | S::ApiAccess | S::ApiPort
             | S::ApiTokens | S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters
-            | S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews | S::AppUpdates
+            | S::LowBandwidth | S::NetBgRecs | S::NetBgEnrichment | S::NetBgUpgrades | S::NetBgPreviews | S::AppUpdates | S::DiagnosticLogs
             | S::CloudBackupEnabled | S::CloudBackupProvider | S::CloudBackupAccount | S::CloudBackupLimit
             | S::LyricsKeepMisfits => pos(id),
         }

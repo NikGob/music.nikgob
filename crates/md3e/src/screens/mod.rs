@@ -261,7 +261,7 @@ impl Md3eUi {
         self.remember();
         let top_level = matches!(
             route,
-            Route::Home | Route::Library(_) | Route::Downloads(_) | Route::Stats | Route::Settings
+            Route::Home | Route::Library(_) | Route::Downloads(_) | Route::Stats | Route::Devices | Route::Settings
         );
         if top_level {
             self.stack.clear();
@@ -947,7 +947,7 @@ impl Md3eUi {
             self.search_page = false;
             self.search_preview_open = false;
             let section_key = std::mem::take(&mut self.section_key);
-            // Ctrl+1…5 and a section's own link: it starts at its top.
+            // Ctrl+1…6 and a section's own link: it starts at its top.
             if Self::destinations().contains(&route) {
                 self.pick_section(ctx, route, state, out);
             } else {
@@ -1014,6 +1014,8 @@ impl Md3eUi {
                 self.search.clear();
             } else if self.pages.bar_filters_library(self.route()) && self.pages.clear_library_filter() {
                 // The library's filter (the bar there) empties first.
+            } else if *self.route() == Route::Devices && self.pages.mesh.map.close() {
+                // On Mesh, Esc closes the open device passport first.
             } else if compact && compact_page(self.route()) {
                 self.navigate(ctx, Route::Home, out);
             } else {
@@ -1043,8 +1045,8 @@ impl Md3eUi {
         let mut sound = None;
         let mut toggle = false;
         ctx.input_mut(|i| {
-            // Ctrl+1…5: the rail's destinations.
-            for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5].into_iter().enumerate() {
+            // Ctrl+1…6 follow the rail’s destination order.
+            for (n, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6].into_iter().enumerate() {
                 if i.consume_key(Modifiers::COMMAND, key) {
                     go = Some(n);
                 }

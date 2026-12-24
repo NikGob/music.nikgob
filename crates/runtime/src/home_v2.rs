@@ -9,7 +9,7 @@ use nikgob_core::i18n::activity::{fmt_count_in, fmt_heard_when_in, fmt_newest_in
 use nikgob_core::i18n::{Locale, activity_in, common_in, hours_minutes_in};
 use nikgob_core::model::{ArtistId, EventContext, EventType, PlaylistId, ReleaseId, TrackId, UnixMs};
 use nikgob_library::{
-    ArtistRow, Library, PlaylistSummary, RecTrack, ReleaseRow, ReleaseSortKey, Sort, TrackFactsRow,
+    ArtistRow, Library, PlaylistKind, PlaylistSummary, RecTrack, ReleaseRow, ReleaseSortKey, Sort, TrackFactsRow,
     TrackRow, now_ms,
 };
 use nikgob_recs::rng::Rng;
@@ -51,6 +51,12 @@ const AGAIN_POWER: f64 = 1.5;
 const SHOWN_KEY: &str = "home.shown";
 /// «Слушать снова»: songs kept, at most this many of one artist.
 pub(crate) const LISTEN_AGAIN: usize = 12;
+/// «Слушать снова»: user playlists kept alongside songs.
+const LISTEN_AGAIN_PLAYLISTS: usize = 3;
+/// Preferred minimum plays for a user playlist in «Слушать снова» (falls back to 1).
+const AGAIN_PLAYLIST_MIN_PLAYS: u32 = 2;
+/// Recency half-life (14 days) for scoring playlists in «Слушать снова».
+const AGAIN_PLAYLIST_HALF_LIFE_MS: f64 = 14.0 * DAY_MS as f64;
 const PER_ARTIST: usize = 2;
 /// A favourite comes back after this many days without a play (two weeks
 /// once the history is a year long).
@@ -104,6 +110,8 @@ struct Shown {
     epoch: String,
     shortcuts: Vec<Key>,
     again: Vec<TrackId>,
+    #[serde(default)]
+    again_playlists: Vec<PlaylistId>,
     /// Drawn before the taste profiles were read (the first build of a
     /// run): drawn again once they are.
     #[serde(default)]
@@ -115,6 +123,7 @@ struct Shown {
 struct Exposure {
     shortcuts: HashMap<Key, (f64, f64)>,
     again: HashMap<TrackId, f64>,
+    again_playlists: HashMap<PlaylistId, f64>,
 }
 
 impl Exposure {
@@ -129,6 +138,9 @@ impl Exposure {
             }
             for t in &s.again {
                 *e.again.entry(*t).or_insert(1.0) *= SHOWN[k];
+            }
+            for p in &s.again_playlists {
+                *e.again_playlists.entry(*p).or_insert(1.0) *= SHOWN[k];
             }
         }
         e
@@ -169,6 +181,7 @@ pub struct HomeV2 {
     pub history: bool,
     pub shortcuts: Vec<ShortcutRef>,
     pub listen_again: Vec<TrackRow>,
+    pub listen_again_playlists: Vec<PlaylistSummary>,
     pub from_library: Vec<(ReleaseRow, u32, u32)>,
     /// Without covers (the resolver adds them).
     pub worlds: Vec<WorldParts>,
@@ -290,6 +303,10 @@ struct Facts {
     facts: HashMap<TrackId, TrackFactsRow>,
     /// Start events, oldest first.
     starts: Vec<(UnixMs, TrackId, EventContext)>,
+    /// Start events with their context ids (canonical track ids), oldest first.
+    start_contexts: Vec<(UnixMs, TrackId, EventContext, Option<String>)>,
+    /// Spare-to-canonical track id map for playlist membership matching.
+    spares: HashMap<TrackId, TrackId>,
     completes: HashMap<TrackId, u32>,
     last_start: HashMap<TrackId, UnixMs>,
     liked: HashSet<TrackId>,
@@ -323,12 +340,14 @@ impl Facts {
         let plays: Vec<nikgob_recs::Play> = placed.iter().map(|(_, p)| *p).collect();
         let whole = crate::recs::whole(&plays);
         let mut starts = Vec::new();
+        let mut start_contexts = Vec::new();
         let mut completes: HashMap<TrackId, u32> = HashMap::new();
         let mut last_start = HashMap::new();
         for ((e, _), _) in placed.iter().zip(&whole).filter(|(_, w)| **w) {
             match e.event_type {
                 EventType::Start => {
                     starts.push((e.ts, e.track_id, e.context));
+                    start_contexts.push((e.ts, e.track_id, e.context, e.context_id.clone()));
                     last_start.insert(e.track_id, e.ts);
                 }
                 EventType::Complete => *completes.entry(e.track_id).or_default() += 1,
@@ -337,7 +356,7 @@ impl Facts {
         }
         let hot = nikgob_recs::hot_affinity(&plays, |t| facts.get(&t).and_then(|f| f.duration_ms), now);
         let liked = liked_order.iter().copied().collect();
-        Self { rows, facts, starts, completes, last_start, liked, liked_order, hot }
+        Self { rows, facts, starts, start_contexts, spares, completes, last_start, liked, liked_order, hot }
     }
 }
 
@@ -376,9 +395,10 @@ pub(crate) fn build_with_catalog(
     let shelved: HashSet<ReleaseId> = from_library.iter().take(SHORTCUTS_NARROW).map(|a| a.0.release.id).collect();
     let draw = |exposure: &Exposure| shortcuts(lib, &f, &albums, &places, visit, history, &shelved, exposure);
     let again_n = LISTEN_AGAIN + visit.again_more;
-    // The songs the epoch keeps, when more were drawn for it now.
+    // The songs and playlists the epoch keeps, when more were drawn for it now.
     let mut grown: Option<Vec<TrackId>> = None;
-    let (shortcuts, listen_again) = match &kept {
+    let mut grown_playlists: Option<Vec<PlaylistId>> = None;
+    let (shortcuts, listen_again, listen_again_playlists) = match &kept {
         Some(k) => {
             let mut sc: Vec<(Key, ShortcutRef)> = k.shortcuts.iter().filter_map(|key| Some((*key, places.get(*key)?))).collect();
             // Something of it gone, or slots the epoch left empty while
@@ -405,12 +425,49 @@ pub(crate) fn build_with_catalog(
                     again.extend(more);
                 }
             }
-            (sc, again)
+            let again_pl = if k.again_playlists.is_empty() {
+                let drawn = listen_again_playlists(lib, &f, visit, &exposure, LISTEN_AGAIN_PLAYLISTS);
+                if !drawn.is_empty() && !visit.local_only {
+                    grown_playlists = Some(drawn.iter().filter_map(|p| p.id).collect());
+                }
+                drawn
+            } else {
+                let eligible = eligible_user_playlists(lib, visit.local_only);
+                let mut kept_pl: Vec<PlaylistSummary> =
+                    k.again_playlists.iter().filter_map(|id| eligible.get(id).cloned()).collect();
+                if kept_pl.len() < LISTEN_AGAIN_PLAYLISTS.min(eligible.len()) {
+                    let had: HashSet<PlaylistId> = kept_pl.iter().filter_map(|p| p.id).collect();
+                    let more: Vec<PlaylistSummary> = listen_again_playlists(lib, &f, visit, &exposure, LISTEN_AGAIN_PLAYLISTS)
+                        .into_iter()
+                        .filter(|p| p.id.is_some_and(|id| !had.contains(&id)))
+                        .take(LISTEN_AGAIN_PLAYLISTS - kept_pl.len())
+                        .collect();
+                    kept_pl.extend(more);
+                    if !visit.local_only {
+                        let next_ids: Vec<PlaylistId> = kept_pl.iter().filter_map(|p| p.id).collect();
+                        if next_ids != k.again_playlists {
+                            grown_playlists = Some(next_ids);
+                        }
+                    }
+                }
+                kept_pl
+            };
+            (sc, again, again_pl)
         }
-        None => (draw(&exposure), listen_again(lib, &f, visit, &exposure, again_n)),
+        None => (
+            draw(&exposure),
+            listen_again(lib, &f, visit, &exposure, again_n),
+            listen_again_playlists(lib, &f, visit, &exposure, LISTEN_AGAIN_PLAYLISTS),
+        ),
     };
-    if let (Some(k), Some(again)) = (&kept, grown) {
-        shown[0] = Shown { again, ..k.clone() };
+    if let Some(k) = &kept
+        && (grown.is_some() || grown_playlists.is_some())
+    {
+        shown[0] = Shown {
+            again: grown.unwrap_or_else(|| k.again.clone()),
+            again_playlists: grown_playlists.unwrap_or_else(|| k.again_playlists.clone()),
+            ..k.clone()
+        };
         if let Ok(json) = serde_json::to_string(&shown)
             && let Err(e) = lib.cache_put(SHOWN_KEY, visit.now, &json)
         {
@@ -422,6 +479,7 @@ pub(crate) fn build_with_catalog(
             epoch: visit.epoch.key.clone(),
             shortcuts: shortcuts.iter().map(|x| x.0).collect(),
             again: listen_again.iter().map(|t: &TrackRow| t.id).collect(),
+            again_playlists: listen_again_playlists.iter().filter_map(|p| p.id).collect(),
             provisional,
         };
         if ours {
@@ -436,12 +494,42 @@ pub(crate) fn build_with_catalog(
             log::warn!("home: keeping what it shows: {e}");
         }
     }
-    let page = HomeV2 { history, shortcuts: shortcuts.into_iter().map(|x| x.1).collect(), listen_again, from_library, worlds };
+    let page = HomeV2 {
+        history,
+        shortcuts: shortcuts.into_iter().map(|x| x.1).collect(),
+        listen_again,
+        listen_again_playlists,
+        from_library,
+        worlds,
+    };
     (page, f.liked_order)
 }
 
-/// At most this many frequently played user playlists stand at the start of
-/// «В ротации» right after «Любимые».
+/// Non-empty user playlists (excluding «Любимые») that satisfy `local_only`.
+fn eligible_user_playlists(lib: &Library, local_only: bool) -> HashMap<PlaylistId, PlaylistSummary> {
+    let local_ok = if local_only {
+        Some(lib.playlist_ids_with_local().unwrap_or_default())
+    } else {
+        None
+    };
+    let mut by_id = HashMap::new();
+    for p in lib.list_playlists().unwrap_or_default() {
+        let Some(id) = p.id else { continue };
+        if p.kind == PlaylistKind::Liked || p.track_count == 0 {
+            continue;
+        }
+        if let Some(local) = &local_ok
+            && !local.contains(&id)
+        {
+            continue;
+        }
+        by_id.insert(id, p);
+    }
+    by_id
+}
+
+/// At most this many frequently played user playlists stand in «В ротации»
+/// after «Моя волна» and «Любимые».
 const TOP_PLAYLISTS_MAX: usize = 3;
 /// Minimum plays required before a user playlist surfaces in «В ротации».
 const TOP_PLAYLIST_MIN_PLAYS: u32 = 2;
@@ -832,6 +920,82 @@ fn listen_again(lib: &Library, f: &Facts, visit: &Visit, exposure: &Exposure, li
     };
     let mut rows = lib.get_track_rows(&picked).unwrap_or_default();
     picked.into_iter().filter_map(|t| rows.remove(&t)).collect()
+}
+
+/// «Слушать снова»: non-empty user playlists (excluding «Любимые») that the
+/// listener played before. Prefers playlists played at least
+/// [`AGAIN_PLAYLIST_MIN_PLAYS`] times (falling back to 1 play if none qualify)
+/// and resting at least [`AGAIN_DAYS`] (falling back to fresher playlists if
+/// none are resting yet), drawn via the epoch's lottery with [`Exposure`].
+fn listen_again_playlists(
+    lib: &Library,
+    f: &Facts,
+    visit: &Visit,
+    exposure: &Exposure,
+    limit: usize,
+) -> Vec<PlaylistSummary> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut by_id = eligible_user_playlists(lib, visit.local_only);
+    if by_id.is_empty() {
+        return Vec::new();
+    }
+    let by_key: HashMap<String, PlaylistId> = by_id.keys().map(|&id| (id.to_string(), id)).collect();
+    let mut holding: HashMap<TrackId, Vec<PlaylistId>> = HashMap::new();
+    for p in lib.playlist_tracks().unwrap_or_default() {
+        if by_id.contains_key(&p.id) {
+            for t in p.tracks {
+                let canon = f.spares.get(&t).copied().unwrap_or(t);
+                let list = holding.entry(canon).or_default();
+                if !list.contains(&p.id) {
+                    list.push(p.id);
+                }
+            }
+        }
+    }
+    let mut stats: HashMap<PlaylistId, (f64, u32, UnixMs)> = HashMap::new();
+    for (ts, track_id, ctx, ctx_id) in &f.start_contexts {
+        let age = (visit.now - ts).max(0) as f64;
+        let weight = 0.5_f64.powf(age / AGAIN_PLAYLIST_HALF_LIFE_MS) + 0.25;
+        let mut credit = |pid: PlaylistId| {
+            let entry = stats.entry(pid).or_insert((0.0, 0, i64::MIN));
+            entry.0 += weight;
+            entry.1 += 1;
+            entry.2 = entry.2.max(*ts);
+        };
+        if let Some(raw_id) = ctx_id.as_deref().and_then(|c| c.strip_prefix("playlist:")) {
+            if let Some(&pid) = by_key.get(raw_id) {
+                credit(pid);
+            }
+        } else if *ctx == EventContext::Playlist
+            && ctx_id.is_none()
+            && let Some(pids) = holding.get(track_id)
+        {
+            for &pid in pids {
+                credit(pid);
+            }
+        }
+    }
+    if stats.is_empty() {
+        return Vec::new();
+    }
+    let all: Vec<(PlaylistId, f64, u32, UnixMs)> =
+        stats.into_iter().map(|(id, (score, plays, last))| (id, score, plays, last)).collect();
+    let multi: Vec<(PlaylistId, f64, u32, UnixMs)> =
+        all.iter().copied().filter(|(_, _, plays, _)| *plays >= AGAIN_PLAYLIST_MIN_PLAYS).collect();
+    let pool = if multi.is_empty() { all } else { multi };
+    let rest_ms = AGAIN_DAYS * DAY_MS;
+    let resting: Vec<(PlaylistId, f64, u32, UnixMs)> =
+        pool.iter().copied().filter(|(_, _, _, last)| visit.now - *last >= rest_ms).collect();
+    let chosen = if resting.is_empty() { pool } else { resting };
+    let weighed = chosen.into_iter().map(|(id, score, plays, _)| {
+        let base = (score + f64::from(plays).sqrt()).max(0.05);
+        let w = base.powf(AGAIN_POWER) * exposure.again_playlists.get(&id).copied().unwrap_or(1.0);
+        (id, w)
+    });
+    let drawn = lottery(weighed, visit.epoch.seed ^ 0x0061_6770, |id: PlaylistId| token(id.0.as_u128()));
+    drawn.into_iter().take(limit).filter_map(|id| by_id.remove(&id)).collect()
 }
 
 
@@ -2132,5 +2296,111 @@ mod tests {
         for a in 1..16 {
             assert!(offered.contains(&format!("a Artist {a}")) || offered.contains(&format!("r Album {a}.0")), "Artist {a}: {offered:?}");
         }
+    }
+
+    #[test]
+    fn listen_again_includes_resting_user_playlists_with_local_and_epoch_rules() {
+        use nikgob_core::model::{Event, EventContext, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let ids = synth(&lib, 4, 1, 4);
+        let now = 400 * DAY_MS + 12 * 3_600_000;
+
+        // Create 4 resting playlists (>= 2 plays, > AGAIN_DAYS old), 1 very recent playlist,
+        // 1 empty playlist, and 1 stream-only playlist (no local file).
+        let mut resting_ids = Vec::new();
+        for i in 0..4 {
+            let p = lib.create_playlist(&format!("Resting {i}")).unwrap();
+            lib.playlist_add_many(p.id, &ids[i][0]).unwrap();
+            for round in 0..3 {
+                let mut ev = Event::new(ids[i][0][round], EventType::Start, now - (10 + i as i64) * DAY_MS + round as i64 * 1000, lib.device_id());
+                ev.context = EventContext::Playlist;
+                ev.context_id = Some(format!("playlist:{}", p.id));
+                lib.record_event_raw(&ev).unwrap();
+            }
+            resting_ids.push(p.id);
+        }
+        // Very recently played playlist (1 hour ago, 5 plays) — must NOT beat resting playlists.
+        let recent_pl = lib.create_playlist("Recent Pl").unwrap();
+        lib.playlist_add_many(recent_pl.id, &ids[0][0]).unwrap();
+        for round in 0..5 {
+            let mut ev = Event::new(ids[0][0][round % 4], EventType::Start, now - 3_600_000 + round as i64 * 1000, lib.device_id());
+            ev.context = EventContext::Playlist;
+            ev.context_id = Some(format!("playlist:{}", recent_pl.id));
+            lib.record_event_raw(&ev).unwrap();
+        }
+        // Empty playlist must never appear.
+        let empty_pl = lib.create_playlist("Empty Pl").unwrap();
+        // Stream-only playlist (track without a local source): excluded when `local_only` is true.
+        let stream_track = lib
+            .upsert_track(&Track::new("Remote Song", nikgob_core::model::ArtistCredit::single("Remote", None)))
+            .unwrap();
+        let remote_pl = lib.create_playlist("Stream Only").unwrap();
+        lib.playlist_add_many(remote_pl.id, &[stream_track.id]).unwrap();
+        for round in 0..4 {
+            let mut ev = Event::new(stream_track.id, EventType::Start, now - 12 * DAY_MS + round as i64 * 1000, lib.device_id());
+            ev.context = EventContext::Playlist;
+            ev.context_id = Some(format!("playlist:{}", remote_pl.id));
+            lib.record_event_raw(&ev).unwrap();
+        }
+
+        // Old cached `home.shown` without `again_playlists` must deserialize cleanly.
+        let legacy_json = serde_json::json!([{
+            "epoch": "legacy",
+            "shortcuts": [],
+            "again": []
+        }])
+        .to_string();
+        let parsed: Vec<Shown> = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].again_playlists.is_empty());
+
+        let visit = Visit { now, utc_offset_min: 0, epoch: Epoch::of(7, now, 0), ..Visit::default() };
+        let h1 = build(&lib, &visit);
+        let picked1: Vec<PlaylistId> = h1.listen_again_playlists.iter().filter_map(|p| p.id).collect();
+        assert_eq!(picked1.len(), LISTEN_AGAIN_PLAYLISTS, "{picked1:?}");
+        assert!(!picked1.contains(&recent_pl.id), "resting playlists beat freshly played ones: {picked1:?}");
+        assert!(!picked1.contains(&empty_pl.id));
+
+        // Epoch stability: a second visit in the same epoch keeps the exact same playlists.
+        let h2 = build(&lib, &visit);
+        let picked2: Vec<PlaylistId> = h2.listen_again_playlists.iter().filter_map(|p| p.id).collect();
+        assert_eq!(picked1, picked2, "same epoch keeps playlists stable");
+
+        // Offline/local_only excludes stream-only playlists.
+        let offline = Visit { local_only: true, epoch: Epoch::of(8, now, 0), ..visit.clone() };
+        let h_off = build(&lib, &offline);
+        let off_ids: Vec<PlaylistId> = h_off.listen_again_playlists.iter().filter_map(|p| p.id).collect();
+        assert!(!off_ids.is_empty() && !off_ids.contains(&remote_pl.id), "{off_ids:?}");
+        assert!(off_ids.iter().all(|id| resting_ids.contains(id)), "{off_ids:?}");
+
+        // Across multiple epochs, exposure rotates through all 4 resting playlists.
+        let mut seen: HashSet<PlaylistId> = HashSet::new();
+        for run in 10..30 {
+            let v = Visit { local_only: true, epoch: Epoch::of(run, now, 0), ..visit.clone() };
+            seen.extend(build(&lib, &v).listen_again_playlists.iter().filter_map(|p| p.id));
+        }
+        for id in &resting_ids {
+            assert!(seen.contains(id), "expected exposure rotation to include {id:?}, saw {seen:?}");
+        }
+    }
+
+    #[test]
+    fn listen_again_playlists_falls_back_to_single_play_and_fresher_when_none_resting() {
+        use nikgob_core::model::{Event, EventContext};
+        let lib = Library::open_in_memory().unwrap();
+        let ids = synth(&lib, 2, 1, 3);
+        let now = 400 * DAY_MS;
+
+        let p = lib.create_playlist("Fresh Mix").unwrap();
+        lib.playlist_add_many(p.id, &ids[0][0]).unwrap();
+        // Only 1 play, 2 hours ago (fresher than AGAIN_DAYS), using EventContext::Playlist fallback (no context_id).
+        let mut ev = Event::new(ids[0][0][0], EventType::Start, now - 2 * 3_600_000, lib.device_id());
+        ev.context = EventContext::Playlist;
+        lib.record_event_raw(&ev).unwrap();
+
+        let visit = Visit { now, epoch: Epoch::of(1, now, 0), ..Visit::default() };
+        let h = build(&lib, &visit);
+        let got: Vec<PlaylistId> = h.listen_again_playlists.iter().filter_map(|pl| pl.id).collect();
+        assert_eq!(got, vec![p.id], "active listener with 1 fresh play still sees their playlist");
     }
 }

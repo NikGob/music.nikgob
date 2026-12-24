@@ -220,8 +220,8 @@ pub struct HomeView {
     /// The shortcuts at the top (six, eight on a wide window), or the
     /// recently added albums without a history.
     pub shortcuts: Vec<Shortcut>,
-    /// Frequently played user playlists surfaced at the start of «В ротации»
-    /// right after «Любимые».
+    /// Frequently played user playlists surfaced in «В ротации»
+    /// after «Моя волна» and «Любимые».
     #[serde(default)]
     pub top_playlists: Vec<PlaylistCard>,
     /// The mixes, each row's by its key: «Миксы дня» ([`MixKey::Daily`], in
@@ -233,6 +233,10 @@ pub struct HomeView {
     pub blend_profiles: Vec<BlendProfile>,
     /// «Слушать снова»: loved songs not played for a few days.
     pub listen_again: Vec<TrackRow>,
+    /// «Слушать снова»: user playlists played before, shown alongside
+    /// [`Self::listen_again`] songs.
+    #[serde(default)]
+    pub listen_again_playlists: Vec<PlaylistCard>,
     /// «Из твоей библиотеки»: albums mostly unheard, other ones each day.
     pub from_library: Vec<ShelfAlbum>,
     /// The worlds of the card at the top, the one to open on first.

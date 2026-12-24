@@ -10,6 +10,7 @@ use egui::{Color32, Galley, Id, Pos2, Rect, Response, Sense, Ui, UiBuilder, Vec2
 use nikgob_view::{Command, LaneCard, MixCard, PlaylistCard, Route, Shortcut, Status, ViewState};
 use nikgob_core::i18n;
 
+use super::home::status_active;
 use crate::{
     Icon, Theme, TypeRole, TypeStyle,
     components::{IconButton, Menu, MenuItem, Radii, Shape, Size, Style, TooltipExt, anim, button::Colors, paint},
@@ -239,7 +240,7 @@ pub fn names_line(fits: &dyn Fn(&str) -> bool, names: &[String], new: &[String])
 
 /// The track playing now belongs to `sc`.
 fn shortcut_playing(state: &ViewState, sc: &Shortcut) -> bool {
-    if !matches!(state.player.status, Status::Playing | Status::Buffering) {
+    if !status_active(state.player.status) {
         return false;
     }
     let Some(cur) = state.player.current.as_ref() else { return false };
@@ -598,7 +599,7 @@ pub fn mix(
     if card && opens_list && !play {
         nav = Some(mix_route(l, world));
     } else if play || card {
-        if playing && status == Status::Playing {
+        if playing && status_active(status) {
             out.push(Command::Pause);
         } else if wave {
             out.push(Command::PlayWave { preset: Some(l.key) });
@@ -773,7 +774,7 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
     let pointed = !crate::suppress_hover(ui.ctx()) && resp.hovered() && !playing;
     let target = if theme.reduced_motion {
         0.0
-    } else if playing {
+    } else if playing && status == Status::Playing {
         1.0
     } else if pointed {
         0.35
@@ -828,7 +829,7 @@ pub fn wave(ui: &mut Ui, cell: Rect, playing: bool, ours: bool, status: Status, 
     let name = text(ui, i18n::home_recs().my_wave, TypeRole::TitleMedium.style(), name_c, cell.width(), 1);
     ui.painter().galley(pos2(cell.left(), art.bottom() + 8.0), name, name_c);
     if play || resp.clicked() {
-        out.push(if playing && status == Status::Playing {
+        out.push(if playing && status_active(status) {
             Command::Pause
         } else if ours {
             Command::TogglePlay
@@ -1272,7 +1273,7 @@ pub fn liked_playlist(
         return None;
     }
     if play {
-        if playing && status == Status::Playing {
+        if playing && status_active(status) {
             out.push(Command::Pause);
         } else {
             out.push(Command::PlayPlaylist { id: p.id, start: None, shuffle: false });
@@ -1358,7 +1359,7 @@ pub fn user_playlist(
         return None;
     }
     if play {
-        if playing && status == Status::Playing {
+        if playing && status_active(status) {
             out.push(Command::Pause);
         } else {
             out.push(Command::PlayPlaylist { id: p.id, start: None, shuffle: false });
@@ -1608,10 +1609,9 @@ pub fn song_row_linked(
 
 /// A tile of «Подборки дня»: 112 high on surface_container, the
 /// cover flush with the edge (an artist: a circle 88 inset 12), the kicker,
-/// the title in up to two lines and the length. A click plays; ▶ 40 grows
-/// in over the cover, ⋮ at the top right; ⋮ and the right click:
-/// [`of_day_rows`]. While it plays (`playing`) its title is primary and
-/// the equalizer moves at its right, as on a shortcut.
+/// the title in up to two lines and the length. A click plays or pauses.
+/// While active, ⏸ stays over the cover and the equalizer stays beside
+/// the highlighted title, as on a shortcut. ⋮ and right click open [`of_day_rows`].
 pub fn of_day(ui: &mut Ui, cell: Rect, m: &MixCard, photo: Option<&str>, i: usize, playing: bool, out: &mut Vec<Command>) {
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
@@ -1682,12 +1682,14 @@ pub fn of_day(ui: &mut Ui, cell: Rect, m: &MixCard, photo: Option<&str>, i: usiz
             crate::components::Equalizer::new(id.with("eq"), active_c).size(20.0).playing(true).paint_at(ui, slot);
         }
         let slot = Rect::from_center_size(cover.center(), vec2(40.0, 40.0));
-        let tip: std::borrow::Cow<'static, str> = if hover {
+        let tip: std::borrow::Cow<'static, str> = if playing {
+            std::borrow::Cow::Borrowed(i18n::pages().pause)
+        } else if hover {
             std::borrow::Cow::Owned(i18n::pages::fmt_play_quoted(title))
         } else {
             std::borrow::Cow::Borrowed("")
         };
-        let clicked = grow_button(ui, id.with("play"), hover, slot, play_button(false, Size::S, &tip, id.with("play-btn")))
+        let clicked = grow_button(ui, id.with("play"), hover || playing, slot, play_button(playing, Size::S, &tip, id.with("play-btn")))
             .is_some_and(|r| r.clicked());
         let d = Size::S.height();
         more = more_button(ui, id, hover, Rect::from_min_size(pos2(cell.right() - 8.0 - d, cell.top() + 8.0), vec2(d, d)));
@@ -1707,7 +1709,9 @@ pub fn of_day(ui: &mut Ui, cell: Rect, m: &MixCard, photo: Option<&str>, i: usiz
         Some(OfDayItem::Next) => out.push(Command::PlayMixNext { id: m.id }),
         Some(OfDayItem::Queue) => out.push(Command::EnqueueMix { id: m.id }),
         Some(OfDayItem::Download) => out.push(Command::DownloadMix { id: m.id }),
-        None if play || (resp.clicked() && !more_clicked) => out.push(Command::PlayMix { id: m.id }),
+        None if play || (resp.clicked() && !more_clicked) => {
+            out.push(if playing { Command::Pause } else { Command::PlayMix { id: m.id } });
+        }
         None => {}
     }
 }
@@ -1723,7 +1727,7 @@ pub enum OfDayItem {
     Download,
 }
 
-/// The menu of a tile of the day: what its click does, its songs next or
+/// The menu of a tile of the day: play it, its songs next or
 /// to the queue (as a mix card's menu has them), and what it lacks (the
 /// runtime knows which of its songs those are).
 pub fn of_day_rows() -> [OfDayItem; 4] {

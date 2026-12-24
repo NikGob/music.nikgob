@@ -92,7 +92,7 @@ fn visibility_key(state: &ViewState) -> u64 {
 
 /// Whether `id` is actually reachable on the current platform and in `state`.
 fn is_visible(id: SettingId, own_build: bool, state: Option<&ViewState>) -> bool {
-    if id == SettingId::RadioSource {
+    if matches!(id, SettingId::RadioSource | SettingId::NoSeed) {
         return false;
     }
     if id.level() == Level::Dev && !own_build {
@@ -661,7 +661,7 @@ fn synonyms(id: SettingId) -> &'static str {
         S::PushLikes | S::AlbumLike | S::SingleLike | S::PlaylistSync | S::ImportFiles | S::ImportSavedSongs | S::StreamCache | S::StreamAnalysis => {
             "сервисы синхронизация лайки кэш импорт стримы sync likes cache import stream"
         }
-        S::DownloadSource(_) | S::LikeDownload | S::AutoDownloads | S::UpgradeEvery | S::UpgradeBar | S::UpgradeAuto | S::OpusBitrate | S::FakeFlac | S::FakeRestore | S::Prowlarr | S::Soulseek | S::SoulseekShare | S::SoulseekUpload | S::NoSeed | S::SeedLimit | S::SeedDays | S::SeedRatio | S::DownloadLimit | S::UploadLimit | S::DownloadToasts => {
+        S::DownloadSource(_) | S::LikeDownload | S::AutoDownloads | S::UpgradeEvery | S::UpgradeBar | S::UpgradeAuto | S::OpusBitrate | S::FakeFlac | S::FakeRestore | S::Prowlarr | S::Soulseek | S::SoulseekShare | S::SoulseekUpload | S::SeedLimit | S::SeedDays | S::SeedRatio | S::DownloadLimit | S::UploadLimit | S::DownloadToasts => {
             "загрузки скачать торрент раздача сидирование prowlarr soulseek qobuz tidal flac mp3 opus битрейт download torrent seed bitrate"
         }
         S::MeshEnabled | S::MeshDevices | S::MeshNearby | S::MeshKeepMasters => {
@@ -673,11 +673,20 @@ fn synonyms(id: SettingId) -> &'static str {
         S::AppUpdates => {
             "обновление релиз версия github проверить update release version check"
         }
+        S::DiagnosticLogs => {
+            "логи диагностика отчёт ошибка краш ссылка загрузить файл log logs diagnostics crash bug report upload share key"
+        }
         S::CloudBackupEnabled | S::CloudBackupProvider | S::CloudBackupAccount | S::CloudBackupLimit => {
             "облако бэкап резервная копия flac google диск drive rclone cloud backup masters"
         }
         S::ApiEnabled | S::ApiAccess | S::ApiPort | S::ApiTokens => {
             "апи порт токен сервер mcp rest api port token local"
+        }
+        S::Preset(nikgob_view::presets::Area::Sources) => {
+            "пресет профиль шаблон набор загрузки источники откуда качать стриминг preset profile template download sources streaming"
+        }
+        S::Preset(nikgob_view::presets::Area::Seeding) => {
+            "пресет профиль шаблон набор раздача сидирование не раздавать торрент preset profile template seeding seed torrent"
         }
         S::Preset(_) => "пресет профиль шаблон набор preset profile template",
         S::UserName | S::Autostart | S::AutostartHidden | S::TrayKeepWindow | S::CoverClickPause | S::DblClickShape | S::TapWait | S::ToastTime | S::LibraryDir | S::MastersDir | S::Inbox | S::Trash | S::ExportData | S::MusicBrainz | S::AcoustId | S::DemoProfile | S::FirstRun => {
@@ -745,6 +754,7 @@ mod tests {
         assert!(!is_visible(SettingId::MeshNearby, false, Some(&st)));
         assert!(!is_visible(SettingId::ShapeRange, false, Some(&st)));
         assert!(!is_visible(SettingId::ShapePick, false, Some(&st)));
+        assert!(!is_visible(SettingId::NoSeed, true, Some(&st)));
         assert!(is_visible(SettingId::FirstRun, false, Some(&st)));
 
         st.prefs.scrobble_lastfm = true;
@@ -771,6 +781,8 @@ mod tests {
 
         let updates = search_unified_for("обновления", false, true, Some(&st));
         assert!(updates.iter().any(|h| h.id == SettingId::AppUpdates && h.id.tab() == super::super::settings_help::TAB_SYSTEM));
+        let logs = search_unified_for("логи", false, true, Some(&st));
+        assert!(logs.iter().any(|h| h.id == SettingId::DiagnosticLogs && h.id.tab() == super::super::settings_help::TAB_SYSTEM));
         let api = search_unified_for("порт", false, true, Some(&st));
         assert!(api.iter().any(|h| h.id == SettingId::ApiPort && h.id.tab() == super::super::settings_help::TAB_SYSTEM));
 

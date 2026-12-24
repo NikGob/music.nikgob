@@ -682,7 +682,7 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
 
     // ListenBrainz scrobbling.
     switch(ui, Id::ScrobbleListenbrainz, &mut p.scrobble_listenbrainz);
-    if p.scrobble_listenbrainz {
+    if p.scrobble_listenbrainz && rows::shown(ui.ctx(), Id::ScrobbleListenbrainz) {
         let s = Theme::get(ui.ctx()).scheme;
         Card::outlined().id_salt("lb-scrobble-card").show(ui, |ui| {
             ui.set_width(ui.available_width().min(640.0));
@@ -746,7 +746,9 @@ fn integrations(ui: &mut Ui, p: &mut Prefs, pages: &mut PageState, out: &mut Vec
             out.push(Command::SetLastfmSecret(String::new()));
         }
     }
-    if p.scrobble_lastfm || p.lastfm_session_configured || p.lastfm_auth_pending {
+    if rows::shown(ui.ctx(), Id::ScrobbleLastfm)
+        && (p.scrobble_lastfm || p.lastfm_session_configured || p.lastfm_auth_pending)
+    {
         row_note(ui, Id::LastfmAuth, lfm_note, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if p.lastfm_session_configured {

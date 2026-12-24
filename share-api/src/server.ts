@@ -16,8 +16,14 @@ import {
 	type CardStoreDeps
 } from './cards.js';
 import { initDb, pingDb } from './db.js';
+import { handleLogUploadRequest, type LogUploadDeps } from './logs-upload.js';
+import { androidAssetLinks, renderPairPage } from './pair.js';
 import { defaultPowReplayGuard, getPowBits, verifyPowHeader, type PowReplayGuard } from './pow.js';
 import {
+	logUploadAuthFailLimiter,
+	logUploadBurstLimiter,
+	logUploadGlobalDailyLimiter,
+	logUploadHourlyLimiter,
 	parseNormalizedIp,
 	playlistBurstLimiter,
 	playlistGlobalDailyLimiter,
@@ -42,6 +48,7 @@ export const MAX_BODY_BYTES = 128 * 1024;
 export const MAX_PLAYLIST_BODY_BYTES = 48 * 1024;
 
 export interface ApiRuntimeConfig {
+	androidAppSha256?: string;
 	deps?: CardStoreDeps;
 	pingDb?: () => Promise<void>;
 	shareBurstLimiter?: SlidingWindowLimiter;
@@ -56,6 +63,11 @@ export interface ApiRuntimeConfig {
 	tvPairInfoLimiter?: SlidingWindowLimiter;
 	tvPairApproveLimiter?: SlidingWindowLimiter;
 	tvPairPollLimiter?: SlidingWindowLimiter;
+	logUploadAuthFailLimiter?: SlidingWindowLimiter;
+	logUploadBurstLimiter?: SlidingWindowLimiter;
+	logUploadHourlyLimiter?: SlidingWindowLimiter;
+	logUploadGlobalDailyLimiter?: SlidingWindowLimiter;
+	logUploadDeps?: LogUploadDeps;
 	powReplayGuard?: PowReplayGuard | null;
 	powBits?: number;
 }
@@ -268,6 +280,7 @@ async function respondWithCard(
 }
 
 export function createApiHandler(config?: ApiRuntimeConfig) {
+	const assetLinks = androidAssetLinks(config?.androidAppSha256 ?? process.env.ANDROID_APP_SHA256);
 	const deps = config?.deps ?? defaultCardDeps;
 	const ping = config?.pingDb ?? pingDb;
 	const burstLim = config?.shareBurstLimiter ?? shareBurstLimiter;
@@ -282,17 +295,92 @@ export function createApiHandler(config?: ApiRuntimeConfig) {
 	const tvInfoLim = config?.tvPairInfoLimiter ?? tvPairInfoLimiter;
 	const tvApproveLim = config?.tvPairApproveLimiter ?? tvPairApproveLimiter;
 	const tvPollLim = config?.tvPairPollLimiter ?? tvPairPollLimiter;
+	const logAuthFailLim = config?.logUploadAuthFailLimiter ?? logUploadAuthFailLimiter;
+	const logBurstLim = config?.logUploadBurstLimiter ?? logUploadBurstLimiter;
+	const logHourlyLim = config?.logUploadHourlyLimiter ?? logUploadHourlyLimiter;
+	const logDailyLim = config?.logUploadGlobalDailyLimiter ?? logUploadGlobalDailyLimiter;
+	const logUploadDeps = config?.logUploadDeps;
 	const replayGuard = config?.powReplayGuard === undefined ? defaultPowReplayGuard : config.powReplayGuard;
 
 	return async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		const method = (req.method || 'GET').toUpperCase();
-		const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+		// Avoid URL exceptions carrying the raw request (including query secrets) into error logs.
+		let url: URL;
+		try {
+			url = new URL(req.url || '/', 'http://localhost');
+		} catch {
+			sendJson(res, 400, { error: 'Invalid URL' });
+			return;
+		}
 		const path = url.pathname;
+
+		if (path === '/pair' && (method === 'GET' || method === 'HEAD')) {
+			const { headers, html } = renderPairPage(req.headers['accept-language']);
+			res.writeHead(200, headers);
+			res.end(method === 'HEAD' ? undefined : html);
+			return;
+		}
+
+		if (path === '/.well-known/assetlinks.json' && method === 'GET') {
+			if (assetLinks.length === 0) {
+				sendJson(res, 404, { error: 'Not found' }, { 'Cache-Control': 'no-store' });
+				return;
+			}
+			sendJson(res, 200, assetLinks, { 'Cache-Control': 'public, max-age=3600' });
+			return;
+		}
 
 		// Health check
 		if ((path === '/api/health' || path === '/health') && method === 'GET') {
 			await ping();
 			sendJson(res, 200, { ok: true, service: 'music-api.nikgob', db: 'mongodb' });
+			return;
+		}
+
+		// Secure diagnostic log upload (`POST /api/logs/upload`)
+		if (path === '/api/logs/upload' && method === 'POST') {
+			const result = await handleLogUploadRequest(req, {
+				ip: clientIp(req),
+				authFailLimiter: logAuthFailLim,
+				burstLimiter: logBurstLim,
+				hourlyLimiter: logHourlyLim,
+				globalDailyLimiter: logDailyLim,
+				deps: logUploadDeps
+			});
+			const hasUnconsumedBody = Boolean(result.closeConnection) || !req.readableEnded;
+			if (hasUnconsumedBody) {
+				// RFC 9112 §9.6 graceful teardown: let the client read the error response before
+				// bounding/discarding unread bytes so TCP RST does not race the 401/413/415/429 JSON.
+				req.on('error', () => {});
+				res.once('finish', () => {
+					if (req.readableEnded || req.destroyed) return;
+					let discarded = 0;
+					const maxDiscardBytes = 16 * 1024 * 1024;
+					const teardown = () => {
+						clearTimeout(timer);
+						req.off('data', onDiscard);
+						req.socket?.destroy();
+					};
+					const onDiscard = (chunk: Buffer) => {
+						discarded += chunk.byteLength;
+						if (discarded > maxDiscardBytes) teardown();
+					};
+					const timer = setTimeout(teardown, 250);
+					timer.unref();
+					const cleanup = () => {
+						clearTimeout(timer);
+						req.off('data', onDiscard);
+					};
+					req.on('data', onDiscard);
+					req.once('end', cleanup);
+					req.once('close', cleanup);
+					req.resume();
+				});
+			}
+			sendJson(res, result.status, result.body, {
+				'Cache-Control': 'no-store',
+				...result.headers
+			});
 			return;
 		}
 

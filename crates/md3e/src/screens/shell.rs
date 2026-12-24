@@ -51,10 +51,14 @@ pub(crate) fn looks_like_music_url(raw: &str) -> bool {
     } else {
         return false;
     };
-    let (host_port, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+    let (host_port, path_and_query) = match rest.find(['/', '?', '#']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], &rest[idx + 1..]),
+        Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
+    if host_port.contains('@') || host_port.contains('\\') {
+        return false;
+    }
     let host = host_port.split(':').next().unwrap_or(host_port);
     let path = path_and_query.split(['?', '#']).next().unwrap_or("").trim_matches('/');
     let first_seg = path.split('/').next().unwrap_or("");
@@ -73,6 +77,7 @@ pub(crate) fn looks_like_music_url(raw: &str) -> bool {
                 (segs.next(), segs.next(), segs.next()),
                 (Some("tv"), None, None)
                     | (Some("pl"), None, None)
+                    | (Some("pair"), None, None)
                     | (Some(_), Some(_), None) if !matches!(path.trim_matches('/').split('/').next(), Some("api" | "_app" | "static" | "assets"))
             )
         }
@@ -107,6 +112,8 @@ mod url_tests {
             "https://music.nikgob.com/nyan-mp3/digital-castle",
             "https://music.nikgob.com/tv?code=482917",
             "nikgob://tv-pair?code=482917",
+            "https://music.nikgob.com/pair#nkm1abcdefghijklmn234567",
+            "nikgob://pair?t=nkm1abcdefghijklmn234567",
             "\"https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\"",
         ] {
             assert!(looks_like_music_url(url), "expected URL to match: {url}");
@@ -118,6 +125,11 @@ mod url_tests {
             "https://youtube.com/",
             "https://youtube.com/results?search_query=kino",
             "spotify",
+            "https://music.nikgob.com:443@evil.example/pair#nkm1abcdefghijklmn234567",
+            "https://music.nikgob.com@evil.example/pair#nkm1abcdefghijklmn234567",
+            "https://open.spotify.com:443@evil.example/track/4cOdK2wGLETKBW3PvgPWqT",
+            "https://music.nikgob.com\\@evil.example/pair#nkm1abcdefghijklmn234567",
+            "https://music.nikgob.com?x=/pair#nkm1abcdefghijklmn234567",
         ] {
             assert!(!looks_like_music_url(plain), "expected non-URL to be rejected: {plain}");
         }
@@ -273,13 +285,14 @@ impl Md3eUi {
 
 impl Md3eUi {
     /// The rail's destinations, in order: Главная, Библиотека, Загрузки,
-    /// Статистика, then Настройки at the bottom (also Ctrl+1…5).
-    pub(super) fn destinations() -> [Route; 5] {
+    /// Статистика, Mesh, then Настройки at the bottom (also Ctrl+1…6).
+    pub(super) fn destinations() -> [Route; 6] {
         [
             Route::Home,
             Route::Library(Default::default()),
             Route::Downloads(Default::default()),
             Route::Stats,
+            Route::Devices,
             Route::Settings,
         ]
     }
@@ -323,7 +336,8 @@ impl Md3eUi {
             }
             Route::Downloads(_) => Some(2),
             Route::Stats | Route::History => Some(3),
-            Route::Settings | Route::Marks | Route::Devices | Route::Stream(_) | Route::Lyrics => None,
+            Route::Devices => Some(4),
+            Route::Settings | Route::Marks | Route::Stream(_) | Route::Lyrics => None,
         };
         // A service's page belongs where it was opened from (the search
         // over Главная, an artist of the library…).
@@ -335,15 +349,16 @@ impl Md3eUi {
             .filter(|_| matches!(self.route(), Route::Stream(_)))
             .map_or_else(|| of(self.route()), of);
         let pending = state.downloads.confirm.iter().filter(|c| c.answerable()).count() as u32;
+        let nav = nikgob_core::i18n::nav();
         // Liquid Glass: always uses the unified sidebar / compact icon rail
         // (never falling back to Material NavRail or FabMenu).
         if crate::glass::liquid(&ctx) {
-            let nav = nikgob_core::i18n::nav();
             let items = [
                 sidebar::Item { icon: Icon::Home, label: nav.home, badge: 0 },
                 sidebar::Item { icon: Icon::LibraryMusic, label: nav.library, badge: 0 },
                 sidebar::Item { icon: Icon::Download, label: nav.downloads, badge: pending },
                 sidebar::Item { icon: Icon::Equalizer, label: nav.stats, badge: 0 },
+                sidebar::Item { icon: Icon::SpeakerGroup, label: nav.mesh, badge: 0 },
                 sidebar::Item { icon: Icon::Settings, label: nav.settings, badge: 0 },
             ];
             // A playlist of the list is lit there rather than Библиотека.
@@ -353,8 +368,8 @@ impl Md3eUi {
             };
             let chosen = if playlist.is_some() {
                 None
-            } else if matches!(self.route(), Route::Settings | Route::Marks | Route::Devices) {
-                Some(4)
+            } else if matches!(self.route(), Route::Settings | Route::Marks) {
+                Some(5)
             } else {
                 selected
             };
@@ -383,12 +398,13 @@ impl Md3eUi {
             return self.pick_destination(&ctx, so.picked, state, out);
         }
         let items = [
-            RailItem { icon: Icon::Home, label: nikgob_core::i18n::nav().home, badge: None },
-            RailItem { icon: Icon::LibraryMusic, label: nikgob_core::i18n::nav().library, badge: None },
-            RailItem { icon: Icon::Download, label: nikgob_core::i18n::nav().downloads, badge: Some(pending) },
-            RailItem { icon: Icon::Equalizer, label: nikgob_core::i18n::nav().stats, badge: None },
+            RailItem { icon: Icon::Home, label: nav.home, badge: None },
+            RailItem { icon: Icon::LibraryMusic, label: nav.library, badge: None },
+            RailItem { icon: Icon::Download, label: nav.downloads, badge: Some(pending) },
+            RailItem { icon: Icon::Equalizer, label: nav.stats, badge: None },
+            RailItem { icon: Icon::SpeakerGroup, label: nav.mesh, badge: None },
         ];
-        let bottom = [RailItem { icon: Icon::Settings, label: nikgob_core::i18n::nav().settings, badge: None }];
+        let bottom = [RailItem { icon: Icon::Settings, label: nav.settings, badge: None }];
         let rail_out = ui
             .scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
                 ui.set_clip_rect(rail_rect);
@@ -403,12 +419,12 @@ impl Md3eUi {
                     items: &items,
                     bottom: &bottom,
                     selected,
-                    bottom_selected: matches!(self.route(), Route::Settings | Route::Marks | Route::Devices).then_some(0),
+                    bottom_selected: matches!(self.route(), Route::Settings | Route::Marks).then_some(0),
                 }
                 .show(ui)
             })
             .inner;
-        let picked = rail_out.clicked.or(rail_out.bottom_clicked.map(|_| 4));
+        let picked = rail_out.clicked.or(rail_out.bottom_clicked.map(|_| 5));
         let went = self.pick_destination(&ctx, picked, state, out);
         if let Some(fab) = &rail_out.fab {
             if crate::glass::on(&ctx) {
@@ -437,7 +453,7 @@ impl Md3eUi {
         picked.is_some()
     }
 
-    /// A section opened by its own button (the rail, the sidebar, Ctrl+1…5):
+    /// A section opened by its own button (the rail, the sidebar, Ctrl+1…6):
     /// Главная and the rest start at their top. Already on it, its button
     /// goes back to the beginning of the feed instead of doing nothing;
     /// arrived at anew, the section opens from its first row. The history's

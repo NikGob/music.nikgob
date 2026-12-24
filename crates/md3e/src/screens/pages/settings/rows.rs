@@ -718,6 +718,7 @@ fn slider_row(ui: &mut Ui, id: Id, note: Option<Note<'_>>, value: f32, num: Num,
             let o = Slider::new(("set-slider", id), num.frac(value))
                 .width(w)
                 .track(8.0)
+                .smooth(true)
                 .value_label(move |v| num.fmt(num.at(v)))
                 .show(ui);
             dragged = o.committed.or(o.dragging.filter(|_| live)).map(|v| num.at(v));
@@ -796,6 +797,7 @@ pub(crate) fn speed(ui: &mut Ui, id: Id, kbps: u32, enabled: bool) -> (Option<u3
                 let o = Slider::new(("set-slider", id), speed_frac(kbps))
                     .width(w)
                     .track(8.0)
+                    .smooth(true)
                     .value_label(move |v| fmt_speed(speed_at(v)))
                     .show(ui);
                 moved = (o.dragging.map(speed_at), o.committed.map(speed_at));

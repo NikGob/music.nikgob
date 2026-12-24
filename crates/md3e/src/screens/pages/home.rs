@@ -1,6 +1,6 @@
 //! Главная: the card at the top («Миры», [`worlds`]), the
-//! greeting with «Только скачанное», the shortcuts, «Миксы для тебя»
-//! («Любимые», «Микс дня», the named mixes, the moments), «Слушать
+//! greeting with «Только скачанное», the shortcuts, «В ротации»
+//! («Моя волна», «Любимые», playlists and mixes), «Слушать
 //! снова», «Подборки дня», «Из твоей библиотеки», «Новое для тебя» and
 //! «Новые релизы» — on one [`Grid`]: a wider window shows more cards in a
 //! row, not larger ones ([`CARD_MAX`]). Every row under a header
@@ -525,7 +525,7 @@ pub fn sections(h: &HomeView, liked: bool, local_only: bool) -> Vec<Section> {
     if liked || !h.top_playlists.is_empty() || !h.lanes.is_empty() {
         out.push(Section::Mixes);
     }
-    if !h.listen_again.is_empty() {
+    if !h.listen_again.is_empty() || !h.listen_again_playlists.is_empty() {
         out.push(Section::ListenAgain);
     }
     if !h.tiles.is_empty() || h.daylist.is_some() {
@@ -822,11 +822,16 @@ pub fn chip_folds(row_w: f32, greeting_w: f32, label_w: f32) -> bool {
     greeting_w + 16.0 + label_w + CHIP_EXTRA > row_w
 }
 
+/// Keep the pause button visible between tracks. Audio effects still require `Playing`.
+pub(super) fn status_active(status: Status) -> bool {
+    matches!(status, Status::Playing | Status::Buffering)
+}
+
 /// Whether the queue plays «Моя волна» started from `preset` (`None`: the
 /// plain one), and whether it plays now.
 pub(super) fn wave_playing(state: &ViewState, preset: Option<nikgob_view::MixKey>) -> (bool, bool) {
     let ours = state.queue.radio.as_ref().and_then(|r| r.wave.as_ref()).is_some_and(|w| w.preset == preset);
-    (ours, ours && state.player.status == Status::Playing)
+    (ours, ours && status_active(state.player.status))
 }
 
 /// The name card's height: 16 above, the question (24), 4 + 12 under it,
@@ -1062,6 +1067,14 @@ fn hold_home_covers(ctx: &egui::Context, state: &ViewState, grid: Grid) {
     for sc in &h.shortcuts[..count] {
         uris.extend(shortcut_pictures(sc));
     }
+    for p in h.top_playlists.iter().take(6).chain(h.listen_again_playlists.iter().take(grid.rows_per_line())) {
+        if let Some(c) = &p.cover {
+            uris.push(c.uri());
+        }
+        for c in p.covers.iter().take(4) {
+            uris.push(c.uri());
+        }
+    }
     for l in h.lanes.iter().take(6) {
         if let Some(c) = l.covers.first() {
             uris.push(c.uri());
@@ -1103,21 +1116,23 @@ pub(super) fn shortcut_key(sc: &Shortcut) -> u64 {
 
 /// The lane playing now: its queue was started from it and plays.
 pub(super) fn lane_playing(state: &ViewState, l: &LaneCard) -> bool {
-    state.player.status == Status::Playing && l.matches_origin(&state.player.origin)
+    status_active(state.player.status) && l.matches_origin(&state.player.origin)
 }
 
 /// The queue plays from «Любимые» (its page is the queue's), as a mix's
 /// card says of its own ([`lane_playing`]).
 fn liked_playing(state: &ViewState, p: &PlaylistCard) -> bool {
-    state.player.status == Status::Playing
+    status_active(state.player.status)
         && (state.player.context_page == Some(Route::Playlist(p.id))
             || matches!(state.player.origin, nikgob_view::QueueOrigin::Liked))
 }
 
-fn user_playlist_playing(state: &ViewState, p: &PlaylistCard) -> bool {
-    state.player.status == Status::Playing
-        && (state.player.context_page == Some(Route::Playlist(p.id))
-            || matches!(&state.player.origin, nikgob_view::QueueOrigin::Playlist(name) if name == &p.name))
+fn user_playlist_status(state: &ViewState, p: &PlaylistCard) -> Status {
+    let ours = match &state.player.context_page {
+        Some(route) => *route == Route::Playlist(p.id),
+        None => matches!(&state.player.origin, nikgob_view::QueueOrigin::Playlist(name) if name == &p.name),
+    };
+    if ours { state.player.status } else { Status::Stopped }
 }
 
 /// Where the playing song is, in seconds (the heart of «Любимые» beats
@@ -1142,9 +1157,9 @@ fn phone_page_w(ui: &Ui, grid: Grid) -> f32 {
     ui.ctx().data(|d| d.get_temp::<Rect>(Id::new("phone-home-edges"))).map(|e| e.width()).filter(|w| *w > 1.0).unwrap_or(grid.width)
 }
 
-/// The row `name` of «Любимые» (`liked`, first) and the mixes `lanes`
-/// under the section's header in `rect`: as many as fit, the rest
-/// sideways.
+/// The row `name` of «Моя волна» (first), «Любимые» (`liked`), frequently
+/// played user playlists (`top_playlists`), and the mixes (`lanes`) under the
+/// section's header in `rect`: as many as fit, the rest sideways.
 #[allow(clippy::too_many_arguments)]
 fn mix_row(
     ui: &mut Ui,
@@ -1163,29 +1178,24 @@ fn mix_row(
     let per = grid.cards_per_line();
     let with_new = state.prefs.mixes_with_new && !state.prefs.mixes_downloaded_only;
     let mut nav = None;
-    // «Любимые», then frequently played user playlists, then «Моя волна», then the mixes.
+    // «Моя волна», then «Любимые» (if present), then frequently played user playlists, then the mixes.
     let liked_n = usize::from(liked.is_some());
-    let pl_end = liked_n + top_playlists.len();
-    let wave_at = pl_end;
-    let first = pl_end + 1;
-    let keys = liked
-        .iter()
-        .map(|p| refresh::key(("liked", p.id, &p.name)))
+    let pl_start = 1 + liked_n;
+    let first = pl_start + top_playlists.len();
+    let keys = std::iter::once(refresh::key("wave"))
+        .chain(liked.iter().map(|p| refresh::key(("liked", p.id, &p.name))))
         .chain(top_playlists.iter().map(|p| refresh::key(("top-pl", p.id, &p.name, p.track_count))))
-        .chain(std::iter::once(refresh::key("wave")))
         .chain(lanes.iter().map(|l| lane_key(l)))
         .collect();
     let changes = refresh::track(ui.ctx(), Id::new(("home-row", name)), live, keys, || {
-        liked
-            .iter()
-            .map(|p| MixItem::Liked((*p).clone()))
+        std::iter::once(MixItem::Wave)
+            .chain(liked.iter().map(|p| MixItem::Liked((*p).clone())))
             .chain(top_playlists.iter().cloned().map(MixItem::Playlist))
-            .chain(std::iter::once(MixItem::Wave))
             .chain(lanes.iter().map(|l| MixItem::Lane((*l).clone())))
             .collect()
     });
     if grid.width < COMPACT_BELOW {
-        return compact_mix_row(ui, grid, rect, name, liked, top_playlists, lanes, first, wave_at, with_new, live, state, pages, changes, out);
+        return compact_mix_row(ui, grid, rect, name, liked, top_playlists, lanes, first, with_new, live, state, pages, changes, out);
     }
     let pitch = grid.tile(per) + GUTTER;
     let at = row::Row {
@@ -1204,6 +1214,10 @@ fn mix_row(
     let near = row::show(ui, grid, at, |ui, i, cell| {
         changes.card(ui, i, cell, refresh::place(cell, grid.left, pitch), |ui, old| {
             match old {
+                Some(MixItem::Wave) => {
+                    cards::wave(ui, cell, false, false, state.player.status, &mut Vec::new());
+                    return;
+                }
                 Some(MixItem::Liked(p)) => {
                     let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, 0.0, false, &mut Vec::new());
                     return;
@@ -1217,13 +1231,14 @@ fn mix_row(
                     let _ = cards::mix(ui, cell, l, with_new, false, false, state.player.status, click, None, &mut Vec::new());
                     return;
                 }
-                Some(MixItem::Wave) => {
-                    cards::wave(ui, cell, false, false, state.player.status, &mut Vec::new());
-                    return;
-                }
                 None => {}
             }
-            if let Some(p) = liked.filter(|_| i == 0) {
+            if i == 0 {
+                let (ours, playing) = wave_playing(state, None);
+                cards::wave(ui, cell, playing, ours, state.player.status, out);
+                return;
+            }
+            if let Some(p) = liked.filter(|_| i == 1) {
                 let is_playing = liked_playing(state, p);
                 if live
                     && is_playing
@@ -1237,15 +1252,10 @@ fn mix_row(
                 nav = cards::liked_playlist(ui, cell, p, is_playing, state.player.status, song_s(state), bass, remote, out).or(nav.take());
                 return;
             }
-            if i >= liked_n && i < pl_end {
-                let p = &top_playlists[i - liked_n];
-                let is_playing = user_playlist_playing(state, p);
+            if i >= pl_start && i < first {
+                let p = &top_playlists[i - pl_start];
+                let is_playing = status_active(user_playlist_status(state, p));
                 nav = cards::user_playlist(ui, cell, p, is_playing, state.player.status, out).or(nav.take());
-                return;
-            }
-            if i == wave_at {
-                let (ours, playing) = wave_playing(state, None);
-                cards::wave(ui, cell, playing, ours, state.player.status, out);
                 return;
             }
             let l = lanes[i - first];
@@ -1280,7 +1290,6 @@ fn compact_mix_row(
     top_playlists: &[PlaylistCard],
     lanes: &[&LaneCard],
     first: usize,
-    wave_at: usize,
     with_new: bool,
     live: bool,
     state: &ViewState,
@@ -1290,7 +1299,7 @@ fn compact_mix_row(
 ) -> Option<Route> {
     let h = &state.home;
     let liked_n = usize::from(liked.is_some());
-    let pl_end = liked_n + top_playlists.len();
+    let pl_start = 1 + liked_n;
     let page_w = phone_page_w(ui, grid);
     let card_w = compact_mix_w(page_w);
     let card_h = card_w + cards::MIX_TEXT_H;
@@ -1303,6 +1312,10 @@ fn compact_mix_row(
     let near = compact_row(ui, grid, top, name, card_w, card_h, COMPACT_MIX_GAP, n, 8, live, |child, i, cell| {
         changes.card(child, i, cell, i, |ui, old| {
             match old {
+                Some(MixItem::Wave) => {
+                    cards::wave(ui, cell, false, false, state.player.status, &mut Vec::new());
+                    return;
+                }
                 Some(MixItem::Liked(p)) => {
                     let _ = cards::liked_playlist(ui, cell, p, false, state.player.status, 0.0, 0.0, false, &mut Vec::new());
                     return;
@@ -1316,13 +1329,14 @@ fn compact_mix_row(
                     let _ = cards::mix(ui, cell, l, with_new, false, false, state.player.status, click, None, &mut Vec::new());
                     return;
                 }
-                Some(MixItem::Wave) => {
-                    cards::wave(ui, cell, false, false, state.player.status, &mut Vec::new());
-                    return;
-                }
                 None => {}
             }
-            if let Some(p) = liked.filter(|_| i == 0) {
+            if i == 0 {
+                let (ours, playing) = wave_playing(state, None);
+                cards::wave(ui, cell, playing, ours, state.player.status, out);
+                return;
+            }
+            if let Some(p) = liked.filter(|_| i == 1) {
                 let is_playing = liked_playing(state, p);
                 if live
                     && is_playing
@@ -1336,15 +1350,10 @@ fn compact_mix_row(
                 nav = cards::liked_playlist(ui, cell, p, is_playing, state.player.status, song_s(state), bass, remote, out).or(nav.take());
                 return;
             }
-            if i >= liked_n && i < pl_end {
-                let p = &top_playlists[i - liked_n];
-                let is_playing = user_playlist_playing(state, p);
+            if i >= pl_start && i < first {
+                let p = &top_playlists[i - pl_start];
+                let is_playing = status_active(user_playlist_status(state, p));
                 nav = cards::user_playlist(ui, cell, p, is_playing, state.player.status, out).or(nav.take());
-                return;
-            }
-            if i == wave_at {
-                let (ours, playing) = wave_playing(state, None);
-                cards::wave(ui, cell, playing, ours, state.player.status, out);
                 return;
             }
             let l = lanes[i - first];
@@ -1377,9 +1386,9 @@ fn ask_more(ctx: &egui::Context, row: HomeRow, n: usize, out: &mut Vec<Command>)
 /// A card of the row of mixes as it was ([`refresh`]).
 #[derive(Clone)]
 enum MixItem {
+    Wave,
     Liked(PlaylistCard),
     Playlist(PlaylistCard),
-    Wave,
     Lane(LaneCard),
 }
 
@@ -1511,12 +1520,218 @@ pub(super) fn close_blend(ctx: &egui::Context) -> bool {
 
 // ---- «Слушать снова».
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgainSlot {
+    Track(usize),
+    Playlist(usize),
+}
+
+#[derive(Clone)]
+enum AgainSnapshot {
+    Track(TrackRow),
+    Playlist(PlaylistCard),
+}
+
+#[derive(Clone, Copy)]
+enum AgainPlaylistAct {
+    Open,
+    Playlist(widgets::PlaylistAct),
+}
+
+/// Interleaves user playlists near the front of «Слушать снова» (placing each
+/// playlist at slot 0 of successive columns of `per_col` while tracks fill the
+/// remaining slots) without leaving gaps when tracks are few or absent.
+fn interleave_listen_again(rows_len: usize, playlists_len: usize, per_col: usize) -> Vec<AgainSlot> {
+    let per_col = per_col.max(1);
+    let mut out = Vec::with_capacity(rows_len + playlists_len);
+    let mut tracks = (0..rows_len).map(AgainSlot::Track);
+    for index in 0..playlists_len {
+        out.push(AgainSlot::Playlist(index));
+        out.extend(tracks.by_ref().take(per_col - 1));
+    }
+    out.extend(tracks);
+    out
+}
+
+/// Subtitle of a playlist row in «Слушать снова»: «Плейлист · 17 треков» /
+/// «Playlist · 17 tracks».
+fn playlist_again_subtitle(p: &PlaylistCard) -> String {
+    format!("{} · {}", i18n::library().playlist_label, i18n::tracks_count(u64::from(p.track_count)))
+}
+
+fn again_slot_key(slot: AgainSlot, rows: &[TrackRow], playlists: &[PlaylistCard]) -> u64 {
+    match slot {
+        AgainSlot::Track(idx) => {
+            let t = &rows[idx];
+            refresh::key(("track", t.id, &t.title, &t.artist, &t.album, &t.cover))
+        }
+        AgainSlot::Playlist(idx) => {
+            let p = &playlists[idx];
+            refresh::key(("playlist", p.id, &p.name, p.track_count, p.cover_mode, &p.cover, &p.covers))
+        }
+    }
+}
+
+/// Match the runtime's baked collage while local artwork is loading or
+/// the playlist has streaming covers. A custom picture always wins.
+fn again_mosaic(p: &PlaylistCard) -> Option<[String; 4]> {
+    use nikgob_view::PlaylistCoverMode;
+    let order: [usize; 4] = match (p.cover_mode, p.covers.len()) {
+        (PlaylistCoverMode::Custom, _) if p.cover.is_some() => return None,
+        (PlaylistCoverMode::Collage, 2) => [0, 1, 1, 0],
+        (PlaylistCoverMode::Collage, 3) => [0, 1, 2, 0],
+        (_, 4..) => [0, 1, 2, 3],
+        _ => return None,
+    };
+    Some(order.map(|i| p.covers[i].uri()))
+}
+
+/// Match the 72 dp song rows. The cover plays or pauses, the text opens
+/// the playlist, and a long press anywhere brings up the same menu.
+fn playlist_again_row(
+    ui: &mut Ui,
+    cell: Rect,
+    p: &PlaylistCard,
+    status: Status,
+    interactive: bool,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    let theme = Theme::get(ui.ctx());
+    let s = theme.scheme;
+    let rt = crate::glass::surface::row(&theme, false);
+    let ct = crate::glass::surface::card(&theme, 0, false);
+    let id = ui.id().with(("home-again-pl", p.id));
+    let playing = status_active(status);
+    let phone = crate::is_phone(ui.ctx());
+    let row = cell.expand2(vec2(8.0, 0.0));
+    let cover_rect = cards::on_pixels(ui, Rect::from_min_size(pos2(cell.left(), cell.top() + 8.0), vec2(56.0, 56.0)));
+    let sub = playlist_again_subtitle(p);
+    let targets = interactive.then(|| {
+        let boundary = cover_rect.right() + 8.0;
+        let play = ui.interact(row.with_max_x(boundary), id.with("play"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let open = ui.interact(row.with_min_x(boundary), id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let action = if playing { i18n::pages().pause } else { i18n::common().play };
+        play.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{action} {}", p.display_name())));
+        open.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, p.display_name()));
+        (open, play)
+    });
+    let suppress = crate::suppress_hover(ui.ctx());
+    let pressed = targets.as_ref().is_some_and(|(o, p)| o.is_pointer_button_down_on() || p.is_pointer_button_down_on());
+    let squish = anim::f32(ui.ctx(), id.with("squish"), if pressed { 0.98 } else { 1.0 }, theme.motion.fast_spatial);
+    let focus = targets.as_ref().is_some_and(|(o, p)| o.has_focus() || p.has_focus());
+    let hover = !suppress && targets.as_ref().is_some_and(|(o, p)| o.contains_pointer() || p.contains_pointer() || focus);
+    let target = if pressed {
+        crate::tokens::state::PRESSED
+    } else if !suppress && focus {
+        crate::tokens::state::FOCUS
+    } else if hover {
+        crate::tokens::state::HOVER
+    } else {
+        0.0
+    };
+    let layer = anim::fraction(ui.ctx(), id.with("layer"), target, theme.motion.fast_effects);
+    cards::scaled(ui, row.center(), squish, |ui| {
+        if let Some(rt) = rt {
+            let row_r = Radii::all(rt.radius);
+            if playing {
+                paint::container(ui.painter(), row, row_r, rt.active_fill, egui::Stroke::NONE);
+            }
+            let hk = (layer / crate::tokens::state::HOVER).clamp(0.0, 1.0);
+            if hk > 0.001 {
+                paint::container(ui.painter(), row, row_r, rt.hover_fill.gamma_multiply(hk), egui::Stroke::NONE);
+            }
+        } else {
+            paint::state_layer(ui.painter(), row, Radii::all(crate::tokens::shape::LARGE), s.on_surface, layer);
+        }
+        if let Some(uris) = again_mosaic(p) {
+            cards::mosaic(ui, cover_rect, &uris, 8.0, 2.0, 1.0);
+        } else {
+            let uri = p.cover.as_ref().or_else(|| p.covers.first()).map(|c| c.uri());
+            crate::components::paint_image_shaped(
+                ui,
+                cover_rect,
+                uri.as_deref(),
+                Radii::all(8.0),
+                Icon::QueueMusic,
+                1.0,
+                &|_, _| false,
+            );
+        }
+        if let Some(c) = ct
+            && c.cover_rim.width > 0.0
+            && c.cover_rim.color.a() > 0
+        {
+            paint::container(ui.painter(), cover_rect, Radii::all(8.0), egui::Color32::TRANSPARENT, c.cover_rim);
+        }
+        if (hover && !phone) || (phone && interactive) {
+            let scrim = rt.map_or(egui::Color32::from_black_alpha(128), |t| t.cover_scrim);
+            if phone {
+                ui.painter().circle_filled(cover_rect.center(), 16.0, scrim);
+            } else {
+                ui.painter().rect_filled(cover_rect, egui::CornerRadius::same(8), scrim);
+            }
+            let icon = if playing { Icon::Pause } else { Icon::PlayArrow };
+            let size = if phone { 20.0 } else { 26.0 };
+            icon.widget(true, egui::Color32::WHITE, size)
+                .paint_at(ui, Rect::from_center_size(cover_rect.center(), vec2(size, size)));
+        }
+        let left = cover_rect.right() + 16.0;
+        let w = (row.right() - 8.0 - left).max(10.0);
+        let tc = if playing { rt.map_or(s.primary, |t| t.active_fg) } else { s.on_surface };
+        let title = widgets::wrapped(ui, p.display_name(), TypeRole::BodyLarge.style(), tc, w, 1);
+        let sub_galley = widgets::wrapped(ui, &sub, TypeRole::BodyMedium.style(), s.on_surface_variant, w, 1);
+        let y = cell.center().y - (title.size().y + sub_galley.size().y) / 2.0;
+        let th = title.size().y;
+        ui.painter().galley(pos2(left, y), title, tc);
+        if !suppress && targets.as_ref().is_some_and(|(o, _)| o.hovered() || o.has_focus()) {
+            ui.painter().hline(left..=left + sub_galley.size().x, y + th + sub_galley.size().y - 2.0, egui::Stroke::new(1.0, s.on_surface_variant));
+        }
+        ui.painter().galley(pos2(left, y + th), sub_galley, s.on_surface_variant);
+    });
+    let (open, play) = targets?;
+    let play_clicked = play.clicked() && !play.double_clicked();
+    let resp = open.union(play);
+    if !crate::components::Menu::context_idle(&resp, ("again-pl-menu", resp.id)) {
+        let mut menu_rows = vec![widgets::Row::Item(
+            AgainPlaylistAct::Open,
+            crate::components::MenuItem::new(i18n::menus().list_tracks)
+                .icon(Icon::QueueMusic)
+                .shortcut(p.track_count.to_string()),
+        )];
+        menu_rows.extend(
+            widgets::playlist_rows_download(widgets::PlaylistMenuOf::default(), p.track_count > 0)
+                .into_iter()
+                .map(|r| r.map(&mut AgainPlaylistAct::Playlist)),
+        );
+        let (menu, acts) = widgets::menu_of(("again-pl-menu", resp.id), menu_rows);
+        if let Some(act) = menu.context_menu(&resp).and_then(|k| acts.get(k).copied()) {
+            match act {
+                AgainPlaylistAct::Open => return Some(Route::Playlist(p.id)),
+                AgainPlaylistAct::Playlist(a) => out.extend(widgets::playlist_command(a, p.id)),
+            }
+            return None;
+        }
+    }
+    if play_clicked {
+        out.push(if playing {
+            Command::Pause
+        } else if status == Status::Paused {
+            Command::Play
+        } else {
+            Command::PlayPlaylist { id: p.id, start: None, shuffle: false }
+        });
+    }
+    open.clicked().then_some(Route::Playlist(p.id))
+}
+
 fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
     let rows = &state.home.listen_again;
+    let playlists = &state.home.listen_again_playlists;
     let compact = grid.width < COMPACT_BELOW;
     let per_col = if compact { COMPACT_SONG_LINES } else { SONG_LINES };
-    let columns = rows.len().div_ceil(per_col);
-    let tall = rows.len().min(per_col);
+    let slots = interleave_listen_again(rows.len(), playlists.len(), per_col);
+    let columns = slots.len().div_ceil(per_col);
+    let tall = slots.len().min(per_col);
     let body = tall as f32 * ROW_H;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H + HEADER_GAP + body), Sense::hover());
     if live && !ui.clip_rect().expand2(vec2(0.0, 240.0)).intersects(rect) {
@@ -1524,39 +1739,73 @@ fn listen_again(ui: &mut Ui, grid: Grid, n: usize, live: bool, state: &ViewState
     }
     let mut nav = None;
     entering(ui, rect, n, "again", |ui| {
-        if section_header(ui, grid, rect, i18n::home_recs().listen_again, Some((i18n::home_recs().play_all, Some(Icon::PlayArrow)))) {
+        let action = (!rows.is_empty()).then_some((i18n::home_recs().play_all, Some(Icon::PlayArrow)));
+        if section_header(ui, grid, rect, i18n::home_recs().listen_again, action) {
             out.push(Command::PlayAll { tracks: rows.iter().map(|t| t.id).collect(), context: "Слушать снова".into() });
         }
-        let keys = rows.chunks(per_col).map(|c| refresh::key(c.iter().map(|t| (t.id, &t.title, &t.cover)).collect::<Vec<_>>())).collect();
-        let changes = refresh::track(ui.ctx(), Id::new(("home-row", "again")), live, keys, || rows.chunks(per_col).map(<[TrackRow]>::to_vec).collect());
+        let keys: Vec<u64> = slots
+            .chunks(per_col)
+            .map(|c| refresh::key(c.iter().map(|&s| again_slot_key(s, rows, playlists)).collect::<Vec<_>>()))
+            .collect();
+        let changes = refresh::track(ui.ctx(), Id::new(("home-row", "again")), live, keys, || {
+            slots
+                .chunks(per_col)
+                .map(|c| {
+                    c.iter()
+                        .map(|&s| match s {
+                            AgainSlot::Track(idx) => AgainSnapshot::Track(rows[idx].clone()),
+                            AgainSlot::Playlist(idx) => AgainSnapshot::Playlist(playlists[idx].clone()),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        });
         let top = rect.top() + HEADER_H + HEADER_GAP;
         let mut draw_col = |ui: &mut Ui, column: usize, cell: Rect, place: usize| {
-            changes.card(ui, column, cell, place, |ui, old: Option<&Vec<TrackRow>>| {
+            changes.card(ui, column, cell, place, |ui, old: Option<&Vec<AgainSnapshot>>| {
                 if let Some(old) = old {
-                    for (k, t) in old.iter().enumerate() {
-                        let _ = cards::song_row(ui, song_cell(cell, k), &t.title, &again_line(t).0, t.cover.as_ref().map(|c| c.uri()), false, None, ("again", column * per_col + k));
+                    for (k, item) in old.iter().take(tall).enumerate() {
+                        match item {
+                            AgainSnapshot::Track(t) => {
+                                let _ = cards::song_row(ui, song_cell(cell, k), &t.title, &again_line(t).0, t.cover.as_ref().map(|c| c.uri()), false, None, ("again", column * per_col + k));
+                            }
+                            AgainSnapshot::Playlist(p) => {
+                                let _ = playlist_again_row(ui, song_cell(cell, k), p, Status::Stopped, false, &mut Vec::new());
+                            }
+                        }
                     }
                     return;
                 }
                 for k in 0..per_col {
                     let i = column * per_col + k;
-                    let Some(t) = rows.get(i) else { break };
-                    let playing = state.player.current.as_ref().is_some_and(|c| c.id == t.id);
-                    let (line, links, routes) = again_line(t);
-                    let o = cards::song_row_linked(ui, song_cell(cell, k), &t.title, &line, &links, t.cover.as_ref().map(|c| c.uri()), playing, None, ("again", i));
-                    if let Some(r) = o.link.and_then(|k| routes.get(k).cloned()) {
-                        nav = Some(r);
+                    let Some(&slot) = slots.get(i) else { break };
+                    match slot {
+                        AgainSlot::Track(idx) => {
+                            let t = &rows[idx];
+                            let playing = state.player.current.as_ref().is_some_and(|c| c.id == t.id);
+                            let (line, links, routes) = again_line(t);
+                            let o = cards::song_row_linked(ui, song_cell(cell, k), &t.title, &line, &links, t.cover.as_ref().map(|c| c.uri()), playing, None, ("again", i));
+                            if let Some(r) = o.link.and_then(|k| routes.get(k).cloned()) {
+                                nav = Some(r);
+                            }
+                            if o.clicked {
+                                out.push(play_again(rows, idx));
+                            }
+                            nav = pages.track_context_menu(&o.response, t, state, out).or(nav.take());
+                        }
+                        AgainSlot::Playlist(idx) => {
+                            let p = &playlists[idx];
+                            let status = user_playlist_status(state, p);
+                            nav = playlist_again_row(ui, song_cell(cell, k), p, status, live, out).or(nav.take());
+                        }
                     }
-                    if o.clicked {
-                        out.push(play_again(rows, i));
-                    }
-                    nav = pages.track_context_menu(&o.response, t, state, out).or(nav.take());
                 }
             });
         };
         let near = if compact {
             let col_w = compact_wide_w(grid.width, columns);
-            compact_row(ui, grid, top, "again", col_w, body, COMPACT_WIDE_GAP, columns, 3, live, |ui, column, cell| {
+            // Both neighbouring rows extend 8 dp beyond their cells.
+            compact_row(ui, grid, top, "again", col_w, body, GUTTER, columns, 3, live, |ui, column, cell| {
                 draw_col(ui, column, cell, column);
             })
         } else {
@@ -1645,7 +1894,7 @@ pub fn day_tiles(h: &HomeView) -> Vec<&MixCard> {
 /// The queue plays the tile of the day `m` (started from it: the queue
 /// says its name, «микса «…»» or «радио «…»»).
 pub(super) fn tile_playing(state: &ViewState, m: &MixCard) -> bool {
-    state.player.status == Status::Playing && m.matches_origin(&state.player.origin)
+    status_active(state.player.status) && m.matches_origin(&state.player.origin)
 }
 
 /// Tiles of the day in view of `n`, `fit` to a row: those that fit share

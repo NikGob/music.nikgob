@@ -57,6 +57,16 @@ export interface Messages {
 	readonly tvManualHintPrefix: string;
 	readonly tvNoCodeHint: string;
 	readonly tvInvalidCodeHint: string;
+	readonly pairTitle: string;
+	readonly pairDescription: string;
+	readonly pairOpenApp: string;
+	readonly pairCopyInvitation: string;
+	readonly pairCopied: string;
+	readonly pairCopyFailed: string;
+	readonly pairOpeningToast: string;
+	readonly pairPrivacyHint: string;
+	readonly pairEmptyHint: string;
+	readonly pairInvalidHint: string;
 }
 
 export const MESSAGES: Record<Locale, Messages> = {
@@ -109,7 +119,17 @@ export const MESSAGES: Record<Locale, Messages> = {
 		tvCodeCopied: 'Код скопирован',
 		tvManualHintPrefix: 'Откройте music.nikgob → Устройства → Подключить телевизор и введите код',
 		tvNoCodeHint: 'Отсканируйте QR-код на экране телевизора или откройте music.nikgob → Устройства → Подключить телевизор',
-		tvInvalidCodeHint: 'Код в ссылке неполный. Отсканируйте QR-код на телевизоре ещё раз или введите 6 цифр вручную в music.nikgob.'
+		tvInvalidCodeHint: 'Код в ссылке неполный. Отсканируйте QR-код на телевизоре ещё раз или введите 6 цифр вручную в music.nikgob.',
+		pairTitle: 'Подключение устройства',
+		pairDescription: 'Подключи устройство к music.nikgob по приглашению',
+		pairOpenApp: 'Открыть в music.nikgob',
+		pairCopyInvitation: 'Скопировать приглашение',
+		pairCopied: 'Скопировано',
+		pairCopyFailed: 'Не удалось скопировать приглашение',
+		pairOpeningToast: 'Открываем music.nikgob…',
+		pairPrivacyHint: 'Приглашение действует 15 минут. Поделись им только с устройством, которое хочешь подключить.',
+		pairEmptyHint: 'Отсканируй QR-код приглашения из music.nikgob',
+		pairInvalidHint: 'Приглашение в ссылке повреждено или неполное. Отсканируй QR-код приглашения из music.nikgob ещё раз.'
 	},
 	en: {
 		homeDescription: 'Share music across streaming services and open it in music.nikgob',
@@ -160,7 +180,17 @@ export const MESSAGES: Record<Locale, Messages> = {
 		tvCodeCopied: 'Code copied',
 		tvManualHintPrefix: 'Open music.nikgob → Devices → Connect TV and enter code',
 		tvNoCodeHint: 'Scan the QR code on your TV screen or open music.nikgob → Devices → Connect TV',
-		tvInvalidCodeHint: 'The code in this link is incomplete. Scan the QR code on your TV again or enter the 6 digits manually in music.nikgob.'
+		tvInvalidCodeHint: 'The code in this link is incomplete. Scan the QR code on your TV again or enter the 6 digits manually in music.nikgob.',
+		pairTitle: 'Pair device',
+		pairDescription: 'Pair a device with music.nikgob using an invitation',
+		pairOpenApp: 'Open in music.nikgob',
+		pairCopyInvitation: 'Copy invitation',
+		pairCopied: 'Copied',
+		pairCopyFailed: 'Could not copy invitation',
+		pairOpeningToast: 'Opening music.nikgob…',
+		pairPrivacyHint: 'This invitation expires in 15 minutes. Share it only with the device you want to pair.',
+		pairEmptyHint: 'Scan an invitation QR code from music.nikgob',
+		pairInvalidHint: 'This invitation link is invalid or incomplete. Scan the invitation QR code from music.nikgob again.'
 	}
 };
 

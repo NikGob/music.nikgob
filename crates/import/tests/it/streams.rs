@@ -3,9 +3,7 @@
 //! by the job's targets); another length is asked about; audio saved from a
 //! stream is a low-quality local source that a real file upgrades.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use nikgob_core::model::{Codec, SourceKind, SourceOrigin, TrackId, score};
 use nikgob_core::streaming::{FakeService, StreamTrack};
 use nikgob_import::tags::{self, TagSet};

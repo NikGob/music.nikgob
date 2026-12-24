@@ -85,6 +85,7 @@ pub struct Slider {
     value: f32,
     track: f32,
     width: f32,
+    smooth: bool,
     wavy: bool,
     wave: Wave,
     label: Option<Box<dyn Fn(f32) -> String>>,
@@ -101,6 +102,7 @@ impl Slider {
             value: value.clamp(0.0, 1.0),
             track: 16.0,
             width: f32::INFINITY,
+            smooth: false,
             wavy: false,
             wave: Wave::default(),
             label: None,
@@ -135,6 +137,13 @@ impl Slider {
 
     pub fn width(mut self, w: f32) -> Self {
         self.width = w;
+        self
+    }
+
+    /// Animate external value changes while following the pointer exactly.
+    /// Off by default to keep playback progress frame-accurate.
+    pub fn smooth(mut self, smooth: bool) -> Self {
+        self.smooth = smooth;
         self
     }
 
@@ -223,11 +232,19 @@ impl Slider {
         }
         ctx.data_mut(|d| d.insert_temp(ignored_id.with("last"), ignored));
         let value = dragging.or(committed).unwrap_or(self.value);
+        let paint_value = if !self.smooth {
+            value
+        } else if dragging.is_some() || committed.is_some() {
+            anim::snap_f32(&ctx, id.with("smooth-val"), value);
+            value
+        } else {
+            anim::f32(&ctx, id.with("smooth-val"), value, theme.motion.fast_spatial).clamp(0.0, 1.0)
+        };
 
         if ui.is_rect_visible(rect) {
             let pressed = dragging.is_some();
             let cy = rect.center().y;
-            let x = rect.left() + value * rect.width();
+            let x = rect.left() + paint_value * rect.width();
 
             if let Some(st) = crate::glass::surface::slider(&theme, crate::glass::in_glass(&ctx)) {
                 let active_col = self.active.unwrap_or(st.active);
@@ -1297,6 +1314,47 @@ mod tests {
             "some edge sits between pixels: {:?}",
             rects.iter().map(|r| r.rect).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn smooth_slider_animates_external_changes_and_snaps_on_drag_and_release() {
+        let ctx = context();
+        let run = |time: f64, value: f32, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 100.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let mut output = None;
+            let out = ctx.run_ui(input, |ui| {
+                output = Some(Slider::new("smooth", value).width(400.0).smooth(true).show(ui));
+            });
+            out.drop_without_applying_deltas();
+            let slider = output.unwrap();
+            let spring = anim::peek_f32(&ctx, slider.response.id.with("smooth-val")).unwrap();
+            (slider, spring)
+        };
+        let (initial, _) = run(0.0, 0.25, vec![]);
+        let mid = initial.response.rect.center();
+        run(0.01, 0.75, vec![]);
+        let (idle, spring) = run(0.03, 0.75, vec![]);
+        assert!(spring > 0.25 && spring < 0.75);
+        assert_eq!((idle.dragging, idle.committed), (None, None));
+
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let start = mid - vec2(100.0, 0.0);
+        run(0.04, 0.75, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        let (drag, spring) = run(0.05, 0.75, vec![egui::Event::PointerMoved(mid)]);
+        assert_eq!((drag.dragging, spring), (Some(0.5), 0.5));
+        let end = mid + vec2(50.0, 0.0);
+        let (release, spring) = run(0.06, 0.75, vec![egui::Event::PointerMoved(end), button(end, false)]);
+        assert_eq!((release.committed, spring), (Some(0.625), 0.625));
     }
 
     #[test]

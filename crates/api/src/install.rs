@@ -1,6 +1,6 @@
 //! “Add device → Install”: a Linux machine (a Raspberry Pi, a
-//! server) installs the headless player from this computer with the line
-//! the window shows ([`nikgob_core::releases::install_command`]):
+//! server) installs the headless player from this computer with the command
+//! copied from the app ([`nikgob_core::releases::install_command`]):
 //!
 //! ```text
 //! curl -fsSL "http://<this computer>:<port>/install/nikgobd.sh?k=<key>" -o /tmp/nikgobd-install.sh \
@@ -22,7 +22,7 @@
 //! itself: [`set_install_check`]); without it, and for any other file than
 //! this version's builds in the releases folder, the answer is 404. The
 //! ticket never travels: the line hands it to the script on the device. The
-//! Windows program of this version is served the same way.
+//! Linux and Windows desktop downloads use the same invite key.
 
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -126,9 +126,7 @@ pub(crate) async fn serve(State(_sh): State<Arc<Shared>>, Path(file): Path<Strin
     {
         h.insert(header::CONTENT_LENGTH, v);
     }
-    if file.ends_with(".exe")
-        && let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\""))
-    {
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{file}\"")) {
         h.insert(header::CONTENT_DISPOSITION, v);
     }
     r
@@ -165,6 +163,7 @@ mod tests {
     #[test]
     fn builds_have_their_types() {
         assert_eq!(content_type("nikgobd-0.0.5-linux-aarch64.tar.gz"), "application/gzip");
+        assert_eq!(content_type(&releases::linux_desktop_tarball("0.0.5")), "application/gzip");
         assert_eq!(content_type("music.nikgob-0.0.5.exe"), "application/vnd.microsoft.portable-executable");
     }
 }

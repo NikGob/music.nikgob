@@ -493,6 +493,10 @@ pub struct PageState {
     /// the settings row) before it is kept.
     name_draft: String,
     name_synced: bool,
+    /// Draft input for the diagnostic log upload key (saved key is never displayed back).
+    log_upload_key: String,
+    /// Whether the diagnostic log upload key section is expanded.
+    log_key_open: bool,
     /// «Сервисы»: what is typed into the Spotify Client ID and the
     /// YouTube cookies fields, and which folds are open.
     /// Spotify Soloist's setup: the open dialog, the key being typed, the
@@ -529,9 +533,7 @@ pub struct PageState {
     pub(crate) first_run: first_run::State,
 }
 
-/// Opens «Добавить устройство» on «Подключить», or on
-/// «Установить» (scripted screenshots; Settings → Межсеть and «Карта
-/// сети» draw it).
+/// Opens the main Add Device view or its installation instructions.
 pub(crate) fn open_add_device(ctx: &Context, state: &ViewState, pages: &mut PageState, install: bool, out: &mut Vec<Command>) {
     let tab = if install { add_device::AddTab::Install } else { add_device::AddTab::Connect };
     add_device::open(ctx, &state.mesh, &mut pages.mesh, None, tab, out);
@@ -557,6 +559,9 @@ pub(crate) fn open_pair_code(ctx: &Context, state: &ViewState, pages: &mut PageS
 pub(crate) fn mesh_overlays_elsewhere(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     if !mesh_ui::overlays_drawn(ui.ctx()) {
         mesh_ui::overlays(ui, state, &mut pages.mesh, out);
+    }
+    if pages.mesh.take_open_cloud_backup() {
+        pages.open_setting(SettingId::CloudBackupEnabled);
     }
 }
 

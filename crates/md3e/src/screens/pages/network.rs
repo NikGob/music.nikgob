@@ -1,4 +1,4 @@
-//! «Карта сети» (`Route::Devices`): the owner's devices as cards on a quiet
+//! Mesh (`Route::Devices`): the owner's devices as cards on a quiet
 //! mat — no grid, no glow. This computer is the hub: with one other device
 //! the two stand left and right, with more it stands in the middle and the
 //! devices in reach stand around it (turned half a step when that fits
@@ -7,13 +7,11 @@
 //! kind's shape (its fill: online; turning: music plays there), the name,
 //! «Гость»; what plays there on a plate of its own (the card grows for
 //! it); the storage as a bar and a number. A few devices take the room
-//! there is: wider cards, further apart. A small bar (back and the title on
-//! one line) leaves the mat the height of the page.
+//! there is: wider cards, further apart. The unpaired computer shows its
+//! code beside it. Mesh settings open from the gear above the mat.
 //!
-//! A card can be picked up and moved: let go near its place or onto
-//! another card it springs back, elsewhere it stays (for the session, until
-//! a device comes or goes). Cards stand still; at rest nothing is drawn
-//! again.
+//! A card snaps home when released nearby. Elsewhere it settles in the
+//! closest free space. A device joining or leaving resets the layout.
 //!
 //! Between the cards nothing lies at rest. A line grows only while
 //! something flows, always from the hub: files on their way — a wave to
@@ -24,8 +22,8 @@
 //! A card opens the device's passport beside the mat (360 dp): its name
 //! and kind, what plays there, «Пульт» · «Играть там» · «Вернуть сюда»,
 //! what it stores, the bar, version, address, when it was last seen,
-//! «Гость», «Забыть». The unpaired players nearby wait at the mat's foot
-//! with «Подключить», «Добавить устройство» at its end. A narrow window
+//! «Гость», «Забыть». Guest TVs and the unpaired players nearby wait at
+//! the mat's foot with «Добавить устройство» at its end. A narrow window
 //! stacks the cards and the passport rises as a sheet.
 //!
 //! The floating player stays alive under the page: it is a page of the
@@ -35,7 +33,11 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 
 use egui::{Align, Layout, Pos2, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2};
-use nikgob_view::{Command, MeshKind, MeshNodeView, MeshScope, MeshTransfer, MeshView, RemoteHow, Route, ViewState, kind_label};
+use nikgob_core::i18n;
+use nikgob_view::{
+    ApiActor, ApiTokenView, Command, MeshKind, MeshNearbyView, MeshNodeView, MeshScope,
+    MeshTransfer, MeshView, RemoteHow, Route, ViewState, kind_label,
+};
 
 use super::PageState;
 use super::add_device::{self, AddTab};
@@ -43,13 +45,15 @@ use super::mesh_ui::{self, Act, Look, MeshUi};
 use crate::screens::output;
 use crate::{
     Icon, Theme, TypeRole,
-    components::{BottomSheet, Button, IconButton, Menu, MenuItem, Size, SmallAppBar, Style, SupportingPane, anim, paint, paint::Radii},
+    components::{
+        BottomSheet, Button, IconButton, Size, Style, SupportingPane, anim, paint, paint::Radii,
+    },
     tokens::{Elevation, state},
 };
 
 /// The page's title (and its button's name in Settings), in the active locale.
 pub fn title() -> &'static str {
-    nikgob_core::i18n::mesh().map_title
+    nikgob_core::i18n::nav().mesh
 }
 
 /// A card at rest, and grown for what plays there.
@@ -57,16 +61,18 @@ pub(crate) const CARD_W: f32 = 240.0;
 pub(crate) const CARD_H: f32 = 168.0;
 const CARD_SHORT: f32 = 104.0;
 const CARD_PAD: f32 = 14.0;
-/// The courtyard's least room between two cards.
-const COURT: f32 = 48.0;
+const CARD_GAP: f32 = 16.0;
 /// The widest a card grows in a roomy field.
 const CARD_W_MAX: f32 = 340.0;
 /// A card dropped this near its place goes back to it.
 const SNAP_HOME: f32 = 48.0;
 const PANE_W: f32 = 360.0;
+const PASSPORT_HEAD: f32 = 48.0;
 const GAP: f32 = 24.0;
-/// The foot of the mat: the nearby players and «Добавить устройство».
+/// The foot of the mat holds the chips and the pinned Add device action.
 const FOOT_H: f32 = 64.0;
+const CHIP_GAP: f32 = 8.0;
+const CHIP_ROW_H: f32 = 48.0;
 /// Narrower than this the cards stack.
 const NARROW: f32 = 640.0;
 
@@ -80,9 +86,8 @@ pub(crate) struct MapState {
     /// Cards dropped away from their places: where, as fractions of the
     /// field from its centre (a resize keeps them where they were put).
     dropped: HashMap<String, Vec2>,
-    /// The card being dragged, and where the pointer holds it (from its
-    /// centre).
-    drag: Option<(String, Vec2)>,
+    /// Offset from the original press to the center of the held card.
+    grab: Vec2,
     /// How many cards the ring held when they were dropped: a device that
     /// comes or goes sends them all home.
     ring_n: usize,
@@ -230,7 +235,7 @@ fn ring(n: usize, size: Vec2, w: f32, turned: bool) -> Vec<Vec2> {
         0 => Vec::new(),
         1 => vec![Vec2::ZERO],
         2 => {
-            let a = spread(sx, 0.7, w * 0.5 + COURT);
+            let a = spread(sx, 0.7, (w + CARD_GAP) * 0.5);
             vec![vec2(-a, 0.0), vec2(a, 0.0)]
         }
         _ => {
@@ -261,7 +266,12 @@ fn rounded(v: f32) -> f32 {
 /// `None`: they do not fit at all (the page stacks them).
 pub(crate) fn layout(n: usize, size: Vec2) -> Option<(f32, Vec<Vec2>)> {
     let w = card_width(n, size);
-    [false, true].into_iter().map(|turned| ring(n, size, w, turned)).find(|p| fits(p, size, w)).map(|p| (w, p))
+    let home = slots(n, size, w);
+    if fits(&home, size, w) {
+        return Some((w, home));
+    }
+    let turned = ring(n, size, w, true);
+    fits(&turned, size, w).then_some((w, turned))
 }
 
 /// The field the cards stand in, inside a mat of `mat`.
@@ -288,31 +298,84 @@ fn incoming_from(m: &MeshView) -> Option<&str> {
     m.nodes.iter().filter(from).find(|n| n.holder).or_else(|| m.nodes.iter().find(from)).map(|n| n.id.as_str())
 }
 
-/// The cards `w` wide at `slots` keep the courtyard between them and stay
-/// in the field.
+/// Reserve room at home for every card to expand when playback starts.
 pub(crate) fn fits(slots: &[Vec2], size: Vec2, w: f32) -> bool {
-    let rects: Vec<Rect> = slots.iter().map(|c| Rect::from_center_size(Pos2::ZERO + *c, vec2(w, CARD_H))).collect();
-    let field = Rect::from_center_size(Pos2::ZERO, size);
-    rects.iter().all(|r| field.contains_rect(*r))
-        && rects.iter().enumerate().all(|(i, a)| rects[i + 1..].iter().all(|b| !a.expand(COURT * 0.5).intersects(*b)))
-        && w > 0.0
+    w > 0.0 && size.x >= w && size.y >= CARD_H && slots.iter().enumerate().all(|(i, &p)| {
+        inside_with_h(p, size, w, CARD_H) == p
+            && slots[..i].iter().all(|&q| !crowded(p, CARD_H, q, CARD_H, w))
+    })
 }
 
-/// Keeps an offset `off` of a card `w` wide inside a field of `size`.
-fn inside(off: Vec2, size: Vec2, w: f32) -> Vec2 {
+fn inside_with_h(off: Vec2, size: Vec2, w: f32, h: f32) -> Vec2 {
     let hx = (size.x * 0.5 - w * 0.5).max(0.0);
-    let hy = (size.y * 0.5 - CARD_H * 0.5).max(0.0);
+    let hy = (size.y * 0.5 - h * 0.5).max(0.0);
     vec2(off.x.clamp(-hx, hx), off.y.clamp(-hy, hy))
 }
 
-/// Where a card dropped at `off` stays: back at `home` when dropped near it
-/// or onto another card (`others`, their centres; the courtyard kept),
-/// else where it was put, in the field. `None`: home.
-pub(crate) fn drop_at(off: Vec2, home: Vec2, others: &[Vec2], size: Vec2, w: f32) -> Option<Vec2> {
-    let off = inside(off, size, w);
-    let r = Rect::from_center_size(Pos2::ZERO + off, vec2(w, CARD_H));
-    let crowded = others.iter().any(|o| r.expand(COURT * 0.5).intersects(Rect::from_center_size(Pos2::ZERO + *o, vec2(w, CARD_H))));
-    ((off - home).length() > SNAP_HOME && !crowded).then_some(off)
+fn crowded(p: Vec2, h: f32, q: Vec2, other_h: f32, w: f32) -> bool {
+    let dx = w + CARD_GAP;
+    let dy = (h + other_h) * 0.5 + CARD_GAP;
+    p.x > q.x - dx && p.x < q.x + dx && p.y > q.y - dy && p.y < q.y + dy
+}
+
+/// Project the release onto free space. Each coordinate of the closest point
+/// is either unchanged or on an obstacle boundary, including corners formed
+/// by two different neighbors. The ring order breaks equal-distance ties.
+fn resolve_drop_pos(off: Vec2, others: &[(Vec2, f32)], size: Vec2, w: f32, h: f32) -> Option<Vec2> {
+    let off = inside_with_h(off, size, w, h);
+    let clear = |p| others.iter().all(|&(q, other_h)| !crowded(p, h, q, other_h, w));
+    if clear(off) {
+        return Some(off);
+    }
+    let dx = w + CARD_GAP;
+    let xs = std::iter::once(off.x).chain(others.iter().flat_map(|(q, _)| [q.x - dx, q.x + dx]));
+    let ys = std::iter::once(off.y).chain(others.iter().flat_map(|&(q, other_h)| {
+        let dy = (h + other_h) * 0.5 + CARD_GAP;
+        [q.y - dy, q.y + dy]
+    }));
+    let mut best = None;
+    let mut distance = f32::INFINITY;
+    for x in xs {
+        for y in ys.clone() {
+            let p = vec2(x, y);
+            let d = (p - off).length_sq();
+            if d < distance && inside_with_h(p, size, w, h) == p && clear(p) {
+                best = Some(p);
+                distance = d;
+            }
+        }
+    }
+    best
+}
+
+/// A clear home is magnetic only within the snap radius.
+fn drop_at(off: Vec2, home: Vec2, others: &[(Vec2, f32)], size: Vec2, w: f32, h: f32) -> Option<Vec2> {
+    let off = inside_with_h(off, size, w, h);
+    if (off - home).length() <= SNAP_HOME && others.iter().all(|&(q, oh)| !crowded(home, h, q, oh, w)) {
+        return None;
+    }
+    resolve_drop_pos(off, others, size, w, h)
+}
+
+/// Keep devices at home and the pairing helper fixed, then settle the moved
+/// cards in ring order. A tight field can leave no space after an early move.
+/// In that case the already validated layout still fits every card.
+fn separate_cards(place: &mut [Vec2], heights: &[f32], home: &[Vec2], size: Vec2, w: f32) {
+    let mut occupied = Vec::with_capacity(place.len());
+    for moved in [false, true] {
+        for i in 0..place.len() {
+            if (place[i] != home[i]) != moved {
+                continue;
+            }
+            let h = heights[i];
+            let Some(p) = resolve_drop_pos(place[i], &occupied, size, w, h) else {
+                place.copy_from_slice(home);
+                return;
+            };
+            place[i] = p;
+            occupied.push((p, h));
+        }
+    }
 }
 
 /// Where the segment from `inside` toward `toward` leaves `rect` (the
@@ -332,17 +395,28 @@ pub(crate) fn edge_point(rect: Rect, toward: Pos2, gap: f32) -> Pos2 {
 /// The page: under its bar, the mat with the cards (and the passport beside
 /// it), or a column of cards on a narrow window.
 pub fn show(ui: &mut Ui, state: &ViewState, bottom_inset: f32, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Route> {
-    // A small bar (the back arrow and the title on one line): the mat
-    // takes the rest of the height.
-    let bar = SmallAppBar::new(title()).leading(Icon::ArrowBack, nikgob_core::i18n::common().back_esc).id_salt("mesh-map-bar").show(ui, |_| {});
-    if bar.leading_clicked {
-        pages.go_back = true;
-    }
+    let mem = &mut pages.mesh;
+    let s = Theme::get(ui.ctx()).scheme;
+    let row = vec2(ui.available_width(), 48.0);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+        ui.label(TypeRole::HeadlineMedium.style().rich(title(), s.on_surface));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let settings = IconButton::new(Icon::Settings)
+                .size(Size::S)
+                .style(Style::Standard)
+                .radii(Radii::all(20.0), Radii::all(20.0))
+                .tooltip(i18n::mesh().mesh_settings_title)
+                .id_salt("mesh-settings");
+            if ui.add(settings).clicked() {
+                mem.open_settings(&state.mesh);
+            }
+        });
+    });
+    ui.add_space(8.0);
     let full = ui.max_rect();
     let top = ui.cursor().top();
     let area = Rect::from_min_max(pos2(full.left(), top), pos2(full.right(), (full.bottom() - bottom_inset).max(top + 200.0)));
     ui.allocate_rect(area, Sense::hover());
-    let mem = &mut pages.mesh;
     // A device that went away takes its passport with it.
     if let Some(sel) = mem.map.selected.clone()
         && !sel.is_empty()
@@ -356,7 +430,7 @@ pub fn show(ui: &mut Ui, state: &ViewState, bottom_inset: f32, pages: &mut PageS
     // The mat while its cards fit in it beside the passport, else the
     // column.
     let passport = mem.map.selected.is_some();
-    let ring_n = devs.iter().filter(|d| on_ring(d, state)).count();
+    let ring_n = devs.iter().filter(|d| on_ring(d, state)).count() + usize::from(!state.mesh.paired);
     let wide = map_fits(area.width(), passport) && layout(ring_n, field_of(mat_of(area, if passport { 1.0 } else { 0.0 })).size()).is_some();
     if wide {
         map(ui, area, state, &devs, mem, out);
@@ -364,6 +438,9 @@ pub fn show(ui: &mut Ui, state: &ViewState, bottom_inset: f32, pages: &mut PageS
         column(ui, area, state, &devs, mem, out);
     }
     mesh_ui::overlays(ui, state, mem, out);
+    if mem.take_open_cloud_backup() {
+        pages.open_setting(super::SettingId::CloudBackupEnabled);
+    }
     None
 }
 
@@ -437,60 +514,92 @@ fn map(ui: &mut Ui, area: Rect, state: &ViewState, devs: &[Dev<'_>], mem: &mut M
     let open = mem.map.selected.is_some();
     let pane_k = anim::fraction(&ctx, egui::Id::new("mesh-map-pane"), if open { 1.0 } else { 0.0 }, motion.default_spatial).clamp(0.0, 1.05);
     let mat = mat_of(area, pane_k.min(1.0));
-    paint::container(ui.painter(), mat, Radii::all(28.0), s.surface_container_lowest, Stroke::NONE);
     let field = field_of(mat);
     let size = field.size();
     // The hub and the devices in reach on the mat; those out of reach wait
     // at its foot.
     let ring: Vec<&Dev<'_>> = devs.iter().filter(|d| on_ring(d, state)).collect();
     let waiting: Vec<&Dev<'_>> = devs.iter().filter(|d| !on_ring(d, state)).collect();
-    // While the passport slides in the field may be a little short of the
-    // room the page chose the mat for: the plain ring then.
-    let (w, home) = layout(ring.len(), size).unwrap_or_else(|| {
-        let w = card_width(ring.len(), size);
-        (w, slots(ring.len(), size, w))
-    });
+    // During a pane transition the current field can be narrower than its target.
+    let count = ring.len() + usize::from(!state.mesh.paired);
+    let Some((w, home)) = layout(count, size) else {
+        return column(ui, area, state, devs, mem, out);
+    };
+    paint::container(ui.painter(), mat, Radii::all(28.0), s.surface_container_lowest, Stroke::NONE);
     // A card dropped elsewhere stays there (as a share of the field) until
-    // a device comes or goes.
+    // a device comes or goes. A pairing helper is not a device.
     if mem.map.ring_n != ring.len() {
         mem.map.dropped.clear();
         mem.map.ring_n = ring.len();
     }
-    let place: Vec<Vec2> = ring
-        .iter()
-        .zip(&home)
-        .map(|(d, h)| mem.map.dropped.get(d.id).map_or(*h, |f| inside(vec2(f.x * size.x, f.y * size.y), size, w)))
-        .collect();
-    let (pointer, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
-    // Let go (wherever the release went): the card is no longer held.
-    if !down {
-        mem.map.drag = None;
+    let mut place = home.clone();
+    let mut heights = Vec::with_capacity(count);
+    for (i, d) in ring.iter().enumerate() {
+        let target = if d.playing.is_some() { CARD_H } else { CARD_SHORT };
+        let h = anim::f32(&ctx, egui::Id::new(("mesh-map-card-h", d.id)), target, motion.default_spatial);
+        heights.push(h.clamp(CARD_SHORT, CARD_H));
+        if let Some(f) = mem.map.dropped.get(d.id) {
+            place[i] = vec2(f.x * size.x, f.y * size.y);
+        }
     }
-    // Every card moves to its place on a spring (a device that comes or
-    // goes, a window that resizes, a card let go); the one held follows the
-    // pointer.
-    let centres: Vec<Pos2> = ring
-        .iter()
-        .zip(&place)
-        .map(|(d, off)| {
-            let id = egui::Id::new(("mesh-map-card-pos", d.id));
-            let held = mem.map.drag.as_ref().filter(|(h, _)| h == d.id).map(|(_, grab)| *grab);
-            if let (Some(grab), Some(p)) = (held, pointer) {
-                let at = p + grab;
-                let at = field.center() + inside(at - field.center(), size, w);
-                anim::snap_f32(&ctx, id.with("x"), at.x);
-                anim::snap_f32(&ctx, id.with("y"), at.y);
-                return at;
-            }
-            let target = field.center() + *off;
-            pos2(anim::f32(&ctx, id.with("x"), target.x, motion.default_spatial), anim::f32(&ctx, id.with("y"), target.y, motion.default_spatial))
-        })
+    if !state.mesh.paired {
+        heights.push(pairing_help_height(&state.mesh));
+    }
+    separate_cards(&mut place, &heights, &home, size, w);
+
+    // Use the original press, including the distance traveled before egui
+    // recognized the drag. The last pointer event may be a release.
+    let index = |id| ring.iter().position(|d| egui::Id::new(("mesh-map-card", d.id)) == id);
+    let held = ctx.dragged_id().and_then(index);
+    if let Some(id) = ctx.drag_started_id()
+        && held.is_some()
+        && let Some(r) = ctx.read_response(id)
+        && let Some(press) = ctx.input(|input| input.pointer.press_origin())
+    {
+        mem.map.grab = r.rect.center() - press;
+    }
+    let pointer = ctx.input(|input| input.pointer.interact_pos()).map(|p| p + mem.map.grab - field.center());
+    if let Some(i) = ctx.drag_stopped_id().and_then(index)
+        && let Some(off) = pointer
+    {
+        let others: Vec<_> = (0..count).filter(|&j| j != i).map(|j| (place[j], heights[j])).collect();
+        if let Some(p) = drop_at(off, home[i], &others, size, w, heights[i]) {
+            place[i] = p;
+            mem.map.dropped.insert(ring[i].id.to_owned(), vec2(p.x / size.x, p.y / size.y));
+        } else {
+            place[i] = home[i];
+            mem.map.dropped.remove(ring[i].id);
+        }
+    }
+
+    // Springs can cross even when their destinations are clear. Constrain
+    // the visible positions too, then float only the held card above them.
+    let mut visible = place.clone();
+    for (i, d) in ring.iter().enumerate() {
+        let id = egui::Id::new(("mesh-map-card-pos", d.id));
+        if held == Some(i) && let Some(off) = pointer {
+            let at = field.center() + inside_with_h(off, size, w, heights[i]);
+            anim::snap_f32(&ctx, id.with("x"), at.x);
+            anim::snap_f32(&ctx, id.with("y"), at.y);
+            continue;
+        }
+        let target = field.center() + place[i];
+        let x = anim::f32(&ctx, id.with("x"), target.x, motion.default_spatial);
+        let y = anim::f32(&ctx, id.with("y"), target.y, motion.default_spatial);
+        if x != target.x || y != target.y {
+            visible[i] = pos2(x, y) - field.center();
+        }
+    }
+    separate_cards(&mut visible, &heights, &place, size, w);
+    if let (Some(i), Some(off)) = (held, pointer) {
+        visible[i] = inside_with_h(off, size, w, heights[i]);
+    }
+    let rects: Vec<_> = visible.iter().zip(&heights)
+        .map(|(&p, &h)| Rect::from_center_size(field.center() + p, vec2(w, h)))
         .collect();
-    let heights: Vec<f32> = ring
-        .iter()
-        .map(|d| anim::f32(&ctx, egui::Id::new(("mesh-map-card-h", d.id)), if d.playing.is_some() { CARD_H } else { CARD_SHORT }, motion.default_spatial))
-        .collect();
-    let rects: Vec<Rect> = centres.iter().zip(&heights).map(|(c, h)| Rect::from_center_size(*c, vec2(w, *h))).collect();
+    if let Some(&slot) = rects.get(ring.len()) {
+        pairing_help(ui, slot, &state.mesh, mem, out);
+    }
     // What flows, under the cards, always from the hub.
     let incoming = incoming_from(&state.mesh);
     if let Some(this) = rects.first().copied() {
@@ -501,32 +610,12 @@ fn map(ui: &mut Ui, area: Rect, state: &ViewState, devs: &[Dev<'_>], mem: &mut M
         }
     }
     let mut clicked = None;
-    for (i, d) in ring.iter().enumerate() {
+    for i in (0..ring.len()).filter(|&i| Some(i) != held).chain(held) {
+        let d = ring[i];
         let selected = mem.map.selected.as_deref() == Some(d.id);
         let r = card(ui, rects[i], d, selected, i == 0, true);
         if r.clicked() {
             clicked = Some(d.id.to_owned());
-        }
-        if r.drag_started()
-            && let Some(p) = r.interact_pointer_pos()
-        {
-            mem.map.drag = Some((d.id.to_owned(), rects[i].center() - p));
-        }
-        if r.dragged() {
-            ctx.request_repaint();
-        }
-        if r.drag_stopped() {
-            mem.map.drag = None;
-            let off = centres[i] - field.center();
-            let others: Vec<Vec2> = place.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, o)| *o).collect();
-            match drop_at(off, home[i], &others, size, w) {
-                Some(o) => {
-                    mem.map.dropped.insert(d.id.to_owned(), vec2(o.x / size.x.max(1.0), o.y / size.y.max(1.0)));
-                }
-                None => {
-                    mem.map.dropped.remove(d.id);
-                }
-            }
         }
     }
     let foot_rect = Rect::from_min_max(pos2(mat.left() + 16.0, mat.bottom() - FOOT_H), pos2(mat.right() - 16.0, mat.bottom() - 8.0));
@@ -550,44 +639,110 @@ fn map(ui: &mut Ui, area: Rect, state: &ViewState, devs: &[Dev<'_>], mem: &mut M
     }
 }
 
-/// A narrow window: the cards one under another, then the nearby players;
-/// the passport rises as a sheet.
+/// A narrow window scrolls the cards above the foot. The passport rises as a sheet.
 fn column(ui: &mut Ui, area: Rect, state: &ViewState, devs: &[Dev<'_>], mem: &mut MeshUi, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
-    let mut cui = ui.new_child(UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Center)).id_salt("mesh-map-column"));
+    let width = area.width().min(480.0);
+    let chips = guest_tvs(state).count() + state.mesh.nearby.len();
+    let height = if chips > 0 && width < add_button().natural_width(ui) + CHIP_GAP + more_button(chips).natural_width(ui) {
+        FOOT_H + CHIP_ROW_H
+    } else {
+        FOOT_H
+    };
+    let foot_rect = Rect::from_center_size(pos2(area.center().x, area.bottom() - height * 0.5), vec2(width, height));
+    let cards = Rect::from_min_max(area.min, pos2(area.right(), foot_rect.top()));
+    let mut cui = ui.new_child(UiBuilder::new().max_rect(cards).layout(Layout::top_down(Align::Center)).id_salt("mesh-map-column"));
+    cui.set_clip_rect(cards.intersect(ui.clip_rect()));
     egui::ScrollArea::vertical().id_salt("mesh-map-column-scroll").auto_shrink([false, false]).show(&mut cui, |ui| {
         let w = ui.available_width().min(480.0);
-        let mut clicked = None;
         for (i, d) in devs.iter().enumerate() {
             let h = anim::f32(&ctx, egui::Id::new(("mesh-map-card-h", d.id)), if d.playing.is_some() { CARD_H } else { CARD_SHORT }, Theme::get(&ctx).motion.default_spatial);
             let (slot, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
             let selected = mem.map.selected.as_deref() == Some(d.id);
             if card(ui, slot, d, selected, i == 0, false).clicked() {
-                clicked = Some(d.id.to_owned());
+                mem.map.select(d.id.to_owned());
             }
             ui.add_space(12.0);
-        }
-        // Every device stands in the column, out of reach too: the foot
-        // holds only the players nearby.
-        let (foot_rect, _) = ui.allocate_exact_size(vec2(w, FOOT_H), Sense::hover());
-        if let Some(id) = foot(ui, foot_rect, state, &[], mem, out) {
-            clicked = Some(id);
-        }
-        if let Some(id) = clicked {
-            mem.map.selected = Some(id);
+            if i == 0 && !state.mesh.paired {
+                let (slot, _) = ui.allocate_exact_size(vec2(w, pairing_help_height(&state.mesh)), Sense::hover());
+                pairing_help(ui, slot, &state.mesh, mem, out);
+                ui.add_space(12.0);
+            }
         }
         ui.add_space(16.0);
     });
+    // Offline devices already have full cards in the column.
+    let _ = foot(ui, foot_rect, state, &[], mem, out);
     let mut open = mem.map.selected.is_some();
     let sel = mem.map.selected.clone();
-    let _ = BottomSheet::new("mesh-map-passport-sheet").show(&ctx, &mut open, |ui| {
+    let id = egui::Id::new("mesh-map-passport-sheet");
+    let mut sheet = BottomSheet::with_id(id).scrollable(false).header_height(PASSPORT_HEAD);
+    let scroll_key = id.with(("passport-scroll-id", sel.as_deref()));
+    if let Some(scroll_id) = ctx.data(|data| data.get_temp::<egui::Id>(scroll_key)) {
+        sheet = sheet.external_scroll(scroll_id);
+    }
+    let _ = sheet.show(&ctx, &mut open, |ui| {
         if let Some(d) = sel.as_deref().and_then(|id| devs.iter().find(|d| d.id == id)) {
-            passport(ui, state, d, mem, out);
+            let scroll_id = passport(ui, state, d, mem, out);
+            ctx.data_mut(|data| data.insert_temp(scroll_key, scroll_id));
         }
     });
     if !open {
         mem.map.selected = None;
     }
+}
+
+fn add_button() -> Button {
+    Button::new(i18n::mesh().add_device)
+        .icon(Icon::Add)
+        .style(Style::Tonal)
+        .size(Size::S)
+}
+
+fn show_add_button(ui: &mut Ui, m: &MeshView, mem: &mut MeshUi, out: &mut Vec<Command>) -> Rect {
+    let r = ui.add(add_button().id_salt("mesh-map-add"));
+    if r.clicked() {
+        if crate::is_phone(ui.ctx()) {
+            crate::screens::tv_pair_dialog::request_open_add_device(ui.ctx());
+        } else {
+            add_device::open(ui.ctx(), m, mem, Some(r.rect), AddTab::Connect, out);
+        }
+    }
+    r.rect
+}
+
+fn pairing_help_height(m: &MeshView) -> f32 {
+    if m.code.as_ref().is_some_and(|code| !code.is_empty()) { CARD_H } else { CARD_SHORT + 8.0 }
+}
+
+/// The code belongs to this computer. Only the button opens the pairing flow.
+fn pairing_help(ui: &mut Ui, rect: Rect, m: &MeshView, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let t = i18n::mesh();
+    let code = m.code.as_deref().filter(|c| !c.is_empty());
+    paint::container(ui.painter(), rect, Radii::all(28.0), s.surface_container, Stroke::NONE);
+    let mut body = ui.new_child(
+        UiBuilder::new()
+            .id_salt("mesh-pairing-help")
+            .max_rect(rect.shrink(16.0))
+            .layout(Layout::top_down(Align::Center)),
+    );
+    body.set_clip_rect(rect.intersect(ui.clip_rect()));
+    body.spacing_mut().item_spacing.y = 4.0;
+    let hint = if let Some(code) = code {
+        body.label(egui::RichText::new(MeshUi::spaced_code(code)).monospace().size(32.0).color(s.on_surface));
+        t.this_device_code_hint
+    } else if !m.enabled {
+        t.mesh_off
+    } else if !m.running {
+        t.mesh_not_running
+    } else {
+        t.qr_join_have_invite
+    };
+    body.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(hint, s.on_surface_variant)).wrap());
+    let row = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 36.0), vec2(rect.width(), Size::S.height()));
+    let mut action = body.new_child(UiBuilder::new().max_rect(row).layout(Layout::top_down(Align::Center)));
+    show_add_button(&mut action, m, mem, out);
 }
 
 /// One card at `rect` (`hub`: this computer, the mat's anchor, a step
@@ -610,6 +765,7 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, selected: bool, hub: bool, movable
     } else {
         (s.surface_container, 24.0, 1.0, false)
     };
+    let fill = if selected && !d.look.playing { s.surface_container_highest } else { fill };
     let fill = anim::color(&ctx, id.with("fill"), fill, motion.default_effects);
     let radius = anim::f32(&ctx, id.with("r"), radius, motion.fast_spatial);
     // Held: lifted a little off the mat.
@@ -631,7 +787,7 @@ fn card(ui: &mut Ui, rect: Rect, d: &Dev<'_>, selected: bool, hub: bool, movable
     paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
     let sel = anim::fraction(&ctx, id.with("sel"), if selected { 1.0 } else { 0.0 }, motion.fast_effects);
     if sel > 0.01 {
-        ui.painter().rect_stroke(rect, radius, Stroke::new(2.0, s.primary.gamma_multiply(sel)), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, s.outline_variant.gamma_multiply(sel)), egui::StrokeKind::Inside);
     }
     let inner = rect.shrink(CARD_PAD);
     let mut clip_ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("mesh-map-card-ui", d.id)));
@@ -808,152 +964,197 @@ fn fit_chip_count(widths: &[f32], available: f32, gap: f32, more_w: f32) -> usiz
     shown
 }
 
-/// The mat's foot, on one line: the paired devices out of reach
-/// (`waiting`, small chips a click opens the passport of, overflowing into
-/// a `+N` menu when tight), the unpaired players nearby, each with
-/// «Подключить», and «Добавить устройство» at the end. Returns the device
-/// whose chip was clicked.
+fn guest_tvs(state: &ViewState) -> impl Iterator<Item = &ApiTokenView> {
+    state.api.live_tokens().filter(|tv| tv.actor == ApiActor::Guest)
+}
+
+fn more_button(n: usize) -> Button {
+    Button::new(format!("+{n}"))
+        .min_width(48.0)
+        .size(Size::Xs)
+        .style(Style::Tonal)
+        .id_salt("mesh-map-more")
+}
+
+#[derive(Clone, Copy)]
+enum FootItem<'a> {
+    Offline(&'a Dev<'a>),
+    Tv(&'a ApiTokenView),
+    Nearby(&'a MeshNearbyView),
+}
+
+struct FootChip<'a> {
+    item: FootItem<'a>,
+    name: std::sync::Arc<egui::Galley>,
+    width: f32,
+}
+
+impl<'a> FootChip<'a> {
+    fn new(ui: &Ui, item: FootItem<'a>, connect_w: f32) -> Self {
+        let s = Theme::get(ui.ctx()).scheme;
+        // Fixed space covers the leading glyph, insets and any trailing action.
+        let (text, fixed, limit, color) = match item {
+            FootItem::Offline(d) => (d.name.as_str(), 38.0 + 12.0, 120.0, s.on_surface_variant),
+            FootItem::Tv(tv) => (tv.name.as_str(), 36.0 + 8.0 + Size::Xs.height() + 2.0, 148.0, s.on_surface),
+            FootItem::Nearby(n) => (n.name.as_str(), 44.0 + 8.0 + connect_w, 160.0, s.on_surface),
+        };
+        let room = (ui.ctx().content_rect().width() - 48.0 - fixed).max(1.0);
+        let name = mesh_ui::text_line(ui.painter(), text, TypeRole::LabelLarge, color, room.min(limit));
+        let width = fixed + name.size().x;
+        Self { item, name, width }
+    }
+
+    /// The same chip and action in the foot and in its scrollable menu.
+    fn show(&self, ui: &mut Ui, selected: Option<&str>, can_pair: bool) -> Option<Rect> {
+        let theme = Theme::get(ui.ctx());
+        let s = theme.scheme;
+        let (height, sense) = match self.item {
+            FootItem::Offline(_) => (36.0, Sense::click()),
+            FootItem::Tv(_) => (36.0, Sense::hover()),
+            FootItem::Nearby(_) => (44.0, Sense::hover()),
+        };
+        let (chip, r) = ui.allocate_exact_size(vec2(self.width, height), sense);
+        let radii = Radii::all(height * 0.5);
+        let y = chip.center().y;
+        let label = |ui: &Ui, x: f32, color| {
+            let at = pos2(chip.left() + x, y - self.name.size().y * 0.5);
+            ui.painter().galley(at, self.name.clone(), color);
+        };
+        match self.item {
+            FootItem::Offline(d) => {
+                let fill = if selected == Some(d.id) { s.secondary_container } else { s.surface_container };
+                let hover = if !crate::suppress_hover(ui.ctx()) && r.hovered() { state::HOVER } else { 0.0 };
+                let layer = anim::fraction(ui.ctx(), egui::Id::new(("mesh-map-away", d.id)), hover, theme.motion.fast_effects);
+                paint::container(ui.painter(), chip, radii, fill, Stroke::NONE);
+                paint::state_layer(ui.painter(), chip, radii, s.on_surface, layer);
+                mesh_ui::paint_avatar(ui, pos2(chip.left() + 18.0, y), 24.0, &format!("map-away-{}", d.id), d.kind, d.look);
+                label(ui, 38.0, s.on_surface_variant);
+                r.clicked().then_some(chip)
+            }
+            FootItem::Tv(tv) => {
+                paint::container(ui.painter(), chip, radii, s.surface_container_high, Stroke::NONE);
+                let icon = Rect::from_center_size(pos2(chip.left() + 18.0, y), Vec2::splat(18.0));
+                Icon::Tv.widget(false, s.on_surface_variant, 18.0).paint_at(ui, icon);
+                label(ui, 36.0, s.on_surface);
+                let side = Size::Xs.height();
+                let close = Rect::from_center_size(pos2(chip.right() - 2.0 - side * 0.5, y), Vec2::splat(side));
+                let mut action = ui.new_child(UiBuilder::new().max_rect(close).id_salt(("mesh-tv", &tv.id)));
+                action.set_clip_rect(close.intersect(ui.clip_rect()));
+                let circle = Radii::all(side * 0.5);
+                let button = IconButton::new(Icon::Close)
+                    .size(Size::Xs)
+                    .style(Style::Standard)
+                    .radii(circle, circle)
+                    .tooltip(format!("{} · {}", i18n::settings_tabs().cloud_disconnect, tv.name))
+                    .id_salt("disconnect");
+                action.add(button).clicked().then_some(close)
+            }
+            FootItem::Nearby(n) => {
+                paint::container(ui.painter(), chip, radii, s.surface, Stroke::new(1.0, s.outline_variant));
+                mesh_ui::paint_avatar(ui, pos2(chip.left() + 22.0, y), 28.0, &format!("map-nearby-{}", n.id), n.kind, Look::default());
+                label(ui, 44.0, s.on_surface);
+                let mut action = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(chip)
+                        .layout(Layout::right_to_left(Align::Center))
+                        .id_salt(("mesh-map-connect", &n.id)),
+                );
+                let connect = Button::new(i18n::mesh().connect).style(Style::Text).size(Size::S).enabled(can_pair);
+                let r = action.add(connect);
+                (can_pair && r.clicked()).then_some(r.rect)
+            }
+        }
+    }
+}
+
+/// Keep Add device pinned at the right. Every item that does not fit remains
+/// available under +N, including each guest TV's separate disconnect button.
 fn foot(ui: &mut Ui, rect: Rect, state: &ViewState, waiting: &[&Dev<'_>], mem: &mut MeshUi, out: &mut Vec<Command>) -> Option<String> {
     let m = &state.mesh;
-    let ctx = ui.ctx().clone();
-    let theme = Theme::get(&ctx);
-    let (s, motion) = (theme.scheme, theme.motion);
-    let can = m.can_pair();
-    let gap = 8.0_f32;
-
-    // Draw the right-pinned «Добавить устройство» button first so its exact
-    // left edge bounds the chips and nearby pills.
-    let mut end = ui.new_child(UiBuilder::new().max_rect(rect).layout(Layout::right_to_left(Align::Center)).id_salt("mesh-map-foot-end"));
-    end.spacing_mut().item_spacing.x = gap;
-    let add_r = end.add(Button::new(nikgob_core::i18n::mesh().add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("mesh-map-add"));
-    if add_r.clicked() {
-        if crate::is_phone(ui.ctx()) {
-            crate::screens::tv_pair_dialog::request_open_add_device(ui.ctx());
-        } else {
-            add_device::open(ui.ctx(), m, mem, Some(add_r.rect), AddTab::Connect, out);
-        }
+    let stacked = rect.height() > FOOT_H;
+    let mut end_rect = rect;
+    if stacked {
+        end_rect.min.y += CHIP_ROW_H;
     }
-
-    let left_right = (add_r.rect.left() - gap).max(rect.left());
-    let left_rect = Rect::from_min_max(rect.min, pos2(left_right, rect.bottom()));
-    let mut fui = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)).id_salt("mesh-map-foot"));
-    fui.set_clip_rect(left_rect.intersect(ui.clip_rect()));
-    fui.spacing_mut().item_spacing.x = gap;
-
-    let connect_w = 112.0_f32;
-    let nearby_items: Vec<_> = m
-        .nearby
-        .iter()
-        .map(|n| {
-            let name_g = mesh_ui::text_line(fui.painter(), &n.name, TypeRole::LabelLarge, s.on_surface, 160.0);
-            let w = 8.0 + 28.0 + 8.0 + name_g.size().x + 8.0 + connect_w;
-            (n, name_g, w)
-        })
-        .collect();
-    let nearby_total: f32 = nearby_items.iter().map(|(_, _, w)| *w).sum::<f32>()
-        + gap * nearby_items.len().saturating_sub(1) as f32;
-
-    let waiting_items: Vec<_> = waiting
-        .iter()
-        .map(|d| {
-            let name_g = mesh_ui::text_line(fui.painter(), &d.name, TypeRole::LabelLarge, s.on_surface_variant, 120.0);
-            let w = 6.0 + 24.0 + 8.0 + name_g.size().x + 12.0;
-            (*d, name_g, w)
-        })
-        .collect();
-    let waiting_widths: Vec<f32> = waiting_items.iter().map(|(_, _, w)| *w).collect();
-
-    // Estimate the `+N` overflow chip width using the worst-case count.
-    let more_probe = format!("+{}", waiting.len());
-    let more_probe_g = fui.painter().layout_no_wrap(more_probe, TypeRole::LabelLarge.font_id(), s.on_surface_variant);
-    let more_w = (more_probe_g.size().x + 24.0).max(44.0);
-
-    let avail = left_rect.width().max(0.0);
-    let waiting_budget = if nearby_items.is_empty() {
-        avail
+    let mut end = ui.new_child(UiBuilder::new().max_rect(end_rect).layout(Layout::right_to_left(Align::Center)).id_salt("mesh-map-foot-end"));
+    let add = show_add_button(&mut end, m, mem, out);
+    let left = if stacked {
+        Rect::from_min_max(rect.min, pos2(rect.right(), end_rect.top()))
     } else {
-        (avail - nearby_total - gap).max(more_w.min(avail))
+        Rect::from_min_max(rect.min, pos2((add.left() - CHIP_GAP).max(rect.left()), rect.bottom()))
     };
-    let shown = fit_chip_count(&waiting_widths, waiting_budget, gap, more_w);
 
-    let mut clicked = None;
-    for (d, name_g, w) in waiting_items.into_iter().take(shown) {
-        let (chip, r) = fui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-        let selected = mem.map.selected.as_deref() == Some(d.id);
-        let hover = if !crate::suppress_hover(&ctx) && r.hovered() { crate::tokens::state::HOVER } else { 0.0 };
-        let layer = anim::fraction(&ctx, egui::Id::new(("mesh-map-away", d.id)), hover, motion.fast_effects);
-        let radii = Radii::all(18.0);
-        paint::container(fui.painter(), chip, radii, if selected { s.secondary_container } else { s.surface_container }, Stroke::NONE);
-        paint::state_layer(fui.painter(), chip, radii, s.on_surface, layer);
-        mesh_ui::paint_avatar(&fui, pos2(chip.left() + 6.0 + 12.0, chip.center().y), 24.0, &format!("map-away-{}", d.id), d.kind, d.look);
-        fui.painter().galley(pos2(chip.left() + 38.0, chip.center().y - name_g.size().y * 0.5), name_g, s.on_surface_variant);
-        if r.clicked() {
-            clicked = Some(d.id.to_owned());
-        }
+    let items = waiting.iter().copied().map(FootItem::Offline)
+        .chain(guest_tvs(state).map(FootItem::Tv))
+        .chain(m.nearby.iter().map(FootItem::Nearby));
+    let connect_w = Button::new(i18n::mesh().connect).size(Size::S).natural_width(ui);
+    let chips: Vec<_> = items.map(|item| FootChip::new(ui, item, connect_w)).collect();
+    if chips.is_empty() {
+        return None;
     }
 
-    if shown < waiting.len() && left_rect.right() - fui.cursor().left() >= more_w - 0.5 {
-        let hidden = &waiting[shown..];
-        let label = format!("+{}", hidden.len());
-        let label_g = fui.painter().layout_no_wrap(label, TypeRole::LabelLarge.font_id(), s.on_surface_variant);
-        let w = (label_g.size().x + 24.0).max(44.0);
-        let (chip, r) = fui.allocate_exact_size(vec2(w, 36.0), Sense::click());
-        let selected = hidden.iter().any(|d| mem.map.selected.as_deref() == Some(d.id));
-        let hover = if !crate::suppress_hover(&ctx) && r.hovered() { crate::tokens::state::HOVER } else { 0.0 };
-        let layer = anim::fraction(&ctx, egui::Id::new("mesh-map-away-more-chip"), hover, motion.fast_effects);
-        let radii = Radii::all(18.0);
-        paint::container(fui.painter(), chip, radii, if selected { s.secondary_container } else { s.surface_container }, Stroke::NONE);
-        paint::state_layer(fui.painter(), chip, radii, s.on_surface, layer);
-        fui.painter().galley(chip.center() - label_g.size() * 0.5, label_g, s.on_surface_variant);
-        if !Menu::attach_idle(&r, "mesh-map-away-more") {
-            let mut menu = Menu::new("mesh-map-away-more");
-            for d in hidden {
-                menu = menu.item(MenuItem::new(&d.name).selected(mem.map.selected.as_deref() == Some(d.id)));
-            }
-            if let Some(idx) = menu.attach(&r)
-                && let Some(d) = hidden.get(idx)
-            {
-                clicked = Some(d.id.to_owned());
+    let mut row = ui.new_child(UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)).id_salt("mesh-map-foot"));
+    row.set_clip_rect(left.intersect(ui.clip_rect()));
+    row.spacing_mut().item_spacing.x = CHIP_GAP;
+    let widths: Vec<_> = chips.iter().map(|chip| chip.width).collect();
+    let shown = fit_chip_count(&widths, left.width(), CHIP_GAP, more_button(chips.len()).natural_width(ui));
+    let mut picked = None;
+    let mut draw = |ui: &mut Ui, range: std::ops::Range<usize>| {
+        for chip in &chips[range] {
+            if let Some(from) = chip.show(ui, mem.map.selected.as_deref(), m.can_pair()) {
+                picked = Some((chip.item, from));
             }
         }
+    };
+    draw(&mut row, 0..shown);
+    let hidden = &chips[shown..];
+    if !hidden.is_empty() {
+        let r = row.add(more_button(hidden.len()));
+        let theme = Theme::get(ui.ctx());
+        let frame = egui::Frame::new()
+            .fill(theme.scheme.surface_container_low)
+            .corner_radius(16)
+            .inner_margin(8)
+            .shadow(Elevation::Level2.shadow_for(theme.dark));
+        let screen = ui.ctx().content_rect();
+        let width = hidden.iter().map(|c| c.width).fold(112.0_f32, f32::max);
+        egui::Popup::from_toggle_button_response(&r)
+            .align(egui::RectAlign::TOP_START)
+            .gap(4.0)
+            .frame(frame)
+            .show(|ui| {
+                ui.set_width(width + 12.0);
+                ui.spacing_mut().item_spacing.y = 12.0;
+                egui::ScrollArea::vertical()
+                    .max_height((screen.height() * 0.6).min(420.0))
+                    .show(ui, |ui| draw(ui, shown..chips.len()));
+            });
     }
-
-    for (n, name_g, w) in nearby_items {
-        if left_rect.right() - fui.cursor().left() < w - 0.5 {
-            break;
-        }
-        let (pill, _) = fui.allocate_exact_size(vec2(w, 44.0), Sense::hover());
-        paint::container(fui.painter(), pill, Radii::all(22.0), s.surface, Stroke::new(1.0, s.outline_variant));
-        mesh_ui::paint_avatar(&fui, pos2(pill.left() + 8.0 + 14.0, pill.center().y), 28.0, &format!("map-nearby-{}", n.id), n.kind, Look::default());
-        fui.painter().galley(pos2(pill.left() + 44.0, pill.center().y - name_g.size().y * 0.5), name_g, s.on_surface);
-        let br = Rect::from_min_max(pos2(pill.right() - connect_w, pill.top()), pill.max);
-        let mut b = fui.new_child(UiBuilder::new().max_rect(br).layout(Layout::right_to_left(Align::Center)).id_salt(("mesh-map-connect", &n.id)));
-        let r = b.add(Button::new(nikgob_core::i18n::mesh().connect).style(Style::Text).size(Size::S).enabled(can).id_salt(("mesh-map-connect-btn", &n.id)));
-        if r.clicked() {
-            add_device::open_pair(ui.ctx(), m, mem, Some(r.rect), &n.id, out);
-        }
+    match picked? {
+        (FootItem::Offline(d), _) => return Some(d.id.to_owned()),
+        (FootItem::Tv(tv), _) => out.push(Command::ApiRevokeToken(tv.id.clone())),
+        (FootItem::Nearby(n), from) => add_device::open_pair(ui.ctx(), m, mem, Some(from), &n.id, out),
     }
-    clicked
+    None
 }
 
 /// The passport of a device: its name (with «Переименовать»), kind; what
 /// plays there and what this window can do with it; what it stores and
 /// how full it is; the facts, «Гость» and «Забыть».
-fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: &mut Vec<Command>) {
-    let m = &state.mesh;
+fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: &mut Vec<Command>) -> egui::Id {
     let s = Theme::get(ui.ctx()).scheme;
     let salt = format!("passport-{}", d.id);
+    ui.spacing_mut().item_spacing.y = 0.0;
     // Head: the shape, the name, rename, close.
-    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+    let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), PASSPORT_HEAD), Sense::hover());
     mesh_ui::paint_avatar(ui, pos2(head.left() + 24.0, head.center().y), 48.0, &salt, d.kind, d.look);
     let mut right = ui.new_child(UiBuilder::new().max_rect(head).layout(Layout::right_to_left(Align::Center)).id_salt(("mesh-passport-head", d.id)));
     right.spacing_mut().item_spacing.x = 4.0;
     if right.add(IconButton::new(Icon::Close).size(Size::S).tooltip(nikgob_core::i18n::common().close).id_salt(("mesh-passport-close", d.id))).clicked() {
         mem.map.selected = None;
     }
-    let mut act = None;
     if right.add(IconButton::new(Icon::Edit).size(Size::S).tooltip(nikgob_core::i18n::common().rename).id_salt(("mesh-passport-rename", d.id))).clicked() {
-        act = Some(Act::Rename);
+        mesh_ui::act(ui, &state.mesh, d.node, Act::Rename, mem, state, out);
     }
     let x = head.left() + 64.0;
     let w = (right.min_rect().left() - 8.0 - x).max(8.0);
@@ -961,10 +1162,23 @@ fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: 
     let kind = mesh_ui::text_line(ui.painter(), kind_label(d.kind), TypeRole::BodyMedium, s.on_surface_variant, w);
     ui.painter().galley(pos2(x, head.center().y - 24.0), name, s.on_surface);
     ui.painter().galley(pos2(x, head.center().y + 4.0), kind, s.on_surface_variant);
-    ui.add_space(16.0);
+    ui.add_space(12.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("mesh-passport-scroll", d.id))
+        .auto_shrink([false, false])
+        .min_scrolled_height(0.0)
+        .show(ui, |ui| passport_body(ui, state, d, &salt, mem, out))
+        .id
+}
+
+fn passport_body(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, salt: &str, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let m = &state.mesh;
+    let t = i18n::mesh();
+    let s = Theme::get(ui.ctx()).scheme;
+    let mut act = None;
     // What plays (or is paused) there, and what this window can do with it.
     if let Some(pl) = &d.playing {
-        let label = if pl.paused { nikgob_core::i18n::mesh().paused } else { nikgob_core::i18n::mesh().playing };
+        let label = if pl.paused { t.paused } else { t.playing };
         fact(ui, label, |ui| {
             ui.vertical(|ui| {
                 ui.add(egui::Label::new(TypeRole::BodyLarge.style().rich(&pl.title, s.on_surface)).truncate());
@@ -980,14 +1194,14 @@ fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: 
                 }
             });
         });
+        ui.add_space(12.0);
     }
     listen(ui, state, d, out);
-    ui.add_space(16.0);
     // What it stores, and how full it is.
     let stores_node = d.node.or_else(|| (m.paired && !m.this.id.is_empty()).then_some(&m.this));
     if let Some(n) = stores_node {
-        fact(ui, nikgob_core::i18n::mesh().stores, |ui| {
-            if let Some(a) = mesh_ui::profile_chip(ui, &salt, n, true) {
+        fact(ui, t.stores, |ui| {
+            if let Some(a) = mesh_ui::profile_chip(ui, salt, n, true) {
                 act = Some(a);
             }
         });
@@ -1008,34 +1222,56 @@ fn passport(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, mem: &mut MeshUi, out: 
     {
         ui.label(TypeRole::BodyMedium.style().rich(nikgob_core::i18n::mesh::fmt_free_in(nikgob_core::i18n::locale(), &nikgob_view::free_in(nikgob_core::i18n::locale(), st.free)), s.on_surface_variant));
     }
-    ui.add_space(16.0);
-    let version = match d.node {
-        Some(n) => n.version.clone(),
-        None => m.this.version.clone().or_else(|| Some(env!("CARGO_PKG_VERSION").to_owned())),
+    ui.add_space(12.0);
+    let node = d.node.unwrap_or(&m.this);
+    let version = node.version.as_deref().or_else(|| d.node.is_none().then_some(env!("CARGO_PKG_VERSION")));
+    let addr = node.addr.as_deref();
+    match (version, addr) {
+        (Some(v), Some(a)) if ui.available_width() >= 280.0 => {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.vertical(|ui| {
+                    ui.set_width(88.0);
+                    fact_text(ui, t.version, v);
+                });
+                ui.vertical(|ui| fact_text(ui, t.address, a));
+            });
+        }
+        _ => {
+            if let Some(v) = version {
+                fact_text(ui, t.version, v);
+                if addr.is_some() {
+                    ui.add_space(12.0);
+                }
+            }
+            if let Some(a) = addr {
+                fact_text(ui, t.address, a);
+            }
+        }
     };
-    if let Some(v) = version {
-        fact_text(ui, nikgob_core::i18n::mesh().version, &v);
-    }
-    let addr = d.node.map_or_else(|| m.this.addr.clone(), |n| n.addr.clone());
-    if let Some(a) = addr {
-        fact_text(ui, nikgob_core::i18n::mesh().address, &a);
-    }
     if let Some(n) = d.node
         && !n.online
         && let Some(at) = n.last_seen_ms
     {
-        fact_text(ui, nikgob_core::i18n::mesh().last_seen, &super::settings::ago(wall_ms(), at));
+        if version.is_some() || addr.is_some() {
+            ui.add_space(12.0);
+        }
+        fact_text(ui, t.last_seen, &super::settings::ago(wall_ms(), at));
     }
     if let Some(n) = d.node {
-        ui.add_space(16.0);
-        if let Some(a) = mesh_ui::guest_chip(ui, &salt, n, m.ring_holder, mem) {
-            act = Some(a);
-        }
-        ui.add_space(24.0);
-        let forget = Button::new(nikgob_core::i18n::mesh().forget_device).icon(Icon::Delete).style(Style::Outlined).size(Size::S).enabled(m.ring_holder).id_salt(("mesh-passport-forget", d.id));
-        if ui.add(forget).clicked() {
-            act = Some(Act::Forget);
-        }
+        ui.add_space(14.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
+            if let Some(a) = mesh_ui::guest_chip(ui, salt, n, m.ring_holder, mem) {
+                act = Some(a);
+            }
+            let forget = Button::new(t.forget_device).icon(Icon::Delete).style(Style::Outlined)
+                .size(Size::S).enabled(m.ring_holder).id_salt(("mesh-passport-forget", d.id));
+            if ui.add(forget).clicked() {
+                act = Some(Act::Forget);
+            }
+        });
+        ui.add_space(4.0);
     }
     if let Some(a) = act {
         mesh_ui::act(ui, m, d.node, a, mem, state, out);
@@ -1098,7 +1334,6 @@ fn listen(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, out: &mut Vec<Command>) {
         return;
     }
     let t = nikgob_core::i18n::mesh();
-    ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         for (i, a) in acts.into_iter().enumerate() {
@@ -1113,6 +1348,7 @@ fn listen(ui: &mut Ui, state: &ViewState, d: &Dev<'_>, out: &mut Vec<Command>) {
             }
         }
     });
+    ui.add_space(12.0);
 }
 
 /// A fact of the passport: its name above, what it is under it.
@@ -1121,7 +1357,6 @@ fn fact(ui: &mut Ui, label: &str, value: impl FnOnce(&mut Ui)) {
     ui.label(TypeRole::LabelLarge.style().rich(label, s.on_surface_variant));
     ui.add_space(4.0);
     value(ui);
-    ui.add_space(8.0);
 }
 
 fn fact_text(ui: &mut Ui, label: &str, value: &str) {
@@ -1194,7 +1429,8 @@ mod tests {
         let (w, p) = layout(3, tall).expect("turned half a step it fits");
         assert!(fits(&p, tall, w));
         assert!(p[1].x.abs() < 1.0 && p[2].x.abs() < 1.0, "over and under the hub: {p:?}");
-        assert!(layout(3, vec2(684.0, 560.0)).is_none());
+        assert!(layout(3, vec2(684.0, 560.0)).is_some());
+        assert!(layout(3, vec2(684.0, 540.0)).is_none());
         assert!(layout(2, vec2(1000.0, 620.0)).is_some());
         assert!(layout(8, vec2(1000.0, 620.0)).is_none(), "too many for the mat: the column");
     }
@@ -1217,20 +1453,59 @@ mod tests {
         assert_eq!(incoming_from(&m), None, "a guest sends nothing, one out of reach neither");
     }
 
-    /// A card let go near its place, or onto another card, goes back; let
-    /// go elsewhere it stays there, inside the field.
     #[test]
-    fn a_dropped_card_stays_or_goes_home() {
+    fn a_drop_snaps_only_to_a_free_home_and_otherwise_stays_in_bounds() {
         let size = vec2(1000.0, 600.0);
         let home = vec2(-240.0, 0.0);
-        let others = [vec2(240.0, 0.0)];
-        assert_eq!(drop_at(home + vec2(20.0, 10.0), home, &others, size, CARD_W), None, "near its place");
-        assert_eq!(drop_at(vec2(200.0, 30.0), home, &others, size, CARD_W), None, "onto the other card");
-        assert_eq!(drop_at(vec2(-100.0, -180.0), home, &others, size, CARD_W), Some(vec2(-100.0, -180.0)));
-        let far = drop_at(vec2(-900.0, 900.0), home, &others, size, CARD_W).expect("kept");
-        assert_eq!(far, vec2(-(500.0 - CARD_W * 0.5), 300.0 - CARD_H * 0.5), "kept inside the field");
+        let others = [(vec2(240.0, 0.0), CARD_H)];
+        let drop = |p| drop_at(p, home, &others, size, CARD_W, CARD_SHORT);
+        assert_eq!(drop(home + vec2(20.0, 10.0)), None);
+        assert_eq!(drop(vec2(-100.0, -180.0)), Some(vec2(-100.0, -180.0)));
+        assert_eq!(drop(vec2(-900.0, 900.0)), Some(vec2(-380.0, 248.0)));
+        let blocked = [(vec2(0.0, 0.0), CARD_H)];
+        assert_eq!(drop_at(home, home, &blocked, size, CARD_W, CARD_SHORT), Some(vec2(-256.0, 0.0)));
     }
 
+    #[test]
+    fn dropping_near_a_neighbor_uses_the_nearest_free_edge_or_corner() {
+        let size = vec2(1000.0, 600.0);
+        let home = vec2(-320.0, 0.0);
+        let neighbor = vec2(180.0, 0.0);
+        let others = [(neighbor, CARD_H)];
+        let drop = |p| drop_at(p, home, &others, size, CARD_W, CARD_SHORT).unwrap();
+        let beside = drop(vec2(-60.0, 0.0));
+        assert_eq!(beside, vec2(-76.0, 0.0));
+        assert_eq!(neighbor.x - beside.x, CARD_W + CARD_GAP);
+        assert_eq!(drop(vec2(180.0, 30.0)), vec2(180.0, 152.0));
+        assert_eq!(drop(vec2(180.0, 160.0)), vec2(180.0, 160.0));
+        let corner = [(neighbor, CARD_H), (vec2(-140.0, -140.0), CARD_SHORT)];
+        let p = resolve_drop_pos(vec2(-70.0, -40.0), &corner, size, CARD_W, CARD_SHORT);
+        assert_eq!(p, Some(vec2(-76.0, -20.0)));
+    }
+
+    #[test]
+    fn opening_the_passport_separates_drops_and_keeps_the_pairing_slot_clear() {
+        let heights = [CARD_SHORT, CARD_H, CARD_H];
+        let mut previous = None;
+        for width in [1100.0, 960.0, 840.0, 716.0, 716.0] {
+            let size = vec2(width, 640.0);
+            let (w, home) = layout(3, size).unwrap();
+            let mut place = [vec2(-0.15 * width, 0.0), vec2(0.15 * width, 0.0), home[2]];
+            separate_cards(&mut place, &heights, &home, size, w);
+            assert_eq!(place[2], home[2], "the helper stays put");
+            let field = Rect::from_center_size(Pos2::ZERO, size);
+            let rects: Vec<_> = place.iter().zip(heights)
+                .map(|(&p, h)| Rect::from_center_size(Pos2::ZERO + p, vec2(w, h)))
+                .collect();
+            for (i, &r) in rects.iter().enumerate() {
+                assert!(field.contains_rect(r), "{width}: {r:?}");
+                assert!(rects[..i].iter().all(|q| !q.intersects(r.expand(CARD_GAP - 0.01))), "{width}: {rects:?}");
+            }
+            if width == 716.0 {
+                assert_eq!(*previous.get_or_insert(place), place);
+            }
+        }
+    }
 
     #[test]
     fn a_line_leaves_a_card_at_its_edge() {
@@ -1385,16 +1660,243 @@ mod tests {
         assert_eq!(fit_chip_count(&[], 500.0, 8.0, 48.0), 0);
     }
 
+    type Shapes = Vec<egui::epaint::ClippedShape>;
+
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<Rect> {
+        shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        })
+    }
+
+    struct Hub {
+        ctx: egui::Context,
+        pages: PageState,
+        out: Vec<Command>,
+        width: f32,
+        time: f64,
+    }
+
+    impl Hub {
+        fn new(width: f32) -> Self {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            crate::typography::install_fonts(&mut fonts);
+            ctx.set_fonts(fonts);
+            crate::icons::install(&ctx);
+            Theme::default().install(&ctx);
+            Self { ctx, pages: PageState::default(), out: Vec::new(), width, time: 0.0 }
+        }
+
+        fn frame(&mut self, state: &ViewState, events: Vec<egui::Event>) -> Shapes {
+            self.time += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 900.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let done = self.ctx.run_ui(input, |ui| {
+                let _ = show(ui, state, 80.0, &mut self.pages, &mut self.out);
+            });
+            done.shapes
+        }
+
+        fn click(&mut self, state: &ViewState, pos: Pos2) {
+            self.frame(state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                self.frame(state, vec![event]);
+            }
+        }
+
+        fn settled(&mut self, state: &ViewState) -> Shapes {
+            for _ in 0..7 {
+                self.frame(state, vec![]);
+            }
+            self.frame(state, vec![])
+        }
+    }
+
+    #[test]
+    fn passport_keeps_the_header_pinned_and_forget_reachable_on_short_windows() {
+        let ctx = Hub::new(320.0).ctx;
+        let mut state = ViewState::default();
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        state.mesh.nodes.push(MeshNodeView {
+            id: "phone".into(), name: "Phone".into(), online: true,
+            version: Some("1.2.3".into()), addr: Some("192.168.0.10:47210".into()),
+            storage: Some(MeshStorage { used: 10 << 30, free: 90 << 30 }),
+            playing: Some(nikgob_view::MeshPlaying {
+                title: "Song".into(), artists: vec!["Artist".into()], duration_ms: Some(180_000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let devs = devices(&state, 0);
+        let d = &devs[1];
+        let draw = |height| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, height))),
+                ..Default::default()
+            };
+            let mut id = None;
+            let frame = ctx.run_ui(input, |ui| {
+                id = Some(passport(ui, &state, d, &mut MeshUi::default(), &mut Vec::new()));
+            });
+            (frame.shapes, id.unwrap())
+        };
+        let check_button = |shapes: &Shapes, height| {
+            let label = text_rect(shapes, i18n::mesh().forget_device).expect("Forget device");
+            let half = Size::S.height() * 0.5;
+            assert!(label.center().y + half <= height && label.center().y - half > PASSPORT_HEAD);
+        };
+        check_button(&draw(560.0).0, 560.0);
+        let (top, id) = draw(240.0);
+        let header = text_rect(&top, &d.name).unwrap();
+        let mut scroll = egui::containers::scroll_area::State::load(&ctx, id).unwrap();
+        scroll.offset.y = 1000.0;
+        scroll.store(&ctx, id);
+        draw(240.0); // ScrollArea clamps the offset at the end of the pass.
+        let (bottom, _) = draw(240.0);
+        assert_eq!(text_rect(&bottom, &d.name), Some(header));
+        check_button(&bottom, 240.0);
+    }
+
+    #[test]
+    fn unpaired_code_stands_beside_or_below_this_computer_until_pairing() {
+        let mut state = ViewState::default();
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.code = Some("042917".into());
+        state.mesh.this.name = "Studio PC".into();
+        for width in [1400.0, 360.0] {
+            let mut hub = Hub::new(width);
+            let shapes = hub.frame(&state, vec![]);
+            let pc = text_rect(&shapes, "Studio PC").unwrap();
+            let code = text_rect(&shapes, "042 917").unwrap();
+            let hint = text_rect(&shapes, i18n::mesh().this_device_code_hint).unwrap();
+            let add = text_rect(&shapes, i18n::mesh().add_device).unwrap();
+            if width >= NARROW {
+                assert!(pc.right() < code.left());
+            } else {
+                assert!(pc.bottom() < code.top());
+            }
+            assert!(code.bottom() <= hint.top() && hint.bottom() <= add.top());
+            assert!(!hub.pages.mesh.map.is_open());
+            assert!(hub.out.is_empty());
+            hub.click(&state, add.center());
+            assert!(add_device::is_open(&hub.pages.mesh.add));
+            assert!(!hub.pages.mesh.map.is_open());
+        }
+        state.mesh.paired = true;
+        let shapes = Hub::new(1100.0).frame(&state, vec![]);
+        assert!(text_rect(&shapes, "042 917").is_none());
+    }
+
+    #[test]
+    fn settings_gear_opens_cloud_backup_without_selecting_a_device() {
+        let state = ViewState::default();
+        let mut hub = Hub::new(1100.0);
+        let shapes = hub.frame(&state, vec![]);
+        assert_eq!(title(), i18n::nav().mesh);
+        let heading = text_rect(&shapes, title()).unwrap();
+        assert!(!hub.pages.mesh.has_overlay());
+        let gear = pos2(hub.width - Size::S.height() * 0.5, heading.center().y);
+        hub.click(&state, gear);
+        let shapes = hub.settled(&state);
+        let t = i18n::mesh_in(state.prefs.resolved_locale());
+        assert!(text_rect(&shapes, t.mesh_settings_title).is_some());
+        assert!(!hub.pages.mesh.map.is_open());
+        hub.click(&state, text_rect(&shapes, t.cloud_backup_link).unwrap().center());
+        assert_eq!(hub.pages.pending_nav, Some(Route::Settings));
+        assert_eq!(hub.pages.focus_setting, Some(super::super::SettingId::CloudBackupEnabled));
+        assert!(!hub.pages.mesh.take_open_cloud_backup());
+    }
+
+    fn token(id: &str, name: &str, actor: ApiActor, revoked: bool) -> ApiTokenView {
+        ApiTokenView {
+            id: id.into(),
+            name: name.into(),
+            preset: Default::default(),
+            actor,
+            created_ms: 0,
+            last_used_ms: None,
+            revoked,
+            hash: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_live_guest_can_be_disconnected_in_the_foot_or_overflow_menu() {
+        let mut state = ViewState::default();
+        let tv = "Living room television";
+        state.mesh.paired = true;
+        state.api.tokens = vec![
+            token("owner", "Owner token", ApiActor::Owner, false),
+            token("old", "Old guest", ApiActor::Guest, true),
+            token("guest", tv, ApiActor::Guest, false),
+        ];
+        for width in [1200.0, 304.0] {
+            let mut hub = Hub::new(width);
+            let mut shapes = hub.frame(&state, vec![]);
+            if width < NARROW {
+                let more = text_rect(&shapes, "+1").expect("one hidden TV");
+                let add = text_rect(&shapes, i18n::mesh().add_device).unwrap();
+                assert!(!more.intersects(add));
+                hub.click(&state, more.center());
+                shapes = hub.settled(&state);
+            }
+            assert!(text_rect(&shapes, "Owner token").is_none());
+            assert!(text_rect(&shapes, "Old guest").is_none());
+            let name = text_rect(&shapes, tv).unwrap();
+            assert!(hub.out.is_empty());
+            let close = name.right_center() + vec2(8.0 + Size::Xs.height() * 0.5, 0.0);
+            hub.click(&state, close);
+            assert_eq!(hub.out, [Command::ApiRevokeToken("guest".into())]);
+            assert!(!hub.pages.mesh.map.is_open());
+        }
+    }
+
+    #[test]
+    fn offline_guest_and_nearby_actions_are_separate_from_add_device() {
+        let mut state = ViewState::default();
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        state.mesh.nodes.push(MeshNodeView { id: "away".into(), name: "Away".into(), ..Default::default() });
+        state.api.tokens.push(token("tv", "OLED", ApiActor::Guest, false));
+        state.mesh.nearby.push(MeshNearbyView { id: "phone".into(), name: "Mobile".into(), ..Default::default() });
+        let mut hub = Hub::new(1400.0);
+        let shapes = hub.frame(&state, vec![]);
+        let away = text_rect(&shapes, "Away").unwrap();
+        let tv = text_rect(&shapes, "OLED").unwrap();
+        let nearby = text_rect(&shapes, "Mobile").unwrap();
+        let connect = text_rect(&shapes, i18n::mesh().connect).unwrap();
+        let add = text_rect(&shapes, i18n::mesh().add_device).unwrap();
+        assert!(away.right() < tv.left() && tv.right() < nearby.left());
+        assert!(nearby.right() < connect.left() && connect.right() < add.left());
+        hub.click(&state, tv.center());
+        assert!(hub.out.is_empty());
+        hub.click(&state, away.center());
+        assert_eq!(hub.pages.mesh.map.selected.as_deref(), Some("away"));
+        let shapes = hub.settled(&state);
+        hub.click(&state, text_rect(&shapes, i18n::mesh().connect).unwrap().center());
+        assert!(hub.pages.mesh.pair.open);
+        assert!(!add_device::is_open(&hub.pages.mesh.add));
+    }
+
     /// The page draws on a wide and on a narrow window and sends nothing by
     /// drawing.
     #[test]
     fn the_page_draws_wide_and_narrow() {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        crate::typography::install_fonts(&mut fonts);
-        ctx.set_fonts(fonts);
-        crate::icons::install(&ctx);
-        Theme::default().install(&ctx);
         let mut state = ViewState::default();
         state.mesh.running = true;
         state.mesh.ring_holder = true;
@@ -1409,33 +1911,22 @@ mod tests {
         });
         // Out of reach: a chip at the mat's foot, a card in the column.
         state.mesh.nodes.push(MeshNodeView { id: "old".into(), name: "Old".into(), kind: MeshKind::Tv, online: false, ..MeshNodeView::default() });
-        let mut pages = PageState::default();
-        pages.mesh.map.select("pi".into());
-        let mut out = Vec::new();
-        for (i, w) in [1400.0_f32, 1400.0, 500.0, 500.0].into_iter().enumerate() {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 900.0))),
-                time: Some(i as f64 * 0.1),
-                ..Default::default()
-            };
-            let mut done = ctx.run_ui(input, |ui| {
-                let _ = show(ui, &state, 80.0, &mut pages, &mut out);
-            });
-            done.textures_delta.clear();
+        let mut hub = Hub::new(1400.0);
+        hub.pages.mesh.map.select("pi".into());
+        for w in [1400.0, 1400.0, 500.0, 500.0] {
+            hub.width = w;
+            hub.frame(&state, vec![]);
         }
-        assert!(out.is_empty(), "{out:?}");
+        assert!(hub.out.is_empty(), "{:?}", hub.out);
     }
 
     #[test]
     fn network_map_has_no_standalone_tv_button_and_add_device_opens_unified_modal() {
-        let ctx = egui::Context::default();
-        let mut fonts = egui::FontDefinitions::default();
-        crate::typography::install_fonts(&mut fonts);
-        ctx.set_fonts(fonts);
-        crate::icons::install(&ctx);
-        Theme::default().install(&ctx);
-
         let mut state = ViewState::default();
+        state.prefs.language = match i18n::locale() {
+            i18n::Locale::Ru => i18n::LangPref::Ru,
+            i18n::Locale::En => i18n::LangPref::En,
+        };
         state.mesh.enabled = true;
         state.mesh.running = true;
         state.mesh.ring_holder = true;
@@ -1447,58 +1938,25 @@ mod tests {
             online: true,
             ..MeshNodeView::default()
         });
-        let mut pages = PageState::default();
-        let mut out = Vec::new();
-        let mut t = 0.0;
-        let mut run = |events: Vec<egui::Event>, pages: &mut PageState, out: &mut Vec<Command>| {
-            t += 0.25;
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
-                time: Some(t),
-                events,
-                ..Default::default()
-            };
-            let mut done = ctx.run_ui(input, |ui| {
-                let _ = show(ui, &state, 80.0, pages, out);
-            });
-            done.textures_delta.clear();
-            done.shapes
-        };
+        let mut hub = Hub::new(1400.0);
+        let shapes = hub.frame(&state, vec![]);
+        let t = i18n::mesh();
+        assert!(text_rect(&shapes, t.connect_tv).is_none());
+        assert!(text_rect(&shapes, t.tv_connect_by_code).is_none());
+        let add = text_rect(&shapes, t.add_device).expect("Add device button in Mesh footer");
+        hub.click(&state, add.center());
+        assert!(add_device::is_open(&hub.pages.mesh.add));
 
-        let shapes = run(vec![], &mut pages, &mut out);
-        let mut add_pos = None;
-        for s in &shapes {
-            if let egui::Shape::Text(txt) = &s.shape {
-                assert_ne!(
-                    txt.galley.text(),
-                    nikgob_core::i18n::mesh().connect_tv,
-                    "Network Map must not render a standalone Connect TV button"
-                );
-                if txt.galley.text() == nikgob_core::i18n::mesh().add_device {
-                    add_pos = Some(txt.galley.rect.translate(txt.pos.to_vec2()).center());
-                }
-            }
-        }
-        let pos = add_pos.expect("Add device button in Network Map footer");
-        let click = |p: Pos2, pressed: bool| egui::Event::PointerButton {
-            pos: p,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        run(vec![egui::Event::PointerMoved(pos)], &mut pages, &mut out);
-        run(vec![click(pos, true)], &mut pages, &mut out);
-        run(vec![click(pos, false)], &mut pages, &mut out);
-        assert!(add_device::is_open(&pages.mesh.add));
-
-        // Let modal settle and verify TV tab is available inside it.
-        let mut has_tv_tab = false;
-        for _ in 0..8 {
-            let shapes = run(vec![], &mut pages, &mut out);
-            if shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(txt) if txt.galley.text() == nikgob_core::i18n::mesh().kind_tv)) {
-                has_tv_tab = true;
-            }
-        }
-        assert!(has_tv_tab, "unified Add device modal from Network Map must expose the TV tab");
+        let shapes = hub.settled(&state);
+        assert!(text_rect(&shapes, t.tv_connect_by_code).is_none());
+        let install = text_rect(&shapes, t.install_other_devices).expect("install action");
+        let tv = hub.ctx.interactive_rects_last_pass().into_iter().find(|r| {
+            r.left() > install.right() && (r.center().y - install.center().y).abs() < 3.0
+                && r.width() <= 48.0 && r.height() <= 48.0
+        }).expect("compact TV button beside Install");
+        hub.out.clear();
+        hub.click(&state, tv.center());
+        assert!(hub.out.contains(&Command::MeshCancelInvite));
+        assert!(text_rect(&hub.settled(&state), t.connect_tv).is_some());
     }
 }

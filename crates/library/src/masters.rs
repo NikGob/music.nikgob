@@ -825,6 +825,8 @@ impl Library {
                    JOIN source s ON s.track_id = t.id AND s.is_active = 1
                   WHERE t.deleted_at IS NULL AND s.kind = 'local_file' AND s.trashed_at IS NULL
                     AND s.available = 1 AND s.quality_score > {} AND s.quality_score < ?1
+                    AND NOT EXISTS (SELECT 1 FROM master m WHERE m.track_id = t.id
+                                     AND lower(m.codec) IN ('flac', 'alac', 'wav', 'aiff', 'wv', 'ape'))
                     AND NOT EXISTS (SELECT 1 FROM wishlist w WHERE w.scope = 'track' AND w.track_id = t.id
                                      AND w.status NOT IN ('done', 'failed'))
                     AND NOT EXISTS (SELECT 1 FROM wishlist w WHERE w.scope = 'album' AND t.release_id IS NOT NULL
@@ -853,7 +855,9 @@ impl Library {
                    JOIN source s ON s.track_id = t.id AND s.is_active = 1
                   WHERE t.release_id = ?1 AND t.deleted_at IS NULL AND s.kind = 'local_file'
                     AND s.trashed_at IS NULL AND s.available = 1
-                    AND s.quality_score > {} AND s.quality_score < {})",
+                    AND s.quality_score > {} AND s.quality_score < {}
+                    AND NOT EXISTS (SELECT 1 FROM master m WHERE m.track_id = t.id
+                                     AND lower(m.codec) IN ('flac', 'alac', 'wav', 'aiff', 'wv', 'ape')))",
                 nikgob_core::model::score::SAVED_STREAM,
                 nikgob_core::model::score::CD_LOSSLESS
             );
@@ -870,7 +874,9 @@ impl Library {
                    JOIN source s ON s.track_id = t.id AND s.is_active = 1
                   WHERE t.release_id IS NOT NULL AND t.deleted_at IS NULL AND s.kind = 'local_file'
                     AND s.trashed_at IS NULL AND s.available = 1
-                    AND s.quality_score > ?1 AND s.quality_score < ?2"
+                    AND s.quality_score > ?1 AND s.quality_score < ?2
+                    AND NOT EXISTS (SELECT 1 FROM master m WHERE m.track_id = t.id
+                                     AND lower(m.codec) IN ('flac', 'alac', 'wav', 'aiff', 'wv', 'ape'))"
             )?;
             let rows = stmt.query_map(params![score::SAVED_STREAM, score::CD_LOSSLESS], |r| get_id(r, 0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)

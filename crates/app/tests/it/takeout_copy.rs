@@ -3,7 +3,7 @@
 //! YouTube Music and Deezer (their state in a folder next to the copy):
 //!
 //! `NIKGOB_IMPORT_DB=<copy>/library.sqlite NIKGOB_TAKEOUT=<export folder>
-//! cargo test -p nikgob --test takeout_copy -- --ignored --nocapture`
+//! cargo test -p nikgob --test it takeout_copy:: -- --ignored --nocapture`
 //!
 //! Never point it at the library in use: it writes to the database it is
 //! given.

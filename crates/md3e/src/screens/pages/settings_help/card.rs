@@ -17,7 +17,6 @@ use crate::{
 use super::*;
 
 use super::preview::{Preview, sample};
-use super::stage::{field_label_in, field_text_in};
 
 /// How long the glow on a linked row lasts.
 pub const FOCUS_S: f64 = 1.5;
@@ -115,9 +114,6 @@ pub(super) enum Body {
     Option(usize),
     /// The explanation and the options as lines (nothing to preview).
     All,
-    /// A preset's: the explanation, then its fields × its presets, the
-    /// current preset's column marked.
-    Table,
 }
 
 fn focus_key() -> Id {
@@ -155,6 +151,11 @@ fn set_pinned(ctx: &egui::Context, p: Option<Pinned>) {
 /// Starts the scroll and glow for `id` (the page then switches its tab);
 /// with `group`, for the whole group that holds it.
 pub fn begin_focus(ctx: &egui::Context, id: SettingId, group: bool) {
+    // Links from Downloads and search now lead to the seeding presets.
+    let id = match id {
+        SettingId::NoSeed => SettingId::Preset(v::presets::Area::Seeding),
+        other => other,
+    };
     let start = anim::now(ctx);
     ctx.data_mut(|d| d.insert_temp(focus_key(), Focus { id, start, scrolls: SCROLL_FRAMES, rect: None, group }));
 }
@@ -289,6 +290,9 @@ pub fn item<R>(ui: &mut Ui, id: SettingId, label: &str, add: impl FnOnce(&mut Ui
     }
     let parts = ctx.data_mut(|d| d.remove_temp::<Parts>(parts_key())).unwrap_or_default();
     let button = parts.button.unwrap_or_else(|| {
+        if matches!(id, SettingId::Preset(_)) {
+            return Rect::NOTHING;
+        }
         // Blocks of fields: beside the first field, on its centre line.
         let r = Rect::from_min_size(pos2(rect.right() + 8.0, rect.top() + 17.0), Vec2::splat(BTN));
         help_button_at(ui, id, r);
@@ -388,10 +392,9 @@ fn help_button_at(ui: &Ui, id: SettingId, rect: Rect) {
     Icon::Info.widget(on, tint, 16.0).paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)));
 }
 
-/// After the page: scrolls to a linked row and shows the pinned card. A
-/// pick in the card lands in `prefs`. Beside the live stage (`samples`
-/// false) the card has no sample of its own: the stage shows it.
-pub fn finish(ui: &mut Ui, prefs: &mut Prefs, samples: bool) {
+/// Scrolls to a linked row and shows the pinned explanation. The live
+/// stage supplies the preview when it is visible beside the page.
+pub fn finish(ui: &mut Ui, prefs: &Prefs, samples: bool) {
     let ctx = ui.ctx().clone();
     end_group(ui);
     if let Some(mut f) = ctx.data(|d| d.get_temp::<Focus>(focus_key())) {
@@ -434,7 +437,7 @@ pub fn finish(ui: &mut Ui, prefs: &mut Prefs, samples: bool) {
                 i.pointer.any_pressed()
                     && i.pointer
                         .interact_pos()
-                        .is_some_and(|p| !row.rect.contains(p) && !pin.card.is_some_and(|c| c.contains(p)))
+                        .is_some_and(|p| !row.button.contains(p) && !pin.card.is_some_and(|c| c.contains(p)))
             });
         if esc || outside {
             set_pinned(&ctx, None);
@@ -443,7 +446,7 @@ pub fn finish(ui: &mut Ui, prefs: &mut Prefs, samples: bool) {
         // The row's current option, or the option whose button (or item
         // of its open menu) the pointer is on.
         let now = anim::now(&ctx);
-        let pointer = ctx.pointer_hover_pos();
+        let pointer = ctx.pointer_hover_pos().filter(|p| !pin.card.is_some_and(|c| c.contains(*p)));
         let n = row.id.choices().len();
         let on = |p: Pos2| row.choices.iter().position(|r| r.contains(p)).or_else(|| row.menu.iter().position(|r| r.contains(p)));
         let body = match pointer.and_then(on).filter(|i| *i < n) {
@@ -472,27 +475,21 @@ pub fn finish(ui: &mut Ui, prefs: &mut Prefs, samples: bool) {
         }
         let rise = if target.top() >= anchor.bottom() { -1.0 } else { 1.0 } * 8.0 * (1.0 - k);
         let rect = target.translate(vec2(0.0, -rise));
-        let out = show_card(&ctx, Id::new("settings-help-pinned-card"), rect, k, content, &layout, row, prefs, true);
-        if let Some(i) = out.pick {
-            row.id.choose(prefs, i);
-        }
+        let close = show_card(&ctx, rect, k, content, &layout, row, prefs);
         pin.card = Some(rect);
-        if !out.close {
-            // A press outside the row and the card puts the card away and
-            // reaches no slider under it.
-            crate::components::slider::note_dismissible(&ctx, row.rect);
+        if !close {
+            // A dismissing press must not move a slider, even on this row.
+            crate::components::slider::note_dismissible(&ctx, row.button);
             crate::components::slider::note_dismissible(&ctx, rect);
         }
-        set_pinned(&ctx, (!out.close).then_some(pin));
+        set_pinned(&ctx, (!close).then_some(pin));
     }
 }
 
 /// What the ⓘ card of `id` shows: the explanation and the current
 /// option's preview, or the options as lines when nothing is previewed.
 pub(super) fn base_body(id: SettingId) -> Body {
-    if matches!(id, SettingId::Preset(_)) {
-        Body::Table
-    } else if !id.choices().is_empty() && id.preview().is_none() {
+    if !id.choices().is_empty() && id.preview().is_none() {
         Body::All
     } else {
         Body::Row
@@ -501,10 +498,6 @@ pub(super) fn base_body(id: SettingId) -> Body {
 
 /// Text width of a one-thing card.
 const CARD_W: f32 = 280.0;
-/// Text width of a preset's card (its table).
-const TABLE_W: f32 = 360.0;
-/// A line of a preset's table.
-const TABLE_ROW: f32 = 20.0;
 const PREVIEW_H: f32 = 120.0;
 const PAD: f32 = 12.0;
 /// Between a row's ⓘ and its card.
@@ -573,73 +566,7 @@ struct Layout {
     help: Arc<Galley>,
     /// [`Body::All`]: each option's name and what it does.
     texts: Vec<(Arc<Galley>, Arc<Galley>)>,
-    /// [`Body::Table`].
-    table: Option<Table>,
-    /// The text's width.
-    width: f32,
-    /// A close button in the header (the pinned card).
-    close: bool,
-}
-
-/// A preset's table: the presets across, the fields down (texts without a
-/// colour of their own, painted in the colour of their column).
-struct Table {
-    heads: Vec<Arc<Galley>>,
-    rows: Vec<(Arc<Galley>, Vec<Arc<Galley>>)>,
-    label_w: f32,
-}
-
-impl Table {
-    fn new(painter: &Painter, loc: Locale, area: v::presets::Area, width: f32) -> Self {
-        let text = |role: TypeRole, t: &str| para(painter, role, t, Color32::PLACEHOLDER, width);
-        let heads: Vec<Arc<Galley>> = area.names().iter().map(|n| text(TypeRole::LabelMedium, *n)).collect();
-        let n = heads.len();
-        let rows: Vec<(Arc<Galley>, Vec<Arc<Galley>>)> = area
-            .fields()
-            .iter()
-            .filter(|f| **f != v::presets::Field::RadioNewShareBy)
-            .map(|&f| {
-                let values = (0..n)
-                    .map(|i| {
-                        let t = area.values(i).iter().find(|(g, _)| *g == f).map_or_else(|| "—".to_owned(), |(_, v)| field_text_in(loc, f, v));
-                        text(TypeRole::BodySmall, &t)
-                    })
-                    .collect();
-                (text(TypeRole::BodySmall, field_label_in(loc, f)), values)
-            })
-            .collect();
-        let label_w = rows.iter().map(|(l, _)| l.size().x).fold(0.0, f32::max).min(width * 0.42) + 8.0;
-        Self { heads, rows, label_w }
-    }
-
-    fn height(&self) -> f32 {
-        TABLE_ROW * (self.rows.len() + 1) as f32
-    }
-
-    /// Paints it from `(x, y)`, `width` wide, the column of preset
-    /// `current` marked.
-    fn paint(&self, painter: &Painter, x: f32, y: f32, width: f32, current: Option<usize>, s: &ColorScheme) {
-        let n = self.heads.len().max(1);
-        let col = (width - self.label_w) / n as f32;
-        let at = |i: usize| x + self.label_w + i as f32 * col;
-        if let Some(c) = current.filter(|c| *c < n) {
-            let r = Rect::from_min_size(pos2(at(c) - 4.0, y - 2.0), vec2(col, self.height() + 4.0));
-            painter.rect_filled(r, shape::SMALL, s.secondary_container);
-        }
-        let mid = |g: &Arc<Galley>, top: f32| top + (TABLE_ROW - g.size().y) * 0.5;
-        for (i, h) in self.heads.iter().enumerate() {
-            let color = if current == Some(i) { s.on_secondary_container } else { s.on_surface_variant };
-            painter.galley(pos2(at(i), mid(h, y)), h.clone(), color);
-        }
-        for (k, (label, values)) in self.rows.iter().enumerate() {
-            let top = y + TABLE_ROW * (k + 1) as f32;
-            painter.galley(pos2(x, mid(label, top)), label.clone(), s.on_surface);
-            for (i, v) in values.iter().enumerate() {
-                let color = if current == Some(i) { s.on_secondary_container } else { s.on_surface_variant };
-                painter.galley(pos2(at(i), mid(v, top)), v.clone(), color);
-            }
-        }
-    }
+    content_h: f32,
 }
 
 /// Room for the close button beside the title.
@@ -647,169 +574,117 @@ const CLOSE_W: f32 = 32.0;
 
 impl Layout {
     fn new(ctx: &egui::Context, row: &Row, body: Body, samples: bool, loc: Locale) -> Self {
-        let pinned = true;
         let s = Theme::get(ctx).scheme;
         let painter = ctx.layer_painter(egui::LayerId::new(Order::Tooltip, Id::new("settings-help-measure")));
         let choices = row.id.choices_in(loc);
-        let kind = if matches!(body, Body::All | Body::Table) || !samples { None } else { row.id.preview() };
-        let width = match (body, row.id) {
-            (Body::Table, SettingId::Preset(area)) => {
-                let cols = area.names().len();
-                let want = if cols > 4 { 150.0 + cols as f32 * 64.0 } else { TABLE_W };
-                let max_w = (ctx.content_rect().width() - 2.0 * PAD - 32.0).max(TABLE_W);
-                want.min(max_w).max(TABLE_W)
-            }
-            (Body::Table, _) => TABLE_W,
-            _ => CARD_W,
-        };
+        let kind = if body == Body::All || !samples { None } else { row.id.preview() };
+        let width = (ctx.content_rect().width() - 2.0 * PAD - 16.0).clamp(CLOSE_W + 1.0, CARD_W);
         let (title, help) = match body {
             Body::Option(i) => (format!("{} · {}", row.label, choices[i].label), choices[i].help.to_owned()),
             _ if row.id.beta() => (row.label.clone(), settings_misc_in(loc).beta_card.to_owned() + row.id.help_in(loc)),
             _ => (row.label.clone(), row.id.help_in(loc).to_owned()),
         };
-        let close_w = if pinned { CLOSE_W } else { 0.0 };
-        let title = para(&painter, TypeRole::TitleSmall, &title, s.on_surface, width - close_w);
+        let title = para(&painter, TypeRole::TitleSmall, &title, s.on_surface, width - CLOSE_W);
         let help = para(&painter, TypeRole::BodyMedium, &help, s.on_surface_variant, width);
-        let table = match (body, row.id) {
-            (Body::Table, SettingId::Preset(area)) => Some(Table::new(&painter, loc, area, width)),
-            _ => None,
-        };
-        let texts: Vec<(Arc<Galley>, Arc<Galley>)> = if body == Body::All {
-            choices
-                .iter()
-                .map(|c| {
-                    (
-                        para(&painter, TypeRole::LabelLarge, c.label, s.on_surface, CARD_W - 28.0),
-                        para(&painter, TypeRole::BodySmall, c.help, s.on_surface_variant, CARD_W - 28.0),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let header_h = title.size().y.max(if pinned { 24.0 } else { 0.0 });
-        let mut h = PAD + header_h + 2.0 + help.size().y;
+        let mut content_h = help.size().y;
         if kind.is_some() {
-            h += 10.0 + PREVIEW_H;
+            content_h += 10.0 + PREVIEW_H;
         }
-        for (lg, hg) in &texts {
-            h += 8.0 + lg.size().y + hg.size().y;
+        let mut texts = Vec::new();
+        if body == Body::All {
+            for c in choices {
+                let name = para(&painter, TypeRole::LabelLarge, c.label, Color32::PLACEHOLDER, width);
+                let detail = para(&painter, TypeRole::BodySmall, c.help, s.on_surface_variant, width);
+                content_h += 8.0 + name.size().y + detail.size().y;
+                texts.push((name, detail));
+            }
         }
-        if let Some(t) = &table {
-            h += 10.0 + t.height();
-        }
-        h += PAD;
-        Self { size: vec2(width + 2.0 * PAD, h), body, kind, title, help, texts, table, width, close: pinned }
+        let height = 2.0 * PAD + title.size().y.max(24.0) + 2.0 + content_h;
+        let size = vec2(width + 2.0 * PAD, height.min((ctx.content_rect().height() - 8.0).max(1.0)));
+        Self { size, body, kind, title, help, texts, content_h }
     }
 }
 
-/// What a card's clicks did.
-struct CardOut {
-    pick: Option<usize>,
-    close: bool,
-}
-
-/// Paints `layout` into `rect` (which may still be gliding to its size) at
-/// `alpha`, the content at `content`; `interactive` cards take clicks.
-/// Title (with a close button when pinned), explanation, then the preview
-/// of the option it is about (the current one for the row), or the
-/// options as lines when there is nothing to preview.
-#[allow(clippy::too_many_arguments)]
-fn show_card(
-    ctx: &egui::Context,
-    area: Id,
-    rect: Rect,
-    alpha: f32,
-    content: f32,
-    layout: &Layout,
-    row: &Row,
-    prefs: &Prefs,
-    interactive: bool,
-) -> CardOut {
+/// The header stays in place when a long explanation needs scrolling.
+fn show_card(ctx: &egui::Context, rect: Rect, alpha: f32, content: f32, layout: &Layout, row: &Row, prefs: &Prefs) -> bool {
+    let area = Id::new("settings-help-pinned-card");
     let s = Theme::get(ctx).scheme;
-    let mut out = CardOut { pick: None, close: false };
     Area::new(area)
         .order(Order::Tooltip)
         .fixed_pos(rect.min)
         .constrain(false)
-        .interactable(interactive)
         .fade_in(false)
         .show(ctx, |ui| {
             ui.set_opacity(alpha);
-            let sense = if interactive { Sense::click() } else { Sense::hover() };
-            let (_, _) = ui.allocate_exact_size(rect.size(), sense);
+            // Catch the whole dismissing gesture so its release cannot toggle
+            // a setting underneath. Leave the original info button clickable.
+            let (top, rest) = ctx.content_rect().split_top_bottom_at_y(row.button.top());
+            let (band, bottom) = rest.split_top_bottom_at_y(row.button.bottom());
+            let (left, _) = band.split_left_right_at_x(row.button.left());
+            let (_, right) = band.split_left_right_at_x(row.button.right());
+            for (i, outside) in [top, bottom, left, right].into_iter().enumerate() {
+                ui.interact(outside, area.with(("outside", i)), Sense::CLICK | Sense::DRAG);
+            }
+            ui.allocate_exact_size(rect.size(), Sense::CLICK | Sense::DRAG);
             card_frame(ui.painter(), rect, &s);
-            let x0 = rect.left() + PAD;
-            let mut y = rect.top() + PAD;
-            let header_h = layout.title.size().y.max(if layout.close { 24.0 } else { 0.0 });
-            if layout.close {
-                let close_r = Rect::from_center_size(pos2(rect.right() - PAD - 10.0, y + header_h * 0.5), Vec2::splat(28.0));
-                let resp = ui.interact(close_r, area.with("close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                if !crate::suppress_hover(ui.ctx()) && resp.hovered() {
-                    ui.painter().circle_filled(close_r.center(), 14.0, s.on_surface.gamma_multiply(0.08));
-                }
-                Icon::Close.widget(false, s.on_surface_variant, 18.0).paint_at(ui, Rect::from_center_size(close_r.center(), Vec2::splat(18.0)));
-                out.close = resp.clicked();
+            let inner = rect.shrink(PAD);
+            if !inner.is_positive() {
+                return false;
             }
-            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let header_h = layout.title.size().y.max(24.0);
+            let cy = inner.top() + header_h * 0.5;
+            let close_r = Rect::from_center_size(pos2(inner.right() - 10.0, cy), Vec2::splat(28.0));
+            let close = ui.interact(close_r, area.with("close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            if !crate::suppress_hover(ui.ctx()) && close.hovered() {
+                ui.painter().circle_filled(close_r.center(), 14.0, s.on_surface.gamma_multiply(0.08));
+            }
+            Icon::Close.widget(false, s.on_surface_variant, 18.0).paint_at(ui, Rect::from_center_size(close_r.center(), Vec2::splat(18.0)));
+
             ui.multiply_opacity(content);
-            let ui = &mut ui;
-            let th = layout.title.size().y;
-            ui.painter().galley(pos2(x0, y + (header_h - th) * 0.5), layout.title.clone(), s.on_surface);
-            y += header_h + 2.0;
-            ui.painter().galley(pos2(x0, y), layout.help.clone(), s.on_surface_variant);
-            y += layout.help.size().y;
-            if let Some(kind) = layout.kind {
-                y += 10.0;
-                let r = Rect::from_min_size(pos2(x0, y), vec2(CARD_W, PREVIEW_H));
-                match layout.body {
-                    Body::Option(i) => {
-                        sample(ui, r, kind, &with_choice(row.id, prefs, i), Some(Id::new(("card", row.id, i))));
-                    }
-                    // A choice shows its current option exactly; a slider or
-                    // switch may show a stand-in while its effect is off.
-                    _ if !row.id.choices().is_empty() => {
-                        let i = row.id.chosen(prefs);
-                        sample(ui, r, kind, &with_choice(row.id, prefs, i), Some(Id::new(("card", row.id, i))));
-                    }
-                    _ => sample(ui, r, kind, prefs, None),
-                }
-            }
-            if let (Some(t), SettingId::Preset(area)) = (&layout.table, row.id) {
-                y += 10.0;
-                t.paint(ui.painter(), x0, y, layout.width, area.current(prefs), &s);
-            }
-            if !layout.texts.is_empty() {
-                // The options as lines: a radio mark, the name, what it does.
-                let chosen = row.id.chosen(prefs);
-                for (i, (lg, hg)) in layout.texts.iter().enumerate() {
-                    y += 8.0;
-                    let rh = lg.size().y + hg.size().y;
-                    let r = Rect::from_min_size(pos2(x0 - 4.0, y - 4.0), vec2(CARD_W + 8.0, rh + 8.0));
-                    let sel = i == chosen;
-                    if interactive {
-                        let resp = ui.interact(r, area.with(("opt", i)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                        if !crate::suppress_hover(ui.ctx()) && resp.hovered() && !sel {
-                            ui.painter().rect_filled(r, shape::SMALL, s.on_surface.gamma_multiply(0.06));
+            ui.painter().galley(pos2(inner.left(), cy - layout.title.size().y * 0.5), layout.title.clone(), s.on_surface);
+            let mut body = inner;
+            body.set_top((inner.top() + header_h + 2.0).min(inner.bottom()));
+            let mut column = ui.new_child(egui::UiBuilder::new().max_rect(body));
+            column.set_clip_rect(body.intersect(ui.clip_rect()));
+            let draw = |ui: &mut Ui| {
+                let (bounds, _) = ui.allocate_exact_size(vec2(body.width(), layout.content_h), Sense::hover());
+                let x = bounds.left();
+                ui.painter().galley(bounds.min, layout.help.clone(), s.on_surface_variant);
+                let mut y = bounds.top() + layout.help.size().y;
+                if let Some(kind) = layout.kind {
+                    let r = Rect::from_min_size(pos2(x, y + 10.0), vec2(body.width(), PREVIEW_H));
+                    match layout.body {
+                        Body::Option(i) => sample(ui, r, kind, &with_choice(row.id, prefs, i), Some(Id::new(("card", row.id, i)))),
+                        _ if !row.id.choices().is_empty() => {
+                            let i = row.id.chosen(prefs);
+                            sample(ui, r, kind, &with_choice(row.id, prefs, i), Some(Id::new(("card", row.id, i))));
                         }
-                        if resp.clicked() && !sel {
-                            out.pick = Some(i);
-                        }
+                        _ => sample(ui, r, kind, prefs, None),
                     }
-                    let dot = pos2(x0 + 8.0, y + lg.size().y * 0.5);
-                    ui.painter().circle_stroke(dot, 6.0, Stroke::new(2.0, if sel { s.primary } else { s.on_surface_variant }));
-                    if sel {
-                        ui.painter().circle_filled(dot, 3.0, s.primary);
-                    }
-                    let lh = lg.size().y;
-                    ui.painter().galley(pos2(x0 + 24.0, y), lg.clone(), if sel { s.primary } else { s.on_surface });
-                    ui.painter().galley(pos2(x0 + 24.0, y + lh), hg.clone(), s.on_surface_variant);
-                    y += rh;
                 }
+                if !layout.texts.is_empty() {
+                    let chosen = row.id.chosen(prefs);
+                    for (i, (name, detail)) in layout.texts.iter().enumerate() {
+                        y += 8.0;
+                        let ink = if i == chosen { s.primary } else { s.on_surface };
+                        ui.painter().galley(pos2(x, y), name.clone(), ink);
+                        y += name.size().y;
+                        ui.painter().galley(pos2(x, y), detail.clone(), s.on_surface_variant);
+                        y += detail.size().y;
+                    }
+                }
+            };
+            if layout.content_h > body.height() + 0.5 {
+                egui::ScrollArea::vertical()
+                    .id_salt(("settings-help-scroll", row.id))
+                    .max_height(body.height())
+                    .show(&mut column, draw);
+            } else {
+                draw(&mut column);
             }
-        });
-    out
+            close.clicked()
+        })
+        .inner
 }
 
 /// The settings group being drawn is titled `title` (the rows after it

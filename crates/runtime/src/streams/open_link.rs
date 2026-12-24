@@ -57,6 +57,131 @@ pub enum ParsedLink {
     TvPair {
         code: String,
     },
+    /// Decentralized Mesh invite deep link (`nikgob://pair?t=nkm1...`,
+    /// `nikgob://pair/nkm1...`, `https://music.nikgob.com/pair#nkm1...`).
+    MeshPair {
+        ticket: String,
+    },
+}
+
+/// Decoded metadata from a `nkm1...` Mesh invite ticket (pure RFC 4648 base32,
+/// no dependency on `nikgob-mesh`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MeshTicketInfo {
+    pub(crate) ticket: String,
+    pub(crate) expires_ms: i64,
+    pub(crate) host_hint: Option<String>,
+}
+
+/// Strictly decodes RFC 4648 unpadded base32 (`a-z`, `2-7`, case-insensitive).
+fn decode_base32_nopad(s: &str) -> Option<Vec<u8>> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity((s.len() * 5) / 8);
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in s.bytes() {
+        let v: u32 = match b {
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'2'..=b'7' => u32::from(b - b'2' + 26),
+            _ => return None,
+        };
+        acc = (acc << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+            acc &= (1u32 << bits) - 1;
+        }
+    }
+    if bits >= 5 || (bits > 0 && acc != 0) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Validates `raw` as a v1 `nkm1...` Mesh invite ticket and extracts its
+/// canonical lowercase string, expiry timestamp, and optional LAN host hint.
+pub(crate) fn inspect_mesh_ticket(raw: &str) -> Option<MeshTicketInfo> {
+    let compact: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let lower = compact.to_ascii_lowercase();
+    let body = lower.strip_prefix("nkm1")?;
+    let bytes = decode_base32_nopad(body)?;
+    // 1 (version) + 32 (holder) + 8 (invite) + 16 (secret) + 8 (expires_ms) + 1 (addr count) = 66
+    if bytes.len() < 66 || bytes[0] != 1 || bytes[1..33].iter().all(|&b| b == 0) {
+        return None;
+    }
+    let expires_ms = i64::from_be_bytes(bytes[57..65].try_into().ok()?);
+    let n = bytes[65] as usize;
+    if n > 8 {
+        return None;
+    }
+    let mut at = 66usize;
+    let mut first_v4: Option<std::net::Ipv4Addr> = None;
+    let mut first_v6: Option<std::net::Ipv6Addr> = None;
+    for _ in 0..n {
+        let kind = *bytes.get(at)?;
+        at += 1;
+        match kind {
+            4 => {
+                let octets: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+                at += 4;
+                if first_v4.is_none() {
+                    first_v4 = Some(std::net::Ipv4Addr::from(octets));
+                }
+            }
+            6 => {
+                let octets: [u8; 16] = bytes.get(at..at + 16)?.try_into().ok()?;
+                at += 16;
+                if first_v6.is_none() {
+                    first_v6 = Some(std::net::Ipv6Addr::from(octets));
+                }
+            }
+            _ => return None,
+        }
+        // 2-byte big-endian port.
+        let _port = bytes.get(at..at + 2)?;
+        at += 2;
+    }
+    if at != bytes.len() {
+        return None;
+    }
+    let host_hint = first_v4
+        .map(|ip| ip.to_string())
+        .or_else(|| first_v6.map(|ip| ip.to_string()));
+    Some(MeshTicketInfo {
+        ticket: lower,
+        expires_ms,
+        host_hint,
+    })
+}
+
+fn extract_mesh_pair_ticket(tail_segs: &[&str], query: &str, fragment: &str) -> Option<String> {
+    if !fragment.is_empty() {
+        let frag = percent_decode(fragment);
+        let frag = frag.trim();
+        let cand = strip_prefix_ci(frag, "t=")
+            .or_else(|| strip_prefix_ci(frag, "ticket="))
+            .unwrap_or(frag);
+        if let Some(info) = inspect_mesh_ticket(cand) {
+            return Some(info.ticket);
+        }
+    }
+    if let Some(raw) = query_param(query, "t").or_else(|| query_param(query, "ticket")) {
+        let decoded = percent_decode(raw);
+        if let Some(info) = inspect_mesh_ticket(&decoded) {
+            return Some(info.ticket);
+        }
+    }
+    if let Some(seg) = tail_segs.first() {
+        let decoded = percent_decode(seg);
+        if let Some(info) = inspect_mesh_ticket(&decoded) {
+            return Some(info.ticket);
+        }
+    }
+    None
 }
 
 /// Decodes `%XX` and `+` sequences in a query parameter value.
@@ -120,18 +245,46 @@ fn strip_http_scheme(s: &str) -> Option<&str> {
     strip_prefix_ci(s, "https://").or_else(|| strip_prefix_ci(s, "http://"))
 }
 
-fn split_host_and_path(without_scheme: &str) -> (String, &str) {
-    let (host_port, rest) = match without_scheme.find('/') {
-        Some(idx) => (&without_scheme[..idx], &without_scheme[idx + 1..]),
+fn split_host_and_path(without_scheme: &str) -> Option<(String, &str)> {
+    let (authority, rest) = match without_scheme.find(['/', '?', '#']) {
+        Some(idx) if without_scheme.as_bytes()[idx] == b'/' => (&without_scheme[..idx], &without_scheme[idx + 1..]),
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
         None => (without_scheme, ""),
     };
-    let host = host_port.split(':').next().unwrap_or(host_port).to_ascii_lowercase();
-    (host, rest)
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('\\')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let (ip, rest_port) = after_open.split_once(']')?;
+        let port = match rest_port {
+            "" => None,
+            p => Some(p.strip_prefix(':')?),
+        };
+        (ip, port)
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), rest))
 }
 
 fn strip_share_base_path<'a>(host: &str, path_only: &'a str, share_base: &str) -> Option<&'a str> {
     let base_rest = strip_http_scheme(share_base.trim())?;
-    let (base_host, base_path_and_q) = split_host_and_path(base_rest);
+    let (base_host, base_path_and_q) = split_host_and_path(base_rest)?;
     if host != base_host {
         return None;
     }
@@ -235,14 +388,19 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
 
     // 1. Custom `nikgob://` scheme.
     if let Some(rest) = strip_prefix_ci(clean, "nikgob://") {
-        let (path_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
-        let path_part = path_part.split('#').next().unwrap_or(path_part).trim_matches('/');
+        let (before_hash, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let (path_part, query_part) = before_hash.split_once('?').unwrap_or((before_hash, ""));
+        let path_part = path_part.trim_matches('/');
         let segs: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
         if matches!(segs.first().copied(), Some("open") | None)
             && let Some(inner) = query_param(query_part, "url")
         {
             let decoded = percent_decode(inner);
             return parse_music_url_depth(&decoded, share_base, depth + 1);
+        }
+        if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("pair")) {
+            let ticket = extract_mesh_pair_ticket(&segs[1..], query_part, fragment)?;
+            return Some(ParsedLink::MeshPair { ticket });
         }
         if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("tv-pair") || s.eq_ignore_ascii_case("tv")) {
             let raw_code = query_param(query_part, "code")
@@ -286,18 +444,22 @@ fn parse_music_url_depth(input: &str, share_base: Option<&str>, depth: u8) -> Op
 
     // 3. HTTP(S) URLs.
     let without_scheme = strip_http_scheme(clean)?;
-    let (host, path_and_query) = split_host_and_path(without_scheme);
+    let (host, path_and_query) = split_host_and_path(without_scheme)?;
     let (before_hash, fragment) = path_and_query.split_once('#').unwrap_or((path_and_query, ""));
     let (path_only, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
     let path_only = path_only.trim_matches('/');
     let segs: Vec<&str> = path_only.split('/').filter(|s| !s.is_empty()).collect();
 
-    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>`, `/<artist>/<slug>`, `/pl?d=...`, and `/tv?code=...`).
+    // Built-in music.nikgob.com share cards (`/(t|a|p|s)/<id>`, `/<artist>/<slug>`, `/pl?d=...`, `/pair#...`, and `/tv?code=...`).
     if matches!(host.as_str(), "music.nikgob.com" | "music-api.nikgob.com") {
         if segs == ["tv"] {
             let raw_code = query_param(query, "code").map(percent_decode)?;
             let code = crate::tv_pair::normalize_code(&raw_code)?;
             return Some(ParsedLink::TvPair { code });
+        }
+        if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("pair")) {
+            let ticket = extract_mesh_pair_ticket(&segs[1..], query, fragment)?;
+            return Some(ParsedLink::MeshPair { ticket });
         }
         if segs == ["pl"] {
             return parse_stateless_playlist_url(query, fragment);
@@ -594,6 +756,9 @@ impl Worker {
             }
             ParsedLink::TvPair { code } => {
                 self.open_tv_pair_code(code);
+            }
+            ParsedLink::MeshPair { ticket } => {
+                self.open_mesh_pair_ticket(ticket);
             }
         }
     }
@@ -1893,5 +2058,149 @@ mod tests {
         assert_eq!(parse_music_url("nikgob://tv-pair?code=12345"), None);
         assert_eq!(parse_music_url("https://music.nikgob.com/tv?code=abcdef"), None);
         assert_eq!(parse_music_url("https://music.nikgob.com/tv"), None);
+    }
+
+    fn encode_base32_nopad_lower(bytes: &[u8]) -> String {
+        const ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+        let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in bytes {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPHA[((acc >> bits) & 0x1f) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            out.push(ALPHA[((acc << (5 - bits)) & 0x1f) as usize] as char);
+        }
+        out
+    }
+
+    fn sample_mesh_ticket(expires_ms: i64, v4: Option<[u8; 4]>) -> String {
+        let mut b = Vec::new();
+        b.push(1u8); // version
+        b.extend_from_slice(&[7u8; 32]); // holder pubkey
+        b.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]); // invite
+        b.extend_from_slice(&[9u8; 16]); // secret
+        b.extend_from_slice(&expires_ms.to_be_bytes());
+        if let Some(ip) = v4 {
+            b.push(1u8);
+            b.push(4u8);
+            b.extend_from_slice(&ip);
+            b.extend_from_slice(&47220u16.to_be_bytes());
+        } else {
+            b.push(0u8);
+        }
+        format!("nkm1{}", encode_base32_nopad_lower(&b))
+    }
+
+    #[test]
+    fn parses_mesh_pair_deep_links_and_rejects_malformed_tickets() {
+        let ticket = sample_mesh_ticket(4_102_444_800_000, Some([192, 168, 1, 42]));
+        let upper = ticket.to_ascii_uppercase();
+        let expected = Some(ParsedLink::MeshPair { ticket: ticket.clone() });
+
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair#{ticket}")), expected);
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair#{upper}")), expected);
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair#t={ticket}")), expected);
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair?t={ticket}")), expected);
+        assert_eq!(parse_music_url(&format!("nikgob://pair?t={ticket}")), expected);
+        assert_eq!(parse_music_url(&format!("nikgob://pair/{ticket}")), expected);
+        assert_eq!(parse_music_url(&format!("nikgob://pair#{ticket}")), expected);
+        assert_eq!(
+            parse_music_url(&format!("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%23{ticket}")),
+            expected
+        );
+
+        let info = inspect_mesh_ticket(&ticket).expect("valid ticket");
+        assert_eq!(info.host_hint.as_deref(), Some("192.168.1.42"));
+        assert_eq!(info.expires_ms, 4_102_444_800_000);
+
+        // Malformed / truncated / wrong version / garbage are rejected.
+        assert_eq!(parse_music_url("https://music.nikgob.com/pair#notaticket"), None);
+        assert_eq!(parse_music_url("https://music.nikgob.com/pair"), None);
+        assert_eq!(parse_music_url("nikgob://pair?t=nkm1abc"), None);
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair#{}aa", ticket)), None);
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair#{}", &ticket[..ticket.len() - 4])), None);
+        // Wrong version byte (v2) rejected.
+        let mut raw = decode_base32_nopad(&ticket[4..]).unwrap();
+        raw[0] = 2;
+        let v2 = format!("nkm1{}", encode_base32_nopad_lower(&raw));
+        assert_eq!(parse_music_url(&format!("https://music.nikgob.com/pair#{v2}")), None);
+
+        // Userinfo (`@`) and backslash authority spoofing must be rejected across all link types.
+        assert_eq!(
+            parse_music_url(&format!("https://music.nikgob.com:443@evil.example/pair#{ticket}")),
+            None
+        );
+        assert_eq!(
+            parse_music_url(&format!("https://music.nikgob.com@evil.example/pair#{ticket}")),
+            None
+        );
+        assert_eq!(
+            parse_music_url(&format!("https://music.nikgob.com\\@evil.example/pair#{ticket}")),
+            None
+        );
+        assert_eq!(
+            parse_music_url("https://music.nikgob.com:443@evil.example/tv?code=482917"),
+            None
+        );
+        assert_eq!(
+            parse_music_url("https://open.spotify.com:443@evil.example/track/4cOdK2wGLETKBW3PvgPWqT"),
+            None
+        );
+    }
+
+    #[test]
+    fn open_url_stores_pending_mesh_join_without_auto_joining_and_rejects_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let state = Arc::new(parking_lot::RwLock::new(v::ViewState::default()));
+        let (internal_tx, _internal_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new(
+            crate::RuntimeConfig {
+                library: lib,
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: v::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            state.clone(),
+            Arc::new(|| {}),
+            internal_tx,
+        );
+        let mesh_cmds = Arc::new(parking_lot::Mutex::new(Vec::<v::Command>::new()));
+        let mesh_cmds_ref = mesh_cmds.clone();
+        w.mesh.link = Some(Arc::new(move |c| mesh_cmds_ref.lock().push(c)));
+
+        // Expired ticket must NOT populate pending_mesh_join and must show an error toast.
+        let expired = sample_mesh_ticket(1_000, Some([10, 0, 0, 5]));
+        w.open_url(format!("https://music.nikgob.com/pair#{expired}"));
+        assert!(state.read().pending_mesh_join.is_none());
+        assert!(mesh_cmds.lock().is_empty());
+        assert!(!state.read().toasts.is_empty());
+
+        // Valid future ticket sets pending_mesh_join with host_hint and NEVER auto-joins.
+        let future = nikgob_library::now_ms() + 600_000;
+        let valid = sample_mesh_ticket(future, Some([192, 168, 0, 77]));
+        w.open_url(format!("https://music.nikgob.com/pair#{valid}"));
+        let pending = state.read().pending_mesh_join.clone().expect("pending_mesh_join set");
+        assert_eq!(pending.ticket, valid);
+        assert_eq!(pending.host_hint.as_deref(), Some("192.168.0.77"));
+        assert_eq!(pending.seq, 1);
+        assert!(mesh_cmds.lock().is_empty(), "must never auto-join silently");
+
+        // Stale seq must NOT dismiss the pending join; matching seq dismisses it.
+        let seq = state.read().pending_mesh_join.as_ref().unwrap().seq;
+        w.command(v::Command::ClearPendingMeshJoin { seq: seq.wrapping_add(1) });
+        assert!(state.read().pending_mesh_join.is_some());
+        w.command(v::Command::ClearPendingMeshJoin { seq });
+        assert!(state.read().pending_mesh_join.is_none());
     }
 }

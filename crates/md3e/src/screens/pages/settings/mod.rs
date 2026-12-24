@@ -34,7 +34,7 @@ use egui::{Key, Modifiers, Rangef, Rect, Sense, Ui, UiBuilder, Vec2, emath::GuiR
 use nikgob_core::i18n;
 use nikgob_view::{Command, CoverShape, PrefPatch, Prefs, ViewState};
 
-pub(crate) use net::{NetState, ago, code_block, lan_ip};
+pub(crate) use net::{NetState, ago, lan_ip};
 pub(super) use rows::fmt_speed;
 pub(crate) use services::{
     SoloistDialog, cookies_fields, login_error, login_prompt, open_url, paused_line, spotify_steps, step, token_fields,
@@ -74,8 +74,6 @@ pub(crate) struct Memory {
     deep_sent: Option<bool>,
     /// The page's changes the runtime has not shown yet.
     pending: Option<Pending>,
-    /// In-page instant search filter across all settings tabs.
-    search: String,
 }
 
 /// What the page changed and sent, laid over the runtime's prefs until
@@ -231,56 +229,13 @@ pub(super) fn page(
 
     let full = ui.max_rect();
     ui.add_space(8.0);
-    let picked_mode = header(ui, deep, &mut pages.settings_memory.search);
+    let picked_mode = header(ui, deep);
     if let Some(d) = picked_mode {
         pages.settings_visit_deep = false;
         deep = d;
         match pages.settings_deep.as_mut() {
             Some(held) => *held = d,
             None => pages.settings_memory.deep_sent = Some(d),
-        }
-    }
-    if !pages.settings_memory.search.trim().is_empty() {
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            pages.settings_memory.search.clear();
-        } else {
-            ui.add_space(12.0);
-            let query = pages.settings_memory.search.clone();
-            let hits = search::search_unified_cached(&ctx, &query, own, true, state);
-            let room = Rect::from_min_max(pos2(full.left(), ui.cursor().top()), full.max);
-            let mut sui = ui.new_child(UiBuilder::new().max_rect(room).id_salt("settings-search-results"));
-            let o = egui::ScrollArea::vertical()
-                .id_salt("settings-search-scroll")
-                .auto_shrink([false, false])
-                .show(&mut sui, |ui| {
-                    ui.set_max_width(room.width().min(840.0));
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    if hits.is_empty() {
-                        ui.add_space(16.0);
-                        let loc = state.prefs.resolved_locale();
-                        let empty = match loc {
-                            nikgob_view::Locale::Ru => "Ничего не нашлось — попробуй другое слово",
-                            nikgob_view::Locale::En => "No matching settings — try another keyword",
-                        };
-                        ui.label(TypeRole::BodyLarge.style().rich(empty, Theme::get(ui.ctx()).scheme.on_surface_variant));
-                    } else {
-                        for hit in &hits {
-                            if search::result_card(ui, hit.id) {
-                                pages.settings_memory.search.clear();
-                                pages.open_setting(hit.id);
-                                break;
-                            }
-                        }
-                    }
-                    ui.add_space(bottom_inset + 16.0);
-                });
-            if let Some(d) = picked_mode {
-                out.push(Command::SetPref(PrefPatch::SettingsDeep(d)));
-            }
-            return Scrolled {
-                offset: o.state.offset.y,
-                max: (o.content_size.y - o.inner_rect.height()).max(0.0),
-            };
         }
     }
     ui.add_space(12.0);
@@ -601,14 +556,14 @@ fn restored(before: &Prefs, now: &Prefs) -> Prefs {
     p
 }
 
-/// «Настройки» with an inline settings search bar and «Просто · Подробно»
-/// at the line's right (wrapping cleanly on narrow windows).
-fn header(ui: &mut Ui, deep: bool, search: &mut String) -> Option<bool> {
+/// «Настройки» on the left and «Просто · Подробно» on the right, with
+/// the switch on its own line when the two don't fit side by side.
+fn header(ui: &mut Ui, deep: bool) -> Option<bool> {
     let s = Theme::get(ui.ctx()).scheme;
     let levels = i18n::settings();
     let modes = [levels.level_simple, levels.level_deep];
-    let toggle_w = super::connected_width(ui, &modes);
     let w = ui.available_width();
+    let toggle_w = super::connected_width(ui, &modes).min(w);
     let h = Size::S.height();
     let (line, _) = ui.allocate_exact_size(vec2(w, 40.0), Sense::hover());
     let title = i18n::nav().settings;
@@ -616,42 +571,15 @@ fn header(ui: &mut Ui, deep: bool, search: &mut String) -> Option<bool> {
     let title_w = title_g.size().x;
     ui.painter().galley(pos2(line.left(), line.center().y - title_g.size().y * 0.5), title_g, s.on_surface);
 
-    let placeholder = match i18n::locale() {
-        i18n::Locale::Ru => "Поиск настроек…",
-        i18n::Locale::En => "Search settings…",
-    };
-    let inline_search_w = (w - title_w - toggle_w - 40.0).min(300.0);
-    let has_inline_search = !crate::is_phone(ui.ctx()) && inline_search_w >= 180.0;
-    if has_inline_search {
-        let sx = line.right() - toggle_w - 12.0 - inline_search_w;
-        let srect = Rect::from_min_size(pos2(sx, line.center().y - 20.0), vec2(inline_search_w, 40.0));
-        let mut sui = ui.new_child(UiBuilder::new().max_rect(srect).id_salt("settings-inline-search"));
-        crate::components::SearchBar::new("settings-inline-search-bar")
-            .height(40.0)
-            .width(inline_search_w)
-            .shortcut(false)
-            .placeholder(placeholder)
-            .show(&mut sui, search);
-    }
-
-    let at = if w < toggle_w + 220.0 {
+    let mode_line = if w < title_w + 16.0 + toggle_w {
         ui.add_space(8.0);
-        let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
-        Rect::from_min_size(r.min, vec2(toggle_w.min(w), h))
+        ui.allocate_exact_size(vec2(w, h), Sense::hover()).0
     } else {
-        Rect::from_min_size(pos2(line.right() - toggle_w, line.center().y - h * 0.5), vec2(toggle_w, h))
+        line
     };
+    let at = Rect::from_min_size(pos2(mode_line.right() - toggle_w, mode_line.center().y - h * 0.5), vec2(toggle_w, h));
     let mut cui = ui.new_child(UiBuilder::new().max_rect(at).id_salt("settings-mode"));
     let (pick, _) = connected(&mut cui, egui::Id::new("set-mode"), &modes, usize::from(deep), &[]);
-    if !has_inline_search && !crate::is_phone(ui.ctx()) {
-        ui.add_space(8.0);
-        crate::components::SearchBar::new("settings-inline-search-bar")
-            .height(38.0)
-            .width(w.min(480.0))
-            .shortcut(false)
-            .placeholder(placeholder)
-            .show(ui, search);
-    }
     pick.map(|n| n == 1)
 }
 

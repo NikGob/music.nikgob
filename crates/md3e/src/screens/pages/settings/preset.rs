@@ -9,11 +9,11 @@
 //! kept for «Свои» are the runtime's, not the page's copy.
 
 use egui::{Rect, Sense, Stroke, Ui, vec2};
-use nikgob_core::i18n::{locale, view_in};
+use nikgob_core::i18n::view_in;
 use nikgob_view::presets::Area;
 use nikgob_view::{PrefPatch, Prefs};
 
-use super::super::connected;
+use super::super::{connected, connected_width};
 use super::super::settings_help::{self, Level, SettingId as Id};
 use super::rows;
 use crate::screens::{ambient, bg_shapes, lyrics, now_playing};
@@ -85,24 +85,16 @@ pub(super) fn row(ui: &mut Ui, area: Area, p: &Prefs) -> Option<Prefs> {
     let mut toggled = false;
     let drawn = rows::item(ui, id, |ui| {
         ui.add_space(8.0);
-        let (pick, rects) = if area.tiles() { tiles(ui, area, p, custom, current) } else { buttons(ui, area, custom, current) };
-        // The presets are the row's options (the ⓘ card names the one
-        // under the pointer).
+        let (pick, rects) = if area.tiles() { tiles(ui, area, p, custom, current) } else { buttons(ui, area, custom, current, hidden) };
         settings_help::report_choices(ui.ctx(), rects.iter().take(names.len()).copied().collect());
-        if let Some(anchor) = rects
+        if hidden && let Some(anchor) = rects
             .iter()
             .min_by(|a, b| a.top().total_cmp(&b.top()).then_with(|| b.right().total_cmp(&a.right())))
             .copied()
         {
-            settings_help::help_button_beside(ui, id, anchor);
-            if hidden {
-                let at = Rect::from_min_size(anchor.right_top() + vec2(8.0 + settings_help::BTN + 4.0, (anchor.height() - 32.0) * 0.5), vec2(32.0, 32.0));
-                let is_open = open.contains(&area);
-                let icon = if is_open { Icon::ExpandLess } else { Icon::ExpandMore };
-                if ui.put(at, IconButton::new(icon).size(Size::Xs).id_salt(("set-preset-more", id))).clicked() {
-                    toggled = true;
-                }
-            }
+            let at = Rect::from_min_size(anchor.right_top() + vec2(8.0, (anchor.height() - 32.0) * 0.5), vec2(32.0, 32.0));
+            let icon = if open.contains(&area) { Icon::ExpandLess } else { Icon::ExpandMore };
+            toggled = ui.place(at, IconButton::new(icon).size(Size::Xs).id_salt(("set-preset-more", id))).clicked();
         }
         ui.add_space(8.0);
         (pick, rects)
@@ -187,12 +179,39 @@ fn rested(since: f64, now: f64) -> bool {
 }
 
 /// The presets as a connected group of buttons, «Свои» last.
-fn buttons(ui: &mut Ui, area: Area, custom: bool, current: usize) -> (Option<usize>, Vec<Rect>) {
-    let mut labels: Vec<&str> = area.names().to_vec();
+fn buttons(ui: &mut Ui, area: Area, custom: bool, current: usize, chevron: bool) -> (Option<usize>, Vec<Rect>) {
+    let loc = rows::current_locale(ui.ctx());
+    let mut labels = area.names_in(loc).to_vec();
     if custom {
-        labels.push(view_in(locale()).preset_custom);
+        labels.push(view_in(loc).preset_custom);
     }
-    connected(ui, egui::Id::new(("set-preset", area)), &labels, current, &[])
+    let id = egui::Id::new(("set-preset", area));
+    let width = ui.available_width();
+    let mut room = width - if chevron { 8.0 + Size::Xs.height() } else { 0.0 };
+    let mut rects = Vec::with_capacity(labels.len());
+    let mut picked = None;
+    // Prefer balanced rows, reserving room for the chevron on the first.
+    let mut start = 0;
+    while start < labels.len() {
+        let remaining = &labels[start..];
+        let mut count = remaining.len();
+        if connected_width(ui, remaining) > room {
+            count = count.div_ceil(2);
+            while count > 1 && connected_width(ui, &remaining[..count]) > room {
+                count -= 1;
+            }
+        }
+        let row_id = if start == 0 { id } else { id.with(start) };
+        let selected = current.checked_sub(start).unwrap_or(usize::MAX);
+        let (pick, row) = connected(ui, row_id, &remaining[..count], selected, &[]);
+        if let Some(i) = pick {
+            picked = Some(start + i);
+        }
+        rects.extend(row);
+        start += count;
+        room = width;
+    }
+    (picked, rects)
 }
 
 /// A tile's card.
@@ -267,10 +286,10 @@ fn tiles(ui: &mut Ui, area: Area, p: &Prefs, custom: bool, current: usize) -> (O
     let mut picked = None;
     let mut rects = Vec::with_capacity(n);
     let label_h = TypeRole::LabelLarge.style().line_height;
-    // As wide as the row has room for beside the ⓘ; when more presets (e.g.
-    // six lyrics looks + «Свои») do not fit on one row, wrap into balanced rows.
+    // Wrap into balanced rows when the tiles do not fit on one line.
     let gap = 12.0;
-    let room = (ui.available_width() - 8.0 - settings_help::BTN).max(TILE_MIN_W);
+    let room = ui.available_width().max(TILE_MIN_W);
+    let loc = rows::current_locale(ui.ctx());
     let max_cols = (((room + gap) / (TILE_MIN_W + gap)).floor() as usize).clamp(1, n.max(1));
     let rows_n = n.div_ceil(max_cols);
     let cols = n.div_ceil(rows_n).min(max_cols).max(1);
@@ -284,7 +303,7 @@ fn tiles(ui: &mut Ui, area: Area, p: &Prefs, custom: bool, current: usize) -> (O
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for i in row_start..row_end {
-                    let name = area.names().get(i).copied().unwrap_or(view_in(locale()).preset_custom);
+                    let name = area.names_in(loc).get(i).copied().unwrap_or(view_in(loc).preset_custom);
                     let (rect, _) = ui.allocate_exact_size(vec2(tile.x, tile.y + 6.0 + label_h), Sense::hover());
                     let resp = ui.interact(rect, egui::Id::new(("set-preset-tile", area, i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
                     let card = Rect::from_min_size(rect.min, tile);

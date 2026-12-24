@@ -319,10 +319,10 @@ fn day_lane(n: u8, title: &str) -> LaneCard {
     LaneCard { key: nikgob_view::MixKey::Daily(n), ..lane(title) }
 }
 
-/// The day's mixes stand in «Миксы для тебя» with the others, in one row
+/// The day's mixes stand in «В ротации» with the others, in one row
 /// at any width (what does not fit goes on sideways): there is no row of
-/// numbered mixes. «Любимые», the playlist, is first while anything is
-/// liked, and makes the row by itself.
+/// numbered mixes. Order is «Моя волна» -> «Любимые» (if anything is liked)
+/// -> frequently played user playlists -> mixes/recommendations.
 #[test]
 fn the_mixes_are_one_row() {
     let mut h = HomeView { lanes: vec![lane("Всё вперемешку")], ..HomeView::default() };
@@ -340,7 +340,7 @@ fn the_mixes_are_one_row() {
         assert!(page.contains("Микс дня") && page.contains("Хип-хоп микс"), "{width}");
         assert!(!page.contains("Любимые"), "{width}");
     }
-    // Nothing liked: no tile. Something liked: the playlist, first.
+    // Nothing liked: no tile. Something liked: «Моя волна» first, then «Любимые», then mixes.
     let liked = |n: u32| nikgob_view::PlaylistCard {
         id: nikgob_view::LIKED_PLAYLIST,
         name: "Любимые".into(),
@@ -358,12 +358,21 @@ fn the_mixes_are_one_row() {
     assert_eq!(liked_playlist(&st).map(|p| p.track_count), Some(5));
     let page = texts(&st, 1280.0);
     assert!(page.contains("Любимые") && page.contains("5 треков") && page.contains("На вечер"));
-    // «Моя волна» right after it, before the mixes (no second one in the header).
-    let (liked_at, wave_at, mix_at) = (page.find("5 треков").unwrap(), page.rfind("Моя волна").unwrap(), page.find("На вечер").unwrap());
-    assert!(liked_at < wave_at && wave_at < mix_at, "{page}");
+    // «Моя волна» first, then «Любимые», then the mixes (no second one in the header).
+    let (wave_at, liked_at, mix_at) = (page.rfind("Моя волна").unwrap(), page.find("5 треков").unwrap(), page.find("На вечер").unwrap());
+    assert!(wave_at < liked_at && liked_at < mix_at, "{page}");
     assert_eq!(page.matches("Моя волна").count(), 1, "only the card");
 
-    // Frequently played user playlists sit right after «Любимые» and before «Моя волна».
+    // Compact/mobile width without top_playlists: «Моя волна» -> «Любимые» -> first lane.
+    let compact_no_pl = texts(&st, 392.0);
+    let (w_m, l_m, m_m) = (
+        compact_no_pl.rfind("Моя волна").unwrap(),
+        compact_no_pl.find("5 треков").unwrap(),
+        compact_no_pl.find("Микс дня").unwrap(),
+    );
+    assert!(w_m < l_m && l_m < m_m, "{compact_no_pl}");
+
+    // Frequently played user playlists sit after «Моя волна» and «Любимые», before lanes.
     st.home.top_playlists = vec![nikgob_view::PlaylistCard {
         id: nikgob_view::PlaylistId::new(),
         name: "Ночной дрифт".into(),
@@ -375,12 +384,32 @@ fn the_mixes_are_one_row() {
         service: None,
     }];
     let page = texts(&st, 1280.0);
-    let (liked_at, pl_at, wave_at) = (
+    let (wave_at, liked_at, pl_at, mix_at) = (
+        page.rfind("Моя волна").unwrap(),
         page.find("5 треков").unwrap(),
         page.find("Ночной дрифт").unwrap(),
-        page.rfind("Моя волна").unwrap(),
+        page.find("Микс дня").unwrap(),
     );
-    assert!(liked_at < pl_at && pl_at < wave_at, "{page}");
+    assert!(wave_at < liked_at && liked_at < pl_at && pl_at < mix_at, "{page}");
+
+    // Compact/mobile width with liked + playlist: «Моя волна» -> «Любимые» -> user playlist.
+    let compact_all = texts(&st, 392.0);
+    let (w_c, l_c, p_c) = (
+        compact_all.rfind("Моя волна").unwrap(),
+        compact_all.find("5 треков").unwrap(),
+        compact_all.find("Ночной дрифт").unwrap(),
+    );
+    assert!(w_c < l_c && l_c < p_c, "{compact_all}");
+
+    // Compact/mobile width without liked: «Моя волна» -> user playlist -> lane.
+    st.library.playlists.clear();
+    let compact_no_liked = texts(&st, 392.0);
+    let (w_nl, p_nl, m_nl) = (
+        compact_no_liked.rfind("Моя волна").unwrap(),
+        compact_no_liked.find("Ночной дрифт").unwrap(),
+        compact_no_liked.find("Микс дня").unwrap(),
+    );
+    assert!(w_nl < p_nl && p_nl < m_nl, "{compact_no_liked}");
 }
 
 /// «Слушать снова» and «Новое для тебя» stand in columns of two songs,
@@ -536,19 +565,26 @@ fn a_playing_tile_and_mix_are_told() {
     use nikgob_view::{MixTitle, QueueOrigin};
     let mut st = ViewState::default();
     let tile = MixCard { id: MixId::Daylist, title: "Утро".into(), mix_title: None, kicker: String::new(), subtitle: String::new(), covers: Vec::new() };
+    let l = lane("Всё вперемешку");
     assert!(!tile_playing(&st, &tile));
-    st.player.status = Status::Playing;
-    st.player.origin = QueueOrigin::Mix(MixTitle::Custom("Утро".into()));
-    assert!(tile_playing(&st, &tile));
-    st.player.origin = QueueOrigin::Mix(MixTitle::Custom("Утро 2".into()));
-    assert!(!tile_playing(&st, &tile));
+    for status in [Status::Playing, Status::Buffering] {
+        st.player.status = status;
+        st.player.origin = QueueOrigin::Mix(MixTitle::Custom("Утро".into()));
+        assert!(tile_playing(&st, &tile));
+        let size = vec2(360.0, OF_DAY_H);
+        let result = click_card(false, size, pos2(OF_DAY_H / 2.0, OF_DAY_H / 2.0), |ui, out| {
+            cards::of_day(ui, Rect::from_min_size(egui::Pos2::ZERO, size), &tile, None, 0, tile_playing(&st, &tile), out);
+            None
+        });
+        assert_eq!(result, (None, vec![Command::Pause]));
+        st.player.origin = QueueOrigin::Mix(MixTitle::Custom("Утро 2".into()));
+        assert!(!tile_playing(&st, &tile));
+        st.player.origin = l.origin();
+        assert!(lane_playing(&st, &l), "started from its page, it plays though its click starts a wave");
+    }
     st.player.origin = QueueOrigin::Mix(MixTitle::Custom("Утро".into()));
     st.player.status = Status::Paused;
     assert!(!tile_playing(&st, &tile), "paused: at rest");
-    let l = lane("Всё вперемешку");
-    st.player.status = Status::Playing;
-    st.player.origin = l.origin();
-    assert!(lane_playing(&st, &l), "started from its page, it plays though its click starts a wave");
 }
 
 /// The daylist stands first among the tiles of the day, and alone it is
@@ -626,4 +662,189 @@ fn a_phone_mix_row_shows_about_two_cards_and_a_peek() {
     assert!(third < 392.0 && third + w > 392.0, "peek at {third}");
     // Let go one card on: the next card sits at the margin.
     assert!((compact_mix_left(16.0, 1, w, w + COMPACT_MIX_GAP) - 16.0).abs() < 0.01);
+}
+
+fn again_playlist(name: &str, count: u32) -> PlaylistCard {
+    PlaylistCard {
+        id: nikgob_view::PlaylistId::new(),
+        name: name.into(),
+        cover: None,
+        covers: Vec::new(),
+        track_count: count,
+        pinned: false,
+        cover_mode: Default::default(),
+        service: None,
+    }
+}
+
+#[test]
+fn listen_again_interleaves_and_renders_user_playlists() {
+    use AgainSlot as S;
+    assert_eq!(
+        interleave_listen_again(4, 2, SONG_LINES),
+        vec![S::Playlist(0), S::Track(0), S::Playlist(1), S::Track(1), S::Track(2), S::Track(3)]
+    );
+    assert_eq!(
+        interleave_listen_again(4, 2, COMPACT_SONG_LINES),
+        vec![S::Playlist(0), S::Track(0), S::Track(1), S::Playlist(1), S::Track(2), S::Track(3)]
+    );
+    assert_eq!(interleave_listen_again(0, 2, SONG_LINES), vec![S::Playlist(0), S::Playlist(1)]);
+    assert_eq!(interleave_listen_again(1, 3, COMPACT_SONG_LINES), [S::Playlist(0), S::Track(0), S::Playlist(1), S::Playlist(2)]);
+
+    // Section appears even when only playlists are present (and omits «Слушать всё»).
+    let mut only_pl = ViewState::default();
+    only_pl.home.history = true;
+    only_pl.home.listen_again_playlists = vec![again_playlist("Ночная трасса", 17)];
+    assert_eq!(sections(&only_pl.home, false, false), [Section::ListenAgain]);
+    let page = texts(&only_pl, 1280.0);
+    assert!(page.contains("Слушать снова"), "{page}");
+    assert!(page.contains("Ночная трасса") && page.contains("Плейлист · 17 треков"), "{page}");
+    assert!(!page.contains("Слушать всё"), "no Play all without tracks: {page}");
+
+    // With both tracks and playlists: both render visibly on desktop and mobile widths, with «Слушать всё».
+    let mut both = state(Vec::new(), false);
+    both.home.listen_again_playlists = vec![again_playlist("Ночная трасса", 17), again_playlist("Бег утром", 9)];
+    let desktop = texts(&both, 1280.0);
+    assert!(desktop.contains("Слушать всё"), "{desktop}");
+    assert!(desktop.contains("Ночная трасса") && desktop.contains("Плейлист · 17 треков"), "{desktop}");
+    assert!(desktop.contains("Бег утром") && desktop.contains("Плейлист · 9 треков"), "{desktop}");
+    assert!(desktop.contains("Song 0") && desktop.contains("Song 1"), "{desktop}");
+
+    for width in [360.0, 392.0] {
+        let mobile = texts(&both, width);
+        assert!(mobile.contains("Ночная трасса") && mobile.contains("Song 0") && mobile.contains("Song 1"), "{mobile}");
+        assert!(!mobile.contains("Бег утром"), "the next column should be off screen");
+    }
+}
+
+#[test]
+fn again_uses_the_playlist_id_and_the_requested_cover_mode() {
+    use nikgob_view::{Cover, PlaylistCoverMode, QueueOrigin};
+    let mut p = again_playlist("Morning", 4);
+    let mut st = ViewState::default();
+    st.player.status = Status::Playing;
+    st.player.origin = QueueOrigin::Playlist(p.name.clone());
+    assert_eq!(user_playlist_status(&st, &p), Status::Playing);
+    st.player.context_page = Some(Route::Playlist(nikgob_view::PlaylistId::new()));
+    assert_eq!(user_playlist_status(&st, &p), Status::Stopped);
+    st.player.context_page = Some(Route::Playlist(p.id));
+    assert_eq!(user_playlist_status(&st, &p), Status::Playing);
+
+    p.covers = (0..2).map(|i| Cover::web(format!("https://example.com/{i}"))).collect();
+    assert!(again_mosaic(&p).is_none());
+    p.cover_mode = PlaylistCoverMode::Collage;
+    let tiles = |p: &PlaylistCard, order: [usize; 4]| order.map(|i| p.covers[i].uri());
+    assert_eq!(again_mosaic(&p), Some(tiles(&p, [0, 1, 1, 0])));
+    p.covers.push(Cover::web("https://example.com/2"));
+    assert_eq!(again_mosaic(&p), Some(tiles(&p, [0, 1, 2, 0])));
+    p.covers.push(Cover::web("https://example.com/3"));
+    p.cover_mode = PlaylistCoverMode::Smart;
+    assert_eq!(again_mosaic(&p), Some(tiles(&p, [0, 1, 2, 3])));
+    p.cover_mode = PlaylistCoverMode::Custom;
+    p.cover = Some(Cover::web("https://example.com/custom"));
+    assert!(again_mosaic(&p).is_none());
+}
+
+/// Press without hovering first. An active card must already show its pause button.
+fn click_card(
+    phone: bool,
+    size: egui::Vec2,
+    pos: egui::Pos2,
+    mut draw: impl FnMut(&mut Ui, &mut Vec<Command>) -> Option<Route>,
+) -> (Option<Route>, Vec<Command>) {
+    let ctx = context();
+    crate::set_phone(&ctx, phone);
+    let mut out = Vec::new();
+    let mut nav = None;
+    for step in 0..4 {
+        let mut events = Vec::new();
+        if step >= 2 {
+            events.push(egui::Event::PointerMoved(pos));
+            events.push(egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: step == 2, modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            time: Some(f64::from(step) * 0.1),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            nav = draw(ui, &mut out).or(nav.take());
+        });
+    }
+    out.retain(|cmd| !matches!(cmd, Command::HomeMore(_)));
+    (nav, out)
+}
+
+#[test]
+fn buffering_keeps_the_pause_button_on_home_cards() {
+    use nikgob_view::{LIKED_PLAYLIST, QueueOrigin, RadioView};
+    let check = |st: &ViewState, index: usize, card: &str| {
+        let lanes: Vec<_> = st.home.lanes.iter().collect();
+        for width in [1280.0, COMPACT_MIX_PAGE] {
+            let grid = Grid::new(0.0, width);
+            let compact = width < COMPACT_BELOW;
+            let (w, gap) = if compact { (compact_mix_w(width), COMPACT_MIX_GAP) } else { (grid.tile(grid.cards_per_line()), GUTTER) };
+            let center = w - 8.0 - Size::M.height() / 2.0;
+            let pos = pos2(index as f32 * (w + gap) + center, HEADER_H + HEADER_GAP + center);
+            let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, HEADER_H + HEADER_GAP + w + cards::MIX_TEXT_H));
+            let mut pages = PageState::default();
+            let result = click_card(compact, rect.size(), pos, |ui, out| {
+                mix_row(ui, grid, rect, "mixes", liked_playlist(st), &st.home.top_playlists, &lanes, true, st, &mut pages, out)
+            });
+            assert_eq!(result, (None, vec![Command::Pause]), "{card} at {width}");
+            assert!(!pages.wants_bass, "no bass analysis while buffering");
+        }
+    };
+
+    let mut st = ViewState::default();
+    st.player.status = Status::Buffering;
+    st.queue.radio = Some(RadioView { wave: Some(Default::default()), ..Default::default() });
+    assert_eq!(wave_playing(&st, None), (true, true));
+    assert_eq!(wave_playing(&st, Some(nikgob_view::MixKey::Everything)), (false, false));
+    check(&st, 0, "wave");
+
+    // Keep each of the following cards next to the wave so it fits on a phone.
+    st.queue.radio = None;
+    st.player.origin = QueueOrigin::Liked;
+    st.library.playlists = vec![PlaylistCard { id: LIKED_PLAYLIST, ..again_playlist("Любимые", 3) }];
+    assert!(liked_playing(&st, &st.library.playlists[0]));
+    check(&st, 1, "liked");
+
+    st.library.playlists.clear();
+    st.home.lanes = vec![lane("Всё вперемешку")];
+    st.player.origin = st.home.lanes[0].origin();
+    cards::MixClick::List.choose(&mut st.prefs); // Only the button pauses in this mode.
+    check(&st, 1, "mix");
+
+    st.home.lanes.clear();
+    let p = again_playlist("Morning", 12);
+    st.player.origin = QueueOrigin::Playlist(p.name.clone());
+    st.player.context_page = Some(Route::Playlist(p.id));
+    assert!(status_active(user_playlist_status(&st, &p)));
+    assert!(!status_active(user_playlist_status(&st, &again_playlist("Morning", 12))));
+    st.home.top_playlists = vec![p];
+    check(&st, 1, "playlist");
+}
+
+#[test]
+fn again_cover_controls_playback_and_text_opens_without_playing() {
+    let p = again_playlist("Morning", 12);
+    for phone in [false, true] {
+        let click = |x, y, status| {
+            click_card(phone, vec2(360.0, 120.0), pos2(x, y), |ui, out| {
+                let cell = Rect::from_min_size(pos2(16.0, 16.0), vec2(328.0, ROW_H));
+                playlist_again_row(ui, cell, &p, status, true, out)
+            })
+        };
+        assert_eq!(click(44.0, 52.0, Status::Stopped), (None, vec![Command::PlayPlaylist { id: p.id, start: None, shuffle: false }]));
+        assert_eq!(click(44.0, 52.0, Status::Playing), (None, vec![Command::Pause]));
+        assert_eq!(click(44.0, 52.0, Status::Buffering), (None, vec![Command::Pause]));
+        assert_eq!(click(44.0, 52.0, Status::Paused), (None, vec![Command::Play]));
+        for y in [40.0, 64.0] {
+            assert_eq!(click(110.0, y, Status::Stopped), (Some(Route::Playlist(p.id)), Vec::new()));
+        }
+    }
 }

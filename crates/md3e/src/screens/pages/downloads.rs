@@ -572,7 +572,7 @@ fn torrent_share(ui: &mut Ui, state: &ViewState, pages: &mut PageState) {
         policy_rows(
             ui,
             "seed-off",
-            &[(words.seeding_off, words.enable.to_owned(), SettingId::NoSeed)],
+            &[(words.seeding_off, words.enable.to_owned(), SettingId::Preset(nikgob_view::presets::Area::Seeding))],
             pages,
         );
     } else {

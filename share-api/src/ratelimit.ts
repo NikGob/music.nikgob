@@ -132,6 +132,41 @@ export class SlidingWindowLimiter {
 		return this.buckets.size;
 	}
 
+	peek(key: string): { allowed: boolean; retryAfterSec: number; remaining: number } {
+		const now = Date.now();
+		this.cleanupChunkIfNeeded(now);
+
+		const bucket = this.buckets.get(key);
+		if (!bucket) {
+			return { allowed: true, retryAfterSec: 0, remaining: this.maxRequests };
+		}
+
+		const cutoff = now - this.windowMs;
+		let firstValid = 0;
+		while (firstValid < bucket.timestamps.length && bucket.timestamps[firstValid] <= cutoff) {
+			firstValid++;
+		}
+		if (firstValid > 0) {
+			bucket.timestamps.splice(0, firstValid);
+		}
+		if (bucket.timestamps.length === 0) {
+			this.buckets.delete(key);
+			return { allowed: true, retryAfterSec: 0, remaining: this.maxRequests };
+		}
+
+		if (bucket.timestamps.length >= this.maxRequests) {
+			const oldest = bucket.timestamps[0] ?? now;
+			const retryAfterSec = Math.max(1, Math.ceil((oldest + this.windowMs - now) / 1000));
+			return { allowed: false, retryAfterSec, remaining: 0 };
+		}
+
+		return {
+			allowed: true,
+			retryAfterSec: 0,
+			remaining: Math.max(0, this.maxRequests - bucket.timestamps.length)
+		};
+	}
+
 	check(key: string): { allowed: boolean; retryAfterSec: number; remaining: number } {
 		const now = Date.now();
 		this.cleanupChunkIfNeeded(now);
@@ -228,3 +263,12 @@ export const tvPairStartLimiter = new SlidingWindowLimiter(15, 10 * 60 * 1000);
 export const tvPairInfoLimiter = new SlidingWindowLimiter(30, 5 * 60 * 1000);
 export const tvPairApproveLimiter = new SlidingWindowLimiter(15, 10 * 60 * 1000);
 export const tvPairPollLimiter = new SlidingWindowLimiter(240, 5 * 60 * 1000);
+
+// Diagnostic log upload limits (`POST /api/logs/upload`)
+export const logUploadAuthFailLimiter = new SlidingWindowLimiter(20, 15 * 60 * 1000);
+export const logUploadBurstLimiter = new SlidingWindowLimiter(5, 10 * 60 * 1000);
+export const logUploadHourlyLimiter = new SlidingWindowLimiter(15, 60 * 60 * 1000);
+export const logUploadGlobalDailyLimiter = new SlidingWindowLimiter(
+	envPositiveInt('LOG_UPLOAD_DAILY_CAP', 60),
+	24 * 60 * 60 * 1000
+);

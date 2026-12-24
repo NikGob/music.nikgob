@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use egui::{Align, Align2, Area, CornerRadius, Id, Layout, Order, Pos2, Rect, Stroke, Ui, pos2, vec2};
+use egui::{Align2, Area, CornerRadius, Id, Order, Pos2, Rect, Stroke, Ui, pos2, vec2};
 use nikgob_md3e::{
     Elevation, Icon, Theme, TypeRole,
     components::{Button, IconButton, Size, Style},
@@ -18,6 +18,10 @@ use nikgob_view::{Command, UpdateStatus, ViewState};
 const MARGIN: f32 = 12.0;
 const FLOOR_GAP: f32 = 10.0;
 const TOP_BAR_CLEARANCE: f32 = crate::parts::BAR_H + 8.0;
+const ICON_SIZE: f32 = 18.0;
+const DETAIL_GAP: f32 = 12.0;
+const CLOSE_BTN_W: f32 = Size::Xs.height();
+const HEADER_CLOSE_GAP: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MobilePlacement {
@@ -57,7 +61,7 @@ pub(crate) fn show(
         return None;
     }
     let ctx = ui.ctx().clone();
-    let u = nikgob_core::i18n::update();
+    let u = nikgob_core::i18n::update_in(state.prefs.resolved_locale());
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
     let placement = compute_placement(full, top_inset, bottom_floor);
@@ -82,22 +86,16 @@ pub(crate) fn show(
                 .inner_margin(egui::Margin::symmetric(12, 10))
                 .show(ui, |ui| match &state.update.status {
                     UpdateStatus::Available(offer) => {
-                        ui.horizontal(|ui| {
-                            ui.add(Icon::Download.widget(false, s.primary, 18.0));
-                            ui.label(
-                                TypeRole::LabelLarge
-                                    .emphasized()
-                                    .rich(format!("{} v{}", u.available_short, offer.version), s.on_surface),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(IconButton::new(Icon::Close).id_salt("m-upd-close").size(Size::Xs))
-                                    .clicked()
-                                {
-                                    out.push(Command::DismissUpdate { skip_version: false });
-                                }
-                            });
-                        });
+                        if header_with_close(
+                            ui,
+                            Icon::Download,
+                            s.primary,
+                            format!("{} v{}", u.available_short, offer.version),
+                            s.on_surface,
+                            "m-upd-close",
+                        ) {
+                            out.push(Command::DismissUpdate { skip_version: false });
+                        }
 
                         if !offer.notes.is_empty() {
                             ui.add_space(4.0);
@@ -173,43 +171,22 @@ pub(crate) fn show(
                     UpdateStatus::Downloading { version, received, total } => {
                         let pct = state.update.status.download_percent();
                         let progress_detail = format_download_detail(*received, *total, pct);
-                        ui.horizontal(|ui| {
-                            ui.add(Icon::Download.widget(false, s.primary, 18.0));
-                            ui.label(
-                                TypeRole::LabelMedium
-                                    .emphasized()
-                                    .rich(format!("{} v{}", u.downloading, version), s.on_surface),
-                            );
-                            if !progress_detail.is_empty() {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        TypeRole::LabelMedium
-                                            .emphasized()
-                                            .rich(progress_detail, s.primary),
-                                    );
-                                });
-                            }
-                        });
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        download_header(ui, format!("{} v{version}", u.downloading), progress_detail);
                         ui.add_space(6.0);
                         paint_download_bar(ui, *received, *total, s.surface_container_highest, s.primary);
                     }
                     UpdateStatus::ReadyToInstall { version, .. } => {
-                        ui.horizontal(|ui| {
-                            ui.add(Icon::DownloadDone.widget(false, s.primary, 18.0));
-                            ui.label(
-                                TypeRole::LabelLarge
-                                    .emphasized()
-                                    .rich(format!("{} v{}", u.ready_title, version), s.on_surface),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(IconButton::new(Icon::Close).id_salt("m-upd-later").size(Size::Xs))
-                                    .clicked()
-                                {
-                                    out.push(Command::DismissUpdate { skip_version: false });
-                                }
-                            });
-                        });
+                        if header_with_close(
+                            ui,
+                            Icon::DownloadDone,
+                            s.primary,
+                            format!("{} v{}", u.ready_title, version),
+                            s.on_surface,
+                            "m-upd-later",
+                        ) {
+                            out.push(Command::DismissUpdate { skip_version: false });
+                        }
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
                             let install_label = if cfg!(target_os = "android") {
@@ -245,6 +222,66 @@ pub(crate) fn show(
                 });
         });
     Some(resp.response.rect)
+}
+
+// Measure and paint the very same galleys. Both lines use the text column
+// after the icon, even when a long version or byte count must wrap.
+fn banner_text(ui: &Ui, role: TypeRole, text: String, color: egui::Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = role.emphasized().job(text, color);
+    job.wrap.max_width = width.max(1.0);
+    job.wrap.overflow_character = None;
+    nikgob_md3e::typography::layout(ui.painter(), job)
+}
+
+fn download_header(ui: &mut Ui, title: String, detail: String) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let width = ui.available_width();
+    let inset = ICON_SIZE + 8.0;
+    let room = width - inset;
+    let title = banner_text(ui, TypeRole::LabelLarge, title, s.on_surface, room);
+    let detail = (!detail.is_empty()).then(|| banner_text(ui, TypeRole::LabelMedium, detail, s.primary, room));
+    let stacked = detail.as_ref().is_some_and(|d| {
+        title.rows.len() > 1 || d.rows.len() > 1 || title.size().x + DETAIL_GAP + d.size().x > room
+    });
+    let detail_h = detail.as_ref().map_or(0.0, |d| d.size().y);
+    let line_h = title.size().y.max(ICON_SIZE).max(if stacked { 0.0 } else { detail_h });
+    let height = if stacked { line_h + 2.0 + detail_h } else { line_h };
+    let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let cy = row.top() + line_h * 0.5;
+    let icon = Rect::from_center_size(pos2(row.left() + ICON_SIZE * 0.5, cy), vec2(ICON_SIZE, ICON_SIZE));
+    Icon::Download.widget(false, s.primary, ICON_SIZE).paint_at(ui, icon);
+    let x = row.left() + inset;
+    ui.painter().galley(pos2(x, cy - title.size().y * 0.5), title, s.on_surface);
+    if let Some(d) = detail {
+        let at = if stacked {
+            pos2(x, row.top() + line_h + 2.0)
+        } else {
+            pos2(row.right() - d.size().x, cy - d.size().y * 0.5)
+        };
+        ui.painter().galley(at, d, s.primary);
+    }
+}
+
+fn header_with_close(
+    ui: &mut Ui,
+    icon: Icon,
+    icon_color: egui::Color32,
+    title: String,
+    text_color: egui::Color32,
+    close_salt: &'static str,
+) -> bool {
+    let width = ui.available_width();
+    let inset = ICON_SIZE + 8.0;
+    let room = width - inset - HEADER_CLOSE_GAP - CLOSE_BTN_W;
+    let title = banner_text(ui, TypeRole::LabelLarge, title, text_color, room);
+    let height = title.size().y.max(Size::Xs.height());
+    let (row, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let cy = row.center().y;
+    let leading = Rect::from_center_size(pos2(row.left() + ICON_SIZE * 0.5, cy), vec2(ICON_SIZE, ICON_SIZE));
+    icon.widget(false, icon_color, ICON_SIZE).paint_at(ui, leading);
+    ui.painter().galley(pos2(row.left() + inset, cy - title.size().y * 0.5), title, text_color);
+    let close = Rect::from_center_size(pos2(row.right() - CLOSE_BTN_W * 0.5, cy), vec2(CLOSE_BTN_W, Size::Xs.height()));
+    ui.place(close, IconButton::new(Icon::Close).id_salt(close_salt).size(Size::Xs)).clicked()
 }
 
 fn compact_notes_preview(notes: &str, max_chars: usize) -> String {
@@ -364,5 +401,164 @@ mod tests {
         assert!(!banner_rect.intersects(mini_player), "must not overlap mobile mini-player");
         assert!(banner_rect.bottom() <= mini_player.top() - FLOOR_GAP + 0.5);
         assert!(p.bounds.top() >= top_bar.bottom());
+    }
+
+    fn collect_text_rects(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(txt) => {
+                out.push((
+                    txt.galley.text().to_owned(),
+                    txt.galley.rect.translate(txt.pos.to_vec2()),
+                ));
+            }
+            egui::Shape::Vec(shapes) => {
+                for s in shapes {
+                    collect_text_rects(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_banner(state: &ViewState, width: f32) -> (Option<Rect>, Vec<(String, Rect)>) {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+
+        let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 844.0));
+        let mut rect = None;
+        let mut texts = Vec::new();
+        for step in 0..2 {
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(full),
+                    time: Some(step as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    rect = show(ui, full, 24.0, full.bottom() - 80.0, state, &mut out);
+                },
+            );
+            done.textures_delta.clear();
+            texts.clear();
+            for clipped in &done.shapes {
+                collect_text_rects(&clipped.shape, &mut texts);
+            }
+        }
+        (rect, texts)
+    }
+
+    #[test]
+    fn downloading_banner_keeps_version_and_progress_separated_across_phone_widths() {
+        for lang in [nikgob_view::LangPref::Ru, nikgob_view::LangPref::En] {
+            for width in [360.0_f32, 392.0, 480.0] {
+                let mut state = ViewState::default();
+                state.prefs.language = lang;
+                state.update.status = UpdateStatus::Downloading {
+                    version: "0.2.4".into(),
+                    received: 14_260_633,
+                    total: Some(32_505_856),
+                };
+
+                let (banner_rect, texts) = render_banner(&state, width);
+                let banner = banner_rect.expect("downloading banner should render");
+
+                let title_rect = texts
+                    .iter()
+                    .find(|(t, _)| t.contains("v0.2.4"))
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("{lang:?} width={width}: missing version label in {texts:?}"));
+                let detail_rect = texts
+                    .iter()
+                    .find(|(t, _)| t == "43% · 13.6/31.0 MB")
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("{lang:?} width={width}: missing progress detail in {texts:?}"));
+
+                assert!(
+                    !title_rect.intersects(detail_rect),
+                    "{lang:?} width={width}: version {title_rect:?} overlaps progress {detail_rect:?}"
+                );
+                let distinct_lines = detail_rect.top() >= title_rect.bottom() + 1.0;
+                let horizontal_gap = detail_rect.left() - title_rect.right();
+                if distinct_lines {
+                    assert!((detail_rect.left() - title_rect.left()).abs() < 1.0, "stacked text must share an inset");
+                }
+                assert!(
+                    distinct_lines || horizontal_gap >= DETAIL_GAP - 0.5,
+                    "{lang:?} width={width}: version {title_rect:?} and progress {detail_rect:?} collided (gap={horizontal_gap:.1})"
+                );
+                assert!(
+                    banner.width() <= width - 2.0 * MARGIN + 0.5
+                        && title_rect.right() <= banner.right() - 11.5 && detail_rect.right() <= banner.right() - 11.5,
+                    "{lang:?} width={width}: labels overflowed banner {banner:?}: title={title_rect:?}, detail={detail_rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_version_and_three_digit_percentage_wrap_inside_the_phone_card() {
+        for lang in [nikgob_view::LangPref::Ru, nikgob_view::LangPref::En] {
+            let mut state = ViewState::default();
+            state.prefs.language = lang;
+            let version = "2026.12.22-release-candidate.123456";
+            state.update.status = UpdateStatus::Downloading {
+                version: version.into(), received: 128 << 20, total: Some(128 << 20),
+            };
+            for width in [360.0, 392.0] {
+                let (banner, texts) = render_banner(&state, width);
+                let banner = banner.unwrap();
+                let (_, title) = texts.iter().find(|(t, _)| t.contains(version)).expect("full version");
+                let (_, detail) = texts.iter().find(|(t, _)| t == "100% · 128.0/128.0 MB").expect("full progress");
+                assert!(title.bottom() < detail.top() && (title.left() - detail.left()).abs() < 1.0);
+                assert!(banner.contains_rect(*title) && banner.contains_rect(*detail));
+                assert!(banner.width() <= width - 2.0 * MARGIN + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn available_and_ready_headers_keep_clearance_from_close_button_at_360dp() {
+        for lang in [nikgob_view::LangPref::Ru, nikgob_view::LangPref::En] {
+            for status in [
+                UpdateStatus::Available(nikgob_view::ReleaseOffer {
+                    version: "0.2.4".into(),
+                    tag: "v0.2.4".into(),
+                    notes: String::new(),
+                    html_url: String::new(),
+                    asset_name: None,
+                    asset_url: None,
+                    asset_size: None,
+                    sha256: None,
+                    can_auto_install: true,
+                }),
+                UpdateStatus::ReadyToInstall {
+                    version: "0.2.4".into(),
+                    file_path: Default::default(),
+                    html_url: String::new(),
+                },
+            ] {
+                let mut state = ViewState::default();
+                state.prefs.language = lang;
+                state.update.status = status;
+
+                let (banner_rect, texts) = render_banner(&state, 360.0);
+                let banner = banner_rect.expect("banner should render");
+                let title_rect = texts
+                    .iter()
+                    .find(|(t, _)| t.contains("v0.2.4"))
+                    .map(|(_, r)| *r)
+                    .unwrap_or_else(|| panic!("{lang:?}: missing header label in {texts:?}"));
+                let close_left = banner.right() - 12.0 - CLOSE_BTN_W;
+                assert!(
+                    title_rect.right() <= close_left - 8.0,
+                    "{lang:?}: header {title_rect:?} too close to close button at x={close_left}"
+                );
+            }
+        }
     }
 }

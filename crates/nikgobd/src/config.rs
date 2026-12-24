@@ -85,7 +85,10 @@ impl Config {
             prefix.push("netwatch::netmon::windows=error");
         }
         if !self.log.contains("iroh::socket::transports") && !self.log.contains("iroh=") {
-            prefix.push("iroh::socket::transports=warn");
+            prefix.push("iroh=warn");
+        }
+        if !self.log.contains("tracing::span") && !self.log.contains("tracing=") {
+            prefix.push("tracing::span=warn");
         }
         let trimmed = self.log.trim();
         if prefix.is_empty() {
@@ -333,11 +336,14 @@ mod tests {
     #[test]
     fn log_filters_silence_netwatch_windows_warnings_unless_overridden() {
         let cfg = Config::default();
-        assert_eq!(cfg.log_filters(), "netwatch::netmon::windows=error,iroh::socket::transports=warn,info");
+        assert_eq!(cfg.log_filters(), "netwatch::netmon::windows=error,iroh=warn,tracing::span=warn,info");
         let custom = Config { log: "debug,netwatch::netmon::windows=warn".into(), ..Config::default() };
-        assert_eq!(custom.log_filters(), "iroh::socket::transports=warn,debug,netwatch::netmon::windows=warn");
-        let both = Config { log: "debug,netwatch::netmon::windows=warn,iroh=debug".into(), ..Config::default() };
-        assert_eq!(both.log_filters(), "debug,netwatch::netmon::windows=warn,iroh=debug");
+        assert_eq!(custom.log_filters(), "iroh=warn,tracing::span=warn,debug,netwatch::netmon::windows=warn");
+        let all = Config {
+            log: "debug,netwatch::netmon::windows=warn,iroh=debug,tracing::span=debug".into(),
+            ..Config::default()
+        };
+        assert_eq!(all.log_filters(), "debug,netwatch::netmon::windows=warn,iroh=debug,tracing::span=debug");
     }
 
     #[test]

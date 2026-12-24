@@ -53,11 +53,11 @@ pub const ALL: &[SettingId] = {
         DownloadSource(Src::Tidal), DownloadSource(Src::Monochrome), DownloadSource(Src::Squidify), DownloadSource(Src::Archive), DownloadSource(Src::Bandcamp),
         DownloadSource(Src::Soundcloud), DownloadSource(Src::Dogmazic), DownloadSource(Src::JioSaavn), DownloadSource(Src::Junkyard),
         LikeDownload, UpgradeBar, UpgradeEvery, OpusBitrate, UpgradeAuto, YoutubeFallback, FakeFlac, FakeRestore, Soulseek, SoulseekShare, Prowlarr,
-        Preset(Area::Seeding), NoSeed, SeedLimit, SeedDays, SeedRatio, DownloadLimit, UploadLimit, SoulseekUpload,
+        Preset(Area::Seeding), SeedLimit, SeedDays, SeedRatio, DownloadLimit, UploadLimit, SoulseekUpload,
         // Межсеть.
         MeshEnabled, MeshDevices, MeshNearby, MeshKeepMasters, CloudBackupEnabled, CloudBackupProvider, CloudBackupAccount, CloudBackupLimit,
         // Система.
-        UserName, AppUpdates, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
+        UserName, AppUpdates, DiagnosticLogs, Autostart, AutostartHidden, ProtocolNikgob, ProtocolSpotify,
         LowBandwidth, NetBgRecs, NetBgEnrichment, NetBgUpgrades, NetBgPreviews,
         Preset(Area::Load), FpsLimit, TrayKeepWindow, AutoDownloads, StreamAnalysis, LyricsSeparate, LyricsDeep,
         LyricsWordsAll, ToastTime, DownloadToasts, LibraryDir, MastersDir, Inbox, Trash, ExportData, FirstRun,
@@ -190,7 +190,7 @@ impl SettingId {
             | SoulseekUpload => TAB_DOWNLOADS,
             MeshEnabled | MeshDevices | MeshNearby | MeshKeepMasters
             | CloudBackupEnabled | CloudBackupProvider | CloudBackupAccount | CloudBackupLimit => TAB_NET,
-            UserName | AppUpdates | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
+            UserName | AppUpdates | DiagnosticLogs | Autostart | AutostartHidden | ProtocolNikgob | ProtocolSpotify
             | LowBandwidth | NetBgRecs | NetBgEnrichment | NetBgUpgrades | NetBgPreviews
             | FpsLimit | TrayKeepWindow | AutoDownloads | StreamAnalysis | LyricsSeparate
             | LyricsDeep | LyricsWordsAll | ToastTime | DownloadToasts | LibraryDir | MastersDir | Inbox | Trash | ExportData | FirstRun
@@ -234,8 +234,8 @@ impl SettingId {
             | DownloadSource(_) | LikeDownload | UpgradeEvery | NoSeed | DownloadLimit
             // Межсеть: devices/phone connect.
             | MeshEnabled | MeshDevices | MeshNearby
-            // Система: greeting name, updates, autostart, data saver, performance preset, notifications, library folder & trash.
-            | UserName | AppUpdates | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
+            // Система: greeting name, updates, diagnostics, autostart, data saver, performance preset, notifications, library folder & trash.
+            | UserName | AppUpdates | DiagnosticLogs | Autostart | AutostartHidden | LowBandwidth | DownloadToasts | LibraryDir | Trash | Preset(_) => Level::Simple,
             LyricsUi | LyricsGpu | LyricsModelsAuto | MusicBrainz | AcoustId
             | BackgroundCountsLess | ProfilesSplit | GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste
             | DislikeInRecs | DemoProfile => Level::Dev,
@@ -286,6 +286,8 @@ impl SettingId {
             GraphServices | GraphOpenData | GraphPersonal | LibraryAsTaste => GraphUse,
             BackgroundCountsLess | ProfilesSplit => ProfileNames,
             DislikeInRecs => DislikeButton,
+            // No separate «Не раздавать» toggle row: owned by the Seeding preset.
+            NoSeed => Preset(v::presets::Area::Seeding),
             other => other,
         }
     }
@@ -521,6 +523,7 @@ impl SettingId {
             NetBgUpgrades => l.net_bg_upgrades,
             NetBgPreviews => l.net_bg_previews,
             AppUpdates => l.app_updates,
+            DiagnosticLogs => l.diagnostic_logs,
             CloudBackupEnabled => l.cloud_backup_enabled,
             CloudBackupProvider => l.cloud_backup_provider,
             CloudBackupAccount => l.cloud_backup_account,
@@ -708,6 +711,7 @@ impl SettingId {
             NetBgUpgrades => h.net_bg_upgrades,
             NetBgPreviews => h.net_bg_previews,
             AppUpdates => h.app_updates,
+            DiagnosticLogs => h.diagnostic_logs,
             CloudBackupEnabled => h.cloud_backup_enabled,
             CloudBackupProvider => h.cloud_backup_provider,
             CloudBackupAccount => h.cloud_backup_account,

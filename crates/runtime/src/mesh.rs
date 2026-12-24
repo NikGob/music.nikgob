@@ -65,6 +65,8 @@ pub(crate) struct MeshKeep {
     detail_in_flight: bool,
     /// Pending coalesced detail refresh requested while one was in flight (`bool` = full world rebuild).
     detail_again: Option<bool>,
+    /// Monotonic sequence counter for QR / deep-link [`nikgob_view::PendingMeshJoin`] confirmations.
+    pending_join_seq: u64,
 }
 
 /// The pins as the view shows them.
@@ -346,6 +348,7 @@ impl Worker {
         if let Some(path) = self.settings_path.clone() {
             match Settings::load(&path) {
                 Ok(s) => {
+                    self.mesh.profile_updated = s.mesh.profile_updated.iter().map(|(k, v)| (k.clone(), *v)).collect();
                     self.mesh.settings = s.mesh;
                     self.mesh.configurable = true;
                 }
@@ -487,6 +490,8 @@ impl Worker {
         }
         self.mesh.rows.retain(|r| !ids.contains(&r.id));
         self.mesh.paused.retain(|p| !ids.contains(p));
+        self.mesh.sync.retain(|k, _| !ids.contains(k));
+        self.mesh.profile_updated.retain(|k, _| !ids.contains(k));
         if self.mesh.ask.as_ref().is_some_and(|a| ids.contains(&a.node_id)) {
             self.mesh.ask = None;
         }
@@ -517,6 +522,29 @@ impl Worker {
                 }
             }
         }
+    }
+
+    /// Stores a Mesh invite arrived via QR / deep link (`nikgob://pair...` or
+    /// `https://music.nikgob.com/pair#...`) for explicit user confirmation.
+    /// Never auto-joins silently.
+    pub(crate) fn open_mesh_pair_ticket(&mut self, ticket: String) {
+        let Some(info) = crate::streams::open_link::inspect_mesh_ticket(&ticket) else {
+            self.toast_err(nikgob_core::i18n::mesh_in(self.locale()).not_a_ticket, None);
+            return;
+        };
+        if nikgob_library::now_ms() >= info.expires_ms {
+            self.toast_err(nikgob_core::i18n::mesh_in(self.locale()).invite_expired, None);
+            return;
+        }
+        self.mesh.pending_join_seq = self.mesh.pending_join_seq.wrapping_add(1);
+        let seq = self.mesh.pending_join_seq;
+        self.publish(move |s| {
+            s.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
+                ticket: info.ticket,
+                host_hint: info.host_hint,
+                seq,
+            });
+        });
     }
 
     pub(crate) fn mesh_command(&mut self, c: Command) {
@@ -556,7 +584,12 @@ impl Worker {
                 } else {
                     let Some(mut row) = self.mesh.rows.iter().find(|r| r.id == node_id).cloned() else { return };
                     row.profile = profile.key();
-                    self.mesh.profile_updated.insert(node_id, now);
+                    self.mesh.profile_updated.insert(node_id.clone(), now);
+                    let id_for_edit = node_id;
+                    self.mesh_edit(move |m| {
+                        let prev = m.profile_updated.insert(id_for_edit, now);
+                        prev != Some(now)
+                    });
                     self.mesh_put(vec![row]);
                     self.mesh_publish();
                 }
@@ -579,6 +612,7 @@ impl Worker {
                 let now = nikgob_library::now_ms();
                 let had_owners = self.mesh.online_owners();
                 let mut write = rows_to_write(&snap, &self.mesh.rows, now);
+                let mut updated_peers: Vec<(String, i64)> = Vec::new();
                 // Persist peer-chosen (or default ring-holder) profiles reported via presence.
                 for n in &snap.nodes {
                     let v = &n.view;
@@ -588,6 +622,7 @@ impl Worker {
                     if peer_wins {
                         if v.profile_updated_ms > 0 {
                             self.mesh.profile_updated.insert(v.id.clone(), v.profile_updated_ms);
+                            updated_peers.push((v.id.clone(), v.profile_updated_ms));
                         }
                         let key = v.profile.key();
                         if let Some(w) = write.iter_mut().find(|r| r.id == v.id) {
@@ -600,9 +635,48 @@ impl Worker {
                         }
                     }
                 }
-                let gone = rows_gone(&snap, &self.mesh.rows, &self.mesh.forgetting);
-                self.mesh_put(write);
-                self.mesh_remove(&gone);
+                let was_paired = self.mesh.live.as_ref().is_some_and(|l| l.paired);
+                if was_paired && !snap.paired {
+                    self.mesh.forgetting.clear();
+                    self.mesh.sent.clear();
+                    self.mesh.ask = None;
+                    self.mesh.sync.clear();
+                    self.mesh.profile_updated.clear();
+                    if !self.mesh.settings.profile_updated.is_empty() {
+                        self.mesh_edit(|m| {
+                            let had = !m.profile_updated.is_empty();
+                            m.profile_updated.clear();
+                            had
+                        });
+                    }
+                    let all_ids: Vec<String> = self.mesh.rows.iter().map(|r| r.id.clone()).collect();
+                    self.mesh_remove(&all_ids);
+                } else {
+                    let gone = rows_gone(&snap, &self.mesh.rows, &self.mesh.forgetting);
+                    if !updated_peers.is_empty() || !gone.is_empty() {
+                        let gone_set = gone.clone();
+                        for g in &gone_set {
+                            self.mesh.profile_updated.remove(g);
+                        }
+                        self.mesh_edit(move |m| {
+                            let mut changed = false;
+                            for (id, ts) in updated_peers {
+                                if m.profile_updated.get(&id).copied().unwrap_or(0) < ts {
+                                    m.profile_updated.insert(id, ts);
+                                    changed = true;
+                                }
+                            }
+                            for g in gone_set {
+                                if m.profile_updated.remove(&g).is_some() {
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        });
+                    }
+                    self.mesh_put(write);
+                    self.mesh_remove(&gone);
+                }
                 self.mesh.sent.retain(|id| snap.nodes.iter().any(|n| n.view.id == *id));
                 if snap.pairing != MeshPairing::Idle {
                     self.mesh.failed = None;
@@ -631,13 +705,16 @@ impl Worker {
                 let id_for_edit = node_id.clone();
                 let pins_for_edit = pins.clone();
                 self.mesh_edit(move |m| {
-                    let changed = set_pins(&mut m.pins, &id_for_edit, &pins_for_edit);
-                    if is_this && (changed || m.profile_updated_ms < now) {
-                        m.profile_updated_ms = now;
-                        true
-                    } else {
-                        changed
+                    let mut changed = set_pins(&mut m.pins, &id_for_edit, &pins_for_edit);
+                    if is_this {
+                        if changed || m.profile_updated_ms < now {
+                            m.profile_updated_ms = now;
+                            changed = true;
+                        }
+                    } else if m.profile_updated.insert(id_for_edit, now) != Some(now) {
+                        changed = true;
                     }
+                    changed
                 });
                 if is_this {
                     self.mesh_forward(Command::MeshSetPins { node_id, pins });
@@ -684,6 +761,40 @@ impl Worker {
                     self.mesh.sync.insert(node_id, sync);
                     self.mesh_publish();
                 }
+            }
+            Command::ClearPendingMeshJoin { seq } => {
+                let matches = self.state.read().pending_mesh_join.as_ref().is_some_and(|p| p.seq == seq);
+                if matches {
+                    self.publish(move |s| {
+                        if s.pending_mesh_join.as_ref().is_some_and(|p| p.seq == seq) {
+                            s.pending_mesh_join = None;
+                        }
+                    });
+                }
+            }
+            Command::MeshRotateKey => {
+                if self.mesh.link.is_none() || !self.state.read().mesh.ring_holder {
+                    return;
+                }
+                self.mesh.forgetting.clear();
+                self.mesh.sent.clear();
+                self.mesh.ask = None;
+                self.mesh.sync.clear();
+                self.mesh.profile_updated.clear();
+                if !self.mesh.settings.profile_updated.is_empty() {
+                    self.mesh_edit(|m| {
+                        let had = !m.profile_updated.is_empty();
+                        m.profile_updated.clear();
+                        had
+                    });
+                }
+                self.mesh_forward(Command::MeshRotateKey);
+            }
+            Command::MeshLeave => {
+                if self.mesh.link.is_none() || !self.state.read().mesh.paired {
+                    return;
+                }
+                self.mesh_forward(Command::MeshLeave);
             }
             c @ (Command::MeshPairNearby { .. }
             | Command::MeshCreateInvite { .. }
@@ -1346,5 +1457,94 @@ mod tests {
         assert!(w.mesh.reload_at.is_none());
         assert_eq!(w.library_load.seq(), lib_before + 1);
         assert_eq!(w.home_build.asked_seq(), home_asked_before + 1);
+    }
+
+    #[test]
+    fn mesh_rotate_key_and_leave_forward_and_clean_stale_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let state = Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default()));
+        let (internal_tx, _internal_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            state.clone(),
+            Arc::new(|| {}),
+            internal_tx,
+        );
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::<Command>::new()));
+        let sent_ref = sent.clone();
+        w.mesh.link = Some(Arc::new(move |c| sent_ref.lock().push(c)));
+
+        // Pair with one peer as ring holder.
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_holder: true,
+            nodes: vec![node("pi", "Living Room Pi", true)],
+            ..MeshSnapshot::default()
+        })));
+        assert_eq!(lib.nodes().unwrap().len(), 1);
+        assert_eq!(state.read().mesh.nodes.len(), 1);
+
+        // MeshRotateKey forwards to the service; the rotated snapshot clears old rows.
+        w.mesh_command(Command::MeshRotateKey);
+        assert_eq!(*sent.lock(), vec![Command::MeshRotateKey]);
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_holder: true,
+            nodes: Vec::new(),
+            ..MeshSnapshot::default()
+        })));
+        assert!(lib.nodes().unwrap().is_empty(), "rotated ring drops old peers from DB");
+        assert!(state.read().mesh.nodes.is_empty());
+
+        // Re-add a peer, then MeshLeave clears DB rows even though paired becomes false.
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_holder: false,
+            nodes: vec![node("pc", "Desktop", true)],
+            ..MeshSnapshot::default()
+        })));
+        assert_eq!(lib.nodes().unwrap().len(), 1);
+
+        // Non-holder cannot rotate key.
+        sent.lock().clear();
+        w.mesh_command(Command::MeshRotateKey);
+        assert!(sent.lock().is_empty(), "non-holder must not forward MeshRotateKey");
+
+        // MeshLeave while service link is absent must NOT wipe rows or view (prevents disk desync).
+        let saved_link = w.mesh.link.take();
+        w.mesh_command(Command::MeshLeave);
+        assert!(sent.lock().is_empty());
+        assert_eq!(lib.nodes().unwrap().len(), 1, "DB rows must stay intact when service is down");
+        assert!(state.read().mesh.paired);
+        w.mesh.link = saved_link;
+
+        // Leave works for any paired device (Owner or Guest) once the service confirms `paired: false`.
+        w.mesh_command(Command::MeshLeave);
+        assert_eq!(*sent.lock(), vec![Command::MeshLeave]);
+        // Before service confirms disk wipe, rows remain intact (if disk wipe fails, state stays consistent).
+        assert_eq!(lib.nodes().unwrap().len(), 1);
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: false,
+            ring_holder: false,
+            nodes: Vec::new(),
+            ..MeshSnapshot::default()
+        })));
+        assert!(lib.nodes().unwrap().is_empty(), "confirmed leave must clear persisted peer rows");
+        assert!(!state.read().mesh.paired);
+        assert!(state.read().mesh.nodes.is_empty());
     }
 }

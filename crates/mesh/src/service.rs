@@ -56,8 +56,10 @@ mod service_pair;
 use service_links::{accept_loop, browse_loop, dial_loop};
 use service_pair::{HostRef, ViewStamp, network_snapshot, sleep_opt};
 
-/// A link sends its presence at least this often…
+/// A link sends its presence at least this often to `0.2.4+` peers…
 const HEARTBEAT: Duration = Duration::from_secs(25);
+/// …and every 5 s to pre-`0.2.4` peers whose `OFFLINE_AFTER` is still 15 s.
+const LEGACY_HEARTBEAT: Duration = Duration::from_secs(5);
 /// …and a link that hears nothing for this long is dropped (offline).
 const OFFLINE_AFTER: Duration = Duration::from_secs(75);
 /// A control frame write must complete within this or the link is dropped.
@@ -103,7 +105,7 @@ fn now_ms() -> i64 {
 }
 
 /// The control link's messages (ALPN `nikgob/ctl/1`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum Ctl {
     /// The first message both ways: the ring, every certificate and
@@ -114,7 +116,44 @@ enum Ctl {
     Refuse { reason: String, revoked: Vec<Revocation> },
     Presence { presence: Presence },
     /// The ring changed (a device paired, renamed by the holder, forgotten).
-    Ring { certs: Vec<Cert>, revoked: Vec<Revocation> },
+    /// Optionally carries `ring_key` (hex of 32-byte Ed25519 secret) ONLY on
+    /// targeted updates to an authenticated `Owner` peer that lacks `ring.key`.
+    /// Older `0.2.3` peers ignore unknown JSON fields safely.
+    Ring {
+        certs: Vec<Cert>,
+        revoked: Vec<Revocation>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ring_key: Option<String>,
+    },
+}
+
+impl std::fmt::Debug for Ctl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello { ring, certs, revoked, presence } => f
+                .debug_struct("Hello")
+                .field("ring", ring)
+                .field("certs", &certs.len())
+                .field("revoked", &revoked.len())
+                .field("presence", presence)
+                .finish(),
+            Self::Refuse { reason, revoked } => f
+                .debug_struct("Refuse")
+                .field("reason", reason)
+                .field("revoked", &revoked.len())
+                .finish(),
+            Self::Presence { presence } => f
+                .debug_struct("Presence")
+                .field("presence", presence)
+                .finish(),
+            Self::Ring { certs, revoked, ring_key } => f
+                .debug_struct("Ring")
+                .field("certs", &certs.len())
+                .field("revoked", &revoked.len())
+                .field("ring_key", &ring_key.as_ref().map(|_| "<redacted>"))
+                .finish(),
+        }
+    }
 }
 
 /// Why pairing a nearby device failed: a wrong code (its window shakes,
@@ -209,6 +248,8 @@ struct State {
     /// Addresses the runtime keeps for the paired devices.
     known: HashMap<PublicKey, SocketAddr>,
     pairing: MeshPairing,
+    pairing_gen: u64,
+    pairing_task: Option<tokio::task::JoinHandle<()>>,
     invite: Option<Invite>,
     code: Option<Code>,
     error: Option<MeshServiceError>,
@@ -345,9 +386,17 @@ fn ticket_on_lan(text: &str) -> Result<Ticket, MeshTicketError> {
     Ok(t)
 }
 
-/// A ticket's text, checked: decodes, not expired.
+/// A ticket's text, checked: decodes (directly or extracted from a pairing
+/// URL / `nikgobd pair` command), not expired.
 fn ticket_of(text: &str) -> Result<Ticket, MeshTicketError> {
-    let t = Ticket::decode(text).map_err(ticket_failure)?;
+    let t = match Ticket::decode(text) {
+        Ok(t) => t,
+        Err(ticket::TicketError::NotATicket) => {
+            let extracted = ticket::extract(text).ok_or(MeshTicketError::NotATicket)?;
+            Ticket::decode(&extracted).map_err(ticket_failure)?
+        }
+        Err(e) => return Err(ticket_failure(e)),
+    };
     if t.expired(now_ms()) {
         return Err(MeshTicketError::Expired);
     }
@@ -382,6 +431,34 @@ fn pair_failure(e: &PairError) -> MeshPairingError {
     }
 }
 
+/// Validates and persists `ring.key` from a pairing [`Grant`]:
+/// - ONLY accepted when `ring.me.scope == MeshScope::Owner`,
+/// - decoded to exact 32 bytes and verified against `ring.public`,
+/// - written atomically with mode `0600`.
+/// For non-Owner (Guest) or missing/invalid keys, deletes any stale local
+/// `ring.key`. Never logs secret key material.
+fn persist_grant_ring_key(paths: &MeshPaths, ring: &Ring, raw: Option<&str>) -> Option<SecretKey> {
+    keys::remove_ring_key_backup(paths);
+    if ring.me.scope != MeshScope::Owner {
+        keys::remove_ring_key(paths);
+        return None;
+    }
+    let Some(raw) = raw else {
+        keys::remove_ring_key(paths);
+        return None;
+    };
+    let Some(rk) = keys::decode_ring_key(raw, &ring.public) else {
+        log::warn!("mesh: ignoring invalid ring key in pairing grant");
+        keys::remove_ring_key(paths);
+        return None;
+    };
+    if let Err(e) = keys::write_ring_key(paths, &rk) {
+        log::error!("mesh: cannot write ring.key: {e}");
+        return None;
+    }
+    Some(rk)
+}
+
 /// `nikgobd pair <ticket>` with no instance running.
 pub(crate) async fn join_offline(paths: &MeshPaths, name: &str, kind: MeshKind, text: &str) -> Result<String, String> {
     let s = mesh();
@@ -397,6 +474,7 @@ pub(crate) async fn join_offline(paths: &MeshPaths, name: &str, kind: MeshKind, 
     let (grant, holder_name) = out.map_err(|e| e.user_message())?;
     let ring = Ring::received(&grant.ring, &key.public(), grant.cert, &grant.members, &grant.revoked).map_err(|e| e.to_string())?;
     ring.save(&paths.ring()).map_err(|e| e.to_string())?;
+    let _ = persist_grant_ring_key(paths, &ring, grant.ring_key.as_deref());
     Ok(holder_name)
 }
 
@@ -433,7 +511,7 @@ impl Shared {
             Ok(r) => r,
             Err(RingError::Revoked) => {
                 log::warn!("mesh: this device was forgotten by its ring");
-                keys::wipe_ring(&paths);
+                let _ = keys::wipe_ring(&paths);
                 None
             }
             Err(e) => {
@@ -441,17 +519,48 @@ impl Shared {
                 None
             }
         };
-        let ring_key = match (&ring, keys::read_key(&paths.ring_key())) {
-            (Some(r), Ok(Some(k))) if k.public() == r.public => Some(k),
-            (Some(_), Ok(Some(_))) => {
-                log::warn!("mesh: ring.key is not the ring's; not the ring holder");
+        let ring_key = match &ring {
+            Some(r) if r.me.scope != MeshScope::Owner => {
+                keys::remove_ring_key(&paths);
+                keys::remove_ring_key_backup(&paths);
                 None
             }
-            (_, Err(e)) => {
-                log::warn!("mesh: ring.key: {e}");
-                None
-            }
-            _ => None,
+            Some(r) => match keys::read_key(&paths.ring_key()) {
+                Ok(Some(k)) if k.public() == r.public => {
+                    keys::remove_ring_key_backup(&paths);
+                    Some(k)
+                }
+                Ok(other) => match keys::read_key(&paths.ring_key_backup()) {
+                    Ok(Some(bak)) if bak.public() == r.public => {
+                        log::warn!("mesh: recovering ring.key from interrupted rotation backup");
+                        match keys::write_ring_key(&paths, &bak) {
+                            Ok(()) => keys::remove_ring_key_backup(&paths),
+                            Err(e) => log::error!("mesh: cannot restore ring.key from backup: {e}"),
+                        }
+                        Some(bak)
+                    }
+                    _ => {
+                        if other.is_some() {
+                            log::warn!("mesh: ring.key is not the ring's; not the ring holder");
+                        }
+                        None
+                    }
+                },
+                Err(e) => {
+                    log::warn!("mesh: ring.key: {e}");
+                    match keys::read_key(&paths.ring_key_backup()) {
+                        Ok(Some(bak)) if bak.public() == r.public => {
+                            log::warn!("mesh: recovering ring.key from backup after read error");
+                            if keys::write_ring_key(&paths, &bak).is_ok() {
+                                keys::remove_ring_key_backup(&paths);
+                            }
+                            Some(bak)
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            None => None,
         };
         if ring.is_some() {
             log::info!("mesh: in a ring{}", if ring_key.is_some() { " (its holder)" } else { "" });
@@ -472,6 +581,8 @@ impl Shared {
             table: Table::default(),
             known: HashMap::new(),
             pairing: MeshPairing::Idle,
+            pairing_gen: 0,
+            pairing_task: None,
             invite: None,
             code: None,
             error: None,
@@ -535,6 +646,17 @@ impl Shared {
 
     fn notify(&self) {
         self.changed.notify_one();
+    }
+
+    pub(super) fn sync_presence_holder(&self, holder: bool) {
+        self.presence.send_if_modified(|cur| {
+            if cur.holder == holder {
+                false
+            } else {
+                cur.holder = holder;
+                true
+            }
+        });
     }
 
     /// The map's numbers of what each device holds of its plan: kept for
@@ -816,6 +938,23 @@ impl Shared {
         p
     }
 
+    fn finish_pairing(&self, pair_gen: u64, p: MeshPairing) {
+        let updated = {
+            let mut s = self.state.lock();
+            if s.pairing_gen != pair_gen {
+                false
+            } else {
+                s.pairing = p;
+                s.pairing_task = None;
+                true
+            }
+        };
+        if updated {
+            self.notify();
+        }
+    }
+
+    #[allow(dead_code)]
     fn set_pairing(&self, p: MeshPairing) {
         self.state.lock().pairing = p;
         self.notify();
@@ -881,6 +1020,8 @@ impl Shared {
             self.admit_locked(&mut s, &mut made, joiner, name, kind, invite)
         };
         if made {
+            self.write_code_file();
+            self.sync_presence_holder(true);
             self.reannounce();
         }
         if out.is_ok() {
@@ -926,8 +1067,9 @@ impl Shared {
         }
         let mut ring = current.clone();
         let node = joiner.to_string();
-        let after = ring.revoked.iter().filter(|r| r.node == node).map(|r| r.revoked_ms + 1).max().unwrap_or(0);
-        let cert = Cert::issue(&rk, joiner, name, kind, scope, now_ms().max(after));
+        let after_rev = ring.revoked.iter().filter(|r| r.node == node).map(|r| r.revoked_ms + 1).max().unwrap_or(0);
+        let after_cert = ring.members.iter().filter(|c| c.node == node).map(|c| c.issued_ms + 1).max().unwrap_or(0);
+        let cert = Cert::issue(&rk, joiner, name, kind, scope, now_ms().max(after_rev).max(after_cert));
         ring.admit(cert.clone());
         // Granted only once the ring with it is on disk: never a certificate
         // the holder would no longer know after a restart.
@@ -935,7 +1077,14 @@ impl Shared {
             log::error!("mesh: cannot write ring.json: {e}");
             return Err(Refusal::Internal);
         }
-        let grant = Grant { ring: ring.public.to_string(), cert, members: ring.members.clone(), revoked: ring.revoked.clone() };
+        let ring_key = (cert.scope == MeshScope::Owner).then(|| hex(&rk.to_bytes()));
+        let grant = Grant {
+            ring: ring.public.to_string(),
+            cert,
+            members: ring.members.clone(),
+            revoked: ring.revoked.clone(),
+            ring_key,
+        };
         s.ring = Some(ring);
         if invite.is_some() {
             // Spent; the window that showed it hears of the device at once
@@ -946,19 +1095,26 @@ impl Shared {
         Ok(grant)
     }
 
-    /// Keeps the ring a holder gave this device.
+    /// Keeps the ring a holder gave this device. Holds `self.state.lock()`
+    /// across the paired-check, disk writes, and state mutation so concurrent
+    /// pairing/admit/leave calls can never overwrite the winning ring on disk.
     fn accept_grant(&self, grant: Grant) -> Result<(), PairError> {
         let ring = Ring::received(&grant.ring, &self.key.public(), grant.cert, &grant.members, &grant.revoked).map_err(PairError::Ring)?;
-        if self.state.lock().ring.is_some() {
-            return Err(PairError::Refused(Refusal::Paired));
-        }
-        ring.save(&self.paths.ring()).map_err(|e| PairError::Ring(RingError::Unreadable(e.to_string())))?;
-        {
+        let has_ring_key = {
             let mut s = self.state.lock();
+            if s.ring.is_some() {
+                return Err(PairError::Refused(Refusal::Paired));
+            }
+            ring.save(&self.paths.ring()).map_err(|e| PairError::Ring(RingError::Unreadable(e.to_string())))?;
+            let accepted_ring_key = persist_grant_ring_key(&self.paths, &ring, grant.ring_key.as_deref());
+            let has_ring_key = accepted_ring_key.is_some();
             s.ring = Some(ring);
-            s.ring_key = None;
+            s.ring_key = accepted_ring_key;
             s.code = None;
-        }
+            s.invite = None;
+            has_ring_key
+        };
+        self.sync_presence_holder(has_ring_key);
         self.write_code_file();
         self.reannounce();
         self.bump_ring();
@@ -969,25 +1125,156 @@ impl Shared {
         Ok(())
     }
 
-    /// This device was forgotten by its ring: its files go, it shows a
-    /// code again.
-    fn forgotten(&self) {
-        log::warn!("mesh: this device was forgotten by its ring");
-        keys::wipe_ring(&self.paths);
+    /// Closes all cached outgoing HTTP tunnel connections and clears per-peer
+    /// stream slots.
+    fn close_outgoing_http(&self, reason: &[u8]) {
+        for (_, conn) in self.http.lock().drain() {
+            conn.close(VarInt::from_u32(3), reason);
+        }
+        self.streams.lock().clear();
+    }
+
+    /// Wipes local ring files, drops all links, and generates a fresh 6-digit
+    /// pairing code. Holds `self.state.lock()` across `keys::wipe_ring` and the
+    /// state clear to prevent TOCTOU races with pairing/rotation.
+    ///
+    /// When `expected_ring` is `Some(pub_key)`, verifies under the lock that
+    /// the currently active ring still matches `pub_key` (preventing a stale
+    /// revocation from wiping a newly joined ring).
+    /// When `strict_disk` is true (voluntary `MeshLeave`), aborts without
+    /// clearing in-memory state if removing ring files fails, so the device
+    /// never desyncs from disk across restarts.
+    fn leave_local_ring(&self, strict_disk: bool, expected_ring: Option<PublicKey>) -> bool {
         {
             let mut s = self.state.lock();
+            if let Some(expected) = expected_ring
+                && !s.ring.as_ref().is_some_and(|r| r.public == expected)
+            {
+                return false;
+            }
+            if strict_disk && s.ring.is_none() {
+                return false;
+            }
+            if let Err(e) = keys::wipe_ring(&self.paths)
+                && strict_disk
+            {
+                if !self.paths.ring().exists()
+                    && let Some(r) = s.ring.as_ref()
+                {
+                    let _ = r.save(&self.paths.ring());
+                }
+                if !self.paths.ring_key().exists()
+                    && let Some(rk) = s.ring_key.as_ref()
+                {
+                    let _ = keys::write_ring_key(&self.paths, rk);
+                }
+                log::error!("mesh: cannot remove ring files; staying in ring: {e}");
+                return false;
+            }
             s.ring = None;
             s.ring_key = None;
             s.invite = None;
             s.peers.clear();
+            s.known.clear();
+            s.pairing_gen = s.pairing_gen.wrapping_add(1);
+            if let Some(task) = s.pairing_task.take() {
+                task.abort();
+            }
+            s.pairing = MeshPairing::Idle;
             self.fresh_code(&mut s);
         }
-        self.http.lock().clear();
+        self.close_outgoing_http(b"left ring");
+        self.sync_presence_holder(false);
+        self.replica.clear_assigned();
         self.write_code_file();
         self.bump_ring();
         self.reannounce();
         self.replica.poke.notify_one();
+        self.sync_poke.notify_one();
+        self.dial_poke.notify_one();
         self.notify();
+        true
+    }
+
+    /// This device was forgotten by its ring: its files go, it shows a
+    /// code again. Only wipes if the active ring still matches `expected_ring`.
+    pub(super) fn forgotten(&self, expected_ring: PublicKey) {
+        if self.leave_local_ring(false, Some(expected_ring)) {
+            log::warn!("mesh: this device was forgotten by its ring");
+        }
+    }
+
+    /// Cleanly leaves the current Mesh ring (works for both Owner and Guest).
+    fn leave_ring(&self) {
+        if self.leave_local_ring(true, None) {
+            log::info!("mesh: left the ring");
+        }
+    }
+
+    /// Generates a brand-new `ring.key` and single-member `Ring` on this Owner
+    /// device, closing all active links and locking out all old peers.
+    /// Writes a mode-0600 `ring.key.prev` backup before updating `ring.key` and
+    /// `ring.json` so a crash mid-rotation is recoverable on next startup.
+    fn rotate_key(&self) {
+        let bytes = match keys::random32() {
+            Ok(b) => b,
+            Err(e) => {
+                log::error!("mesh: cannot generate new ring key: {e}");
+                return;
+            }
+        };
+        let rotated = {
+            let mut s = self.state.lock();
+            let Some(old_rk) = s.ring_key.clone() else { return };
+            let Some(old_ring) = s.ring.as_ref() else { return };
+            if old_ring.me.scope != MeshScope::Owner || old_ring.me_revoked() {
+                return;
+            }
+            let new_rk = SecretKey::from_bytes(&bytes);
+            let new_ring = Ring::create(&new_rk, &self.key.public(), &s.name, s.kind, now_ms());
+            if let Err(e) = keys::write_ring_key_backup(&self.paths, &old_rk) {
+                log::error!("mesh: cannot back up previous ring.key: {e}");
+                return;
+            }
+            if let Err(e) = keys::write_ring_key(&self.paths, &new_rk) {
+                log::error!("mesh: cannot write rotated ring.key: {e}");
+                keys::remove_ring_key_backup(&self.paths);
+                return;
+            }
+            if let Err(e) = new_ring.save(&self.paths.ring()) {
+                log::error!("mesh: cannot write rotated ring.json: {e}");
+                match keys::write_ring_key(&self.paths, &old_rk) {
+                    Ok(()) => keys::remove_ring_key_backup(&self.paths),
+                    Err(re) => log::error!("mesh: cannot restore previous ring.key (backup kept): {re}"),
+                }
+                return;
+            }
+            keys::remove_ring_key_backup(&self.paths);
+            s.ring = Some(new_ring);
+            s.ring_key = Some(new_rk);
+            s.invite = None;
+            s.code = None;
+            s.peers.clear();
+            s.known.clear();
+            s.pairing_gen = s.pairing_gen.wrapping_add(1);
+            if let Some(task) = s.pairing_task.take() {
+                task.abort();
+            }
+            s.pairing = MeshPairing::Idle;
+            true
+        };
+        if rotated {
+            log::info!("mesh: rotated ring key; all previously paired devices must re-pair");
+            self.close_outgoing_http(b"ring rotated");
+            self.sync_presence_holder(true);
+            self.write_code_file();
+            self.bump_ring();
+            self.reannounce();
+            self.replica.poke.notify_one();
+            self.sync_poke.notify_one();
+            self.dial_poke.notify_one();
+            self.notify();
+        }
     }
 
     fn reannounce(&self) {
@@ -1051,15 +1338,18 @@ impl Shared {
         p.transfer = self.replica.transfer();
         p.copy = self.replica.copy();
         p.pause = self.replica.pause_list();
-        let (renamed, sync_off_changed, port, mesh_addrs) = {
+        let (renamed, sync_off_changed, port, mesh_addrs, has_ring_key) = {
             let mut s = self.state.lock();
             s.known = known.into_iter().collect();
             let renamed = s.name != name;
             s.name = name;
             let sync_off_changed = s.sync_off != sync_off;
             s.sync_off = sync_off;
-            (renamed, sync_off_changed, s.port, s.cached_mesh_addrs.clone())
+            let has_ring_key = s.ring.as_ref().is_some_and(|r| r.me.scope == MeshScope::Owner && !r.me_revoked())
+                && s.ring_key.is_some();
+            (renamed, sync_off_changed, s.port, s.cached_mesh_addrs.clone(), has_ring_key)
         };
+        p.holder = has_ring_key;
         if let Some(port) = port {
             p.addrs = mesh_addrs
                 .into_iter()
@@ -1280,7 +1570,7 @@ impl Shared {
             nearby,
             pairing: s.pairing.clone(),
             invite: s.invite.as_ref().map(|i| MeshInvite { ticket: i.ticket.clone(), expires_ms: i.expires_ms, scope: i.scope }),
-            ring_holder: s.ring.is_some() && s.ring_key.is_some(),
+            ring_holder: s.ring.as_ref().is_some_and(|r| r.me.scope == MeshScope::Owner && !r.me_revoked()) && s.ring_key.is_some(),
             paired: s.ring.is_some(),
             code: if s.running && s.ring.is_none() { s.code.as_ref().map(|c| c.code.clone()) } else { None },
             error: s.error.clone(),
@@ -1295,34 +1585,66 @@ impl Shared {
                 self.notify();
             }
             Command::MeshPairNearby { nearby_id, code } => {
-                if self.state.lock().pairing == MeshPairing::Working {
-                    return;
-                }
-                self.set_pairing(MeshPairing::Working);
+                let pair_gen = {
+                    let mut s = self.state.lock();
+                    if s.pairing == MeshPairing::Working {
+                        return;
+                    }
+                    s.pairing_gen = s.pairing_gen.wrapping_add(1);
+                    s.pairing = MeshPairing::Working;
+                    s.pairing_gen
+                };
+                self.notify();
                 let sh = self.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let out = sh.pair_nearby(&nearby_id, &code).await;
-                    sh.set_pairing(match out {
-                        Ok(id) => MeshPairing::Done { node_id: id },
-                        Err(NearbyFail::WrongCode) => MeshPairing::FailedWrongCode,
-                        Err(NearbyFail::Said(why)) => MeshPairing::Failed(why),
-                    });
+                    sh.finish_pairing(
+                        pair_gen,
+                        match out {
+                            Ok(id) => MeshPairing::Done { node_id: id },
+                            Err(NearbyFail::WrongCode) => MeshPairing::FailedWrongCode,
+                            Err(NearbyFail::Said(why)) => MeshPairing::Failed(why),
+                        },
+                    );
                 });
+                let mut s = self.state.lock();
+                if s.pairing_gen == pair_gen {
+                    s.pairing_task = Some(handle);
+                } else {
+                    handle.abort();
+                }
             }
             Command::MeshJoin { ticket } => {
-                if self.state.lock().pairing == MeshPairing::Working {
-                    return;
-                }
-                self.set_pairing(MeshPairing::Working);
+                let pair_gen = {
+                    let mut s = self.state.lock();
+                    if s.pairing == MeshPairing::Working {
+                        return;
+                    }
+                    s.pairing_gen = s.pairing_gen.wrapping_add(1);
+                    s.pairing = MeshPairing::Working;
+                    s.pairing_gen
+                };
+                self.notify();
                 let sh = self.clone();
-                tokio::spawn(async move {
+                let handle = tokio::spawn(async move {
                     let out = sh.join(&ticket).await;
-                    sh.set_pairing(match out {
-                        Ok((holder, _)) => MeshPairing::Done { node_id: holder },
-                        Err(why) => MeshPairing::Failed(why),
-                    });
+                    sh.finish_pairing(
+                        pair_gen,
+                        match out {
+                            Ok((holder, _)) => MeshPairing::Done { node_id: holder },
+                            Err(why) => MeshPairing::Failed(why),
+                        },
+                    );
                 });
+                let mut s = self.state.lock();
+                if s.pairing_gen == pair_gen {
+                    s.pairing_task = Some(handle);
+                } else {
+                    handle.abort();
+                }
             }
+            Command::MeshRotateKey => self.rotate_key(),
+            Command::MeshLeave => self.leave_ring(),
             Command::MeshForget { node_id } => {
                 if let Err(why) = self.forget(&node_id) {
                     log::warn!("mesh: forgetting {node_id} failed: {why}");
@@ -1330,7 +1652,17 @@ impl Shared {
                 }
             }
             Command::MeshSetScope { node_id, scope } => self.set_scope(&node_id, scope),
-            Command::MeshClearPairing => self.set_pairing(MeshPairing::Idle),
+            Command::MeshClearPairing => {
+                {
+                    let mut s = self.state.lock();
+                    s.pairing_gen = s.pairing_gen.wrapping_add(1);
+                    if let Some(task) = s.pairing_task.take() {
+                        task.abort();
+                    }
+                    s.pairing = MeshPairing::Idle;
+                }
+                self.notify();
+            }
             // The pause of a device's copies: this device's own, or told
             // to the other through the presence.
             Command::MeshPauseTransfer { node_id, paused } => {
@@ -1384,24 +1716,21 @@ impl Shared {
             return;
         };
         let net = network_snapshot().await;
-        let made;
+        self.issue_invite(scope, node.port, net, a, b);
+    }
+
+    /// Issues an invite ticket without calling `ensure_ring()` so an unpaired
+    /// device stays unpaired (keeping its 6-digit code alive) until a peer
+    /// actually completes SPAKE2 in `admit_locked()`.
+    fn issue_invite(&self, scope: MeshScope, port: u16, net: discovery::NetSnapshot, a: [u8; 32], b: [u8; 32]) {
         {
             let mut st = self.state.lock();
-            made = match self.ensure_ring(&mut st) {
-                Ok(m) => m,
-                Err(Refusal::NotHolder) => {
-                    st.pairing = MeshPairing::Failed(MeshPairingError::OnlyHolderAdds);
-                    drop(st);
-                    self.notify();
-                    return;
-                }
-                Err(_) => {
-                    st.pairing = MeshPairing::Failed(MeshPairingError::RingNotMade);
-                    drop(st);
-                    self.notify();
-                    return;
-                }
-            };
+            if st.ring.is_some() && st.ring_key.is_none() {
+                st.pairing = MeshPairing::Failed(MeshPairingError::OnlyHolderAdds);
+                drop(st);
+                self.notify();
+                return;
+            }
             let mut id = [0u8; 8];
             id.copy_from_slice(&a[..8]);
             let mut secret = [0u8; 16];
@@ -1414,11 +1743,11 @@ impl Shared {
                 .iter()
                 .copied()
                 .take(4)
-                .map(|ip| SocketAddr::new(ip, node.port))
+                .map(|ip| SocketAddr::new(ip, port))
                 .collect();
             if ticket_addrs.is_empty() {
                 let ip = st.lan.unwrap_or(IpAddr::from([127, 0, 0, 1]));
-                ticket_addrs.push(SocketAddr::new(ip, node.port));
+                ticket_addrs.push(SocketAddr::new(ip, port));
             }
             let expires_ms = now_ms() + ticket::LIFETIME_MS;
             let t = Ticket { holder: self.key.public(), invite: id, secret, expires_ms, addrs: ticket_addrs };
@@ -1426,10 +1755,6 @@ impl Shared {
             let key = nikgob_core::releases::download_key(&ticket);
             st.invite = Some(Invite { id, secret, expires_ms, tries: 0, ticket, key, scope });
             st.pairing = MeshPairing::Idle;
-        }
-        if made {
-            self.reannounce();
-            self.bump_ring();
         }
         self.notify();
     }
@@ -1527,7 +1852,7 @@ impl Shared {
     /// «Свой» / «Гость» (holder): the device's certificate signed anew.
     fn set_scope(&self, node_id: &str, scope: MeshScope) {
         let Some(id) = parse_id(node_id) else { return };
-        {
+        let demoted_self = {
             let mut s = self.state.lock();
             let Some(rk) = s.ring_key.clone() else { return };
             let Some(current) = s.ring.as_ref() else { return };
@@ -1541,7 +1866,17 @@ impl Shared {
                 log::error!("mesh: cannot write ring.json: {e}; the scope stays");
                 return;
             }
+            let demoted_self = ring.me.scope != MeshScope::Owner;
+            if demoted_self {
+                s.ring_key = None;
+                s.invite = None;
+                keys::remove_ring_key(&self.paths);
+            }
             s.ring = Some(ring);
+            demoted_self
+        };
+        if demoted_self {
+            self.sync_presence_holder(false);
         }
         self.bump_ring();
         self.sync_poke.notify_one();
@@ -1746,7 +2081,7 @@ pub(crate) async fn run(sh: Arc<Shared>, mut cmds: mpsc::Receiver<Command>, mut 
     // so their revocations are on disk; the others hear of them at the next
     // start.
     while let Ok(c) = cmds.try_recv() {
-        if matches!(c, Command::MeshForget { .. } | Command::MeshSetScope { .. }) {
+        if matches!(c, Command::MeshForget { .. } | Command::MeshSetScope { .. } | Command::MeshRotateKey | Command::MeshLeave) {
             sh.command(c).await;
         }
     }

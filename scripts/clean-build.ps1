@@ -1,12 +1,17 @@
 <#
 .SYNOPSIS
-    Inspects target/ disk usage and safely cleans incremental caches and stale test artifacts.
+    Inspects target/ disk usage and safely cleans incremental caches and stale build artifacts.
 
 .DESCRIPTION
     Prints a size breakdown of target/, then removes:
-      - Default: incremental caches (target/*/incremental), stale test executables/PDBs
-        under target/debug/deps, and target/nextest.
+      - Default: incremental caches (target/*/incremental), stale test executables/PDBs/ILKs
+        under target/debug/deps, superseded workspace crate hashes under target/debug/deps,
+        and target/nextest.
       - -IncrementalOnly: only incremental cache directories under target/.
+      - -StaleHours <N>: in addition to default cleanup, removes hashed files under
+        target/*/deps and target/*/build not modified in the last <N> hours.
+      - -IncludeDist: also removes target/dist and cross-compile target directories
+        (e.g. target/aarch64-linux-android).
       - -All: all build artifacts under target/, skipping any files belonging to a
         currently running nikgob.exe process.
 
@@ -18,6 +23,12 @@
 .PARAMETER All
     Remove all build artifacts under target/ (while preserving a running nikgob.exe).
 
+.PARAMETER IncludeDist
+    Also remove release distribution (target/dist) and cross-compile target directories.
+
+.PARAMETER StaleHours
+    Remove hashed artifacts in deps/ and build/ older than this many hours (0 disables).
+
 .PARAMETER DryRun
     Report what would be deleted without removing any files.
 
@@ -28,6 +39,8 @@
 param(
     [switch]$IncrementalOnly,
     [switch]$All,
+    [switch]$IncludeDist,
+    [double]$StaleHours = 0,
     [switch]$DryRun,
     [string]$TargetDir
 )
@@ -35,8 +48,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-if ($IncrementalOnly -and $All) {
-    throw "Cannot specify both -IncrementalOnly and -All."
+if ($IncrementalOnly -and ($All -or $IncludeDist -or $StaleHours -gt 0)) {
+    throw "Cannot combine -IncrementalOnly with -All, -IncludeDist, or -StaleHours."
+}
+
+if ($StaleHours -lt 0) {
+    throw "-StaleHours must be non-negative."
 }
 
 if (-not $TargetDir) {
@@ -111,17 +128,26 @@ if (Test-Path -LiteralPath $debugDir) {
     $depsDir = Join-Path $debugDir 'deps'
     $depsExeBytes = 0L
     $depsPdbBytes = 0L
+    $depsIlkBytes = 0L
+    $depsLibBytes = 0L
     if (Test-Path -LiteralPath $depsDir) {
-        foreach ($f in (Get-ChildItem -LiteralPath $depsDir -Filter '*.exe' -File -ErrorAction SilentlyContinue)) {
-            $depsExeBytes += $f.Length
-        }
-        foreach ($f in (Get-ChildItem -LiteralPath $depsDir -Filter '*.pdb' -File -ErrorAction SilentlyContinue)) {
-            $depsPdbBytes += $f.Length
+        foreach ($f in (Get-ChildItem -LiteralPath $depsDir -File -ErrorAction SilentlyContinue)) {
+            switch ($f.Extension.ToLowerInvariant()) {
+                '.exe'   { $depsExeBytes += $f.Length }
+                '.pdb'   { $depsPdbBytes += $f.Length }
+                '.ilk'   { $depsIlkBytes += $f.Length }
+                '.rlib'  { $depsLibBytes += $f.Length }
+                '.rmeta' { $depsLibBytes += $f.Length }
+            }
         }
     }
     Write-Host ("    debug/incremental      {0,10}" -f (Format-Size $incBytes))
+    Write-Host ("    debug/deps (rlib+rmeta){0,10}" -f (Format-Size $depsLibBytes))
     Write-Host ("    debug/deps (*.exe)     {0,10}" -f (Format-Size $depsExeBytes))
     Write-Host ("    debug/deps (*.pdb)     {0,10}" -f (Format-Size $depsPdbBytes))
+    if ($depsIlkBytes -gt 0) {
+        Write-Host ("    debug/deps (*.ilk)     {0,10}" -f (Format-Size $depsIlkBytes))
+    }
 }
 Write-Host ""
 
@@ -167,6 +193,33 @@ function Remove-SafePath([string]$Path) {
     }
 }
 
+function Remove-SupersededWorkspaceDeps([string]$DepsDir) {
+    if (-not (Test-Path -LiteralPath $DepsDir)) { return }
+    $groups = @{}
+    foreach ($f in (Get-ChildItem -LiteralPath $DepsDir -File -ErrorAction SilentlyContinue)) {
+        if ($f.Extension -notin @('.rlib', '.rmeta', '.d', '.lib', '.exp')) { continue }
+        if ($f.BaseName -notmatch '^((?:lib)?nikgob(?:_[a-z0-9_]+)?)-([0-9a-f]{16})$') { continue }
+        $key = "$($Matches[1])$($f.Extension.ToLowerInvariant())"
+        if (-not $groups.ContainsKey($key)) {
+            $groups[$key] = [System.Collections.Generic.List[System.IO.FileInfo]]::new()
+        }
+        $groups[$key].Add($f)
+    }
+
+    foreach ($entry in $groups.GetEnumerator()) {
+        $items = @($entry.Value | Sort-Object LastWriteTimeUtc -Descending)
+        # Keep the 2 newest hashes (active dev + test builds) so default cleanup
+        # never evicts a warm dev build after running tests (or vice versa).
+        if ($items.Count -le 2) { continue }
+        $cutoff = $items[0].LastWriteTimeUtc.AddMinutes(-15)
+        foreach ($old in $items[2..($items.Count - 1)]) {
+            if ($old.LastWriteTimeUtc -lt $cutoff) {
+                Remove-SafePath $old.FullName
+            }
+        }
+    }
+}
+
 if ($All) {
     Write-Host "Cleaning all build artifacts under $TargetDir..." -ForegroundColor Cyan
     Get-ChildItem -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
@@ -192,7 +245,7 @@ if ($All) {
         }
     }
 } else {
-    Write-Host "Cleaning incremental caches and stale test artifacts..." -ForegroundColor Cyan
+    Write-Host "Cleaning incremental caches and stale build artifacts..." -ForegroundColor Cyan
     Get-ChildItem -LiteralPath $TargetDir -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
         $inc = Join-Path $_.FullName 'incremental'
         if (Test-Path -LiteralPath $inc) {
@@ -216,6 +269,46 @@ if ($All) {
             } | ForEach-Object {
                 Remove-SafePath $_.FullName
             }
+
+        # Prune older superseded hashes of workspace crates while keeping the latest build warm.
+        Remove-SupersededWorkspaceDeps $depsDir
+    }
+
+    if ($StaleHours -gt 0) {
+        $cutoffUtc = (Get-Date).ToUniversalTime().AddHours(-$StaleHours)
+        Write-Host ("Pruning hashed artifacts older than {0:N1} hour(s)..." -f $StaleHours) -ForegroundColor Cyan
+        Get-ChildItem -LiteralPath $TargetDir -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
+            $profileDeps = Join-Path $_.FullName 'deps'
+            if (Test-Path -LiteralPath $profileDeps) {
+                Get-ChildItem -LiteralPath $profileDeps -File -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.BaseName -match '-[0-9a-f]{16}$' -and
+                        $_.LastWriteTimeUtc -lt $cutoffUtc
+                    } | ForEach-Object {
+                        Remove-SafePath $_.FullName
+                    }
+            }
+            $profileBuild = Join-Path $_.FullName 'build'
+            if (Test-Path -LiteralPath $profileBuild) {
+                Get-ChildItem -LiteralPath $profileBuild -Directory -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.Name -match '-[0-9a-f]{16}$' -and
+                        $_.LastWriteTimeUtc -lt $cutoffUtc
+                    } | ForEach-Object {
+                        Remove-SafePath $_.FullName
+                    }
+            }
+        }
+    }
+
+    if ($IncludeDist) {
+        Write-Host "Cleaning release distribution and cross-compile target directories..." -ForegroundColor Cyan
+        foreach ($name in @('dist', 'aarch64-linux-android', 'x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')) {
+            $p = Join-Path $TargetDir $name
+            if (Test-Path -LiteralPath $p) {
+                Remove-SafePath $p
+            }
+        }
     }
 }
 

@@ -232,10 +232,13 @@ fn scrub_with<'a>(text: &'a str, homes: &[String]) -> Cow<'a, str> {
             b'@' => at = true,
             _ => {}
         }
-        run = if is_word(c) { run + 1 } else { 0 };
-        long |= run >= HEX_RUN;
+        run = if is_word(c) || c == b'-' { run + 1 } else { 0 };
+        long |= run >= 20;
     }
     let mut out = Cow::Borrowed(text);
+    if long {
+        out = rewrite(out, next_nikgob_secret);
+    }
     if sep {
         out = rewrite(out, |t, from| next_home(t, from, homes));
         out = rewrite(out, next_user_dir);
@@ -475,6 +478,35 @@ fn next_email(text: &str, from: usize) -> Option<Hit> {
             return Some((start, end, Cow::Borrowed("<email>")));
         }
         at = i + 1;
+    }
+    None
+}
+
+/// Redacts Mesh invite tickets (`nkm1<base32>`) and log upload keys (`nklg_<token>`).
+fn next_nikgob_secret(text: &str, from: usize) -> Option<Hit> {
+    let b = text.as_bytes();
+    let mut i = from;
+    while i + 5 <= b.len() {
+        if !word_before(b, i) {
+            if b[i..].len() >= 24 && b[i..i + 4].eq_ignore_ascii_case(b"nkm1") {
+                let mut end = i + 4;
+                while end < b.len() && (b[end].is_ascii_alphabetic() || (b'2'..=b'7').contains(&b[end])) {
+                    end += 1;
+                }
+                if end - i >= 24 && !word_at(b, end) {
+                    return Some((i, end, Cow::Borrowed("nkm1<redacted>")));
+                }
+            } else if b[i..].len() >= 21 && b[i..i + 5].eq_ignore_ascii_case(b"nklg_") {
+                let mut end = i + 5;
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || matches!(b[end], b'_' | b'-')) {
+                    end += 1;
+                }
+                if end - i >= 21 && !word_at(b, end) {
+                    return Some((i, end, Cow::Borrowed("nklg_<redacted>")));
+                }
+            }
+        }
+        i += 1;
     }
     None
 }

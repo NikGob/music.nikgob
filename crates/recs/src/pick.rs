@@ -331,6 +331,12 @@ pub(crate) type Seen<'a> = (&'a [u64], Option<u64>, Option<u64>);
 const W_WORLD: usize = 4;
 /// …the artist rule…
 const W_ARTIST: usize = 2;
+/// …two consecutive tracks from the same album when the artist rule is
+/// exempt (an artist radio or artist tile, where album diversity is the
+/// main guard against clustering)…
+const W_ALBUM_ADJ_EXEMPT: usize = 2;
+/// …and two consecutive tracks from the same album otherwise…
+const W_ALBUM_ADJ: usize = 1;
 /// …and a world over its share of a radio's batch (a run of three is
 /// worse).
 pub(crate) const W_SHARE: usize = 2;
@@ -375,14 +381,39 @@ impl Diversity {
         self.exempt.is_none()
     }
 
+    /// Album diversity penalty for placing `album` right after `seq`:
+    /// penalizes consecutive tracks from the same album and scales with how
+    /// far over `album_max` the album is within `album_window`, so `arrange`
+    /// and `repair` spread same-album tracks apart instead of clustering them.
+    fn album_penalty(&self, seq: &[Seen<'_>], album: Option<u64>) -> usize {
+        let Some(album) = album else {
+            return 0;
+        };
+        let n = seq.len();
+        let from = n.saturating_sub(self.album_window.saturating_sub(1));
+        let in_window = seq[from..].iter().filter(|(_, b, _)| *b == Some(album)).count();
+        let over = if in_window >= self.album_max {
+            in_window - self.album_max + 1
+        } else {
+            0
+        };
+        let adj = if seq.last().is_some_and(|(_, b, _)| *b == Some(album)) {
+            if self.exempt.is_some() { W_ALBUM_ADJ_EXEMPT } else { W_ALBUM_ADJ }
+        } else {
+            0
+        };
+        over + adj
+    }
+
     /// The rules `s` breaks after `seq` (a sequence of placed tracks), each
     /// by what it weighs: a world
     /// thrice running is the user's own rule and weighs most ([`W_WORLD`]),
-    /// an artist again within three [`W_ARTIST`], an album a third time
-    /// within ten 1. When something must give, the album does.
+    /// an artist again within three [`W_ARTIST`], consecutive same-album
+    /// tracks and excess over `album_max` within `album_window` by
+    /// [`Self::album_penalty`]. When something must give, the album does.
     pub(crate) fn weighted(&self, seq: &[Seen<'_>], s: Seen<'_>) -> usize {
-        let (artist, album, world) = self.broken(seq, s);
-        W_ARTIST * artist + usize::from(album) + W_WORLD * usize::from(world)
+        let (artist, _, world) = self.broken(seq, s);
+        W_ARTIST * artist + self.album_penalty(seq, s.1) + W_WORLD * usize::from(world)
     }
 
     /// `s` after `seq` makes one world thrice running.
@@ -495,15 +526,45 @@ pub(crate) fn select_more(cands: Vec<Slot>, n: usize, total: usize, rules: &Dive
         take(taken, &s);
         out.push(s);
     }
-    // Too few that fit: the rest by score anyway (a small library).
-    for s in spare {
-        if out.len() == n {
-            break;
+    // Too few that fit: fill remaining slots in balanced rounds, preferring
+    // the lowest per-album count, then lowest per-artist and per-world counts,
+    // breaking ties by original score order so small/offline libraries spread
+    // fairly across all albums instead of flooding one.
+    while out.len() < n && !spare.is_empty() {
+        let best = spare
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !taken.contains(&s.item) && !s.song.as_ref().is_some_and(|x| taken.contains(x)))
+            .min_by_key(|(ord, s)| {
+                let album_c = s.album.map_or(0, |b| per_album.get(&b).copied().unwrap_or(0));
+                let artist_c = s
+                    .artists
+                    .iter()
+                    .filter(|a| Some(**a) != rules.exempt)
+                    .map(|a| per_artist.get(a).copied().unwrap_or(0))
+                    .max()
+                    .unwrap_or(0);
+                let world_c = if rules.worlds() && worlds.len() > 1 {
+                    s.world.map_or(0, |w| per_world.get(&w).copied().unwrap_or(0))
+                } else {
+                    0
+                };
+                (album_c, artist_c, world_c, *ord)
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = best else { break };
+        let s = spare.remove(idx);
+        for a in &s.artists {
+            *per_artist.entry(*a).or_default() += 1;
         }
-        if !taken.contains(&s.item) && !s.song.as_ref().is_some_and(|x| taken.contains(x)) {
-            take(taken, &s);
-            out.push(s);
+        if let Some(b) = s.album {
+            *per_album.entry(b).or_default() += 1;
         }
+        if let Some(w) = s.world {
+            *per_world.entry(w).or_default() += 1;
+        }
+        take(taken, &s);
+        out.push(s);
     }
     out
 }
@@ -519,11 +580,11 @@ pub(crate) fn take(taken: &mut HashSet<Item>, s: &Slot) {
 /// A rough "how far apart" for two slots when one has no vector, in units
 /// of the typical distance `m` between the slots.
 fn relation_distance(recs: &Recs<'_>, a: &Slot, b: &Slot, m: f32) -> f32 {
-    if a.album.is_some() && a.album == b.album {
-        return 0.5 * m;
-    }
     if a.artists.iter().any(|x| b.artists.contains(x)) {
-        return 0.6 * m;
+        return if a.album.is_some() && a.album == b.album { 0.8 * m } else { 0.6 * m };
+    }
+    if a.album.is_some() && a.album == b.album {
+        return 0.7 * m;
     }
     let co = a
         .lib_artists
@@ -953,5 +1014,35 @@ mod tests {
             .collect();
         let jumps: i64 = pos.windows(2).map(|w| (w[0] - w[1]).abs()).sum();
         assert!(jumps < 48 * 4, "a smooth path, not a shuffle: {jumps}");
+    }
+
+    #[test]
+    fn spare_refill_and_exempt_arrange_spread_albums_fairly() {
+        // One exempt artist with Album 1 (10 high-score tracks) and Album 2 (4 lower-score tracks).
+        let mut tracks: Vec<TrackInfo> = (0..10u128).map(|i| info(i, &[7], Some(1))).collect();
+        tracks.extend((10..14u128).map(|i| info(i, &[7], Some(2))));
+        let cat = Catalog::new(tracks);
+        let idx = VectorIndex::new();
+        let taste = Taste::build(&cat, &TasteInput::default(), 0);
+        let recs = Recs::new(&cat, &taste, &idx);
+        let mut slots: Vec<Slot> = (0..14)
+            .map(|i| recs.slot(i, Reason::SameArtist(aid(7)), if i < 10 { 10.0 - i as f32 * 0.1 } else { 1.0 - (i - 10) as f32 * 0.1 }))
+            .collect();
+        slots.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let rules = Diversity { exempt: Some(token_of_artist(aid(7))), ..Diversity::default() };
+        let picked = select_diverse(slots, 8, &rules, &mut HashSet::new());
+        assert_eq!(picked.len(), 8);
+        let alb1 = token(rid(1).as_uuid().as_bytes());
+        let alb2 = token(rid(2).as_uuid().as_bytes());
+        let c1 = picked.iter().filter(|s| s.album == Some(alb1)).count();
+        let c2 = picked.iter().filter(|s| s.album == Some(alb2)).count();
+        assert_eq!((c1, c2), (4, 4), "spare refill spreads 4+4 instead of dumping 6+2");
+
+        let arranged = arrange(&recs, picked, &[], None, &rules);
+        assert!(
+            arranged.windows(2).all(|w| w[0].album != w[1].album),
+            "exempt artist radio must not place same-album tracks back-to-back: {:?}",
+            arranged.iter().map(|s| s.album).collect::<Vec<_>>()
+        );
     }
 }

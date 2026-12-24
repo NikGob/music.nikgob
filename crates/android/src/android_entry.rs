@@ -459,6 +459,9 @@ fn host_for(app: &AndroidApp) -> Result<Arc<PhoneHost>, String> {
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
     crate::logcat::init();
+    if let Some(data_dir) = app.internal_data_path() {
+        crate::logcat::set_crash_log_dir(&data_dir);
+    }
     init_jvm(&app);
 
     let host = match host_for(&app) {
@@ -790,7 +793,8 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onOpenUrl(
     if let Some(url) = value
         && !url.trim().is_empty()
     {
-        log::info!("android-deep-link: opening {url}");
+        let safe_url = url.split(['?', '#']).next().unwrap_or("");
+        log::info!("android-deep-link: opening {safe_url}");
         push_event(SystemEvent::OpenUrl(url));
     }
 }

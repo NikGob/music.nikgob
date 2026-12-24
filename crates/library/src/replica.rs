@@ -342,6 +342,21 @@ fn upsert_replica(c: &Connection, hash: &str, node: &str, at: i64) -> Result<()>
     Ok(())
 }
 
+fn replica_verified_in(c: &Connection, hash: &str, node: &str) -> Result<Option<i64>> {
+    let mut stmt = c.prepare_cached("SELECT verified_at FROM replica WHERE file_hash = ?1 AND node_id = ?2")?;
+    Ok(stmt.query_row(params![hash, node], |r| r.get::<_, Option<i64>>(0)).optional()?.flatten())
+}
+
+fn can_name_master_in(c: &Connection, track: &str, hash: &str) -> Result<bool> {
+    let mut stmt = c.prepare_cached(
+        "SELECT EXISTS (
+             SELECT 1 FROM track t LEFT JOIN master m ON m.track_id = t.id
+              WHERE t.id = ?1 AND (m.track_id IS NULL OR m.file_hash = ?2)
+         )",
+    )?;
+    Ok(stmt.query_row(params![track, hash], |r| r.get(0))?)
+}
+
 impl Library {
     // ------------------------------------------------ what a device keeps
 
@@ -537,34 +552,38 @@ impl Library {
         })
     }
 
+    /// Whether a pulled master can be registered by name for this track.
+    /// The catalog may change before placement, so check the row count
+    /// returned by [`Self::put_pulled_masters`] too.
+    pub fn can_name_master(&self, track_id: TrackId, file_hash: &str) -> Result<bool> {
+        self.read_one(|c| can_name_master_in(c, &track_id.to_string(), file_hash))
+    }
+
     /// A master pulled from another device, kept here: a row for each of
     /// its tracks the catalog has (never over a track's master of another
     /// file), `file_path` where it was put by name (none: kept flat), and
-    /// this device's (`me`) verified copy. How many rows were written.
+    /// this device's (`me`) verified copy (when kept flat, or when at least
+    /// one named row was written). How many rows were written.
     pub fn put_pulled_masters(&self, item: &MasterItem, file_path: Option<&str>, me: &str) -> Result<usize> {
         let now = now_ms();
         self.write(|tx| {
             let mut n = 0;
             for t in &item.tracks {
                 let id = t.to_string();
-                let known: bool = tx.query_row("SELECT EXISTS (SELECT 1 FROM track WHERE id = ?1)", [&id], |r| r.get(0))?;
-                if !known {
+                if !can_name_master_in(tx, &id, &item.hash)? {
                     continue;
                 }
-                let other: Option<String> = tx.query_row("SELECT file_hash FROM master WHERE track_id = ?1", [&id], |r| r.get(0)).optional()?;
-                if other.as_deref().is_some_and(|h| h != item.hash) {
-                    continue;
-                }
-                tx.execute(
+                n += tx.execute(
                     "INSERT INTO master(track_id, codec, file_hash, size_bytes, origin_kind, origin_info_hash, origin_path, file_path)
                      VALUES (?1, ?2, ?3, ?4, NULL, NULL, NULL, ?5)
                      ON CONFLICT(track_id) DO UPDATE SET codec = excluded.codec, size_bytes = excluded.size_bytes,
                             file_path = excluded.file_path",
                     params![id, item.codec, item.hash, item.size as i64, file_path],
                 )?;
-                n += 1;
             }
-            upsert_replica(tx, &item.hash, me, now)?;
+            if file_path.is_none() || n > 0 {
+                upsert_replica(tx, &item.hash, me, now)?;
+            }
             Ok(n)
         })
     }
@@ -572,8 +591,8 @@ impl Library {
     // ------------------------------------------------- copies of a file
 
     /// Where this device keeps the file `hash`: its live local sources'
-    /// locators and its masters' paths by name; and whether a master of it
-    /// is kept flat (`{hash}.<ext>` in the masters folder).
+    /// locators and its masters' paths by name, and whether to look for
+    /// a flat copy (`{hash}.<ext>` in the masters folder).
     pub fn copies_of_hash(&self, hash: &str) -> Result<(Vec<String>, bool)> {
         self.read(|c| {
             let mut paths: Vec<String> = Vec::new();
@@ -597,19 +616,20 @@ impl Library {
                     None => flat = true,
                 }
             }
+            // A conflicting or unknown track can leave a local replica
+            // receipt with no flat master row, even alongside a stale
+            // named source or master path. The caller still checks the
+            // file on disk.
+            if !flat {
+                flat = replica_verified_in(c, hash, self.device_id().as_str())?.is_some();
+            }
             Ok((paths, flat))
         })
     }
 
     /// When device `node` was last known to hold a verified copy of `hash`.
     pub fn replica_verified(&self, hash: &str, node: &str) -> Result<Option<i64>> {
-        self.read(|c| {
-            Ok(c.query_row("SELECT verified_at FROM replica WHERE file_hash = ?1 AND node_id = ?2", params![hash, node], |r| {
-                r.get::<_, Option<i64>>(0)
-            })
-            .optional()?
-            .flatten())
-        })
+        self.read_one(|c| replica_verified_in(c, hash, node))
     }
 
     /// Device `node`'s copy of `hash` verified at `at`, or (None) gone.
@@ -1015,7 +1035,7 @@ mod tests {
         let mine = lib.replica_offers(&[me.clone()]).unwrap();
         assert_eq!(mine.len(), 1, "the others see it as this device's");
         assert_eq!(lib.offer_of_hash("hx").unwrap().map(|o| o.node_id), Some("tv".to_owned()));
-        assert_eq!(lib.copies_of_hash("ha").unwrap(), (vec!["/srv/Music/Кино/01 - A.opus".to_owned()], false));
+        assert_eq!(lib.copies_of_hash("ha").unwrap(), (vec!["/srv/Music/Кино/01 - A.opus".to_owned()], true));
     }
 
     fn master(lib: &Library, t: TrackId, hash: &str, codec: &str, path: Option<&str>) {
@@ -1199,5 +1219,56 @@ mod tests {
         assert_eq!(lib.clear_node_replicas("cloud:gdrive").unwrap(), 1);
         assert!(lib.node_replica_hashes("cloud:gdrive").unwrap().is_empty());
         assert_eq!(lib.verified_holders("h_mix", &[]).unwrap(), ["pi"]);
+    }
+
+    #[test]
+    fn copies_of_hash_allows_flat_fallback_when_named_paths_coexist_with_local_receipt() {
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let a = track(&lib, "StaleSource", 1);
+        let b = track(&lib, "StaleMaster", 2);
+
+        let mut s = Source::new(a.id, SourceKind::LocalFile, "/srv/Music/gone.flac", Codec::Flac);
+        s.file_hash = Some("hs".into());
+        s.size_bytes = Some(100);
+        lib.add_source(&s).unwrap();
+        // Without a verified local receipt (unverified local or remote only), flat stays false.
+        lib.write(|tx| {
+            tx.execute("INSERT INTO replica(file_hash, node_id, verified_at) VALUES ('hs', ?1, NULL)", [&me])?;
+            Ok(())
+        })
+        .unwrap();
+        lib.note_replica("hs", "other-peer", Some(100)).unwrap();
+        assert_eq!(lib.copies_of_hash("hs").unwrap(), (vec!["/srv/Music/gone.flac".to_owned()], false));
+        // Once this device holds a verified local receipt, flat fallback is enabled alongside paths.
+        lib.note_replica("hs", &me, Some(200)).unwrap();
+        assert_eq!(lib.copies_of_hash("hs").unwrap(), (vec!["/srv/Music/gone.flac".to_owned()], true));
+
+        master(&lib, b.id, "hm", "flac", Some("/m/gone.flac"));
+        assert_eq!(lib.copies_of_hash("hm").unwrap(), (vec!["/m/gone.flac".to_owned()], false));
+        lib.note_replica("hm", &me, Some(300)).unwrap();
+        assert_eq!(lib.copies_of_hash("hm").unwrap(), (vec!["/m/gone.flac".to_owned()], true));
+    }
+
+    #[test]
+    fn put_pulled_masters_skips_receipt_when_named_placement_matches_zero_rows() {
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let a = track(&lib, "Occupied", 1);
+        master(&lib, a.id, "existing", "flac", None);
+        let item = MasterItem { hash: "h_miss".into(), codec: "flac".into(), size: 256, tracks: vec![a.id, TrackId::new()] };
+
+        // Named placement matching 0 rows must not write a premature receipt.
+        assert_eq!(lib.put_pulled_masters(&item, Some("/m/Album/01.flac"), &me).unwrap(), 0);
+        assert!(lib.replica_verified("h_miss", &me).unwrap().is_none());
+
+        // Nor may it overwrite an existing receipt before flat fallback installs the file.
+        lib.note_replica("h_miss", &me, Some(42)).unwrap();
+        assert_eq!(lib.put_pulled_masters(&item, Some("/m/Album/01.flac"), &me).unwrap(), 0);
+        assert_eq!(lib.replica_verified("h_miss", &me).unwrap(), Some(42));
+
+        // Flat placement (file_path = None) commits the receipt even when 0 master rows match.
+        assert_eq!(lib.put_pulled_masters(&item, None, &me).unwrap(), 0);
+        assert!(lib.replica_verified("h_miss", &me).unwrap().is_some_and(|at| at > 42));
     }
 }

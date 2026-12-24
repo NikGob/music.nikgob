@@ -52,19 +52,21 @@ fn metadata(ui: &mut Ui, p: &Prefs, pages: &mut PageState, out: &mut Vec<Command
         pages.metadata_synced = true;
     }
     block(ui, Id::MusicBrainz, |ui| {
+        let width = (ui.available_width() - super::super::settings_help::BTN - 8.0).clamp(1.0, 480.0);
         TextField::new(&mut pages.metadata_contact, Id::MusicBrainz.label())
             .placeholder(st.contact_placeholder)
             .leading_icon(Icon::Person)
-            .width(480.0)
+            .width(width)
             .id_salt("set-mb-contact")
             .show(ui);
     });
     block(ui, Id::AcoustId, |ui| {
+        let width = (ui.available_width() - super::super::settings_help::BTN - 8.0).clamp(1.0, 480.0);
         let mut field = TextField::new(&mut pages.acoustid_key, Id::AcoustId.label()).password(true);
         if p.acoustid_configured {
             field = field.placeholder(st.saved);
         }
-        field.width(480.0).id_salt("set-acoustid").show(ui);
+        field.width(width).id_salt("set-acoustid").show(ui);
         ui.add_space(8.0);
         let contact_changed = pages.metadata_contact.trim() != p.metadata_contact.trim();
         ui.horizontal(|ui| {

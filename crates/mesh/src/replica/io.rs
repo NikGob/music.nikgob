@@ -502,11 +502,37 @@ fn same_file(path: &Path, size: u64, hash: &str) -> bool {
 /// is (the part goes). Where it is, and whether the part was moved there
 /// (false: the file was there already).
 pub(crate) fn put_in_place(part: &Path, target: &Path, hash: &str, size: u64, root: &Path, room: Room) -> Result<(PathBuf, bool), Failed> {
+    let (placed, moved) = put_named(part, target, hash, size, root, room)?;
+    if !moved {
+        let _ = std::fs::remove_file(part);
+    }
+    Ok((placed, moved))
+}
+
+/// Check the numbered siblings in one directory listing. A lower
+/// number may have become free since a previous pull.
+fn numbered_copy(target: &Path, root: &Path, hash: &str, size: u64) -> Option<PathBuf> {
+    std::fs::read_dir(target.parent()?)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let (_, suffix) = path.file_stem()?.to_str()?.rsplit_once(" (")?;
+            let n = suffix.strip_suffix(')')?.parse::<u32>().ok()?;
+            ((2..=999).contains(&n) && path == nikgob_import::sanitize::numbered_path(target, n)).then_some(path)
+        })
+        .find(|p| nikgob_import::fsutil::plain_file_inside(p, root) && same_file(p, size, hash))
+}
+
+/// On reuse, keep the part until the caller knows whether it needs a flat copy.
+fn put_named(part: &Path, target: &Path, hash: &str, size: u64, root: &Path, room: Room) -> Result<(PathBuf, bool), Failed> {
     let dir = target.parent().ok_or_else(|| Failed::Bad(format!("{} has no folder", target.display())))?;
     nikgob_import::fsutil::create_dir_inside(dir, root).map_err(|e| Failed::Bad(e.to_string()))?;
     if nikgob_import::fsutil::plain_file_inside(target, root) && same_file(target, size, hash) {
-        let _ = std::fs::remove_file(part);
         return Ok((target.to_owned(), false));
+    }
+    if let Some(existing) = numbered_copy(target, root, hash, size) {
+        return Ok((existing, false));
     }
     if !room.fits(dir, size) {
         return Err(Failed::NoRoom);
@@ -526,7 +552,7 @@ fn put_flat(part: &Path, root: &Path, hash: &str, ext: &str, size: u64, room: Ro
     nikgob_import::fsutil::create_dir_inside(root, root).map_err(|e| Failed::Bad(e.to_string()))?;
     let target = root.join(format!("{hash}.{ext}"));
     if nikgob_import::fsutil::plain_file_inside(&target, root) && same_file(&target, size, hash) {
-        let _ = std::fs::remove_file(part);
+        nikgob_import::fsutil::remove_file(part).map_err(|e| Failed::Bad(e.to_string()))?;
         return Ok((target, false));
     }
     if !room.fits(root, size) {
@@ -593,7 +619,23 @@ fn place_song_with_mode(
         let mut s = Source::new(want.track_id, SourceKind::LocalFile, placed.to_string_lossy().into_owned(), Codec::Opus);
         s.bitrate = Some(encoded.bitrate_kbps.max(bitrate_kbps));
         s.sample_rate = Some(48_000);
-        s.quality_score = nikgob_core::model::quality_score(&Codec::Opus, s.bitrate, s.sample_rate, None, false);
+        // Preserve the lossless original's quality rank (e.g. CD_LOSSLESS /
+        // HI_RES_LOSSLESS) just like the local importer does, so Opus files
+        // transcoded from a genuine FLAC are never proposed for "upgrade" back
+        // to FLAC.
+        s.quality_score = of
+            .as_ref()
+            .map(|o| o.quality_score)
+            .filter(|&q| q > 0)
+            .unwrap_or_else(|| {
+                nikgob_core::model::quality_score(
+                    &orig_codec,
+                    of.as_ref().and_then(|o| o.bitrate),
+                    of.as_ref().and_then(|o| o.sample_rate),
+                    of.as_ref().and_then(|o| o.bit_depth),
+                    false,
+                )
+            });
         s.file_hash = Some(opus_hash.clone());
         s.size_bytes = Some(opus_size);
         s.added_at = nikgob_library::now_ms();
@@ -631,27 +673,60 @@ fn place_song_with_mode(
     Ok(placed)
 }
 
-/// A pulled master laid out in `masters` as the library keeps masters (by
-/// name for one track, flat for a disc image or a track not named yet) and
-/// kept as this device's (`me`); what it hashes to noted for the plans.
+/// Only name a master when its single track can record the path.
+/// All other masters stay discoverable by hash in the root.
 pub(super) fn place_master(lib: &Library, masters: &Path, me: &str, item: &MasterItem, part: &Path, ext: &str, room: Room) -> Result<PathBuf, Failed> {
     let layout = match item.tracks.as_slice() {
-        [one] => nikgob_import::master_files::layout_of_track(lib, *one),
+        [one] if matches!(lib.can_name_master(*one, &item.hash), Ok(true)) => nikgob_import::master_files::layout_of_track(lib, *one),
         _ => None,
     };
     let named = layout.and_then(|l| nikgob_import::master_files::master_target(masters, &l, None, ext));
-    let ((placed, moved), by_name) = match named {
-        Some(target) => (put_in_place(part, &target, &item.hash, item.size, masters, room)?, true),
-        None => (put_flat(part, masters, &item.hash, ext, item.size, room)?, false),
+    place_master_at(lib, masters, me, item, part, ext, room, named.as_deref())
+}
+
+/// A preselected name can go stale before the write transaction.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn place_master_at(
+    lib: &Library, masters: &Path, me: &str, item: &MasterItem, part: &Path, ext: &str, room: Room, named: Option<&Path>,
+) -> Result<PathBuf, Failed> {
+    let (placed, moved) = match named {
+        Some(target) => put_named(part, target, &item.hash, item.size, masters, room)?,
+        None => put_flat(part, masters, &item.hash, ext, item.size, room)?,
     };
-    let path = by_name.then(|| placed.to_string_lossy().into_owned());
-    if let Err(e) = lib.put_pulled_masters(item, path.as_deref(), me) {
-        if moved {
-            let _ = nikgob_import::fsutil::move_new_verified(&placed, part, &item.hash);
+    let restore_part = || {
+        if moved && let Err(e) = nikgob_import::fsutil::move_new_verified(&placed, part, &item.hash) {
+            log::warn!("replica: could not return {} to its part: {e}", placed.display());
         }
-        return Err(Failed::Bad(e.to_string()));
-    }
-    stamp(lib, &placed, &item.hash);
-    Ok(placed)
+    };
+    let path = named.map(|_| placed.to_string_lossy());
+    let n = lib.put_pulled_masters(item, path.as_deref(), me).map_err(|e| {
+        restore_part();
+        Failed::Bad(e.to_string())
+    })?;
+    let final_path = if named.is_some() && n == 0 {
+        // Only move a file we installed. On reuse the verified part is
+        // still ours, and the pre-existing named file must stay put.
+        // `put_pulled_masters` skipped writing the replica receipt when
+        // `n == 0` for a named path; commit it only after the flat copy
+        // is safely installed on disk.
+        let from = if moved { placed.as_path() } else { part };
+        let (flat, flat_moved) = put_flat(from, masters, &item.hash, ext, item.size, room).inspect_err(|_| {
+            restore_part();
+        })?;
+        if let Err(e) = lib.put_pulled_masters(item, None, me) {
+            if flat_moved && let Err(err) = nikgob_import::fsutil::move_new_verified(&flat, part, &item.hash) {
+                log::warn!("replica: could not return {} to its part: {err}", flat.display());
+            }
+            return Err(Failed::Bad(e.to_string()));
+        }
+        flat
+    } else {
+        if named.is_some() && !moved {
+            let _ = std::fs::remove_file(part);
+        }
+        placed
+    };
+    stamp(lib, &final_path, &item.hash);
+    Ok(final_path)
 }
 

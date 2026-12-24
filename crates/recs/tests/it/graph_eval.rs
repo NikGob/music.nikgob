@@ -11,7 +11,7 @@
 //! another language: how much of it keeps to the seed's kind of song, and
 //! that nothing of the session comes back.
 //!
-//! `NIKGOB_EVAL_OUT=dir cargo test -p nikgob-recs --test graph_eval -- --nocapture`
+//! `NIKGOB_EVAL_OUT=dir cargo test -p nikgob-recs --test it graph_eval:: -- --nocapture`
 //! writes each listener's numbers to `dir/<listener>.json`.
 
 use std::collections::{HashMap, HashSet};

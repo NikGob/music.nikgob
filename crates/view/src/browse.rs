@@ -475,6 +475,11 @@ pub struct ViewState {
     /// Pre-filled 6-digit TV pairing code arrived via `nikgob://tv-pair?code=...`
     /// or `https://music.nikgob.com/tv?code=...`.
     pub pending_tv_pair_code: Option<String>,
+    /// Pending Mesh invite arrived via `nikgob://pair...` or
+    /// `https://music.nikgob.com/pair#...`, shown for explicit user confirmation.
+    pub pending_mesh_join: Option<PendingMeshJoin>,
+    /// Diagnostic log export & upload state ([`LogExportView`]).
+    pub log_export: LogExportView,
 }
 
 impl ViewState {

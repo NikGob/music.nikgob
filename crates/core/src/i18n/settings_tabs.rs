@@ -197,6 +197,22 @@ pub struct SettingsTabsStrings {
     pub just_now: &'static str,
     pub yesterday: &'static str,
     pub ago: &'static str,
+    // Diagnostic logs export.
+    pub logs_upload_btn: &'static str,
+    pub logs_save_btn: &'static str,
+    pub logs_key_btn: &'static str,
+    pub logs_key_saved: &'static str,
+    pub logs_key_not_set: &'static str,
+    pub logs_key_placeholder: &'static str,
+    pub logs_key_help: &'static str,
+    pub logs_clear_key: &'static str,
+    pub logs_copy_link: &'static str,
+    pub logs_link_copied: &'static str,
+    pub logs_saved: &'static str,
+    pub logs_working: &'static str,
+    pub logs_uploading: &'static str,
+    pub logs_saving: &'static str,
+    pub logs_folder_error: &'static str,
 }
 
 pub static RU: SettingsTabsStrings = SettingsTabsStrings {
@@ -388,6 +404,21 @@ pub static RU: SettingsTabsStrings = SettingsTabsStrings {
     just_now: "только что",
     yesterday: "вчера",
     ago: "назад",
+    logs_upload_btn: "Загрузить логи",
+    logs_save_btn: "Сохранить файл",
+    logs_key_btn: "Ключ загрузки",
+    logs_key_saved: "Ключ сохранён",
+    logs_key_not_set: "Для загрузки нужен ключ",
+    logs_key_placeholder: "Введите ключ",
+    logs_key_help: "Ключ выдаётся разработчиком для отправки логов ссылкой. Без него можно сохранить файл локально.",
+    logs_clear_key: "Удалить ключ",
+    logs_copy_link: "Копировать ссылку",
+    logs_link_copied: "Ссылка скопирована",
+    logs_saved: "Логи сохранены",
+    logs_working: "Экспорт логов",
+    logs_uploading: "Загружаем логи",
+    logs_saving: "Сохраняем файл",
+    logs_folder_error: "Не удалось открыть папку логов",
 };
 
 pub static EN: SettingsTabsStrings = SettingsTabsStrings {
@@ -579,6 +610,21 @@ pub static EN: SettingsTabsStrings = SettingsTabsStrings {
     just_now: "just now",
     yesterday: "yesterday",
     ago: "ago",
+    logs_upload_btn: "Upload logs",
+    logs_save_btn: "Save file",
+    logs_key_btn: "Upload key",
+    logs_key_saved: "Key saved",
+    logs_key_not_set: "Upload key required",
+    logs_key_placeholder: "Enter key",
+    logs_key_help: "Issued by the developer for link uploads. Without a key you can still save a local log file.",
+    logs_clear_key: "Clear key",
+    logs_copy_link: "Copy link",
+    logs_link_copied: "Link copied",
+    logs_saved: "Logs saved",
+    logs_working: "Exporting logs",
+    logs_uploading: "Uploading logs",
+    logs_saving: "Saving file",
+    logs_folder_error: "Couldn’t open the logs folder",
 };
 
 locale_table! {

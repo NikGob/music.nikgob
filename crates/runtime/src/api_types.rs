@@ -213,7 +213,7 @@ pub trait Service: Send {
 }
 
 /// What the runtime does besides playing, chosen by its host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeOptions {
     /// The heavy passes over the music in the background: the sound
     /// analysis (bliss, the neural sound model, the previews of new songs),
@@ -245,6 +245,9 @@ pub struct RuntimeOptions {
     /// background quality upgrades, and FLAC master archiving) and routes
     /// downloads directly through stream saving (YouTube / Spotify).
     pub stream_only_downloads: bool,
+    /// Directory containing `nikgob.log`, `nikgob.log.1`, and `crash.log`.
+    /// When `None`, diagnostic log export falls back to `<config_dir>/logs`.
+    pub log_dir: Option<PathBuf>,
 }
 
 impl Default for RuntimeOptions {
@@ -256,6 +259,7 @@ impl Default for RuntimeOptions {
             initial_network_metered: false,
             autostart: false,
             stream_only_downloads: false,
+            log_dir: None,
         }
     }
 }
@@ -335,6 +339,7 @@ impl Runtime {
             }
         }
         let streams = config.streams.clone();
+        let autostart = options.autostart;
         let state = Arc::new(RwLock::new(ViewState {
             prefs: initial_prefs,
             network_offline: options.initial_network_offline,
@@ -349,7 +354,7 @@ impl Runtime {
                 .spawn(move || {
                     let mut w = Worker::new_with(config, playback, state, wake, in_tx, options);
                     w.streaming.schedule = schedule;
-                    if options.autostart {
+                    if autostart {
                         w.streaming.set_initial_hidden();
                     }
                     w.run(rx, pb_rx, in_rx);
@@ -366,7 +371,7 @@ impl Runtime {
             worker_id,
             streams,
         };
-        if !options.autostart {
+        if !autostart {
             rt.send(Command::LoadLibrary);
             rt.send(Command::LoadHome);
         }

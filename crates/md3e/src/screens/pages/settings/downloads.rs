@@ -9,7 +9,7 @@ use nikgob_view::{self as v, Command, Prefs, ViewState};
 use super::super::PageState;
 use super::super::settings_help::{self, SettingId as Id};
 use super::preset;
-use super::rows::{self, Note, Num, child, dimmed, group, block, menu, row, row_note, segments, switch};
+use super::rows::{self, Note, Num, block, dimmed, group, menu, row, row_note, segments};
 use crate::{
     Icon, Theme, TypeRole,
     components::{Button, IconButton, LoadingIndicator, Size, Style, Switch, TextField, anim},
@@ -18,15 +18,13 @@ use crate::{
 pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
     let st = i18n::settings_tabs();
     group(ui, st.g_sources);
-    // Обычно · Всё · Свои: the one under the pointer tints the
-    // sources it would switch and shows where their switches would go.
+    // Preview the switches without changing the saved order or status notes.
     let mut preview = preset::row(ui, v::presets::Area::Sources, p);
-    streaming_only_button(ui, p);
     let saved = p.clone();
     download_sources(ui, state, preview.as_mut().unwrap_or(&mut *p), &saved);
 
     group(ui, st.g_on_like);
-    segments(ui, Id::LikeDownload, p);
+    segments(ui, Id::LikeDownload, preview.as_mut().unwrap_or(&mut *p));
 
     group(ui, st.g_quality);
     let never = p.upgrade_every == v::UpgradeEvery::Never;
@@ -52,24 +50,7 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     prowlarr(ui, state, p, pages, out);
 
     group(ui, st.g_seeding);
-    // Не раздавать · Обычно · Щедро · Свои, with the rows they own.
-    let mut preview = preset::row(ui, v::presets::Area::Seeding, p);
-    {
-        let p: &mut Prefs = preview.as_mut().unwrap_or(&mut *p);
-        switch(ui, Id::NoSeed, &mut p.no_seed);
-        let no_seed = p.no_seed;
-        child(ui, no_seed, |ui| {
-            if let Some(v) = rows::slider(ui, Id::SeedLimit, p.seed_limit_gb as f32, Num::new(0.0, 500.0, 5.0, 0, st.suffix_gb).zero(st.no_limit)) {
-                p.seed_limit_gb = v as u32;
-            }
-            if let Some(v) = rows::slider(ui, Id::SeedDays, p.seed_days as f32, Num::new(1.0, 90.0, 1.0, 0, "").unit(st.days)) {
-                p.seed_days = v as u32;
-            }
-            if let Some(v) = rows::slider(ui, Id::SeedRatio, p.seed_ratio, Num::new(0.0, 5.0, 0.5, 1, "").zero(st.no_cap)) {
-                p.seed_ratio = v;
-            }
-        });
-    }
+    seeding(ui, p);
     let (dragged, set) = rows::speed(ui, Id::DownloadLimit, p.download_limit_kbps, true);
     if let Some(v) = set.or(dragged) {
         p.download_limit_kbps = v;
@@ -81,41 +62,26 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, p: &mut Prefs, pages: &mut Pa
     soulseek_upload(ui, state, out);
 }
 
-/// Disables every download source and automatic download-on-like in one step.
-fn disable_all_download_sources(p: &mut Prefs) {
-    let mut order = p.source_order();
-    for entry in &mut order {
-        entry.on = false;
-    }
-    p.download_sources = order;
-    p.like_downloads = false;
-}
-
-/// One-click action under «Откуда качать» to switch to pure streaming without
-/// manually toggling every download source off.
-fn streaming_only_button(ui: &mut Ui, p: &mut Prefs) {
-    let any_active = p.source_order().iter().any(|s| s.on) || p.like_downloads;
-    let loc = rows::current_locale(ui.ctx());
-    let label = match (loc, any_active) {
-        (i18n::Locale::Ru, true) => "Только стриминг (выключить все)",
-        (i18n::Locale::Ru, false) => "Только стриминг (все выключены)",
-        (i18n::Locale::En, true) => "Streaming only (disable all)",
-        (i18n::Locale::En, false) => "Streaming only (all disabled)",
-    };
-    ui.add_space(4.0);
-    if ui
-        .add(
-            Button::new(label)
-                .style(Style::Outlined)
-                .size(Size::S)
-                .enabled(any_active)
-                .id_salt("set-sources-streaming-only"),
-        )
-        .clicked()
-    {
-        disable_all_download_sources(p);
-    }
-    ui.add_space(4.0);
+/// Preview only affects the display. Editing a limit always enables seeding.
+fn seeding(ui: &mut Ui, p: &mut Prefs) {
+    let st = i18n::settings_tabs_in(rows::current_locale(ui.ctx()));
+    let preview = preset::row(ui, v::presets::Area::Seeding, p);
+    let shown = preview.as_ref().unwrap_or(p);
+    let (limit, days, ratio) = (shown.seed_limit_gb, shown.seed_days, shown.seed_ratio);
+    dimmed(ui, shown.no_seed, |ui| {
+        if let Some(v) = rows::slider(ui, Id::SeedLimit, limit as f32, Num::new(0.0, 500.0, 5.0, 0, st.suffix_gb).zero(st.no_limit)) {
+            p.seed_limit_gb = v as u32;
+            p.no_seed = false;
+        }
+        if let Some(v) = rows::slider(ui, Id::SeedDays, days as f32, Num::new(1.0, 90.0, 1.0, 0, "").unit(st.days)) {
+            p.seed_days = v as u32;
+            p.no_seed = false;
+        }
+        if let Some(v) = rows::slider(ui, Id::SeedRatio, ratio, Num::new(0.0, 5.0, 0.5, 1, "").zero(st.no_cap)) {
+            p.seed_ratio = v;
+            p.no_seed = false;
+        }
+    });
 }
 
 /// «Откуда качать»: where «Хочу скачать» looks, in the
@@ -516,11 +482,32 @@ mod tests {
     }
 
     #[test]
-    fn streaming_only_disables_all_sources_and_like_downloads() {
-        let mut p = nikgob_view::Prefs::first_start();
-        assert!(p.source_order().iter().any(|s| s.on));
-        super::disable_all_download_sources(&mut p);
-        assert!(p.source_order().iter().all(|s| !s.on));
-        assert!(!p.like_downloads);
+    fn editing_any_dimmed_limit_enables_seeding() {
+        use super::{Id, settings_help};
+        use nikgob_view::{Prefs, presets::Area};
+
+        for id in [Id::SeedLimit, Id::SeedDays, Id::SeedRatio] {
+            let ctx = context();
+            let mut p = Area::Seeding.with(&Prefs::first_start(), 0);
+            let mut run = |events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(840.0, 480.0))),
+                    events,
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| super::seeding(ui, &mut p)).drop_without_applying_deltas();
+            };
+            run(vec![]);
+            let rows = settings_help::drawn_rows(&ctx).1;
+            let slider = rows.iter().find(|r| r.id == id).unwrap();
+            assert!(slider.opacity < 1.0 && slider.enabled);
+            let pos = slider.control.unwrap().center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(vec![egui::Event::PointerMoved(pos), press(true)]);
+            run(vec![press(false)]);
+            assert!(!p.no_seed, "{id:?}");
+        }
     }
 }

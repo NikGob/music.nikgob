@@ -559,7 +559,9 @@ impl Worker {
     }
 
     /// Starts a radio: `first` plays at once (a track's radio), the rest
-    /// comes as it is picked.
+    /// comes as it is picked. When `first` is already the current playing or
+    /// paused track, it keeps playing from its current position instead of
+    /// restarting from 0:00 while the queue around it becomes the new radio.
     pub(crate) fn start_radio(&mut self, seed: RadioSeed, title: v::RadioTitle, ctx: EventContext, first: Option<TrackId>) {
         // The seed track is the user's choice; the rest the radio's.
         let mut state = Engine::new(seed);
@@ -567,7 +569,25 @@ impl Worker {
         if is_wave(&state.seed) {
             state.set_wave_memory(super::cache_read(&self.lib, WAVE_MEMORY_KEY).unwrap_or_default());
         }
-        self.user_switch(if first.is_some() { EventOrigin::Manual } else { origin_of(&state, false) });
+        let seamless_active = first.is_some_and(|t| {
+            self.playing.is_some_and(|p| p.track == t)
+                && self.queue.current().is_some_and(|c| Some(c.id) == self.playing.map(|p| p.id))
+                && matches!(self.status, v::Status::Playing | v::Status::Buffering | v::Status::Paused)
+        });
+        let seamless_restored = !seamless_active
+            && first.is_some_and(|t| {
+                self.playing.is_none()
+                    && self.resume_at.is_some()
+                    && self.status == v::Status::Paused
+                    && self.queue.current().is_some_and(|c| c.track == t)
+            });
+        let seamless = seamless_active || seamless_restored;
+        if seamless {
+            self.bump_play_intent();
+            self.queue_actor = self.api_actor();
+        } else {
+            self.user_switch(if first.is_some() { EventOrigin::Manual } else { origin_of(&state, false) });
+        }
         let r = &mut self.recs.radio;
         r.seq += 1;
         let run = RadioRun {
@@ -611,6 +631,34 @@ impl Worker {
             self.radio_fetch_new();
         }
         match first {
+            Some(_) if seamless => {
+                // Keep the already-playing (or paused) seed entry intact so
+                // playback never jumps back to 0:00; replace the rest of the
+                // queue with the new radio and let `publish_player -> radio_top_up`
+                // pick what comes next.
+                self.new_list(None);
+                self.queue.replace_keeping_current(origin);
+                self.cleared_queue = None;
+                self.recs.why.clear();
+                self.autoplay_entries.clear();
+                self.play_context = ctx;
+                self.play_context_id = self.recs.radio.run.as_ref().map(|r| seed_context_id(&r.state.seed, false));
+                let generation = self.queue.generation();
+                self.origin_gen = Some(generation);
+                if let Some(run) = self.recs.radio.run.as_mut() {
+                    run.queue_gen = Some(generation);
+                }
+                self.session_saved.mark_dirty();
+                if seamless_restored {
+                    self.resume();
+                } else {
+                    if self.desired_paused() {
+                        self.resume();
+                    }
+                    self.preload_next();
+                }
+                self.publish_player();
+            }
             Some(t) => {
                 // A radio keeps the shuffle button as it is.
                 self.new_list(None);

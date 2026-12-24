@@ -214,7 +214,8 @@ impl RadioState {
             .collect();
 
         if let RadioSeed::Artist(a) = self.seed {
-            // The artist's own tracks by affinity, then the similar rest.
+            // The artist's own tracks by affinity, spread fairly across their
+            // distinct albums, then the similar rest.
             let own_token = token_of_artist(a);
             let (mut own, mut rest): (Vec<Slot>, Vec<Slot>) = slots.into_iter().partition(|s| s.artists.contains(&own_token));
             for s in &mut own {
@@ -227,9 +228,13 @@ impl RadioState {
             sort_by_score(&mut own);
             sort_by_score(&mut rest);
             let want_own = ((n as f32) * ARTIST_OWN_SHARE).round() as usize;
-            let mut out = select_unheard(recs, own, want_own, self.unheard_share(), rules, taken);
+            let mut album_counts = HashMap::new();
+            let mut out = select_artist_own(recs, &own, want_own, self.unheard_share(), &mut album_counts, taken);
             let left = n - out.len();
             out.extend(select_unheard(recs, rest, left, self.unheard_share(), rules, taken));
+            if out.len() < n {
+                out.extend(select_artist_own(recs, &own, n - out.len(), self.unheard_share(), &mut album_counts, taken));
+            }
             return out;
         }
         sort_by_score(&mut slots);
@@ -311,6 +316,105 @@ fn select_unheard(recs: &Recs<'_>, slots: Vec<Slot>, n: usize, share: f32, rules
     let mut out = select_more(fresh, want, n, rules, taken, &[]);
     let more = select_more(slots, n - out.len(), n, rules, taken, &out);
     out.extend(more);
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AlbumBucket {
+    Album(u64),
+    Single(usize),
+}
+
+/// Selects up to `need` slots from `pool` (already sorted by score, best first)
+/// in balanced rounds across distinct albums: each pick comes from the album
+/// with the fewest tracks already picked in `album_counts` (breaking ties by
+/// highest track score, then original order). Singles (`album: None`) get their
+/// own single-track buckets so they never artificially collide with each other.
+fn pick_balanced_albums(
+    pool: &[Slot],
+    need: usize,
+    album_counts: &mut HashMap<u64, usize>,
+    taken: &mut HashSet<Item>,
+) -> Vec<Slot> {
+    if need == 0 || pool.is_empty() {
+        return Vec::new();
+    }
+    let mut bucket_index: HashMap<AlbumBucket, usize> = HashMap::new();
+    let mut buckets: Vec<(Option<u64>, VecDeque<Slot>)> = Vec::new();
+    for (idx, s) in pool.iter().enumerate() {
+        if taken.contains(&s.item) || s.song.as_ref().is_some_and(|x| taken.contains(x)) {
+            continue;
+        }
+        let key = match s.album {
+            Some(alb) => AlbumBucket::Album(alb),
+            None => AlbumBucket::Single(idx),
+        };
+        if let Some(&bi) = bucket_index.get(&key) {
+            buckets[bi].1.push_back(s.clone());
+        } else {
+            let bi = buckets.len();
+            bucket_index.insert(key, bi);
+            let mut q = VecDeque::new();
+            q.push_back(s.clone());
+            buckets.push((s.album, q));
+        }
+    }
+    let mut out = Vec::with_capacity(need);
+    while out.len() < need {
+        let mut best: Option<(usize, f32, usize)> = None;
+        for (bi, (alb, q)) in buckets.iter_mut().enumerate() {
+            while let Some(front) = q.front() {
+                if taken.contains(&front.item) || front.song.as_ref().is_some_and(|x| taken.contains(x)) {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let Some(front) = q.front() else { continue };
+            let count = alb.map_or(0, |b| album_counts.get(&b).copied().unwrap_or(0));
+            let better = match best {
+                None => true,
+                Some((bc, bs, _)) => count < bc || (count == bc && front.score.total_cmp(&bs).is_gt()),
+            };
+            if better {
+                best = Some((count, front.score, bi));
+            }
+        }
+        let Some((_, _, bi)) = best else { break };
+        let (alb, q) = &mut buckets[bi];
+        let s = q.pop_front().expect("non-empty bucket");
+        if let Some(b) = *alb {
+            *album_counts.entry(b).or_default() += 1;
+        }
+        take(taken, &s);
+        out.push(s);
+    }
+    out
+}
+
+/// Selects up to `n` tracks of the seed artist spread fairly across their
+/// distinct albums, preserving `unheard_share` («Преимущественно новые песни»)
+/// and `taken` song deduplication.
+fn select_artist_own(
+    recs: &Recs<'_>,
+    own: &[Slot],
+    n: usize,
+    share: f32,
+    album_counts: &mut HashMap<u64, usize>,
+    taken: &mut HashSet<Item>,
+) -> Vec<Slot> {
+    if n == 0 || own.is_empty() {
+        return Vec::new();
+    }
+    if share <= 0.0 {
+        return pick_balanced_albums(own, n, album_counts, taken);
+    }
+    let want = ((n as f32 * share).ceil() as usize).min(n);
+    let fresh: Vec<Slot> = own.iter().filter(|s| slot_unheard(recs, s)).cloned().collect();
+    let mut out = pick_balanced_albums(&fresh, want, album_counts, taken);
+    if out.len() < n {
+        out.extend(pick_balanced_albums(own, n - out.len(), album_counts, taken));
+    }
     out
 }
 

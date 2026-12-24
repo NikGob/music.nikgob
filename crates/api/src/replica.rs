@@ -161,8 +161,14 @@ pub async fn check(State(sh): State<Arc<Shared>>, Extension(caller): Extension<C
         let mut deferred = Vec::new();
         for hash in ask.hashes.iter().filter(|h| is_hash(h)) {
             let (paths, is_flat) = shared.lib.copies_of_hash(hash).map_err(db)?;
-            let flat_file = if is_flat { flat.get_or_insert_with(|| flat_files(&masters)).get(hash).cloned() } else { None };
-            let Some(file) = first_file(&paths, flat_file.as_ref(), &library, &roots) else { continue };
+            let file = first_file(&paths, None, &library, &roots).or_else(|| {
+                if !is_flat {
+                    return None;
+                }
+                let flat_file = flat.get_or_insert_with(|| flat_files(&masters)).get(hash);
+                first_file(&[], flat_file, &library, &roots)
+            });
+            let Some(file) = file else { continue };
             let known = shared.lib.replica_verified(hash, &me).map_err(db)?;
             if let Some(at) = known.filter(|_| !ask.rehash) {
                 held.push(Held { hash: hash.clone(), verified_ms: at });
@@ -442,6 +448,116 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
         assert!(a.held.is_empty(), "explicit rehash reads disk and catches mismatch");
+        drop(rt);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn check_falls_back_to_flat_copy_when_named_path_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let masters = dir.path().join(".musiclib").join("masters");
+        std::fs::create_dir_all(&masters).unwrap();
+        let library = Library::open_in_memory().unwrap();
+        let me = library.device_id().0;
+        let artist = library.upsert_artist(&Artist::new("Кино")).unwrap();
+        let credit = ArtistCredit::single(artist.name.clone(), Some(artist.id));
+        let t_src = library.upsert_track(&Track::new("StaleSource", credit.clone())).unwrap();
+        let t_master = library.upsert_track(&Track::new("StaleMaster", credit.clone())).unwrap();
+        let t_absent = library.upsert_track(&Track::new("StaleAbsent", credit)).unwrap();
+
+        let bytes_src = b"fLaC flat copy behind stale source".to_vec();
+        let hash_src = blake3::hash(&bytes_src).to_hex().to_string();
+        let mut stale_src = nikgob_core::model::Source::new(
+            t_src.id,
+            nikgob_core::model::SourceKind::LocalFile,
+            dir.path().join("gone-source.flac").to_string_lossy().into_owned(),
+            Codec::Flac,
+        );
+        stale_src.file_hash = Some(hash_src.clone());
+        stale_src.size_bytes = Some(bytes_src.len() as u64);
+        library.add_source(&stale_src).unwrap();
+        std::fs::write(masters.join(format!("{hash_src}.flac")), &bytes_src).unwrap();
+        library.note_replica(&hash_src, &me, Some(100)).unwrap();
+
+        let bytes_master = b"fLaC flat copy behind stale master".to_vec();
+        let hash_master = blake3::hash(&bytes_master).to_hex().to_string();
+        library
+            .put_master(&Master {
+                track_id: t_master.id,
+                codec: Codec::Flac,
+                file_hash: hash_master.clone(),
+                size_bytes: bytes_master.len() as u64,
+                origin: None,
+                file_path: Some(masters.join("Кино").join("gone-master.flac").to_string_lossy().into_owned()),
+                replicas: Vec::new(),
+            })
+            .unwrap();
+        let flat_master = masters.join(format!("{hash_master}.flac"));
+        std::fs::write(&flat_master, &bytes_master).unwrap();
+        library.note_replica(&hash_master, &me, Some(200)).unwrap();
+
+        let hash_absent = blake3::hash(b"truly gone").to_hex().to_string();
+        library
+            .put_master(&Master {
+                track_id: t_absent.id,
+                codec: Codec::Flac,
+                file_hash: hash_absent.clone(),
+                size_bytes: 10,
+                origin: None,
+                file_path: Some(masters.join("Кино").join("gone-absent.flac").to_string_lossy().into_owned()),
+                replicas: Vec::new(),
+            })
+            .unwrap();
+        library.note_replica(&hash_absent, &me, Some(300)).unwrap();
+
+        let prefs = nikgob_view::Prefs { library_dir: dir.path().to_owned(), masters_dir: masters, ..nikgob_view::Prefs::default() };
+        let rt = nikgob_runtime::Runtime::start(
+            nikgob_runtime::RuntimeConfig {
+                library: library.clone(),
+                library_dir: dir.path().to_owned(),
+                prefs,
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+                streams: Vec::new(),
+            },
+            Box::new(nikgob_runtime::NullPlayback),
+            Arc::new(|| {}),
+        );
+        let ctx = crate::ApiContext { runtime: rt.handle(), library: library.clone(), wake: crate::Wake::new(), media_roots: Vec::new() };
+        let local = crate::LocalApi::new(Arc::new(Shared::new(ctx)));
+        let pi = caller(&format!("mesh:{PI}"), ApiActor::Owner);
+        let check = |rehash: bool| {
+            let ask = CheckAsk { hashes: vec![hash_src.clone(), hash_master.clone(), hash_absent.clone()], rehash };
+            axum::http::Request::post("/v1/replica/check").body(Body::from(serde_json::to_vec(&ask).unwrap())).unwrap()
+        };
+
+        let r = local.call(pi.clone(), check(false)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
+        assert_eq!(
+            a.held,
+            vec![
+                Held { hash: hash_src.clone(), verified_ms: 100 },
+                Held { hash: hash_master.clone(), verified_ms: 200 },
+            ],
+            "stale named paths must fall back to verified flat copies, while truly absent hashes stay absent"
+        );
+
+        let r = local.call(pi.clone(), check(true)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
+        assert_eq!(
+            a.held.iter().map(|h| h.hash.as_str()).collect::<Vec<_>>(),
+            vec![hash_src.as_str(), hash_master.as_str()],
+            "rehash locates and verifies the flat copies on disk"
+        );
+
+        std::fs::write(&flat_master, b"corrupted").unwrap();
+        let r = local.call(pi, check(true)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let a: CheckAnswer = serde_json::from_slice(&body(r).await).unwrap();
+        assert_eq!(a.held.iter().map(|h| h.hash.as_str()).collect::<Vec<_>>(), vec![hash_src.as_str()]);
+        assert!(library.replica_verified(&hash_master, &me).unwrap().is_none());
         drop(rt);
     }
 }

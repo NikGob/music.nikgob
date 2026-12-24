@@ -1,9 +1,7 @@
 //! Single-file rips: an image of a whole disc with its cue sheet becomes
 //! one track per entry of the sheet, the image and the sheet its master.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use nikgob_core::model::{Codec, SourceOrigin};
 use nikgob_import::tags;
 use nikgob_import::{ImportEvent, Importer, purge_track};

@@ -692,6 +692,16 @@ pub(crate) fn only_downloaded(home: &mut v::HomeView, local_playlists: Option<&H
     home.long_unplayed.retain(|r| r.local_tracks > 0);
     home.recently_added.retain(|r| r.local_tracks > 0);
     home.listen_again.retain(|t| t.has_local);
+    home.listen_again_playlists.retain(|p| {
+        p.id != v::LIKED_PLAYLIST
+            && p.track_count > 0
+            && local_playlists.is_none_or(|lp| lp.contains(&p.id))
+    });
+    home.top_playlists.retain(|p| {
+        p.id != v::LIKED_PLAYLIST
+            && p.track_count > 0
+            && local_playlists.is_none_or(|lp| lp.contains(&p.id))
+    });
     home.from_library.retain(|a| a.card.local_tracks > 0);
     home.shortcuts.retain(|s| match s {
         v::Shortcut::Release(r) => r.local_tracks > 0,
@@ -780,6 +790,8 @@ pub(crate) fn dedupe_rows(home: &mut v::HomeView) {
     keep_first(&mut home.artist_mixes, |a| a.id);
     keep_first(&mut home.long_unplayed, |r| r.id);
     keep_first(&mut home.recently_added, |r| r.id);
+    keep_first(&mut home.top_playlists, |p| p.id);
+    keep_first(&mut home.listen_again_playlists, |p| p.id);
 }
 
 #[cfg(test)]

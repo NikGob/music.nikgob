@@ -1,7 +1,7 @@
 //! The one-time repairs of the catalog on a copy of a real library, with
 //! every change they log and the albums they were made for:
 //! `NIKGOB_REAL_LIBRARY=path/to/library.sqlite cargo test -p nikgob-library
-//! --test real_catalog -- --ignored --nocapture`. The file itself is never
+//! --test it real_catalog:: -- --ignored --nocapture`. The file itself is never
 //! written; the copy lives in a temporary directory.
 
 use nikgob_library::Library;

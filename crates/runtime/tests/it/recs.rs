@@ -679,6 +679,91 @@ fn a_radio_extends_itself_and_survives_a_restart() {
     wait_for(&s.rt, "the restored radio to extend", |st| st.queue.next.len() == 3 && st.queue.prev.len() >= 17);
 }
 
+#[test]
+fn track_radio_on_current_track_continues_without_restarting() {
+    let l = library(3, 6, 5, &[]);
+    let s = start(&l.lib, Vec::new(), Prefs::default(), None);
+    wait_for(&s.rt, "the home", home_ready);
+
+    // Play an album from its second track so both history and upcoming are populated.
+    let album = l.tracks[0..5].to_vec();
+    let seed = album[2];
+    let other = l.tracks[10];
+    s.rt.send(Command::PlayTracks {
+        tracks: album.clone(),
+        start: 2,
+        context: nikgob_view::QueueOrigin::Album("Album".into()),
+    });
+    wait_until("album track plays", || !s.asked.lock().unwrap().is_empty());
+    wait_for(&s.rt, "album queue ready", |st| {
+        st.player.current.as_ref().map(|t| t.id) == Some(seed)
+            && st.queue.prev.len() == 2
+            && st.queue.next.len() == 2
+    });
+
+    // Advance into the track, then start track radio on the same playing track.
+    s.rt.send(Command::Seek(Duration::from_secs(42)));
+    wait_for(&s.rt, "seek landed", |st| st.player.position >= Duration::from_secs(42));
+    let entry_id = s.rt.state().queue.current_entry.expect("current entry");
+    let plays_before = s.asked.lock().unwrap().len();
+    let ends_before = l
+        .lib
+        .recent_events(50)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.track_id == seed && matches!(e.event_type, EventType::Skip | EventType::Complete))
+        .count();
+
+    s.rt.send(Command::StartRadio { seed: RadioSeed::Track(seed) });
+    wait_for(&s.rt, "radio picks queued around playing track", |st| {
+        st.queue.radio.as_ref().is_some_and(|r| matches!(r.title, RadioTitle::Seed(_)))
+            && st.queue.next.len() == 3
+    });
+    let st = s.rt.state();
+    assert_eq!(st.queue.current_entry, Some(entry_id), "same queue entry kept");
+    assert_eq!(st.player.current.as_ref().map(|t| t.id), Some(seed));
+    assert_eq!(st.player.status, nikgob_view::Status::Playing);
+    assert!(st.player.position >= Duration::from_secs(42), "position preserved: {:?}", st.player.position);
+    assert!(st.queue.prev.is_empty(), "old album history cleared");
+    assert!(!st.queue.next.iter().any(|e| e.track.id == seed), "seed not duplicated ahead");
+    drop(st);
+    assert_eq!(s.asked.lock().unwrap().len(), plays_before, "playback must not restart from 0:00");
+    let ends_after = l
+        .lib
+        .recent_events(50)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.track_id == seed && matches!(e.event_type, EventType::Skip | EventType::Complete))
+        .count();
+    assert_eq!(ends_after, ends_before, "must not record a spurious skip on the playing seed");
+
+    // Pausing mid-track and starting track radio on the same track resumes in place without restarting.
+    s.rt.send(Command::Pause);
+    wait_for(&s.rt, "paused", |st| st.player.status == nikgob_view::Status::Paused);
+    s.rt.send(Command::StartRadio { seed: RadioSeed::Track(seed) });
+    wait_for(&s.rt, "resumed with new radio", |st| {
+        st.player.status == nikgob_view::Status::Playing && st.queue.next.len() == 3
+    });
+    assert_eq!(s.asked.lock().unwrap().len(), plays_before, "paused seed must resume, not restart");
+    assert!(s.rt.state().player.position >= Duration::from_secs(42));
+    assert_eq!(s.rt.state().queue.current_entry, Some(entry_id));
+
+    // Finishing the seed advances directly into the radio's first pick.
+    let next_expected = s.rt.state().queue.next[0].track.id;
+    end_current(&s);
+    wait_for(&s.rt, "radio pick plays next", |st| {
+        st.player.current.as_ref().map(|t| t.id) == Some(next_expected)
+    });
+
+    // Starting track radio on a different track still starts that track immediately.
+    let plays_now = s.asked.lock().unwrap().len();
+    s.rt.send(Command::StartRadio { seed: RadioSeed::Track(other) });
+    wait_until("different seed starts", || s.asked.lock().unwrap().len() > plays_now);
+    wait_for(&s.rt, "different seed is current", |st| {
+        st.player.current.as_ref().map(|t| t.id) == Some(other) && st.queue.next.len() == 3
+    });
+}
+
 /// «Моя волна»: it starts from nothing, keeps three ahead; «↻ Другой
 /// вайб» replaces its whole tail and, once the new tail is there, moves on
 /// to its first song (the song left is no skip: nothing of it ended); a

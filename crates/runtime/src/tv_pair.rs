@@ -6,21 +6,24 @@
 //!    touching `settings.toml` or minting a token.
 //! 3. Enable the local HTTP API on LAN (`enabled = true`, `access = Network`) and
 //!    mint a dedicated isolated Guest token (`ApiPreset::Full`, `ApiActor::Guest`)
-//!    so the TV can browse and stream the catalog without seeing owner stats,
-//!    recommendations, or liked songs, and without mutating the library.
+//!    kept strictly in memory while pending so the TV can browse and stream the
+//!    catalog without seeing owner stats, recommendations, or liked songs, and
+//!    without mutating `settings.toml` or gossiping over Mesh before approval.
 //! 4. Wait briefly for `nikgob-api` to bind on a non-loopback address, detect a
 //!    reachable LAN IPv4 address (preferring RFC1918 private LAN even when a VPN or
 //!    Tailscale is active; never sending `127.0.0.1`), and call
 //!    `POST <relay>/api/tv-pair/approve`.
-//! 5. If approval fails, remove the newly minted token so `settings.toml` stays clean.
+//! 5. Only once relay approval succeeds for the active attempt, persist the token
+//!    atomically to `settings.toml` (superseding older same-device Guest tokens);
+//!    on failure or cancellation simply drop the in-memory pending token.
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nikgob_core::i18n::{Locale, mesh_in};
-use nikgob_core::settings::{ApiAccess, ApiActor, ApiPreset, ApiTokenRecord};
-use nikgob_view::{ApiNewToken, MeshKind, MeshView, TvPairStatus, ViewState};
+use nikgob_core::settings::{ApiAccess, ApiActor, ApiPreset, ApiSettings, ApiTokenRecord};
+use nikgob_view::{ApiNewToken, ApiTokenView, MeshKind, MeshScope, MeshView, TvPairStatus, ViewState};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
@@ -402,8 +405,30 @@ fn host_priority(kind: MeshKind, online: bool) -> (u8, u8) {
     (online_rank, kind_rank)
 }
 
+/// Parses a `major.minor.patch` prefix (ignoring an optional leading `v`/`V`
+/// and any `-pre` / `+build` suffix).
+fn parse_semver_triple(version: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = version.trim();
+    let core = trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed);
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// True when `version` parses as a release older than `0.2.4` (which does not
+/// sync `Presence.guest_tokens`, so it cannot accept a Mesh-synced TV token).
+fn is_pre_guest_token_sync_version(version: &str) -> bool {
+    parse_semver_triple(version).is_some_and(|v| v < (0, 2, 4))
+}
+
 /// Collects all reachable home-LAN RFC1918 hosts across the Mesh ring + self,
-/// ordered by reliability: online Raspberry Pi / Server -> online PC -> online Phone -> offline fallbacks.
+/// excluding TVs, `MeshScope::Guest` peers, and peers reported as older than
+/// `0.2.4` (which do not receive Mesh-synced `guest_tokens`), ordered by
+/// reliability: online Raspberry Pi / Server -> online PC -> online Phone ->
+/// offline fallbacks.
 pub(crate) fn collect_ring_hosts(
     mesh: &MeshView,
     self_ip: Option<Ipv4Addr>,
@@ -429,7 +454,10 @@ pub(crate) fn collect_ring_hosts(
         ));
     }
     for node in &mesh.nodes {
-        if node.kind == MeshKind::Tv {
+        if node.kind == MeshKind::Tv
+            || node.scope == MeshScope::Guest
+            || node.version.as_deref().is_some_and(is_pre_guest_token_sync_version)
+        {
             continue;
         }
         let Some(ip) = node
@@ -580,6 +608,7 @@ impl Worker {
     /// the Quick Connect TV dialog pre-filled with it.
     pub(crate) fn open_tv_pair_code(&mut self, code: String) {
         self.tv_pair_gen = self.tv_pair_gen.wrapping_add(1);
+        self.clear_pending_tv_tokens();
         self.publish(move |s| {
             s.tv_pair.pending_seq = s.tv_pair.pending_seq.wrapping_add(1);
             s.tv_pair.status = TvPairStatus::Idle;
@@ -590,6 +619,7 @@ impl Worker {
     /// Resets TV pairing status and clears any pending deep-link code.
     pub(crate) fn clear_tv_pair(&mut self) {
         self.tv_pair_gen = self.tv_pair_gen.wrapping_add(1);
+        self.clear_pending_tv_tokens();
         self.publish(|s| {
             s.tv_pair.status = TvPairStatus::Idle;
             s.pending_tv_pair_code = None;
@@ -601,16 +631,51 @@ impl Worker {
         self.publish(move |s| s.tv_pair.status = TvPairStatus::Error(msg));
         self.toast_err(toast_msg, None);
     }
+}
 
-    /// Removes a newly minted token if relay approval failed so `settings.toml` stays clean.
-    fn rollback_tv_pair_token(&mut self, token_id: &str) {
-        let target = token_id.to_owned();
-        let _ = self.api_save(move |a| {
-            let before = a.tokens.len();
-            a.tokens.retain(|t| t.id != target);
-            a.tokens.len() != before
-        });
+/// Atomically persists an approved TV Guest token into `api`, clamping
+/// `created_ms` above any existing same-device Guest token (for deterministic
+/// Mesh deduplication under clock skew) and tombstoning older active tokens
+/// for the same TV device name.
+fn commit_approved_tv_token(
+    api: &mut ApiSettings,
+    mut record: ApiTokenRecord,
+    device_key: &str,
+    now: i64,
+) -> bool {
+    let max_prev = api
+        .tokens
+        .iter()
+        .filter(|t| t.actor == ApiActor::Guest && crate::api::guest_token_name_key(&t.name) == device_key)
+        .map(|t| t.created_ms)
+        .max();
+    if let Some(prev) = max_prev {
+        record.created_ms = record.created_ms.max(prev.saturating_add(1));
     }
+    let keep_id = record.id.clone();
+    api.tokens.push(record);
+    if !device_key.is_empty() {
+        supersede_same_tv_tokens(&mut api.tokens, &keep_id, device_key, now);
+    }
+    true
+}
+
+fn supersede_same_tv_tokens(tokens: &mut [ApiTokenRecord], keep_id: &str, device_key: &str, now: i64) -> bool {
+    let mut changed = false;
+    for t in tokens.iter_mut() {
+        if t.actor == ApiActor::Guest
+            && t.revoked_ms.is_none()
+            && t.id != keep_id
+            && crate::api::guest_token_name_key(&t.name) == device_key
+        {
+            t.revoked_ms = Some(now);
+            changed = true;
+        }
+    }
+    changed
+}
+
+impl Worker {
 
     /// Approves a 6-digit TV pairing code via the relay.
     pub(crate) fn approve_tv_pair(&mut self, raw_code: String, remote: bool, target_host: Option<String>) {
@@ -636,6 +701,7 @@ impl Worker {
         };
 
         self.tv_pair_gen = self.tv_pair_gen.wrapping_add(1);
+        self.clear_pending_tv_tokens();
         let seq = self.tv_pair_gen;
         self.publish(|s| s.tv_pair.status = TvPairStatus::Working);
 
@@ -691,38 +757,27 @@ impl Worker {
         let m = mesh_in(loc);
         let device_name = sanitize_tv_device_name(info.device.as_deref());
 
-        let Some((secret, new_token)) = ApiNewToken::make(&device_name, ApiPreset::Full, ApiActor::Guest) else {
-            self.tv_pair_fail(m.tv_pair_err_token.to_owned());
-            return;
-        };
-        let token_id = new_token.id.clone();
-
-        let record = ApiTokenRecord {
-            id: new_token.id,
-            name: new_token.name,
-            preset: new_token.preset,
-            actor: new_token.actor,
-            hash: new_token.hash,
-            created_ms: nikgob_library::now_ms(),
-            last_used_ms: None,
-            revoked_ms: None,
-        };
-
-        // Enable LAN API and save the isolated Guest token atomically in settings.toml.
+        // Enable LAN API in settings.toml WITHOUT persisting the unapproved
+        // TV token yet; the token stays strictly in memory until relay approval.
         if let Err(why) = self.api_save(move |a| {
-            a.enabled = true;
+            let mut changed = false;
+            if !a.enabled {
+                a.enabled = true;
+                changed = true;
+            }
             let trimmed_addr = a.address.trim();
             if trimmed_addr == "127.0.0.1"
                 || trimmed_addr == "::1"
                 || trimmed_addr.eq_ignore_ascii_case("localhost")
             {
                 a.address.clear();
+                changed = true;
             }
             if a.address.trim().is_empty() && a.access == ApiAccess::Local {
                 a.access = ApiAccess::Network;
+                changed = true;
             }
-            a.tokens.push(record);
-            true
+            changed
         }) {
             self.tv_pair_fail(why.to_owned());
             return;
@@ -747,10 +802,41 @@ impl Worker {
             ring_hosts.insert(0, entry);
         }
         let Some(primary) = ring_hosts.first().cloned() else {
-            self.rollback_tv_pair_token(&token_id);
             self.tv_pair_fail(m.tv_pair_err_no_lan.to_owned());
             return;
         };
+
+        let Some((secret, new_token)) = ApiNewToken::make(&device_name, ApiPreset::Full, ApiActor::Guest) else {
+            self.tv_pair_fail(m.tv_pair_err_token.to_owned());
+            return;
+        };
+        let token_id = new_token.id.clone();
+        let device_key = crate::api::guest_token_name_key(&device_name);
+        let created_ms = nikgob_library::now_ms();
+        let record = ApiTokenRecord {
+            id: new_token.id,
+            name: new_token.name,
+            preset: new_token.preset,
+            actor: new_token.actor,
+            hash: new_token.hash,
+            created_ms,
+            last_used_ms: None,
+            revoked_ms: None,
+        };
+        let pending_view = ApiTokenView {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            preset: record.preset,
+            actor: record.actor,
+            created_ms: record.created_ms,
+            last_used_ms: None,
+            revoked: false,
+            hash: record.hash.clone(),
+        };
+        // Expose the pending token to local HTTP auth via `ViewState.api` while
+        // keeping it out of `settings.toml` and Mesh presence until relay OK.
+        self.add_pending_tv_token(pending_view);
+
         let host = primary.host.clone();
         let label = primary.label.clone();
         let slot = primary.slot.clone();
@@ -774,10 +860,10 @@ impl Worker {
         self.streaming.rt.spawn(async move {
             if let Err(bind_err) = wait_for_lan_api(&state_arc, API_BIND_WAIT).await {
                 let _ = later.send(Later::new("tv pair api wait failed", move |w| {
+                    w.remove_pending_tv_token(&token_id);
                     if w.tv_pair_gen != seq {
                         return;
                     }
-                    w.rollback_tv_pair_token(&token_id);
                     let msg = bind_err.unwrap_or_else(|| mesh_in(w.locale()).tv_pair_err_api_start.to_owned());
                     w.tv_pair_fail(msg);
                 }));
@@ -786,20 +872,43 @@ impl Worker {
 
             let res = post_pair_approve(&client, &api_base, &payload).await;
             let _ = later.send(Later::new("tv pair approve done", move |w| {
-                if w.tv_pair_gen != seq {
-                    return;
-                }
                 match res {
+                    Ok(()) if w.tv_pair_gen == seq => {
+                        let observed_used = w
+                            .state
+                            .read()
+                            .api
+                            .tokens
+                            .iter()
+                            .find(|t| t.id == token_id)
+                            .and_then(|t| t.last_used_ms);
+                        let mut record = record;
+                        record.last_used_ms = record.last_used_ms.max(observed_used);
+                        let now = nikgob_library::now_ms();
+                        w.api.pending_tv_tokens.retain(|t| t.id != token_id);
+                        match w.api_save(move |a| commit_approved_tv_token(a, record, &device_key, now)) {
+                            Ok(_) => {
+                                let connected_msg = mesh_in(w.locale()).tv_pair_connected.to_owned();
+                                w.publish(move |s| {
+                                    s.tv_pair.status = TvPairStatus::Done { device: device_name };
+                                    s.pending_tv_pair_code = None;
+                                });
+                                w.toast_ok(connected_msg, None);
+                            }
+                            Err(why) => {
+                                w.remove_pending_tv_token(&token_id);
+                                w.tv_pair_fail(why.to_owned());
+                            }
+                        }
+                    }
                     Ok(()) => {
-                        let connected_msg = mesh_in(w.locale()).tv_pair_connected.to_owned();
-                        w.publish(move |s| {
-                            s.tv_pair.status = TvPairStatus::Done { device: device_name };
-                            s.pending_tv_pair_code = None;
-                        });
-                        w.toast_ok(connected_msg, None);
+                        w.remove_pending_tv_token(&token_id);
                     }
                     Err(e) => {
-                        w.rollback_tv_pair_token(&token_id);
+                        w.remove_pending_tv_token(&token_id);
+                        if w.tv_pair_gen != seq {
+                            return;
+                        }
                         let msg = e.message_in(w.locale());
                         w.tv_pair_fail(msg);
                     }
@@ -963,5 +1072,125 @@ mod tests {
         assert_eq!(err, RelayError::NotFound);
         assert_eq!(err.message_in(Locale::Ru), "Код не найден или истёк");
         assert_eq!(err.message_in(Locale::En), "Code not found or expired");
+    }
+
+    #[test]
+    fn supersede_same_tv_tokens_revokes_only_older_same_name_guests() {
+        let make = |id: &str, name: &str, actor: ApiActor| ApiTokenRecord {
+            id: id.into(),
+            name: name.into(),
+            preset: ApiPreset::Full,
+            actor,
+            hash: "00".repeat(32),
+            created_ms: 100,
+            last_used_ms: None,
+            revoked_ms: None,
+        };
+        let mut tokens = vec![
+            make("old_tv", "LG webOS TV", ApiActor::Guest),
+            make("new_tv", "LG webOS TV", ApiActor::Guest),
+            make("other_tv", "Bedroom TV", ApiActor::Guest),
+            make("owner", "LG webOS TV", ApiActor::Owner),
+        ];
+        assert!(supersede_same_tv_tokens(&mut tokens, "new_tv", "lg webos tv", 777));
+        assert_eq!(tokens[0].revoked_ms, Some(777));
+        assert_eq!(tokens[1].revoked_ms, None);
+        assert_eq!(tokens[2].revoked_ms, None);
+        assert_eq!(tokens[3].revoked_ms, None);
+    }
+
+    #[test]
+    fn collect_ring_hosts_excludes_guests_and_pre_024_peers_while_keeping_self_and_024_owners() {
+        use nikgob_view::MeshNodeView;
+
+        let mut mesh = MeshView::default();
+        mesh.this.id = "self-pc".into();
+        mesh.this.name = "My PC".into();
+        mesh.this.kind = MeshKind::Pc;
+        mesh.this.scope = MeshScope::Owner;
+        mesh.this.version = Some("0.2.3".into());
+
+        let peer = |id: &str, name: &str, kind: MeshKind, scope: MeshScope, online: bool, addr: &str, version: Option<&str>| {
+            MeshNodeView {
+                id: id.into(),
+                name: name.into(),
+                kind,
+                scope,
+                online,
+                addr: Some(addr.into()),
+                version: version.map(str::to_owned),
+                ..MeshNodeView::default()
+            }
+        };
+
+        mesh.nodes = vec![
+            peer("pi-024", "Home Pi", MeshKind::Pi, MeshScope::Owner, true, "192.168.0.10:47220", Some("0.2.4")),
+            peer("srv-030", "NAS", MeshKind::Server, MeshScope::Owner, true, "192.168.0.11:47220", Some("v0.3.0-rc1")),
+            peer("phone-unknown", "Phone", MeshKind::Phone, MeshScope::Owner, false, "192.168.0.12:47220", None),
+            peer("guest-pi", "Guest Pi", MeshKind::Pi, MeshScope::Guest, true, "192.168.0.20:47220", Some("0.2.4")),
+            peer("old-pi", "Old Pi", MeshKind::Pi, MeshScope::Owner, true, "192.168.0.21:47220", Some("0.2.3")),
+            peer("old-pc", "Old PC", MeshKind::Pc, MeshScope::Owner, true, "192.168.0.22:47220", Some("v0.2.3-rc1")),
+            peer("tv", "LG TV", MeshKind::Tv, MeshScope::Owner, true, "192.168.0.23:47220", Some("0.2.4")),
+        ];
+
+        let hosts = collect_ring_hosts(&mesh, Some(Ipv4Addr::new(192, 168, 0, 50)), 47210, Locale::En);
+        let urls: Vec<&str> = hosts.iter().map(|h| h.host.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://192.168.0.10:47210",
+                "http://192.168.0.11:47210",
+                "http://192.168.0.50:47210",
+                "http://192.168.0.12:47210",
+            ]
+        );
+
+        mesh.nodes.retain(|n| n.scope == MeshScope::Guest || n.version.as_deref() == Some("0.2.3"));
+        let self_only = collect_ring_hosts(&mesh, Some(Ipv4Addr::new(192, 168, 0, 50)), 47210, Locale::En);
+        assert_eq!(self_only.len(), 1);
+        assert_eq!(self_only[0].host, "http://192.168.0.50:47210");
+        assert_eq!(self_only[0].label, "My PC");
+        assert_eq!(self_only[0].slot, "pc");
+
+        assert!(is_pre_guest_token_sync_version("0.2.3"));
+        assert!(is_pre_guest_token_sync_version("v0.2.3-beta"));
+        assert!(is_pre_guest_token_sync_version("0.1.9"));
+        assert!(!is_pre_guest_token_sync_version("0.2.4"));
+        assert!(!is_pre_guest_token_sync_version("0.2.4-dev"));
+        assert!(!is_pre_guest_token_sync_version("v0.3.0"));
+        assert!(!is_pre_guest_token_sync_version(""));
+    }
+
+    #[test]
+    fn commit_approved_tv_token_clamps_timestamp_and_supersedes_same_device_atomically() {
+        let make = |id: &str, name: &str, actor: ApiActor, created_ms: i64| ApiTokenRecord {
+            id: id.into(),
+            name: name.into(),
+            preset: ApiPreset::Full,
+            actor,
+            hash: "11".repeat(32),
+            created_ms,
+            last_used_ms: None,
+            revoked_ms: None,
+        };
+        let mut api = ApiSettings {
+            tokens: vec![
+                make("old_tv", "LG webOS TV", ApiActor::Guest, 500),
+                make("other_tv", "Bedroom TV", ApiActor::Guest, 400),
+                make("owner", "LG webOS TV", ApiActor::Owner, 600),
+            ],
+            ..ApiSettings::default()
+        };
+        // Even under clock skew (created_ms=200 < old_tv's 500), commit clamps above 500
+        // and atomically supersedes only old_tv.
+        let new_tv = make("new_tv", "LG webOS TV", ApiActor::Guest, 200);
+        assert!(commit_approved_tv_token(&mut api, new_tv, "lg webos tv", 999));
+
+        assert_eq!(api.tokens.iter().find(|t| t.id == "old_tv").unwrap().revoked_ms, Some(999));
+        assert_eq!(api.tokens.iter().find(|t| t.id == "other_tv").unwrap().revoked_ms, None);
+        assert_eq!(api.tokens.iter().find(|t| t.id == "owner").unwrap().revoked_ms, None);
+        let committed = api.tokens.iter().find(|t| t.id == "new_tv").unwrap();
+        assert_eq!(committed.revoked_ms, None);
+        assert_eq!(committed.created_ms, 501);
     }
 }

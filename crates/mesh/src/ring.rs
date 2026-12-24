@@ -238,7 +238,7 @@ impl Ring {
             return false;
         }
         match self.revoked.iter_mut().find(|x| x.node == r.node) {
-            Some(x) if r.revoked_ms > x.revoked_ms => {
+            Some(x) if r.revoked_ms > x.revoked_ms || (r.revoked_ms == x.revoked_ms && r.sig > x.sig) => {
                 *x = r.clone();
                 true
             }
@@ -277,7 +277,10 @@ impl Ring {
                 continue;
             }
             match self.members.iter().position(|m| m.node == c.node) {
-                Some(i) if c.issued_ms > self.members[i].issued_ms => {
+                Some(i)
+                    if c.issued_ms > self.members[i].issued_ms
+                        || (c.issued_ms == self.members[i].issued_ms && c.sig > self.members[i].sig) =>
+                {
                     self.members[i] = c.clone();
                     changed = true;
                 }
@@ -289,7 +292,11 @@ impl Ring {
                 None => {}
             }
         }
-        if let Some(newer) = self.members.iter().find(|m| m.node == self.me.node && m.issued_ms > self.me.issued_ms) {
+        if let Some(newer) = self.members.iter().find(|m| {
+            m.node == self.me.node
+                && (m.issued_ms > self.me.issued_ms
+                    || (m.issued_ms == self.me.issued_ms && m.sig > self.me.sig))
+        }) {
             self.me = newer.clone();
             changed = true;
         }
@@ -551,5 +558,74 @@ pub(crate) mod tests {
         let t = ring_tag(&key(1).public());
         assert_eq!(t.len(), 8);
         assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn multi_owner_concurrent_admissions_converge_identically() {
+        let ring_key = key(1);
+        let (pc, laptop, pi, phone) = (key(2).public(), key(3).public(), key(4).public(), key(5).public());
+
+        let mut at_pc = Ring::create(&ring_key, &pc, "PC", MeshKind::Pc, 10);
+        let lap_cert = Cert::issue(&ring_key, &laptop, "Laptop", MeshKind::Pc, MeshScope::Owner, 20);
+        at_pc.admit(lap_cert.clone());
+        let mut at_laptop = Ring::received(&at_pc.public.to_string(), &laptop, lap_cert, &at_pc.members, &at_pc.revoked).unwrap();
+
+        // Both owners independently admit different devices while offline from each other.
+        at_pc.admit(Cert::issue(&ring_key, &pi, "Pi", MeshKind::Pi, MeshScope::Owner, 100));
+        at_laptop.admit(Cert::issue(&ring_key, &phone, "Phone", MeshKind::Phone, MeshScope::Owner, 100));
+
+        assert!(at_pc.merge(&at_laptop.members, &at_laptop.revoked));
+        assert!(at_laptop.merge(&at_pc.members, &at_pc.revoked));
+        assert!(!at_pc.merge(&at_laptop.members, &at_laptop.revoked), "converged");
+        assert!(!at_laptop.merge(&at_pc.members, &at_pc.revoked), "converged");
+        for node in [&pc, &laptop, &pi, &phone] {
+            assert_eq!(at_pc.trusted(node), at_laptop.trusted(node));
+            assert!(at_pc.trusted(node).is_some());
+        }
+    }
+
+    #[test]
+    fn concurrent_cert_and_revocation_ties_break_deterministically() {
+        let ring_key = key(1);
+        let (pc, laptop, tv) = (key(2).public(), key(3).public(), key(4).public());
+        let base = Ring::create(&ring_key, &pc, "PC", MeshKind::Pc, 10);
+
+        // Two owners concurrently issue different certs for TV at the exact same timestamp.
+        let c_owner = Cert::issue(&ring_key, &tv, "TV", MeshKind::Tv, MeshScope::Owner, 50);
+        let c_guest = Cert::issue(&ring_key, &tv, "TV", MeshKind::Tv, MeshScope::Guest, 50);
+        assert_ne!(c_owner.sig, c_guest.sig);
+        let winner = if c_owner.sig > c_guest.sig { c_owner.clone() } else { c_guest.clone() };
+
+        let mut a = base.clone();
+        assert!(a.merge(&[c_owner.clone()], &[]));
+        let changed_a = a.merge(&[c_guest.clone()], &[]);
+        assert_eq!(changed_a, c_guest.sig > c_owner.sig);
+        assert_eq!(a.trusted(&tv), Some(&winner));
+
+        let mut b = base.clone();
+        assert!(b.merge(&[c_guest.clone()], &[]));
+        let changed_b = b.merge(&[c_owner.clone()], &[]);
+        assert_eq!(changed_b, c_owner.sig > c_guest.sig);
+        assert_eq!(b.trusted(&tv), Some(&winner));
+        assert!(!a.merge(&b.members, &b.revoked));
+        assert!(!b.merge(&a.members, &a.revoked));
+
+        // Tie-breaking also updates `self.me` identically when the tied cert is this device's own.
+        let me_a = Cert::issue(&ring_key, &laptop, "Lap", MeshKind::Pc, MeshScope::Owner, 60);
+        let me_b = Cert::issue(&ring_key, &laptop, "Lap", MeshKind::Pc, MeshScope::Guest, 60);
+        let me_winner = if me_a.sig > me_b.sig { me_a.clone() } else { me_b.clone() };
+        let mut r1 = Ring::received(&base.public.to_string(), &laptop, me_a.clone(), &base.members, &[]).unwrap();
+        let mut r2 = Ring::received(&base.public.to_string(), &laptop, me_b.clone(), &base.members, &[]).unwrap();
+        r1.merge(&[me_b], &[]);
+        r2.merge(&[me_a], &[]);
+        assert_eq!(r1.me, me_winner);
+        assert_eq!(r2.me, me_winner);
+
+        // Same-timestamp revocation is deterministic and idempotent.
+        let rev = Revocation::issue(&ring_key, &tv, 80);
+        assert!(a.merge(&[], std::slice::from_ref(&rev)));
+        assert!(!a.merge(&[], std::slice::from_ref(&rev)));
+        assert!(b.merge(&[], std::slice::from_ref(&rev)));
+        assert_eq!(a.revoked, b.revoked);
     }
 }

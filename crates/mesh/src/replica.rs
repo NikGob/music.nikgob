@@ -726,27 +726,54 @@ fn owner_presences(sh: &Shared) -> Vec<crate::presence::Presence> {
         .collect()
 }
 
+/// The presences of the owner's devices online now, paired with each
+/// publisher's node id for deterministic LWW tie-breaking.
+fn owner_presences_with_id(sh: &Shared) -> Vec<(String, crate::presence::Presence)> {
+    let s = sh.state.lock();
+    let Some(r) = s.ring.as_ref() else { return Vec::new() };
+    s.peers
+        .iter()
+        .filter(|(id, p)| p.link.is_some() && r.trusted(id).is_some_and(|c| c.scope == MeshScope::Owner))
+        .filter_map(|(id, p)| p.presence.clone().map(|pr| (id.to_string(), pr)))
+        .collect()
+}
+
 /// Best remote storage assignment for `me` across owner `presences`:
-/// highest `updated_ms` wins; legacy entries (`updated_ms == 0`) are only
-/// accepted from the ring holder.
-pub(crate) fn assigned_by(presences: &[crate::presence::Presence], me: &str) -> Option<Assigned> {
-    let mut best: Option<(Assigned, bool)> = None;
-    for p in presences {
+/// highest `(updated_ms, holder, publisher_node_id)` wins (matching
+/// `merge_assigns`); legacy entries (`updated_ms == 0`) are only accepted
+/// from the ring holder.
+pub(crate) fn assigned_by_with_id(presences: &[(String, crate::presence::Presence)], me: &str) -> Option<Assigned> {
+    let mut best: Option<(Assigned, bool, &str)> = None;
+    for (publisher, p) in presences {
         let Some(a) = p.assign.iter().find(|a| a.node == me) else { continue };
         if !p.holder && a.updated_ms <= 0 {
             continue;
         }
         let replace = match &best {
             None => true,
-            Some((cur, cur_holder)) => {
-                a.updated_ms > cur.updated_ms || (a.updated_ms == cur.updated_ms && p.holder && !*cur_holder)
+            Some((cur, cur_holder, cur_pub)) => {
+                (a.updated_ms, p.holder, publisher.as_str()) > (cur.updated_ms, *cur_holder, *cur_pub)
             }
         };
         if replace {
-            best = Some((a.clone(), p.holder));
+            best = Some((a.clone(), p.holder, publisher.as_str()));
         }
     }
-    best.map(|(a, _)| a)
+    best.map(|(a, _, _)| a)
+}
+
+#[cfg(test)]
+pub(crate) fn assigned_by(presences: &[crate::presence::Presence], me: &str) -> Option<Assigned> {
+    let tagged: Vec<(String, crate::presence::Presence)> = presences
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (format!("peer-{i:04}"), p.clone()))
+        .collect();
+    assigned_by_with_id(&tagged, me)
+}
+
+fn assign_tie_key(a: &Assigned) -> (String, bool, &[nikgob_core::model::PlaylistId]) {
+    (a.profile.key(), a.liked, a.playlists.as_slice())
 }
 
 /// Whether a remote assignment `remote` should supersede `current`.
@@ -755,6 +782,9 @@ pub(crate) fn should_adopt(current: Option<&Assigned>, remote: &Assigned) -> boo
         None => true,
         Some(cur) if cur == remote => false,
         Some(cur) if remote.updated_ms > cur.updated_ms => true,
+        Some(cur) if remote.updated_ms == cur.updated_ms && remote.updated_ms > 0 => {
+            assign_tie_key(remote) > assign_tie_key(cur)
+        }
         Some(cur) if remote.updated_ms == 0 && cur.updated_ms == 0 => true,
         Some(_) => false,
     }
@@ -816,7 +846,7 @@ fn assignment(sh: &Shared, me: &str, st: &mut Puller) -> Option<Assigned> {
             st.saved = Some(clamped);
         }
     }
-    if let Some(remote) = assigned_by(&owner_presences(sh), me) {
+    if let Some(remote) = assigned_by_with_id(&owner_presences_with_id(sh), me) {
         let remote = clamp_assigned(kind, remote);
         if should_adopt(st.saved.as_ref(), &remote) {
             sh.replica.set_assigned(remote.clone());
@@ -1205,5 +1235,54 @@ mod tuning_tests {
             pace.take(3 << 19).await;
         }
         assert!(start.elapsed() >= Duration::from_secs(2) - BURST);
+    }
+
+    #[test]
+    fn should_adopt_breaks_equal_timestamp_ties_deterministically_without_oscillation() {
+        use nikgob_core::model::{PlaylistId, Uuid};
+
+        let ts = 1_700_000_000_000;
+        let a = Assigned {
+            node: "pi".into(),
+            profile: MeshProfile::Full,
+            liked: false,
+            playlists: Vec::new(),
+            updated_ms: ts,
+        };
+        let b = Assigned {
+            node: "pi".into(),
+            profile: MeshProfile::Library,
+            liked: false,
+            playlists: Vec::new(),
+            updated_ms: ts,
+        };
+        assert!(should_adopt(Some(&a), &b));
+        assert!(!should_adopt(Some(&b), &a));
+        assert!(!should_adopt(Some(&b), &b));
+
+        let fav_unliked = Assigned {
+            node: "phone".into(),
+            profile: MeshProfile::Favorites { cap_bytes: 16 << 30 },
+            liked: false,
+            playlists: vec![PlaylistId::from_uuid(Uuid::from_u128(1))],
+            updated_ms: ts,
+        };
+        let fav_liked = Assigned {
+            liked: true,
+            ..fav_unliked.clone()
+        };
+        assert!(should_adopt(Some(&fav_unliked), &fav_liked));
+        assert!(!should_adopt(Some(&fav_liked), &fav_unliked));
+
+        let fav_pl2 = Assigned {
+            playlists: vec![PlaylistId::from_uuid(Uuid::from_u128(2))],
+            ..fav_liked.clone()
+        };
+        assert!(should_adopt(Some(&fav_liked), &fav_pl2));
+        assert!(!should_adopt(Some(&fav_pl2), &fav_liked));
+
+        let older_b = Assigned { updated_ms: ts - 1, ..b.clone() };
+        assert!(!should_adopt(Some(&a), &older_b));
+        assert!(should_adopt(Some(&older_b), &a));
     }
 }

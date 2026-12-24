@@ -452,6 +452,24 @@ impl Queue {
         }
     }
 
+    /// Replaces the queue with only its current entry (preserving its entry id
+    /// so active playback continues seamlessly), sets `origin`, applies any
+    /// pending `next_kind`, and advances [`Self::generation`]. Returns `false`
+    /// if nothing is current.
+    pub fn replace_keeping_current(&mut self, origin: QueueOrigin) -> bool {
+        let Some(c) = self.current() else {
+            return false;
+        };
+        self.items = vec![c];
+        self.original = vec![c];
+        self.pos = Some(0);
+        self.origin = origin;
+        self.kind = self.next_kind.take();
+        self.revision += 1;
+        self.generation += 1;
+        true
+    }
+
     /// Puts back what [`Self::clear_upcoming`] took out (fresh entry ids):
     /// `before` ahead of the current item, `after` behind it, each in its
     /// order; the current item keeps its entry. With nothing current they
@@ -1087,6 +1105,28 @@ mod tests {
         q.clear_upcoming();
         assert!(q.upcoming().is_empty());
         assert_eq!(q.current().map(|e| e.track), Some(t[0]));
+    }
+
+    #[test]
+    fn replace_keeping_current_preserves_entry_and_bumps_generation() {
+        let t = ids(4);
+        let mut q = Queue::default();
+        assert!(!q.replace_keeping_current(QueueOrigin::None));
+        q.new_list(ListShuffle::Button, Some(ListKind::Album));
+        q.set(&t, 2, QueueOrigin::Album("Album".into()));
+        let cur = q.current().unwrap();
+        let gen_before = q.generation();
+        assert_eq!(q.list_kind(), Some(ListKind::Album));
+
+        let radio_origin = nikgob_view::RadioTitle::Seed("Seed".into()).to_queue_origin();
+        q.new_list(ListShuffle::Button, None);
+        assert!(q.replace_keeping_current(radio_origin.clone()));
+        assert_eq!(q.current(), Some(cur));
+        assert!(q.history().is_empty());
+        assert!(q.upcoming().is_empty());
+        assert_eq!(q.origin, radio_origin);
+        assert_eq!(q.list_kind(), None);
+        assert_eq!(q.generation(), gen_before + 1);
     }
 
     /// «Отменить» after «Очистить»: what was before and after the current

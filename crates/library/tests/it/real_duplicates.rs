@@ -1,7 +1,7 @@
 //! The duplicate repairs on a copy of a real library, with every pair they
 //! merge and the duplicates left after them:
 //! `NIKGOB_REAL_LIBRARY=path/to/library.sqlite cargo test -p nikgob-library
-//! --test real_duplicates -- --ignored --nocapture`. The file itself is
+//! --test it real_duplicates:: -- --ignored --nocapture`. The file itself is
 //! never written; the copy lives in a temporary directory.
 
 use std::collections::HashMap;

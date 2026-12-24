@@ -24,10 +24,18 @@ export const handle: Handle = async ({ event, resolve }) => {
 	const response = await resolve(event, {
 		transformPageChunk: ({ html }) => html.replace('%lang%', locale)
 	});
-	response.headers.set('X-Content-Type-Options', 'nosniff');
-	response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
-	response.headers.set('X-Frame-Options', 'DENY');
-	response.headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+	if (!response.headers.has('X-Content-Type-Options')) {
+		response.headers.set('X-Content-Type-Options', 'nosniff');
+	}
+	if (!response.headers.has('Referrer-Policy')) {
+		response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+	}
+	if (!response.headers.has('X-Frame-Options')) {
+		response.headers.set('X-Frame-Options', 'DENY');
+	}
+	if (!response.headers.has('Permissions-Policy')) {
+		response.headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+	}
 	response.headers.append('Vary', 'Accept-Language');
 	return response;
 };

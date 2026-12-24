@@ -18,7 +18,7 @@ use nikgob_core::source::{Fetched, Format, Offer, OfferScope, Progress, Source, 
 use serde::Deserialize;
 
 use crate::album::{Patience, fetch_each, left_out};
-use crate::http::{BROWSER_UA, Reply, client, download, is_bot_check, is_daily_limit, read, safe_name, until_utc_midnight};
+use crate::http::{BROWSER_UA, Reply, client, is_bot_check, is_daily_limit, read, safe_name, save, unreachable, until_utc_midnight};
 use crate::instances::Instances;
 use crate::sniff;
 use crate::text::catalogue_queries;
@@ -166,7 +166,23 @@ impl Monochrome {
 }
 
 async fn download_checked(http: &reqwest::Client, url: &str, dest: &Path, progress: Progress) -> Result<PathBuf, SourceError> {
-    let saved = download(http, url, dest, &progress).await?;
+    let resp = http.get(url).send().await.map_err(unreachable)?;
+    let status = resp.status();
+    if matches!(status, reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN) {
+        let body = resp.text().await.unwrap_or_default();
+        if is_bot_check(status, &body) {
+            return Err(SourceError::Blocked(crate::http::BOT_CHECK.into()));
+        }
+        let reason = if body.contains("SESSION_REQUIRED") {
+            "session required"
+        } else if status == reqwest::StatusCode::UNAUTHORIZED {
+            "unauthorized"
+        } else {
+            "forbidden"
+        };
+        return Err(SourceError::Blocked(reason.into()));
+    }
+    let saved = save(resp, dest, &progress).await?;
     let meta = tokio::fs::metadata(&saved).await.map_err(|e| SourceError::Io(e.to_string()))?;
     if meta.len() < 64 {
         let _ = tokio::fs::remove_file(&saved).await;
@@ -422,6 +438,9 @@ fn checked(reply: Reply) -> Result<String, SourceError> {
         return Err(SourceError::RateLimited { retry_after: Some(until_utc_midnight(now)) });
     }
     match status {
+        reqwest::StatusCode::UNAUTHORIZED => Err(SourceError::Blocked(
+            if reply.body.contains("SESSION_REQUIRED") { "session required" } else { "unauthorized" }.into(),
+        )),
         reqwest::StatusCode::TOO_MANY_REQUESTS => Err(SourceError::RateLimited { retry_after: reply.retry_after }),
         s => Err(SourceError::Http { status: s.as_u16() }),
     }
@@ -523,5 +542,36 @@ mod tests {
         let Fetched::Files(files) = got else { panic!("{got:?}") };
         assert_eq!(files.len(), 1, "already-got track skipped");
         assert!(files[0].file_name().unwrap().to_string_lossy().contains("Ну-ну-ну"));
+    }
+
+    #[tokio::test]
+    async fn session_required_401_blocks_instance_immediately() {
+        let server = MockServer::start().await;
+        let json = |body: &str| ResponseTemplate::new(200).set_body_raw(body.to_owned(), "application/json");
+        Mock::given(path("/health"))
+            .respond_with(json(r#"{"status":"ok"}"#))
+            .mount(&server)
+            .await;
+        Mock::given(path("/search"))
+            .respond_with(json(
+                r#"{"tracks":[{"trackId":"42","title":"Song","artistNames":["Artist"],"playable":true}],"releases":[]}"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(path("/track/42"))
+            .respond_with(ResponseTemplate::new(401).set_body_raw(r#"{"error":"SESSION_REQUIRED"}"#, "application/json"))
+            .mount(&server)
+            .await;
+
+        let src = Monochrome::from_list(&[server.uri()], true, Duration::ZERO);
+        let want = Want { artists: vec!["Artist".into()], title: Some("Song".into()), ..Want::default() };
+        let offers = src.search(&want).await.unwrap();
+        assert_eq!(offers.len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let err = src.fetch(&offers[0], &want, dir.path(), Arc::new(|_, _| {})).await.unwrap_err();
+        assert!(matches!(err, SourceError::Blocked(ref msg) if msg == "session required"), "got {err:?}");
+        // Breaker must immediately pause the instance so follow-up searches stop returning dead offers.
+        let again = src.search(&want).await.unwrap_err();
+        assert!(matches!(again, SourceError::Blocked(_)), "expected paused breaker, got {again:?}");
     }
 }

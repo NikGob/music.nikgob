@@ -1,27 +1,22 @@
-//! The owner's devices drawn alike wherever they show (Settings → Межсеть →
-//! «Устройства» and «Карта сети»): each kind's shape and icon, the avatar
-//! whose colour says the device is online and whose turning says music
-//! plays there, the storage as numbers, the profile and «Гость» chips, ⋮,
-//! and the dialogs they open — a name, «Избранное» (the cap and the
-//! playlists kept), the forget that could lose originals — with
-//! «Добавить устройство» ([`super::add_device`]).
-//!
-//! No word says a state: colour, shape and motion do; text is only names,
-//! numbers, choices and real blockers.
+//! Shared Mesh device controls, status graphics and dialogs.
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use nikgob_core::i18n;
 use nikgob_shapes::MaterialShape;
 use nikgob_view::{
-    Command, FAVORITES_CAP_DEFAULT, FAVORITES_CAP_MAX_GB, FAVORITES_CAP_MIN_GB, LIKED_PLAYLIST, MeshKind, MeshNodeView, MeshPins, MeshTransfer,
+    Command, FAVORITES_CAP_DEFAULT, FAVORITES_CAP_MAX_GB, FAVORITES_CAP_MIN_GB, KeepMasters, LIKED_PLAYLIST, MeshKind, MeshNodeView, MeshPins, MeshTransfer,
     MeshProfile, MeshScope, MeshView, PlaylistId, StorageView, ViewState, free_in, size_in,
 };
 
 use crate::{
     Icon, Theme, TypeRole,
-    components::{Checkbox, Dialog, DialogAction, Equalizer, FilterChip, IconButton, Menu, MenuItem, Size, Slider, TextField, anim},
+    components::{
+        Button, Checkbox, ConnectedGroup, Dialog, DialogAction, Divider, Equalizer, FilterChip,
+        Menu, MenuItem, Size, Slider, Style, Switch, TextField, anim,
+    },
     tokens::state,
 };
 
@@ -31,6 +26,13 @@ pub(crate) const LOW_FREE: u64 = 2 * GB;
 /// How long a «Гость» clicked shows its new place before the ring has it.
 const SENT_S: f64 = 3.0;
 
+/// A confirmed invitation waiting for Mesh to start.
+struct QueuedJoin {
+    seq: u64,
+    ticket: String,
+    saw_enabled: bool,
+}
+
 /// What the devices' surfaces keep between frames: the dialogs and the
 /// window they share, choices sent but not shown yet.
 #[derive(Default)]
@@ -39,6 +41,16 @@ pub(crate) struct MeshUi {
     pub(crate) add: super::add_device::AddState,
     /// A nearby device's code window.
     pub(crate) pair: super::add_device::PairState,
+    settings_open: bool,
+    name_draft: String,
+    open_cloud_backup: bool,
+    confirm_leave: bool,
+    confirm_rotate: bool,
+    /// The runtime owns the ticket until the user confirms.
+    pending_join: Option<u64>,
+    answered_join: Option<u64>,
+    /// Confirmed ticket waiting for `state.mesh.running` before dispatching `MeshJoin`.
+    queued_join: Option<QueuedJoin>,
     rename: Option<Rename>,
     favorites: Option<Favorites>,
     /// The forget asked about whose answer went (until the view drops it).
@@ -52,9 +64,35 @@ pub(crate) struct MeshUi {
 }
 
 impl MeshUi {
+    pub(crate) fn open_settings(&mut self, mesh: &MeshView) {
+        self.name_draft.clone_from(&mesh.name_setting);
+        self.settings_open = true;
+    }
+
+    pub(crate) fn take_open_cloud_backup(&mut self) -> bool {
+        std::mem::take(&mut self.open_cloud_backup)
+    }
+
+    pub(crate) fn ask_leave(&mut self) {
+        self.settings_open = false;
+        self.confirm_leave = true;
+    }
+
+    fn clear_join(&mut self, out: &mut Vec<Command>) {
+        if let Some(seq) = self.pending_join.take() {
+            self.answered_join = Some(seq);
+            out.push(Command::ClearPendingMeshJoin { seq });
+        }
+    }
+
     /// True while any mesh dialog, pairing sheet, or device passport is open.
     pub(crate) fn has_overlay(&self) -> bool {
-        self.forget_open.is_some()
+        self.pending_join.is_some()
+            || self.queued_join.is_some()
+            || self.settings_open
+            || self.confirm_leave
+            || self.confirm_rotate
+            || self.forget_open.is_some()
             || self.rename.is_some()
             || self.favorites.is_some()
             || self.pair.open
@@ -64,6 +102,19 @@ impl MeshUi {
 
     /// Closes the topmost open mesh dialog/window/passport. True when one closed.
     pub(crate) fn close_overlay(&mut self, out: &mut Vec<Command>) -> bool {
+        if self.pending_join.is_some() {
+            self.clear_join(out);
+            return true;
+        }
+        if self.queued_join.take().is_some() {
+            return true;
+        }
+        if std::mem::take(&mut self.confirm_rotate)
+            || std::mem::take(&mut self.confirm_leave)
+            || std::mem::take(&mut self.settings_open)
+        {
+            return true;
+        }
         if let Some(node_id) = self.forget_open.take() {
             out.push(Command::MeshForgetAnswer {
                 node_id: node_id.clone(),
@@ -453,20 +504,6 @@ fn shown_scope(mem: &MeshUi, n: &MeshNodeView, now: f64) -> MeshScope {
     mem.scope_sent.iter().find(|(id, s, at)| *id == n.id && *s != n.scope && now - at < SENT_S).map_or(n.scope, |(_, s, _)| *s)
 }
 
-/// ⋮ of a device: «Переименовать», and for a paired one «Забыть» (only
-/// the device holding the ring forgets).
-pub(crate) fn more_menu(ui: &mut Ui, salt: &str, this: bool, can_forget: bool) -> Option<Act> {
-    let b = ui.add(IconButton::new(Icon::MoreVert).size(Size::Xs).tooltip(nikgob_core::i18n::common().more).id_salt(("mesh-more", salt)));
-    let mut menu = Menu::new(("mesh-more-menu", salt)).align_right(true).item(MenuItem::new(nikgob_core::i18n::common().rename).icon(Icon::Edit));
-    if !this {
-        menu = menu.divider().item(MenuItem::new(nikgob_core::i18n::mesh().forget).icon(Icon::Delete).enabled(can_forget));
-    }
-    match menu.attach(&b)? {
-        0 => Some(Act::Rename),
-        _ => Some(Act::Forget),
-    }
-}
-
 /// Does what a control of device `node` (`None`: this one) asked for.
 pub(crate) fn act(ui: &Ui, m: &MeshView, node: Option<&MeshNodeView>, a: Act, mem: &mut MeshUi, state: &ViewState, out: &mut Vec<Command>) {
     let now = anim::now(ui.ctx());
@@ -537,11 +574,318 @@ pub(crate) fn overlays(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &m
     ui.ctx().data_mut(|d| d.insert_temp(overlays_pass_id(), pass));
     let now = anim::now(ui.ctx());
     mem.scope_sent.retain(|(id, s, at)| now - at < SENT_S && state.mesh.node(id).is_some_and(|n| n.scope != *s));
+    if join_dialog(ui.ctx(), state, mem, out) {
+        return;
+    }
+    if mem.confirm_leave || mem.confirm_rotate {
+        security_dialog(ui.ctx(), state, mem, out);
+        return;
+    }
+    if mem.settings_open {
+        settings_dialog(ui.ctx(), state, mem, out);
+        return;
+    }
     rename_dialog(ui, mem, out);
     favorites_dialog(ui, state, mem, out);
     forget_dialog(ui, state, mem, out);
     super::add_device::window(ui, state, mem, out);
     super::add_device::pair_window(ui, state, mem, out);
+}
+
+fn settings_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let loc = state.prefs.resolved_locale();
+    let t = i18n::mesh_in(loc);
+    let common = i18n::common_in(loc);
+    let s = Theme::get(ctx).scheme;
+    let m = &state.mesh;
+    let mut open = true;
+    Dialog::new("mesh-settings-dialog", t.mesh_settings_title)
+        .max_width(440.0)
+        .show_with(ctx, &mut open, |ui| {
+            ui.add_space(16.0);
+            let room = (ctx.content_rect().height() - 172.0).max(120.0);
+            egui::ScrollArea::vertical().id_salt("mesh-settings-body").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                let row = egui::Layout::left_to_right(egui::Align::Center);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), crate::components::switch::TRACK_HEIGHT), row, |ui| {
+                    ui.label(TypeRole::TitleMedium.style().rich(t.mesh_network, s.on_surface));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut on = m.enabled;
+                        ui.add(Switch::new(&mut on).label(t.mesh_network).enabled(m.configurable).id_salt("mesh-enabled"));
+                        if on != m.enabled {
+                            out.push(Command::MeshSetEnabled(on));
+                        }
+                    });
+                });
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), crate::components::textfield::HEIGHT), row, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let save = Button::new(common.save).size(Size::Xs).style(Style::Tonal).id_salt("mesh-save-name");
+                    let width = (ui.available_width() - save.natural_width(ui) - 8.0).max(80.0);
+                    let field = TextField::new(&mut mem.name_draft, t.device_name)
+                        .placeholder(if m.this.name.is_empty() { t.kind_pc } else { m.this.name.as_str() })
+                        .background(s.surface_container_high)
+                        .width(width)
+                        .enabled(m.configurable)
+                        .id_salt("mesh-this-name")
+                        .show(ui);
+                    let changed = m.configurable && mem.name_draft.trim() != m.name_setting;
+                    if (ui.add(save.enabled(changed)).clicked() || field.submitted) && changed {
+                        out.push(Command::MeshRename { node_id: None, name: mem.name_draft.trim().to_owned() });
+                    }
+                });
+                ui.add_space(16.0);
+                ui.label(TypeRole::TitleSmall.style().rich(t.keep_masters, s.on_surface));
+                ui.add_space(8.0);
+                let choices = i18n::mesh::keep_masters_choices_in(loc);
+                let at = KeepMasters::ALL.iter().position(|k| *k == m.keep_masters).unwrap_or(0);
+                if let Some(i) = keep_masters_choice(ui, &choices, at, m.configurable) {
+                    out.push(Command::MeshSetKeepMasters(KeepMasters::ALL[i]));
+                }
+                ui.add_space(8.0);
+                let link = Button::new(t.cloud_backup_link).icon(Icon::OpenInNew).style(Style::Text).size(Size::S);
+                if ui.add(link.id_salt("mesh-backup")).clicked() {
+                    mem.settings_open = false;
+                    mem.open_cloud_backup = true;
+                }
+                if m.paired {
+                    ui.add(Divider::new().margin(16.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        let leave = Button::new(t.leave_network).style(Style::Outlined).id_salt("mesh-leave");
+                        let rotate = Button::new(t.rotate_key).style(Style::Outlined).id_salt("mesh-rotate");
+                        let width = ui.available_width().floor();
+                        let pair = width - ui.spacing().item_spacing.x;
+                        let a = leave.natural_width(ui).ceil();
+                        let b = rotate.natural_width(ui).ceil();
+                        let (left, right) = if m.ring_holder && a + b <= pair {
+                            let left = (pair * 0.5).floor().clamp(a, pair - b);
+                            (left, pair - left)
+                        } else {
+                            (width, width)
+                        };
+                        if ui.add(leave.min_width(left)).clicked() {
+                            mem.ask_leave();
+                        }
+                        if m.ring_holder && ui.add(rotate.min_width(right)).clicked() {
+                            mem.settings_open = false;
+                            mem.confirm_rotate = true;
+                        }
+                    });
+                }
+            });
+            // Keep Close outside the scroll area and one section gap below it.
+            ui.add_space(16.0);
+            let row = vec2(ui.available_width(), Size::S.height());
+            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(Button::new(common.close).style(Style::Text).id_salt("mesh-settings-close")).clicked() {
+                    mem.settings_open = false;
+                }
+            });
+        });
+    mem.settings_open &= open;
+}
+
+fn keep_masters_choice(ui: &mut Ui, choices: &[&str; 3], selected: usize, enabled: bool) -> Option<usize> {
+    let widths = choices.map(|label| Button::new(label).natural_width(ui));
+    let room = ui.available_width() - 4.0; // Two 2 dp gaps in the connected group.
+    if widths.iter().sum::<f32>() <= room {
+        let enabled = [enabled; 3];
+        let mut group = ConnectedGroup::new("mesh-masters", choices).enabled(&enabled);
+        let equal = (room / 3.0).floor();
+        if widths.iter().all(|w| *w <= equal) {
+            group = group.equal_width(equal);
+        }
+        return group.show(ui, selected);
+    }
+
+    // At narrow widths the choices can wrap without hiding any of the labels.
+    let mut changed = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        for (i, label) in choices.iter().enumerate() {
+            let chip = FilterChip::new(*label, i == selected).one_of().enabled(enabled).id_salt(("mesh-masters", i));
+            if ui.add(chip).clicked() && enabled && i != selected {
+                changed = Some(i);
+            }
+        }
+    });
+    changed
+}
+
+fn security_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let loc = state.prefs.resolved_locale();
+    let t = i18n::mesh_in(loc);
+    let cancel = i18n::common_in(loc).cancel;
+    // The device can lose its role while the confirmation is on screen.
+    mem.confirm_leave &= state.mesh.paired;
+    mem.confirm_rotate &= state.mesh.paired && state.mesh.ring_holder;
+    if mem.confirm_leave {
+        let response = Dialog::new("mesh-leave-dialog", t.leave_network_title)
+            .supporting(t.leave_network_body)
+            .max_width(440.0)
+            .action(cancel)
+            .action(t.leave_network_confirm)
+            .show(ctx, &mut mem.confirm_leave);
+        if response.action == Some(1) {
+            out.push(Command::MeshLeave);
+        }
+    } else if mem.confirm_rotate {
+        let response = Dialog::new("mesh-rotate-dialog", t.rotate_key_title)
+            .supporting(t.rotate_key_body)
+            .max_width(440.0)
+            .action(cancel)
+            .action_with(DialogAction::new(t.rotate_key_confirm).cooldown(3.0))
+            .show(ctx, &mut mem.confirm_rotate);
+        if response.action == Some(1) {
+            out.push(Command::MeshRotateKey);
+        }
+    }
+}
+
+/// Keep the confirmed invitation cancellable while the service starts.
+fn flush_queued_join(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) -> bool {
+    let Some(mut q) = mem.queued_join.take() else { return false };
+    let m = &state.mesh;
+    if m.paired {
+        return false;
+    }
+    // The service retries startup on its own while enabled. If Mesh was
+    // switched off, only an explicit retry should turn it back on.
+    q.saw_enabled |= m.enabled;
+    let disabled = !m.enabled && (q.saw_enabled || m.error.is_some());
+    let loc = state.prefs.resolved_locale();
+    let t = i18n::mesh_in(loc);
+    let s = Theme::get(ctx).scheme;
+    let mut open = true;
+    let mut dialog = Dialog::new(("mesh-qr-start-dialog", q.seq), t.qr_join_title)
+        .max_width(440.0)
+        .action(t.qr_join_cancel);
+    if disabled {
+        dialog = dialog.action(i18n::common_in(loc).retry);
+    }
+    let response = dialog.show_with(ctx, &mut open, |ui| {
+        ui.add_space(16.0);
+        if let Some(error) = &m.error {
+            ui.label(TypeRole::BodyMedium.style().rich_para(error.text_in(loc), s.error));
+            ui.add_space(8.0);
+        }
+        let status = if disabled {
+            t.mesh_off
+        } else if m.error.is_some() {
+            t.qr_join_retrying
+        } else {
+            t.tv_pair_connecting
+        };
+        ui.label(TypeRole::BodyMedium.style().rich_para(status, s.on_surface_variant));
+    });
+    if response.action == Some(1) {
+        out.push(Command::MeshSetEnabled(true));
+        q.saw_enabled = false;
+        open = true;
+    }
+    // Let a release on Cancel or an Escape on the ready frame win.
+    if open && m.enabled && m.running && m.error.is_none() {
+        out.push(Command::MeshJoin { ticket: q.ticket });
+        ctx.request_repaint();
+    } else if open {
+        mem.queued_join = Some(q);
+    }
+    true
+}
+
+/// A link arriving over another page or modal must be answered only once,
+/// even if the view still holds it on the next pass.
+fn join_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) -> bool {
+    // A replacement can arrive in the same frame that Mesh becomes ready.
+    if let (Some(pending), Some(queued)) = (&state.pending_mesh_join, &mem.queued_join)
+        && pending.seq != queued.seq
+    {
+        mem.queued_join = None;
+    }
+    if flush_queued_join(ctx, state, mem, out) {
+        return true;
+    }
+    let Some(pending) = state.pending_mesh_join.as_ref().filter(|_| !crate::is_phone(ctx)) else {
+        mem.pending_join = None;
+        mem.answered_join = None;
+        return false;
+    };
+    if mem.answered_join == Some(pending.seq) {
+        return false;
+    }
+    mem.pending_join = Some(pending.seq);
+    let loc = state.prefs.resolved_locale();
+    let t = i18n::mesh_in(loc);
+    let common = i18n::common_in(loc);
+    let mut open = true;
+    if state.mesh.paired {
+        let mut add = false;
+        let mut leave = false;
+        Dialog::new(("mesh-qr-already-paired-dialog", pending.seq), t.qr_already_paired_title)
+            .supporting(t.qr_already_paired_body)
+            .max_width(440.0)
+            .action(common.close)
+            .show_with(ctx, &mut open, |ui| {
+                ui.add_space(16.0);
+                add = ui.add(Button::new(t.add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("mesh-qr-add")).clicked();
+                ui.add_space(4.0);
+                leave = ui.add(Button::new(t.leave_current_network).style(Style::Text).size(Size::S).id_salt("mesh-qr-leave")).clicked();
+            });
+        if add || leave || !open {
+            mem.clear_join(out);
+            if add || leave {
+                mem.settings_open = false;
+                mem.confirm_rotate = false;
+                mem.confirm_leave = false;
+                super::add_device::close_pair_window(&mut mem.pair, out);
+                super::add_device::close(&mut mem.add, out);
+                if add {
+                    super::add_device::open(ctx, &state.mesh, mem, None, super::add_device::AddTab::Connect, out);
+                } else {
+                    mem.ask_leave();
+                }
+            }
+        }
+    } else {
+        let s = Theme::get(ctx).scheme;
+        let response = Dialog::new(("mesh-qr-join-dialog", pending.seq), t.qr_join_title)
+            .max_width(440.0)
+            .action(t.qr_join_cancel)
+            .action(t.qr_join_confirm)
+            .show_with(ctx, &mut open, |ui| {
+                ui.add_space(16.0);
+                if let Some(host) = pending.host_hint.as_deref().filter(|host| !host.is_empty()) {
+                    egui::Frame::NONE.fill(s.surface_container).corner_radius(12)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            let hint = format!("{} · {host}", t.lan_network_label);
+                            ui.add(egui::Label::new(TypeRole::LabelMedium.style().rich(hint, s.on_surface_variant)).truncate());
+                        });
+                    ui.add_space(12.0);
+                }
+                ui.label(TypeRole::BodyMedium.style().rich_para(t.qr_join_body, s.on_surface_variant));
+            });
+        if response.action == Some(1) {
+            super::add_device::close_pair_window(&mut mem.pair, out);
+            super::add_device::close(&mut mem.add, out);
+            if state.mesh.enabled && state.mesh.running && state.mesh.error.is_none() {
+                out.push(Command::MeshJoin { ticket: pending.ticket.clone() });
+            } else {
+                mem.queued_join = Some(QueuedJoin {
+                    seq: pending.seq,
+                    ticket: pending.ticket.clone(),
+                    saw_enabled: state.mesh.enabled,
+                });
+                if !state.mesh.enabled {
+                    out.push(Command::MeshSetEnabled(true));
+                }
+            }
+        }
+        if !open {
+            mem.clear_join(out);
+        }
+    }
+    true
 }
 
 /// «Переименовать»: the name this device goes by everywhere (empty: the
@@ -700,6 +1044,268 @@ mod tests {
     use nikgob_view::{MeshCopy, MeshPlaying, MeshStorage};
 
     use super::*;
+
+    #[test]
+    fn closing_settings_and_security_prompts_never_confirms_them() {
+        let mut mem = MeshUi::default();
+        let m = MeshView { name_setting: "Studio".into(), paired: true, ring_holder: true, ..Default::default() };
+        let mut out = Vec::new();
+        mem.open_settings(&m);
+        assert!(mem.has_overlay());
+        assert_eq!(mem.name_draft, "Studio");
+        assert!(mem.close_overlay(&mut out));
+        assert!(!mem.has_overlay());
+
+        mem.open_settings(&m);
+        mem.ask_leave();
+        assert!(mem.confirm_leave && !mem.settings_open);
+        assert!(mem.close_overlay(&mut out));
+        mem.confirm_rotate = true;
+        assert!(mem.has_overlay());
+        assert!(mem.close_overlay(&mut out));
+        assert!(!mem.has_overlay());
+        assert!(out.is_empty());
+    }
+
+    const TICKET: &str = "nkm1abcdefghijklmn234567";
+
+    struct DialogUi {
+        ctx: egui::Context,
+        width: f32,
+        time: f64,
+        state: ViewState,
+        mem: MeshUi,
+        out: Vec<Command>,
+    }
+
+    impl DialogUi {
+        fn new(width: f32) -> Self {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            crate::typography::install_fonts(&mut fonts);
+            ctx.set_fonts(fonts);
+            crate::icons::install(&ctx);
+            Theme::default().install(&ctx);
+            Self { ctx, width, time: 0.0, state: ViewState::default(), mem: MeshUi::default(), out: Vec::new() }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+            self.time += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 760.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run_ui(input, |ui| overlays(ui, &self.state, &mut self.mem, &mut self.out)).shapes
+        }
+
+        fn settled(&mut self) -> Vec<egui::epaint::ClippedShape> {
+            for _ in 0..7 {
+                self.frame(vec![]);
+            }
+            self.frame(vec![])
+        }
+
+        fn click(&mut self, label: &str) {
+            let pos = text_rect(&self.settled(), label).center();
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+
+        fn invite(&mut self, seq: u64, ticket: &str) {
+            self.state.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
+                seq,
+                ticket: ticket.into(),
+                host_hint: Some("192.168.1.42".into()),
+            });
+        }
+
+        fn confirm(&mut self) {
+            self.click(i18n::mesh_in(self.state.prefs.resolved_locale()).qr_join_confirm);
+        }
+
+        fn starting() -> Self {
+            let mut ui = Self::new(1000.0);
+            ui.invite(1, TICKET);
+            ui.confirm();
+            assert_eq!(ui.out, [Command::MeshSetEnabled(true), Command::ClearPendingMeshJoin { seq: 1 }]);
+            ui.out.clear();
+            ui.state.pending_mesh_join = None;
+            ui.state.mesh.enabled = true;
+            ui
+        }
+    }
+
+    fn text_rect(shapes: &[egui::epaint::ClippedShape], label: &str) -> Rect {
+        shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => Some(t.galley.rect.translate(t.pos.to_vec2())),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing dialog label {label:?}"))
+    }
+
+    #[test]
+    fn settings_fit_the_choices_and_keep_security_actions_together_when_possible() {
+        for width in [1000.0, 360.0] {
+            let mut ui = DialogUi::new(width);
+            ui.state.mesh.paired = true;
+            ui.state.mesh.ring_holder = true;
+            ui.mem.open_settings(&ui.state.mesh);
+            let shapes = ui.settled();
+            let loc = ui.state.prefs.resolved_locale();
+            let t = i18n::mesh_in(loc);
+            let backup = text_rect(&shapes, t.cloud_backup_link);
+            for choice in i18n::mesh::keep_masters_choices_in(loc) {
+                let rect = text_rect(&shapes, choice);
+                assert!(rect.left() >= 0.0 && rect.right() <= width && rect.bottom() < backup.top());
+            }
+            let leave = text_rect(&shapes, t.leave_network);
+            let rotate = text_rect(&shapes, t.rotate_key);
+            let close = text_rect(&shapes, i18n::common_in(loc).close);
+            assert!(backup.bottom() < leave.top());
+            if width > 440.0 {
+                assert!(leave.right() < rotate.left() && (leave.center().y - rotate.center().y).abs() < 1.0);
+            } else {
+                assert!(leave.bottom() < rotate.top());
+            }
+            assert!(rotate.bottom() < close.top() && close.center().y - rotate.center().y <= 66.0);
+        }
+    }
+
+    #[test]
+    fn desktop_links_wait_for_confirmation_and_only_clear_once_per_sequence() {
+        let mut ui = DialogUi::new(1000.0);
+        for seq in [1, 2] {
+            ui.state.mesh.paired = seq == 2;
+            ui.invite(seq, TICKET);
+            ui.frame(vec![]);
+            assert!(ui.mem.has_overlay());
+            assert!(ui.out.is_empty());
+            assert!(ui.mem.close_overlay(&mut ui.out));
+            ui.frame(vec![]);
+            assert!(!ui.mem.has_overlay());
+            assert_eq!(ui.out, [Command::ClearPendingMeshJoin { seq }]);
+            ui.out.clear();
+        }
+        crate::set_phone(&ui.ctx, true);
+        ui.invite(3, TICKET);
+        ui.frame(vec![]);
+        assert!(!ui.mem.has_overlay());
+        assert!(ui.out.is_empty());
+    }
+
+    #[test]
+    fn confirming_qr_join_enables_mesh_and_waits_until_running() {
+        let mut ui = DialogUi::starting();
+        ui.frame(vec![]);
+        assert!(ui.mem.has_overlay());
+        assert!(ui.out.is_empty());
+
+        ui.state.mesh.running = true;
+        ui.frame(vec![]);
+        ui.frame(vec![]);
+        assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }]);
+        assert!(!ui.mem.has_overlay());
+    }
+
+    #[test]
+    fn running_mesh_joins_once_even_if_the_view_still_holds_the_invitation() {
+        let mut ui = DialogUi::new(1000.0);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.invite(3, TICKET);
+        ui.confirm();
+        ui.frame(vec![]);
+        assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }, Command::ClearPendingMeshJoin { seq: 3 }]);
+        assert!(!ui.mem.has_overlay());
+    }
+
+    #[test]
+    fn new_invitation_wins_even_on_the_frame_mesh_finishes_starting() {
+        let mut ui = DialogUi::starting();
+        ui.state.mesh.error = Some(nikgob_view::MeshServiceError::Network("bind failed".into()));
+        ui.frame(vec![]);
+        ui.invite(2, "replacement");
+        ui.state.mesh.error = None;
+        ui.state.mesh.running = true;
+        ui.frame(vec![]);
+        assert!(ui.out.is_empty());
+        assert_eq!(ui.mem.pending_join, Some(2));
+        assert!(ui.mem.queued_join.is_none());
+        ui.confirm();
+        assert_eq!(ui.out, [Command::MeshJoin { ticket: "replacement".into() }, Command::ClearPendingMeshJoin { seq: 2 }]);
+    }
+
+    #[test]
+    fn startup_error_stays_visible_until_recovery_or_cancel() {
+        for cancel in [false, true] {
+            let mut ui = DialogUi::starting();
+            let loc = ui.state.prefs.resolved_locale();
+            let t = i18n::mesh_in(loc);
+            let error = nikgob_view::MeshServiceError::Network("bind failed".into());
+            ui.state.mesh.error = Some(error.clone());
+            let shapes = ui.settled();
+            text_rect(&shapes, &error.text_in(loc));
+            text_rect(&shapes, t.qr_join_retrying);
+            assert!(ui.mem.has_overlay());
+            assert!(ui.out.is_empty());
+            if cancel {
+                ui.click(t.qr_join_cancel);
+                assert!(!ui.mem.has_overlay());
+            }
+            ui.state.mesh.error = None;
+            ui.state.mesh.running = true;
+            ui.frame(vec![]);
+            ui.frame(vec![]);
+            assert!(!ui.mem.has_overlay());
+            if cancel {
+                assert!(ui.out.is_empty());
+            } else {
+                assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }]);
+            }
+        }
+    }
+
+    #[test]
+    fn cancelling_on_the_frame_mesh_starts_prevents_dispatch() {
+        let mut ui = DialogUi::starting();
+        let cancel = i18n::mesh_in(ui.state.prefs.resolved_locale()).qr_join_cancel;
+        let pos = text_rect(&ui.settled(), cancel).center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        ui.frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+        ui.state.mesh.running = true;
+        ui.frame(vec![click(false)]);
+        ui.frame(vec![]);
+        assert!(ui.out.is_empty());
+        assert!(!ui.mem.has_overlay());
+    }
+
+    #[test]
+    fn switching_mesh_off_during_startup_requires_a_retry_to_enable_it_again() {
+        let mut ui = DialogUi::starting();
+        ui.frame(vec![]);
+        ui.state.mesh.enabled = false;
+        ui.frame(vec![]);
+        assert!(ui.out.is_empty());
+        ui.click(i18n::common_in(ui.state.prefs.resolved_locale()).retry);
+        assert_eq!(ui.out, [Command::MeshSetEnabled(true)]);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.frame(vec![]);
+        assert_eq!(ui.out, [Command::MeshSetEnabled(true), Command::MeshJoin { ticket: TICKET.into() }]);
+    }
 
     #[test]
     fn every_kind_has_its_own_shape_and_icon() {

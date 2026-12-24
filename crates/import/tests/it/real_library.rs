@@ -1,6 +1,6 @@
 //! A dry run of the start-up repairs on a copy of a real library:
 //! `NIKGOB_REAL_LIBRARY=path/to/library.sqlite cargo test -p nikgob-import
-//! --test real_library -- --ignored --nocapture`. The file itself is never
+//! --test it real_library:: -- --ignored --nocapture`. The file itself is never
 //! written; the copy lives in a temporary directory.
 
 use nikgob_core::streaming::EntityKind;
