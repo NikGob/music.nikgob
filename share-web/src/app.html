@@ -4,7 +4,14 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 		<meta name="color-scheme" content="light dark" />
-		<script>
+		<script nonce="%sveltekit.nonce%">
+			try {
+				if (/^\/pair\/?$/.test(location.pathname)) {
+					var h = location.hash;
+					if (h) window.__nikgobPairHash = h;
+					if (h || location.search) history.replaceState(null, '', location.pathname);
+				}
+			} catch (e) {}
 			try {
 				var t = localStorage.getItem('nikgob-theme');
 				if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
@@ -20,6 +27,6 @@
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="tap">
-		<div style="display: contents">%sveltekit.body%</div>
+		<div class="app-contents">%sveltekit.body%</div>
 	</body>
 </html>

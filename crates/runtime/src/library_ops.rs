@@ -169,30 +169,137 @@ impl Worker {
             return;
         };
         let releases = self.lib.releases_of_artist(id).unwrap_or_default();
-        let mut tracks = self.lib.tracks_of_artist(id, 0, 500).unwrap_or_default();
-        // "Популярное у тебя": by plays, top 5.
-        let track_ids: Vec<TrackId> = tracks.iter().map(|t| t.id).collect();
-        let stats = self.lib.track_stats_many(&track_ids).unwrap_or_default();
-        let mut plays: Vec<(u32, usize)> = tracks
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (stats.get(&t.id).map_or(0, |s| s.plays), i))
-            .collect();
-        plays.sort_by_key(|p| std::cmp::Reverse(p.0));
-        let top: Vec<_> = plays.iter().take(5).map(|&(_, i)| tracks[i].clone()).collect();
-        tracks.clear();
+        let tracks = self.ranked_artist_tracks(id);
+        let top = &tracks[..tracks.len().min(5)];
         let liked = self.lib.is_liked(id).unwrap_or(false);
         let loc = self.locale();
-        let detail = self.res.artist_detail_in(&artist, &top, &releases, liked, loc);
+        let detail = self.res.artist_detail_in(&artist, top, &releases, liked, loc);
         self.publish(|s| {
             s.artist = Some(detail);
         });
         self.kick_photos(Some(id));
-        // "Нет в библиотеке": from the cache, looked up again when it is an
-        // hour old.
-        if !self.effective_offline() {
-            self.load_discography(id, false);
+        // The discography loader also serves cached results offline.
+        self.load_discography(id, false);
+    }
+
+    /// Plays an artist's tracks (`Command::PlayArtist`), including unified
+    /// streaming popular tracks when the artist page is open with stream rows
+    /// and the player is online without the downloaded-only filter.
+    pub(crate) fn play_artist(&mut self, id: nikgob_core::model::ArtistId, shuffle: bool) {
+        let rows = self
+            .log_err(
+                nikgob_core::i18n::LibOp::Artist.label_in(self.locale()),
+                self.lib.tracks_of_artist(id, 0, 500),
+            )
+            .unwrap_or_default();
+        let origin = self
+            .lib
+            .get_artist(id)
+            .ok()
+            .flatten()
+            .map_or(nikgob_view::QueueOrigin::None, |a| nikgob_view::QueueOrigin::Artist(a.name));
+        let local_ids = self.playable(&rows, None);
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        if !self.effective_offline() && !self.library_only_downloaded() {
+            let popular: Option<Vec<nikgob_view::SearchPick>> = self
+                .state
+                .read()
+                .artist
+                .as_ref()
+                .filter(|a| {
+                    a.card.id == id
+                        && a.popular_tracks
+                            .iter()
+                            .any(|t| matches!(t, nikgob_view::SearchTrack::Stream(_)))
+                })
+                .map(|a| a.popular_tracks.iter().map(nikgob_view::SearchTrack::pick).collect());
+            if let Some(picks) = popular {
+                for pick in picks {
+                    let tid = match pick {
+                        nikgob_view::SearchPick::Library(t) => Some(t),
+                        nikgob_view::SearchPick::Stream(r) => self
+                            .streaming
+                            .known
+                            .get(&r)
+                            .cloned()
+                            .and_then(|t| self.upsert_streams(std::slice::from_ref(&t)).first().copied()),
+                    };
+                    if let Some(t) = tid
+                        && seen.insert(t)
+                    {
+                        ids.push(t);
+                    }
+                }
+            }
         }
+        for t in local_ids {
+            if seen.insert(t) {
+                ids.push(t);
+            }
+        }
+        self.play_list(
+            ids,
+            None,
+            shuffle,
+            nikgob_view::ListKind::Mix,
+            origin,
+            EventContext::Artist,
+            Some(format!("artist:{id}")),
+        );
+    }
+
+    /// Retargets active playback (`self.playing`), queue entries, lyrics caches,
+    /// and stream failure state after live track merges `(from, into)`.
+    pub(crate) fn retarget_merged_tracks(&mut self, merged: &[(TrackId, TrackId)]) -> bool {
+        if merged.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for &(from, into) in merged {
+            if from == into {
+                continue;
+            }
+            if self.queue.retarget(from, into) {
+                changed = true;
+            }
+            if let Some(playing) = self.playing.as_mut()
+                && playing.track == from
+            {
+                playing.track = into;
+                changed = true;
+            }
+            if let Some(svc) = self.import.as_mut() {
+                svc.lyrics_cache.remove(&from);
+                svc.lyrics_cache.remove(&into);
+            }
+            self.streaming.failures.remove(&from);
+        }
+        if changed {
+            self.preload_next();
+            self.publish_now_playing();
+            self.publish_player();
+        }
+        changed
+    }
+
+    /// Reconciles same-release stream/local duplicates on the live database
+    /// (for example after Mesh catalog sync) and retargets any merged track ids
+    /// in the active queue and player. Returns the number of merged pairs.
+    pub(crate) fn reconcile_same_release_live(&mut self) -> usize {
+        let merged = match self.lib.reconcile_same_release_duplicates_merged() {
+            Ok(pairs) => pairs,
+            Err(e) => {
+                log::warn!("library: live same-release reconciliation failed: {e}");
+                return 0;
+            }
+        };
+        let n = merged.len();
+        if n > 0 {
+            log::info!("library: live same-release reconciliation merged {n} duplicate track(s)");
+            self.retarget_merged_tracks(&merged);
+        }
+        n
     }
 
     /// What a playlist plays from `start` (see [`Self::playable`]).
@@ -774,6 +881,12 @@ impl Worker {
             }
             if let Some(a) = s.artist.as_mut() {
                 a.top_tracks.iter_mut().for_each(fix);
+                for t in &mut a.popular_tracks {
+                    match t {
+                        nikgob_view::SearchTrack::Library(r) => fix(r),
+                        nikgob_view::SearchTrack::Stream(r) => fix_stream(r),
+                    }
+                }
                 a.albums.iter_mut().for_each(fix_release);
                 a.singles_eps.iter_mut().for_each(fix_release);
                 if artist == Some(a.card.id) {
@@ -840,6 +953,16 @@ impl Worker {
                     t.in_library = in_library;
                 }
             };
+            if let Some(a) = s.artist.as_mut() {
+                for t in &mut a.popular_tracks {
+                    if let nikgob_view::SearchTrack::Stream(r) = t {
+                        fix(r);
+                    }
+                }
+            }
+            if let Some(sp) = s.stream_page.as_mut() {
+                sp.tracks.iter_mut().for_each(&fix);
+            }
             for sec in &mut s.search.streams {
                 sec.tracks.iter_mut().for_each(&fix);
             }

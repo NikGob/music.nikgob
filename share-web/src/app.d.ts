@@ -5,6 +5,10 @@ declare global {
 			locale: import('$lib/i18n').Locale;
 		}
 	}
+
+	interface Window {
+		__nikgobPairHash?: string;
+	}
 }
 
 export {};

@@ -647,28 +647,36 @@ impl Chrome {
     }
 
     fn dialogs(&mut self, ctx: &Context, out: &mut Vec<Command>) {
+        let dialog = || {
+            TextInputDialog::new("md3e-save-queue", nikgob_core::i18n::screens().save_queue_title, nikgob_core::i18n::sound_facts().tag_title)
+                .icon(Icon::PlaylistAdd)
+                .buttons(nikgob_core::i18n::common().save, nikgob_core::i18n::common().cancel)
+                .validate(|t| t.trim().is_empty().then(|| nikgob_core::i18n::screens().enter_name.to_owned()))
+        };
         if let Some(ask) = self.ask.clone() {
             let mut open = true;
-            let dialog = match &ask {
-                Ask::SaveQueue => {
-                    TextInputDialog::new("md3e-save-queue", nikgob_core::i18n::screens().save_queue_title, nikgob_core::i18n::sound_facts().tag_title)
-                        .icon(Icon::PlaylistAdd)
-                        .buttons(nikgob_core::i18n::common().save, nikgob_core::i18n::common().cancel)
-                }
-            }
-            .validate(|t| t.trim().is_empty().then(|| nikgob_core::i18n::screens().enter_name.to_owned()));
-            match dialog.show(ctx, &mut open, &mut self.ask_text) {
+            match dialog().show(ctx, &mut open, &mut self.ask_text) {
                 Some(TextInputResult::Confirmed) => {
                     let name = self.ask_text.trim().to_owned();
                     match ask {
                         Ask::SaveQueue => out.push(Command::SaveQueueAsPlaylist(name)),
                     }
                     self.ask = None;
+                    ctx.request_repaint();
                 }
-                Some(TextInputResult::Cancelled) => self.ask = None,
-                None if !open => self.ask = None,
+                Some(TextInputResult::Cancelled) => {
+                    self.ask = None;
+                    ctx.request_repaint();
+                }
+                None if !open => {
+                    self.ask = None;
+                    ctx.request_repaint();
+                }
                 None => {}
             }
+        } else if crate::components::Dialog::is_animating(ctx, "md3e-save-queue") {
+            let mut open = false;
+            let _ = dialog().show(ctx, &mut open, &mut self.ask_text);
         }
     }
 

@@ -24,6 +24,8 @@ use crate::wire::{read_frame, write_frame};
 
 /// Wrong codes (or secrets) before the code (or invite) is spent.
 pub const TRIES: u32 = 5;
+/// Deadline for the very first pairing message on an incoming `ALPN_PAIR` stream.
+pub const FIRST_MSG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What the ring gives a new member.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +123,7 @@ impl PairError {
             Self::Refused(Refusal::Full) => s.ring_full.to_owned(),
             Self::Refused(Refusal::Internal) | Self::Protocol => s.bad_answer.to_owned(),
             Self::Io(_) => s.no_link.to_owned(),
+            Self::Ring(RingError::TooManyMembers) => s.ring_full.to_owned(),
             Self::Ring(_) => s.pair_save_failed.to_owned(),
         }
     }
@@ -164,10 +167,10 @@ pub trait PairHost: Send + Sync {
     /// Admits `joiner`: signs its certificate (and spends `invite`, if
     /// any). Holder only.
     fn admit(&self, joiner: &PublicKey, name: &str, kind: MeshKind, invite: Option<&str>) -> Result<Grant, Refusal>;
-    /// The code shown now, taken for one try (joiner).
-    fn take_code(&self) -> Result<String, Refusal>;
-    /// The try with the code ended (joiner): a failure counts.
-    fn code_done(&self, ok: bool);
+    /// The code shown now, taken for one try by `peer` (joiner).
+    fn take_code(&self, peer: &PublicKey) -> Result<String, Refusal>;
+    /// The try with the code by `peer` ended (joiner): a failure counts.
+    fn code_done(&self, peer: &PublicKey, ok: bool);
     /// Keeps what the ring gave (joiner).
     fn accept(&self, grant: Grant, holder: &PublicKey, holder_name: &str) -> Result<(), PairError>;
 }
@@ -177,12 +180,13 @@ pub trait PairHost: Send + Sync {
 /// the code is never left taken.
 struct CodeTurn<'a> {
     host: &'a dyn PairHost,
+    peer: PublicKey,
     ok: bool,
 }
 
 impl Drop for CodeTurn<'_> {
     fn drop(&mut self) {
-        self.host.code_done(self.ok);
+        self.host.code_done(&self.peer, self.ok);
     }
 }
 
@@ -307,7 +311,10 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (mode, spake, peer_name, peer_kind) = match read_frame(r).await? {
+    let first = tokio::time::timeout(FIRST_MSG_TIMEOUT, read_frame(r))
+        .await
+        .map_err(|_| PairError::Io("timed out".to_owned()))??;
+    let (mode, spake, peer_name, peer_kind) = match first {
         Msg::Hello { mode, spake, name, kind } => (mode, spake, name, kind),
         _ => return Err(PairError::Protocol),
     };
@@ -362,14 +369,14 @@ where
             Ok(Served::Admitted { node: *peer, name: peer_name, kind: peer_kind })
         }
         Mode::Code => {
-            let code = match host.take_code() {
+            let code = match host.take_code(peer) {
                 Ok(c) => c,
                 Err(reason) => {
                     let _ = write_frame(w, &Msg::Fail { reason }).await;
                     return Err(PairError::Refused(reason));
                 }
             };
-            let mut turn = CodeTurn { host, ok: false };
+            let mut turn = CodeTurn { host, peer: *peer, ok: false };
             let out = async {
                 let msg_b = bytes(&spake)?;
                 let (s, msg_a) = start(true, code.as_bytes(), &me.id, peer);
@@ -472,7 +479,7 @@ pub(crate) mod tests {
                 ring_key: Some(hex(&self.ring_key.to_bytes())),
             })
         }
-        fn take_code(&self) -> Result<String, Refusal> {
+        fn take_code(&self, _peer: &PublicKey) -> Result<String, Refusal> {
             let mut c = self.code.lock().unwrap();
             if c.2 {
                 return Err(Refusal::Busy);
@@ -480,7 +487,7 @@ pub(crate) mod tests {
             c.2 = true;
             Ok(c.0.clone())
         }
-        fn code_done(&self, ok: bool) {
+        fn code_done(&self, _peer: &PublicKey, ok: bool) {
             let mut c = self.code.lock().unwrap();
             c.2 = false;
             if !ok {

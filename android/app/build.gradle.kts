@@ -51,8 +51,8 @@ android {
         // API 26+ guarantees native AAudio (cpal ndk backend) and notification channels.
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.2.5"
+        versionCode = 11
+        versionName = "0.2.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -114,6 +114,9 @@ dependencies {
     implementation("androidx.games:games-activity:3.0.5")
     implementation("androidx.media:media:1.7.0")
     implementation("androidx.browser:browser:1.8.0")
+    // Pure-Java QR decoding for the offline scanner: no native libraries, and
+    // R8 strips the other barcode formats from release builds.
+    implementation("com.google.zxing:core:3.5.3")
     implementation("org.rustls:rustls-platform-verifier")
 }
 

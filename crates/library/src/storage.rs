@@ -1,5 +1,8 @@
 //! How much the library's own files take («Загрузки»' header).
 
+use nikgob_core::model::TrackId;
+use rusqlite::{OptionalExtension, params};
+
 use crate::db::Library;
 use crate::error::Result;
 
@@ -80,11 +83,44 @@ impl Library {
             Ok(n)
         })
     }
+
+    /// Removes local `master` rows for `file_hash` and this device's own
+    /// `replica` row for `file_hash` only (never touches other master hashes
+    /// or remote peers' `replica` rows).
+    pub fn clear_local_master_hash(&self, file_hash: &str) -> Result<usize> {
+        let me = self.device_id().0;
+        self.write(|tx| {
+            let n = tx.execute("DELETE FROM master WHERE file_hash = ?1", [file_hash])?;
+            tx.execute(
+                "DELETE FROM replica WHERE file_hash = ?1 AND node_id = ?2",
+                params![file_hash, &me],
+            )?;
+            Ok(n)
+        })
+    }
+
+    /// Filters `ids` to tracks that still exist and are not in the Trash
+    /// (`deleted_at IS NULL`).
+    pub fn live_track_ids(&self, ids: &[TrackId]) -> Result<Vec<TrackId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.read(|c| {
+            let mut stmt = c.prepare_cached("SELECT 1 FROM track WHERE id = ?1 AND deleted_at IS NULL")?;
+            let mut live = Vec::with_capacity(ids.len());
+            for &id in ids {
+                if stmt.query_row([id.to_string()], |_| Ok(())).optional()?.is_some() {
+                    live.push(id);
+                }
+            }
+            Ok(live)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use nikgob_core::model::{Artist, ArtistCredit, Codec, Source, SourceKind, Track};
+    use nikgob_core::model::{Artist, ArtistCredit, Codec, Source, SourceKind, Track, TrackId};
 
     use crate::Library;
 
@@ -143,5 +179,60 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].codec, Codec::Opus);
         assert!(active[0].is_active);
+    }
+
+    #[test]
+    fn clear_local_master_hash_only_removes_target_hash_and_local_replica() {
+        use nikgob_core::model::Master;
+        let lib = Library::open_in_memory().unwrap();
+        let me = lib.device_id().0;
+        let a = lib.upsert_artist(&Artist::new("A")).unwrap();
+        let credit = ArtistCredit::single(a.name.clone(), Some(a.id));
+        let t1 = lib.upsert_track(&Track::new("One", credit.clone())).unwrap();
+        let t2 = lib.upsert_track(&Track::new("Two", credit)).unwrap();
+        lib.put_master(&Master {
+            track_id: t1.id,
+            codec: Codec::Flac,
+            file_hash: "h1".into(),
+            size_bytes: 100,
+            origin: None,
+            file_path: Some("/m/1.flac".into()),
+            replicas: Vec::new(),
+        })
+        .unwrap();
+        lib.put_master(&Master {
+            track_id: t2.id,
+            codec: Codec::Flac,
+            file_hash: "h2".into(),
+            size_bytes: 200,
+            origin: None,
+            file_path: Some("/m/2.flac".into()),
+            replicas: Vec::new(),
+        })
+        .unwrap();
+        lib.note_replica("h1", &me, Some(10)).unwrap();
+        lib.note_replica("h1", "pi", Some(20)).unwrap();
+        lib.note_replica("h2", &me, Some(30)).unwrap();
+
+        assert_eq!(lib.clear_local_master_hash("h1").unwrap(), 1);
+        assert!(lib.get_master(t1.id).unwrap().is_none());
+        assert!(lib.get_master(t2.id).unwrap().is_some());
+        assert_eq!(lib.replica_verified("h1", &me).unwrap(), None);
+        assert_eq!(lib.replica_verified("h1", "pi").unwrap(), Some(20), "remote peer replica stays");
+        assert_eq!(lib.replica_verified("h2", &me).unwrap(), Some(30), "other hash stays");
+    }
+
+    #[test]
+    fn live_track_ids_excludes_trashed_tracks() {
+        let lib = Library::open_in_memory().unwrap();
+        let a = lib.upsert_artist(&Artist::new("A")).unwrap();
+        let credit = ArtistCredit::single(a.name.clone(), Some(a.id));
+        let live = lib.upsert_track(&Track::new("Live", credit.clone())).unwrap();
+        let gone = lib.upsert_track(&Track::new("Gone", credit)).unwrap();
+        lib.mark_track_deleted(gone.id, 1).unwrap();
+        assert_eq!(
+            lib.live_track_ids(&[live.id, gone.id, TrackId::new()]).unwrap(),
+            vec![live.id]
+        );
     }
 }

@@ -34,15 +34,42 @@ fn load_for(route: &Route, out: &mut Vec<Command>) {
     }
 }
 
-/// Whether `raw` looks like a music URL / URI that should open directly via `Command::OpenUrl`.
+/// Whether a music link or Mesh pairing paste should go directly to `Command::OpenUrl`.
 pub(crate) fn looks_like_music_url(raw: &str) -> bool {
+    if nikgob_core::mesh_ticket::looks_like_mesh_ticket_or_pair_url(raw) {
+        return true;
+    }
     let clean = raw.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
     if clean.is_empty() || clean.contains(char::is_whitespace) {
         return false;
     }
-    let lower = clean.to_ascii_lowercase();
-    if lower.starts_with("nikgob://") || lower.starts_with("spotify:") {
-        return true;
+    let mut lower = clean.to_ascii_lowercase();
+    // Mesh wrappers were handled above. Check other wrapped music links against
+    // the same host rules as a direct paste, up to the runtime's two levels.
+    for _ in 0..2 {
+        let Some(rest) = lower.strip_prefix("nikgob://") else {
+            break;
+        };
+        let Some((path, query)) = rest.split_once('?') else {
+            break;
+        };
+        if !matches!(path.trim_end_matches('/'), "open" | "") {
+            break;
+        }
+        let Some(target) = open_link_target(query) else {
+            return false;
+        };
+        lower = target;
+    }
+    if let Some(rest) = lower.strip_prefix("nikgob://") {
+        let route = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        return matches!(
+            route,
+            "track" | "album" | "release" | "artist" | "playlist" | "tv" | "tv-pair" | "auth"
+        );
+    }
+    if let Some(uri) = lower.strip_prefix("spotify:") {
+        return !uri.starts_with("//");
     }
     let rest = if let Some(r) = lower.strip_prefix("https://") {
         r
@@ -59,7 +86,11 @@ pub(crate) fn looks_like_music_url(raw: &str) -> bool {
     if host_port.contains('@') || host_port.contains('\\') {
         return false;
     }
-    let host = host_port.split(':').next().unwrap_or(host_port);
+    let host = match host_port.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|n| n > 0) => host,
+        Some(_) => return false,
+        None => host_port,
+    };
     let path = path_and_query.split(['?', '#']).next().unwrap_or("").trim_matches('/');
     let first_seg = path.split('/').next().unwrap_or("");
     match host {
@@ -73,21 +104,102 @@ pub(crate) fn looks_like_music_url(raw: &str) -> bool {
         "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" => !path.is_empty(),
         "music.nikgob.com" | "music-api.nikgob.com" => {
             let mut segs = path.split('/').filter(|s| !s.is_empty());
-            matches!(
-                (segs.next(), segs.next(), segs.next()),
-                (Some("tv"), None, None)
-                    | (Some("pl"), None, None)
-                    | (Some("pair"), None, None)
-                    | (Some(_), Some(_), None) if !matches!(path.trim_matches('/').split('/').next(), Some("api" | "_app" | "static" | "assets"))
-            )
+            match (segs.next(), segs.next(), segs.next()) {
+                (Some("tv" | "pl"), None, None) => true,
+                (Some(first), Some(_), None) => {
+                    !matches!(first, "pair" | "api" | "_app" | "static" | "assets")
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
 }
 
+fn open_link_target(query: &str) -> Option<String> {
+    let value = query
+        .split('#')
+        .next()?
+        .split('&')
+        .find_map(|part| part.strip_prefix("url=").filter(|url| !url.is_empty()))?;
+    let mut parts = value.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let (hex, rest) = part.split_at_checked(2)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+    let mut target = String::from_utf8(bytes).ok()?;
+    target.make_ascii_lowercase();
+    Some(target)
+}
+
 #[cfg(test)]
 mod url_tests {
-    use super::looks_like_music_url;
+    use super::{Command, Md3eUi, ViewState, looks_like_music_url};
+    use crate::components::qr::{deep_link, pair_url, test_tickets};
+
+    #[test]
+    fn mesh_pastes_open_directly_and_stay_out_of_search_history() {
+        let state = ViewState::default();
+        let mut out = Vec::new();
+        for ticket in test_tickets([7; 32]) {
+            let wrapped = format!(" <{}\r\n  {}> ", &ticket[..16], &ticket[16..]);
+            for input in [
+                ticket.clone(),
+                wrapped.clone(),
+                format!("nikgobd pair {ticket}"),
+                format!("nikgobd pair {wrapped}"),
+                pair_url(&ticket),
+                deep_link(&ticket),
+                format!("https://music-api.nikgob.com/pair/{ticket}"),
+                format!("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%23{ticket}"),
+                ticket[..ticket.len() - 1].to_owned(),
+            ] {
+                assert!(looks_like_music_url(&input), "{input}");
+                Md3eUi::remember_search(&state, &input, &mut out);
+                assert!(out.is_empty(), "{input}");
+            }
+        }
+
+        let query = "кино группа крови";
+        assert!(!looks_like_music_url(query));
+        Md3eUi::remember_search(&state, query, &mut out);
+        assert!(matches!(
+            out.as_slice(),
+            [Command::SetPref(nikgob_view::PrefPatch::SearchHistory(history))]
+                if history.as_slice() == [query]
+        ));
+    }
+
+    #[test]
+    fn rejects_spoofed_pair_hosts_and_credentials() {
+        for ticket in test_tickets([7; 32]) {
+            for root in [
+                "https://evil.example/pair",
+                "https://music.nikgob.com.evil.example/pair",
+                "https://music.nikgob.com:443@evil.example/pair",
+                "https://music.nikgob.com@evil.example/pair",
+                "https://music.nikgob.com\\@evil.example/pair",
+                "https://user:pass@music.nikgob.com/pair",
+                "https://user@music-api.nikgob.com/pair",
+                "https://music.nikgob.com:evil.example/pair",
+                "https://music.nikgob.com?x=/pair",
+                "nikgob://pair.evil.example",
+                "nikgob://pair@evil.example",
+                "nikgob://user:pass@pair",
+            ] {
+                assert!(!looks_like_music_url(&format!("{root}#{ticket}")), "{root}");
+            }
+            for host in ["music.nikgob.com.evil.example", "user%40music.nikgob.com"] {
+                let wrapped = format!("nikgob://open?url=https%3A%2F%2F{host}%2Fpair%23{ticket}");
+                assert!(!looks_like_music_url(&wrapped), "{wrapped}");
+            }
+        }
+    }
 
     #[test]
     fn recognizes_supported_music_urls_and_rejects_plain_queries() {
@@ -112,8 +224,8 @@ mod url_tests {
             "https://music.nikgob.com/nyan-mp3/digital-castle",
             "https://music.nikgob.com/tv?code=482917",
             "nikgob://tv-pair?code=482917",
-            "https://music.nikgob.com/pair#nkm1abcdefghijklmn234567",
-            "nikgob://pair?t=nkm1abcdefghijklmn234567",
+            "nikgob://open?url=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ",
+            "nikgob://open?url=nikgob%3A%2F%2Fopen%3Furl%3Dhttps%253A%252F%252Fyoutu.be%252Fabc",
             "\"https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT\"",
         ] {
             assert!(looks_like_music_url(url), "expected URL to match: {url}");
@@ -125,11 +237,14 @@ mod url_tests {
             "https://youtube.com/",
             "https://youtube.com/results?search_query=kino",
             "spotify",
-            "https://music.nikgob.com:443@evil.example/pair#nkm1abcdefghijklmn234567",
-            "https://music.nikgob.com@evil.example/pair#nkm1abcdefghijklmn234567",
             "https://open.spotify.com:443@evil.example/track/4cOdK2wGLETKBW3PvgPWqT",
-            "https://music.nikgob.com\\@evil.example/pair#nkm1abcdefghijklmn234567",
-            "https://music.nikgob.com?x=/pair#nkm1abcdefghijklmn234567",
+            "https://user:pass@open.spotify.com/track/123",
+            "https://open.spotify.com.evil.example/track/123",
+            "nikgob://user:pass@track/123",
+            "nikgob://open?url=https%3A%2F%2Fuser%40open.spotify.com%2Ftrack%2F123",
+            "nikgob://open?url=https%3A%2F%2Fevil.example%2Ftrack%2F123",
+            "nikgob://open?url=https%3A%2F%2Fyoutu.be%2Fabc%zz",
+            "spotify://user@evil.example/track/123",
         ] {
             assert!(!looks_like_music_url(plain), "expected non-URL to be rejected: {plain}");
         }
@@ -160,7 +275,13 @@ impl Md3eUi {
     /// Prepends a submitted search query to `Prefs::search_history` (deduplicated, capped at 12).
     pub(super) fn remember_search(state: &ViewState, raw: &str, out: &mut Vec<Command>) {
         let q = raw.trim();
-        if q.chars().count() < 2 || q.starts_with("http://") || q.starts_with("https://") || q.starts_with("spotify:") || q.starts_with("nikgob:") {
+        if q.chars().count() < 2
+            || looks_like_music_url(q)
+            || q.starts_with("http://")
+            || q.starts_with("https://")
+            || q.starts_with("spotify:")
+            || q.starts_with("nikgob:")
+        {
             return;
         }
         let mut next: Vec<String> = Vec::with_capacity(state.prefs.search_history.len() + 1);

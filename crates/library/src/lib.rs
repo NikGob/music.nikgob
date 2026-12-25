@@ -75,7 +75,7 @@ pub use storage::LocalFileSizes;
 pub use sync::{SyncApplied, SyncCategory, SyncConflicts, SyncCursors, SyncGroup, SyncHeads, SyncPage, SyncRow, SyncTable, TABLES as SYNC_TABLES, page_ahead, sync_table};
 pub use rec_facts::{LyricsLevel, LyricsSample, PlaylistTracks, TrackFactsRow};
 pub use graph::{GraphEntry, GraphFetch, GraphRow, GraphTag};
-pub use recordings::{PrintToLink, RecordingSide};
+pub use recordings::{PrintToLink, RecordingSide, version_pair};
 pub use recs::RecTrack;
 pub use selection::{ReleaseChoice, TrackChoice, TrackLibraryWas, WholeUndo};
 pub use stats::{
@@ -83,7 +83,10 @@ pub use stats::{
     StatArtist, StatTrack, format_group,
 };
 pub use unwanted::Unwanted;
-pub use streams::{AdoptOutcome, LikedClip, MatchRow, TrackSnapshot, event_id, is_web_ref, other_scripts};
+pub use streams::{
+    AdoptOutcome, DURATION_SLACK_MS, LikedClip, MatchRow, RELEASE_WEB_COVER_PREFIX,
+    SAME_RELEASE_DURATION_SLACK_MS, TrackSnapshot, event_id, is_web_ref, normal_isrc, other_scripts,
+};
 pub use types::{
     AlbumPlan, AlbumRules, AnalysisCounts, AnalysisTodo, ArtistRow, ArtistSort, ArtistSortKey, ConfirmRow, DeletedTrack, ExportReport, ImportReport, JobLogEntry,
     PlaylistEntryRow, PlaylistKind, PlaylistRemote, PlaylistSummary, PurgedFile, PurgedTrack,

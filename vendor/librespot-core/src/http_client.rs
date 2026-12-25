@@ -159,6 +159,12 @@ impl HttpClient {
     }
 
     fn try_create_hyper_client(proxy_url: Option<&Url>) -> Result<HyperClient, Error> {
+        if proxy_url.is_some() {
+            return Err(Error::unimplemented(
+                "HTTPS proxy tunneling is not supported with the current rustls HTTP client setup",
+            ));
+        }
+
         // configuring TLS is expensive and should be done once per process
 
         #[cfg(all(feature = "__rustls", not(feature = "native-tls")))]
@@ -175,11 +181,12 @@ impl HttpClient {
 
         // When not using a proxy a dummy proxy is configured that will not intercept any traffic.
         // This prevents needing to carry the Client Connector generics through the whole project
-        let proxy = match &proxy_url {
-            Some(proxy_url) => Proxy::new(Intercept::All, proxy_url.to_string().parse()?),
-            None => Proxy::new(Intercept::None, Uri::from_static("0.0.0.0")),
-        };
-        let proxy_connector = ProxyConnector::from_proxy(https_connector, proxy)?;
+        let proxy = Proxy::new(Intercept::None, Uri::from_static("0.0.0.0"));
+        // nikgob patch: use `from_proxy_unsecured` so `hyper-proxy2` does not
+        // pull a duplicate legacy `rustls 0.22` / `schannel` stack; configured
+        // proxies are rejected above until destination TLS inside CONNECT is
+        // supported with rustls 0.23.
+        let proxy_connector = ProxyConnector::from_proxy_unsecured(https_connector, proxy);
 
         let client = Client::builder(TokioExecutor::new())
             .http2_adaptive_window(true)
@@ -187,9 +194,12 @@ impl HttpClient {
         Ok(client)
     }
 
-    fn hyper_client(&self) -> &HyperClient {
-        self.hyper_client
-            .get_or_init(|| Self::try_create_hyper_client(self.proxy_url.as_ref()).unwrap())
+    fn try_hyper_client(&self) -> Result<&HyperClient, Error> {
+        if let Some(client) = self.hyper_client.get() {
+            return Ok(client);
+        }
+        let client = Self::try_create_hyper_client(self.proxy_url.as_ref())?;
+        Ok(self.hyper_client.get_or_init(|| client))
     }
 
     pub async fn request(&self, req: Request<Bytes>) -> Result<Response<Incoming>, Error> {
@@ -270,7 +280,8 @@ impl HttpClient {
             ))
         })?;
 
-        Ok(self.hyper_client().request(req.map(Full::new)))
+        let client = self.try_hyper_client()?;
+        Ok(client.request(req.map(Full::new)))
     }
 
     pub fn get_retry_after(headers: &HeaderMap<HeaderValue>) -> Option<Duration> {
@@ -314,5 +325,24 @@ impl HttpClient {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::ErrorKind;
+
+    #[test]
+    fn configured_proxy_returns_unimplemented_error() {
+        let proxy = Url::parse("http://127.0.0.1:8080").unwrap();
+        let client = HttpClient::new(Some(&proxy));
+        let req = Request::builder()
+            .uri("https://api.spotify.com/v1/me")
+            .body(Bytes::new())
+            .unwrap();
+        let err = client.request_fut(req).expect_err("proxy must be rejected");
+        assert_eq!(err.kind, ErrorKind::Unimplemented);
+        assert!(err.to_string().contains("HTTPS proxy tunneling"), "{err}");
     }
 }

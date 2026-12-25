@@ -297,6 +297,20 @@ impl Menu {
         )
     }
 
+    /// True while the popup `id_salt` still has an in-flight desktop presence
+    /// or phone bottom-sheet animation (used by callers that close the menu
+    /// into a `None` state to keep driving its exit animation until settled).
+    pub fn is_animating(ctx: &Context, id_salt: impl egui::AsId) -> bool {
+        let id = Id::new(id_salt);
+        if super::sheet::is_sheet_active(ctx, id) {
+            return true;
+        }
+        ctx.data(|d| {
+            d.get_temp::<nikgob_motion::Animated<f32>>(id.with("p-spatial")).is_some()
+                || d.get_temp::<nikgob_motion::Animated<f32>>(id.with("p-effects")).is_some()
+        })
+    }
+
     /// A menu was on screen this pass or the one before (long lists then
     /// lay out every row, so the row a menu belongs to never goes away
     /// under it).
@@ -357,7 +371,7 @@ impl Menu {
             ctx,
             self.id,
             was_open,
-            motion.fast_spatial,
+            motion.fast_spatial.without_bounce(),
             motion.fast_effects,
         );
         let hl_key = self.id.with("hl");
@@ -367,7 +381,7 @@ impl Menu {
         if !pres.visible() {
             common::layer_scale(ctx, layer, Pos2::ZERO, 1.0);
             common::layer_scale(ctx, LayerId::new(Order::Tooltip, sub_area), Pos2::ZERO, 1.0);
-            common::presence(ctx, sub_id, false, motion.fast_spatial, motion.fast_effects);
+            common::presence(ctx, sub_id, false, motion.fast_spatial.without_bounce(), motion.fast_effects);
             ctx.data_mut(|d| {
                 d.remove::<Option<usize>>(hl_key);
                 d.remove::<SubState>(sub_key);
@@ -384,7 +398,7 @@ impl Menu {
 
         // Position.
         let screen = ctx.content_rect().shrink(4.0);
-        let (mut top_left, pivot) = match placement {
+        let (mut top_left, raw_pivot, opened_above) = match placement {
             Placement::Anchored { rect, right, center } => {
                 let x = if center {
                     rect.center().x - menu_w * 0.5
@@ -393,14 +407,21 @@ impl Menu {
                 } else {
                     rect.left()
                 };
+                let pivot_x = if center {
+                    rect.center().x
+                } else if right {
+                    rect.right()
+                } else {
+                    rect.left()
+                };
                 let below = pos2(x, rect.bottom() + 4.0);
                 if below.y + height > screen.bottom() && rect.top() - 4.0 - height >= screen.top() {
-                    (pos2(x, rect.top() - 4.0 - height), pos2(x, rect.top()))
+                    (pos2(x, rect.top() - 4.0 - height), pos2(pivot_x, rect.top()), true)
                 } else {
-                    (below, pos2(x, rect.bottom()))
+                    (below, pos2(pivot_x, rect.bottom()), false)
                 }
             }
-            Placement::At(p) => (p, p),
+            Placement::At(p) => (p, p, false),
         };
         top_left.x = top_left
             .x
@@ -409,6 +430,16 @@ impl Menu {
             .y
             .clamp(screen.top(), (screen.bottom() - height).max(screen.top()));
         let menu_rect = Rect::from_min_size(top_left, size);
+        let pivot = match placement {
+            Placement::Anchored { .. } => pos2(
+                raw_pivot.x.clamp(menu_rect.left(), menu_rect.right()),
+                if opened_above { menu_rect.bottom() } else { menu_rect.top() },
+            ),
+            Placement::At(_) => pos2(
+                raw_pivot.x.clamp(menu_rect.left(), menu_rect.right()),
+                raw_pivot.y.clamp(menu_rect.top(), menu_rect.bottom()),
+            ),
+        };
 
         // The rows of the menu itself: the first index each takes, and the
         // submenu it opens.
@@ -578,7 +609,7 @@ impl Menu {
         if let Some(p) = st.open {
             st.shown = p;
         }
-        let sub_pres = common::presence(ctx, sub_id, st.open.is_some(), motion.fast_spatial, motion.fast_effects);
+        let sub_pres = common::presence(ctx, sub_id, st.open.is_some(), motion.fast_spatial.without_bounce(), motion.fast_effects);
         let child = rows.get(st.shown).and_then(|r| r.1.map(|c| (r.0, c)));
         let mut child_rect = None;
         let mut child_rects = Vec::new();

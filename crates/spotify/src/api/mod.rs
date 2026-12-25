@@ -993,6 +993,7 @@ mod tests {
     use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
     fn client(server: &MockServer) -> ApiClient {
+        crate::install_crypto_provider();
         let c = ApiClient::new(
             reqwest::Client::new(),
             Endpoints {

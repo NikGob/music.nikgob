@@ -345,6 +345,7 @@ pub struct Spotify {
     tracks: TtlCache<StreamTrack>,
     albums: TtlCache<StreamAlbum>,
     artists: TtlCache<StreamArtist>,
+    artist_tops: TtlCache<Vec<StreamTrack>>,
     playlists: TtlCache<StreamPlaylist>,
     searches: TtlCache<StreamSearch>,
     /// The last track that played, still open (see [`audio::Recent`]).
@@ -425,10 +426,9 @@ fn runtime() -> Handle {
     })
 }
 
-/// librespot's hyper-rustls enables ring while reqwest uses aws-lc-rs, so
-/// rustls cannot pick a provider by itself; ring is installed as the
-/// process default unless something else already installed one.
-fn install_crypto_provider() {
+/// Installs `ring` as the process-default rustls crypto provider for
+/// `reqwest 0.13` (`rustls-no-provider`) unless something already installed one.
+pub(crate) fn install_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -489,6 +489,7 @@ impl Spotify {
             tracks: TtlCache::new(CATALOG_TTL, 5000),
             albums: TtlCache::new(CATALOG_TTL, 300),
             artists: TtlCache::new(ARTIST_TTL, 150),
+            artist_tops: TtlCache::new(ARTIST_TTL, 150),
             playlists: TtlCache::new(CACHE_TTL, 50),
             searches: TtlCache::new(SEARCH_TTL, 100),
             recent: Default::default(),
@@ -1176,6 +1177,7 @@ impl Spotify {
         self.tracks.clear();
         self.albums.clear();
         self.artists.clear();
+        self.artist_tops.clear();
         self.playlists.clear();
         self.searches.clear();
         lock(&self.access).clear();
@@ -1893,16 +1895,23 @@ impl Spotify {
 
     /// The artist's most popular tracks (up to 10), read over the playback
     /// session: the Web API removed this endpoint in February 2026. Needs
-    /// the playback login.
+    /// the playback login. Cached with [`ARTIST_TTL`] and cleared by [`StreamService::forget`].
     pub async fn artist_top_tracks(&self, id: &str) -> Result<Vec<StreamTrack>, StreamError> {
+        if let Some(hit) = self.artist_tops.get(id) {
+            return Ok(hit);
+        }
         self.web()?;
         let s = self
             .session_or_connect()
             .await
             .ok_or(StreamError::NotLoggedIn)?;
-        session::artist_top_tracks(&s, id)
+        let tracks = session::artist_top_tracks(&s, id)
             .await
-            .map_err(|e| StreamError::Network(e.to_string()))
+            .map_err(|e| StreamError::Network(e.to_string()))?;
+        if !tracks.is_empty() {
+            self.artist_tops.put(id, tracks.clone());
+        }
+        Ok(tracks)
     }
 
     /// Runs a read-only end-to-end verification against Spotify (search, liked
@@ -2296,6 +2305,11 @@ impl StreamService for Spotify {
         Box::pin(async move { self.artist_now(&id).await })
     }
 
+    fn artist_top(&self, artist_id: &str) -> BoxFuture<'_, Result<Vec<StreamTrack>, StreamError>> {
+        let id = artist_id.to_string();
+        Box::pin(async move { self.artist_top_tracks(&id).await })
+    }
+
     fn playlist(&self, id: &str) -> BoxFuture<'_, Result<StreamPlaylist, StreamError>> {
         let id = id.to_string();
         Box::pin(async move { self.playlist_now(&id).await })
@@ -2359,7 +2373,10 @@ impl StreamService for Spotify {
         match kind {
             EntityKind::Track => self.tracks.remove(id),
             EntityKind::Album => self.albums.remove(id),
-            EntityKind::Artist => self.artists.remove(id),
+            EntityKind::Artist => {
+                self.artists.remove(id);
+                self.artist_tops.remove(id);
+            }
             EntityKind::Playlist => self.playlists.remove(id),
         }
     }
@@ -2517,3 +2534,33 @@ impl StreamService for Spotify {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod artist_top_cache_tests {
+    use super::*;
+    use nikgob_core::streaming::RemoteId;
+
+    #[tokio::test]
+    async fn artist_top_tracks_uses_ttl_cache_and_clears_on_forget() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::with_backend(dir.path().to_path_buf(), Box::new(credentials::Memory::default()));
+        let mut cfg = SpotifyConfig::new(dir.path());
+        cfg.lazy_start = true;
+        let spotify = Spotify::with_parts(cfg, store, Endpoints::default());
+        spotify.wait_ready().await;
+
+        let track = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-top-1"), "Hit Song");
+        spotify.artist_tops.put("sp-art-1", vec![track.clone()]);
+
+        let cached = spotify.artist_top_tracks("sp-art-1").await.unwrap();
+        assert_eq!(cached, vec![track]);
+
+        spotify.forget(EntityKind::Artist, "sp-art-1");
+        assert!(spotify.artist_tops.get("sp-art-1").is_none());
+        assert!(spotify.artist_top_tracks("sp-art-1").await.is_err());
+
+        spotify.artist_tops.put("sp-art-2", Vec::new());
+        spotify.clear_caches();
+        assert!(spotify.artist_tops.get("sp-art-2").is_none());
+    }
+}

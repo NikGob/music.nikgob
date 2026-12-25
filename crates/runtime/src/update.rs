@@ -6,6 +6,7 @@
 //! bandwidth and zero rate-limit pressure.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,8 @@ pub(crate) struct Updater {
     downloading: bool,
     etag: Option<String>,
     skipped_version: Option<String>,
+    /// Releases already announced by the background checker in this session.
+    notified_versions: HashSet<String>,
     install_req_id: u64,
     /// Last `(version, html_url)` sent to the platform installer so an explicit
     /// "Open release" action on an install-error toast can open GitHub even
@@ -60,6 +63,7 @@ impl Updater {
             downloading: false,
             etag,
             skipped_version,
+            notified_versions: HashSet::new(),
             install_req_id: 0,
             last_install_fallback: None,
             api_url: DEFAULT_API_URL.to_owned(),
@@ -133,7 +137,7 @@ impl PlatformKind {
     }
 
     pub const fn auto_install_after_download(self) -> bool {
-        matches!(self, Self::AndroidArm64)
+        matches!(self, Self::WindowsX64 | Self::AndroidArm64)
     }
 
     fn matches_asset(self, name: &str) -> bool {
@@ -271,6 +275,7 @@ enum CheckOutcome {
 }
 
 fn build_client(current_version: &str) -> Result<reqwest::Client, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(format!("music.nikgob/{current_version}"))
         .connect_timeout(Duration::from_secs(12))
@@ -280,6 +285,7 @@ fn build_client(current_version: &str) -> Result<reqwest::Client, String> {
 }
 
 fn build_download_client(current_version: &str) -> Result<reqwest::Client, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .user_agent(format!("music.nikgob/{current_version}"))
         .connect_timeout(Duration::from_secs(15))
@@ -457,6 +463,18 @@ fn clear_applying_toasts(state: &mut nikgob_view::ViewState, applying_text: &str
         .retain(|t| !(t.kind == ToastKind::Working && t.text == applying_text));
 }
 
+fn should_notify_available(manual: bool, skipped: bool, already_notified: bool) -> bool {
+    !manual && !skipped && !already_notified
+}
+
+fn make_available_toast(locale: nikgob_core::i18n::Locale, version: &str) -> (String, (String, Command)) {
+    let u = update_in(locale);
+    (
+        format!("{} v{version}", u.title),
+        (u.download_btn.to_owned(), Command::StartUpdateDownload),
+    )
+}
+
 impl Worker {
     pub(crate) fn init_updater_state(&mut self) {
         let current_version = self.state.read().update.current_version.clone();
@@ -558,6 +576,15 @@ impl Worker {
                 self.updater.etag = etag;
                 log::info!("updater: newer release {} found ({})", offer.version, offer.html_url);
                 let skipped_this = !manual && self.updater.skipped_version.as_deref() == Some(offer.version.as_str());
+                let notify = should_notify_available(
+                    manual,
+                    skipped_this,
+                    self.updater.notified_versions.contains(&offer.version),
+                );
+                if notify {
+                    self.updater.notified_versions.insert(offer.version.clone());
+                }
+                let available_toast = notify.then(|| make_available_toast(self.locale(), &offer.version));
                 self.publish(|s| {
                     s.update.last_checked_unix = Some(checked_at);
                     if manual {
@@ -566,12 +593,15 @@ impl Worker {
                             s.update.skipped_version = None;
                         }
                     } else if skipped_this {
-                        // Keep offer stored, banner_visible() hides skipped version automatically.
+                        // Keep the offer stored while the skipped version remains suppressed.
                     }
                     if !should_keep_existing_status(&s.update.status, &offer.version) {
                         s.update.status = UpdateStatus::Available(offer);
                     }
                 });
+                if let Some((text, action)) = available_toast {
+                    self.toast_info(text, Some(action));
+                }
             }
             Err(err) => {
                 self.updater.last_failed = true;
@@ -1075,12 +1105,28 @@ mod tests {
     }
 
     #[test]
-    fn auto_install_after_download_is_enabled_only_on_android() {
+    fn auto_install_after_download_is_enabled_on_windows_and_android() {
         assert!(PlatformKind::AndroidArm64.auto_install_after_download());
-        assert!(!PlatformKind::WindowsX64.auto_install_after_download());
+        assert!(PlatformKind::WindowsX64.auto_install_after_download());
         assert!(!PlatformKind::LinuxX64.auto_install_after_download());
         assert!(!PlatformKind::LinuxArm64Daemon.auto_install_after_download());
         assert!(!PlatformKind::Other.auto_install_after_download());
+    }
+
+    #[test]
+    fn background_update_toast_is_once_per_version_and_skips_suppressed_offers() {
+        assert!(should_notify_available(false, false, false));
+        assert!(!should_notify_available(false, false, true));
+        assert!(!should_notify_available(true, false, false));
+        assert!(!should_notify_available(false, true, false));
+        let (ru_text, (ru_label, ru_action)) = make_available_toast(nikgob_core::i18n::Locale::Ru, "0.2.6");
+        assert_eq!(ru_text, "Доступно обновление v0.2.6");
+        assert_eq!(ru_label, "Обновить");
+        assert_eq!(ru_action, Command::StartUpdateDownload);
+        let (en_text, (en_label, en_action)) = make_available_toast(nikgob_core::i18n::Locale::En, "0.2.6");
+        assert_eq!(en_text, "Update available v0.2.6");
+        assert_eq!(en_label, "Update");
+        assert_eq!(en_action, Command::StartUpdateDownload);
     }
 
     #[test]

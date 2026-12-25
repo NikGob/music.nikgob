@@ -157,9 +157,9 @@ pub struct Fakes {
     /// `fake:quality:fake` (true) / `fake:quality:real`.
     quality: Option<bool>,
     downloads: bool,
-    /// `fake:mesh…`: the owner's devices (`alone`, `paired`, `five`), since
-    /// when (the transfer moves with the clock), the API open to the home.
-    mesh: Option<(MeshFake, std::time::Instant)>,
+    /// `fake:mesh…`: the owner's devices (`alone`, `paired`, `five`, `phone`),
+    /// since when (the transfer moves with the clock), the API open to the home.
+    mesh: Option<(MeshFake, std::time::Instant, std::cell::Cell<Option<f64>>)>,
     mesh_api: bool,
     /// `fake:mesh-forget`.
     mesh_forget: bool,
@@ -169,8 +169,11 @@ pub struct Fakes {
     remote_duck: bool,
     /// `fake:remote:attached`.
     remote_attached: bool,
-    /// `fake:update`: available update banner (`v0.2.2`).
+    /// `fake:update`: available update banner.
     update: bool,
+    /// `fake:playpos[:secs]`: pins playback position to synthetic frame time
+    /// so recorded lyrics/progress animations never jump on PNG readbacks.
+    playpos: Option<(f64, std::cell::Cell<Option<f64>>)>,
 }
 
 impl Fakes {
@@ -228,9 +231,10 @@ impl Fakes {
             "downloads" => self.downloads = true,
             "quality:real" => self.quality = Some(false),
             "quality:fake" => self.quality = Some(true),
-            "mesh" => self.mesh = Some((MeshFake::Paired, std::time::Instant::now())),
-            "mesh:alone" => self.mesh = Some((MeshFake::Alone, std::time::Instant::now())),
-            "mesh:five" => self.mesh = Some((MeshFake::Five, std::time::Instant::now())),
+            "mesh" => self.mesh = Some((MeshFake::Paired, std::time::Instant::now(), std::cell::Cell::new(None))),
+            "mesh:alone" => self.mesh = Some((MeshFake::Alone, std::time::Instant::now(), std::cell::Cell::new(None))),
+            "mesh:five" => self.mesh = Some((MeshFake::Five, std::time::Instant::now(), std::cell::Cell::new(None))),
+            "mesh:phone" => self.mesh = Some((MeshFake::Phone, std::time::Instant::now(), std::cell::Cell::new(None))),
             "mesh-api" => self.mesh_api = true,
             "mesh-forget" => self.mesh_forget = true,
             "remote" => self.remote = Some(nikgob_view::RemoteLink::Live),
@@ -245,6 +249,11 @@ impl Fakes {
                 self.remote_attached = true;
             }
             "update" => self.update = true,
+            "playpos" => self.playpos = Some((0.0, std::cell::Cell::new(None))),
+            c if c.starts_with("playpos:") => {
+                let start = c["playpos:".len()..].parse::<f64>().unwrap_or(0.0).max(0.0);
+                self.playpos = Some((start, std::cell::Cell::new(None)));
+            }
             c if c.starts_with("craft:") => self.craft = Some(c["craft:".len()..].to_owned()),
             c if c.starts_with("lyrics-home:") => self.lyrics_home = Some(c["lyrics-home:".len()..].to_owned()),
             c if c.starts_with("chip:") => self.chip = Some(c["chip:".len()..].to_owned()),
@@ -293,11 +302,13 @@ impl Fakes {
             || self.mesh_forget
             || self.remote.is_some()
             || self.update
+            || self.playpos.is_some()
     }
 
-    /// `state` with the fakes laid over it.
-    pub fn apply(&self, state: &ViewState) -> ViewState {
+    /// `state` with the fakes laid over it at optional synthetic frame time `clock_t`.
+    pub fn apply_at(&self, state: &ViewState, clock_t: Option<f64>) -> ViewState {
         let mut s = state.clone();
+        let en = s.prefs.language == nikgob_core::i18n::LangPref::En;
         if self.discography
             && let Some(a) = s.artist.as_mut()
         {
@@ -473,7 +484,30 @@ impl Fakes {
             }
         }
         if self.lyrics {
-            s.lyrics = word_lyrics(state.player.current.as_ref().map(|t| t.id), self.lyrics_dense);
+            s.lyrics = word_lyrics(state.player.current.as_ref().map(|t| t.id), self.lyrics_dense, en);
+        }
+        if let Some((start, ref anchor)) = self.playpos {
+            let elapsed = match clock_t.filter(|t| *t > 0.0) {
+                Some(t) => {
+                    let a = match anchor.get() {
+                        Some(a) => a,
+                        None => {
+                            anchor.set(Some(t));
+                            t
+                        }
+                    };
+                    (t - a).max(0.0)
+                }
+                None => 0.0,
+            };
+            let mut pos = std::time::Duration::from_secs_f64((start + elapsed).max(0.0));
+            if let Some(dur) = s.player.duration {
+                pos = pos.min(dur);
+            }
+            s.player.position = pos;
+            s.player.at = std::time::Instant::now();
+            s.player.rate = 1.0;
+            s.player.status = Status::Playing;
         }
         if self.lyrics_texts || self.craft.is_some() || self.lyrics_home.is_some() {
             let track = state.player.current.as_ref().map(|t| t.id);
@@ -514,8 +548,21 @@ impl Fakes {
                 error: None,
             });
         }
-        if let Some((kind, since)) = self.mesh {
-            mesh(&mut s, kind, since.elapsed().as_secs_f64());
+        if let Some((kind, since, ref anchor)) = self.mesh {
+            let secs = match clock_t.filter(|t| *t > 0.0) {
+                Some(t) => {
+                    let a = match anchor.get() {
+                        Some(a) => a,
+                        None => {
+                            anchor.set(Some(t));
+                            t
+                        }
+                    };
+                    (t - a).max(0.0)
+                }
+                None => since.elapsed().as_secs_f64(),
+            };
+            mesh(&mut s, kind, secs, en);
         }
         if self.mesh_api {
             s.api.enabled = true;
@@ -531,23 +578,37 @@ impl Fakes {
         }
         if let Some(link) = self.remote {
             if self.mesh.is_none() {
-                mesh(&mut s, MeshFake::Paired, 0.0);
+                mesh(&mut s, MeshFake::Paired, 0.0, en);
             }
             remote(&mut s, link, self.remote_duck, self.remote_attached);
         }
         if self.update {
             s.update.dismissed_for_session = false;
             s.update.skipped_version = None;
-            s.update.status = nikgob_view::UpdateStatus::Available(nikgob_view::ReleaseOffer {
-                version: "0.2.2".to_owned(),
-                tag: "v0.2.2".to_owned(),
-                notes: "Субтитры и тексты из YouTube/Spotify, обновлённое расположение баннера обновлений и аккуратные хитбоксы бокового меню и истории поиска.".to_owned(),
-                html_url: "https://github.com/NikGob/music.nikgob/releases/tag/v0.2.2".to_owned(),
-                asset_name: Some("nikgob-0.2.2-windows-x86_64.exe".to_owned()),
-                asset_url: Some("https://github.com/NikGob/music.nikgob/releases/download/v0.2.2/nikgob-0.2.2-windows-x86_64.exe".to_owned()),
-                asset_size: Some(28_400_000),
-                sha256: None,
-                can_auto_install: true,
+            s.update.status = nikgob_view::UpdateStatus::Available(if en {
+                nikgob_view::ReleaseOffer {
+                    version: "0.2.6".to_owned(),
+                    tag: "v0.2.6".to_owned(),
+                    notes: "Synced syllable lyrics, multi-device Mesh network map, redesigned mobile navigation, and smoother Material 3 Expressive motion.".to_owned(),
+                    html_url: "https://github.com/NikGob/music.nikgob/releases/tag/v0.2.6".to_owned(),
+                    asset_name: Some("nikgob-0.2.6-windows-x86_64.exe".to_owned()),
+                    asset_url: Some("https://github.com/NikGob/music.nikgob/releases/download/v0.2.6/nikgob-0.2.6-windows-x86_64.exe".to_owned()),
+                    asset_size: Some(28_400_000),
+                    sha256: None,
+                    can_auto_install: true,
+                }
+            } else {
+                nikgob_view::ReleaseOffer {
+                    version: "0.2.2".to_owned(),
+                    tag: "v0.2.2".to_owned(),
+                    notes: "Субтитры и тексты из YouTube/Spotify, обновлённое расположение баннера обновлений и аккуратные хитбоксы бокового меню и истории поиска.".to_owned(),
+                    html_url: "https://github.com/NikGob/music.nikgob/releases/tag/v0.2.2".to_owned(),
+                    asset_name: Some("nikgob-0.2.2-windows-x86_64.exe".to_owned()),
+                    asset_url: Some("https://github.com/NikGob/music.nikgob/releases/download/v0.2.2/nikgob-0.2.2-windows-x86_64.exe".to_owned()),
+                    asset_size: Some(28_400_000),
+                    sha256: None,
+                    can_auto_install: true,
+                }
             });
         }
         s
@@ -667,44 +728,86 @@ fn refusals_history() -> Vec<nikgob_view::Job> {
         .collect()
 }
 
-/// Lines of three words, one word a second, a line every four seconds.
-fn word_lyrics(track: Option<nikgob_view::TrackId>, dense: bool) -> nikgob_view::LyricsView {
+/// Word- or syllable-timed lyrics for screenshot runs (`fake:lyrics`).
+fn word_lyrics(track: Option<nikgob_view::TrackId>, dense: bool, en: bool) -> nikgob_view::LyricsView {
     use nikgob_core::lyrics::{LyricLine, LyricWord, LyricsSource};
     use std::time::Duration;
-    let text = [
-        "Тёплое место на улице ждёт",
-        "Группа крови на рукаве",
-        "Мой порядковый номер",
-        "Пожелай мне удачи в бою",
-        "Не остаться в этой траве",
-        "Пожелай мне удачи",
-    ];
     let ms = Duration::from_millis;
-    // A line every 4 s, or every 0.55 s (`dense`).
-    let (every, first) = if dense { (550, 500) } else { (4000, 1500) };
-    let lines = (0..40)
-        .map(|i| {
-            let line = text[i % text.len()];
-            let start = first + every * i as u64;
-            let words: Vec<&str> = line.split(' ').collect();
-            let step = every * 4 / 5 / words.len() as u64;
-            LyricLine {
-                start: ms(start),
-                end: Some(ms(start + every * 17 / 20)),
-                text: line.to_owned(),
-                words: words
+    let lines = if en {
+        const EN_LINES: &[&[&str]] = &[
+            &["Mid", "night ", "lights ", "drift ", "a", "cross ", "the ", "rain"],
+            &["Qui", "et ", "streets ", "ech", "o ", "out ", "your ", "name"],
+            &["Sil", "ver ", "haze ", "fa", "ding ", "in", "to ", "gold"],
+            &["Hold ", "the ", "night ", "close ", "be", "fore ", "it ", "goes"],
+            &["Ne", "on ", "waves ", "turn", "ing ", "slow ", "to ", "blue"],
+            &["Ev", "ery ", "beat ", "leads ", "me ", "back ", "to ", "you"],
+        ];
+        let (every, first) = if dense { (550u64, 400u64) } else { (2400u64, 400u64) };
+        let sung = every * 7 / 8;
+        (0..40)
+            .map(|i| {
+                let parts = EN_LINES[i % EN_LINES.len()];
+                let start = first + every * i as u64;
+                let weights: Vec<u64> = parts
                     .iter()
-                    .enumerate()
-                    .map(|(j, w)| LyricWord {
-                        start: ms(start + step * j as u64),
-                        end: ms(start + step * (j as u64 + 1)),
-                        text: if j + 1 < words.len() { format!("{w} ") } else { (*w).to_owned() },
+                    .map(|p| (p.chars().filter(|c| !c.is_whitespace()).count() as u64).max(1) + 1)
+                    .collect();
+                let total_w: u64 = weights.iter().sum::<u64>().max(1);
+                let mut acc = 0u64;
+                let words = parts
+                    .iter()
+                    .zip(weights)
+                    .map(|(p, w)| {
+                        let a = start + sung * acc / total_w;
+                        acc += w;
+                        let b = start + sung * acc / total_w;
+                        LyricWord { start: ms(a), end: ms(b.max(a + 40)), text: (*p).to_owned() }
                     })
-                    .collect(),
-                ..Default::default()
-            }
-        })
-        .collect();
+                    .collect();
+                LyricLine {
+                    start: ms(start),
+                    end: Some(ms(start + sung)),
+                    text: parts.concat(),
+                    words,
+                    ..Default::default()
+                }
+            })
+            .collect()
+    } else {
+        let text = [
+            "Тёплое место на улице ждёт",
+            "Группа крови на рукаве",
+            "Мой порядковый номер",
+            "Пожелай мне удачи в бою",
+            "Не остаться в этой траве",
+            "Пожелай мне удачи",
+        ];
+        // A line every 4 s, or every 0.55 s (`dense`).
+        let (every, first) = if dense { (550, 500) } else { (4000, 1500) };
+        (0..40)
+            .map(|i| {
+                let line = text[i % text.len()];
+                let start = first + every * i as u64;
+                let words: Vec<&str> = line.split(' ').collect();
+                let step = every * 4 / 5 / words.len() as u64;
+                LyricLine {
+                    start: ms(start),
+                    end: Some(ms(start + every * 17 / 20)),
+                    text: line.to_owned(),
+                    words: words
+                        .iter()
+                        .enumerate()
+                        .map(|(j, w)| LyricWord {
+                            start: ms(start + step * j as u64),
+                            end: ms(start + step * (j as u64 + 1)),
+                            text: if j + 1 < words.len() { format!("{w} ") } else { (*w).to_owned() },
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
+            })
+            .collect()
+    };
     nikgob_view::LyricsView {
         track,
         lines,
@@ -766,7 +869,7 @@ fn texts_lyrics(track: Option<nikgob_core::model::TrackId>) -> nikgob_view::Lyri
     use nikgob_core::lyrics::{LyricLine, LyricsSource};
     use nikgob_view::{LyricsAvail, LyricsOption, LyricsSync, LyricsText};
     use std::time::Duration;
-    let own = word_lyrics(track, false);
+    let own = word_lyrics(track, false, false);
     let lines_of = |shift: u64| -> Vec<LyricLine> {
         own.lines
             .iter()
@@ -804,7 +907,7 @@ fn lyrics_home(l: &mut nikgob_view::LyricsView, name: &str) {
     use nikgob_view::{LyricsCraft, LyricsHome};
     match name {
         "words" => {
-            l.lines = word_lyrics(l.track, false).lines;
+            l.lines = word_lyrics(l.track, false, false).lines;
             if let Some(o) = l.sources.iter_mut().find(|o| o.source == LyricsSource::Genius) {
                 o.state = nikgob_view::LyricsAvail::Ready(nikgob_view::LyricsSync::Word);
             }
@@ -820,7 +923,7 @@ fn lyrics_home(l: &mut nikgob_view::LyricsView, name: &str) {
         "saved" | "stream-saved" => {
             l.stream = name == "stream-saved";
             l.source = Some(LyricsSource::File);
-            l.lines = word_lyrics(l.track, false).lines;
+            l.lines = word_lyrics(l.track, false, false).lines;
             l.made = false;
             l.home = LyricsHome::Computer;
             l.savable = false;
@@ -851,7 +954,7 @@ fn craft(s: &mut ViewState, track: nikgob_core::model::TrackId, name: &str) {
     match name {
         "done" => {
             // Applied at once: the words are the shown text, picked.
-            let words = word_lyrics(Some(track), false).lines;
+            let words = word_lyrics(Some(track), false, false).lines;
             s.lyrics.lines = words.clone();
             s.lyrics.picked = true;
             if let Some(t) = s.lyrics.texts.iter_mut().find(|t| t.source == Some(LyricsSource::Genius)) {
@@ -872,7 +975,7 @@ fn chip_state(s: &mut ViewState, name: &str) {
     use nikgob_core::lyrics::{LyricLine, LyricsSource};
     use nikgob_view::{LyricsAvail, LyricsOption, LyricsSync, LyricsText};
     let track = s.player.current.as_ref().map(|t| t.id);
-    let words = word_lyrics(track, false).lines;
+    let words = word_lyrics(track, false, false).lines;
     let lines: Vec<LyricLine> = words.iter().map(|l| LyricLine { words: Vec::new(), ..l.clone() }).collect();
     // Syllables: every word cut in two.
     let syllables: Vec<LyricLine> = words
@@ -948,7 +1051,7 @@ fn lyrics_state(s: &mut ViewState, arg: &str) {
     use nikgob_view::{AlignJob, AlignStage, Craft, LyricsAvail, LyricsCraft, LyricsHome, LyricsOption, LyricsSync, LyricsText};
     let (name, seen) = arg.split_once(':').map_or((arg, None), |(n, v)| (n, Some(v)));
     let track = s.player.current.as_ref().map(|t| t.id);
-    let words = word_lyrics(track, false).lines;
+    let words = word_lyrics(track, false, false).lines;
     let lines: Vec<LyricLine> = words.iter().map(|l| LyricLine { words: Vec::new(), ..l.clone() }).collect();
     let plain = lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
     let opt = |source, state| LyricsOption { source, state, fits: None, made: false };
@@ -1622,6 +1725,9 @@ pub enum MeshFake {
     Paired,
     /// `fake:mesh:five`: five devices, for the ring of «Карта сети».
     Five,
+    /// `fake:mesh:phone`: this phone in the ring with the desktop PC,
+    /// Raspberry Pi (playing), guest speaker and living room TV.
+    Phone,
 }
 
 /// The invite the fakes show (a ticket's shape, no real secret).
@@ -1629,7 +1735,7 @@ const FAKE_TICKET: &str = "nkm1ybndrfg8ejkmcpqxot1uwisza345h769ybndrfg8ejkmcpqxo
 
 /// The owner's devices for screenshots (`fake:mesh…`); `secs` since the
 /// fake was laid (the transfer to the Pi moves on with it).
-fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64) {
+fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64, en: bool) {
     use nikgob_view::{
         KeepMasters, MeshInvite, MeshKind, MeshNearbyView, MeshNodeView, MeshPins, MeshPlaying, MeshProfile, MeshScope, MeshStorage, MeshTransfer,
     };
@@ -1650,15 +1756,36 @@ fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64) {
     m.running = true;
     m.configurable = true;
     m.error = None;
-    m.name_setting = "Кабинет".into();
-    m.this = MeshNodeView {
-        id: "fake-this".into(),
-        name: "DESKTOP-NIK".into(),
-        kind: MeshKind::Pc,
-        online: true,
-        addr: Some("192.168.0.10:47220".into()),
-        version: Some(env!("CARGO_PKG_VERSION").into()),
-        ..MeshNodeView::default()
+    m.pairing = nikgob_view::MeshPairing::Idle;
+    m.name_setting = if kind == MeshFake::Phone {
+        "Pixel".into()
+    } else if en {
+        "Studio".into()
+    } else {
+        "Кабинет".into()
+    };
+    m.this = if kind == MeshFake::Phone {
+        MeshNodeView {
+            id: "fake-this-phone".into(),
+            name: "Pixel".into(),
+            kind: MeshKind::Phone,
+            online: true,
+            addr: Some("192.168.0.24:47220".into()),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            storage: Some(MeshStorage { used: 18 * GB + 2 * GB / 5, free: 40 * GB }),
+            profile: MeshProfile::Library,
+            ..MeshNodeView::default()
+        }
+    } else {
+        MeshNodeView {
+            id: "fake-this".into(),
+            name: "DESKTOP-NIK".into(),
+            kind: MeshKind::Pc,
+            online: true,
+            addr: Some("192.168.0.10:47220".into()),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            ..MeshNodeView::default()
+        }
     };
     let pi_nearby = MeshNearbyView { id: "fake-pi-2".into(), name: "raspberrypi".into(), kind: MeshKind::Pi, addr: Some("192.168.0.31:47220".into()) };
     m.invite = Some(MeshInvite { ticket: FAKE_TICKET.into(), expires_ms: now + 14 * 60_000, scope: MeshScope::Owner });
@@ -1687,8 +1814,8 @@ fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64) {
         version: Some(env!("CARGO_PKG_VERSION").into()),
         storage: Some(MeshStorage { used: 296 * GB, free: 640 * GB }),
         playing: Some(MeshPlaying {
-            title: "Фонари".into(),
-            artists: vec!["Кино".into()],
+            title: if en { "After Hours" } else { "Фонари" }.into(),
+            artists: vec![if en { "The Weeknd" } else { "Кино" }.into()],
             paused: false,
             position_ms: 61_000,
             at_ms: now - (secs * 1000.0) as i64,
@@ -1711,9 +1838,21 @@ fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64) {
         pins: MeshPins { liked: true, playlists: lists },
         ..MeshNodeView::default()
     };
+    let pc = MeshNodeView {
+        id: "fake-pc".into(),
+        name: "DESKTOP-NIK".into(),
+        kind: MeshKind::Pc,
+        online: true,
+        last_seen_ms: Some(now),
+        addr: Some("192.168.0.10:47220".into()),
+        version: Some(env!("CARGO_PKG_VERSION").into()),
+        storage: Some(MeshStorage { used: 184 * GB + GB / 5, free: 410 * GB }),
+        profile: MeshProfile::Full,
+        ..MeshNodeView::default()
+    };
     let speaker = MeshNodeView {
         id: "fake-speaker".into(),
-        name: "Колонка на кухне".into(),
+        name: if en { "Kitchen Speaker" } else { "Колонка на кухне" }.into(),
         kind: MeshKind::Server,
         scope: MeshScope::Guest,
         online: true,
@@ -1721,11 +1860,17 @@ fn mesh(s: &mut ViewState, kind: MeshFake, secs: f64) {
         profile: MeshProfile::SoundOnly,
         ..MeshNodeView::default()
     };
+    let tv = MeshNodeView {
+        id: "fake-tv".into(),
+        name: if en { "Living Room TV" } else { "Телевизор" }.into(),
+        kind: MeshKind::Tv,
+        online: true,
+        profile: MeshProfile::SoundOnly,
+        ..MeshNodeView::default()
+    };
     m.nodes = match kind {
-        MeshFake::Five => {
-            let tv = MeshNodeView { id: "fake-tv".into(), name: "Телевизор".into(), kind: MeshKind::Tv, online: true, profile: MeshProfile::SoundOnly, ..MeshNodeView::default() };
-            vec![pi, phone, speaker, tv]
-        }
+        MeshFake::Five => vec![pi, phone, speaker, tv],
+        MeshFake::Phone => vec![pi, pc, speaker, tv],
         _ => vec![pi, phone, speaker],
     };
 }

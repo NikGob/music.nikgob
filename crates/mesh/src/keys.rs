@@ -39,8 +39,47 @@ impl MeshPaths {
         self.dir.join("ring.json")
     }
 
+    /// The short-lived record that lets members of the previous ring migrate
+    /// automatically after a two-ring merge.
+    pub fn migration(&self) -> PathBuf {
+        self.dir.join("migration.json")
+    }
+
     pub fn pair_code(&self) -> PathBuf {
         self.dir.join("pair-code")
+    }
+
+    /// Headless Join-Me ticket (`nkj1…`, mode 0600 on Unix) written alongside
+    /// `pair-code` while unpaired so `nikgobd` can be admitted across networks
+    /// without mDNS.
+    pub fn join_ticket(&self) -> PathBuf {
+        self.dir.join("join-ticket")
+    }
+}
+
+/// Retries transient Windows `PermissionDenied` errors caused by antivirus /
+/// indexer handles briefly holding a target file during atomic rename or delete.
+fn retry_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..8u32 {
+            match op() {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 7 => {
+                    std::thread::sleep(std::time::Duration::from_millis(15 * u64::from(attempt + 1)));
+                }
+                other => return other,
+            }
+        }
+    }
+    op()
+}
+
+/// Removes `path` with bounded Windows `PermissionDenied` retries; `NotFound` is Ok.
+pub(crate) fn remove_file_retry(path: &Path) -> std::io::Result<()> {
+    match retry_fs(|| std::fs::remove_file(path)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -78,7 +117,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> std::io:
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, path)?;
+        retry_fs(|| std::fs::rename(&tmp, path))?;
         sync_parent_dir(path);
         Ok(())
     })();
@@ -137,7 +176,7 @@ pub(crate) fn write_ring_key_backup(paths: &MeshPaths, key: &SecretKey) -> std::
 /// Removes `ring.key` from disk if present.
 pub(crate) fn remove_ring_key(paths: &MeshPaths) {
     let p = paths.ring_key();
-    match std::fs::remove_file(&p) {
+    match retry_fs(|| std::fs::remove_file(&p)) {
         Ok(()) => {
             sync_parent_dir(&p);
             log::info!("mesh: removed {}", p.display());
@@ -150,7 +189,7 @@ pub(crate) fn remove_ring_key(paths: &MeshPaths) {
 /// Removes `ring.key.prev` from disk if present.
 pub(crate) fn remove_ring_key_backup(paths: &MeshPaths) {
     let p = paths.ring_key_backup();
-    match std::fs::remove_file(&p) {
+    match retry_fs(|| std::fs::remove_file(&p)) {
         Ok(()) => {
             sync_parent_dir(&p);
             log::info!("mesh: removed {}", p.display());
@@ -182,13 +221,15 @@ pub fn node_key(paths: &MeshPaths) -> std::io::Result<SecretKey> {
 }
 
 /// This instance is no longer in its ring: the ring's files go (the node
-/// key stays: it is still this device). Returns the first non-`NotFound` I/O
-/// error if any file could not be removed.
-pub(crate) fn wipe_ring(paths: &MeshPaths) -> std::io::Result<()> {
+/// key stays: it is still this device). Removes `ring.key.prev` and `ring.key`
+/// before `ring.json` so a strict abort never leaves `ring.json` deleted while
+/// `ring.key` or its backup could not be removed. Returns the first non-`NotFound`
+/// I/O error if any file could not be removed.
+pub(crate) fn wipe_ring(paths: &MeshPaths, strict: bool) -> std::io::Result<()> {
     let mut first_err: Option<std::io::Error> = None;
     let mut removed_any = false;
-    for p in [paths.ring(), paths.ring_key(), paths.ring_key_backup()] {
-        match std::fs::remove_file(&p) {
+    for p in [paths.ring_key_backup(), paths.ring_key(), paths.ring(), paths.migration()] {
+        match retry_fs(|| std::fs::remove_file(&p)) {
             Ok(()) => {
                 removed_any = true;
                 log::info!("mesh: removed {}", p.display());
@@ -196,6 +237,12 @@ pub(crate) fn wipe_ring(paths: &MeshPaths) -> std::io::Result<()> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 log::warn!("mesh: cannot remove {}: {e}", p.display());
+                if strict {
+                    if removed_any {
+                        sync_parent_dir(&paths.ring());
+                    }
+                    return Err(e);
+                }
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -217,10 +264,20 @@ pub(crate) fn write_code(paths: &MeshPaths, code: Option<&str>) {
     let p = paths.pair_code();
     let r = match code {
         Some(c) => write_atomic(&p, format!("{c}\n").as_bytes(), true),
-        None => match std::fs::remove_file(&p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        },
+        None => remove_file_retry(&p),
+    };
+    if let Err(e) = r {
+        log::warn!("mesh: {}: {e}", p.display());
+    }
+}
+
+/// The Join-Me ticket a headless instance writes to `mesh/join-ticket` (0600)
+/// alongside `pair-code`; `None` removes the file.
+pub(crate) fn write_join_ticket(paths: &MeshPaths, ticket: Option<&str>) {
+    let p = paths.join_ticket();
+    let r = match ticket {
+        Some(t) => write_atomic(&p, format!("{t}\n").as_bytes(), true),
+        None => remove_file_retry(&p),
     };
     if let Err(e) = r {
         log::warn!("mesh: {}: {e}", p.display());
@@ -233,6 +290,15 @@ pub fn read_pair_code(data_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(MeshPaths::of(data_dir).pair_code()).ok()?;
     let code = text.trim();
     (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit())).then(|| code.to_owned())
+}
+
+/// The Join-Me ticket (`nkj1…`) a running headless instance of `data_dir`
+/// writes (`nikgobd join-ticket`): `None` when paired, stopped, or without a
+/// reachable LAN/Tailscale address.
+pub fn read_join_ticket(data_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(MeshPaths::of(data_dir).join_ticket()).ok()?;
+    let trimmed = text.trim();
+    crate::ticket::JoinTicket::decode(trimmed).ok().map(|t| t.encode())
 }
 
 #[cfg(test)]

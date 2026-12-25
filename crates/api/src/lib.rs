@@ -27,6 +27,7 @@ mod media;
 mod mesh;
 mod mutate;
 mod outputs;
+mod pair;
 mod play;
 mod replica;
 mod routes;
@@ -177,10 +178,37 @@ impl Drop for ApiHandle {
     }
 }
 
+/// Host capabilities for the local REST API server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApiOptions {
+    /// Whether this host can show interactive approval dialogs for localhost
+    /// MCP pairing (`POST /v1/mcp/pair`). Enabled by default on desktop and
+    /// mobile; disabled on headless `nikgobd`.
+    pub interactive_pairing: bool,
+}
+
+impl Default for ApiOptions {
+    fn default() -> Self {
+        Self { interactive_pairing: true }
+    }
+}
+
+impl ApiOptions {
+    /// Options for headless hosts (`nikgobd`) without an approval UI.
+    pub const fn headless() -> Self {
+        Self { interactive_pairing: false }
+    }
+}
+
 /// Starts the API's thread. It listens only while the settings say so.
 pub fn start(ctx: ApiContext) -> std::io::Result<ApiHandle> {
+    start_with_options(ctx, ApiOptions::default())
+}
+
+/// Starts the API's thread with explicit [`ApiOptions`].
+pub fn start_with_options(ctx: ApiContext, options: ApiOptions) -> std::io::Result<ApiHandle> {
     let (stop_tx, stop_rx) = oneshot::channel();
-    let sh = Arc::new(Shared::new(ctx));
+    let sh = Arc::new(Shared::new_with_options(ctx, options));
     let local = LocalApi::new(sh.clone());
     let thread = std::thread::Builder::new().name("nikgob-api".into()).spawn(move || {
         let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("nikgob-api-io").enable_all().build() {
@@ -226,10 +254,19 @@ pub(crate) struct Shared {
     /// Service tracks the API found, handed to the loop with a request
     /// that acts on them.
     pub seen: parking_lot::Mutex<discover::Seen>,
+    /// AI clients of this computer pairing without a token (`/v1/mcp/pair`).
+    pub pairs: pair::Store,
+    /// Whether interactive localhost MCP pairing (`POST /v1/mcp/pair`) is supported.
+    pub interactive_pairing: bool,
 }
 
 impl Shared {
-    fn new(ctx: ApiContext) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(ctx: ApiContext) -> Self {
+        Self::new_with_options(ctx, ApiOptions::default())
+    }
+
+    pub(crate) fn new_with_options(ctx: ApiContext, options: ApiOptions) -> Self {
         Self {
             rt: ctx.runtime,
             lib: ctx.library,
@@ -244,6 +281,8 @@ impl Shared {
             lookups: auth::Limiter::new(auth::LOOKUPS_PER_S, auth::LOOKUP_BURST),
             sound: stats::SoundCache::default(),
             seen: parking_lot::Mutex::new(discover::Seen::default()),
+            pairs: pair::Store::default(),
+            interactive_pairing: options.interactive_pairing,
         }
     }
 
@@ -363,11 +402,9 @@ async fn not_found() -> error::ApiError {
 }
 
 /// Returns true for origins allowed to call the local LAN API directly
-/// (packaged TV/file apps with `Origin: null`, loopback, and private RFC-1918 LAN origins).
+/// (loopback and private RFC-1918 / ULA LAN origins; opaque `"null"` origins
+/// are rejected so sandboxed iframes on public websites cannot access LAN APIs).
 fn allowed_lan_origin(origin: &str) -> bool {
-    if origin == "null" {
-        return true;
-    }
     let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
     };
@@ -447,6 +484,9 @@ pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
     // The headless player's builds for a device with the invite shown now
     // (the ticket is its key, no token).
     let install = Router::new().route("/install/{file}", get(install::serve)).with_state(sh.clone());
+    // An AI client of this computer without a token asks for one (no token,
+    // loopback only; the user answers in the player).
+    let pair = pair::router(sh.clone());
     // MCP calls the `/v1` routes in-process with the caller's token.
     let mcp = Router::new()
         .route("/mcp", post(mcp::post).get(mcp::other).delete(mcp::other))
@@ -457,6 +497,7 @@ pub(crate) fn router(sh: Arc<Shared>, closing: Closing) -> Router {
         .merge(v1)
         .merge(mcp)
         .merge(install)
+        .merge(pair)
         .merge(docs::swagger())
         .fallback(not_found)
         .layer(axum::middleware::from_fn(lan_cors))
@@ -610,6 +651,9 @@ impl Server {
             let shutdown = async move {
                 let _ = stop.wait_for(|c| *c).await;
             };
+            // The peer's address goes with each request: pairing answers
+            // only this computer.
+            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
             if let Err(e) = axum::serve(listener, app).with_graceful_shutdown(shutdown).await {
                 log::warn!("api: the server stopped: {e}");
             }
@@ -653,6 +697,7 @@ async fn supervise(sh: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
         if want.as_deref() != running.as_ref().map(|s| s.addr.as_str()) {
             if let Some(s) = running.take() {
                 s.stop().await;
+                sh.pairs.clear();
                 log::info!("api: stopped");
             }
             match &want {
@@ -693,6 +738,7 @@ async fn supervise(sh: Arc<Shared>, mut stop: oneshot::Receiver<()>) {
     if let Some(s) = running.take() {
         s.stop().await;
     }
+    sh.pairs.clear();
     report(&mut reported, None, None);
 }
 
@@ -820,7 +866,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn lan_cors_allows_lan_and_null_and_blocks_public_origin() {
+    async fn lan_cors_allows_lan_and_blocks_null_and_public_origin() {
         use axum::body::Body;
         use axum::http::{Method, Request, StatusCode, header};
         let tmp = tempfile::tempdir().unwrap();
@@ -841,7 +887,7 @@ mod tests {
         let ctx = ApiContext { runtime: rt.handle(), library, wake: Wake::new(), media_roots: Vec::new() };
         let local = LocalApi::new(Arc::new(Shared::new(ctx)));
 
-        // webOS / file-origin preflight (`Origin: null`) gets 204 + Allow-Origin: null.
+        // Opaque `Origin: null` (e.g. sandboxed iframe on an untrusted website) gets no CORS allow header.
         let req = Request::builder()
             .method(Method::OPTIONS)
             .uri("/v1/state")
@@ -850,7 +896,7 @@ mod tests {
             .unwrap();
         let res = tower::ServiceExt::oneshot(local.router.clone(), req).await.unwrap();
         assert_eq!(res.status(), StatusCode::NO_CONTENT);
-        assert_eq!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).and_then(|v| v.to_str().ok()), Some("null"));
+        assert!(res.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
 
         // RFC-1918 LAN origin gets reflected.
         let req = Request::builder()

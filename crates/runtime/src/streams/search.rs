@@ -61,7 +61,7 @@ const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 /// Answers kept (per service and query).
 const CACHE_MAX: usize = 64;
 /// How far two lengths may be apart for the same song.
-const SLACK_MS: u64 = 3_000;
+const SLACK_MS: u64 = nikgob_library::DURATION_SLACK_MS as u64;
 /// Artist names this similar (0..=1) are the same artist.
 const ARTIST_SIMILARITY: f64 = 0.85;
 /// A rate-limit pause up to this long is waited out with the section
@@ -199,13 +199,8 @@ pub(crate) struct SongKey {
     duration_ms: Option<u64>,
 }
 
-fn upper_isrc(isrc: Option<&str>) -> Option<String> {
-    let s: String = isrc?
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    (!s.is_empty()).then_some(s)
+pub(super) fn upper_isrc(isrc: Option<&str>) -> Option<String> {
+    nikgob_library::normal_isrc(isrc)
 }
 
 /// The main artist of a credit line ("A, B", "A feat. B" → "a").
@@ -755,12 +750,16 @@ impl Worker {
                         section.albums.push(self.album_card(a));
                     }
                     for a in &r.artists {
+                        let card = self.artist_card(a);
+                        if let Some(id) = card.artist {
+                            self.streaming.disco.record_hint(id, card.remote.clone());
+                        }
                         let key = artist_key(&a.name);
                         if kept_artists.contains(&key) {
                             continue;
                         }
                         kept_artists.push(key);
-                        section.artists.push(self.artist_card(a));
+                        section.artists.push(card);
                     }
                     for p in &r.playlists {
                         section.playlists.push(self.playlist_card(p));
@@ -940,7 +939,6 @@ impl Worker {
                 (v::SearchAlbum::Library(r), s, i, 0, key)
             })
             .collect();
-        let lib_artist_ids: Vec<_> = lib_artists.iter().map(|a| a.id).collect();
         let mut artists: Vec<Ranked<v::SearchArtist, String>> = lib_artists
             .into_iter()
             .enumerate()
@@ -950,6 +948,16 @@ impl Worker {
                 (v::SearchArtist::Library(a), s, i, 0, key)
             })
             .collect();
+        // The sections keep only the first service's card for each name.
+        // Keep the other services' ids too when a library card wins.
+        for (_, hits) in &raw {
+            for hit in hits.artists.iter().rev() {
+                let key = artist_key(&hit.name);
+                if let Some((v::SearchArtist::Library(c), ..)) = artists.iter().find(|x| x.4 == key) {
+                    self.streaming.disco.record_hint(c.id, hit.id.clone());
+                }
+            }
+        }
         let mut playlists: Vec<(v::SearchPlaylist, f64, usize, usize)> = lib_playlists
             .into_iter()
             .enumerate()
@@ -982,16 +990,19 @@ impl Worker {
             }
             for (i, a) in sec.artists.iter().enumerate() {
                 let key = artist_key(&a.name);
-                if a.artist.is_some_and(|id| lib_artist_ids.contains(&id)) || artists.iter().any(|x| x.4 == key) {
+                if let Some((v::SearchArtist::Library(c), ..)) = artists.iter_mut().find(|x| {
+                    matches!(&x.0, v::SearchArtist::Library(c) if Some(c.id) == a.artist || x.4 == key)
+                }) {
+                    self.streaming.disco.record_hint(c.id, a.remote.clone());
                     // A library artist without a picture shows the service's.
                     if let Some(url) = &a.image_url
-                        && let Some((v::SearchArtist::Library(c), ..)) = artists
-                            .iter_mut()
-                            .find(|x| x.4 == key || matches!(&x.0, v::SearchArtist::Library(c) if Some(c.id) == a.artist))
                         && c.image.is_none()
                     {
                         c.image = Some(v::Cover::web(url.clone()));
                     }
+                    continue;
+                }
+                if artists.iter().any(|x| x.4 == key) {
                     continue;
                 }
                 artists.push((v::SearchArtist::Stream(a.clone()), q.artist(&a.name), i, origin + 1, key));

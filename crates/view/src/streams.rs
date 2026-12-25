@@ -485,7 +485,7 @@ pub struct StreamPageView {
     /// Album: the day it came out, when the service tells it.
     pub released: Option<ReleaseDay>,
     pub release_type: Option<ReleaseType>,
-    /// Album / playlist tracks in order (empty for an artist).
+    /// Album or playlist tracks in order, or the popular tracks of a [`StreamPage::Artist`].
     pub tracks: Vec<StreamTrackRow>,
     /// An artist's discography, newest first (empty otherwise).
     pub albums: Vec<StreamAlbumCard>,

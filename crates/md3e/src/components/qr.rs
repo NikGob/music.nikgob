@@ -14,116 +14,22 @@ const INK: Color32 = Color32::from_rgb(0x1a, 0x11, 0x13);
 
 /// Keep the invitation in the fragment so it stays out of HTTP requests.
 pub fn pair_url(ticket: &str) -> String {
-    format!(
-        "https://music.nikgob.com/pair#{}",
-        ticket.trim().to_ascii_lowercase()
-    )
+    nikgob_core::mesh_ticket::pair_url(ticket)
 }
 
-fn unquote(input: &str) -> &str {
-    input.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+/// Offline app deep link for pairing without opening a browser page.
+pub fn deep_link(ticket: &str) -> String {
+    nikgob_core::mesh_ticket::pair_deep_link(ticket)
 }
 
-fn canonical(ticket: String) -> Option<String> {
-    let body = ticket.strip_prefix("nkm1")?;
-    ((20..=512).contains(&body.len())
-        && body.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
-    .then_some(ticket)
+/// True when `ticket` starts with the join-me prefix (`nkj1`).
+pub fn is_join_ticket(ticket: &str) -> bool {
+    nikgob_core::mesh_ticket::is_join_ticket(ticket)
 }
 
-fn wrapped_ticket(input: &str) -> Option<String> {
-    canonical(unquote(input).split_whitespace().collect())
-}
-
-fn percent_decode(value: &str) -> Option<String> {
-    let mut bytes = value.bytes();
-    let mut out = Vec::with_capacity(value.len());
-    while let Some(b) = bytes.next() {
-        out.push(match b {
-            b'%' => {
-                let hi = char::from(bytes.next()?).to_digit(16)?;
-                let lo = char::from(bytes.next()?).to_digit(16)?;
-                (hi * 16 + lo) as u8
-            }
-            b'+' => b' ',
-            _ => b,
-        });
-    }
-    String::from_utf8(out).ok()
-}
-
-fn parameter<'a>(query: &'a str, keys: &[&str]) -> Option<&'a str> {
-    query.split('&').find_map(|part| {
-        let (key, value) = part.split_once('=')?;
-        keys.contains(&key).then_some(value)
-    })
-}
-
-fn from_url(scheme: &str, rest: &str, depth: u8) -> Option<String> {
-    let (before_hash, fragment) = rest.split_once('#').unwrap_or((rest, ""));
-    let (route, query) = before_hash.split_once('?').unwrap_or((before_hash, ""));
-    let (host, path) = route.split_once('/').unwrap_or((route, ""));
-    let tail = match (scheme, host) {
-        ("nikgob", "open") if path.is_empty() && depth < 2 => {
-            let inner = percent_decode(parameter(query, &["url"])?)?;
-            return extract(&inner, depth + 1);
-        }
-        ("nikgob", "pair") => path,
-        ("https", "music.nikgob.com") | ("http" | "https", "music-api.nikgob.com") => {
-            let (page, tail) = path.split_once('/').unwrap_or((path, ""));
-            if page != "pair" {
-                return None;
-            }
-            tail
-        }
-        _ => return None,
-    };
-    if tail.contains('/') {
-        return None;
-    }
-    let value = if !fragment.is_empty() {
-        fragment
-            .strip_prefix("t=")
-            .or_else(|| fragment.strip_prefix("ticket="))
-            .unwrap_or(fragment)
-    } else {
-        parameter(query, &["t", "ticket"]).unwrap_or(tail)
-    };
-    canonical(percent_decode(value)?.to_ascii_lowercase())
-}
-
-/// Extract a syntactically valid ticket. Mesh checks the decoded invitation on join.
+/// Extract a canonical invite or join-me ticket after v1 validation.
 pub fn extract_ticket(input: &str) -> Option<String> {
-    extract(input, 0)
-}
-
-fn extract(input: &str, depth: u8) -> Option<String> {
-    let clean = unquote(input).to_ascii_lowercase();
-    // Never search a rejected URL for a usable token, even after unwrapping it.
-    if let Some((scheme, rest)) = clean.split_once("://") {
-        return from_url(scheme, rest, depth);
-    }
-    if clean.starts_with("//") {
-        return None;
-    }
-    // The executable path may itself be quoted and contain spaces.
-    let command = clean.rsplit(['/', '\\']).next()?;
-    if let Some(args) = command.strip_prefix("nikgobd")
-        && let Some(args) = args
-            .trim_start_matches(['"', '\''])
-            .strip_prefix(char::is_whitespace)
-        && let Some(ticket) = args.trim_start().strip_prefix("pair")
-        && let Some(ticket) = ticket.strip_prefix(char::is_whitespace)
-    {
-        return wrapped_ticket(ticket);
-    }
-    wrapped_ticket(&clean).or_else(|| {
-        clean
-            .split_whitespace()
-            .map(unquote)
-            .filter(|word| word.starts_with("nkm1"))
-            .find_map(|word| canonical(word.to_owned()))
-    })
+    nikgob_core::mesh_ticket::extract_ticket(input)
 }
 
 /// Row-major dark modules, including four light modules on every side.
@@ -323,54 +229,98 @@ pub fn paint_qr(
 }
 
 #[cfg(test)]
+pub(crate) fn test_tickets(key: [u8; 32]) -> [String; 2] {
+    use nikgob_core::mesh_ticket::{RawInviteTicket, RawJoinTicket};
+
+    let invite = RawInviteTicket {
+        holder: key,
+        invite: [1; 8],
+        secret: [2; 16],
+        expires_ms: 4_102_444_800_000,
+        addrs: vec![],
+    };
+    let join = RawJoinTicket {
+        node_id: key,
+        code: *b"012345",
+        expires_ms: invite.expires_ms,
+        addrs: vec![],
+        name: Some("Kitchen".into()),
+    };
+    [invite.encode(), join.encode()]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    const TICKET: &str = "nkm1abcdefghijklmn234567";
-
     #[test]
-    fn link_and_wrapped_pastes_are_canonical() {
-        let upper = TICKET.to_ascii_uppercase();
-        let wrapped = format!("{}\r\n  {}\t{}", &upper[..7], &upper[7..15], &upper[15..]);
-        let link = pair_url(&format!("  {upper}\n"));
-        assert_eq!(link, format!("https://music.nikgob.com/pair#{TICKET}"));
-        for input in [
-            link,
-            upper.clone(),
-            format!(" < '{wrapped}' > "),
-            format!("nikgobd pair {upper}"),
-            format!("/usr/local/bin/nikgobd pair\n\"{wrapped}\""),
-            format!("\"C:\\Program Files\\NikGob\\nikgobd\" PAIR '{wrapped}'"),
-            format!("Invitation received\n<{upper}>\nfrom the desktop"),
-        ] {
-            assert_eq!(extract_ticket(&input).as_deref(), Some(TICKET), "{input}");
+    fn invite_and_join_pastes_are_canonical() {
+        let [invite, join] = test_tickets([7; 32]);
+        assert!(!is_join_ticket(""));
+        for (ticket, is_join) in [(invite, false), (join, true)] {
+            let upper = ticket.to_ascii_uppercase();
+            let padded = format!("  {upper}\n");
+            let wrapped = format!("{}\r\n  {}\t{}", &upper[..7], &upper[7..15], &upper[15..]);
+            assert_eq!(is_join_ticket(&ticket), is_join);
+            assert_eq!(is_join_ticket(&padded), is_join);
+            assert_eq!(
+                pair_url(&padded),
+                format!("https://music.nikgob.com/pair#{ticket}")
+            );
+            assert_eq!(deep_link(&padded), format!("nikgob://pair?t={ticket}"));
+            for input in [
+                ticket.clone(),
+                upper.clone(),
+                format!(" < '{wrapped}' > "),
+                format!("nikgobd pair {upper}"),
+                format!("/usr/local/bin/nikgobd pair\n\"{wrapped}\""),
+                format!("\"C:\\Program Files\\NikGob\\nikgobd.exe\" PAIR '{wrapped}'"),
+                format!("Invitation received\n<{upper}>\nfrom the desktop"),
+                pair_url(&ticket),
+                deep_link(&ticket),
+            ] {
+                assert_eq!(
+                    extract_ticket(&input).as_deref(),
+                    Some(ticket.as_str()),
+                    "{input}"
+                );
+            }
         }
     }
 
     #[test]
     fn supported_routes_and_parameters() {
-        for root in [
-            "NikGob://PAIR",
-            "https://MUSIC.nikgob.com/pair",
-            "https://music-api.nikgob.com/pair",
-            "http://music-api.nikgob.com/pair",
-        ] {
-            for separator in ["/", "#", "#t=", "?t=", "?ticket=", "?src=qr&T="] {
-                let input = format!("{root}{separator}{}", TICKET.to_ascii_uppercase());
-                assert_eq!(extract_ticket(&input).as_deref(), Some(TICKET), "{input}");
+        for ticket in test_tickets([7; 32]) {
+            let upper = ticket.to_ascii_uppercase();
+            for root in [
+                "NikGob://PAIR",
+                "https://MUSIC.nikgob.com/pair",
+                "https://music-api.nikgob.com/pair",
+                "http://music-api.nikgob.com/pair",
+            ] {
+                for separator in ["/", "#", "#t=", "?t=", "?ticket=", "?src=qr&T="] {
+                    let input = format!("{root}{separator}{upper}");
+                    assert_eq!(
+                        extract_ticket(&input).as_deref(),
+                        Some(ticket.as_str()),
+                        "{input}"
+                    );
+                }
             }
+            let encoded = format!("nikgob://pair?t=%4E{}&src=qr", &ticket[1..]);
+            assert_eq!(extract_ticket(&encoded), Some(ticket));
         }
-        let encoded = format!("nikgob://pair?t=%4E{}&src=qr", &TICKET[1..]);
-        assert_eq!(extract_ticket(&encoded).as_deref(), Some(TICKET));
     }
 
     #[test]
     fn rejected_urls_never_fall_back_to_pasted_tokens() {
+        let tickets = test_tickets([7; 32]);
         for url in [
             "https://foreign.example/pair",
             "https://music.nikgob.com.evil.example/pair",
             "https://music.nikgob.com@evil.example/pair",
             "https://music.nikgob.com:443@evil.example/pair",
+            "https://user:pass@music.nikgob.com/pair",
             "https://music-api.nikgob.com/wrong/pair",
             "https://music.nikgob.com/pairing",
             "//foreign.example/pair",
@@ -378,8 +328,10 @@ mod tests {
             "nikgob://pair.evil.example",
             "nikgob://tv-pair",
         ] {
-            assert_eq!(extract_ticket(&format!("{url}#{TICKET}")), None, "{url}");
-            assert_eq!(extract_ticket(&format!("{url} {TICKET}")), None, "{url}");
+            for ticket in &tickets {
+                assert_eq!(extract_ticket(&format!("{url}#{ticket}")), None, "{url}");
+                assert_eq!(extract_ticket(&format!("{url} {ticket}")), None, "{url}");
+            }
         }
     }
 
@@ -395,34 +347,45 @@ mod tests {
                 .replace('=', "%3D");
             format!("nikgob://open?url={encoded}")
         }
-        let once = wrap(&pair_url(TICKET));
-        let twice = wrap(&once);
-        assert_eq!(extract_ticket(&once).as_deref(), Some(TICKET));
-        assert_eq!(extract_ticket(&twice).as_deref(), Some(TICKET));
-        assert_eq!(extract_ticket(&wrap(&twice)), None);
-        let foreign = format!("https://other.example/pair#{TICKET}");
-        assert_eq!(extract_ticket(&wrap(&foreign)), None);
+        for ticket in test_tickets([7; 32]) {
+            let once = wrap(&pair_url(&ticket));
+            let twice = wrap(&once);
+            assert_eq!(extract_ticket(&once).as_deref(), Some(ticket.as_str()));
+            assert_eq!(extract_ticket(&twice).as_deref(), Some(ticket.as_str()));
+            assert_eq!(extract_ticket(&wrap(&twice)), None);
+            let foreign = format!("https://other.example/pair#{ticket}");
+            assert_eq!(extract_ticket(&wrap(&foreign)), None);
+        }
     }
 
     #[test]
-    fn rejects_bad_alphabet_lengths_and_malformed_escapes() {
-        for len in [19, 20, 512, 513] {
-            let raw = format!("nkm1{}", "z".repeat(len));
-            assert_eq!(extract_ticket(&raw).is_some(), (20..=512).contains(&len));
-        }
-        for bad in ["0", "1", "8", "9", "_", "=", "а", "!", "?", "@"] {
-            assert_eq!(extract_ticket(&format!("{TICKET}{bad}")), None);
-        }
-        for bad in ["", "nkm1", "nikgob://open", "nikgob://pair?t=short"] {
+    fn rejects_invalid_tickets_and_malformed_escapes() {
+        for bad in ["", "nkm1", "nkj1", "nikgob://open", "nikgob://pair?t=short"] {
             assert_eq!(extract_ticket(bad), None);
         }
-        for bad in ["%", "%0", "%zz", "%ff", "%00"] {
-            assert_eq!(
-                extract_ticket(&format!("nikgob://pair#{TICKET}{bad}")),
-                None
-            );
+        for (ticket, zero_key) in test_tickets([7; 32]).into_iter().zip(test_tickets([0; 32])) {
+            for bad in [
+                zero_key,
+                ticket[..ticket.len() - 1].to_owned(),
+                format!("{}abcdefghijklmn234567", &ticket[..4]),
+                format!("prefix{ticket}"),
+            ] {
+                assert_eq!(extract_ticket(&bad), None);
+                assert_eq!(extract_ticket(&pair_url(&bad)), None);
+                assert_eq!(extract_ticket(&deep_link(&bad)), None);
+            }
+            for bad in ["0", "1", "8", "9", "_", "=", "а", "!", "?", "@"] {
+                let mut malformed = ticket.clone();
+                malformed.replace_range(10..11, bad);
+                assert_eq!(extract_ticket(&malformed), None);
+            }
+            for bad in ["%", "%0", "%zz", "%ff", "%00"] {
+                assert_eq!(
+                    extract_ticket(&format!("nikgob://pair#{ticket}{bad}")),
+                    None
+                );
+            }
         }
-        assert_eq!(extract_ticket(&format!("prefix{TICKET}")), None);
     }
 
     #[test]
@@ -452,11 +415,12 @@ mod tests {
     fn cache_tracks_payload_per_widget_and_clears_stale_codes() {
         let ctx = egui::Context::default();
         let id = egui::Id::new("invite");
-        let first = cached_matrix(&ctx, id, TICKET);
-        assert!(Arc::ptr_eq(&first, &cached_matrix(&ctx, id, TICKET)));
-        let other = cached_matrix(&ctx, id.with("other"), TICKET);
+        let [ticket, _] = test_tickets([7; 32]);
+        let first = cached_matrix(&ctx, id, &ticket);
+        assert!(Arc::ptr_eq(&first, &cached_matrix(&ctx, id, &ticket)));
+        let other = cached_matrix(&ctx, id.with("other"), &ticket);
         assert!(!Arc::ptr_eq(&first, &other));
-        let changed = cached_matrix(&ctx, id, &TICKET.to_ascii_uppercase());
+        let changed = cached_matrix(&ctx, id, &ticket.to_ascii_uppercase());
         assert_ne!(first.2, changed.2);
         let empty = cached_matrix(&ctx, id, "");
         assert_eq!(empty.1, 0);
@@ -517,7 +481,8 @@ mod tests {
     fn geometry_is_reused_across_moves_but_tracks_size_cutout_and_payload() {
         let ctx = egui::Context::default();
         let id = egui::Id::new("plate");
-        let matrix = cached_matrix(&ctx, id, TICKET);
+        let [invite, join] = test_tickets([7; 32]);
+        let matrix = cached_matrix(&ctx, id, &invite);
         let cut = logo_span(matrix.1 - 2 * QUIET);
         let get = |matrix, cell, cut| cached_data_mesh(&ctx, id, matrix, cell, cut);
         let first = get(&matrix, 2.0, cut.clone());
@@ -531,7 +496,7 @@ mod tests {
         let smaller = cut.start + 1..cut.end - 1;
         let changed = get(&matrix, 2.5, smaller.clone());
         assert!(!Arc::ptr_eq(&scaled, &changed));
-        let next = cached_matrix(&ctx, id, &TICKET.replace('a', "b"));
+        let next = cached_matrix(&ctx, id, &join);
         assert!(!Arc::ptr_eq(&changed, &get(&next, 2.5, smaller)));
         cached_matrix(&ctx, id, "");
         assert!(ctx.data(|d| d.get_temp::<CachedMesh>(id.with("qr-data"))).is_none());

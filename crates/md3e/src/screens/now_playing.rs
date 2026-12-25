@@ -1002,6 +1002,17 @@ struct NormalLayout {
     info_rect: Rect,
 }
 
+/// The cover size Now Playing will draw for a full window `rect` and `prefs`,
+/// so the shell can pre-warm the matching high-resolution cover tier before
+/// Now Playing opens.
+pub(crate) fn expected_cover_size(rect: Rect, prefs: &nikgob_view::Prefs) -> egui::Vec2 {
+    let class = size_class(rect.width());
+    let inner = rect.shrink2(vec2(class.margin(), 16.0));
+    let body = Rect::from_min_max(pos2(inner.left(), inner.top() + 48.0 + 16.0), inner.max);
+    let normal = normal_layout(body, Reach::of(prefs));
+    normal.cover.size()
+}
+
 /// Wide: the window's centre line is the gutter. The cover, its swell and
 /// its ring at a beat's peak stay [`axis_air`] left of it; the text column
 /// mirrors the cover and its resting ring on the right (as far from the

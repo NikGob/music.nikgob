@@ -146,6 +146,10 @@ body {
 	transition: color 320ms var(--ease-effects);
 }
 
+.app-contents {
+	display: contents;
+}
+
 h1,
 h2,
 h3,

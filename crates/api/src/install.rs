@@ -3,9 +3,7 @@
 //! copied from the app ([`nikgob_core::releases::install_command`]):
 //!
 //! ```text
-//! curl -fsSL "http://<this computer>:<port>/install/nikgobd.sh?k=<key>" -o /tmp/nikgobd-install.sh \
-//!   && echo "<sha256>  /tmp/nikgobd-install.sh" | sha256sum -c --quiet - \
-//!   && sh /tmp/nikgobd-install.sh <ticket>
+//! sh -c 'd=$(mktemp -d) && trap "rm -rf -- \"$d\"" EXIT && curl -fsSL "http://<this computer>:<port>/install/nikgobd.sh?k=<key>" -o "$d/i.sh" && echo "<sha256>  $d/i.sh" | sha256sum -c --quiet - && sh "$d/i.sh" "$1"' sh '<ticket>'
 //! ```
 //!
 //! `GET /install/nikgobd.sh` is the POSIX sh script

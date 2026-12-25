@@ -39,6 +39,7 @@ pub struct Monochrome {
 }
 
 fn stream_client() -> reqwest::Client {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(STREAM_READ_TIMEOUT)

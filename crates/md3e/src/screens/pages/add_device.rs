@@ -16,9 +16,9 @@ use crate::{
     Icon, Theme, TypeRole,
     components::{
         Button, ConnectedGroup, Divider, FilterChip, IconButton, LoadingIndicator, ModalWindow,
-        Size, Style, TextField, TooltipExt, anim, modal_window, paint, paint::Radii, qr,
+        Size, Style, TooltipExt, anim, modal_window, paint, paint::Radii, qr,
     },
-    tokens::{shape, spacing},
+    tokens::{shape, spacing, state},
 };
 
 const MAX_W: f32 = 440.0;
@@ -27,10 +27,12 @@ const HEADER_H: f32 = 40.0;
 const HEADER_GAP: f32 = 12.0;
 const CARD_PAD: f32 = 20.0;
 const QR: f32 = 216.0;
+const PASTE_ROW_H: f32 = 48.0;
 const RENEW_BEFORE_MS: i64 = 60_000;
 const RENEW_EVERY_S: f64 = 10.0;
 const INVITE_WAIT_S: f64 = 5.0;
 const COPIED_S: f64 = 2.5;
+const DONE_SHOW_S: f64 = 1.4;
 
 /// Entry points used by the desktop and screenshot automation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -70,6 +72,13 @@ enum Platform {
     Windows,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum UnpairedMode {
+    #[default]
+    JoinExisting,
+    CreateNew,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyTarget {
     Invite,
@@ -93,8 +102,12 @@ pub(crate) struct AddState {
     view: SubView,
     from: Option<Rect>,
     error: Option<MeshPairingError>,
+    done_at: Option<f64>,
     guest: bool,
-    expanded: bool,
+    unpaired_mode: UnpairedMode,
+    paste_open: bool,
+    focus_join: bool,
+    pending_leave_join: Option<String>,
     join_text: String,
     invalid_ticket: bool,
     copied_at: Option<(CopyTarget, f64)>,
@@ -113,7 +126,7 @@ fn window_id() -> egui::Id {
     egui::Id::new("mesh-add-device")
 }
 
-fn previous_result(m: &MeshView) -> Option<MeshPairing> {
+pub(super) fn previous_result(m: &MeshView) -> Option<MeshPairing> {
     matches!(m.pairing, MeshPairing::Done { .. } | MeshPairing::Failed(_) | MeshPairing::FailedWrongCode)
         .then(|| m.pairing.clone())
 }
@@ -122,6 +135,10 @@ fn start(ctx: &egui::Context, m: &MeshView, mem: &mut MeshUi, from: Option<Rect>
     close_pair_window(&mut mem.pair, out);
     if !mem.add.open {
         ModalWindow::rewind(ctx, window_id());
+        anim::snap_f32(ctx, window_id().with("paste-fold"), 0.0);
+        anim::snap_f32(ctx, window_id().with("paste-full-h-anim"), PASTE_ROW_H);
+        ctx.data_mut(|d| d.insert_temp(window_id().with("paste-full-h"), PASTE_ROW_H));
+        anim::snap_f32(ctx, window_id().with("view-alpha"), 1.0);
         // Keep the TV deep-link sequence across modal sessions.
         let tv = std::mem::take(&mut mem.add.tv);
         mem.add = AddState { open: true, from, tv, stale: previous_result(m), ..Default::default() };
@@ -131,6 +148,7 @@ fn start(ctx: &egui::Context, m: &MeshView, mem: &mut MeshUi, from: Option<Rect>
 pub(crate) fn open(ctx: &egui::Context, m: &MeshView, mem: &mut MeshUi, from: Option<Rect>, tab: AddTab, out: &mut Vec<Command>) {
     start(ctx, m, mem, from, out);
     let a = &mut mem.add;
+    a.done_at = None;
     if tab != AddTab::Tv && m.pairing != MeshPairing::Working {
         out.push(Command::MeshClearPairing);
     }
@@ -159,6 +177,7 @@ fn wanted_scope(a: &AddState) -> MeshScope {
 }
 
 fn transition(ctx: &egui::Context, m: &MeshView, a: &mut AddState, next: Action, out: &mut Vec<Command>) {
+    let prev_view = a.view;
     match next {
         Action::Stay => return,
         Action::Close | Action::Leave => {
@@ -196,6 +215,16 @@ fn transition(ctx: &egui::Context, m: &MeshView, a: &mut AddState, next: Action,
             out.push(Command::MeshClearPairing);
         }
     }
+    if a.view != prev_view {
+        let fade_id = window_id().with("view-alpha");
+        anim::snap_f32(ctx, fade_id, 0.0);
+        if a.view != SubView::Main {
+            a.paste_open = false;
+            anim::snap_f32(ctx, window_id().with("paste-fold"), 0.0);
+            anim::snap_f32(ctx, window_id().with("paste-full-h-anim"), PASTE_ROW_H);
+            ctx.data_mut(|d| d.insert_temp(window_id().with("paste-full-h"), PASTE_ROW_H));
+        }
+    }
     sync_invite(ctx, a, m, out);
     ctx.request_repaint();
 }
@@ -210,10 +239,10 @@ fn cancel_invite(a: &mut AddState, out: &mut Vec<Command>) {
 
 /// The same gate protects the initial request, scope changes and timed renewal.
 fn sync_invite(ctx: &egui::Context, a: &mut AddState, m: &MeshView, out: &mut Vec<Command>) {
-    if !a.open || matches!(a.view, SubView::Tv | SubView::NearbyCode) || m.pairing == MeshPairing::Working {
+    if !a.open || a.done_at.is_some() || matches!(a.view, SubView::Tv | SubView::NearbyCode) || m.pairing == MeshPairing::Working {
         return;
     }
-    if !m.enabled || !m.can_pair() || (!m.paired && !a.expanded && a.view != SubView::Install) {
+    if !m.enabled || !m.can_pair() || (!m.paired && a.unpaired_mode != UnpairedMode::CreateNew && a.view != SubView::Install) {
         cancel_invite(a, out);
         return;
     }
@@ -294,8 +323,9 @@ pub(crate) fn windows_url(host: &str, ticket: &str) -> String {
 }
 
 /// A bind error has no automatic fix.
+#[cfg(test)]
 fn api_blocker(api: &ApiView) -> Option<(String, Option<(&'static str, Command)>)> {
-    api_blocker_in(api, i18n::mesh())
+    api_blocker_in(api, i18n::mesh_in(i18n::Locale::Ru))
 }
 
 fn api_blocker_in(api: &ApiView, s: &i18n::MeshStrings) -> Option<(String, Option<(&'static str, Command)>)> {
@@ -309,14 +339,19 @@ fn api_blocker_in(api: &ApiView, s: &i18n::MeshStrings) -> Option<(String, Optio
 }
 
 /// Why this computer cannot add a device now, in words.
+#[cfg(test)]
 fn cannot_pair(m: &MeshView) -> Option<String> {
-    let s = nikgob_core::i18n::mesh();
+    cannot_pair_in(m, i18n::Locale::Ru)
+}
+
+fn cannot_pair_in(m: &MeshView, loc: i18n::Locale) -> Option<String> {
+    let s = nikgob_core::i18n::mesh_in(loc);
     if !m.enabled {
         Some(s.links_off.to_owned())
     } else if !m.running {
-        Some(m.error.as_ref().map_or_else(|| s.mesh_not_running.to_owned(), |e| e.text_in(nikgob_core::i18n::locale())))
+        Some(m.error.as_ref().map_or_else(|| s.mesh_not_running.to_owned(), |e| e.text_in(loc)))
     } else if m.paired && !m.ring_holder {
-        Some(s.only_holder_adds.to_owned())
+        Some(if m.is_guest() { s.guest_cannot_add } else { s.only_holder_adds }.to_owned())
     } else {
         None
     }
@@ -333,6 +368,7 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
             start(&ctx, m, mem, None, out);
             // take_pending has already filled the form with the TV code.
             cancel_invite(&mut mem.add, out);
+            mem.add.done_at = None;
             mem.add.view = SubView::Tv;
         } else if open_tv {
             open(&ctx, m, mem, None, AddTab::Tv, out);
@@ -350,7 +386,7 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
             }
             SubView::Tv => {}
             _ => {
-                follow_pairing(a, m, out);
+                follow_pairing(a, m, anim::now(&ctx), out);
                 sync_invite(&ctx, a, m, out);
             }
         }
@@ -358,23 +394,85 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
 
     let view = a.view;
     let open = a.open;
-    let height_key = window_id().with(("content", view));
-    let known = ctx.data(|d| d.get_temp::<f32>(height_key));
+    let loc = state.prefs.resolved_locale();
+    let height_spring = theme.motion.default_spatial.without_bounce();
+    let has_paste_fold = view == SubView::Main
+        && a.done_at.is_none()
+        && m.paired
+        && !m.awaiting_ring_key
+        && !m.is_guest()
+        && cannot_pair_in(m, loc).is_none();
+    let paste_k = if has_paste_fold {
+        anim::fraction(&ctx, window_id().with("paste-fold"), if a.paste_open { 1.0 } else { 0.0 }, height_spring).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let paste_full_h_key = window_id().with("paste-full-h");
+    let paste_full_anim_id = window_id().with("paste-full-h-anim");
+    if has_paste_fold && !a.paste_open && paste_k <= 0.001 {
+        ctx.data_mut(|d| d.insert_temp(paste_full_h_key, PASTE_ROW_H));
+        anim::snap_f32(&ctx, paste_full_anim_id, PASTE_ROW_H);
+    }
+    let raw_paste_h = ctx.data(|d| d.get_temp::<f32>(paste_full_h_key)).unwrap_or(PASTE_ROW_H);
+    let paste_full_h = if has_paste_fold && paste_k > 0.001 {
+        anim::f32(&ctx, paste_full_anim_id, raw_paste_h, height_spring).max(Size::S.height())
+    } else {
+        raw_paste_h
+    };
+    // Step in 2 dp increments so vertical centring (`min.y = (cy - h/2).round()`)
+    // moves the top edge by -1 dp and the bottom row by +1 dp on every step,
+    // preventing 1 px stair-step reversals near the tail of the spring.
+    let fold_extra = if has_paste_fold && paste_k > 0.001 {
+        let full_fold = ((spacing::S + paste_full_h) * 0.5).ceil() * 2.0;
+        (full_fold * paste_k * 0.5).round() * 2.0
+    } else {
+        0.0
+    };
+
+    let has_invite = shown_invite(m, wanted_scope(a)).is_some();
+    let pairing_working = m.pairing == MeshPairing::Working;
+    let invite_late = a
+        .missing_since
+        .is_some_and(|at| anim::now(&ctx) - at > INVITE_WAIT_S);
+    let height_key = window_id()
+        .with("content-base")
+        .with((
+            view,
+            a.done_at.is_some(),
+            a.guest,
+            a.platform as u8,
+            a.unpaired_mode as u8,
+            m.paired,
+            m.awaiting_ring_key,
+            m.nearby.len(),
+        ))
+        .with((a.error.is_some(), has_invite, pairing_working, invite_late));
+    let known_base = ctx.data(|d| d.get_temp::<f32>(height_key));
     let initial = match view {
         SubView::Main => 430.0,
         SubView::Tv => 320.0,
         SubView::NearbyCode => 180.0,
-        SubView::Install => 220.0,
+        SubView::Install => 240.0,
     };
     let padding = WINDOW_INSETS + HEADER_H + HEADER_GAP + 2.0 * CARD_PAD;
-    let height = anim::f32(&ctx, window_id().with("height"), known.unwrap_or(initial) + padding, theme.motion.default_spatial);
+    let base_height_id = window_id().with("base-height");
+    let target_base = match known_base {
+        Some(h) => h,
+        None => anim::peek_f32(&ctx, base_height_id).unwrap_or(initial),
+    };
+    let base_h = anim::f32(&ctx, base_height_id, target_base, height_spring);
+    let height = base_h + fold_extra + padding;
+    let view_alpha = anim::fraction(&ctx, window_id().with("view-alpha"), 1.0, theme.motion.fast_effects).clamp(0.0, 1.0);
+    let screen = ctx.content_rect();
+    let compact = crate::is_phone(&ctx) || screen.width() < 520.0;
+    let max_modal_h = screen.height() - if compact { 48.0 } else { 96.0 * 0.5 };
+    let needs_scroll = (target_base + fold_extra + padding) > max_modal_h + 0.5;
     let shell = ModalWindow::new(window_id(), vec2(MAX_W, f32::INFINITY)).height(height).shell();
     let shell = match a.from {
         Some(from) => shell.origin(from),
         None => shell,
     };
     let mut next = Action::Stay;
-    let loc = state.prefs.resolved_locale();
     let busy = match view {
         SubView::Tv => matches!(state.tv_pair.status, TvPairStatus::Working),
         SubView::NearbyCode => a.nearby.sent || m.pairing == MeshPairing::Working,
@@ -392,8 +490,18 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
         }
         let mut body = ui.new_child(UiBuilder::new().max_rect(room).id_salt(("mesh-add-card", view)));
         body.shrink_clip_rect(card);
+        if view_alpha < 0.999 {
+            body.multiply_opacity(view_alpha);
+        }
+        let bar_vis = if needs_scroll {
+            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+        } else {
+            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
+        };
+        let mut fold_drawn_h = 0.0_f32;
         let scroll = egui::ScrollArea::vertical()
-            .id_salt(("mesh-add-scroll", view))
+            .id_salt(("mesh-add-scroll", view, a.done_at.is_some()))
+            .scroll_bar_visibility(bar_vis)
             .auto_shrink([false, true])
             .max_height(room.height())
             .show(&mut body, |ui| {
@@ -403,12 +511,12 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
                         if a.tv.show_body(ui, state, out) { Action::Close } else { Action::Stay }
                     }
                     SubView::NearbyCode => {
-                        pair_body(ui, &mut a.nearby, m, window_id().with("nearby"), out);
+                        pair_body(ui, &mut a.nearby, m, loc, window_id().with("nearby"), out);
                         Action::Stay
                     }
-                    SubView::Main => main_view(ui, state, a, out),
+                    SubView::Main => main_view_fold(ui, state, a, paste_k, fold_extra, &mut fold_drawn_h, out),
                     SubView::Install => {
-                        if let Some(why) = cannot_pair(m) {
+                        if let Some(why) = cannot_pair_in(m, loc) {
                             error_line(ui, &why);
                         } else {
                             install(ui, state, a, anim::now(&ctx), out);
@@ -420,12 +528,17 @@ pub(crate) fn window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut
                     next = action;
                 }
             });
-        let drawn = scroll.content_size.y.ceil();
-        ctx.data_mut(|d| d.insert_temp(height_key, drawn));
-        if open && known.is_none() {
-            anim::snap_f32(&ctx, window_id().with("height"), drawn + padding);
-            ctx.request_discard("Fit add-device window to its content");
-        } else if open && known != Some(drawn) {
+        let drawn_base = (scroll.content_size.y - fold_drawn_h).max(0.0).ceil();
+        ctx.data_mut(|d| d.insert_temp(height_key, drawn_base));
+        if open && known_base.is_none() {
+            let had_any = anim::peek_f32(&ctx, base_height_id).is_some();
+            if !had_any {
+                anim::snap_f32(&ctx, base_height_id, drawn_base);
+                ctx.request_discard("Fit add-device window to its content");
+            } else {
+                ctx.request_repaint();
+            }
+        } else if open && known_base.is_some_and(|prev| (prev - drawn_base).abs() >= 1.0) {
             ctx.request_repaint();
         }
     });
@@ -445,9 +558,11 @@ fn close_window(a: &mut AddState, out: &mut Vec<Command>) {
     a.open = false;
     cancel_invite(a, out);
     a.join_text.clear();
+    a.pending_leave_join = None;
+    a.paste_open = false;
     if a.view == SubView::Tv {
         out.push(Command::ClearTvPair);
-    } else {
+    } else if a.done_at.is_none() {
         out.push(Command::MeshClearPairing);
     }
 }
@@ -504,39 +619,106 @@ fn wall_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
 }
 
-/// What the pairing's state does to the window: a device joined with the
-/// invite — it closes; the invite could not be made — said.
-fn follow_pairing(a: &mut AddState, m: &MeshView, out: &mut Vec<Command>) {
-    // The end of a pairing from before the window opened, until the
-    // runtime has cleared it.
-    let stale = match &a.stale {
-        Some(p) if *p == m.pairing => true,
-        _ => {
-            a.stale = None;
-            false
-        }
-    };
+/// Only consume results from the current session, once each.
+fn follow_pairing(a: &mut AddState, m: &MeshView, now: f64, out: &mut Vec<Command>) {
+    if a.done_at.is_some() || a.stale.as_ref() == Some(&m.pairing) {
+        return;
+    }
+    a.stale = None;
     match &m.pairing {
-        _ if stale => {}
-        MeshPairing::Done { .. } => close_window(a, out),
+        MeshPairing::Done { .. } => {
+            cancel_invite(a, out);
+            a.view = SubView::Main;
+            a.done_at = Some(now);
+            a.stale = Some(m.pairing.clone());
+            a.error = None;
+            a.invalid_ticket = false;
+            a.join_text.clear();
+            a.pending_leave_join = None;
+            out.push(Command::MeshClearPairing);
+        }
         MeshPairing::Failed(why) => {
             a.stale = Some(m.pairing.clone());
             a.error = Some(why.clone());
             out.push(Command::MeshClearPairing);
         }
         // The nearby device's window says it; this one never shows it.
-        MeshPairing::FailedWrongCode => out.push(Command::MeshClearPairing),
+        MeshPairing::FailedWrongCode => {
+            a.stale = Some(m.pairing.clone());
+            out.push(Command::MeshClearPairing);
+        }
         _ => {}
     }
 }
 
+#[cfg(test)]
 fn main_view(ui: &mut Ui, state: &ViewState, a: &mut AddState, out: &mut Vec<Command>) -> Action {
+    let paste_k = if a.paste_open { 1.0 } else { 0.0 };
+    let paste_full_h = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(window_id().with("paste-full-h")))
+        .unwrap_or(PASTE_ROW_H);
+    let fold_extra = if a.paste_open { spacing::S + paste_full_h } else { 0.0 };
+    let mut fold_drawn_h = 0.0;
+    main_view_fold(ui, state, a, paste_k, fold_extra, &mut fold_drawn_h, out)
+}
+
+fn main_view_fold(
+    ui: &mut Ui,
+    state: &ViewState,
+    a: &mut AddState,
+    paste_k: f32,
+    fold_extra: f32,
+    fold_drawn_h: &mut f32,
+    out: &mut Vec<Command>,
+) -> Action {
     let m = &state.mesh;
     let loc = state.prefs.resolved_locale();
     let t = i18n::mesh_in(loc);
     let s = Theme::get(ui.ctx()).scheme;
     let mut next = Action::Stay;
-    if let Some(why) = cannot_pair(m) {
+    if let Some(at) = a.done_at {
+        let remaining = DONE_SHOW_S - (anim::now(ui.ctx()) - at);
+        if remaining > 0.0 && a.open {
+            ui.ctx().request_repaint_after_secs(remaining as f32);
+        }
+        let done = ui.vertical_centered(|ui| {
+            let (badge, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            ui.painter().circle_filled(badge.center(), 28.0, s.primary_container);
+            Icon::Check.widget(false, s.on_primary_container, 32.0).paint_at(ui, badge.shrink(12.0));
+            ui.add_space(spacing::M);
+            let connected = match loc {
+                i18n::Locale::Ru => "Подключено",
+                i18n::Locale::En => "Connected",
+            };
+            ui.label(TypeRole::TitleMedium.style().rich(connected, s.on_surface));
+            ui.add_space(spacing::L);
+            ui.add(Button::new(i18n::common_in(loc).done).size(Size::S).id_salt("mesh-add-done")).clicked()
+        }).inner;
+        return if done || remaining <= 0.0 { Action::Close } else { Action::Stay };
+    }
+    if m.paired && m.awaiting_ring_key {
+        ui.label(TypeRole::TitleSmall.emphasized().rich(t.awaiting_ring_key_title, s.on_surface));
+        ui.add_space(6.0);
+        let detail = mesh_ui::awaiting_ring_key_detail(m, loc);
+        ui.label(TypeRole::BodyMedium.style().rich_para(detail, s.on_surface_variant));
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(spacing::S, spacing::S);
+            if mesh_ui::sync_ring_key_button(ui, m, loc, Style::Tonal, "mesh-add-sync-key") {
+                out.push(Command::MeshSyncRingKey);
+            }
+            if ui.add(Button::new(t.leave_network).style(Style::Text).size(Size::S).id_salt("mesh-add-leave")).clicked() {
+                next = Action::Leave;
+            }
+        });
+    } else if m.enabled && m.running && m.paired && m.is_guest() {
+        ui.label(TypeRole::BodyMedium.style().rich_para(t.guest_cannot_add, s.on_surface_variant));
+        ui.add_space(8.0);
+        if ui.add(Button::new(t.leave_network).style(Style::Text).size(Size::S).id_salt("mesh-add-leave")).clicked() {
+            next = Action::Leave;
+        }
+    } else if let Some(why) = cannot_pair_in(m, loc) {
         ui.label(TypeRole::BodyMedium.style().rich_para(why, s.on_surface_variant));
         ui.add_space(8.0);
         if !m.enabled && m.configurable {
@@ -549,33 +731,90 @@ fn main_view(ui: &mut Ui, state: &ViewState, a: &mut AddState, out: &mut Vec<Com
             }
         }
     } else {
+        let mut error_shown = false;
         if !m.paired {
-            if let Some(code) = &m.code {
-                ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(MeshUi::spaced_code(code)).monospace().size(36.0).color(s.on_surface));
-                    ui.add_space(4.0);
-                    ui.label(TypeRole::BodyMedium.style().rich_para(t.this_device_code_hint, s.on_surface_variant));
-                });
-                ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                if let Some(mode) = unpaired_mode_picker(ui, t, a.unpaired_mode, m.pairing != MeshPairing::Working)
+                    && mode != a.unpaired_mode
+                {
+                    a.unpaired_mode = mode;
+                    a.error = None;
+                    a.invalid_ticket = false;
+                    a.pending_leave_join = None;
+                    a.copied_at = None;
+                    sync_invite(ui.ctx(), a, m, out);
+                }
+            });
+            ui.add_space(spacing::M);
+            match a.unpaired_mode {
+                UnpairedMode::JoinExisting => join_me_view(ui, m, a, loc, out),
+                UnpairedMode::CreateNew => error_shown = invite(ui, m, a, loc, out),
             }
-            join_row(ui, m, a, loc, out);
-            ui.add_space(12.0);
-            let arrow = if a.expanded { Icon::ExpandLess } else { Icon::ExpandMore };
-            let toggle = action_button(ui, t.qr_create_new_network, arrow).style(Style::Text)
-                .enabled(m.pairing != MeshPairing::Working).id_salt("mesh-create-network");
-            if ui.add(toggle).clicked() && m.pairing != MeshPairing::Working {
-                a.expanded = !a.expanded;
-                a.error = None;
-                sync_invite(ui.ctx(), a, m, out);
-            }
-            if a.expanded {
-                ui.add_space(12.0);
+        } else {
+            error_shown = invite(ui, m, a, loc, out);
+            ui.add_space(spacing::M);
+            let arrow = if a.paste_open { Icon::ExpandLess } else { Icon::ExpandMore };
+            let toggle = action_button(ui, t.connect_by_code_or_link, arrow)
+                .style(Style::Text)
+                .enabled(m.pairing != MeshPairing::Working)
+                .id_salt("mesh-admit-toggle");
+            ui.vertical_centered(|ui| {
+                if ui.add(toggle).clicked() && m.pairing != MeshPairing::Working {
+                    a.paste_open = !a.paste_open;
+                    a.focus_join = a.paste_open;
+                    a.error = None;
+                    a.invalid_ticket = false;
+                    a.pending_leave_join = None;
+                }
+            });
+            if paste_k > 0.001 && (fold_extra > 0.0 || a.paste_open) {
+                let start_y = ui.cursor().top();
+                if a.paste_open && paste_k >= 0.999 {
+                    ui.add_space(spacing::S);
+                    let row_top = ui.cursor().top();
+                    join_row(ui, m, a, loc, out);
+                    let measured = (ui.cursor().top() - row_top).ceil().max(Size::S.height());
+                    let key = window_id().with("paste-full-h");
+                    let prev = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(PASTE_ROW_H);
+                    if (measured - prev).abs() >= 1.0 {
+                        ui.ctx().data_mut(|d| d.insert_temp(key, measured));
+                        ui.ctx().request_repaint();
+                    }
+                    let used = ui.cursor().top() - start_y;
+                    if fold_extra > used {
+                        ui.add_space(fold_extra - used);
+                    }
+                    *fold_drawn_h = ui.cursor().top() - start_y;
+                } else {
+                    let gap = (spacing::S * paste_k).min(fold_extra);
+                    let slot_h = (fold_extra - gap).max(0.0);
+                    ui.add_space(gap);
+                    let avail_w = ui.available_width();
+                    let (fold_rect, _) = ui.allocate_exact_size(vec2(avail_w, slot_h), Sense::hover());
+                    let layout_rect = Rect::from_min_size(fold_rect.min, vec2(avail_w, slot_h + 240.0));
+                    let mut child = ui.new_child(UiBuilder::new().max_rect(layout_rect).id_salt("mesh-admit-fold"));
+                    child.set_clip_rect(fold_rect.intersect(ui.clip_rect()));
+                    if paste_k < 0.999 {
+                        child.multiply_opacity(paste_k);
+                    }
+                    if !a.paste_open {
+                        child.disable();
+                    }
+                    join_row(&mut child, m, a, loc, out);
+                    let measured = child.min_rect().height().ceil().max(Size::S.height());
+                    let key = window_id().with("paste-full-h");
+                    let prev = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(PASTE_ROW_H);
+                    if (measured - prev).abs() >= 1.0 {
+                        ui.ctx().data_mut(|d| d.insert_temp(key, measured));
+                        ui.ctx().request_repaint();
+                    }
+                    *fold_drawn_h = ui.cursor().top() - start_y;
+                }
             }
         }
-        if m.paired || a.expanded {
-            invite(ui, m, a, loc, out);
-        }
-        if let Some(error) = &a.error {
+        if !error_shown
+            && let Some(error) = &a.error
+        {
             ui.add_space(8.0);
             error_line(ui, &error.text_in(loc));
         }
@@ -591,69 +830,330 @@ fn main_view(ui: &mut Ui, state: &ViewState, a: &mut AddState, out: &mut Vec<Com
         }
     }
     ui.add(Divider::new().margin(spacing::L));
-    let row = vec2(ui.available_width(), Size::S.height());
-    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = spacing::S;
-        let tv = IconButton::new(Icon::Tv).size(Size::S).style(Style::Outlined)
-            .tooltip(t.tv_connect_by_code).id_salt("mesh-add-tv");
-        if m.can_pair() {
-            let room = ui.available_width() - tv.natural_width() - spacing::S;
-            let install = |label| Button::new(label).icon(Icon::Download).style(Style::Tonal)
-                .size(Size::S).id_salt("mesh-add-install");
-            let full = install(t.install_other_devices);
-            let response = if full.natural_width(ui) <= room {
-                ui.add(full)
-            } else {
-                ui.add(install(t.install)).md3_tooltip(t.install_other_devices, None)
-            };
-            if response.clicked() {
-                next = Action::Install;
+    let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), Size::S.height()), Sense::hover());
+    let mut right = ui.new_child(UiBuilder::new().max_rect(row_rect).layout(Layout::right_to_left(Align::Center)));
+    let tv = IconButton::new(Icon::Tv).size(Size::S).style(Style::Outlined)
+        .tooltip(t.tv_connect_by_code).id_salt("mesh-add-tv");
+    let tv_resp = right.add(tv);
+    if tv_resp.clicked() {
+        next = Action::Tv;
+    }
+    if m.can_pair() {
+        let left_w = (tv_resp.rect.left() - row_rect.left() - spacing::S).max(0.0);
+        let left_rect = Rect::from_min_size(row_rect.min, vec2(left_w, row_rect.height()));
+        let mut left = ui.new_child(UiBuilder::new().max_rect(left_rect).layout(Layout::left_to_right(Align::Center)));
+        let install = |label| Button::new(label).icon(Icon::Download).style(Style::Tonal)
+            .size(Size::S).id_salt("mesh-add-install");
+        let full = install(t.install_other_devices);
+        let response = if full.natural_width(&left) <= left_w {
+            left.add(full)
+        } else {
+            left.add(install(t.install)).md3_tooltip(t.install_other_devices, None)
+        };
+        if response.clicked() {
+            next = Action::Install;
+        }
+    }
+    next
+}
+
+fn unpaired_mode_picker(ui: &mut Ui, t: &i18n::MeshStrings, selected: UnpairedMode, enabled: bool) -> Option<UnpairedMode> {
+    let labels = [t.qr_join_btn, t.qr_create_new_network];
+    let room = ui.available_width().floor() - 2.0;
+    let measure = |label: &str| Button::new(label).natural_width(ui).ceil();
+    let widths = labels.map(measure);
+    let group = ConnectedGroup::new("mesh-add-unpaired-mode", &labels);
+    let equal = (room / 2.0).floor();
+    let picked = ui.add_enabled_ui(enabled, |ui| {
+        if widths.iter().all(|w| *w <= equal) {
+            group.equal_width(equal).show(ui, selected as usize)
+        } else {
+            let w = (widths.iter().sum::<f32>() + 2.0).min(ui.available_width());
+            ui.allocate_ui(vec2(w, Size::S.height()), |ui| group.show(ui, selected as usize)).inner
+        }
+    }).inner;
+    picked.map(|i| if i == 0 { UnpairedMode::JoinExisting } else { UnpairedMode::CreateNew })
+}
+
+fn join_me_view(ui: &mut Ui, m: &MeshView, a: &mut AddState, loc: i18n::Locale, out: &mut Vec<Command>) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let t = i18n::mesh_in(loc);
+    ui.vertical_centered(|ui| {
+        if let Some(url) = m.join_qr_url.as_deref() {
+            let side = QR.min(ui.available_width());
+            let (plate, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+            qr::paint_qr(ui, plate, url, window_id().with("join-me"), None);
+            ui.add_space(10.0);
+            ui.label(TypeRole::BodyMedium.style().rich_para(t.join_me_qr_hint, s.on_surface_variant));
+        } else if m.running {
+            egui::Frame::NONE
+                .fill(s.surface_container)
+                .corner_radius(egui::CornerRadius::same(shape::MEDIUM as u8))
+                .inner_margin(egui::Margin::symmetric(16, 12))
+                .show(ui, |ui| {
+                    ui.label(TypeRole::BodyMedium.style().rich_para(t.no_local_address, s.on_surface_variant));
+                });
+        } else {
+            let (plate, _) = ui.allocate_exact_size(vec2(QR.min(ui.available_width()), 96.0), Sense::hover());
+            ui.place(Rect::from_center_size(plate.center(), vec2(36.0, 36.0)), LoadingIndicator::new().size(36.0));
+        }
+        if let Some(code) = &m.code {
+            ui.add_space(10.0);
+            let pill = egui::Frame::NONE
+                .fill(s.surface_container)
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::symmetric(14, 6))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(MeshUi::spaced_code(code)).monospace().size(22.0).color(s.on_surface));
+                });
+            pill.response.on_hover_text(t.this_device_code_hint);
+        }
+        if let Some(url) = m.join_qr_url.as_deref() {
+            ui.add_space(10.0);
+            if ui.add(CopyTarget::Invite.button(ui, a, loc)).clicked() {
+                CopyTarget::Invite.copy(ui.ctx(), a, url.to_owned());
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.add(tv).clicked() {
-                next = Action::Tv;
-            }
-        });
     });
-    next
+    ui.add_space(spacing::M);
+    join_row(ui, m, a, loc, out);
 }
 
 fn join_row(ui: &mut Ui, m: &MeshView, a: &mut AddState, loc: i18n::Locale, out: &mut Vec<Command>) {
     let t = i18n::mesh_in(loc);
+    let ctx = ui.ctx().clone();
+    let theme = Theme::get(&ctx);
+    let (s, motion) = (theme.scheme, theme.motion);
     let busy = m.pairing == MeshPairing::Working;
-    let submit = ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        let join = Button::new(t.qr_join_btn).size(Size::S).id_salt("mesh-join");
-        let width = (ui.available_width() - join.natural_width(ui) - 8.0).max(80.0);
-        let field = TextField::new(&mut a.join_text, "")
-            .filled()
-            .placeholder(t.qr_paste_placeholder)
-            .width(width)
-            .enabled(!busy)
-            .id_salt("mesh-join-ticket")
-            .show(ui);
-        if field.response.changed() {
+    let enabled = !busy;
+    let want_focus = ui.is_enabled() && enabled && std::mem::take(&mut a.focus_join);
+
+    // Unified borderless MD3E capsule (48 dp, R=24) with concentric embedded
+    // submit pill (40 dp, R=20, 4 dp inset): no outline flicker, tactile tonal
+    // focus shift, primary link glyph on focus, inline clear icon.
+    // Derived from the stable modal id so focus survives the animating -> settled
+    // fold transition cleanly.
+    let pill_id = window_id().with("mesh-join-capsule");
+    let edit_id = pill_id.with("edit");
+    let (capsule, _) = ui.allocate_exact_size(vec2(ui.available_width(), PASTE_ROW_H), Sense::hover());
+    let bg = ui.interact(capsule, pill_id, if enabled { Sense::click() } else { Sense::hover() });
+    if bg.clicked() {
+        ctx.memory_mut(|mem| mem.request_focus(edit_id));
+    }
+    let focused = enabled && ctx.memory(|mem| mem.has_focus(edit_id));
+    let hovered = enabled && bg.contains_pointer();
+
+    let radii = Radii::all(PASTE_ROW_H * 0.5);
+    let base_fill = if a.invalid_ticket {
+        crate::lerp_color(s.surface_container_low, s.error_container, 0.35)
+    } else if focused {
+        crate::lerp_color(s.surface_container_low, s.primary_container, 0.14)
+    } else {
+        s.surface_container_low
+    };
+    let fill = anim::color(&ctx, pill_id.with("fill"), base_fill, motion.fast_effects);
+    paint::container(ui.painter(), capsule, radii, fill, Stroke::NONE);
+    let hover_a = anim::fraction(
+        &ctx,
+        pill_id.with("hover"),
+        if hovered && !focused { state::HOVER * 0.5 } else { 0.0 },
+        motion.fast_effects,
+    );
+    paint::state_layer(ui.painter(), capsule, radii, s.on_surface, hover_a);
+
+    // Leading link icon: calm on_surface_variant at rest, primary on focus, error on invalid.
+    let icon_target = if !enabled {
+        s.on_surface.gamma_multiply(state::DISABLED_CONTENT)
+    } else if a.invalid_ticket {
+        s.error
+    } else if focused {
+        s.primary
+    } else {
+        s.on_surface_variant
+    };
+    let icon_color = anim::color(&ctx, pill_id.with("icon-c"), icon_target, motion.fast_effects);
+    let lead_center = pos2(capsule.left() + 22.0, capsule.center().y);
+    Icon::Link
+        .widget(false, icon_color, 18.0)
+        .paint_at(ui, Rect::from_center_size(lead_center, vec2(18.0, 18.0)));
+
+    // Trailing embedded submit button (concentric 4 dp inset -> 40 dp pill, R=20).
+    let btn_label = if m.paired { t.connect } else { t.qr_join_btn };
+    let can_submit = enabled && !a.join_text.trim().is_empty();
+    let join_btn = Button::new(btn_label)
+        .style(if can_submit { Style::Filled } else { Style::Tonal })
+        .size(Size::S)
+        .enabled(can_submit)
+        .id_salt("mesh-join");
+    let btn_w = join_btn.natural_width(ui).min((capsule.width() - 80.0).max(64.0));
+    let btn_rect = Rect::from_min_size(
+        pos2(capsule.right() - 4.0 - btn_w, capsule.top() + 4.0),
+        vec2(btn_w, Size::S.height()),
+    );
+    let mut btn_ui = ui.new_child(
+        UiBuilder::new()
+            .id(pill_id.with("btn-slot"))
+            .max_rect(btn_rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    let btn_clicked = btn_ui.add(join_btn).clicked();
+
+    // Optional inline clear button when non-empty.
+    let has_text = !a.join_text.is_empty();
+    let clear_room = if has_text && enabled { 30.0 } else { 0.0 };
+    if has_text && enabled {
+        let clear_center = pos2(btn_rect.left() - 16.0, capsule.center().y);
+        let clear_r = ui.interact(
+            Rect::from_center_size(clear_center, vec2(28.0, 28.0)),
+            pill_id.with("clear"),
+            Sense::click(),
+        );
+        let layer = anim::fraction(
+            &ctx,
+            pill_id.with("clear-l"),
+            if clear_r.hovered() { state::HOVER } else { 0.0 },
+            motion.fast_effects,
+        );
+        paint::state_layer(
+            ui.painter(),
+            Rect::from_center_size(clear_center, vec2(26.0, 26.0)),
+            Radii::all(13.0),
+            s.on_surface_variant,
+            layer,
+        );
+        Icon::Close
+            .widget(false, s.on_surface_variant, 16.0)
+            .paint_at(ui, Rect::from_center_size(clear_center, vec2(16.0, 16.0)));
+        if clear_r.clicked() {
+            a.join_text.clear();
             a.invalid_ticket = false;
             a.error = None;
+            a.pending_leave_join = None;
+            ctx.memory_mut(|mem| mem.request_focus(edit_id));
         }
-        let can = !busy && !a.join_text.trim().is_empty();
-        (ui.add(join.enabled(can)).clicked() || field.submitted) && can
-    }).inner;
+    }
+
+    // Single-line text editor optically centered inside the capsule.
+    let font = TypeRole::BodyMedium.font_id();
+    let row_h = ctx.fonts_mut(|f| f.row_height(&font));
+    let text_left = capsule.left() + 40.0;
+    let text_right = (btn_rect.left() - 8.0 - clear_room).max(text_left + 24.0);
+    let text_rect = Rect::from_min_max(
+        pos2(text_left, capsule.center().y - row_h * 0.5),
+        pos2(text_right, capsule.center().y + row_h * 0.5),
+    );
+    let mut edit_ui = ui.new_child(
+        UiBuilder::new()
+            .id(pill_id.with("edit-slot"))
+            .max_rect(text_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    edit_ui.spacing_mut().interact_size.y = row_h;
+    let text_color = if enabled {
+        s.on_surface
+    } else {
+        s.on_surface.gamma_multiply(state::DISABLED_CONTENT)
+    };
+    let hint_color = s.on_surface_variant.gamma_multiply(0.8);
+    let edit = egui::TextEdit::singleline(&mut a.join_text)
+        .id(edit_id)
+        .frame(egui::Frame::NONE)
+        .margin(egui::Margin::ZERO)
+        .font(font)
+        .text_color(text_color)
+        .desired_width(text_rect.width())
+        .min_size(vec2(text_rect.width(), row_h))
+        .vertical_align(Align::Center)
+        .interactive(enabled)
+        .hint_text(egui::RichText::new(t.qr_paste_placeholder).color(hint_color))
+        .show(&mut edit_ui);
+    if want_focus {
+        edit.response.request_focus();
+    }
+    if edit.response.changed() {
+        a.invalid_ticket = false;
+        a.error = None;
+        a.pending_leave_join = None;
+    }
+    let submitted = edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let submit = (btn_clicked || submitted) && enabled && !a.join_text.trim().is_empty();
     if submit {
         if let Some(ticket) = qr::extract_ticket(&a.join_text) {
-            a.expanded = false;
             a.invalid_ticket = false;
             a.error = None;
-            cancel_invite(a, out);
-            out.push(Command::MeshJoin { ticket });
+            a.pending_leave_join = None;
+            if qr::is_join_ticket(&ticket) {
+                out.push(Command::MeshAdmitJoinTicket {
+                    ticket,
+                    scope: if m.paired { wanted_scope(a) } else { MeshScope::Owner },
+                });
+            } else if m.paired {
+                a.pending_leave_join = Some(ticket);
+            } else {
+                a.unpaired_mode = UnpairedMode::JoinExisting;
+                cancel_invite(a, out);
+                out.push(Command::MeshJoin { ticket });
+            }
         } else {
             a.invalid_ticket = true;
         }
     }
+    if busy {
+        let s = Theme::get(ui.ctx()).scheme;
+        ui.add_space(spacing::S);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing::S;
+            ui.add(LoadingIndicator::new().size(18.0));
+            ui.label(TypeRole::BodySmall.style().rich(t.tv_pair_connecting, s.on_surface_variant));
+        });
+        return;
+    }
     if a.invalid_ticket {
         ui.add_space(4.0);
         error_line(ui, t.not_a_ticket);
+    }
+    if m.paired
+        && let Some(ticket) = a.pending_leave_join.clone()
+    {
+        let s = Theme::get(ui.ctx()).scheme;
+        ui.add_space(spacing::S);
+        egui::Frame::NONE
+            .fill(s.surface_container)
+            .corner_radius(egui::CornerRadius::same(shape::MEDIUM as u8))
+            .inner_margin(egui::Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.label(TypeRole::BodySmall.style().rich_para(
+                    if m.paired && !m.ring_holder { t.merge_owner_required } else { t.leave_and_join_body },
+                    s.on_surface_variant,
+                ));
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(spacing::S, spacing::XS);
+                    if m.ring_holder && !m.solo_empty && !m.nodes.is_empty()
+                        && ui
+                            .add(Button::new(t.merge_networks).style(Style::Filled).size(Size::S).enabled(!busy).id_salt("mesh-merge-confirm"))
+                            .clicked()
+                    {
+                        a.pending_leave_join = None;
+                        cancel_invite(a, out);
+                        out.push(Command::MeshMergeInto { ticket: ticket.clone() });
+                    }
+                    if ui
+                        .add(Button::new(if m.ring_holder && !m.solo_empty && !m.nodes.is_empty() { t.switch_device_only } else { t.leave_and_join }).style(Style::Tonal).size(Size::S).enabled(!busy).id_salt("mesh-leave-join-confirm"))
+                        .clicked()
+                    {
+                        a.pending_leave_join = None;
+                        cancel_invite(a, out);
+                        out.push(Command::MeshLeaveAndJoin { ticket });
+                    }
+                    if ui
+                        .add(Button::new(i18n::common_in(loc).cancel).style(Style::Text).size(Size::S).id_salt("mesh-leave-join-cancel"))
+                        .clicked()
+                    {
+                        a.pending_leave_join = None;
+                    }
+                });
+            });
     }
 }
 
@@ -699,58 +1199,129 @@ fn action_button(ui: &Ui, label: &str, icon: Icon) -> Button {
     Button::new(text).icon(icon).size(size)
 }
 
-fn invite(ui: &mut Ui, m: &MeshView, a: &mut AddState, loc: i18n::Locale, out: &mut Vec<Command>) {
+fn invite(ui: &mut Ui, m: &MeshView, a: &mut AddState, loc: i18n::Locale, out: &mut Vec<Command>) -> bool {
     let s = Theme::get(ui.ctx()).scheme;
     let t = i18n::mesh_in(loc);
     let now = anim::now(ui.ctx());
     let late = a.missing_since.is_some_and(|at| now - at > INVITE_WAIT_S);
-    let url = shown_invite(m, wanted_scope(a)).map(|inv| qr::pair_url(&inv.ticket));
+    let inv = shown_invite(m, wanted_scope(a));
+    let url = inv.map(|inv| inv.qr_url());
+    let mut error_shown = false;
     ui.vertical_centered(|ui| {
-        let side = QR.min(ui.available_width());
-        let (plate, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-        if let Some(payload) = &url {
-            qr::paint_qr(ui, plate, payload, window_id().with("invite"), a.guest.then_some(t.qr_guest_badge));
-        } else if !late && a.error.is_none() {
-            ui.place(Rect::from_center_size(plate.center(), vec2(36.0, 36.0)), LoadingIndicator::new().size(36.0));
-        } else if a.error.is_none() {
-            let g = mesh_ui::text_line(ui.painter(), t.mesh_no_answer, TypeRole::BodyMedium, s.error, plate.width());
-            ui.painter().galley(plate.center() - g.size() * 0.5, g, s.error);
-        }
-        ui.add_space(12.0);
-        ui.label(TypeRole::BodyMedium.style().rich_para(t.qr_scan_hint, s.on_surface_variant));
-        ui.add_space(12.0);
-        let copy = CopyTarget::Invite.button(ui, a, loc).enabled(url.is_some());
-        // The person and check share a slot so toggling Guest keeps the row centered.
-        let chip = FilterChip::new(t.guest, a.guest).icon(Icon::Person).id_salt("mesh-add-guest");
-        let chip_text = crate::components::text_plain(ui.painter(), t.guest, TypeRole::LabelLarge.style(), s.on_surface);
-        let chip_w = chip_text.size().x + 50.0; // 18 dp icon, 8 dp gap and 8/16 dp insets.
-        let row_w = copy.natural_width(ui) + spacing::M + chip_w;
-        let (copy_clicked, toggle) = if row_w <= ui.available_width() {
-            ui.allocate_ui_with_layout(vec2(row_w, Size::S.height()), Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = spacing::M;
-                (ui.add(copy).clicked(), ui.add(chip).clicked())
-            }).inner
+        if let Some(payload) = url {
+            let side = QR.min(ui.available_width());
+            let (plate, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+            qr::paint_qr(ui, plate, &payload, window_id().with("invite"), a.guest.then_some(t.qr_guest_badge));
+            ui.add_space(12.0);
+            ui.label(TypeRole::BodyMedium.style().rich_para(t.qr_scan_hint, s.on_surface_variant));
+            ui.add_space(12.0);
+            let copy = CopyTarget::Invite.button(ui, a, loc);
+            // The person and check share a slot so toggling Guest keeps the row centered.
+            let chip = FilterChip::new(t.guest, a.guest)
+                .icon(Icon::Person)
+                .enabled(m.pairing != MeshPairing::Working)
+                .id_salt("mesh-add-guest");
+            let chip_text = crate::components::text_plain(ui.painter(), t.guest, TypeRole::LabelLarge.style(), s.on_surface);
+            let chip_w = chip_text.size().x + 50.0; // 18 dp icon, 8 dp gap and 8/16 dp insets.
+            let row_w = copy.natural_width(ui) + spacing::M + chip_w;
+            let (copy_clicked, toggle) = if row_w <= ui.available_width() {
+                ui.allocate_ui_with_layout(vec2(row_w, Size::S.height()), Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = spacing::M;
+                    (ui.add(copy).clicked(), ui.add(chip).clicked())
+                }).inner
+            } else {
+                let clicked = ui.add(copy).clicked();
+                ui.add_space(spacing::M);
+                (clicked, ui.add(chip).clicked())
+            };
+            if copy_clicked {
+                CopyTarget::Invite.copy(ui.ctx(), a, payload);
+            }
+            if toggle {
+                a.guest = !a.guest;
+                sync_invite(ui.ctx(), a, m, out);
+            }
         } else {
-            let clicked = ui.add(copy).clicked();
-            ui.add_space(spacing::M);
-            (clicked, ui.add(chip).clicked())
-        };
-        if copy_clicked && let Some(url) = url {
-            CopyTarget::Invite.copy(ui.ctx(), a, url);
-        }
-        if toggle {
-            a.guest = !a.guest;
-            sync_invite(ui.ctx(), a, m, out);
+            let avail_w = ui.available_width();
+            if m.pairing == MeshPairing::Working {
+                egui::Frame::NONE
+                    .fill(s.surface_container)
+                    .corner_radius(egui::CornerRadius::same(shape::MEDIUM as u8))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width((avail_w - 32.0).max(1.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing::S;
+                            ui.add(LoadingIndicator::new().size(20.0));
+                            ui.add(
+                                egui::Label::new(
+                                    TypeRole::BodyMedium
+                                        .style()
+                                        .rich_para(t.tv_pair_connecting, s.on_surface_variant),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+            } else if a.error.is_some() || late {
+                let msg = if let Some(err) = &a.error {
+                    error_shown = true;
+                    err.text_in(loc)
+                } else {
+                    t.mesh_no_answer.to_owned()
+                };
+                egui::Frame::NONE
+                    .fill(s.error_container)
+                    .corner_radius(egui::CornerRadius::same(shape::MEDIUM as u8))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.set_width((avail_w - 32.0).max(1.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = spacing::S;
+                            ui.add(Icon::Error.widget(true, s.on_error_container, 20.0));
+                            ui.add(
+                                egui::Label::new(
+                                    TypeRole::BodyMedium
+                                        .style()
+                                        .rich_para(&msg, s.on_error_container),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                ui.add_space(10.0);
+                let retry = Button::new(i18n::common_in(loc).retry)
+                    .icon(Icon::Refresh)
+                    .style(Style::Tonal)
+                    .size(Size::S)
+                    .id_salt("mesh-invite-retry");
+                if ui.add(retry).clicked() {
+                    a.error = None;
+                    a.requested = None;
+                    a.missing_since = None;
+                    sync_invite(ui.ctx(), a, m, out);
+                }
+            } else {
+                let (plate, _) = ui.allocate_exact_size(vec2(avail_w, 80.0), Sense::hover());
+                paint::container(ui.painter(), plate, Radii::all(shape::MEDIUM), s.surface_container, Stroke::NONE);
+                ui.place(Rect::from_center_size(plate.center(), vec2(32.0, 32.0)), LoadingIndicator::new().size(32.0));
+            }
+            ui.add_space(12.0);
+            let chip = FilterChip::new(t.guest, a.guest)
+                .icon(Icon::Person)
+                .enabled(m.pairing != MeshPairing::Working)
+                .id_salt("mesh-add-guest");
+            if ui.add(chip).clicked() {
+                a.guest = !a.guest;
+                sync_invite(ui.ctx(), a, m, out);
+            }
         }
         if a.guest {
             ui.add_space(8.0);
             ui.label(TypeRole::BodySmall.style().rich_para(t.qr_guest_hint, s.on_surface_variant));
         }
-        if !m.paired {
-            ui.add_space(8.0);
-            ui.label(TypeRole::BodySmall.style().rich_para(t.qr_create_new_hint, s.on_surface_variant));
-        }
     });
+    error_shown
 }
 
 fn nearby_row(ui: &mut Ui, n: &MeshNearbyView, label: &str, enabled: bool) -> bool {
@@ -788,18 +1359,32 @@ fn platform_picker(ui: &mut Ui, t: &i18n::MeshStrings, selected: Platform) -> Op
     picked.map(|i| [Platform::Pi, Platform::Linux, Platform::Windows][i])
 }
 
-fn desktop_lan_url(platform: Platform, builds: &Builds, api: &ApiView, host: Option<&str>, ticket: &str) -> Option<String> {
+/// Returns `host` only when the local REST API is enabled, listening on a
+/// non-loopback address matching `api.port` (and `host`, if bound to a
+/// specific IP), open to the home network, and error-free.
+fn lan_api_ready<'a>(api: &ApiView, host: Option<&'a str>) -> Option<&'a str> {
     let host = host?;
     // The settings can change a frame before the server binds the new address.
     let bound = api.listening.as_deref()?.parse::<std::net::SocketAddr>().ok()?;
-    if api_blocker(api).is_some() || bound.ip().is_loopback() || bound.port() != api.port {
-        return None;
-    }
-    if let Ok(target) = host.parse::<std::net::SocketAddr>()
-        && !bound.ip().is_unspecified() && bound != target
+    if !api.enabled
+        || api.local_only()
+        || api.error.is_some()
+        || bound.ip().is_loopback()
+        || bound.port() != api.port
     {
         return None;
     }
+    if let Ok(target) = host.parse::<std::net::SocketAddr>()
+        && !bound.ip().is_unspecified()
+        && bound != target
+    {
+        return None;
+    }
+    Some(host)
+}
+
+fn desktop_lan_url(platform: Platform, builds: &Builds, api: &ApiView, host: Option<&str>, ticket: &str) -> Option<String> {
+    let host = lan_api_ready(api, host)?;
     match platform {
         Platform::Linux if builds.linux_desktop => {
             let name = releases::linux_desktop_tarball(VERSION);
@@ -830,15 +1415,17 @@ fn install(ui: &mut Ui, state: &ViewState, a: &mut AddState, now: f64, out: &mut
         ui.add_space(spacing::L);
 
         let width = ui.available_width();
-        if a.platform != Platform::Pi {
-            let download = action_button(ui, t.download_github, Icon::OpenInNew)
-                .style(Style::Tonal).min_width(width).id_salt("mesh-add-github");
-            if ui.add(download).clicked() {
-                ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/NikGob/music.nikgob/releases/latest"));
-            }
-            ui.add_space(spacing::S);
-        }
         let Some(inv) = shown_invite(&state.mesh, wanted_scope(a)) else {
+            if a.platform != Platform::Pi {
+                ui.label(TypeRole::BodySmall.style().rich_para(t.install_step_download, s.on_surface_variant));
+                ui.add_space(spacing::XS);
+                let download = action_button(ui, t.download_github, Icon::OpenInNew)
+                    .style(Style::Tonal).min_width(width).id_salt("mesh-add-github");
+                if ui.add(download).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/NikGob/music.nikgob/releases/latest"));
+                }
+                ui.add_space(spacing::M);
+            }
             if let Some(error) = &a.error {
                 error_line(ui, &error.text_in(loc));
             } else if a.missing_since.is_some_and(|at| now - at > INVITE_WAIT_S) {
@@ -858,35 +1445,48 @@ fn install(ui: &mut Ui, state: &ViewState, a: &mut AddState, now: f64, out: &mut
                 ui.add(LoadingIndicator::new().size(32.0));
                 return;
             };
-            let source = host.as_deref().filter(|_| !builds.linux.is_empty());
-            command_preview(ui, source);
+            let has_pi_build = builds.linux.iter().any(|b| b.arch == "aarch64");
+            let lan_source = has_pi_build
+                .then(|| lan_api_ready(api, host.as_deref()))
+                .flatten();
+            command_preview(ui, lan_source);
             ui.add_space(spacing::M);
             let copy = CopyTarget::Command.button(ui, a, loc).min_width(width);
             if ui.add(copy).clicked() {
-                // Only the clipboard needs the full command and script checksum.
-                let line = match source {
+                // Only the clipboard needs the full install + pair command.
+                let line = match lan_source {
                     Some(h) => install_line(h, &inv.ticket, &builds.linux),
-                    None => mesh_ui_pair_line(&inv.ticket),
+                    None => releases::github_install_command(VERSION, &inv.ticket),
                 };
                 CopyTarget::Command.copy(ui.ctx(), a, line);
             }
-            if !builds.linux.is_empty() {
+            if has_pi_build {
                 api_notice(ui, api, host.is_some(), t, out);
             }
             return;
         }
 
-        let copy = CopyTarget::Network.button(ui, a, loc).min_width(width);
-        if ui.add(copy).clicked() {
-            CopyTarget::Network.copy(ui.ctx(), a, qr::pair_url(&inv.ticket));
+        ui.label(TypeRole::BodySmall.style().rich_para(t.install_step_download, s.on_surface_variant));
+        ui.add_space(spacing::XS);
+        let download = action_button(ui, t.download_github, Icon::OpenInNew)
+            .style(Style::Tonal).min_width(width).id_salt("mesh-add-github");
+        if ui.add(download).clicked() {
+            ui.ctx().open_url(egui::OpenUrl::new_tab("https://github.com/NikGob/music.nikgob/releases/latest"));
         }
         if let Some(builds) = &builds
             && let Some(url) = desktop_lan_url(a.platform, builds, api, host.as_deref(), &inv.ticket)
         {
-            ui.add_space(spacing::S);
+            ui.add_space(spacing::XS);
             if ui.add(CopyTarget::Lan.button(ui, a, loc)).clicked() {
                 CopyTarget::Lan.copy(ui.ctx(), a, url);
             }
+        }
+        ui.add_space(spacing::M);
+        ui.label(TypeRole::BodySmall.style().rich_para(t.install_step_connect, s.on_surface_variant));
+        ui.add_space(spacing::XS);
+        let copy = CopyTarget::Network.button(ui, a, loc).min_width(width);
+        if ui.add(copy).clicked() {
+            CopyTarget::Network.copy(ui.ctx(), a, inv.qr_url());
         }
     });
 }
@@ -894,7 +1494,7 @@ fn install(ui: &mut Ui, state: &ViewState, a: &mut AddState, now: f64, out: &mut
 fn command_preview(ui: &mut Ui, source: Option<&str>) {
     let preview = match source {
         Some(host) => format!("curl -fsSL http://{host}/install/{} … && sh …", releases::INSTALL_SCRIPT),
-        None => mesh_ui_pair_line("nkm1…"),
+        None => format!("curl -fsSL {} … && sh … nkm1…", releases::INSTALLER_URL),
     };
     let s = Theme::get(ui.ctx()).scheme;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), Size::S.height()), Sense::hover());
@@ -932,6 +1532,7 @@ fn api_notice(ui: &mut Ui, api: &ApiView, has_host: bool, t: &i18n::MeshStrings,
 /// The line that pairs a headless player installed by hand (where the
 /// README installs it: `~/.local/bin` is often not on the PATH of a fresh
 /// shell).
+#[cfg(test)]
 pub(crate) fn mesh_ui_pair_line(ticket: &str) -> String {
     format!("~/.local/bin/nikgobd pair {ticket}")
 }
@@ -1024,7 +1625,7 @@ fn send_code(p: &mut PairState, m: &MeshView, out: &mut Vec<Command>) {
     }
 }
 
-fn pair_body(ui: &mut Ui, p: &mut PairState, m: &MeshView, id: egui::Id, out: &mut Vec<Command>) {
+fn pair_body(ui: &mut Ui, p: &mut PairState, m: &MeshView, loc: i18n::Locale, id: egui::Id, out: &mut Vec<Command>) {
     let s = Theme::get(ui.ctx()).scheme;
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
@@ -1035,7 +1636,7 @@ fn pair_body(ui: &mut Ui, p: &mut PairState, m: &MeshView, id: egui::Id, out: &m
         ui.add_space(24.0);
         let working = p.sent || m.pairing == MeshPairing::Working || !p.open;
         let focus = ui.is_enabled() && !working && std::mem::take(&mut p.focus);
-        let (ready, _) = pair_entry_with_id(ui, id, &mut p.code, i18n::mesh().code_six_digits, focus, working, p.wrong);
+        let (ready, _) = pair_entry_with_id(ui, id, &mut p.code, i18n::mesh_in(loc).code_six_digits, focus, working, p.wrong);
         if !p.code.is_empty() {
             p.wrong = false;
             p.error = None;
@@ -1045,7 +1646,7 @@ fn pair_body(ui: &mut Ui, p: &mut PairState, m: &MeshView, id: egui::Id, out: &m
         }
         if let Some(e) = &p.error {
             ui.add_space(12.0);
-            error_line(ui, &e.text_in(i18n::locale()));
+            error_line(ui, &e.text_in(loc));
         }
     });
 }
@@ -1058,13 +1659,13 @@ pub(crate) fn pair_window(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out:
         follow_pair(p, m, out);
     }
     let content = 180.0 + if p.error.is_some() { 56.0 } else { 0.0 };
-    let height = anim::f32(&ctx, pair_id().with("height"), content + 2.0 * modal_window::PADDING, Theme::get(&ctx).motion.default_spatial);
+    let height = anim::f32(&ctx, pair_id().with("height"), content + 2.0 * modal_window::PADDING, Theme::get(&ctx).motion.default_spatial.without_bounce());
     let window = ModalWindow::new(pair_id(), vec2(460.0, f32::INFINITY)).height(height);
     let window = match p.from {
         Some(from) => window.origin(from),
         None => window,
     };
-    if window.show(&ctx, p.open, |ui, _| pair_body(ui, p, m, pair_id().with("cells"), out)) {
+    if window.show(&ctx, p.open, |ui, _| pair_body(ui, p, m, state.prefs.resolved_locale(), pair_id().with("cells"), out)) {
         close_pair_window(p, out);
     }
 }
@@ -1096,12 +1697,12 @@ mod tests {
         sync_invite(&ctx, a, &m, &mut out);
         assert_eq!(out, [Command::MeshClearPairing]);
         out.clear();
-        a.expanded = true;
+        a.unpaired_mode = UnpairedMode::CreateNew;
         sync_invite(&ctx, a, &m, &mut out);
         sync_invite(&ctx, a, &m, &mut out);
         a.guest = true;
         sync_invite(&ctx, a, &m, &mut out);
-        a.expanded = false;
+        a.unpaired_mode = UnpairedMode::JoinExisting;
         sync_invite(&ctx, a, &m, &mut out);
         assert_eq!(out, [
             Command::MeshCreateInvite { scope: MeshScope::Owner },
@@ -1173,7 +1774,7 @@ mod tests {
         let sum = releases::sha256_hex(served.as_bytes());
         assert_eq!(line, releases::install_command(host, &key, &sum, "nkm1abc"));
         assert!(line.contains(&format!("/install/nikgobd.sh?k={key}")), "{line}");
-        assert!(line.contains(&sum) && line.ends_with(" nkm1abc"), "{line}");
+        assert!(line.contains(&sum) && line.ends_with(" 'nkm1abc'"), "{line}");
         assert!(!line.contains("| sh "), "{line}");
         assert_ne!(line, install_line(host, "nkm1abc", &[]), "another set of builds, another script");
         let url = windows_url(host, "nkm1abc");
@@ -1240,16 +1841,16 @@ mod tests {
             ..Default::default()
         };
         let mut out = Vec::new();
-        let mut click = |a: &mut AddState, label: &str| {
-            let mut frame = |events| {
+        let click = |state: &ViewState, a: &mut AddState, out: &mut Vec<Command>, label: &str| {
+            let mut frame = |events, out: &mut Vec<Command>| {
                 let mut done = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                     ui.set_width(MAX_W - WINDOW_INSETS - 2.0 * CARD_PAD);
-                    install(ui, &state, a, anim::now(&ctx), &mut out);
+                    install(ui, state, a, anim::now(&ctx), out);
                 });
                 done.textures_delta.clear();
                 done
             };
-            let shown = frame(vec![]);
+            let shown = frame(vec![], out);
             let mut at = None;
             for shape in &shown.shapes {
                 if let egui::Shape::Text(text) = &shape.shape {
@@ -1267,22 +1868,57 @@ mod tests {
             let press = |pressed| Event::PointerButton {
                 pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
             };
-            frame(vec![Event::PointerMoved(pos), press(true), press(false)]).platform_output.commands
+            frame(vec![Event::PointerMoved(pos), press(true), press(false)], out).platform_output.commands
         };
         use egui::OutputCommand::{CopyText, OpenUrl};
-        assert_eq!(click(&mut a, t.copy_command), [CopyText(mesh_ui_pair_line(ticket))]);
+        assert_eq!(click(&state, &mut a, &mut out, t.copy_command), [CopyText(releases::github_install_command(VERSION, ticket))]);
+
+        // Having a LAN address is not enough while the API is disabled or local-only:
+        // Pi install must fall back to the public installer until LAN API is actually ready.
         a.copied_at = None;
         a.lan = Some("192.168.0.10".into());
+        assert_eq!(click(&state, &mut a, &mut out, t.copy_command), [CopyText(releases::github_install_command(VERSION, ticket))]);
+        assert!(click(&state, &mut a, &mut out, t.enable_lan_api).is_empty());
+        assert_eq!(out, [Command::SetApiAccess(ApiAccess::Network), Command::SetApiEnabled(true)]);
+
+        // Once LAN API is enabled, listening on a LAN address, and error-free,
+        // LAN install is selected ONLY when an aarch64 daemon build exists.
+        state.api.enabled = true;
+        state.api.access = ApiAccess::Network;
+        state.api.listening = Some(format!("0.0.0.0:{}", state.api.port));
         let host = format!("192.168.0.10:{}", state.api.port);
-        assert_eq!(click(&mut a, t.copy_command), [CopyText(install_line(&host, ticket, &builds.linux))]);
+        a.copied_at = None;
+        assert_eq!(click(&state, &mut a, &mut out, t.copy_command), [CopyText(install_line(&host, ticket, &builds.linux))]);
+
+        // Without an aarch64 build (x86_64 only), fall back to the public installer.
+        let x86_only = Builds {
+            linux: vec![LinuxBuild { arch: "x86_64", sha256: "cd".repeat(32) }],
+            ..Default::default()
+        };
+        a.builds = Some(Arc::new(Mutex::new(Some(x86_only))));
+        a.copied_at = None;
+        assert_eq!(click(&state, &mut a, &mut out, t.copy_command), [CopyText(releases::github_install_command(VERSION, ticket))]);
+
+        // Restore aarch64 build and verify degraded API states fall back to public install.
+        a.builds = Some(Arc::new(Mutex::new(Some(builds.clone()))));
+        for (listening, error, access) in [
+            (None, None, ApiAccess::Network),
+            (Some(format!("127.0.0.1:{}", state.api.port)), None, ApiAccess::Network),
+            (Some(format!("0.0.0.0:{}", state.api.port)), Some("port busy".into()), ApiAccess::Network),
+            (Some(format!("0.0.0.0:{}", state.api.port)), None, ApiAccess::Local),
+        ] {
+            state.api.listening = listening;
+            state.api.error = error;
+            state.api.access = access;
+            a.copied_at = None;
+            assert_eq!(click(&state, &mut a, &mut out, t.copy_command), [CopyText(releases::github_install_command(VERSION, ticket))]);
+        }
+
         a.platform = Platform::Linux;
-        assert_eq!(click(&mut a, t.copy_network_link), [CopyText(qr::pair_url(ticket))]);
+        assert_eq!(click(&state, &mut a, &mut out, t.copy_network_link), [CopyText(qr::pair_url(ticket))]);
         a.platform = Platform::Windows;
         let latest = egui::OpenUrl::new_tab("https://github.com/NikGob/music.nikgob/releases/latest");
-        assert_eq!(click(&mut a, t.download_github), [OpenUrl(latest)]);
-        a.platform = Platform::Pi;
-        assert!(click(&mut a, t.enable_lan_api).is_empty());
-        assert_eq!(out, [Command::SetApiAccess(ApiAccess::Network), Command::SetApiEnabled(true)]);
+        assert_eq!(click(&state, &mut a, &mut out, t.download_github), [OpenUrl(latest)]);
     }
 
     /// An open window asks for an invite when none is held (spent, gone),
@@ -1302,16 +1938,14 @@ mod tests {
         assert!(shown_invite(&m, MeshScope::Owner).is_none());
     }
 
-    /// A device that joined with the invite closes the window as it was
-    /// signed (no scope set after); only one added by its code here becomes
-    /// a guest after.
+    /// An invite already signs the correct scope.
     #[test]
     fn a_guest_invite_is_not_made_a_guest_again() {
         let mut a = AddState { open: true, guest: true, ..AddState::default() };
         let m = MeshView { pairing: MeshPairing::Done { node_id: "pi".into() }, ..MeshView::default() };
         let mut out = Vec::new();
-        follow_pairing(&mut a, &m, &mut out);
-        assert!(!a.open);
+        follow_pairing(&mut a, &m, 1.0, &mut out);
+        assert!(a.open && a.done_at == Some(1.0));
         assert!(!out.iter().any(|c| matches!(c, Command::MeshSetScope { .. })), "{out:?}");
     }
 
@@ -1349,9 +1983,9 @@ mod tests {
         let mut a = AddState { open: true, stale: Some(MeshPairing::Done { node_id: "x".into() }), ..AddState::default() };
         let m = MeshView { pairing: MeshPairing::Done { node_id: "x".into() }, ..MeshView::default() };
         let mut out = Vec::new();
-        follow_pairing(&mut a, &m, &mut out);
+        follow_pairing(&mut a, &m, 1.0, &mut out);
         assert!(a.open);
-        follow_pairing(&mut a, &MeshView::default(), &mut out);
+        follow_pairing(&mut a, &MeshView::default(), 2.0, &mut out);
         assert!(a.stale.is_none(), "cleared once the runtime has");
     }
 
@@ -1473,5 +2107,481 @@ mod tests {
         );
         assert!(!mem.add.open);
         assert!(out.contains(&Command::ClearTvPair), "closing the TV view emits ClearTvPair: {out:?}");
+    }
+
+    fn text_center(shapes: &[egui::epaint::ClippedShape], label: &str) -> Option<egui::Pos2> {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos + text.galley.size() * 0.5),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn unpaired_join_existing_defaults_to_join_me_qr_without_creating_invite() {
+        let ctx = test_context();
+        let mut state = ViewState::default();
+        state.prefs.language = i18n::LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.code = Some("042917".into());
+        state.mesh.join_ticket = Some("nkj1abcdefghijklmn234567".into());
+        state.mesh.join_qr_url = Some("https://music.nikgob.com/pair#nkj1abcdefghijklmn234567".into());
+        state.mesh.join_deep_link = Some("nikgob://pair?t=nkj1abcdefghijklmn234567".into());
+        let t = i18n::mesh_in(i18n::Locale::En);
+        let mut mem = MeshUi::default();
+        let mut out = Vec::new();
+        open(&ctx, &state.mesh, &mut mem, None, AddTab::Connect, &mut out);
+        assert!(!out.iter().any(|c| matches!(c, Command::MeshCreateInvite { .. })), "{out:?}");
+        out.clear();
+
+        let mut now = 0.0;
+        let mut step = |events: Vec<Event>, mem: &mut MeshUi, out: &mut Vec<Command>| {
+            now += 0.2;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 760.0))),
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| window(ui, &state, mem, out));
+            done.textures_delta.clear();
+            done.shapes
+        };
+        for _ in 0..6 {
+            step(vec![], &mut mem, &mut out);
+        }
+        let shapes = step(vec![], &mut mem, &mut out);
+        assert!(text_center(&shapes, "042 917").is_some());
+        assert!(text_center(&shapes, t.qr_join_copy_link).is_some());
+        assert!(text_center(&shapes, t.copy_offline_link).is_none());
+        assert!(!out.iter().any(|c| matches!(c, Command::MeshCreateInvite { .. })), "{out:?}");
+
+        let create = text_center(&shapes, t.qr_create_new_network).expect("create new network segment");
+        let press = |pressed| Event::PointerButton {
+            pos: create,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![Event::PointerMoved(create), press(true), press(false)], &mut mem, &mut out);
+        assert_eq!(mem.add.unpaired_mode, UnpairedMode::CreateNew);
+        assert!(out.contains(&Command::MeshCreateInvite { scope: MeshScope::Owner }), "{out:?}");
+    }
+
+    #[test]
+    fn awaiting_ring_key_and_guest_states_show_clear_actions_without_invite() {
+        let ctx = test_context();
+        let mut state = ViewState::default();
+        state.prefs.language = i18n::LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.paired = true;
+        state.mesh.awaiting_ring_key = true;
+        state.mesh.online_holders = vec!["Studio PC".into()];
+        let t = i18n::mesh_in(i18n::Locale::En);
+        let mut a = AddState { open: true, ..Default::default() };
+        let mut out = Vec::new();
+        let run = |a: &mut AddState, state: &ViewState, events: Vec<Event>, out: &mut Vec<Command>| {
+            let mut done = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(MAX_W - WINDOW_INSETS - 2.0 * CARD_PAD);
+                main_view(ui, state, a, out);
+            });
+            done.textures_delta.clear();
+            done.shapes
+        };
+        let shapes = run(&mut a, &state, vec![], &mut out);
+        assert!(text_center(&shapes, t.awaiting_ring_key_title).is_some());
+        let sync = text_center(&shapes, t.sync_ring_key_btn).expect("sync ring key button");
+        let press = |pressed| Event::PointerButton {
+            pos: sync,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut a, &state, vec![Event::PointerMoved(sync), press(true), press(false)], &mut out);
+        assert_eq!(out, [Command::MeshSyncRingKey]);
+
+        out.clear();
+        state.mesh.online_holders.clear();
+        state.mesh.outdated_holders.push("Studio PC".into());
+        let shapes = run(&mut a, &state, vec![], &mut out);
+        let update = i18n::mesh::fmt_ring_key_holder_outdated_in(i18n::Locale::En, "Studio PC");
+        assert!(text_center(&shapes, &update).is_some());
+        state.mesh.ring_key_sync_busy = true;
+        let shapes = run(&mut a, &state, vec![], &mut out);
+        assert!(text_center(&shapes, t.ring_key_sync_requested).is_some());
+        let pos = text_center(&shapes, t.sync_ring_key_btn).unwrap();
+        let click = |pressed| Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        run(&mut a, &state, vec![Event::PointerMoved(pos), click(true), click(false)], &mut out);
+        assert!(out.is_empty());
+        state.mesh.ring_key_sync_busy = false;
+        state.mesh.awaiting_ring_key = false;
+        state.mesh.my_scope = MeshScope::Guest;
+        let shapes = run(&mut a, &state, vec![], &mut out);
+        assert!(text_center(&shapes, t.guest_cannot_add).is_some());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn completion_cancels_the_invite_and_stays_visible_until_timeout() {
+        for (language, connected) in [(i18n::LangPref::Ru, "Подключено"), (i18n::LangPref::En, "Connected")] {
+            let ctx = test_context();
+            let mut state = ViewState::default();
+            state.prefs.language = language;
+            state.mesh.enabled = true;
+            state.mesh.running = true;
+            state.mesh.paired = true;
+            state.mesh.ring_holder = true;
+            let mut mem = MeshUi::default();
+            let mut out = Vec::new();
+            open(&ctx, &state.mesh, &mut mem, None, AddTab::Connect, &mut out);
+            assert_eq!(mem.add.requested, Some(MeshScope::Owner));
+            mem.add.join_text = "pasted".into();
+            mem.add.pending_leave_join = Some("old".into());
+            out.clear();
+            let frame = |time, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>| {
+                let input = egui::RawInput {
+                    time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 760.0))),
+                    ..Default::default()
+                };
+                ctx.run_ui(input, |ui| window(ui, state, mem, out)).shapes
+            };
+            state.mesh.pairing = MeshPairing::Done { node_id: "Kitchen".into() };
+            frame(1.0, &state, &mut mem, &mut out);
+            assert_eq!(out, [Command::MeshCancelInvite, Command::MeshClearPairing]);
+            assert_eq!(mem.add.done_at, Some(1.0));
+            assert!(mem.add.join_text.is_empty() && mem.add.pending_leave_join.is_none());
+            out.clear();
+            state.mesh.pairing = MeshPairing::Idle;
+            let shapes = frame(1.0 + DONE_SHOW_S - 0.1, &state, &mut mem, &mut out);
+            assert!(mem.add.open);
+            assert!(text_center(&shapes, connected).is_some());
+            assert!(text_center(&shapes, i18n::common_in(state.prefs.resolved_locale()).done).is_some());
+            frame(1.0 + DONE_SHOW_S + 0.1, &state, &mut mem, &mut out);
+            assert!(!mem.add.open);
+            assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn paired_paste_of_join_ticket_dispatches_admit_join_ticket() {
+        let ctx = test_context();
+        let ticket = nikgob_core::mesh_ticket::RawJoinTicket {
+            node_id: [7; 32],
+            code: *b"042917",
+            expires_ms: wall_ms() + 600_000,
+            addrs: vec!["192.168.0.10:47220".parse().unwrap()],
+            name: Some("Kitchen".into()),
+        }.encode();
+        let mut state = ViewState::default();
+        state.prefs.language = i18n::LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        let t = i18n::mesh_in(i18n::Locale::En);
+        let mut a = AddState {
+            open: true,
+            guest: true,
+            paste_open: true,
+            join_text: qr::pair_url(&ticket),
+            requested: Some(MeshScope::Guest),
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let step = |events: Vec<Event>, a: &mut AddState, out: &mut Vec<Command>| {
+            let mut done = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(MAX_W - WINDOW_INSETS - 2.0 * CARD_PAD);
+                join_row(ui, &state.mesh, a, i18n::Locale::En, out);
+            });
+            done.textures_delta.clear();
+            done.shapes
+        };
+        let shapes = step(vec![], &mut a, &mut out);
+        let submit = text_center(&shapes, t.connect).expect("admit submit button");
+        let press = |pressed| Event::PointerButton {
+            pos: submit,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        step(vec![Event::PointerMoved(submit), press(true), press(false)], &mut a, &mut out);
+        assert_eq!(out, [Command::MeshAdmitJoinTicket { ticket, scope: MeshScope::Guest }]);
+        assert_eq!(a.requested, Some(MeshScope::Guest));
+
+        state.mesh.pairing = MeshPairing::Working;
+        state.mesh.invite = Some(nikgob_view::MeshInvite {
+            ticket: nikgob_core::mesh_ticket::RawInviteTicket {
+                holder: [1; 32], invite: [2; 8], secret: [3; 16],
+                expires_ms: wall_ms() + 600_000, addrs: vec![],
+            }.encode(),
+            expires_ms: wall_ms() + 600_000,
+            scope: MeshScope::Guest,
+        });
+        out.clear();
+        let shapes = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(MAX_W - WINDOW_INSETS - 2.0 * CARD_PAD);
+            main_view(ui, &state, &mut a, &mut out);
+        }).shapes;
+        assert!(text_center(&shapes, t.connect_by_code_or_link).is_some());
+        assert!(text_center(&shapes, t.qr_join_copy_link).is_some());
+        let progress = text_center(&shapes, t.tv_pair_connecting).unwrap();
+        assert!(progress.y > text_center(&shapes, t.connect).unwrap().y);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn paste_disclosure_keeps_tv_icon_horizontally_locked_and_height_monotonic() {
+        let ctx = test_context();
+        let mut state = ViewState::default();
+        state.prefs.language = i18n::LangPref::Ru;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        state.mesh.invite = Some(nikgob_view::MeshInvite {
+            ticket: nikgob_core::mesh_ticket::RawInviteTicket {
+                holder: [1; 32], invite: [2; 8], secret: [3; 16],
+                expires_ms: wall_ms() + 600_000, addrs: vec![],
+            }.encode(),
+            expires_ms: wall_ms() + 600_000,
+            scope: MeshScope::Owner,
+        });
+        let t = i18n::mesh_in(i18n::Locale::Ru);
+        let mut mem = MeshUi::default();
+        let mut out = Vec::new();
+        open(&ctx, &state.mesh, &mut mem, None, AddTab::Connect, &mut out);
+
+        let mut now = 0.0;
+        let mut step = |dt: f64, events: Vec<Event>, mem: &mut MeshUi| {
+            now += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 820.0))),
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| window(ui, &state, mem, &mut out));
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        // Let the modal finish its opening transition.
+        for _ in 0..45 {
+            step(1.0 / 60.0, vec![], &mut mem);
+        }
+        let tv_id = egui::Id::new("mesh-add-tv");
+        let tv_rect = || {
+            ctx.read_response(window_id().with("dialog").with("modal-window-body").with(("mesh-add-card", SubView::Main)).with(("mesh-add-scroll", SubView::Main, false)).with(tv_id))
+                .map(|r| r.rect)
+        };
+        let shapes = step(1.0 / 60.0, vec![], &mut mem);
+        let toggle = text_center(&shapes, t.connect_by_code_or_link).expect("paste disclosure button");
+        let install_center_before = text_center(&shapes, t.install_other_devices).expect("install button");
+
+        // Open disclosure via click.
+        let click = |pos| vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, pressed: true, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE },
+            Event::PointerButton { pos, pressed: false, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE },
+        ];
+        step(1.0 / 60.0, click(toggle), &mut mem);
+        assert!(mem.add.paste_open);
+
+        let mut prev_install_y = install_center_before.y;
+        let base_install_x = install_center_before.x;
+        let mut tv_xs = Vec::new();
+        for _ in 0..40 {
+            let s = step(1.0 / 60.0, vec![], &mut mem);
+            if let Some(p) = text_center(&s, t.install_other_devices) {
+                assert!((p.x - base_install_x).abs() < 0.5, "install button shifted horizontally: {} vs {}", p.x, base_install_x);
+                assert!(p.y >= prev_install_y - 0.5, "install row bounced upward while opening: {} -> {}", prev_install_y, p.y);
+                prev_install_y = p.y;
+            }
+            if let Some(r) = tv_rect() {
+                tv_xs.push(r.center().x);
+            }
+        }
+        if let Some(&first_x) = tv_xs.first() {
+            for &x in &tv_xs {
+                assert!((x - first_x).abs() < 0.5, "TV icon jerked horizontally: {x} vs {first_x}");
+            }
+        }
+        let open_y = prev_install_y;
+        assert!(open_y > install_center_before.y + 16.0, "disclosure expanded the row smoothly");
+
+        // Close disclosure and verify monotonic shrink with zero horizontal shift.
+        let shapes = step(1.0 / 60.0, vec![], &mut mem);
+        let toggle = text_center(&shapes, t.connect_by_code_or_link).expect("paste disclosure button");
+        step(1.0 / 60.0, click(toggle), &mut mem);
+        assert!(!mem.add.paste_open);
+        for _ in 0..40 {
+            let s = step(1.0 / 60.0, vec![], &mut mem);
+            if let Some(p) = text_center(&s, t.install_other_devices) {
+                assert!((p.x - base_install_x).abs() < 0.5, "install button shifted horizontally on close: {} vs {}", p.x, base_install_x);
+                assert!(p.y <= prev_install_y + 0.5, "install row bounced downward while closing: {} -> {}", prev_install_y, p.y);
+                prev_install_y = p.y;
+            }
+        }
+        assert!((prev_install_y - install_center_before.y).abs() < 1.5, "returned smoothly to collapsed height");
+    }
+
+    #[test]
+    fn paste_input_keeps_focus_when_fold_animation_settles() {
+        let ctx = test_context();
+        let mut state = ViewState::default();
+        state.prefs.language = i18n::LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        state.mesh.invite = Some(nikgob_view::MeshInvite {
+            ticket: nikgob_core::mesh_ticket::RawInviteTicket {
+                holder: [1; 32],
+                invite: [2; 8],
+                secret: [3; 16],
+                expires_ms: wall_ms() + 600_000,
+                addrs: vec![],
+            }
+            .encode(),
+            expires_ms: wall_ms() + 600_000,
+            scope: MeshScope::Owner,
+        });
+        let t = i18n::mesh_in(i18n::Locale::En);
+        let mut mem = MeshUi::default();
+        let mut out = Vec::new();
+        open(&ctx, &state.mesh, &mut mem, None, AddTab::Connect, &mut out);
+
+        let mut now = 0.0;
+        let mut step = |dt: f64, events: Vec<Event>, mem: &mut MeshUi| {
+            now += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 820.0))),
+                time: Some(now),
+                events,
+                ..Default::default()
+            };
+            let mut done = ctx.run_ui(input, |ui| window(ui, &state, mem, &mut out));
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        for _ in 0..45 {
+            step(1.0 / 60.0, vec![], &mut mem);
+        }
+        let shapes = step(1.0 / 60.0, vec![], &mut mem);
+        let toggle = text_center(&shapes, t.connect_by_code_or_link).expect("paste disclosure");
+        step(
+            1.0 / 60.0,
+            vec![
+                Event::PointerMoved(toggle),
+                Event::PointerButton {
+                    pos: toggle,
+                    pressed: true,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: toggle,
+                    pressed: false,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            &mut mem,
+        );
+        assert!(mem.add.paste_open);
+
+        let edit_id = window_id().with("mesh-join-capsule").with("edit");
+        // Early animation frames (fold still expanding): input receives focus.
+        for _ in 0..3 {
+            step(1.0 / 60.0, vec![], &mut mem);
+        }
+        let mid_k = anim::peek_f32(&ctx, window_id().with("paste-fold")).unwrap_or(0.0);
+        assert!(
+            mid_k > 0.001 && mid_k < 0.999,
+            "expected mid-animation paste_k, got {mid_k}"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(edit_id)),
+            "paste TextEdit should acquire focus during fold animation"
+        );
+
+        // Settle past paste_k >= 0.999 into the settled layout branch: focus must persist.
+        for _ in 0..90 {
+            step(1.0 / 60.0, vec![], &mut mem);
+        }
+        let settled_k = anim::peek_f32(&ctx, window_id().with("paste-fold")).unwrap_or(0.0);
+        assert!(
+            settled_k >= 0.999,
+            "expected settled paste_k >= 0.999, got {settled_k}"
+        );
+        assert!(
+            ctx.memory(|m| m.has_focus(edit_id)),
+            "paste TextEdit must keep focus after fold animation settles"
+        );
+        step(1.0 / 60.0, vec![Event::Text("nkm1test".into())], &mut mem);
+        assert_eq!(mem.add.join_text, "nkm1test");
+    }
+
+    #[test]
+    fn unavailable_invite_uses_compact_status_without_scan_hint_or_copy_button() {
+        let ctx = test_context();
+        let mut state = ViewState::default();
+        state.prefs.language = i18n::LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.paired = true;
+        state.mesh.ring_holder = true;
+        let t = i18n::mesh_in(i18n::Locale::En);
+        let retry_label = i18n::common_in(i18n::Locale::En).retry;
+
+        let run = |state: &ViewState, a: &mut AddState, events: Vec<Event>, out: &mut Vec<Command>| {
+            let mut done = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(MAX_W - WINDOW_INSETS - 2.0 * CARD_PAD);
+                main_view(ui, state, a, out);
+            });
+            done.textures_delta.clear();
+            done.shapes
+        };
+
+        // Busy state without invite: compact progress, no scan hint or copy button.
+        state.mesh.pairing = MeshPairing::Working;
+        let mut a = AddState { open: true, ..Default::default() };
+        let mut out = Vec::new();
+        let shapes = run(&state, &mut a, vec![], &mut out);
+        assert!(text_center(&shapes, t.tv_pair_connecting).is_some());
+        assert!(text_center(&shapes, t.qr_scan_hint).is_none());
+        assert!(text_center(&shapes, t.qr_join_copy_link).is_none());
+        assert!(
+            !shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if (r.rect.height() - QR).abs() < 2.0)),
+            "busy state must not paint a 216 dp QR box"
+        );
+
+        // Error state without invite: single compact error card + Retry, no duplicate error line.
+        state.mesh.pairing = MeshPairing::Idle;
+        a.error = Some(MeshPairingError::NoLocalAddress);
+        let shapes = run(&state, &mut a, vec![], &mut out);
+        assert!(text_center(&shapes, t.qr_scan_hint).is_none());
+        assert!(text_center(&shapes, t.qr_join_copy_link).is_none());
+        let err_count = shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(txt) if txt.galley.text() == t.no_local_address))
+            .count();
+        assert_eq!(err_count, 1, "error message must not be duplicated");
+        let retry_pos = text_center(&shapes, retry_label).expect("Retry button");
+        let press = |pressed| Event::PointerButton {
+            pos: retry_pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        out.clear();
+        run(&state, &mut a, vec![Event::PointerMoved(retry_pos), press(true), press(false)], &mut out);
+        assert!(a.error.is_none());
+        assert_eq!(out, [Command::MeshCreateInvite { scope: MeshScope::Owner }]);
     }
 }

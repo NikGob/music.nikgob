@@ -503,7 +503,7 @@ impl Button {
     }
 
     /// Natural width without group adjustments.
-    pub(crate) fn natural_width(&self, ui: &Ui) -> f32 {
+    pub fn natural_width(&self, ui: &Ui) -> f32 {
         let galley = self.label_galley(ui);
         self.width_for_label(galley.size().x)
     }

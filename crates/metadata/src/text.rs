@@ -38,41 +38,28 @@ pub struct TitleKey {
     pub variant: Variant,
 }
 
-/// Words that mark a bracket/suffix as release noise rather than part of the title.
+/// Words that mark a bracket/suffix as pure release noise rather than part of the title.
+/// Edition/recording qualifiers (`explicit`, `clean`, `mono`, `stereo`, `bonus`, `original`,
+/// `radio`, `edit`) are intentionally excluded so distinct versions never collapse together.
 const NOISE_WORDS: &[&str] = &[
     "remaster",
     "remastered",
     "remastering",
     "ремастер",
     "ремастеринг",
+    "digital",
+    "digitally",
     "deluxe",
     "edition",
     "version",
     "versions",
-    "edit",
-    "bonus",
-    "explicit",
-    "clean",
     "anniversary",
     "expanded",
     "reissue",
-    "radio",
+    "album",
+    "single",
     "версия",
     "издание",
-    "бонус",
-    "live",
-    "лайв",
-    "концертная",
-    "живая",
-    "remix",
-    "ремикс",
-    "acoustic",
-    "акустика",
-    "акустическая",
-    "instrumental",
-    "инструментал",
-    "karaoke",
-    "караоке",
 ];
 
 fn word_variant(w: &str) -> Variant {
@@ -93,45 +80,58 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
 }
 
 fn is_year(w: &str) -> bool {
-    w.len() == 4 && w.starts_with(['1', '2']) && w.bytes().all(|b| b.is_ascii_digit())
+    w.len() == 4
+        && (w.starts_with("19") || w.starts_with("20"))
+        && w.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// A bracket body counts as noise when it mentions a noise word, a lone year, or a feat clause.
+/// A bracket body counts as noise when it is a feat clause, carries a tracked
+/// variant flag (live/remix/acoustic/instrumental), or consists solely of
+/// release noise words and 4-digit years. Non-noise tokens (languages,
+/// `explicit`/`clean`, `mono`/`stereo`, `bonus`, `alternate`/`original`,
+/// numbered parts `(1)`/`(1st Version)`) keep the bracket in the title key.
 fn bracket_is_noise(body: &str) -> bool {
     let trimmed = body.trim();
     if starts_with_feat(trimmed) || trimmed.starts_with("with ") {
         return true;
     }
-    if matches!(
-        trimmed,
-        "mono" | "stereo" | "mono mix" | "stereo mix" | "single" | "album" | "original"
-    ) {
-        return true;
-    }
-    let mut count = 0;
-    let mut noisy = false;
+    let mut any = false;
+    let mut all_noise = true;
     for w in words(trimmed) {
-        count += 1;
-        noisy |= NOISE_WORDS.contains(&w);
+        any = true;
+        if !word_variant(w).is_empty() {
+            return true;
+        }
+        if !(NOISE_WORDS.contains(&w) || is_year(w)) {
+            all_noise = false;
+        }
     }
-    noisy || (count == 1 && words(trimmed).all(is_year))
+    any && all_noise
 }
 
-/// A " - xxx" tail counts as noise when it starts with a noise word/year or mentions remaster.
+/// A " - xxx" tail counts as noise when it is a feat/from clause, carries a
+/// tracked variant flag, mentions remaster, or consists solely of release
+/// noise words and 4-digit years.
 fn suffix_is_noise(tail: &str) -> bool {
     let t = tail.trim();
     if t.is_empty() {
         return false;
     }
-    if matches!(t, "mono" | "stereo" | "single" | "album version") {
+    if starts_with_feat(t) || t.starts_with("from ") {
         return true;
     }
-    let mut it = words(t);
-    let Some(first) = it.next() else { return false };
-    if NOISE_WORDS.contains(&first) || is_year(first) || first == "from" || first == "feat" {
-        return true;
+    let mut any = false;
+    let mut all_noise = true;
+    for w in words(t) {
+        any = true;
+        if !word_variant(w).is_empty() || w.starts_with("remaster") || w.starts_with("ремастер") {
+            return true;
+        }
+        if !(NOISE_WORDS.contains(&w) || is_year(w)) {
+            all_noise = false;
+        }
     }
-    words(t).any(|w| w.starts_with("remaster") || w.starts_with("ремастер"))
+    any && all_noise
 }
 
 fn starts_with_feat(s: &str) -> bool {
@@ -565,6 +565,26 @@ mod tests {
         // Meaningful brackets survive.
         assert_eq!(title_key("Song (Part 2)").base, "song part 2");
         assert!(title_key("Plain").variant.is_empty());
+    }
+
+    #[test]
+    fn distinct_editions_languages_and_numbers_stay_separate() {
+        assert_ne!(title_key("Song (Explicit)").base, title_key("Song (Clean)").base);
+        assert_ne!(title_key("Song (Explicit)").base, title_key("Song").base);
+        assert_ne!(title_key("Song (Mono)").base, title_key("Song (Stereo)").base);
+        assert_ne!(title_key("Song (Mono Mix)").base, title_key("Song (Stereo Mix)").base);
+        assert_ne!(title_key("Song (Bonus Track)").base, title_key("Song").base);
+        assert_ne!(title_key("Song (Japanese Version)").base, title_key("Song (English Version)").base);
+        assert_ne!(title_key("Song (Alternate Version)").base, title_key("Song (Original Version)").base);
+        assert_ne!(title_key("Song (1)").base, title_key("Song (2)").base);
+        assert_ne!(title_key("Song (1st Version)").base, title_key("Song (2nd Version)").base);
+        assert_ne!(title_key("Song - Explicit").base, title_key("Song - Clean").base);
+        assert_ne!(title_key("Song - Mono").base, title_key("Song - Stereo").base);
+        assert_ne!(title_key("Song - Version 1").base, title_key("Song - Version 2").base);
+        // Pure release noise still strips.
+        assert_eq!(title_key("Song (2011 Remaster)").base, "song");
+        assert_eq!(title_key("Song (Album Version)").base, "song");
+        assert_eq!(title_key("Song (2011)").base, "song");
     }
 
     #[test]

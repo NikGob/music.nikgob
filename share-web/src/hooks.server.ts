@@ -1,5 +1,8 @@
 import type { Handle } from '@sveltejs/kit';
 import { detectServerLocale, LOCALE_COOKIE } from '$lib/i18n';
+import { buildPairCsp } from '$lib/mesh-pair';
+
+const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
 
 export const handle: Handle = async ({ event, resolve }) => {
 	const cfIp = event.request.headers.get('cf-connecting-ip')?.trim();
@@ -24,6 +27,12 @@ export const handle: Handle = async ({ event, resolve }) => {
 	const response = await resolve(event, {
 		transformPageChunk: ({ html }) => html.replace('%lang%', locale)
 	});
+	if (/^\/pair\/?$/.test(event.url.pathname)) {
+		response.headers.set(
+			'Content-Security-Policy',
+			buildPairCsp(response.headers.get('Content-Security-Policy'), isDev)
+		);
+	}
 	if (!response.headers.has('X-Content-Type-Options')) {
 		response.headers.set('X-Content-Type-Options', 'nosniff');
 	}

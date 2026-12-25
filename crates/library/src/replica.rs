@@ -767,7 +767,12 @@ impl Library {
                       WHERE r.verified_at IS NOT NULL
                         AND (n.scope = 'owner' OR r.node_id LIKE 'cloud:%')
                         AND r.node_id NOT IN (SELECT value FROM json_each(?1))
-                        AND EXISTS (SELECT 1 FROM master m WHERE m.file_hash = r.file_hash AND lower(m.codec) = 'flac')
+                        AND EXISTS (
+                            SELECT 1 FROM master m JOIN track t ON t.id = m.track_id
+                             WHERE m.file_hash = r.file_hash
+                               AND lower(m.codec) = 'flac'
+                               AND t.deleted_at IS NULL
+                        )
                       ORDER BY r.file_hash, r.node_id",
                 )?;
                 let rows = stmt.query_map([&leaving], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
@@ -781,8 +786,12 @@ impl Library {
                 return Ok(Vec::new());
             }
             let mut out: Vec<LetGo> = Vec::new();
-            let mut stmt =
-                c.prepare("SELECT file_hash, track_id, size_bytes, file_path FROM master WHERE lower(codec) = 'flac' ORDER BY file_hash, track_id")?;
+            let mut stmt = c.prepare(
+                "SELECT m.file_hash, m.track_id, m.size_bytes, m.file_path
+                   FROM master m JOIN track t ON t.id = m.track_id
+                  WHERE lower(m.codec) = 'flac' AND t.deleted_at IS NULL
+                  ORDER BY m.file_hash, m.track_id",
+            )?;
             let rows = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, get_id::<TrackId>(r, 1)?, r.get::<_, i64>(2)?, r.get::<_, Option<String>>(3)?))
             })?;
@@ -1270,5 +1279,21 @@ mod tests {
         // Flat placement (file_path = None) commits the receipt even when 0 master rows match.
         assert_eq!(lib.put_pulled_masters(&item, None, &me).unwrap(), 0);
         assert!(lib.replica_verified("h_miss", &me).unwrap().is_some_and(|at| at > 42));
+    }
+
+    #[test]
+    fn masters_to_let_go_excludes_tracks_in_trash() {
+        let lib = Library::open_in_memory().unwrap();
+        let live = track(&lib, "Live", 1);
+        let trashed = track(&lib, "Trashed", 2);
+        master(&lib, live.id, "h_live", "flac", Some("/m/live.flac"));
+        master(&lib, trashed.id, "h_trash", "flac", Some("/m/trash.flac"));
+        lib.put_nodes(&[node("pi", "owner")]).unwrap();
+        lib.set_node_replicas("pi", &["h_live".into(), "h_trash".into()], &[held("h_live", 5), held("h_trash", 5)])
+            .unwrap();
+        lib.mark_track_deleted(trashed.id, 1).unwrap();
+
+        let out = lib.masters_to_let_go(1, &[]).unwrap();
+        assert_eq!(out.iter().map(|g| g.file_hash.as_str()).collect::<Vec<_>>(), ["h_live"]);
     }
 }

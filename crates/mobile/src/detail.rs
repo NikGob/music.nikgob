@@ -3,7 +3,7 @@
 //! top wash, a centred rounded cover (or round artist photo, or 2×2 mix
 //! mosaic), title/artist/facts that fade cleanly into the top bar on scroll,
 //! balanced full-pill Play + Shuffle actions with compact circular utility
-//! buttons, and flat single-tap 64 dp track rows.
+//! buttons, and flat single-tap 70 dp track rows.
 
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -13,14 +13,14 @@ use egui::epaint::{Mesh, Vertex};
 use egui::{Color32, Id, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_core::i18n::{self, common, detail as i18n_detail, menus, mobile, pages as i18n_pages, streams_ui};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{AssistChip, Button, Menu, MenuItem, Style, anim};
+use nikgob_md3e::components::{AssistChip, Button, LoadingIndicator, Menu, MenuItem, Style, anim};
 use nikgob_md3e::screens::phone;
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_shapes::MaterialShape;
 use nikgob_view::{
-    ArtistId, Command, Cover, LIKED_PLAYLIST, LikeTarget, MeshPins, MixKey, PlaylistId, RadioSeed, ReleaseDetail, ReleaseId,
-    ReleaseLine, ReleaseType, RemoteId, Route, StreamAlbumCard, StreamPage, StreamTrackRow, TrackId, ViewState,
-    WishlistStatus,
+    ArtistId, Command, Cover, LIKED_PLAYLIST, LikeTarget, MeshPins, MixKey, PlaylistId, QueueOrigin, RadioSeed,
+    ReleaseDetail, ReleaseId, ReleaseLine, ReleaseType, RemoteId, Route, SearchPick, SearchTrack, StreamAlbumCard,
+    StreamPage, StreamTrackRow, TrackId, ViewState, WishlistStatus,
 };
 
 use crate::parts::{self, PageOut, Picture};
@@ -205,15 +205,16 @@ fn centred_line(ui: &mut Ui, line: &str, style: nikgob_md3e::TypeStyle, color: C
 
 /// Primary Play (Filled) + Shuffle (Tonal) full-pill pair across the phone
 /// width. Returns `(play_clicked, shuffle_clicked)`.
-fn play_shuffle_row(ui: &mut Ui, id: Id, enabled: bool) -> (bool, bool) {
+fn play_shuffle_row(ui: &mut Ui, id: Id, enabled: bool, loc: i18n::Locale) -> (bool, bool) {
     let s = Theme::get(ui.ctx()).scheme;
     let width = ui.available_width();
     let (r, _) = ui.allocate_exact_size(vec2(width, PILL_H), Sense::hover());
     let bw = pill_pair_width(width);
     let left = Rect::from_min_size(pos2(r.left() + 16.0, r.top()), vec2(bw, PILL_H));
     let right = Rect::from_min_size(pos2(left.right() + PILL_GAP, r.top()), vec2(bw, PILL_H));
-    let play = pill_button(ui, left, id.with("play"), Icon::PlayArrow, common().play, s.primary, s.on_primary, enabled);
-    let shuffle = pill_button(ui, right, id.with("shuffle"), Icon::Shuffle, common().shuffle, s.secondary_container, s.on_secondary_container, enabled);
+    let labels = i18n::common_in(loc);
+    let play = pill_button(ui, left, id.with("play"), Icon::PlayArrow, labels.play, s.primary, s.on_primary, enabled);
+    let shuffle = pill_button(ui, right, id.with("shuffle"), Icon::Shuffle, labels.shuffle, s.secondary_container, s.on_secondary_container, enabled);
     ui.add_space(10.0);
     (play, shuffle)
 }
@@ -438,9 +439,7 @@ fn album_lines(
     }
 }
 
-/// Draws one single-tap streaming track row and its ⋮ popup menu (Like, Play
-/// Next, Queue, Download, Save from YouTube, Album, Artist). Returns `true`
-/// when the user tapped, swiped, or picked a menu action.
+/// Draws a streaming track and its ⋮ menu. Returns `true` for a tap, swipe or menu pick.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_track_row(
     ui: &mut Ui,
@@ -465,55 +464,92 @@ pub(crate) fn stream_track_row(
         out.push(Command::PlayStreamNext(vec![t.remote.clone()]));
         interacted = true;
     }
-    let open_key = row_id.with("st-menu-open");
-    let mut open = ui.ctx().data(|d| d.get_temp::<bool>(open_key).unwrap_or(false));
-    if o.menu_toggle {
-        open = !open;
+    #[derive(Clone, Copy)]
+    enum Popup {
+        Actions,
+        Playlists,
     }
-    if open {
+    let open_key = row_id.with(("st-menu-open", &t.remote));
+    let mut popup = ui.ctx().data(|d| d.get_temp::<Popup>(open_key));
+    if o.menu_toggle {
+        popup = popup.is_none().then_some(Popup::Actions);
+    }
+    if popup.is_none() && !o.menu_toggle {
+        return interacted;
+    }
+    let loc = state.prefs.resolved_locale();
+    if let Some(Popup::Actions) = popup {
         #[derive(Clone, Copy)]
         enum Act {
             Like,
             Next,
             Queue,
+            Playlist,
+            AddToLibrary,
+            RemoveFromLibrary(TrackId),
+            Radio,
             Download,
             SaveYoutube,
             Album,
             Artist,
+            Share,
         }
-        let mut menu = Menu::new(row_id.with("st-menu")).align_right(true);
-        let mut acts = Vec::new();
-        let like_lbl = if t.liked { i18n::menus().unlike } else { i18n::menus().like };
-        menu = menu.item(MenuItem::new(like_lbl).icon(Icon::Favorite));
-        acts.push(Act::Like);
-        menu = menu.item(MenuItem::new(mobile().tile_play_next).icon(Icon::QueueMusic));
-        acts.push(Act::Next);
-        menu = menu.item(MenuItem::new(mobile().tile_to_queue).icon(Icon::PlaylistAdd));
-        acts.push(Act::Queue);
+        let m = i18n::menus_in(loc);
+        let tiles = i18n::mobile_in(loc);
+        let mut items = vec![
+            (if t.liked { m.unlike } else { m.like }, Icon::Favorite, Act::Like),
+            (tiles.tile_play_next, Icon::QueueMusic, Act::Next),
+            (tiles.tile_to_queue, Icon::Add, Act::Queue),
+            (m.to_playlist, Icon::PlaylistAdd, Act::Playlist),
+        ];
+        if !t.has_local && !t.liked {
+            if !t.in_library {
+                items.push((m.to_library, Icon::LibraryMusic, Act::AddToLibrary));
+            } else if let Some(track) = t.track {
+                items.push((m.out_of_library, Icon::LibraryMusic, Act::RemoveFromLibrary(track)));
+            }
+        }
+        items.push((m.radio_by_track, Icon::Radio, Act::Radio));
         if !t.has_local || t.temporary {
-            menu = menu.item(MenuItem::new(menus().download).icon(Icon::Download));
-            acts.push(Act::Download);
+            items.push((m.download, Icon::Download, Act::Download));
         }
         if !t.has_local && phone::youtube_available(state) {
-            menu = menu.item(MenuItem::new(i18n::downloads().save_from_youtube).icon(Icon::Download));
-            acts.push(Act::SaveYoutube);
+            items.push((i18n::downloads_in(loc).save_from_youtube, Icon::Download, Act::SaveYoutube));
         }
         if t.album_id.as_ref().is_some_and(|a| on_album != Some(a)) {
-            menu = menu.item(MenuItem::new(menus().to_album).icon(Icon::Album));
-            acts.push(Act::Album);
+            items.push((m.to_album, Icon::Album, Act::Album));
         }
         if t.artist_id().is_some() {
-            menu = menu.item(MenuItem::new(menus().to_artist).icon(Icon::Person));
-            acts.push(Act::Artist);
+            items.push((m.to_artist, Icon::Person, Act::Artist));
         }
-        if let Some(pick) = menu.popup(ui.ctx(), o.more_rect, &mut open)
-            && let Some(act) = acts.get(pick).copied()
-        {
+        items.push((m.share, Icon::Share, Act::Share));
+        let mut menu = Menu::new(row_id.with("st-menu")).align_right(true);
+        for &(label, icon, _) in &items {
+            menu = menu.item(MenuItem::new(label).icon(icon));
+        }
+        let mut open = true;
+        let pick = menu.popup(ui.ctx(), o.more_rect, &mut open);
+        popup = open.then_some(Popup::Actions);
+        if let Some(&(_, _, act)) = pick.and_then(|i| items.get(i)) {
             interacted = true;
             match act {
                 Act::Like => out.push(Command::LikeStream { track: t.remote.clone(), on: !t.liked }),
                 Act::Next => out.push(Command::PlayStreamNext(vec![t.remote.clone()])),
                 Act::Queue => out.push(Command::EnqueueStream(vec![t.remote.clone()])),
+                Act::Playlist => {
+                    popup = Some(Popup::Playlists);
+                    ui.ctx().request_repaint();
+                }
+                Act::AddToLibrary => out.push(Command::StreamInLibrary { track: t.remote.clone(), on: true }),
+                Act::RemoveFromLibrary(track) => out.push(Command::TrackInLibrary { track, on: false }),
+                Act::Radio => {
+                    let seed = match t.track {
+                        Some(id) => RadioSeed::Track(id),
+                        None => RadioSeed::Stream(t.remote.clone()),
+                    };
+                    out.push(Command::StartRadio { seed });
+                }
+                Act::Share => out.push(Command::Share(nikgob_view::ShareTarget::StreamTrack(t.remote.clone()))),
                 Act::Download => out.push(Command::DownloadStream { tracks: vec![t.remote.clone()] }),
                 Act::SaveYoutube => match t.track {
                     Some(track_id) => out.push(Command::SaveTrackFromYoutube(track_id)),
@@ -531,13 +567,35 @@ pub(crate) fn stream_track_row(
                 }
             }
         }
+    } else if let Some(Popup::Playlists) = popup {
+        let mut menu = Menu::new(row_id.with("st-pl-menu"))
+            .align_right(true)
+            .item(MenuItem::new(i18n::pages_in(loc).liked_short).icon(Icon::Favorite));
+        let mut playlists = state.library.playlists.iter().filter(|p| !p.pinned && p.id != LIKED_PLAYLIST);
+        for p in playlists.clone() {
+            menu = menu.item(MenuItem::new(p.display_name_in(loc)).icon(Icon::QueueMusic));
+        }
+        let mut open = true;
+        if let Some(pick) = menu.popup(ui.ctx(), o.more_rect, &mut open) {
+            interacted = true;
+            if pick == 0 {
+                out.push(Command::LikeStream { track: t.remote.clone(), on: true });
+            } else if let Some(p) = playlists.nth(pick - 1) {
+                out.push(Command::AddStreamToPlaylist(p.id, vec![t.remote.clone()]));
+            }
+        }
+        popup = open.then_some(Popup::Playlists);
     }
-    ui.ctx().data_mut(|d| d.insert_temp(open_key, open));
+    ui.ctx().data_mut(|d| match popup {
+        Some(active) => {
+            d.insert_temp(open_key, active);
+        }
+        None => d.remove::<Popup>(open_key),
+    });
     interacted
 }
 
-/// Renders single-tap service tracks with optional disc headers and a clean
-/// popup menu per row (Like, Play Next, Queue, Download, Album, Artist).
+/// Renders single-tap service tracks with optional disc headers and a menu per row.
 #[allow(clippy::too_many_arguments)]
 fn stream_track_list(
     ui: &mut Ui,
@@ -655,7 +713,7 @@ pub fn album(ui: &mut Ui, frame: PageFrame, id: ReleaseId, state: &ViewState, ou
         }
 
         let enabled = shown().next().is_some();
-        let (play, shuffle) = play_shuffle_row(ui, Id::new(("album-ps", id)), enabled);
+        let (play, shuffle) = play_shuffle_row(ui, Id::new(("album-ps", id)), enabled, state.prefs.resolved_locale());
         if play {
             out.push(album_play_as(d, whole, None, false));
         }
@@ -1133,6 +1191,36 @@ pub fn playlist(ui: &mut Ui, frame: PageFrame, id: PlaylistId, state: &ViewState
     bar
 }
 
+fn shuffle_with_time<T>(items: &mut [T], time: f64) {
+    let seed = time.to_bits() ^ 0x9e37_79b9_7f4a_7c15;
+    nikgob_core::fisher_yates_shuffle(items, seed);
+}
+
+fn discography_loading_row(ui: &mut Ui, label: &str) {
+    let s = Theme::get(ui.ctx()).scheme;
+    let width = ui.available_width();
+    let max_text = (width - 32.0 - 24.0 - 10.0).max(64.0);
+    let g = text::centred(ui, label, TypeRole::BodyMedium.style(), s.on_surface_variant, max_text, 2);
+    let row_h = (g.size().y + 20.0).max(48.0);
+    let (row, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+    let total_w = 24.0 + 10.0 + g.size().x;
+    let x0 = (row.center().x - total_w * 0.5).max(row.left() + 16.0);
+    let spin = Rect::from_center_size(pos2(x0 + 12.0, row.center().y), vec2(24.0, 24.0));
+    parts::put(ui, spin, LoadingIndicator::new().size(24.0));
+    ui.painter().galley(
+        pos2(x0 + 34.0 + g.size().x * 0.5, row.center().y - g.size().y * 0.5),
+        g,
+        s.on_surface_variant,
+    );
+}
+
+fn append_badge(artist: &mut String, badge: &str) {
+    if !artist.is_empty() {
+        artist.push_str(" • ");
+    }
+    artist.push_str(badge);
+}
+
 pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, out: &mut Vec<Command>) -> PageOut {
     let d = state.artist.as_ref().filter(|d| d.card.id == id);
     let mut inner = PageOut::default();
@@ -1145,7 +1233,8 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
         };
         let c = &d.card;
         let uri = c.image.as_ref().map(Cover::uri);
-        let meta = if c.track_count > 0 { text::tracks(u64::from(c.track_count)) } else { String::new() };
+        let loc = state.prefs.resolved_locale();
+        let meta = if c.track_count > 0 { text::tracks_in(loc, u64::from(c.track_count)) } else { String::new() };
         paint_head(
             ui,
             frame.top,
@@ -1159,13 +1248,10 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
                 secondary: None,
             },
         );
-        let has_tracks = c.track_count > 0 || !d.top_tracks.is_empty();
-        let (play, shuffle) = play_shuffle_row(ui, Id::new(("ar-ps", id)), has_tracks);
-        if play {
-            out.push(Command::PlayArtist { id, shuffle: false });
-        }
-        if shuffle {
-            out.push(Command::PlayArtist { id, shuffle: true });
+        let has_tracks = c.track_count > 0 || !d.top_tracks.is_empty() || !d.popular_tracks.is_empty();
+        let (play, shuffle) = play_shuffle_row(ui, Id::new(("ar-ps", id)), has_tracks, loc);
+        if play || shuffle {
+            out.push(Command::PlayArtist { id, shuffle });
         }
         let resp = util_row(
             ui,
@@ -1183,14 +1269,87 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
         }
 
         let here = Route::Artist(id);
-        if !d.top_tracks.is_empty() {
-            parts::section_head(ui, mobile().popular_tracks);
+        let detail_strings = i18n::detail_in(loc);
+        let showing_popular_loading = d.popular_tracks.is_empty() && d.top_tracks.is_empty() && d.discography.loading;
+        if !d.popular_tracks.is_empty() {
+            parts::section_head(ui, detail_strings.popular_tracks);
+            let picks: Vec<SearchPick> = d.popular_tracks.iter().map(SearchTrack::pick).collect();
+            let context = QueueOrigin::Artist(c.name.clone());
+            let has_mesh_peer = rows::has_mesh_peer(state);
+            let allow_web_prefetch = state.prefs.allow_bg_enrichment();
+            let area = rows::list(ui, "ar-popular", d.popular_tracks.len(), rows::ROW_H, |ui, i, r| match &d.popular_tracks[i] {
+                SearchTrack::Library(t) => {
+                    let look = Look::list_with_peer(t, state, has_mesh_peer);
+                    let display = (!t.is_downloaded() && t.in_library).then(|| {
+                        let mut copy = t.clone();
+                        append_badge(&mut copy.artist, detail_strings.badge_in_library);
+                        copy
+                    });
+                    let shown = display.as_ref().unwrap_or(t);
+                    let o = rows::track(ui, r, Id::new(("ar-pop-lib", i)), shown, look, state);
+                    if o.tap {
+                        out.push(if look.playing {
+                            Command::TogglePlay
+                        } else {
+                            Command::PlaySearch {
+                                tracks: picks.clone(),
+                                start: i,
+                                context: context.clone(),
+                            }
+                        });
+                    }
+                    if o.play_next {
+                        out.push(Command::PlayNext(vec![t.id]));
+                    }
+                    if o.menu {
+                        inner.menu = Some((t.clone(), here.clone()));
+                    }
+                }
+                SearchTrack::Stream(t) => {
+                    let mut shown = t.clone();
+                    shown.album = None;
+                    if !t.has_local || t.temporary {
+                        let badge = if t.in_library { detail_strings.badge_in_library } else { detail_strings.badge_stream };
+                        append_badge(&mut shown.artist, badge);
+                    }
+                    stream_track_row(
+                        ui,
+                        r,
+                        Id::new(("ar-pop-st", i)),
+                        &shown,
+                        false,
+                        i,
+                        None,
+                        state,
+                        || Command::PlaySearch {
+                            tracks: picks.clone(),
+                            start: i,
+                            context: context.clone(),
+                        },
+                        out,
+                        &mut inner,
+                    );
+                }
+            });
+            rows::prefetch_covers(ui, area, rows::ROW_H, d.popular_tracks.len(), |i| match &d.popular_tracks[i] {
+                SearchTrack::Library(t) => t
+                    .cover
+                    .as_ref()
+                    .filter(|c| allow_web_prefetch || c.web_url().is_none())
+                    .map(|c| c.uri()),
+                SearchTrack::Stream(t) => allow_web_prefetch.then(|| t.cover_url.clone()).flatten(),
+            });
+        } else if !d.top_tracks.is_empty() {
+            parts::section_head(ui, detail_strings.popular_tracks);
             let top = &d.top_tracks[..d.top_tracks.len().min(5)];
             let ids: Vec<TrackId> = top.iter().map(|t| t.id).collect();
-            let context = nikgob_view::QueueOrigin::Artist(c.name.clone());
+            let context = QueueOrigin::Artist(c.name.clone());
             track_list(ui, "ar-top", top, false, &here, state, |i| Command::PlayTracks { tracks: ids.clone(), start: i, context: context.clone() }, out, &mut inner);
+        } else if showing_popular_loading {
+            parts::section_head(ui, detail_strings.popular_tracks);
+            discography_loading_row(ui, detail_strings.discography_loading);
         }
-        let m = mobile();
+        let m = i18n::mobile_in(loc);
         for (name, releases) in [(m.chip_albums, &d.albums), (m.singles_eps, &d.singles_eps)] {
             if releases.is_empty() {
                 continue;
@@ -1216,8 +1375,34 @@ pub fn artist(ui: &mut Ui, frame: PageFrame, id: ArtistId, state: &ViewState, ou
             );
         }
         if !d.discography.albums.is_empty() {
-            parts::section_head(ui, i18n_detail().not_in_library);
+            parts::section_head(ui, detail_strings.not_in_library);
             stream_album_grid(ui, "ar-disco", &d.discography.albums, state.prefs.allow_bg_enrichment(), &mut inner);
+        } else if d.discography.loading && !showing_popular_loading {
+            parts::section_head(ui, detail_strings.not_in_library);
+            discography_loading_row(ui, detail_strings.discography_loading);
+        } else if let Some(err) = &d.discography.error {
+            parts::section_head(ui, detail_strings.not_in_library);
+            parts::error(ui, detail_strings.discography_error);
+            let trimmed = err.trim();
+            if !trimmed.is_empty() && trimmed != detail_strings.discography_error {
+                let s = Theme::get(ui.ctx()).scheme;
+                let width = (ui.available_width() - 32.0).max(1.0);
+                centred_line(ui, trimmed, TypeRole::BodySmall.style(), s.on_surface_variant, width);
+                ui.add_space(8.0);
+            }
+            ui.vertical_centered(|ui| {
+                if ui
+                    .add(
+                        Button::new(detail_strings.discography_retry)
+                            .icon(Icon::Refresh)
+                            .style(Style::Tonal)
+                            .id_salt(("ar-disco-retry", id)),
+                    )
+                    .clicked()
+                {
+                    out.push(Command::LoadDiscography(id));
+                }
+            });
         }
     });
     bar.nav = inner.nav;
@@ -1287,7 +1472,7 @@ pub fn stream(ui: &mut Ui, frame: PageFrame, target: &StreamPage, state: &ViewSt
         match target {
             StreamPage::Album(id) => stream_album_body(ui, frame.top, id, v, state, out, &mut inner),
             StreamPage::Playlist(id) => stream_playlist_body(ui, frame.top, id, v, state, out, &mut inner),
-            StreamPage::Artist(id) => stream_artist_body(ui, frame.top, id, v, state.prefs.allow_bg_enrichment(), out, &mut inner),
+            StreamPage::Artist(id) => stream_artist_body(ui, frame.top, id, v, state, out, &mut inner),
         }
     });
     bar.nav = inner.nav;
@@ -1351,7 +1536,7 @@ fn stream_album_body(
     }
 
     let enabled = !v.tracks.is_empty();
-    let (play, shuffle) = play_shuffle_row(ui, Id::new(("st-album-ps", id)), enabled);
+    let (play, shuffle) = play_shuffle_row(ui, Id::new(("st-album-ps", id)), enabled, state.prefs.resolved_locale());
     if play {
         out.push(Command::PlayStreamAlbum { id: id.clone(), start: None, shuffle: false });
     }
@@ -1468,7 +1653,7 @@ fn stream_playlist_body(
         },
     );
     let enabled = !v.tracks.is_empty();
-    let (play, shuffle) = play_shuffle_row(ui, Id::new(("st-pl-ps", id)), enabled);
+    let (play, shuffle) = play_shuffle_row(ui, Id::new(("st-pl-ps", id)), enabled, state.prefs.resolved_locale());
     if play {
         out.push(Command::PlayStreamPlaylist { id: id.clone(), start: None, shuffle: false });
     }
@@ -1525,14 +1710,20 @@ fn stream_artist_body(
     top: f32,
     id: &RemoteId,
     v: &nikgob_view::StreamPageView,
-    allow_web_prefetch: bool,
+    state: &ViewState,
     out: &mut Vec<Command>,
     inner: &mut PageOut,
 ) {
-    let mut meta = streams_ui::releases_count_in(i18n::locale(), v.albums.len() as u64);
+    let allow_web_prefetch = state.prefs.allow_bg_enrichment();
+    let loc = state.prefs.resolved_locale();
+    let mut meta = if v.albums.is_empty() && !v.tracks.is_empty() {
+        text::tracks_in(loc, v.tracks.len() as u64)
+    } else {
+        streams_ui::releases_count_in(loc, v.albums.len() as u64)
+    };
     let have: u32 = v.albums.iter().map(|a| a.have.local).sum();
     if have > 0 {
-        meta = format!("{meta} • {}", streams_ui::have_tracks_in(i18n::locale(), u64::from(have)));
+        meta = format!("{meta} • {}", streams_ui::have_tracks_in(loc, u64::from(have)));
     }
     paint_head(
         ui,
@@ -1548,13 +1739,24 @@ fn stream_artist_body(
         },
     );
 
-    let newest = v.albums.first().map(|a| a.remote.clone());
-    let (play, shuffle) = play_shuffle_row(ui, Id::new(("st-ar-ps", id)), newest.is_some());
-    if play && let Some(a) = newest.clone() {
-        out.push(Command::PlayStreamAlbum { id: a, start: None, shuffle: false });
-    }
-    if shuffle && let Some(a) = newest {
-        out.push(Command::PlayStreamAlbum { id: a, start: None, shuffle: true });
+    let newest = v.albums.first();
+    let playable = newest.is_some() || !v.tracks.is_empty();
+    let (play, shuffle) = play_shuffle_row(ui, Id::new(("st-ar-ps", id)), playable, loc);
+    let remotes = || v.tracks.iter().map(|t| t.remote.clone()).collect::<Vec<_>>();
+    if play || shuffle {
+        if !v.tracks.is_empty() {
+            let mut tracks = remotes();
+            if shuffle {
+                shuffle_with_time(&mut tracks, ui.ctx().input(|i| i.time));
+            }
+            out.push(Command::PlayStreamTracks {
+                tracks,
+                start: 0,
+                context: QueueOrigin::Artist(v.title.clone()),
+            });
+        } else if let Some(a) = newest {
+            out.push(Command::PlayStreamAlbum { id: a.remote.clone(), start: None, shuffle });
+        }
     }
 
     if let Some(lib_artist) = v.artist {
@@ -1578,9 +1780,29 @@ fn stream_artist_body(
         }
     }
 
+    if !v.tracks.is_empty() {
+        parts::section_head(ui, i18n::detail_in(loc).popular_tracks);
+        stream_track_list(
+            ui,
+            "phone-st-ar-top",
+            &v.tracks,
+            false,
+            None,
+            state,
+            |i| Command::PlayStreamTracks {
+                tracks: remotes(),
+                start: i,
+                context: QueueOrigin::Artist(v.title.clone()),
+            },
+            out,
+            inner,
+        );
+    }
+
     let (albums, singles): (Vec<&StreamAlbumCard>, Vec<&StreamAlbumCard>) =
         v.albums.iter().partition(|a| matches!(a.release_type, ReleaseType::Album | ReleaseType::Compilation));
-    for (label, list, salt) in [(mobile().chip_albums, albums, "st-ar-alb"), (mobile().singles_eps, singles, "st-ar-sng")] {
+    let m = i18n::mobile_in(loc);
+    for (label, list, salt) in [(m.chip_albums, albums, "st-ar-alb"), (m.singles_eps, singles, "st-ar-sng")] {
         if list.is_empty() {
             continue;
         }
@@ -1648,19 +1870,14 @@ pub fn mix(ui: &mut Ui, frame: PageFrame, key: MixKey, world: Option<&str>, stat
             },
         );
         let enabled = !l.tracks.is_empty() || !new_rows.is_empty();
-        let (play, shuffle) = play_shuffle_row(ui, Id::new(("mix-ps", key)), enabled);
+        let (play, shuffle) = play_shuffle_row(ui, Id::new(("mix-ps", key)), enabled, state.prefs.resolved_locale());
         if play {
             out.push(Command::PlayMix { id: l.id() });
         }
         let ids = || l.tracks.iter().map(|t| t.id).collect::<Vec<_>>();
         if shuffle && !l.tracks.is_empty() {
             let mut shuffled = ids();
-            // Deterministic lightweight rotation/shuffle seeded by frame time.
-            let seed = (ui.ctx().input(|i| i.time) * 1000.0) as u64;
-            for i in (1..shuffled.len()).rev() {
-                let j = ((seed.wrapping_mul(6364136223846793005).wrapping_add(i as u64)) as usize) % (i + 1);
-                shuffled.swap(i, j);
-            }
+            shuffle_with_time(&mut shuffled, ui.ctx().input(|i| i.time));
             out.push(Command::PlayTracks { tracks: shuffled, start: 0, context: l.origin() });
         }
         let resp = util_row(ui, Id::new(("mix-util", key)), &[UtilBtn::new(Icon::Refresh), UtilBtn::new(Icon::MoreVert)]);
@@ -1905,5 +2122,419 @@ mod tests {
         let specific = mk_wish(track.id, WishlistStatus::Confirm);
         let duplicate = mk_wish(track.id, WishlistStatus::New);
         assert_eq!(playlist_missing_action(&[track], &[album, specific, duplicate]), Some(MissingAction::Confirm(1)));
+    }
+
+    fn artist_test_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        nikgob_md3e::set_phone(&ctx, true);
+        ctx
+    }
+
+    fn sample_lib_track(n: u128, title: &str, has_local: bool) -> nikgob_view::TrackRow {
+        nikgob_view::TrackRow {
+            id: TrackId(Uuid::from_u128(n)),
+            title: title.into(),
+            artist: "Kai Angel".into(),
+            album: Some("2017".into()),
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: n as u32,
+            duration: Some(Duration::from_secs(165)),
+            quality: None,
+            source: Some(nikgob_view::SourceKind::Youtube),
+            has_local,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
+
+    fn sample_stream_track(id: &str, title: &str) -> StreamTrackRow {
+        StreamTrackRow {
+            remote: RemoteId::new(nikgob_view::Service::Youtube, id),
+            title: title.into(),
+            artist: "Kai Angel".into(),
+            artists: Default::default(),
+            album: Some("Heavy Metal 2".into()),
+            album_id: None,
+            duration: Some(Duration::from_secs(150)),
+            disc_no: 1,
+            track_no: 1,
+            cover_url: None,
+            kind: nikgob_view::TrackKind::Song,
+            playable: true,
+            track: None,
+            liked: false,
+            in_library: false,
+            has_local: false,
+            temporary: false,
+            elsewhere: None,
+            also_on: Vec::new(),
+        }
+    }
+
+    fn find_text(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<Pos2> {
+        shapes.iter().rev().find_map(|s| match &s.shape {
+            egui::Shape::Text(txt) if txt.galley.text() == needle => {
+                Some(txt.galley.rect.translate(txt.pos.to_vec2()).center())
+            }
+            _ => None,
+        })
+    }
+
+    fn test_frame() -> PageFrame {
+        PageFrame {
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(390.0, 1200.0)),
+            top: 0.0,
+            bottom_pad: 80.0,
+            reset: false,
+        }
+    }
+
+    fn page_step(
+        ctx: &egui::Context,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut Ui, &mut Vec<Command>),
+    ) -> (Vec<egui::epaint::ClippedShape>, Vec<Command>) {
+        *time += 0.05;
+        let mut cmds = Vec::new();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(test_frame().rect), time: Some(*time), events, ..Default::default() },
+            |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    draw(ui, &mut cmds);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        (out.shapes, cmds)
+    }
+
+    fn tap_page(
+        ctx: &egui::Context,
+        time: &mut f64,
+        pos: Pos2,
+        mut draw: impl FnMut(&mut Ui, &mut Vec<Command>),
+    ) -> Vec<Command> {
+        let mut cmds = Vec::new();
+        for ev in [
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ] {
+            cmds.extend(page_step(ctx, time, vec![ev], &mut draw).1);
+        }
+        cmds
+    }
+
+    fn loading_artist(artist_id: ArtistId, popular_tracks: Vec<SearchTrack>) -> ViewState {
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_view::LangPref::En;
+        state.artist = Some(nikgob_view::ArtistDetail {
+            card: nikgob_view::ArtistCard {
+                id: artist_id,
+                name: "Kai Angel".into(),
+                image: None,
+                liked: false,
+                track_count: 0,
+                latin: None,
+                character: false,
+            },
+            top_tracks: Vec::new(),
+            popular_tracks,
+            albums: Vec::new(),
+            singles_eps: Vec::new(),
+            liked: false,
+            discography: nikgob_view::DiscographyView { loading: true, error: None, albums: Vec::new() },
+        });
+        state
+    }
+
+    #[test]
+    fn artist_page_renders_unified_popular_tracks_and_discography_states() {
+        let ctx = artist_test_ctx();
+        let frame = test_frame();
+        let artist_id = ArtistId(Uuid::from_u128(42));
+        let lib_track = sample_lib_track(1, "Local Hit", false);
+        let stream_track = sample_stream_track("yt-hit", "Stream Hit");
+        let mut state = loading_artist(artist_id, vec![
+            SearchTrack::Library(lib_track.clone()),
+            SearchTrack::Stream(stream_track.clone()),
+        ]);
+        let loc = state.prefs.resolved_locale();
+        let det = i18n::detail_in(loc);
+        let labels = i18n::common_in(loc);
+        let mut time = 0.0;
+        let render = |state: &ViewState, time: &mut f64| {
+            page_step(&ctx, time, Vec::new(), |ui, cmds| {
+                artist(ui, frame, artist_id, state, cmds);
+            })
+        };
+
+        let (shapes, _) = render(&state, &mut time);
+        assert!(find_text(&shapes, det.popular_tracks).is_some());
+        let below = find_text(&shapes, det.not_in_library).unwrap();
+        assert!(find_text(&shapes, det.discography_loading).unwrap().y > below.y);
+        assert!(find_text(&shapes, "Kai Angel • In library • 2:45").is_some());
+        assert!(find_text(&shapes, "Kai Angel • Stream • 2:30").is_some());
+        let stream_pos = find_text(&shapes, "Stream Hit").expect("stream popular row");
+        let cmds = tap_page(&ctx, &mut time, stream_pos, |ui, out| {
+            artist(ui, frame, artist_id, &state, out);
+        });
+        assert_eq!(
+            cmds,
+            vec![Command::PlaySearch {
+                tracks: vec![SearchPick::Library(lib_track.id), SearchPick::Stream(stream_track.remote.clone())],
+                start: 1,
+                context: QueueOrigin::Artist("Kai Angel".into()),
+            }]
+        );
+
+        for (label, shuffle) in [(labels.play, false), (labels.shuffle, true)] {
+            let pos = find_text(&shapes, label).expect("artist action");
+            let cmds = tap_page(&ctx, &mut time, pos, |ui, out| {
+                artist(ui, frame, artist_id, &state, out);
+            });
+            assert_eq!(cmds, vec![Command::PlayArtist { id: artist_id, shuffle }]);
+        }
+
+        let SearchTrack::Stream(row) = &mut state.artist.as_mut().unwrap().popular_tracks[1] else { unreachable!() };
+        row.in_library = true;
+        row.has_local = true;
+        row.temporary = true;
+        let disco = &mut state.artist.as_mut().unwrap().discography;
+        disco.loading = false;
+        disco.error = Some("  network timeout  ".into());
+        let (shapes, _) = render(&state, &mut time);
+        assert!(find_text(&shapes, "Kai Angel • In library • 2:30").is_some());
+        let header = find_text(&shapes, det.discography_error).expect("localized header");
+        let detail = find_text(&shapes, "network timeout").expect("trimmed error");
+        let retry_pos = find_text(&shapes, det.discography_retry).expect("retry button");
+        assert!(header.y < detail.y && detail.y < retry_pos.y);
+        let cmds = tap_page(&ctx, &mut time, retry_pos, |ui, out| {
+            artist(ui, frame, artist_id, &state, out);
+        });
+        assert_eq!(cmds, vec![Command::LoadDiscography(artist_id)]);
+    }
+
+    #[test]
+    fn empty_artist_loads_popular_tracks_once_before_discography() {
+        let ctx = artist_test_ctx();
+        let id = ArtistId(Uuid::from_u128(43));
+        let mut state = loading_artist(id, Vec::new());
+        state.prefs.language = nikgob_view::LangPref::Ru;
+        let det = i18n::detail_in(state.prefs.resolved_locale());
+        let (shapes, cmds) = page_step(&ctx, &mut 0.0, Vec::new(), |ui, out| {
+            artist(ui, test_frame(), id, &state, out);
+        });
+        assert!(cmds.is_empty());
+        let popular = find_text(&shapes, det.popular_tracks).expect("popular tracks header");
+        let loading = find_text(&shapes, det.discography_loading).expect("loading indicator");
+        assert!(popular.y < loading.y);
+        assert!(find_text(&shapes, det.not_in_library).is_none());
+        assert_eq!(shapes.iter().filter(|s| {
+            matches!(&s.shape, egui::Shape::Text(txt) if txt.galley.text() == det.discography_loading)
+        }).count(), 1);
+    }
+
+    #[test]
+    fn stream_artist_page_renders_popular_tracks_and_plays_without_releases() {
+        let ctx = artist_test_ctx();
+        let frame = test_frame();
+        let artist_remote = RemoteId::new(nikgob_view::Service::Youtube, "UC-kai");
+        let target = StreamPage::Artist(artist_remote);
+        let t1 = sample_stream_track("yt-1", "Track One");
+        let t2 = sample_stream_track("yt-2", "Track Two");
+        let mut view = nikgob_view::StreamPageView::loading(target.clone());
+        view.loading = false;
+        view.title = "Kai Angel".into();
+        view.tracks = vec![t1.clone(), t2.clone()];
+        let mut state = ViewState::default();
+        state.stream_page = Some(view);
+
+        let loc = state.prefs.resolved_locale();
+        let mut time = 0.0;
+        let (shapes, _) = page_step(&ctx, &mut time, Vec::new(), |ui, cmds| {
+            stream(ui, frame, &target, &state, cmds);
+        });
+        assert!(find_text(&shapes, i18n::detail_in(loc).popular_tracks).is_some());
+        let play_pos = find_text(&shapes, i18n::common_in(loc).play).expect("play pill");
+        let cmds = tap_page(&ctx, &mut time, play_pos, |ui, cmds| {
+            stream(ui, frame, &target, &state, cmds);
+        });
+        assert_eq!(
+            cmds,
+            vec![Command::PlayStreamTracks {
+                tracks: vec![t1.remote.clone(), t2.remote.clone()],
+                start: 0,
+                context: QueueOrigin::Artist("Kai Angel".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn stream_artist_prefers_tracks_for_play_and_shuffle_then_falls_back_to_newest_album() {
+        let ctx = artist_test_ctx();
+        let remote = |id: &str| RemoteId::new(nikgob_view::Service::Youtube, id);
+        let target = StreamPage::Artist(remote("artist"));
+        let mut view = nikgob_view::StreamPageView::loading(target.clone());
+        view.loading = false;
+        view.title = "Kai Angel".into();
+        view.tracks = (1..=8)
+            .map(|n| sample_stream_track(&format!("yt-{n}"), &format!("Song {n}")))
+            .collect();
+        let original: Vec<_> = view.tracks.iter().map(|t| t.remote.clone()).collect();
+        view.albums = ["newest", "older"].map(|id| StreamAlbumCard {
+            remote: remote(id),
+            title: id.into(),
+            artist: view.title.clone(),
+            artists: Default::default(),
+            year: None,
+            release_type: ReleaseType::Album,
+            cover_url: None,
+            total_tracks: None,
+            release: None,
+            have: Default::default(),
+        }).into();
+        let mut state = ViewState::default();
+        state.stream_page = Some(view);
+        let labels = i18n::common_in(state.prefs.resolved_locale());
+        let mut time = 0.0;
+        for with_tracks in [true, false] {
+            if !with_tracks {
+                state.stream_page.as_mut().unwrap().tracks.clear();
+            }
+            let draw = |ui: &mut Ui, cmds: &mut Vec<Command>| {
+                stream(ui, test_frame(), &target, &state, cmds);
+            };
+            let (shapes, _) = page_step(&ctx, &mut time, Vec::new(), draw);
+            for (label, shuffle) in [(labels.play, false), (labels.shuffle, true)] {
+                let pos = find_text(&shapes, label).expect("stream artist action");
+                let cmds = tap_page(&ctx, &mut time, pos, draw);
+                let expected = if with_tracks {
+                    let mut tracks = original.clone();
+                    if shuffle {
+                        nikgob_core::fisher_yates_shuffle(&mut tracks, time.to_bits() ^ 0x9e37_79b9_7f4a_7c15);
+                        assert_ne!(tracks, original);
+                    }
+                    Command::PlayStreamTracks { tracks, start: 0, context: QueueOrigin::Artist("Kai Angel".into()) }
+                } else {
+                    Command::PlayStreamAlbum { id: remote("newest"), start: None, shuffle }
+                };
+                assert_eq!(cmds, vec![expected]);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_track_menu_dispatches_radio_share_library_and_playlist_actions() {
+        let mut state = ViewState::default();
+        state.prefs.language = nikgob_view::LangPref::En;
+        let list = PlaylistId(Uuid::from_u128(17));
+        let card = |id, name: &str, pinned| nikgob_view::PlaylistCard {
+            id,
+            name: name.into(),
+            cover: None,
+            covers: Vec::new(),
+            track_count: 0,
+            pinned,
+            cover_mode: Default::default(),
+            service: None,
+        };
+        state.library.playlists = vec![
+            card(LIKED_PLAYLIST, "Duplicate", false),
+            card(PlaylistId(Uuid::from_u128(18)), "Pinned", true),
+            card(list, "Road trip", false),
+        ];
+        let loc = state.prefs.resolved_locale();
+        let m = i18n::menus_in(loc);
+        let liked = i18n::pages_in(loc).liked_short;
+        let mut song = sample_stream_track("yt-menu", "Menu track");
+        let remote = song.remote.clone();
+        let pick = |song: &StreamTrackRow, label: &str, playlist: Option<&str>| {
+            let ctx = artist_test_ctx();
+            let mut time = 0.0;
+            let row = Rect::from_min_size(pos2(0.0, 100.0), vec2(test_frame().rect.width(), rows::ROW_H));
+            let draw = |ui: &mut Ui, out: &mut Vec<Command>| {
+                stream_track_row(
+                    ui, row, Id::new("menu-test"), song, false, 0, None, &state,
+                    || Command::TogglePlay, out, &mut PageOut::default(),
+                );
+            };
+            let settle = |time: &mut f64| {
+                // Advance the sheet spring, then let its hit targets catch up.
+                *time += 1.0;
+                let _ = page_step(&ctx, time, Vec::new(), draw);
+                page_step(&ctx, time, Vec::new(), draw).0
+            };
+            let _ = page_step(&ctx, &mut time, Vec::new(), draw);
+            let more = pos2(row.right() - 28.0, row.center().y);
+            assert!(tap_page(&ctx, &mut time, more, draw).is_empty());
+            let menu = settle(&mut time);
+            let at = find_text(&menu, label).unwrap_or_else(|| panic!("missing action {label}"));
+            let cmds = tap_page(&ctx, &mut time, at, draw);
+            let Some(name) = playlist else { return cmds };
+            assert!(cmds.is_empty());
+            // The picker opens on the pass after the first menu closes.
+            let _ = page_step(&ctx, &mut time, Vec::new(), draw);
+            let picker = settle(&mut time);
+            for hidden in ["Pinned", "Duplicate", m.to_playlist] {
+                assert!(find_text(&picker, hidden).is_none());
+            }
+            assert!(find_text(&picker, liked).is_some());
+            let at = find_text(&picker, name).expect("playlist choice");
+            tap_page(&ctx, &mut time, at, draw)
+        };
+        assert_eq!(
+            pick(&song, m.radio_by_track, None),
+            vec![Command::StartRadio { seed: RadioSeed::Stream(remote.clone()) }]
+        );
+        assert_eq!(
+            pick(&song, m.share, None),
+            vec![Command::Share(nikgob_view::ShareTarget::StreamTrack(remote.clone()))]
+        );
+        assert_eq!(
+            pick(&song, m.to_library, None),
+            vec![Command::StreamInLibrary { track: remote.clone(), on: true }]
+        );
+        assert_eq!(
+            pick(&song, m.to_playlist, Some("Road trip")),
+            vec![Command::AddStreamToPlaylist(list, vec![remote.clone()])]
+        );
+        assert_eq!(
+            pick(&song, m.to_playlist, Some(liked)),
+            vec![Command::LikeStream { track: remote, on: true }]
+        );
+        let track = TrackId(Uuid::from_u128(19));
+        song.track = Some(track);
+        song.in_library = true;
+        assert_eq!(
+            pick(&song, m.out_of_library, None),
+            vec![Command::TrackInLibrary { track, on: false }]
+        );
+        assert_eq!(
+            pick(&song, m.radio_by_track, None),
+            vec![Command::StartRadio { seed: RadioSeed::Track(track) }]
+        );
     }
 }

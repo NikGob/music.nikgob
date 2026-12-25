@@ -7,12 +7,34 @@
 	import Snackbar, { type Toast } from '$lib/components/Snackbar.svelte';
 	import ThemeToggle from '$lib/components/ThemeToggle.svelte';
 	import { useLocale } from '$lib/locale.svelte';
-	import { buildMeshPairDeepLink, normalizeMeshTicket } from '$lib/mesh-pair';
+	import {
+		buildAndroidPairIntent,
+		buildMeshPairDeepLink,
+		isAndroidUserAgent,
+		parseMeshTicket,
+		type ParsedMeshTicket
+	} from '$lib/mesh-pair';
 
 	const i18n = useLocale();
-	let ticket = $state<string | null>(null);
-	let hasInvitation = $state(false);
-	const deepLink = $derived(buildMeshPairDeepLink(ticket));
+	let parsed = $state<ParsedMeshTicket | null>(null);
+	let hasTicket = $state(false);
+	const deepLink = $derived(buildMeshPairDeepLink(parsed?.ticket));
+	// Chrome on Android hands a link to the installed app reliably only from an
+	// intent URI tapped by the user (sideloaded builds and App Links that are not
+	// verified yet land here). Without the app it falls back to the releases page,
+	// which never sees the ticket. Other platforms keep the nikgob:// link.
+	const isAndroid = isAndroidUserAgent(
+		typeof navigator !== 'undefined' ? navigator.userAgent : undefined
+	);
+	const openHref = $derived(isAndroid ? buildAndroidPairIntent(parsed?.ticket) : deepLink);
+	const isJoin = $derived(parsed?.kind === 'join');
+	const title = $derived(
+		!parsed ? i18n.t.pairTitle : isJoin ? i18n.t.pairJoinTitle : i18n.t.pairInviteTitle
+	);
+	const subtitle = $derived(isJoin ? i18n.t.pairJoinSubtitle : i18n.t.pairInviteSubtitle);
+	const copyLabel = $derived(isJoin ? i18n.t.pairCopyCode : i18n.t.pairCopyInvitation);
+	const copyFailed = $derived(isJoin ? i18n.t.pairCopyCodeFailed : i18n.t.pairCopyFailed);
+	const privacyHint = $derived(isJoin ? i18n.t.pairJoinPrivacyHint : i18n.t.pairPrivacyHint);
 
 	let toast = $state<Toast | null>(null);
 	let toastSeq = 0;
@@ -47,8 +69,9 @@
 		}
 	}
 
-	async function copyInvitation(): Promise<void> {
-		if (!ticket) return;
+	async function copyTicket(): Promise<void> {
+		if (!parsed) return;
+		const { ticket } = parsed;
 		const attempt = ++copyAttempt;
 		let ok = false;
 		try {
@@ -60,10 +83,10 @@
 			// A browser may expose the Clipboard API but deny the write.
 		}
 
-		// The invitation may have changed while waiting for clipboard permission.
+		// The ticket may have changed while waiting for clipboard permission.
 		if (attempt !== copyAttempt) return;
 		copied = ok || legacyCopy(ticket);
-		notify(copied ? i18n.t.pairCopied : i18n.t.pairCopyFailed);
+		notify(copied ? i18n.t.pairCopied : copyFailed);
 		clearTimeout(copyReset);
 		if (copied) copyReset = setTimeout(() => (copied = false), 1800);
 	}
@@ -75,26 +98,39 @@
 			copyAttempt++;
 		}
 
-		function readInvitation(): void {
+		function consumeCapturedHash(): string {
+			const captured = window.__nikgobPairHash;
+			if (captured !== undefined) {
+				delete window.__nikgobPairHash;
+				return captured;
+			}
+			return '';
+		}
+
+		function readTicket(initial = false): void {
 			cancelPending();
-			const raw = window.location.hash || new URLSearchParams(window.location.search).get('t');
-			ticket = normalizeMeshTicket(raw);
-			hasInvitation = Boolean(raw);
+			const captured = initial ? consumeCapturedHash() : '';
+			const raw = window.location.hash || captured;
 			try {
 				history.replaceState(null, '', window.location.pathname);
 			} catch {
 				// Pairing still works when the browser blocks history changes.
 			}
+			parsed = parseMeshTicket(raw);
+			hasTicket = Boolean(raw);
 			copied = false;
 			toast = null;
 		}
 
-		readInvitation();
-		window.addEventListener('hashchange', readInvitation);
+		const onHashChange = () => readTicket(false);
+		readTicket(true);
+		window.addEventListener('hashchange', onHashChange);
 
-		// Only the initial invitation can launch automatically.
+		// Only the initial ticket can launch automatically, and only off Android:
+		// Android must rely on the user-tapped package-restricted intent:// button
+		// instead of an automatic nikgob:// redirect that bypasses package pinning.
 		const initialDeepLink = deepLink;
-		if (initialDeepLink) {
+		if (initialDeepLink && !isAndroid) {
 			launchTimer = setTimeout(() => {
 				if (deepLink !== initialDeepLink) return;
 				onOpen();
@@ -104,14 +140,14 @@
 
 		return () => {
 			cancelPending();
-			window.removeEventListener('hashchange', readInvitation);
+			window.removeEventListener('hashchange', onHashChange);
 		};
 	});
 </script>
 
 <svelte:head>
-	<title>{i18n.t.pairTitle} · music.nikgob</title>
-	<meta name="description" content={i18n.t.pairDescription} />
+	<title>{title} · music.nikgob</title>
+	<meta name="description" content={parsed ? subtitle : i18n.t.pairDescription} />
 	<meta name="referrer" content="no-referrer" />
 	<meta name="robots" content="noindex, nofollow" />
 </svelte:head>
@@ -119,7 +155,7 @@
 <main class="page">
 	<section class="card">
 		<header class="bar">
-			<a class="brand" href="/" aria-label={i18n.t.brandHomeAria}>
+			<a class="brand" href="/" data-sveltekit-reload aria-label={i18n.t.brandHomeAria}>
 				<Logo size={28} />
 				<span class="brand-name">music.nikgob</span>
 			</a>
@@ -133,28 +169,33 @@
 			<div class="emblem" aria-hidden="true">
 				<NikGobMark size={46} />
 			</div>
-			<h1 class="title">{i18n.t.pairTitle}</h1>
+			<div class="intro">
+				<h1 class="title">{title}</h1>
+				{#if deepLink}
+					<p class="subtitle">{subtitle}</p>
+				{/if}
+			</div>
 
 			{#if deepLink}
 				<div class="actions">
-					<a class="btn btn-filled state press cta" href={deepLink} onclick={onOpen}>
+					<a class="btn btn-filled state press cta" href={openHref} onclick={onOpen}>
 						<Logo size={22} />
 						<span>{i18n.t.pairOpenApp}</span>
 					</a>
 					<button
 						type="button"
 						class="btn btn-tonal state press secondary-cta"
-						onclick={copyInvitation}
+						onclick={copyTicket}
 					>
 						<Icon name={copied ? 'check' : 'copy'} size={20} />
-						<span>{copied ? i18n.t.pairCopied : i18n.t.pairCopyInvitation}</span>
+						<span>{copied ? i18n.t.pairCopied : copyLabel}</span>
 					</button>
 				</div>
 
-				<p class="hint">{i18n.t.pairPrivacyHint}</p>
+				<p class="hint">{privacyHint}</p>
 			{:else}
-				<p class="hint fallback" class:invalid={hasInvitation}>
-					{hasInvitation ? i18n.t.pairInvalidHint : i18n.t.pairEmptyHint}
+				<p class="hint fallback" class:invalid={hasTicket}>
+					{hasTicket ? i18n.t.pairInvalidHint : i18n.t.pairEmptyHint}
 				</p>
 			{/if}
 		</div>
@@ -267,6 +308,12 @@
 		--md-surface-container-low: var(--md-primary-container);
 	}
 
+	.intro {
+		display: grid;
+		justify-items: center;
+		gap: 8px;
+	}
+
 	.title {
 		font-size: clamp(1.625rem, 6.8vw, 2rem);
 		font-weight: 760;
@@ -320,6 +367,7 @@
 		border-radius: 16px;
 	}
 
+	.subtitle,
 	.hint {
 		max-inline-size: 40ch;
 		font-size: 0.875rem;

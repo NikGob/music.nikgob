@@ -6,16 +6,18 @@
 //! 2. recording MBID, AcoustID id or ISRC match a track that lives on the same
 //!    release, has no release, or has no local file (a stream-only track the
 //!    user liked). The same recording on a compilation is a different track,
-//!    and a stream-only track whose length differs by more than
-//!    [`DURATION_SLACK_MS`] is not matched silently (see [`stream_doubt`]);
+//!    and a stream-only track must agree in version and length (see
+//!    [`stream_doubt`]);
 //! 3. one of the job's [`ImportTargets`] (the wishlist item it was downloaded
 //!    for) has this title (or this number and a similar title) and length;
 //! 4. a stream-only track (liked from Spotify / YouTube, no file yet) has the
 //!    same artist and title (or the title with and without its romanization,
-//!    «夏子 - Natsuko» and «夏子») and a length within [`DURATION_SLACK_MS`]:
+//!    «夏子 - Natsuko» and «夏子») and a length within [`DURATION_SLACK_MS`]
+//!    or [`SAME_RELEASE_DURATION_SLACK_MS`] on the same release:
 //!    the file attaches to that track id, so playlists, likes and history stay;
 //! 5. inside the same release: the Chromaprint fingerprints are alike, or, when
 //!    a fingerprint is missing on either side, the title and track number agree.
+//!    Tracks without a local file must also agree in length when known.
 //!
 //! Then [`decide`] compares `quality_score`: higher replaces the active file
 //! (the track id stays), equal or lower is a duplicate.
@@ -25,7 +27,7 @@ use std::path::{Path, PathBuf};
 
 use nikgob_core::clip_title::same_dual_title;
 use nikgob_core::model::{ReleaseId, Source, Track, TrackId, WishlistId};
-use nikgob_library::Library;
+use nikgob_library::{Library, version_pair};
 use nikgob_metadata::text::{album_key, artist_key, similarity, title_key};
 
 use crate::analysis::{Fingerprint, SAME_RECORDING_SIMILARITY, fingerprint_similarity};
@@ -79,7 +81,10 @@ pub fn decide(existing: Option<Existing>, incoming_score: i32) -> Decision {
 
 /// How far (ms) the length of a file may be from a stream track's to be the
 /// same recording.
-pub const DURATION_SLACK_MS: u32 = 3_000;
+pub use nikgob_library::DURATION_SLACK_MS;
+
+/// Allow a little more padding when the file and stream share a release.
+pub use nikgob_library::SAME_RELEASE_DURATION_SLACK_MS;
 
 /// Title similarity (0..=1) a file needs to match one of its job's targets.
 const TARGET_TITLE_SIMILARITY: f64 = 0.85;
@@ -173,7 +178,15 @@ fn existing_of(lib: &Library, track: Track) -> Result<Existing> {
 
 /// `Some(true)` when both lengths are known and within the slack.
 fn duration_close(a: Option<u32>, b: Option<u32>) -> Option<bool> {
-    Some(a?.abs_diff(b?) <= DURATION_SLACK_MS)
+    duration_close_within(a, b, DURATION_SLACK_MS)
+}
+
+fn duration_close_within(a: Option<u32>, b: Option<u32>, slack_ms: u32) -> Option<bool> {
+    Some(a?.abs_diff(b?) <= slack_ms)
+}
+
+fn stream_slack(same_release: bool) -> u32 {
+    if same_release { SAME_RELEASE_DURATION_SLACK_MS } else { DURATION_SLACK_MS }
 }
 
 /// The track is on another album than `release`, the file's album the
@@ -197,7 +210,8 @@ fn same_song(track: &Track, id: &Identity) -> bool {
     let (have, want) = (title_key(&track.title), title_key(&id.title));
     let same_title = !have.base.is_empty() && have == want
         || same_dual_title(&track.title, &id.title, title_key);
-    if !same_title {
+    // title_key strips some version labels, including "Radio Edit".
+    if !same_title || version_pair(&track.title, &id.title) {
         return false;
     }
     let (a, b) = (artist_key(&track.artist_credit.display()), artist_key(&id.artist_line));
@@ -222,7 +236,7 @@ fn target_match(lib: &Library, inc: &Incoming<'_>) -> Result<Option<Track>> {
     for &tid in inc.targets {
         let Some(track) = lib.get_track(tid)? else { continue };
         let have = title_key(&track.title);
-        if have.variant != want.variant {
+        if have.variant != want.variant || version_pair(&track.title, &id.title) {
             continue;
         }
         let sim = similarity(&have.base, &want.base);
@@ -249,7 +263,8 @@ fn stream_match(lib: &Library, inc: &Incoming<'_>, release: Option<ReleaseId>) -
         if !same_song(&track, inc.identity) || elsewhere(&track, release) {
             continue;
         }
-        let fits = match duration_close(track.duration_ms, inc.duration_ms) {
+        let slack = stream_slack(release.is_some() && track.release_id == release);
+        let fits = match duration_close_within(track.duration_ms, inc.duration_ms, slack) {
             Some(close) => close,
             None => same_album(lib, &track, inc.identity)?,
         };
@@ -322,11 +337,14 @@ pub(crate) fn find_existing(store: &mut Store, inc: &Incoming<'_>) -> Result<Opt
         }
         let same_release = track.release_id.is_some() && track.release_id == release;
         let ex = existing_of(&lib, track)?;
-        if is_stream_only(&lib, &ex)?
-            && duration_close(ex.track.duration_ms, inc.duration_ms) == Some(false)
-        {
-            // Another version of a liked stream track: asked about instead.
-            continue;
+        if is_stream_only(&lib, &ex)? {
+            let slack = stream_slack(same_release);
+            if duration_close_within(ex.track.duration_ms, inc.duration_ms, slack) == Some(false)
+                || version_pair(&ex.track.title, &id.title)
+            {
+                // Step 5 applies the same checks, so this id can stay in seen.
+                continue;
+            }
         }
         // A track without a file takes it, unless it has an album of its
         // own and the file's album is another one the library has.
@@ -355,8 +373,14 @@ pub(crate) fn find_existing(store: &mut Store, inc: &Incoming<'_>) -> Result<Opt
             continue;
         }
         let have = title_key(&row.title);
-        let title_same = have.base == want.base && have.variant == want.variant;
-        let num_same = id.track_no != 0 && row.track_no == id.track_no && row.disc_no == id.disc_no;
+        let num_same = id.track_no != 0
+            && row.track_no == id.track_no
+            && row.disc_no.max(1) == id.disc_no.max(1);
+        let title_same = (!have.base.is_empty() && have == want)
+            || same_dual_title(&row.title, &id.title, title_key)
+            || (!have.base.is_empty()
+                && !want.base.is_empty()
+                && nikgob_core::translit::same_translit(&have.base, &want.base));
         if !(title_same || num_same) {
             continue;
         }
@@ -364,8 +388,25 @@ pub(crate) fn find_existing(store: &mut Store, inc: &Incoming<'_>) -> Result<Opt
             continue;
         };
         let ex = existing_of(&lib, track)?;
-        let their_fp = ex.local.as_ref().and_then(stored_fingerprint);
-        let matches = match (inc.fingerprint, their_fp) {
+        let Some(local) = &ex.local else {
+            if have.variant != want.variant || version_pair(&row.title, &id.title) {
+                continue;
+            }
+            let close = duration_close_within(ex.track.duration_ms, inc.duration_ms, SAME_RELEASE_DURATION_SLACK_MS);
+            if title_same && (num_same || id.track_no == 0 || row.track_no == 0) && close != Some(false)
+                || num_same && close == Some(true) && same_song(&ex.track, id)
+            {
+                return Ok(Some(ex));
+            }
+            continue;
+        };
+        // Existing files keep the original title and disc checks before comparing prints.
+        let title_same = !have.base.is_empty() && have == want;
+        let num_same = num_same && row.disc_no == id.disc_no;
+        if !(title_same || num_same) {
+            continue;
+        }
+        let matches = match (inc.fingerprint, stored_fingerprint(local)) {
             (Some(mine), Some(theirs)) => {
                 fingerprint_similarity(mine, &theirs) >= SAME_RECORDING_SIMILARITY
             }
@@ -421,6 +462,12 @@ mod tests {
 
     fn score_of(codec: Codec, kbps: Option<u32>, rate: u32, depth: Option<u8>, fake: bool) -> i32 {
         quality_score(&codec, kbps, Some(rate), depth, fake)
+    }
+
+    fn add_stream(store: &mut Store, id: &Identity, duration_ms: u32) -> TrackId {
+        let tid = add(store, id, Codec::Opus, 0, false);
+        assert!(store.library().fill_duration(tid, duration_ms).unwrap());
+        tid
     }
 
     #[test]
@@ -577,6 +624,110 @@ mod tests {
     }
 
     #[test]
+    fn forever_opus_adds_a_source_to_the_same_release_stream() {
+        let file = identity_from_tags(
+            &TagSet {
+                title: Some("FOREVER (The Full Version)".into()),
+                artist: Some("AJ Dispirito".into()),
+                album: Some("FOREVER (The Full Version)".into()),
+                track_no: Some(1),
+                ..TagSet::default()
+            },
+            Path::new("01 FOREVER.opus"),
+        );
+        let inc = Incoming {
+            identity: &file,
+            tag_track_id: None,
+            fingerprint: None,
+            targets: &[],
+            duration_ms: Some(310_000),
+        };
+        let score = score_of(Codec::Opus, Some(160), 48_000, None, false);
+        for duration_ms in [311_000, 314_000, 315_000] {
+            let mut store = Store::new(Library::open_in_memory().unwrap());
+            let tid = add_stream(&mut store, &file, duration_ms);
+            let found = find_existing(&mut store, &inc).unwrap().expect("stream track");
+            assert_eq!(found.track.id, tid, "{duration_ms} ms");
+            assert!(matches!(decide(Some(found), score), Decision::AddSource(_)));
+        }
+    }
+
+    #[test]
+    fn stream_duration_slack_depends_on_a_known_shared_release() {
+        let mut store = Store::new(Library::open_in_memory().unwrap());
+        let mut stream = identity("Song", 1, "Album");
+        stream.recording_mbid = Some("rec-1".into());
+        let tid = add_stream(&mut store, &stream, 315_000);
+        let mut find = |file: &Identity, ms| {
+            let inc = Incoming {
+                identity: file,
+                tag_track_id: None,
+                fingerprint: None,
+                targets: &[],
+                duration_ms: Some(ms),
+            };
+            find_existing(&mut store, &inc).unwrap().map(|ex| ex.track.id)
+        };
+        let mut file = stream.clone();
+        file.title = "Translated title".into();
+        assert_eq!(find(&file, 310_000), Some(tid), "external id");
+        assert_eq!(find(&stream, 309_999), None, "external id cannot override length");
+        let mut file = identity("Song", 2, "Album");
+        assert_eq!(find(&file, 310_000), Some(tid), "artist and title alone");
+        file.track_no = 1;
+        assert_eq!(find(&file, 309_999), None, "album position cannot override length");
+        file.album = Some("Unknown album".into());
+        assert_eq!(find(&file, 311_999), None);
+        assert_eq!(find(&file, 312_000), Some(tid));
+        file.recording_mbid = stream.recording_mbid;
+        assert_eq!(find(&file, 311_999), None, "external id on an unknown album");
+    }
+
+    #[test]
+    fn same_release_fileless_row_accepts_dual_titles_on_the_default_disc() {
+        let mut store = Store::new(Library::open_in_memory().unwrap());
+        let stream = identity("夏子 - Natsuko", 1, "Album");
+        let tid = add_stream(&mut store, &stream, 314_000);
+        // A different track credit forces matching by release and position.
+        let mut file = identity("夏子", 1, "Album");
+        file.album_artist = Some(stream.artist_line);
+        file.artist_line = "別の名前".into();
+        file.disc_no = 0;
+        for (duration_ms, expected) in [(None, Some(tid)), (Some(310_000), Some(tid)), (Some(308_999), None)] {
+            let inc = Incoming {
+                identity: &file,
+                tag_track_id: None,
+                fingerprint: None,
+                targets: &[],
+                duration_ms,
+            };
+            assert_eq!(find_existing(&mut store, &inc).unwrap().map(|e| e.track.id), expected);
+        }
+    }
+
+    #[test]
+    fn stream_versions_stay_separate_even_with_matching_ids_or_targets() {
+        let mut store = Store::new(Library::open_in_memory().unwrap());
+        let mut stream = identity("Song", 1, "Album");
+        stream.recording_mbid = Some("rec-1".into());
+        let tid = add_stream(&mut store, &stream, 310_000);
+        for version in ["Live", "Remix", "Instrumental", "Acoustic", "TV Size", "Radio Edit", "Karaoke", "Demo"] {
+            let mut file = identity(&format!("Song ({version})"), 1, "Album");
+            for mbid in [None, stream.recording_mbid.clone()] {
+                file.recording_mbid = mbid;
+                let inc = Incoming {
+                    identity: &file,
+                    tag_track_id: None,
+                    fingerprint: None,
+                    targets: &[tid],
+                    duration_ms: Some(310_000),
+                };
+                assert!(find_existing(&mut store, &inc).unwrap().is_none(), "{version}");
+            }
+        }
+    }
+
+    #[test]
     fn own_track_id_wins() {
         let mut store = Store::new(Library::open_in_memory().unwrap());
         let tid = add(&mut store, &identity("Song", 1, "Album"), Codec::Flac, 900, true);
@@ -620,5 +771,59 @@ mod tests {
         assert!(matches!(decide(existing(), hires), Decision::Upgrade(_)));
         assert!(matches!(decide(existing(), mp3_128), Decision::Duplicate(_)));
         assert!(matches!(decide(existing(), fake), Decision::Duplicate(_)), "fake FLAC is worse than MP3 320");
+    }
+
+    #[test]
+    fn empty_base_punctuation_and_distinct_versions_never_collide_in_same_release() {
+        let mut store = Store::new(Library::open_in_memory().unwrap());
+        // Punctuation-only titles both fold to empty base; track_no == 0 must not collide.
+        let dots_stream = identity("...", 0, "Punctuation");
+        add_stream(&mut store, &dots_stream, 180_000);
+        let qmarks = identity("???", 0, "Punctuation");
+        let inc = Incoming {
+            identity: &qmarks,
+            tag_track_id: None,
+            fingerprint: None,
+            targets: &[],
+            duration_ms: Some(180_000),
+        };
+        assert!(find_existing(&mut store, &inc).unwrap().is_none(), "... vs ??? stream");
+
+        // Local file punctuation-only titles with track_no == 0 must not collide either.
+        add(&mut store, &identity("---", 0, "Punctuation Local"), Codec::Flac, 900, true);
+        let bangs = identity("!!!", 0, "Punctuation Local");
+        let inc = Incoming {
+            identity: &bangs,
+            tag_track_id: None,
+            fingerprint: None,
+            targets: &[],
+            duration_ms: Some(180_000),
+        };
+        assert!(find_existing(&mut store, &inc).unwrap().is_none(), "--- vs !!! local");
+
+        // Distinct language / explicit / mono / bonus versions stay separate.
+        for (existing_title, incoming_title) in [
+            ("Song (Japanese Version)", "Song (English Version)"),
+            ("Song (Alternate Version)", "Song (Original Version)"),
+            ("Song (Explicit)", "Song (Clean)"),
+            ("Song (Mono)", "Song (Stereo)"),
+            ("Song (Bonus Track)", "Song"),
+            ("Song (1)", "Song (2)"),
+        ] {
+            let mut store = Store::new(Library::open_in_memory().unwrap());
+            add_stream(&mut store, &identity(existing_title, 0, "Editions"), 200_000);
+            let incoming = identity(incoming_title, 0, "Editions");
+            let inc = Incoming {
+                identity: &incoming,
+                tag_track_id: None,
+                fingerprint: None,
+                targets: &[],
+                duration_ms: Some(200_000),
+            };
+            assert!(
+                find_existing(&mut store, &inc).unwrap().is_none(),
+                "{existing_title} vs {incoming_title}"
+            );
+        }
     }
 }

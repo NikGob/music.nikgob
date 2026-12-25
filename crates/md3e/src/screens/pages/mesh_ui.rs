@@ -7,7 +7,8 @@ use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use nikgob_core::i18n;
 use nikgob_shapes::MaterialShape;
 use nikgob_view::{
-    Command, FAVORITES_CAP_DEFAULT, FAVORITES_CAP_MAX_GB, FAVORITES_CAP_MIN_GB, KeepMasters, LIKED_PLAYLIST, MeshKind, MeshNodeView, MeshPins, MeshTransfer,
+    Command, FAVORITES_CAP_DEFAULT, FAVORITES_CAP_MAX_GB, FAVORITES_CAP_MIN_GB, KeepMasters, LIKED_PLAYLIST, MeshKind, MeshNodeView, MeshPairing, MeshPairingError,
+    MeshPendingKind, MeshPins, MeshTransfer, PendingMeshJoin,
     MeshProfile, MeshScope, MeshView, PlaylistId, StorageView, ViewState, free_in, size_in,
 };
 
@@ -15,7 +16,7 @@ use crate::{
     Icon, Theme, TypeRole,
     components::{
         Button, Checkbox, ConnectedGroup, Dialog, DialogAction, Divider, Equalizer, FilterChip,
-        Menu, MenuItem, Size, Slider, Style, Switch, TextField, anim,
+        LoadingIndicator, Menu, MenuItem, Size, Slider, Style, Switch, TextField, anim,
     },
     tokens::state,
 };
@@ -26,11 +27,69 @@ pub(crate) const LOW_FREE: u64 = 2 * GB;
 /// How long a «Гость» clicked shows its new place before the ring has it.
 const SENT_S: f64 = 3.0;
 
-/// A confirmed invitation waiting for Mesh to start.
-struct QueuedJoin {
-    seq: u64,
-    ticket: String,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueuedJoinAction {
+    Join,
+    LeaveAndJoin,
+    Merge,
+    Admit { scope: MeshScope },
+}
+
+/// Keep the same ticket and scope through startup, pairing and retries.
+struct ActiveJoin {
+    pending: PendingMeshJoin,
+    action: QueuedJoinAction,
     saw_enabled: bool,
+    waiting_mesh_start: bool,
+    working: bool,
+    error: Option<MeshPairingError>,
+    stale_pairing: Option<MeshPairing>,
+}
+
+impl ActiveJoin {
+    fn start(&mut self, m: &MeshView, out: &mut Vec<Command>) {
+        self.saw_enabled = m.enabled;
+        self.waiting_mesh_start = !m.enabled || !m.running || m.error.is_some();
+        self.working = !self.waiting_mesh_start;
+        self.error = None;
+        self.stale_pairing = super::add_device::previous_result(m);
+        if self.working {
+            let ticket = self.pending.ticket.clone();
+            out.push(match self.action {
+                QueuedJoinAction::Join => Command::MeshJoin { ticket },
+                QueuedJoinAction::LeaveAndJoin => Command::MeshLeaveAndJoin { ticket },
+                QueuedJoinAction::Merge => Command::MeshMergeInto { ticket },
+                QueuedJoinAction::Admit { scope } => Command::MeshAdmitJoinTicket { ticket, scope },
+            });
+        } else if !m.enabled {
+            out.push(Command::MeshSetEnabled(true));
+        }
+    }
+
+    /// Ignore results that predate this attempt, including a failure still
+    /// visible on the frame the user retries.
+    fn succeeded(&mut self, pairing: &MeshPairing, out: &mut Vec<Command>) -> bool {
+        if self.stale_pairing.as_ref() == Some(pairing) {
+            return false;
+        }
+        self.stale_pairing = None;
+        let error = match pairing {
+            MeshPairing::Idle | MeshPairing::WaitingCode { .. } => return false,
+            MeshPairing::Working => {
+                self.working = true;
+                self.error = None;
+                return false;
+            }
+            MeshPairing::Done { .. } => return true,
+            MeshPairing::Failed(error) => error.clone(),
+            MeshPairing::FailedWrongCode => MeshPairingError::Refused(nikgob_view::MeshRefusal::WrongCode),
+        };
+        self.working = false;
+        self.error = Some(error);
+        self.stale_pairing = Some(pairing.clone());
+        out.push(Command::MeshClearPairing);
+        false
+    }
 }
 
 /// What the devices' surfaces keep between frames: the dialogs and the
@@ -46,11 +105,11 @@ pub(crate) struct MeshUi {
     open_cloud_backup: bool,
     confirm_leave: bool,
     confirm_rotate: bool,
-    /// The runtime owns the ticket until the user confirms.
+    /// The runtime owns the ticket until pairing succeeds or the user dismisses it.
     pending_join: Option<u64>,
     answered_join: Option<u64>,
-    /// Confirmed ticket waiting for `state.mesh.running` before dispatching `MeshJoin`.
-    queued_join: Option<QueuedJoin>,
+    active_join: Option<ActiveJoin>,
+    join_confirm_leave: Option<u64>,
     rename: Option<Rename>,
     favorites: Option<Favorites>,
     /// The forget asked about whose answer went (until the view drops it).
@@ -79,6 +138,8 @@ impl MeshUi {
     }
 
     fn clear_join(&mut self, out: &mut Vec<Command>) {
+        self.active_join = None;
+        self.join_confirm_leave = None;
         if let Some(seq) = self.pending_join.take() {
             self.answered_join = Some(seq);
             out.push(Command::ClearPendingMeshJoin { seq });
@@ -88,7 +149,8 @@ impl MeshUi {
     /// True while any mesh dialog, pairing sheet, or device passport is open.
     pub(crate) fn has_overlay(&self) -> bool {
         self.pending_join.is_some()
-            || self.queued_join.is_some()
+            || self.active_join.is_some()
+            || self.join_confirm_leave.is_some()
             || self.settings_open
             || self.confirm_leave
             || self.confirm_rotate
@@ -100,13 +162,17 @@ impl MeshUi {
             || self.map.is_open()
     }
 
+    pub(crate) fn has_overlay_for(&self, ctx: &egui::Context, state: &ViewState) -> bool {
+        self.has_overlay() || (!crate::is_phone(ctx) && state.pending_mesh_join.as_ref().is_some_and(|p| self.answered_join != Some(p.seq)))
+    }
+
     /// Closes the topmost open mesh dialog/window/passport. True when one closed.
     pub(crate) fn close_overlay(&mut self, out: &mut Vec<Command>) -> bool {
-        if self.pending_join.is_some() {
+        if self.pending_join.is_some() || self.active_join.is_some() {
+            if self.active_join.as_ref().is_some_and(|a| a.working) {
+                out.push(Command::MeshClearPairing);
+            }
             self.clear_join(out);
-            return true;
-        }
-        if self.queued_join.take().is_some() {
             return true;
         }
         if std::mem::take(&mut self.confirm_rotate)
@@ -206,14 +272,19 @@ pub(crate) struct Look {
 
 /// This device's name: the one set in Settings, else its own, else
 /// «Этот компьютер».
+#[cfg(test)]
 pub(crate) fn this_name(m: &MeshView) -> &str {
+    this_name_in(i18n::Locale::Ru, m)
+}
+
+pub(crate) fn this_name_in(loc: i18n::Locale, m: &MeshView) -> &str {
     let set = m.name_setting.trim();
     if !set.is_empty() {
         set
     } else if !m.this.name.is_empty() {
         m.this.name.as_str()
     } else {
-        nikgob_core::i18n::mesh().this_computer
+        i18n::mesh_in(loc).this_computer
     }
 }
 
@@ -298,8 +369,12 @@ pub(crate) fn fraction_in(loc: nikgob_core::i18n::Locale, used: u64, cap: u64) -
 }
 
 /// «1,2 из 27,6 ГБ»: how much of the files on their way came.
+#[cfg(test)]
 pub(crate) fn transfer_line(t: &MeshTransfer) -> String {
-    let loc = nikgob_core::i18n::locale();
+    transfer_line_in(i18n::Locale::Ru, t)
+}
+
+pub(crate) fn transfer_line_in(loc: i18n::Locale, t: &MeshTransfer) -> String {
     let (d, w) = (size_in(loc, t.done), size_in(loc, t.total));
     let of = nikgob_core::i18n::mesh_in(loc).size_of;
     match (d.rsplit_once(' '), w.rsplit_once(' ')) {
@@ -330,8 +405,13 @@ pub(crate) fn copy_goal(p: MeshProfile, here: &StorageView) -> Option<u64> {
 /// whole goal alone gives the storage line; else while files come, how far
 /// they got; else what it holds. A nearly full disk says so before
 /// anything.
+#[cfg(test)]
 pub(crate) fn node_bar_and_line(n: &MeshNodeView, here: &StorageView) -> (Option<(f32, f32)>, Option<(String, bool)>) {
-    let line = storage_line(n);
+    node_bar_and_line_in(i18n::Locale::Ru, n, here)
+}
+
+pub(crate) fn node_bar_and_line_in(loc: i18n::Locale, n: &MeshNodeView, here: &StorageView) -> (Option<(f32, f32)>, Option<(String, bool)>) {
+    let line = storage_line_in(loc, n);
     if line.as_ref().is_some_and(|(_, error)| *error) {
         return (bar_parts(n), line);
     }
@@ -343,7 +423,7 @@ pub(crate) fn node_bar_and_line(n: &MeshNodeView, here: &StorageView) -> (Option
         }
         let t = MeshTransfer { done: c.done, total: c.goal, paused: false, speed: 0 };
         let f = (c.done as f64 / c.goal as f64).clamp(0.0, 1.0) as f32;
-        return (Some((f, 0.0)), Some((transfer_line(&t), false)));
+        return (Some((f, 0.0)), Some((transfer_line_in(loc, &t), false)));
     }
     // No plan's numbers (a device of an older build none was counted for):
     // the disk's use against this computer's music, as before — sizes
@@ -352,14 +432,14 @@ pub(crate) fn node_bar_and_line(n: &MeshNodeView, here: &StorageView) -> (Option
         if done.saturating_mul(100) < goal.saturating_mul(98) {
             let t = MeshTransfer { done, total: goal, paused: false, speed: 0 };
             let f = (done as f64 / goal as f64).clamp(0.0, 1.0) as f32;
-            return (Some((f, 0.0)), Some((transfer_line(&t), false)));
+            return (Some((f, 0.0)), Some((transfer_line_in(loc, &t), false)));
         }
         return (bar_parts(n), line);
     }
     match n.transfer {
         Some(t) => {
             let f = if t.total == 0 { 0.0 } else { (t.done as f64 / t.total as f64).clamp(0.0, 1.0) as f32 };
-            (Some((f, 0.0)), Some((transfer_line(&t), false)))
+            (Some((f, 0.0)), Some((transfer_line_in(loc, &t), false)))
         }
         _ => (bar_parts(n), line),
     }
@@ -368,12 +448,16 @@ pub(crate) fn node_bar_and_line(n: &MeshNodeView, here: &StorageView) -> (Option
 /// What a device's second line says: the music it holds (of its cap with
 /// «Избранное»), or that its disk is nearly full (an error); nothing for
 /// «Только звук» or before it said.
+#[cfg(test)]
 pub(crate) fn storage_line(n: &MeshNodeView) -> Option<(String, bool)> {
+    storage_line_in(i18n::Locale::Ru, n)
+}
+
+pub(crate) fn storage_line_in(loc: i18n::Locale, n: &MeshNodeView) -> Option<(String, bool)> {
     if !n.profile.stores() {
         return None;
     }
     let st = n.storage?;
-    let loc = nikgob_core::i18n::locale();
     if st.free < LOW_FREE {
         return Some((nikgob_core::i18n::mesh::fmt_low_space_in(loc, &free_in(loc, st.free)), true));
     }
@@ -386,11 +470,15 @@ pub(crate) fn storage_line(n: &MeshNodeView) -> Option<(String, bool)> {
 /// This computer's second line: all the music it holds, the originals
 /// included — the number the other devices show of it — and of that the
 /// originals when it has some («296 ГБ · оригиналы 112 ГБ»).
+#[cfg(test)]
 pub(crate) fn this_storage_line(st: &StorageView) -> Option<String> {
+    this_storage_line_in(i18n::Locale::Ru, st)
+}
+
+pub(crate) fn this_storage_line_in(loc: i18n::Locale, st: &StorageView) -> Option<String> {
     if !st.known {
         return None;
     }
-    let loc = nikgob_core::i18n::locale();
     Some(if st.masters > 0 { nikgob_core::i18n::mesh::fmt_masters_in(loc, &size_in(loc, st.music()), &size_in(loc, st.masters)) } else { size_in(loc, st.music()) })
 }
 
@@ -467,34 +555,57 @@ pub(crate) fn wave_between(ui: &Ui, a: Pos2, b: Pos2, amp: f32, wavelength: f32,
     ui.painter().add(crate::components::paint::ribbon(&pts, stroke.width, false, stroke.color, feather));
 }
 
-/// The profile chip of a device with its menu; «Избранное…» opens its
-/// dialog.
-pub(crate) fn profile_chip(ui: &mut Ui, salt: &str, n: &MeshNodeView, enabled: bool) -> Option<Act> {
-    let at = match n.profile {
-        MeshProfile::Full => 0,
-        MeshProfile::Library => 1,
-        MeshProfile::Favorites { .. } => 2,
-        MeshProfile::SoundOnly => 3,
-    };
-    let chip = FilterChip::new(n.profile.label(), false).trailing_icon(Icon::ExpandMore).enabled(enabled).id_salt(("mesh-profile", salt));
+fn profile_options(kind: MeshKind) -> &'static [MeshProfile] {
+    const ALL: [MeshProfile; 4] = [
+        MeshProfile::Full,
+        MeshProfile::Library,
+        MeshProfile::Favorites { cap_bytes: FAVORITES_CAP_DEFAULT },
+        MeshProfile::SoundOnly,
+    ];
+    if kind == MeshKind::Phone { &ALL[1..] } else { &ALL }
+}
+
+fn profile_action(profile: MeshProfile) -> Act {
+    match profile {
+        MeshProfile::Favorites { .. } => Act::Favorites,
+        other => Act::Profile(other),
+    }
+}
+
+pub(crate) fn profile_label(profile: MeshProfile, loc: i18n::Locale) -> &'static str {
+    let t = i18n::mesh_in(loc);
+    match profile {
+        MeshProfile::Full => t.profile_full,
+        MeshProfile::Library => t.profile_library,
+        MeshProfile::Favorites { .. } => t.favorites,
+        MeshProfile::SoundOnly => t.profile_sound_only,
+    }
+}
+
+/// The profile chip of a device with its menu. Favorites opens its dialog.
+pub(crate) fn profile_chip(ui: &mut Ui, salt: &str, n: &MeshNodeView, loc: i18n::Locale, enabled: bool) -> Option<Act> {
+    let options = profile_options(n.kind);
+    let chip = FilterChip::new(profile_label(n.profile, loc), false)
+        .trailing_icon(Icon::ExpandMore)
+        .enabled(enabled)
+        .id_salt(("mesh-profile", salt));
     let resp = ui.add(chip);
     let mut menu = Menu::new(("mesh-profile-menu", salt));
-    for (i, label) in nikgob_core::i18n::mesh::profile_choices_in(nikgob_core::i18n::locale()).into_iter().enumerate() {
-        menu = menu.item(MenuItem::new(label).selected(i == at));
+    for &option in options {
+        let label = match option {
+            MeshProfile::Favorites { .. } => i18n::mesh_in(loc).profile_favorites_ellipsis,
+            _ => profile_label(option, loc),
+        };
+        menu = menu.item(MenuItem::new(label).selected(profile_action(option) == profile_action(n.profile)));
     }
-    match menu.attach(&resp)? {
-        0 => Some(Act::Profile(MeshProfile::Full)),
-        1 => Some(Act::Profile(MeshProfile::Library)),
-        2 => Some(Act::Favorites),
-        _ => Some(Act::Profile(MeshProfile::SoundOnly)),
-    }
+    options.get(menu.attach(&resp)?).copied().map(profile_action)
 }
 
 /// «Гость»: on while the device is a guest (as clicked, until the ring
 /// has it); only the device holding the ring changes it.
-pub(crate) fn guest_chip(ui: &mut Ui, salt: &str, n: &MeshNodeView, holder: bool, mem: &MeshUi) -> Option<Act> {
+pub(crate) fn guest_chip(ui: &mut Ui, salt: &str, n: &MeshNodeView, loc: i18n::Locale, holder: bool, mem: &MeshUi) -> Option<Act> {
     let guest = shown_scope(mem, n, anim::now(ui.ctx())) == MeshScope::Guest;
-    let r = ui.add(FilterChip::new(nikgob_core::i18n::mesh().guest, guest).enabled(holder).id_salt(("mesh-guest", salt)));
+    let r = ui.add(FilterChip::new(i18n::mesh_in(loc).guest, guest).enabled(holder).id_salt(("mesh-guest", salt)));
     r.clicked().then_some(Act::Scope(if guest { MeshScope::Owner } else { MeshScope::Guest }))
 }
 
@@ -585,7 +696,7 @@ pub(crate) fn overlays(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &m
         settings_dialog(ui.ctx(), state, mem, out);
         return;
     }
-    rename_dialog(ui, mem, out);
+    rename_dialog(ui, state, mem, out);
     favorites_dialog(ui, state, mem, out);
     forget_dialog(ui, state, mem, out);
     super::add_device::window(ui, state, mem, out);
@@ -641,6 +752,11 @@ fn settings_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out
                 if let Some(i) = keep_masters_choice(ui, &choices, at, m.configurable) {
                     out.push(Command::MeshSetKeepMasters(KeepMasters::ALL[i]));
                 }
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(TypeRole::BodySmall.style().rich_para(
+                    i18n::settings_in(loc).mesh_keep_masters_note,
+                    s.on_surface_variant,
+                )).wrap());
                 ui.add_space(8.0);
                 let link = Button::new(t.cloud_backup_link).icon(Icon::OpenInNew).style(Style::Text).size(Size::S);
                 if ui.add(link.id_salt("mesh-backup")).clicked() {
@@ -742,71 +858,175 @@ fn security_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out
     }
 }
 
-/// Keep the confirmed invitation cancellable while the service starts.
-fn flush_queued_join(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) -> bool {
-    let Some(mut q) = mem.queued_join.take() else { return false };
-    let m = &state.mesh;
-    if m.paired {
-        return false;
+pub(crate) fn awaiting_ring_key_detail(m: &MeshView, loc: i18n::Locale) -> String {
+    let t = i18n::mesh_in(loc);
+    if m.ring_key_sync_busy {
+        t.ring_key_sync_requested.to_owned()
+    } else if let Some(holder) = m.online_holder_name() {
+        i18n::mesh::fmt_awaiting_ring_key_from_in(loc, holder)
+    } else if let Some(holder) = m.outdated_holder_name() {
+        i18n::mesh::fmt_ring_key_holder_outdated_in(loc, holder)
+    } else {
+        t.ring_key_holder_offline.to_owned()
     }
-    // The service retries startup on its own while enabled. If Mesh was
-    // switched off, only an explicit retry should turn it back on.
-    q.saw_enabled |= m.enabled;
-    let disabled = !m.enabled && (q.saw_enabled || m.error.is_some());
+}
+
+fn sync_button(m: &MeshView, loc: i18n::Locale, style: Style) -> Button {
+    let button = Button::new(i18n::mesh_in(loc).sync_ring_key_btn).style(style).size(Size::S);
+    if m.ring_key_sync_busy { button.enabled(false) } else { button.icon(Icon::Sync).enabled(m.running) }
+}
+
+const SYNC_SPINNER: f32 = 18.0;
+const SYNC_GAP: f32 = 8.0;
+
+pub(crate) fn sync_ring_key_width(ui: &Ui, m: &MeshView, loc: i18n::Locale, style: Style) -> f32 {
+    sync_button(m, loc, style).natural_width(ui) + if m.ring_key_sync_busy { SYNC_SPINNER + SYNC_GAP } else { 0.0 }
+}
+
+pub(crate) fn sync_ring_key_button(ui: &mut Ui, m: &MeshView, loc: i18n::Locale, style: Style, id_salt: impl egui::AsId + Copy) -> bool {
+    let size = vec2(sync_ring_key_width(ui, m, loc, style), Size::S.height());
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = SYNC_GAP;
+        if m.ring_key_sync_busy {
+            ui.add(LoadingIndicator::new().size(SYNC_SPINNER));
+        }
+        ui.add(sync_button(m, loc, style).id_salt(id_salt)).clicked() && m.running && !m.ring_key_sync_busy
+    }).inner
+}
+
+fn admit_title(pending: &PendingMeshJoin, loc: i18n::Locale) -> String {
+    pending.device_name.as_deref().filter(|n| !n.is_empty())
+        .map(|n| i18n::mesh::fmt_admit_device_title_in(loc, n))
+        .unwrap_or_else(|| i18n::mesh_in(loc).admit_device_title.to_owned())
+}
+
+/// Show startup and pairing as one cancellable operation.
+fn active_join_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) -> bool {
+    let Some(active) = mem.active_join.as_mut() else { return false };
+    let m = &state.mesh;
+    if active.waiting_mesh_start {
+        let obsolete = match active.action {
+            QueuedJoinAction::Join => m.paired,
+            QueuedJoinAction::LeaveAndJoin => false,
+            QueuedJoinAction::Merge => false,
+            QueuedJoinAction::Admit { .. } => m.paired && !m.ring_holder,
+        };
+        if obsolete {
+            mem.active_join = None;
+            return false;
+        }
+        active.saw_enabled |= m.enabled;
+    } else if active.succeeded(&m.pairing, out) {
+        mem.clear_join(out);
+        out.push(Command::MeshClearPairing);
+        ctx.request_repaint();
+        return true;
+    }
+
     let loc = state.prefs.resolved_locale();
     let t = i18n::mesh_in(loc);
+    let common = i18n::common_in(loc);
     let s = Theme::get(ctx).scheme;
+    let title = match active.action {
+        QueuedJoinAction::Join => t.qr_join_title.to_owned(),
+        QueuedJoinAction::LeaveAndJoin => t.leave_and_join.to_owned(),
+        QueuedJoinAction::Merge => t.merge_networks.to_owned(),
+        QueuedJoinAction::Admit { .. } => admit_title(&active.pending, loc),
+    };
+    // Allow time for the initial enable request to reach the worker.
+    let disabled = active.waiting_mesh_start && !m.enabled && (active.saw_enabled || m.error.is_some());
     let mut open = true;
-    let mut dialog = Dialog::new(("mesh-qr-start-dialog", q.seq), t.qr_join_title)
+    let mut dialog = Dialog::new(("mesh-qr-progress", active.pending.seq), title)
         .max_width(440.0)
-        .action(t.qr_join_cancel);
-    if disabled {
-        dialog = dialog.action(i18n::common_in(loc).retry);
+        .action(if active.error.is_some() { common.close } else { t.qr_join_cancel });
+    if disabled || active.error.is_some() {
+        dialog = dialog.action(common.retry);
     }
     let response = dialog.show_with(ctx, &mut open, |ui| {
         ui.add_space(16.0);
-        if let Some(error) = &m.error {
+        host_hint_pill(ui, t, active.pending.host_hint.as_deref());
+        if let Some(error) = &active.error {
             ui.label(TypeRole::BodyMedium.style().rich_para(error.text_in(loc), s.error));
-            ui.add_space(8.0);
-        }
-        let status = if disabled {
-            t.mesh_off
-        } else if m.error.is_some() {
-            t.qr_join_retrying
+        } else if active.waiting_mesh_start && (disabled || m.error.is_some()) {
+            if let Some(error) = &m.error {
+                ui.label(TypeRole::BodyMedium.style().rich_para(error.text_in(loc), s.error));
+                ui.add_space(8.0);
+            }
+            let status = if disabled { t.mesh_off } else { t.qr_join_retrying };
+            ui.label(TypeRole::BodyMedium.style().rich_para(status, s.on_surface_variant));
         } else {
-            t.tv_pair_connecting
-        };
-        ui.label(TypeRole::BodyMedium.style().rich_para(status, s.on_surface_variant));
+            ui.horizontal(|ui| {
+                ui.add(LoadingIndicator::new().size(28.0));
+                ui.label(TypeRole::BodyMedium.style().rich(t.tv_pair_connecting, s.on_surface_variant));
+            });
+        }
     });
+    // Cancel and Escape must win on the very frame the service becomes ready.
     if response.action == Some(1) {
-        out.push(Command::MeshSetEnabled(true));
-        q.saw_enabled = false;
-        open = true;
-    }
-    // Let a release on Cancel or an Escape on the ready frame win.
-    if open && m.enabled && m.running && m.error.is_none() {
-        out.push(Command::MeshJoin { ticket: q.ticket });
+        active.start(m, out);
         ctx.request_repaint();
-    } else if open {
-        mem.queued_join = Some(q);
+    } else if !open {
+        mem.close_overlay(out);
+    } else if active.waiting_mesh_start && m.enabled && m.running && m.error.is_none() {
+        active.start(m, out);
+        ctx.request_repaint();
     }
     true
+}
+
+fn dispatch_or_queue_join(
+    state: &ViewState,
+    mem: &mut MeshUi,
+    pending: &PendingMeshJoin,
+    action: QueuedJoinAction,
+    out: &mut Vec<Command>,
+) {
+    super::add_device::close_pair_window(&mut mem.pair, out);
+    super::add_device::close(&mut mem.add, out);
+    mem.join_confirm_leave = None;
+    let mut active = ActiveJoin {
+        pending: pending.clone(),
+        action,
+        saw_enabled: false,
+        waiting_mesh_start: false,
+        working: false,
+        error: None,
+        stale_pairing: None,
+    };
+    active.start(&state.mesh, out);
+    mem.active_join = Some(active);
+}
+
+fn host_hint_pill(ui: &mut Ui, t: &i18n::MeshStrings, host: Option<&str>) {
+    let Some(host) = host.filter(|h| !h.is_empty()) else { return };
+    let s = Theme::get(ui.ctx()).scheme;
+    egui::Frame::NONE
+        .fill(s.surface_container)
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            let hint = format!("{} · {host}", t.lan_network_label);
+            ui.add(egui::Label::new(TypeRole::LabelMedium.style().rich(hint, s.on_surface_variant)).truncate());
+        });
+    ui.add_space(12.0);
 }
 
 /// A link arriving over another page or modal must be answered only once,
 /// even if the view still holds it on the next pass.
 fn join_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) -> bool {
-    // A replacement can arrive in the same frame that Mesh becomes ready.
-    if let (Some(pending), Some(queued)) = (&state.pending_mesh_join, &mem.queued_join)
-        && pending.seq != queued.seq
+    // A new link wins even on the frame the previous attempt becomes ready.
+    if let Some(pending) = &state.pending_mesh_join
+        && mem.pending_join != Some(pending.seq)
     {
-        mem.queued_join = None;
+        mem.active_join = None;
+        mem.join_confirm_leave = None;
     }
-    if flush_queued_join(ctx, state, mem, out) {
+    if active_join_dialog(ctx, state, mem, out) {
         return true;
     }
     let Some(pending) = state.pending_mesh_join.as_ref().filter(|_| !crate::is_phone(ctx)) else {
         mem.pending_join = None;
+        mem.join_confirm_leave = None;
         mem.answered_join = None;
         return false;
     };
@@ -818,71 +1038,187 @@ fn join_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &m
     let t = i18n::mesh_in(loc);
     let common = i18n::common_in(loc);
     let mut open = true;
-    if state.mesh.paired {
-        let mut add = false;
-        let mut leave = false;
-        Dialog::new(("mesh-qr-already-paired-dialog", pending.seq), t.qr_already_paired_title)
-            .supporting(t.qr_already_paired_body)
-            .max_width(440.0)
-            .action(common.close)
-            .show_with(ctx, &mut open, |ui| {
-                ui.add_space(16.0);
-                add = ui.add(Button::new(t.add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("mesh-qr-add")).clicked();
-                ui.add_space(4.0);
-                leave = ui.add(Button::new(t.leave_current_network).style(Style::Text).size(Size::S).id_salt("mesh-qr-leave")).clicked();
-            });
-        if add || leave || !open {
-            mem.clear_join(out);
-            if add || leave {
+    match pending.kind {
+        MeshPendingKind::AdmitDevice => {
+            if state.mesh.paired && state.mesh.awaiting_ring_key {
+                let m = &state.mesh;
+                let s = Theme::get(ctx).scheme;
+                Dialog::new(("mesh-admit-await-key-dialog", pending.seq), t.awaiting_ring_key_title)
+                    .max_width(440.0)
+                    .action(common.close)
+                    .show_with(ctx, &mut open, |ui| {
+                        ui.add_space(16.0);
+                        host_hint_pill(ui, t, pending.host_hint.as_deref());
+                        ui.label(TypeRole::BodyMedium.style().rich_para(awaiting_ring_key_detail(m, loc), s.on_surface_variant));
+                        ui.add_space(12.0);
+                        if sync_ring_key_button(ui, m, loc, Style::Tonal, ("mesh-admit-sync", pending.seq)) {
+                            out.push(Command::MeshSyncRingKey);
+                        }
+                    });
+                if !open {
+                    mem.clear_join(out);
+                }
+            } else if state.mesh.paired && !state.mesh.ring_holder {
+                Dialog::new(("mesh-admit-guest-dialog", pending.seq), t.admit_device_title)
+                    .supporting(t.guest_cannot_add)
+                    .max_width(440.0)
+                    .action(common.close)
+                    .show(ctx, &mut open);
+                if !open {
+                    mem.clear_join(out);
+                }
+            } else {
+                let s = Theme::get(ctx).scheme;
+                let title = admit_title(pending, loc);
+                let mut picked_scope: Option<MeshScope> = None;
+                Dialog::new(("mesh-admit-device-dialog", pending.seq), title.as_str())
+                    .max_width(440.0)
+                    .action(common.cancel)
+                    .show_with(ctx, &mut open, |ui| {
+                        ui.add_space(16.0);
+                        host_hint_pill(ui, t, pending.host_hint.as_deref());
+                        ui.label(TypeRole::BodyMedium.style().rich_para(t.admit_device_body, s.on_surface_variant));
+                        ui.add_space(16.0);
+                        let width = ui.available_width();
+                        if ui
+                            .add(
+                                Button::new(t.admit_as_owner)
+                                    .style(Style::Filled)
+                                    .size(Size::S)
+                                    .min_width(width)
+                                    .id_salt(("mesh-admit-owner", pending.seq)),
+                            )
+                            .clicked()
+                        {
+                            picked_scope = Some(MeshScope::Owner);
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add(
+                                Button::new(t.admit_as_guest)
+                                    .style(Style::Tonal)
+                                    .size(Size::S)
+                                    .min_width(width)
+                                    .id_salt(("mesh-admit-guest", pending.seq)),
+                            )
+                            .clicked()
+                        {
+                            picked_scope = Some(MeshScope::Guest);
+                        }
+                    });
+                if let Some(scope) = picked_scope {
+                    dispatch_or_queue_join(state, mem, pending, QueuedJoinAction::Admit { scope }, out);
+                } else if !open {
+                    mem.clear_join(out);
+                }
+            }
+        }
+        MeshPendingKind::Invite if state.mesh.paired => {
+            let s = Theme::get(ctx).scheme;
+            let can_merge = state.mesh.ring_holder && !state.mesh.solo_empty && !state.mesh.nodes.is_empty();
+            if can_merge {
+                let mut merge = false;
+                let mut switch_only = false;
+                let count = state.mesh.nodes.len();
+                let old_peer = state.mesh.nodes.iter().any(|n| {
+                    n.version.as_deref().is_some_and(|v| {
+                        let raw = v.trim().trim_start_matches('v');
+                        let mut it = raw.split('.').filter_map(|x| x.parse::<u32>().ok());
+                        match (it.next(), it.next(), it.next()) {
+                            (Some(0), Some(major), Some(patch)) => (major, patch) < (2, 6),
+                            (Some(major), ..) => major < 1,
+                            _ => true,
+                        }
+                    })
+                });
+                let response = Dialog::new(("mesh-qr-merge-dialog", pending.seq), t.qr_already_paired_title)
+                    .max_width(440.0)
+                    .action(common.close)
+                    .show_with(ctx, &mut open, |ui| {
+                        ui.add_space(16.0);
+                        host_hint_pill(ui, t, pending.host_hint.as_deref());
+                        ui.label(TypeRole::BodyMedium.style().rich_para(t.merge_networks_body.replace("{n}", &count.to_string()), s.on_surface_variant));
+                        if old_peer {
+                            ui.add_space(8.0);
+                            ui.label(TypeRole::LabelMedium.style().rich_para(t.merge_old_version_warning, s.on_surface_variant));
+                        }
+                        ui.add_space(16.0);
+                        merge = ui.add(Button::new(t.merge_networks).style(Style::Filled).size(Size::S).min_width(ui.available_width()).id_salt(("mesh-merge", pending.seq))).clicked();
+                        ui.add_space(8.0);
+                        switch_only = ui.add(Button::new(t.switch_device_only).style(Style::Tonal).size(Size::S).min_width(ui.available_width()).id_salt(("mesh-switch", pending.seq))).clicked();
+                    });
+                if merge {
+                    dispatch_or_queue_join(state, mem, pending, QueuedJoinAction::Merge, out);
+                } else if switch_only {
+                    dispatch_or_queue_join(state, mem, pending, QueuedJoinAction::LeaveAndJoin, out);
+                } else if !open || response.action == Some(0) {
+                    mem.clear_join(out);
+                }
+                return true;
+            }
+            let confirming = mem.join_confirm_leave == Some(pending.seq);
+            let (title, body, cancel, confirm) = if confirming {
+                (t.leave_and_join, t.leave_and_join_body, common.cancel, t.qr_join_confirm)
+            } else {
+                (t.qr_already_paired_title, t.qr_already_paired_body, common.close, t.leave_and_join)
+            };
+            let mut add = false;
+            let response = Dialog::new(("mesh-qr-already-paired-dialog", pending.seq, confirming), title)
+                .max_width(440.0)
+                .action(cancel)
+                .action(confirm)
+                .show_with(ctx, &mut open, |ui| {
+                    ui.add_space(16.0);
+                    host_hint_pill(ui, t, pending.host_hint.as_deref());
+                    ui.label(TypeRole::BodyMedium.style().rich_para(body, s.on_surface_variant));
+                    if !confirming && !state.mesh.ring_holder {
+                        ui.add_space(8.0);
+                        ui.label(TypeRole::BodySmall.style().rich_para(t.merge_owner_required, s.on_surface_variant));
+                    }
+                    if !confirming && state.mesh.ring_holder {
+                        ui.add_space(16.0);
+                        add = ui.add(Button::new(t.add_device).icon(Icon::Add).style(Style::Tonal).size(Size::S).id_salt("mesh-qr-add")).clicked();
+                    }
+                });
+            if add || (confirming && response.action == Some(1)) {
                 mem.settings_open = false;
                 mem.confirm_rotate = false;
                 mem.confirm_leave = false;
-                super::add_device::close_pair_window(&mut mem.pair, out);
-                super::add_device::close(&mut mem.add, out);
                 if add {
+                    mem.clear_join(out);
+                    super::add_device::close_pair_window(&mut mem.pair, out);
+                    super::add_device::close(&mut mem.add, out);
                     super::add_device::open(ctx, &state.mesh, mem, None, super::add_device::AddTab::Connect, out);
                 } else {
-                    mem.ask_leave();
+                    dispatch_or_queue_join(state, mem, pending, QueuedJoinAction::LeaveAndJoin, out);
                 }
+            } else if response.action == Some(1) {
+                mem.join_confirm_leave = Some(pending.seq);
+                ctx.request_repaint();
+            } else if confirming && response.action == Some(0) {
+                mem.join_confirm_leave = None;
+                ctx.request_repaint();
+            } else if !open {
+                mem.clear_join(out);
             }
         }
-    } else {
-        let s = Theme::get(ctx).scheme;
-        let response = Dialog::new(("mesh-qr-join-dialog", pending.seq), t.qr_join_title)
-            .max_width(440.0)
-            .action(t.qr_join_cancel)
-            .action(t.qr_join_confirm)
-            .show_with(ctx, &mut open, |ui| {
-                ui.add_space(16.0);
-                if let Some(host) = pending.host_hint.as_deref().filter(|host| !host.is_empty()) {
-                    egui::Frame::NONE.fill(s.surface_container).corner_radius(12)
-                        .inner_margin(egui::Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            let hint = format!("{} · {host}", t.lan_network_label);
-                            ui.add(egui::Label::new(TypeRole::LabelMedium.style().rich(hint, s.on_surface_variant)).truncate());
-                        });
-                    ui.add_space(12.0);
-                }
-                ui.label(TypeRole::BodyMedium.style().rich_para(t.qr_join_body, s.on_surface_variant));
-            });
-        if response.action == Some(1) {
-            super::add_device::close_pair_window(&mut mem.pair, out);
-            super::add_device::close(&mut mem.add, out);
-            if state.mesh.enabled && state.mesh.running && state.mesh.error.is_none() {
-                out.push(Command::MeshJoin { ticket: pending.ticket.clone() });
-            } else {
-                mem.queued_join = Some(QueuedJoin {
-                    seq: pending.seq,
-                    ticket: pending.ticket.clone(),
-                    saw_enabled: state.mesh.enabled,
+        MeshPendingKind::Invite => {
+            mem.join_confirm_leave = None;
+            let s = Theme::get(ctx).scheme;
+            let response = Dialog::new(("mesh-qr-join-dialog", pending.seq), t.qr_join_title)
+                .max_width(440.0)
+                .action(t.qr_join_cancel)
+                .action(t.qr_join_confirm)
+                .show_with(ctx, &mut open, |ui| {
+                    ui.add_space(16.0);
+                    host_hint_pill(ui, t, pending.host_hint.as_deref());
+                    ui.label(TypeRole::BodyMedium.style().rich_para(t.qr_join_body, s.on_surface_variant));
                 });
-                if !state.mesh.enabled {
-                    out.push(Command::MeshSetEnabled(true));
-                }
+            if response.action == Some(1) {
+                dispatch_or_queue_join(state, mem, pending, QueuedJoinAction::Join, out);
+            } else if !open {
+                mem.clear_join(out);
             }
-        }
-        if !open {
-            mem.clear_join(out);
         }
     }
     true
@@ -890,22 +1226,23 @@ fn join_dialog(ctx: &egui::Context, state: &ViewState, mem: &mut MeshUi, out: &m
 
 /// «Переименовать»: the name this device goes by everywhere (empty: the
 /// computer's own), or the one this computer shows for another.
-fn rename_dialog(ui: &mut Ui, mem: &mut MeshUi, out: &mut Vec<Command>) {
+fn rename_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let loc = state.prefs.resolved_locale();
     let Some(d) = mem.rename.as_mut() else { return };
     let ctx = ui.ctx().clone();
     let mut open = true;
     let mut submitted = false;
     // This device may go back to the computer's name; another needs one.
     let can = d.node.is_none() || !d.name.trim().is_empty();
-    let r = Dialog::new("mesh-rename-dialog", nikgob_core::i18n::common().rename)
+    let r = Dialog::new("mesh-rename-dialog", i18n::common_in(loc).rename)
         .max_width(400.0)
-        .action(nikgob_core::i18n::common().cancel)
-        .action_with(DialogAction::new(nikgob_core::i18n::common().save).enabled(can))
+        .action(i18n::common_in(loc).cancel)
+        .action_with(DialogAction::new(i18n::common_in(loc).save).enabled(can))
         .show_with(&ctx, &mut open, |ui| {
             ui.add_space(16.0);
-            let mut f = TextField::new(&mut d.name, nikgob_core::i18n::mesh().name_label).width(ui.available_width()).request_focus(d.focus).id_salt("mesh-rename-field");
+            let mut f = TextField::new(&mut d.name, i18n::mesh_in(loc).name_label).width(ui.available_width()).request_focus(d.focus).id_salt("mesh-rename-field");
             if d.empty_name {
-                f = f.placeholder(nikgob_core::i18n::mesh().kind_pc);
+                f = f.placeholder(i18n::mesh_in(loc).kind_pc);
             } else if let Some(p) = &d.placeholder {
                 f = f.placeholder(p.clone());
             }
@@ -924,6 +1261,7 @@ fn rename_dialog(ui: &mut Ui, mem: &mut MeshUi, out: &mut Vec<Command>) {
 /// «Избранное»: how much the device may fill and what it keeps — «Любимые»
 /// and any playlists.
 fn favorites_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let loc = state.prefs.resolved_locale();
     let Some(d) = mem.favorites.as_mut() else { return };
     let ctx = ui.ctx().clone();
     let s = Theme::get(&ctx).scheme;
@@ -931,25 +1269,25 @@ fn favorites_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut 
     let lists: Vec<(PlaylistId, String)> = state.library.playlists.iter().filter(|p| p.id != LIKED_PLAYLIST).map(|p| (p.id, p.name.clone())).collect();
     let r = Dialog::new("mesh-favorites-dialog", d.name.clone())
         .max_width(440.0)
-        .action(nikgob_core::i18n::common().cancel)
-        .action_with(DialogAction::new(nikgob_core::i18n::common().save))
+        .action(i18n::common_in(loc).cancel)
+        .action_with(DialogAction::new(i18n::common_in(loc).save))
         .show_with(&ctx, &mut open, |ui| {
             ui.add_space(16.0);
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, nikgob_core::i18n::mesh().favorites, TypeRole::LabelLarge.font_id(), s.on_surface_variant);
-            ui.painter().text(row.right_center(), egui::Align2::RIGHT_CENTER, format!("{} {}", d.cap_gb, nikgob_core::i18n::common().gb), TypeRole::TitleMedium.font_id(), s.on_surface);
+            ui.painter().text(row.left_center(), egui::Align2::LEFT_CENTER, i18n::mesh_in(loc).favorites, TypeRole::LabelLarge.font_id(), s.on_surface_variant);
+            ui.painter().text(row.right_center(), egui::Align2::RIGHT_CENTER, format!("{} {}", d.cap_gb, i18n::common_in(loc).gb), TypeRole::TitleMedium.font_id(), s.on_surface);
             ui.add_space(8.0);
             let span = (FAVORITES_CAP_MAX_GB - FAVORITES_CAP_MIN_GB) as f32;
             let frac = (d.cap_gb - FAVORITES_CAP_MIN_GB) as f32 / span;
             let o = Slider::new("mesh-favorites-cap", frac)
                 .width(ui.available_width())
-                .value_label(move |v| format!("{} {}", cap_at(v, span), nikgob_core::i18n::common().gb))
+                .value_label(move |v| format!("{} {}", cap_at(v, span), i18n::common_in(loc).gb))
                 .show(ui);
             if let Some(v) = o.dragging.or(o.committed) {
                 d.cap_gb = cap_at(v, span);
             }
             ui.add_space(12.0);
-            check_row(ui, "mesh-favorites-liked", nikgob_core::i18n::mesh().liked, &mut d.liked);
+            check_row(ui, "mesh-favorites-liked", i18n::mesh_in(loc).liked, &mut d.liked);
             egui::ScrollArea::vertical().id_salt("mesh-favorites-lists").max_height(240.0).auto_shrink([false, true]).show(ui, |ui| {
                 for (id, name) in &lists {
                     let mut on = d.playlists.contains(id);
@@ -997,6 +1335,7 @@ fn check_row(ui: &mut Ui, salt: impl egui::AsId + Copy, name: &str, on: &mut boo
 /// only copy on that device (or the check failed). It asks; the answer goes
 /// once.
 fn forget_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec<Command>) {
+    let loc = state.prefs.resolved_locale();
     let Some(d) = state.mesh.forget_ask.as_ref() else {
         mem.answered = None;
         mem.forget_open = None;
@@ -1009,13 +1348,13 @@ fn forget_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec
     mem.forget_open = Some(d.node_id.clone());
     let ctx = ui.ctx().clone();
     let mut open = true;
-    let r = Dialog::new("mesh-forget-dialog", nikgob_core::i18n::mesh::fmt_forget_in(nikgob_core::i18n::locale(), &d.name))
+    let r = Dialog::new("mesh-forget-dialog", i18n::mesh::fmt_forget_in(loc, &d.name))
         .icon(Icon::Error)
-        .supporting(forget_text(d.originals))
+        .supporting(i18n::mesh::fmt_forget_text_in(loc, d.originals))
         .max_width(420.0)
-        .action(nikgob_core::i18n::common().cancel)
+        .action(i18n::common_in(loc).cancel)
         .action_with(
-            DialogAction::new(nikgob_core::i18n::mesh().forget_anyway)
+            DialogAction::new(i18n::mesh_in(loc).forget_anyway)
                 .cooldown(crate::components::dialog::DESTRUCTIVE_COOLDOWN_S),
         )
         .show_with(&ctx, &mut open, |_| {});
@@ -1035,8 +1374,9 @@ fn forget_dialog(ui: &mut Ui, state: &ViewState, mem: &mut MeshUi, out: &mut Vec
 
 /// What the forget's dialog says: how many originals only that device
 /// holds, or that it could not be checked.
+#[cfg(test)]
 fn forget_text(originals: Option<u64>) -> String {
-    nikgob_core::i18n::mesh::fmt_forget_text_in(nikgob_core::i18n::locale(), originals)
+    i18n::mesh::fmt_forget_text_in(i18n::Locale::Ru, originals)
 }
 
 #[cfg(test)]
@@ -1124,7 +1464,19 @@ mod tests {
             self.state.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
                 seq,
                 ticket: ticket.into(),
+                kind: MeshPendingKind::Invite,
                 host_hint: Some("192.168.1.42".into()),
+                device_name: None,
+            });
+        }
+
+        fn admit(&mut self, seq: u64, ticket: &str, device_name: Option<&str>) {
+            self.state.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
+                seq,
+                ticket: ticket.into(),
+                kind: MeshPendingKind::AdmitDevice,
+                host_hint: Some("192.168.1.55".into()),
+                device_name: device_name.map(str::to_owned),
             });
         }
 
@@ -1136,9 +1488,8 @@ mod tests {
             let mut ui = Self::new(1000.0);
             ui.invite(1, TICKET);
             ui.confirm();
-            assert_eq!(ui.out, [Command::MeshSetEnabled(true), Command::ClearPendingMeshJoin { seq: 1 }]);
+            assert_eq!(ui.out, [Command::MeshSetEnabled(true)]);
             ui.out.clear();
-            ui.state.pending_mesh_join = None;
             ui.state.mesh.enabled = true;
             ui
         }
@@ -1162,9 +1513,11 @@ mod tests {
             let loc = ui.state.prefs.resolved_locale();
             let t = i18n::mesh_in(loc);
             let backup = text_rect(&shapes, t.cloud_backup_link);
+            let note = text_rect(&shapes, i18n::settings_in(loc).mesh_keep_masters_note);
+            assert!(note.bottom() < backup.top());
             for choice in i18n::mesh::keep_masters_choices_in(loc) {
                 let rect = text_rect(&shapes, choice);
-                assert!(rect.left() >= 0.0 && rect.right() <= width && rect.bottom() < backup.top());
+                assert!(rect.left() >= 0.0 && rect.right() <= width && rect.bottom() < note.top());
             }
             let leave = text_rect(&shapes, t.leave_network);
             let rotate = text_rect(&shapes, t.rotate_key);
@@ -1212,7 +1565,7 @@ mod tests {
         ui.frame(vec![]);
         ui.frame(vec![]);
         assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }]);
-        assert!(!ui.mem.has_overlay());
+        assert!(ui.mem.has_overlay());
     }
 
     #[test]
@@ -1223,8 +1576,66 @@ mod tests {
         ui.invite(3, TICKET);
         ui.confirm();
         ui.frame(vec![]);
-        assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }, Command::ClearPendingMeshJoin { seq: 3 }]);
-        assert!(!ui.mem.has_overlay());
+        assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }]);
+        assert!(ui.mem.has_overlay());
+        ui.out.clear();
+        ui.state.mesh.pairing = MeshPairing::Working;
+        let loc = ui.state.prefs.resolved_locale();
+        let t = i18n::mesh_in(loc);
+        let shapes = ui.settled();
+        text_rect(&shapes, t.tv_pair_connecting);
+        text_rect(&shapes, t.qr_join_cancel);
+        text_rect(&shapes, &format!("{} · 192.168.1.42", t.lan_network_label));
+        assert!(ui.out.is_empty());
+
+        let err = MeshPairingError::NoLink;
+        ui.state.mesh.pairing = MeshPairing::Failed(err.clone());
+        text_rect(&ui.settled(), &err.text_in(loc));
+        assert_eq!(ui.out, [Command::MeshClearPairing]);
+        ui.out.clear();
+        ui.click(i18n::common_in(loc).retry);
+        // The previous failure is still visible until the worker catches up.
+        text_rect(&ui.settled(), t.tv_pair_connecting);
+        assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }]);
+        ui.out.clear();
+        ui.state.mesh.pairing = MeshPairing::Working;
+        ui.frame(vec![]);
+        ui.state.mesh.pairing = MeshPairing::Done { node_id: "Laptop".into() };
+        ui.settled();
+        assert_eq!(ui.out, [Command::ClearPendingMeshJoin { seq: 3 }, Command::MeshClearPairing]);
+        assert!(!ui.mem.has_overlay_for(&ui.ctx, &ui.state));
+    }
+
+    #[test]
+    fn cancelling_work_or_closing_a_failure_answers_once() {
+        for failed in [false, true] {
+            let mut ui = DialogUi::new(1000.0);
+            ui.state.prefs.language = i18n::LangPref::En;
+            ui.state.mesh.enabled = true;
+            ui.state.mesh.running = true;
+            ui.state.mesh.pairing = MeshPairing::Done { node_id: "old".into() };
+            ui.invite(4, TICKET);
+            ui.confirm();
+            ui.out.clear();
+            let loc = ui.state.prefs.resolved_locale();
+            let t = i18n::mesh_in(loc);
+            text_rect(&ui.settled(), t.tv_pair_connecting);
+            assert!(ui.out.is_empty());
+            ui.state.mesh.pairing = MeshPairing::Working;
+            ui.frame(vec![]);
+            if failed {
+                ui.state.mesh.pairing = MeshPairing::FailedWrongCode;
+                let wrong = MeshPairingError::Refused(nikgob_view::MeshRefusal::WrongCode);
+                text_rect(&ui.settled(), &wrong.text_in(loc));
+                ui.state.mesh.pairing = MeshPairing::Idle;
+                ui.click(i18n::common_in(loc).close);
+            } else {
+                ui.click(t.qr_join_cancel);
+            }
+            ui.frame(vec![]);
+            assert_eq!(ui.out, [Command::MeshClearPairing, Command::ClearPendingMeshJoin { seq: 4 }]);
+            assert!(!ui.mem.has_overlay());
+        }
     }
 
     #[test]
@@ -1238,9 +1649,9 @@ mod tests {
         ui.frame(vec![]);
         assert!(ui.out.is_empty());
         assert_eq!(ui.mem.pending_join, Some(2));
-        assert!(ui.mem.queued_join.is_none());
+        assert!(ui.mem.active_join.is_none());
         ui.confirm();
-        assert_eq!(ui.out, [Command::MeshJoin { ticket: "replacement".into() }, Command::ClearPendingMeshJoin { seq: 2 }]);
+        assert_eq!(ui.out, [Command::MeshJoin { ticket: "replacement".into() }]);
     }
 
     #[test]
@@ -1264,9 +1675,9 @@ mod tests {
             ui.state.mesh.running = true;
             ui.frame(vec![]);
             ui.frame(vec![]);
-            assert!(!ui.mem.has_overlay());
+            assert_eq!(ui.mem.has_overlay(), !cancel);
             if cancel {
-                assert!(ui.out.is_empty());
+                assert_eq!(ui.out, [Command::ClearPendingMeshJoin { seq: 1 }]);
             } else {
                 assert_eq!(ui.out, [Command::MeshJoin { ticket: TICKET.into() }]);
             }
@@ -1288,7 +1699,7 @@ mod tests {
         ui.state.mesh.running = true;
         ui.frame(vec![click(false)]);
         ui.frame(vec![]);
-        assert!(ui.out.is_empty());
+        assert_eq!(ui.out, [Command::ClearPendingMeshJoin { seq: 1 }]);
         assert!(!ui.mem.has_overlay());
     }
 
@@ -1430,5 +1841,152 @@ mod tests {
         assert_eq!(cap_at(0.0, span), FAVORITES_CAP_MIN_GB);
         assert_eq!(cap_at(1.0, span), FAVORITES_CAP_MAX_GB);
         assert_eq!(cap_at(2.0, span), FAVORITES_CAP_MAX_GB);
+    }
+
+    #[test]
+    fn admit_device_link_dispatches_admit_join_ticket_with_selected_scope() {
+        let join_ticket = "nkj1abcdefghijklmn234567";
+        let mut ui = DialogUi::new(1000.0);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.state.mesh.paired = true;
+        ui.state.mesh.ring_holder = true;
+        let loc = ui.state.prefs.resolved_locale();
+        let t = i18n::mesh_in(loc);
+
+        ui.admit(10, join_ticket, Some("Pixel 9"));
+        let shapes = ui.settled();
+        text_rect(&shapes, &i18n::mesh::fmt_admit_device_title_in(loc, "Pixel 9"));
+        ui.click(t.admit_as_guest);
+        assert_eq!(ui.out, [Command::MeshAdmitJoinTicket { ticket: join_ticket.into(), scope: MeshScope::Guest }]);
+        assert!(ui.mem.has_overlay());
+        ui.out.clear();
+        ui.admit(14, join_ticket, Some("MacBook"));
+        ui.click(t.admit_as_owner);
+        assert_eq!(ui.out, [Command::MeshAdmitJoinTicket { ticket: join_ticket.into(), scope: MeshScope::Owner }]);
+        assert!(ui.mem.has_overlay());
+    }
+
+    #[test]
+    fn invite_while_paired_dispatches_atomic_leave_and_join() {
+        let mut ui = DialogUi::new(1000.0);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.state.mesh.paired = true;
+        ui.state.mesh.ring_holder = true;
+        let loc = ui.state.prefs.resolved_locale();
+        let t = i18n::mesh_in(loc);
+
+        ui.invite(11, TICKET);
+        let shapes = ui.settled();
+        text_rect(&shapes, t.add_device);
+        text_rect(&shapes, t.qr_already_paired_body);
+        text_rect(&shapes, &format!("{} · 192.168.1.42", t.lan_network_label));
+        ui.state.mesh.ring_holder = false;
+        assert!(!ui.settled().iter().any(|s| matches!(&s.shape, egui::Shape::Text(g) if g.galley.text() == t.add_device)));
+        ui.click(t.leave_and_join);
+        assert_eq!(ui.mem.join_confirm_leave, Some(11));
+        text_rect(&ui.settled(), t.leave_and_join_body);
+        ui.click(i18n::common_in(loc).cancel);
+        assert_eq!(ui.mem.join_confirm_leave, None);
+        ui.click(t.leave_and_join);
+        assert!(ui.out.is_empty());
+        ui.confirm();
+        assert_eq!(ui.out, [Command::MeshLeaveAndJoin { ticket: TICKET.into() }]);
+        assert!(ui.mem.has_overlay());
+        ui.out.clear();
+        ui.state.mesh.pairing = MeshPairing::Failed(MeshPairingError::NoLink);
+        ui.state.mesh.running = false;
+        ui.click(i18n::common_in(loc).retry);
+        assert_eq!(ui.out, [Command::MeshClearPairing]);
+        ui.state.mesh.running = true;
+        ui.frame(vec![]);
+        assert_eq!(ui.out.last(), Some(&Command::MeshLeaveAndJoin { ticket: TICKET.into() }));
+        assert_eq!(ui.mem.pending_join, Some(11));
+    }
+
+    #[test]
+    fn paired_holder_with_members_offers_merge_and_switch_only() {
+        let mut ui = DialogUi::new(1000.0);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.state.mesh.paired = true;
+        ui.state.mesh.ring_holder = true;
+        ui.state.mesh.solo_empty = false;
+        ui.state.mesh.nodes.push(MeshNodeView { version: Some("0.2.5".into()), ..Default::default() });
+        let t = i18n::mesh_in(ui.state.prefs.resolved_locale());
+
+        ui.invite(12, TICKET);
+        text_rect(&ui.settled(), t.merge_networks);
+        text_rect(&ui.settled(), t.switch_device_only);
+        text_rect(&ui.settled(), t.merge_old_version_warning);
+        ui.click(t.merge_networks);
+        assert_eq!(ui.out, [Command::MeshMergeInto { ticket: TICKET.into() }]);
+
+        let mut ui = DialogUi::new(1000.0);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.state.mesh.paired = true;
+        ui.state.mesh.ring_holder = true;
+        ui.state.mesh.solo_empty = false;
+        ui.state.mesh.nodes.push(MeshNodeView::default());
+        ui.invite(13, TICKET);
+        ui.click(t.switch_device_only);
+        assert_eq!(ui.out, [Command::MeshLeaveAndJoin { ticket: TICKET.into() }]);
+    }
+
+    #[test]
+    fn phone_profile_choices_keep_their_own_menu_indices() {
+        let actions = |kind| profile_options(kind).iter().copied().map(profile_action).collect::<Vec<_>>();
+        let phone = actions(MeshKind::Phone);
+        assert_eq!(phone, [Act::Profile(MeshProfile::Library), Act::Favorites, Act::Profile(MeshProfile::SoundOnly)]);
+        let pc = actions(MeshKind::Pc);
+        assert_eq!(pc[0], Act::Profile(MeshProfile::Full));
+        assert_eq!(pc[1..], phone);
+        assert_eq!(profile_label(MeshProfile::Library, i18n::Locale::En), "Library");
+    }
+
+    #[test]
+    fn admit_device_while_awaiting_ring_key_and_guest_handled_cleanly() {
+        let join_ticket = "nkj1abcdefghijklmn234567";
+        let mut ui = DialogUi::new(1000.0);
+        ui.state.mesh.enabled = true;
+        ui.state.mesh.running = true;
+        ui.state.mesh.paired = true;
+        ui.state.mesh.awaiting_ring_key = true;
+        ui.state.mesh.online_holders = vec!["Studio PC".into()];
+        let loc = ui.state.prefs.resolved_locale();
+        let t = i18n::mesh_in(loc);
+
+        ui.admit(12, join_ticket, Some("Laptop"));
+        text_rect(&ui.settled(), &i18n::mesh::fmt_awaiting_ring_key_from_in(loc, "Studio PC"));
+        ui.click(t.sync_ring_key_btn);
+        assert_eq!(ui.out, [Command::MeshSyncRingKey]);
+        ui.out.clear();
+        ui.state.mesh.ring_key_sync_busy = true;
+        text_rect(&ui.settled(), t.ring_key_sync_requested);
+        ui.click(t.sync_ring_key_btn);
+        ui.state.mesh.ring_key_sync_busy = false;
+        ui.state.mesh.online_holders.clear();
+        ui.state.mesh.outdated_holders = vec!["Studio PC".into()];
+        text_rect(&ui.settled(), &i18n::mesh::fmt_ring_key_holder_outdated_in(loc, "Studio PC"));
+        ui.state.mesh.outdated_holders.clear();
+        text_rect(&ui.settled(), t.ring_key_holder_offline);
+        assert!(ui.out.is_empty());
+        assert_eq!(ui.mem.pending_join, Some(12));
+
+        ui.state.mesh.awaiting_ring_key = false;
+        ui.state.mesh.ring_holder = true;
+        let shapes = ui.settled();
+        text_rect(&shapes, t.admit_as_owner);
+        text_rect(&shapes, t.admit_as_guest);
+        assert!(ui.out.is_empty());
+        ui.state.mesh.ring_holder = false;
+        ui.state.mesh.my_scope = MeshScope::Guest;
+        ui.admit(13, join_ticket, Some("Laptop"));
+        let shapes = ui.settled();
+        text_rect(&shapes, t.guest_cannot_add);
+        ui.click(i18n::common_in(loc).close);
+        assert_eq!(ui.out, [Command::ClearPendingMeshJoin { seq: 13 }]);
     }
 }

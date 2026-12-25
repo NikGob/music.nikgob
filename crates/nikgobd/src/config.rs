@@ -108,6 +108,13 @@ impl Config {
             nikgob_view::MeshKind::Server
         })
     }
+
+    /// Whether this headless daemon supports interactive MCP approval dialogs.
+    /// Always `false`: clients must use a token created via `nikgobd token`
+    /// and passed in `NIKGOB_TOKEN`.
+    pub const fn interactive_pairing(&self) -> bool {
+        false
+    }
 }
 
 /// `$XDG_CONFIG_HOME/nikgob/nikgobd.toml` (`~/.config/nikgob/nikgobd.toml`).
@@ -258,6 +265,8 @@ mod tests {
         assert!(!cfg.background_compute);
         assert_eq!(cfg.log, "info");
         assert!(cfg.mesh);
+        assert!(!cfg.interactive_pairing());
+        assert!(!Config::default().interactive_pairing());
         assert_eq!(cfg.name.as_deref(), Some("Raspberry Pi"));
         assert_eq!(cfg.mesh_kind(), nikgob_view::MeshKind::Pi);
     }

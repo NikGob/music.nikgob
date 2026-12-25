@@ -7,6 +7,7 @@
 -keep class dev.nikgob.music.UpdateInstallReceiver { *; }
 -keep class dev.nikgob.music.YoutubeLoginActivity { *; }
 -keep class dev.nikgob.music.SoundCloudLoginActivity { *; }
+-keep class dev.nikgob.music.QrScannerActivity { *; }
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }

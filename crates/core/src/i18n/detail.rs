@@ -19,6 +19,13 @@ pub struct DetailStrings {
     pub radio: &'static str,
     pub radio_tip: &'static str,
     pub popular: &'static str,
+    pub popular_tracks: &'static str,
+    pub discography_loading: &'static str,
+    pub discography_empty: &'static str,
+    pub discography_error: &'static str,
+    pub discography_retry: &'static str,
+    pub badge_in_library: &'static str,
+    pub badge_stream: &'static str,
     pub singles_eps: &'static str,
     pub compilations_other: &'static str,
     pub not_in_library: &'static str,
@@ -68,6 +75,13 @@ pub static RU: DetailStrings = DetailStrings {
     radio: "Радио",
     radio_tip: "Его треки и похожее — очередь дописывается сама",
     popular: "Популярное у тебя",
+    popular_tracks: "Популярные треки",
+    discography_loading: "Загружаю треки и релизы…",
+    discography_empty: "Других релизов не нашлось",
+    discography_error: "Не удалось загрузить каталог",
+    discography_retry: "Повторить",
+    badge_in_library: "В библиотеке",
+    badge_stream: "Стрим",
     singles_eps: "Синглы и EP",
     compilations_other: "Сборники и другое",
     not_in_library: "Нет в библиотеке",
@@ -117,6 +131,13 @@ pub static EN: DetailStrings = DetailStrings {
     radio: "Radio",
     radio_tip: "Their tracks and similar music — the queue keeps growing.",
     popular: "Popular with you",
+    popular_tracks: "Popular tracks",
+    discography_loading: "Loading tracks and releases…",
+    discography_empty: "No other releases found",
+    discography_error: "Couldn’t load catalog",
+    discography_retry: "Retry",
+    badge_in_library: "In library",
+    badge_stream: "Stream",
     singles_eps: "Singles and EPs",
     compilations_other: "Compilations and more",
     not_in_library: "Not in your library",
@@ -227,6 +248,19 @@ pub fn fmt_not_downloaded(n: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artist_catalog_labels_in_both_locales() {
+        let ru = detail_in(Locale::Ru);
+        let en = detail_in(Locale::En);
+        assert_eq!((ru.popular_tracks, en.popular_tracks), ("Популярные треки", "Popular tracks"));
+        assert_eq!((ru.discography_loading, en.discography_loading), ("Загружаю треки и релизы…", "Loading tracks and releases…"));
+        assert_eq!((ru.discography_empty, en.discography_empty), ("Других релизов не нашлось", "No other releases found"));
+        assert_eq!((ru.discography_error, en.discography_error), ("Не удалось загрузить каталог", "Couldn’t load catalog"));
+        assert_eq!((ru.discography_retry, en.discography_retry), ("Повторить", "Retry"));
+        assert_eq!((ru.badge_in_library, en.badge_in_library), ("В библиотеке", "In library"));
+        assert_eq!((ru.badge_stream, en.badge_stream), ("Стрим", "Stream"));
+    }
 
     #[test]
     fn fmts_match_both_locales() {

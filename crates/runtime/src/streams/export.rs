@@ -43,6 +43,8 @@ use serde_json::Value;
 pub(crate) const SKIP_BELOW_MS: u64 = 30_000;
 /// Export files bigger than this are not read (an export file is a few MB).
 const MAX_FILE: u64 = 512 << 20;
+/// Total uncompressed bytes allowed across all entries read from one `.zip`.
+const MAX_ZIP_TOTAL: u64 = 1024 << 20;
 
 /// Names (folded, as the CSV file is called without `.csv` / `-videos`) of
 /// the YouTube Music playlist of liked songs in Takeout, in the languages
@@ -64,6 +66,23 @@ pub(crate) const LIKED_NAMES: &[&str] = &[
     "mag ich",
 ];
 
+/// Names (folded) of regular YouTube's «Liked videos» (`LL`) playlist, which
+/// holds all liked videos (not only music) and requires independent musical
+/// evidence before entering music likes or confirmed music ids.
+pub(crate) const LIKED_VIDEOS_NAMES: &[&str] = &[
+    "liked videos",
+    "понравившиеся видео",
+    "вподобані відео",
+    "videos que me gustan",
+    "vidéos j'aime",
+    "positiv bewertete videos",
+    "video piaciuti",
+    "vídeos marcados com gostei",
+    "filmy, które mi się podobają",
+    "高く評価した動画",
+    "좋아요 표시한 동영상",
+];
+
 /// Names (folded) of YouTube's «Watch later» list, which is not music and
 /// is not imported (its id is `WL` where a file names it).
 pub(crate) const WATCH_LATER_NAMES: &[&str] = &[
@@ -83,27 +102,6 @@ pub(crate) const WATCH_LATER_NAMES: &[&str] = &[
 
 /// Bytes read from a CSV or HTML file to tell what it is.
 const HEAD: u64 = 64 << 10;
-
-/// Prefixes Takeout puts before a watched title ("Watched …"), by language.
-const WATCHED_PREFIXES: &[&str] = &[
-    "Watched ",
-    "Посмотрели ",
-    "Просмотрено: ",
-    "Просмотрено ",
-    "Вы посмотрели ",
-    "Вы смотрели ",
-    "Переглянуто: ",
-    "Ви переглянули ",
-    "Angesehen: ",
-    "Vous avez regardé ",
-    "Has visto ",
-    "Visto ",
-    "Assistiu a ",
-    "Hai guardato ",
-    "Obejrzano: ",
-];
-/// …and the languages that put it after the title.
-const WATCHED_SUFFIXES: &[&str] = &[" angesehen", " を視聴しました", " 시청함"];
 
 /// A track as an export file names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +139,18 @@ pub(crate) enum Outcome {
     Unknown,
 }
 
+/// Timestamp precision of an imported play.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PlayPrecision {
+    /// Millisecond / exact precision (Spotify Extended Streaming History, YouTube Takeout JSON).
+    #[default]
+    Exact,
+    /// Second-precision timestamp (YouTube Takeout HTML My Activity).
+    Second,
+    /// Minute-precision UTC `endTime` (Spotify Account Data `StreamingHistory_music_*.json`).
+    Minute,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Play {
     pub(crate) item: Item,
@@ -151,18 +161,12 @@ pub(crate) struct Play {
     pub(crate) outcome: Outcome,
     /// An entry of a watch history: where it was watched and by whom.
     pub(crate) watched: Option<Watched>,
+    /// Timestamp granularity of the export entry.
+    pub(crate) precision: PlayPrecision,
 }
 
 /// What a watch history's entry says beyond the video.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Watched {
-    /// Headed «YouTube Music» (else plain «YouTube»).
-    pub(crate) music_app: bool,
-    /// The channel is an artist's auto-generated «- Topic» one.
-    pub(crate) topic: bool,
-    /// The channel is an official VEVO music channel.
-    pub(crate) vevo: bool,
-}
+pub(crate) type Watched = nikgob_import::TakeoutWatchMeta;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExportPlaylist {
@@ -188,9 +192,15 @@ pub(crate) struct ExportData {
     /// songs»): no likes, what the user keeps there teaches the taste only.
     /// Liked ones are in [`Self::likes`] alone.
     pub(crate) saved: Vec<Item>,
+    /// Entries from regular YouTube «Liked videos» (`LL`): kept separate from
+    /// YouTube Music's `LM` likes so non-music videos require independent
+    /// musical evidence before entering likes or listening history.
+    pub(crate) liked_video_candidates: Vec<Item>,
     pub(crate) playlists: Vec<ExportPlaylist>,
     /// YouTube videos watched on plain YouTube (not YouTube Music).
     pub(crate) plain_watched: HashSet<String>,
+    /// Counts of ads, Shorts, and deleted entries filtered while parsing Takeout watch history.
+    pub(crate) takeout_stats: nikgob_import::TakeoutParseStats,
     /// The files that were recognised and read (paths inside the export).
     pub(crate) files: Vec<String>,
     /// Recognised files that could not be read, with the reason.
@@ -201,6 +211,7 @@ impl ExportData {
     pub(crate) fn is_empty(&self) -> bool {
         self.plays.is_empty()
             && self.likes.is_empty()
+            && self.liked_video_candidates.is_empty()
             && self.albums.is_empty()
             && self.artists.is_empty()
             && self.saved.is_empty()
@@ -259,7 +270,10 @@ fn kind_of(path: &str) -> Option<Kind> {
         if base == "follow" {
             return Some(Kind::SpotifyFollow);
         }
-        if in_youtube || base == "watch-history" || base == "история просмотра" {
+        if nikgob_import::is_takeout_search_history_stem(base) {
+            return None;
+        }
+        if in_youtube || nikgob_import::is_takeout_watch_history_stem(base) {
             return Some(Kind::YoutubeJson);
         }
         if base.starts_with("playlist") {
@@ -276,7 +290,7 @@ fn kind_of(path: &str) -> Option<Kind> {
     }
     if let Some(stem) = name.strip_suffix(".html").or_else(|| name.strip_suffix(".htm")) {
         let base = without_copy_number(stem);
-        if base == "search-history" || base == "search_history" || base == "история поиска" {
+        if nikgob_import::is_takeout_search_history_stem(base) {
             return None;
         }
         return Some(Kind::YoutubeHtml);
@@ -319,139 +333,376 @@ fn csv_kind(header: &str) -> Option<Kind> {
     }
 }
 
-/// Reads every export file in `path` (a folder, a `.zip`, or a folder with
-/// `.zip`s in it). Files it does not recognise are ignored, and so is the
-/// music library's songs file unless `saved`.
-pub(crate) fn read_export(path: &Path, saved: bool, loc: Locale) -> Result<ExportData, String> {
-    let mut files: Vec<(String, Kind, Vec<u8>)> = Vec::new();
-    let mut walk_problems: Vec<String> = Vec::new();
-    if path.is_dir() {
-        walk(path, path, 0, &mut files, &mut walk_problems, loc)?;
-    } else if is_zip(path) {
-        read_zip(path, &mut files)?;
-    } else {
-        // A single export file.
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let not_export = || nikgob_core::i18n::misc_toasts::fmt_not_export_file_in(loc, &name);
-        let kind = kind_of(&name).ok_or_else(not_export)?;
-        let bytes = read_file(path, loc)?;
-        let kind = sniff(kind, &bytes[..bytes.len().min(HEAD as usize)]).ok_or_else(not_export)?;
-        files.push((name, kind, bytes));
+/// Shared decompression byte budget across all ZIP archives read in one export
+/// import. Every decompressed byte (including header probes, rejected entries,
+/// oversized reads, and partial reads ending in an error) is charged against
+/// both `max_entry` and `max_total`.
+pub(crate) struct ImportBudget {
+    max_entry: u64,
+    max_total: u64,
+    total_read: u64,
+    exceeded_total: bool,
+}
+
+impl ImportBudget {
+    pub(crate) fn new(max_entry: u64, max_total: u64) -> Self {
+        Self {
+            max_entry,
+            max_total,
+            total_read: 0,
+            exceeded_total: false,
+        }
     }
-    let mut out = ExportData { problems: walk_problems, ..ExportData::default() };
-    let has_extended = files.iter().any(|(_, k, _)| *k == Kind::Extended);
-    // The extended history repeats the account-data one in finer detail.
-    files.retain(|(_, k, _)| !(has_extended && *k == Kind::OldHistory));
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut yt_playlists = Vec::new();
-    let mut index = Vec::new();
-    for (name, kind, bytes) in files {
+
+    fn remaining_total(&self) -> u64 {
+        self.max_total.saturating_sub(self.total_read)
+    }
+
+    fn exhausted(&self) -> bool {
+        self.exceeded_total || self.total_read >= self.max_total
+    }
+
+    fn charge(&mut self, bytes: u64) {
+        self.total_read = self.total_read.saturating_add(bytes);
+    }
+}
+
+struct BudgetedReader<'a, R> {
+    inner: R,
+    budget: &'a mut ImportBudget,
+    entry_read: u64,
+    entry_exceeded: bool,
+    total_exceeded: bool,
+}
+
+impl<'a, R: Read> BudgetedReader<'a, R> {
+    fn new(inner: R, budget: &'a mut ImportBudget) -> Self {
+        Self {
+            inner,
+            budget,
+            entry_read: 0,
+            entry_exceeded: false,
+            total_exceeded: false,
+        }
+    }
+}
+
+impl<R: Read> Read for BudgetedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.entry_exceeded {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("entry exceeds {} bytes limit", self.budget.max_entry),
+            ));
+        }
+        if self.total_exceeded || self.budget.exceeded_total {
+            self.total_exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("reached {} bytes total decompression limit", self.budget.max_total),
+            ));
+        }
+        let rem_entry = self.budget.max_entry.saturating_sub(self.entry_read);
+        let rem_total = self.budget.remaining_total();
+        let allowed = rem_entry.min(rem_total).saturating_add(1);
+        let cap = usize::try_from(allowed).unwrap_or(usize::MAX).min(buf.len());
+        let n = self.inner.read(&mut buf[..cap])?;
+        if n > 0 {
+            self.entry_read = self.entry_read.saturating_add(n as u64);
+            self.budget.charge(n as u64);
+            if self.entry_read > self.budget.max_entry {
+                self.entry_exceeded = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("entry exceeds {} bytes limit", self.budget.max_entry),
+                ));
+            }
+            if self.budget.total_read > self.budget.max_total {
+                self.total_exceeded = true;
+                self.budget.exceeded_total = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("reached {} bytes total decompression limit", self.budget.max_total),
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
+struct ExportAccumulator {
+    out: ExportData,
+    saved: bool,
+    has_extended: bool,
+    old_spotify_plays: Vec<Play>,
+    old_spotify_files: Vec<String>,
+    yt_playlists: Vec<Option<ExportPlaylist>>,
+    index: Vec<(String, String)>,
+}
+
+impl ExportAccumulator {
+    fn new(saved: bool) -> Self {
+        Self {
+            out: ExportData::default(),
+            saved,
+            has_extended: false,
+            old_spotify_plays: Vec::new(),
+            old_spotify_files: Vec::new(),
+            yt_playlists: Vec::new(),
+            index: Vec::new(),
+        }
+    }
+
+    fn record_problem(&mut self, name: &str, err: impl std::fmt::Display) {
+        log::warn!("export file {name}: {err}");
+        self.out.problems.push(format!("{name}: {err}"));
+    }
+
+    fn process_youtube_json_reader(&mut self, name: String, reader: impl Read) {
+        let plays_before = self.out.plays.len();
+        let res = nikgob_import::youtube_takeout::parse_watch_history_json_reader(
+            std::io::BufReader::new(reader),
+            |entry| {
+                let w = entry.meta;
+                self.out.plays.push(Play {
+                    item: Item::new(
+                        Service::Youtube,
+                        Some(entry.video_id),
+                        &entry.title,
+                        &entry.artist,
+                        None,
+                    ),
+                    start_ms: entry.start_ms,
+                    ms_played: None,
+                    outcome: Outcome::Unknown,
+                    watched: Some(w),
+                    precision: PlayPrecision::Exact,
+                });
+            },
+        );
+        match res {
+            Ok(stats) => {
+                let added_entries = self.out.plays.len() > plays_before;
+                for p in &self.out.plays[plays_before..] {
+                    if let Some(w) = p.watched
+                        && !w.music_app
+                        && !w.music_url
+                        && !w.topic
+                        && !w.vevo
+                        && !w.removed
+                        && let Some(id) = &p.item.id
+                    {
+                        self.out.plain_watched.insert(id.clone());
+                    }
+                }
+                self.out.takeout_stats.merge(&stats);
+                let found = added_entries
+                    || stats.filtered_ads > 0
+                    || stats.filtered_shorts > 0
+                    || stats.filtered_removed_no_url > 0;
+                if found {
+                    self.out.files.push(name);
+                }
+            }
+            Err(e) => {
+                self.out.plays.truncate(plays_before);
+                self.record_problem(&name, e);
+            }
+        }
+    }
+
+    fn process_bytes(&mut self, name: String, kind: Kind, bytes: &[u8]) {
+        if kind == Kind::YoutubeJson {
+            self.process_youtube_json_reader(name, bytes);
+            return;
+        }
+        if kind == Kind::OldHistory && self.has_extended {
+            return;
+        }
         let parsed = match kind {
             Kind::YoutubePlaylist => {
-                let text = String::from_utf8_lossy(&bytes);
-                yt_playlists.push(youtube_playlist(&name, &text));
+                let text = String::from_utf8_lossy(bytes);
+                self.yt_playlists.push(youtube_playlist(&name, &text));
                 Ok(true)
             }
             Kind::PlaylistIndex => {
-                index.extend(playlist_index(&String::from_utf8_lossy(&bytes)));
+                self.index.extend(playlist_index(&String::from_utf8_lossy(bytes)));
                 Ok(true)
             }
-            Kind::MusicLibrary if !saved => Ok(false),
+            Kind::MusicLibrary if !self.saved => Ok(false),
             Kind::MusicLibrary => {
-                let songs = library_songs(&String::from_utf8_lossy(&bytes));
+                let songs = library_songs(&String::from_utf8_lossy(bytes));
                 let found = !songs.is_empty();
-                out.saved.extend(songs);
+                self.out.saved.extend(songs);
                 Ok(found)
             }
-            Kind::YoutubeHtml => Ok(html_history(&String::from_utf8_lossy(&bytes), &mut out)),
-            Kind::M3uPlaylist => match m3u_playlist(&name, &String::from_utf8_lossy(strip_bom(&bytes))) {
+            Kind::YoutubeHtml => Ok(html_history(&String::from_utf8_lossy(bytes), &mut self.out)),
+            Kind::M3uPlaylist => match m3u_playlist(&name, &String::from_utf8_lossy(strip_bom(bytes))) {
                 Some(p) => {
-                    merge_playlist(&mut out.playlists, p);
+                    merge_playlist(&mut self.out.playlists, p);
                     Ok(true)
                 }
                 None => Ok(false),
             },
             Kind::Csv => Ok(false),
-            _ => match serde_json::from_slice::<Value>(strip_bom(&bytes)) {
-                Ok(json) => Ok(apply_json(kind, &json, &mut out)),
+            Kind::OldHistory => match serde_json::from_slice::<Value>(strip_bom(bytes)) {
+                Ok(json) => {
+                    self.old_spotify_plays
+                        .extend(json.as_array().into_iter().flatten().filter_map(old_play));
+                    self.old_spotify_files.push(name.clone());
+                    Ok(false)
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            Kind::Extended => match serde_json::from_slice::<Value>(strip_bom(bytes)) {
+                Ok(json) => {
+                    self.has_extended = true;
+                    self.old_spotify_plays.clear();
+                    self.old_spotify_files.clear();
+                    Ok(apply_json(kind, &json, &mut self.out))
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            _ => match serde_json::from_slice::<Value>(strip_bom(bytes)) {
+                Ok(json) => Ok(apply_json(kind, &json, &mut self.out)),
                 Err(e) => Err(e.to_string()),
             },
         };
         match parsed {
-            Ok(true) => out.files.push(name),
+            Ok(true) => self.out.files.push(name),
             Ok(false) => {}
-            Err(e) => {
-                log::warn!("export file {name}: {e}");
-                out.problems.push(format!("{name}: {e}"));
-            }
+            Err(e) => self.record_problem(&name, e),
         }
     }
-    // The liked-music playlist is the likes; «Watch later» and podcast
-    // «Episodes for later» are not music; empty lists (a list of playlist ids)
-    // are nothing.
-    for mut p in yt_playlists.into_iter().flatten() {
-        name_from_index(&mut p, &index);
-        let folded = fold(&p.name);
-        if LIKED_NAMES.contains(&folded.as_str()) || matches!(p.remote.as_deref(), Some("LM" | "LL")) {
-            out.likes.extend(p.items);
-        } else if WATCH_LATER_NAMES.contains(&folded.as_str())
-            || matches!(p.remote.as_deref(), Some("WL" | "SE"))
-            || matches!(folded.as_str(), "episodes for later" | "выпуски для отложенного прослушивания")
-        {
-            log::debug!("export: «{}» left out", p.name);
-        } else if !p.items.is_empty() {
+
+    fn finish(mut self) -> ExportData {
+        if !self.has_extended {
+            self.out.plays.extend(self.old_spotify_plays);
+            self.out.files.extend(self.old_spotify_files);
+        }
+        let mut out = self.out;
+        // YouTube Music's `LM` liked-music playlist enters `likes`; regular
+        // YouTube `LL` liked videos stay separate in `liked_video_candidates`
+        // until independent musical evidence confirms them; «Watch later» and
+        // podcast «Episodes for later» are dropped.
+        for mut p in self.yt_playlists.into_iter().flatten() {
+            name_from_index(&mut p, &self.index);
+            let folded = fold(&p.name);
+            if p.remote.as_deref() == Some("LL")
+                || (p.remote.is_none() && LIKED_VIDEOS_NAMES.contains(&folded.as_str()))
+            {
+                out.liked_video_candidates.extend(p.items);
+            } else if p.remote.as_deref() == Some("LM") || LIKED_NAMES.contains(&folded.as_str()) {
+                out.likes.extend(p.items);
+            } else if WATCH_LATER_NAMES.contains(&folded.as_str())
+                || matches!(p.remote.as_deref(), Some("WL" | "SE"))
+                || matches!(
+                    folded.as_str(),
+                    "episodes for later" | "выпуски для отложенного прослушивания"
+                )
+            {
+                log::debug!("export: «{}» left out", p.name);
+            } else if !p.items.is_empty() {
+                merge_playlist(&mut out.playlists, p);
+            }
+        }
+        // Deduplicate playlists read from duplicate archives while preserving order.
+        let raw_playlists = std::mem::take(&mut out.playlists);
+        for p in raw_playlists {
             merge_playlist(&mut out.playlists, p);
         }
-    }
-    // Deduplicate Spotify playlists read from duplicate zips (e.g.
-    // `my_spotify_data.zip` + `my_spotify_data (1).zip`) while preserving
-    // order.
-    let raw_playlists = std::mem::take(&mut out.playlists);
-    for p in raw_playlists {
-        merge_playlist(&mut out.playlists, p);
-    }
-    fill_youtube_titles(&mut out);
-    // Deduplicate plays from duplicate archives in the same folder.
-    let mut seen_plays = HashSet::new();
-    out.plays.retain(|p| {
-        seen_plays.insert((
-            p.item.service,
-            p.item.id.clone(),
-            fold(&p.item.artist),
-            fold(&p.item.title),
-            p.start_ms,
-        ))
-    });
-    // A song is liked or saved once; a liked one is not saved besides.
-    let mut seen_ids = HashSet::new();
-    let mut seen_named = HashSet::new();
-    let mut unique_item = |i: &Item| match &i.id {
-        Some(id) => seen_ids.insert((i.service, id.clone())),
-        None => seen_named.insert((i.service, fold(&i.artist), fold(&i.title))),
-    };
-    out.likes.retain(&mut unique_item);
-    out.saved.retain(&mut unique_item);
-    let mut seen_album_ids = HashSet::new();
-    let mut seen_album_named = HashSet::new();
-    out.albums.retain(|a| match &a.id {
-        Some(id) => seen_album_ids.insert(id.clone()),
-        None => seen_album_named.insert((fold(&a.artist), fold(&a.title))),
-    });
-    let mut merged_artists: Vec<nikgob_import::SpotifyArtistEntry> = Vec::new();
-    let mut artist_index: HashMap<String, usize> = HashMap::new();
-    for a in std::mem::take(&mut out.artists) {
-        let key = fold(&a.name);
-        if let Some(&idx) = artist_index.get(&key) {
-            if merged_artists[idx].id.is_none() && a.id.is_some() {
-                merged_artists[idx].id = a.id;
+        // Canonicalize duplicate and mixed HTML/JSON representations BEFORE
+        // title backfilling, outcome/gap inference, and DB matching.
+        canonicalize_youtube_plays(&mut out.plays);
+        fill_youtube_titles(&mut out);
+        // A song is liked or saved once; a liked one is not saved besides.
+        // Deduplicate `liked_video_candidates` against `likes` (and itself),
+        // NOT against `saved` (a song saved in `music library songs.csv` and
+        // also liked in `LL` has independent musical evidence to become a like).
+        let mut liked_ids = HashSet::new();
+        let mut liked_named = HashSet::new();
+        out.likes.retain(|i| match &i.id {
+            Some(id) => liked_ids.insert((i.service, id.clone())),
+            None => liked_named.insert((i.service, fold(&i.artist), fold(&i.title))),
+        });
+        let mut seen_ids = liked_ids.clone();
+        let mut seen_named = liked_named.clone();
+        out.saved.retain(|i| match &i.id {
+            Some(id) => seen_ids.insert((i.service, id.clone())),
+            None => seen_named.insert((i.service, fold(&i.artist), fold(&i.title))),
+        });
+        let mut cand_ids = liked_ids;
+        let mut cand_named = liked_named;
+        out.liked_video_candidates.retain(|i| match &i.id {
+            Some(id) => cand_ids.insert((i.service, id.clone())),
+            None => cand_named.insert((i.service, fold(&i.artist), fold(&i.title))),
+        });
+        let mut seen_album_ids = HashSet::new();
+        let mut seen_album_named = HashSet::new();
+        out.albums.retain(|a| match &a.id {
+            Some(id) => seen_album_ids.insert(id.clone()),
+            None => seen_album_named.insert((fold(&a.artist), fold(&a.title))),
+        });
+        let mut merged_artists: Vec<nikgob_import::SpotifyArtistEntry> = Vec::new();
+        let mut artist_index: HashMap<String, usize> = HashMap::new();
+        for a in std::mem::take(&mut out.artists) {
+            let key = fold(&a.name);
+            if let Some(&idx) = artist_index.get(&key) {
+                if merged_artists[idx].id.is_none() && a.id.is_some() {
+                    merged_artists[idx].id = a.id;
+                }
+            } else {
+                artist_index.insert(key, merged_artists.len());
+                merged_artists.push(a);
             }
+        }
+        out.artists = merged_artists;
+        out
+    }
+}
+
+/// Reads every export file in `path` (a folder, a `.zip`, or a folder with
+/// `.zip`s in it). Files it does not recognise are ignored, and so is the
+/// music library's songs file unless `saved`.
+pub(crate) fn read_export(path: &Path, saved: bool, loc: Locale) -> Result<ExportData, String> {
+    let mut budget = ImportBudget::new(MAX_FILE, MAX_ZIP_TOTAL);
+    read_export_with_budget(path, saved, loc, &mut budget)
+}
+
+pub(crate) fn read_export_with_budget(
+    path: &Path,
+    saved: bool,
+    loc: Locale,
+    budget: &mut ImportBudget,
+) -> Result<ExportData, String> {
+    let mut acc = ExportAccumulator::new(saved);
+    if path.is_dir() {
+        walk(path, path, 0, &mut acc, budget, loc)?;
+    } else if is_zip(path) {
+        read_zip(path, &mut acc, budget)?;
+    } else {
+        // A single export file.
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let not_export = || nikgob_core::i18n::misc_toasts::fmt_not_export_file_in(loc, &name);
+        let kind = kind_of(&name).ok_or_else(not_export)?;
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        if len > budget.max_entry {
+            let shown = path.display().to_string();
+            return Err(nikgob_core::i18n::misc_toasts::fmt_file_too_large_in(loc, &shown));
+        }
+        if kind == Kind::YoutubeJson {
+            let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            acc.process_youtube_json_reader(name, file);
         } else {
-            artist_index.insert(key, merged_artists.len());
-            merged_artists.push(a);
+            let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let kind = sniff(kind, &bytes[..bytes.len().min(HEAD as usize)]).ok_or_else(not_export)?;
+            acc.process_bytes(name, kind, &bytes);
         }
     }
-    out.artists = merged_artists;
-    Ok(out)
+    Ok(acc.finish())
 }
 
 /// Appends `p` into `list`, merging its items into an existing playlist when
@@ -595,9 +846,9 @@ fn is_zip(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
-fn read_file(path: &Path, loc: Locale) -> Result<Vec<u8>, String> {
+fn read_file(path: &Path, max_file: u64, loc: Locale) -> Result<Vec<u8>, String> {
     let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > MAX_FILE {
+    if len > max_file {
         let shown = path.display().to_string();
         return Err(nikgob_core::i18n::misc_toasts::fmt_file_too_large_in(loc, &shown));
     }
@@ -640,8 +891,8 @@ fn walk(
     root: &Path,
     dir: &Path,
     depth: usize,
-    out: &mut Vec<(String, Kind, Vec<u8>)>,
-    problems: &mut Vec<String>,
+    acc: &mut ExportAccumulator,
+    budget: &mut ImportBudget,
     loc: Locale,
 ) -> Result<(), String> {
     if depth > MAX_WALK_DEPTH {
@@ -652,7 +903,7 @@ fn walk(
         Err(e) if depth == 0 => return Err(format!("{}: {e}", dir.display())),
         Err(e) => {
             log::warn!("export: skipping unreadable folder {}: {e}", dir.display());
-            problems.push(format!("{}: {e}", dir.display()));
+            acc.out.problems.push(format!("{}: {e}", dir.display()));
             return Ok(());
         }
     };
@@ -667,13 +918,26 @@ fn walk(
             if skip_export_dir(&p) {
                 continue;
             }
-            walk(root, &p, depth + 1, out, problems, loc)?;
+            walk(root, &p, depth + 1, acc, budget, loc)?;
         } else if !meta.is_file() {
             continue;
         } else if is_zip(&p) {
-            if let Err(e) = read_zip(&p, out) {
+            if budget.exhausted() {
+                log::warn!(
+                    "{}: skipped archive after reaching {} bytes total decompression limit",
+                    p.display(),
+                    budget.max_total
+                );
+                acc.out.problems.push(format!(
+                    "{}: reached {} bytes total decompression limit",
+                    p.display(),
+                    budget.max_total
+                ));
+                continue;
+            }
+            if let Err(e) = read_zip(&p, acc, budget) {
                 log::warn!("export: {e}");
-                problems.push(e);
+                acc.out.problems.push(e);
             }
         } else {
             let rel = p.strip_prefix(root).unwrap_or(&p);
@@ -703,11 +967,34 @@ fn walk(
                 }
                 k => k,
             };
-            match read_file(&p, loc) {
-                Ok(bytes) => out.push((named, kind, bytes)),
+            if kind == Kind::MusicLibrary && !acc.saved {
+                continue;
+            }
+            if kind == Kind::OldHistory && acc.has_extended {
+                continue;
+            }
+            if kind == Kind::YoutubeJson {
+                if meta.len() > budget.max_entry {
+                    let shown = p.display().to_string();
+                    let err = nikgob_core::i18n::misc_toasts::fmt_file_too_large_in(loc, &shown);
+                    log::warn!("export: skipping {named}: {err}");
+                    acc.out.problems.push(format!("{named}: {err}"));
+                    continue;
+                }
+                match std::fs::File::open(&p) {
+                    Ok(file) => acc.process_youtube_json_reader(named, file),
+                    Err(e) => {
+                        log::warn!("export: skipping {named}: {e}");
+                        acc.out.problems.push(format!("{named}: {e}"));
+                    }
+                }
+                continue;
+            }
+            match read_file(&p, budget.max_entry, loc) {
+                Ok(bytes) => acc.process_bytes(named, kind, &bytes),
                 Err(e) => {
                     log::warn!("export: skipping {named}: {e}");
-                    problems.push(format!("{named}: {e}"));
+                    acc.out.problems.push(format!("{named}: {e}"));
                 }
             }
         }
@@ -715,20 +1002,44 @@ fn walk(
     Ok(())
 }
 
-fn read_zip(path: &Path, out: &mut Vec<(String, Kind, Vec<u8>)>) -> Result<(), String> {
+fn read_zip(path: &Path, acc: &mut ExportAccumulator, budget: &mut ImportBudget) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(file))
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    // Filter strictly by central-directory name BEFORE opening any entry,
+    // so multi-gigabyte video files in ZIP64 Takeout archives are never
+    // seeked or decompressed, and sort candidates for deterministic processing
+    // one entry at a time.
+    let mut candidates: Vec<(String, Kind, usize)> = Vec::new();
     for i in 0..zip.len() {
-        // Filter strictly by central-directory name BEFORE opening the entry,
-        // so multi-gigabyte video files in ZIP64 Takeout archives are never
-        // seeked or decompressed.
         let Some(raw_name) = zip.name_for_index(i) else { continue };
         let name = raw_name.replace('\\', "/");
         if name.ends_with('/') {
             continue;
         }
-        let Some(kind) = kind_of(&name) else { continue };
+        if let Some(kind) = kind_of(&name) {
+            candidates.push((name, kind, i));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+
+    for (name, kind, i) in candidates {
+        if budget.exhausted() {
+            log::warn!(
+                "{}: reached {} bytes total decompression limit",
+                path.display(),
+                budget.max_total
+            );
+            acc.out.problems.push(format!(
+                "{}: reached {} bytes total decompression limit",
+                path.display(),
+                budget.max_total
+            ));
+            break;
+        }
+        if kind == Kind::OldHistory && acc.has_extended {
+            continue;
+        }
         let mut entry = match zip.by_index(i) {
             Ok(e) => e,
             Err(e) => {
@@ -736,27 +1047,64 @@ fn read_zip(path: &Path, out: &mut Vec<(String, Kind, Vec<u8>)>) -> Result<(), S
                 continue;
             }
         };
-        if entry.is_dir() || entry.size() > MAX_FILE {
+        if entry.is_dir() {
             continue;
         }
-        let cap = usize::try_from(entry.size()).unwrap_or(0).min(16 << 20);
+        let entry_size = entry.size();
+        if entry_size > budget.max_entry {
+            log::warn!("{}: {name}: exceeds {} bytes entry limit", path.display(), budget.max_entry);
+            acc.out.problems.push(format!("{name}: exceeds {} bytes limit", budget.max_entry));
+            continue;
+        }
+        let mut budgeted = BudgetedReader::new(&mut entry, budget);
+        if kind == Kind::YoutubeJson {
+            // Stream watch-history JSON directly from the budgeted ZIP entry
+            // without buffering the entire file or building a `Value` DOM.
+            acc.process_youtube_json_reader(name, &mut budgeted);
+            if budgeted.total_exceeded {
+                break;
+            }
+            continue;
+        }
+
+        let needs_sniff = matches!(kind, Kind::Csv | Kind::YoutubeHtml | Kind::YoutubePlaylist);
+        let cap = usize::try_from(entry_size).unwrap_or(0).min(if needs_sniff { HEAD as usize } else { 16 << 20 });
         let mut bytes = Vec::with_capacity(cap);
-        // Sniff the head before decompressing the rest of large CSV/HTML files.
-        if let Err(e) = (&mut entry).take(HEAD).read_to_end(&mut bytes) {
+        let final_kind = if needs_sniff {
+            // Sniff the head through `BudgetedReader` so rejected probes and
+            // errored reads are ALWAYS charged against the shared budget.
+            let head_res = (&mut budgeted).take(HEAD).read_to_end(&mut bytes);
+            if let Err(e) = head_res {
+                log::warn!("{}: {name}: {e}", path.display());
+                if budgeted.entry_exceeded || budgeted.total_exceeded {
+                    acc.out.problems.push(format!("{name}: {e}"));
+                }
+                if budgeted.total_exceeded {
+                    break;
+                }
+                continue;
+            }
+            let Some(sniffed) = sniff(kind, &bytes) else {
+                continue;
+            };
+            if sniffed == Kind::MusicLibrary && !acc.saved {
+                continue;
+            }
+            sniffed
+        } else {
+            kind
+        };
+
+        let rest_res = budgeted.read_to_end(&mut bytes);
+        if let Err(e) = rest_res {
             log::warn!("{}: {name}: {e}", path.display());
+            acc.out.problems.push(format!("{name}: {e}"));
+            if budgeted.total_exceeded {
+                break;
+            }
             continue;
         }
-        let Some(kind) = sniff(kind, &bytes) else { continue };
-        let left = MAX_FILE.saturating_sub(bytes.len() as u64);
-        if let Err(e) = (&mut entry).take(left.saturating_add(1)).read_to_end(&mut bytes) {
-            log::warn!("{}: {name}: {e}", path.display());
-            continue;
-        }
-        if bytes.len() as u64 > MAX_FILE {
-            log::warn!("{}: {name}: exceeds {MAX_FILE} bytes limit", path.display());
-            continue;
-        }
-        out.push((name, kind, bytes));
+        acc.process_bytes(name, final_kind, &bytes);
     }
     Ok(())
 }
@@ -767,10 +1115,6 @@ fn apply_json(kind: Kind, json: &Value, out: &mut ExportData) -> bool {
     match kind {
         Kind::Extended => {
             out.plays.extend(json.as_array().into_iter().flatten().filter_map(extended_play));
-            true
-        }
-        Kind::OldHistory => {
-            out.plays.extend(json.as_array().into_iter().flatten().filter_map(old_play));
             true
         }
         Kind::Library => {
@@ -799,23 +1143,14 @@ fn apply_json(kind: Kind, json: &Value, out: &mut ExportData) -> bool {
             }
             None => false,
         },
-        Kind::YoutubeJson => {
-            let mut found = false;
-            for v in json.as_array().into_iter().flatten() {
-                if let Some(play) = watched(v) {
-                    if play.watched.is_some_and(|w| !w.music_app && !w.topic && !w.vevo)
-                        && let Some(id) = &play.item.id
-                    {
-                        // Plain YouTube: a sign of a video, music only if it says so.
-                        out.plain_watched.insert(id.clone());
-                    }
-                    out.plays.push(play);
-                    found = true;
-                }
-            }
-            found
-        }
-        Kind::YoutubePlaylist | Kind::YoutubeHtml | Kind::Csv | Kind::PlaylistIndex | Kind::MusicLibrary | Kind::M3uPlaylist => false,
+        Kind::OldHistory
+        | Kind::YoutubeJson
+        | Kind::YoutubePlaylist
+        | Kind::YoutubeHtml
+        | Kind::Csv
+        | Kind::PlaylistIndex
+        | Kind::MusicLibrary
+        | Kind::M3uPlaylist => false,
     }
 }
 
@@ -881,6 +1216,7 @@ fn extended_play(v: &Value) -> Option<Play> {
         ms_played: Some(ms),
         outcome,
         watched: None,
+        precision: PlayPrecision::Exact,
     })
 }
 
@@ -898,6 +1234,7 @@ fn old_play(v: &Value) -> Option<Play> {
         ms_played: Some(ms),
         outcome: if ms >= SKIP_BELOW_MS { Outcome::Complete } else { Outcome::Skip },
         watched: None,
+        precision: PlayPrecision::Minute,
     })
 }
 
@@ -945,106 +1282,143 @@ fn spotify_playlist(v: &Value) -> Option<ExportPlaylist> {
     })
 }
 
-/// The `v=` of a YouTube watch url.
+/// The `v=` of a YouTube `/watch` URL (rejecting `/shorts/`, channels, posts).
 fn video_id(url: &str) -> Option<String> {
-    let query = url.split_once('?')?.1;
-    query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("v="))
-        .map(|v| v.split('#').next().unwrap_or(v).to_owned())
-        .filter(|v| is_video_id(v))
+    nikgob_import::parse_youtube_watch_url(url).map(|u| u.video_id)
 }
 
-/// Looks like a video id: the YouTube id alphabet, with a letter (a date is
-/// not one), shorter than a channel or playlist id. Real ones have 11
-/// characters; the bounds are loose for other ids (the fake service's).
+/// Looks like a YouTube video id.
 fn is_video_id(s: &str) -> bool {
-    (6..=20).contains(&s.len())
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && s.bytes().any(|b| b.is_ascii_alphabetic())
+    nikgob_import::is_youtube_video_id(s)
 }
 
-/// A playlist id in a Takeout CSV (`PL…`, the liked list `LM`, `VL…`).
+/// A playlist id in a Takeout CSV (`PL…`, `VL…`, `OL…`, or system ids `LM`, `LL`, `WL`, `SE`).
 fn is_playlist_id(s: &str) -> bool {
-    s.len() >= 13
-        && ["PL", "VL", "LM", "OL"].iter().any(|p| s.starts_with(p))
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// The endings of an artist's auto-generated channel's name.
-const TOPIC_SUFFIXES: [&str; 9] = [
-    " - Topic", " – Topic", " — Topic",
-    " - тема", " – тема", " — тема",
-    " - Тема", " – Тема", " — Тема",
-];
-
-/// "Artist - Topic": YouTube's own channel of an artist's songs.
-pub(crate) fn is_topic(name: &str) -> bool {
-    let n = name.trim();
-    TOPIC_SUFFIXES.iter().any(|s| n.ends_with(s))
-}
-
-/// "ArtistVEVO": an official VEVO music channel.
-fn is_vevo(name: &str) -> bool {
-    name.trim().strip_suffix("VEVO").is_some_and(|a| !a.trim().is_empty())
+    matches!(s, "LM" | "LL" | "WL" | "SE" | "VLLM" | "VLLL" | "VLWL" | "VLSE")
+        || (s.len() >= 13
+            && ["PL", "VL", "LM", "OL"].iter().any(|p| s.starts_with(p))
+            && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
 /// "Artist - Topic" (the auto-generated channel) → "Artist"; "ArtistVEVO" → "Artist".
 pub(crate) fn channel_artist(name: &str) -> String {
-    let n = name.trim();
-    for suffix in TOPIC_SUFFIXES {
-        if let Some(a) = n.strip_suffix(suffix) {
-            return a.trim().to_owned();
-        }
-    }
-    match n.strip_suffix("VEVO") {
-        Some(a) if !a.trim().is_empty() => a.trim().to_owned(),
-        _ => n.to_owned(),
-    }
+    nikgob_import::extract_channel_artist(name)
 }
 
-/// "Watched Song" in any of the known languages → "Song". A title that is
-/// the url itself (a removed video) gives "".
+/// "Watched Song" / "Просмотрено видео «Song»" → "Song"; removed entries → "".
+#[cfg(test)]
 fn watched_title(title: &str) -> String {
-    let t = title.trim();
-    if t.starts_with("http://") || t.starts_with("https://") {
-        return String::new();
-    }
-    for p in WATCHED_PREFIXES {
-        if let Some(rest) = t.strip_prefix(p) {
-            return rest.trim().to_owned();
-        }
-    }
-    for s in WATCHED_SUFFIXES {
-        if let Some(rest) = t.strip_suffix(s) {
-            return rest.trim().to_owned();
-        }
-    }
-    t.to_owned()
+    nikgob_import::strip_watched_title(title)
 }
 
-fn watched(v: &Value) -> Option<Play> {
-    let music_app = match str_of(v, "header")? {
-        "YouTube Music" => true,
-        "YouTube" => false,
-        _ => return None,
-    };
-    let id = video_id(str_of(v, "titleUrl")?)?;
-    let start = parse_time(str_of(v, "time")?)?;
-    let channel = v.get("subtitles").and_then(Value::as_array).and_then(|s| s.first()).and_then(|s| str_of(s, "name"));
-    let artist = channel.map(channel_artist).unwrap_or_default();
-    let title = watched_title(str_of(v, "title").unwrap_or_default());
-    Some(Play {
-        item: Item::new(Service::Youtube, Some(id), &title, &artist, None),
-        start_ms: start,
-        ms_played: None,
-        outcome: Outcome::Unknown,
-        watched: Some(Watched {
-            music_app,
-            topic: channel.is_some_and(is_topic),
-            vevo: channel.is_some_and(is_vevo),
-        }),
-    })
+/// Sub-2 s rounding window for canonicalizing Takeout HTML (second precision)
+/// against Takeout JSON (millisecond precision) for the same play.
+const YT_HTML_JSON_DUP_MS: i64 = 2_000;
+
+/// Canonicalizes duplicate plays and equivalent HTML (second-precision) vs JSON
+/// (millisecond-precision) representations of the same YouTube play BEFORE
+/// outcome/gap inference and database matching, preserving the higher-precision
+/// JSON timestamp. Safe to run in both preview and commit (idempotent).
+pub(crate) fn canonicalize_youtube_plays(plays: &mut Vec<Play>) {
+    if plays.len() < 2 {
+        return;
+    }
+    let mut exact_yt: HashMap<(String, UnixMs), usize> = HashMap::new();
+    let mut exact_other: HashSet<(Service, Option<String>, String, String, UnixMs)> = HashSet::new();
+    let mut drop_mask = vec![false; plays.len()];
+
+    for idx in 0..plays.len() {
+        let is_yt_id = plays[idx].item.service == Service::Youtube && plays[idx].item.id.is_some();
+        if is_yt_id {
+            let key = (
+                plays[idx].item.id.clone().unwrap_or_default(),
+                plays[idx].start_ms,
+            );
+            if let Some(&prev) = exact_yt.get(&key) {
+                let prefer_new = plays[idx].precision == PlayPrecision::Exact
+                    && plays[prev].precision == PlayPrecision::Second;
+                let (winner, loser) = if prefer_new {
+                    exact_yt.insert(key, idx);
+                    (idx, prev)
+                } else {
+                    (prev, idx)
+                };
+                if plays[winner].item.title.is_empty() && !plays[loser].item.title.is_empty() {
+                    let t = plays[loser].item.title.clone();
+                    plays[winner].item.title = t;
+                }
+                if plays[winner].item.artist.is_empty() && !plays[loser].item.artist.is_empty() {
+                    let a = plays[loser].item.artist.clone();
+                    plays[winner].item.artist = a;
+                }
+                drop_mask[loser] = true;
+            } else {
+                exact_yt.insert(key, idx);
+            }
+        } else {
+            let key = (
+                plays[idx].item.service,
+                plays[idx].item.id.clone(),
+                fold(&plays[idx].item.artist),
+                fold(&plays[idx].item.title),
+                plays[idx].start_ms,
+            );
+            if !exact_other.insert(key) {
+                drop_mask[idx] = true;
+            }
+        }
+    }
+
+    let mut by_video: HashMap<String, (Vec<usize>, Vec<usize>)> = HashMap::new();
+    for (idx, p) in plays.iter().enumerate() {
+        if drop_mask[idx] || p.item.service != Service::Youtube || p.watched.is_none() {
+            continue;
+        }
+        let Some(id) = &p.item.id else { continue };
+        let entry = by_video.entry(id.clone()).or_default();
+        match p.precision {
+            PlayPrecision::Exact => entry.0.push(idx),
+            PlayPrecision::Second => entry.1.push(idx),
+            PlayPrecision::Minute => {}
+        }
+    }
+
+    for (_, (exact_idxs, second_idxs)) in by_video {
+        if exact_idxs.is_empty() || second_idxs.is_empty() {
+            continue;
+        }
+        let mut pairs: Vec<(i64, usize, usize)> = Vec::new();
+        for &j_idx in &exact_idxs {
+            let j_ts = plays[j_idx].start_ms;
+            for &h_idx in &second_idxs {
+                let delta = (j_ts - plays[h_idx].start_ms).abs();
+                if delta < YT_HTML_JSON_DUP_MS {
+                    pairs.push((delta, j_idx, h_idx));
+                }
+            }
+        }
+        pairs.sort_unstable();
+        let mut exact_used: HashSet<usize> = HashSet::new();
+        for (_, j_idx, h_idx) in pairs {
+            if drop_mask[h_idx] || !exact_used.insert(j_idx) {
+                continue;
+            }
+            if plays[j_idx].item.title.is_empty() && !plays[h_idx].item.title.is_empty() {
+                let t = plays[h_idx].item.title.clone();
+                plays[j_idx].item.title = t;
+            }
+            if plays[j_idx].item.artist.is_empty() && !plays[h_idx].item.artist.is_empty() {
+                let a = plays[h_idx].item.artist.clone();
+                plays[j_idx].item.artist = a;
+            }
+            drop_mask[h_idx] = true;
+        }
+    }
+
+    if drop_mask.iter().any(|&d| d) {
+        let mut drop_iter = drop_mask.into_iter();
+        plays.retain(|_| !drop_iter.next().unwrap_or(false));
+    }
 }
 
 /// An entry of a watch history that does not say how it ended is skipped
@@ -1084,97 +1458,34 @@ pub(crate) fn infer_outcomes(plays: &mut [Play], length: impl Fn(&Item) -> Optio
     }
 }
 
-/// Words of a title that make a video YouTube Music played a song (a
-/// clip, an opening, a cover, a remix): any of them as words of the title.
-const MUSIC_TITLE_WORDS: &[&str] = &[
-    "ost", "soundtrack", "music video", "official video", "official music video", "official audio", "official lyric",
-    "lyric video", "lyrics", "lyric", "audio", "mv", "m v", "opening", "ending", "op", "ed", "op theme", "ed theme",
-    "feat", "ft", "prod", "cover", "remix", "nightcore", "speed up", "sped up", "slowed", "reverb", "amv", "mad",
-    "instrumental", "acoustic", "lullaby", "the first take", "клип", "клипа", "опенинг", "эндинг", "кавер", "ремикс",
-    "акустика", "песня", "саундтрек", "аудио",
-];
-
-/// Words of a video's title that say it is music besides
-/// [`MUSIC_TITLE_WORDS`]: a fan's upload of a song, a clip edited to one.
-const MUSIC_VIDEO_WORDS: &[&str] = &[
-    "music", "song", "songs", "piano", "theme", "музыка",
-];
-
-/// The same in scripts without spaces between words, found anywhere.
-const MUSIC_VIDEO_MARKS: &[&str] = &[
-    "歌詞", "主題歌", "挿入歌", "歌ってみた", "弾いてみた", "演奏", "サウンドトラック", "オープニング", "エンディング", "劇伴",
-    "ノンクレジット", "ミュージックビデオ",
-];
-
-/// Words of a title that clearly mark a non-music video (podcasts, vlogs,
-/// trailers, streams, reviews, unboxings, reactions). Never overrides an
-/// explicit «- Topic» channel or a saved/liked song id.
-const NON_MUSIC_TITLE_WORDS: &[&str] = &[
-    "podcast", "подкаст", "trailer", "трейлер", "unboxing", "распаковка", "vlog", "влог", "reaction", "реакция",
-    "стрим", "стримы", "стримах", "стримеров", "interview", "интервью", "обзор", "прохождение", "гайд", "tutorial",
-];
-
-fn padded_words(title: &str) -> String {
-    let words: String = fold(title).chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
-    format!(" {} ", words.split_whitespace().collect::<Vec<_>>().join(" "))
-}
-
 /// Whether `title` carries clear non-music markers (podcast, trailer, vlog,
 /// reaction, stream, unboxing).
 pub(crate) fn non_music_title(title: &str) -> bool {
-    let t = padded_words(title);
-    NON_MUSIC_TITLE_WORDS.iter().any(|w| t.contains(&format!(" {w} ")))
+    nikgob_import::non_music_title(title)
 }
 
-/// A video's title says it is music: [`music_title`], or a word of
-/// [`MUSIC_VIDEO_WORDS`] or [`MUSIC_VIDEO_MARKS`].
+/// A video's title says it is music (clip, OST, cover, remix, music upload).
 pub(crate) fn music_video_title(title: &str) -> bool {
-    let folded = fold(title);
-    let t = padded_words(title);
-    music_title(title)
-        || MUSIC_VIDEO_WORDS.iter().any(|w| t.contains(&format!(" {w} ")))
-        || MUSIC_VIDEO_MARKS.iter().any(|m| folded.contains(m))
-}
-
-/// The title says it is music ([`MUSIC_TITLE_WORDS`] or [`MUSIC_VIDEO_MARKS`]).
-fn music_title(title: &str) -> bool {
-    let folded = fold(title);
-    let t = padded_words(title);
-    MUSIC_TITLE_WORDS.iter().any(|w| t.contains(&format!(" {w} ")))
-        || MUSIC_VIDEO_MARKS.iter().any(|m| folded.contains(m))
+    nikgob_import::music_video_title(title)
 }
 
 /// An artist's name as [`is_music_play`] compares channels with it.
 pub(crate) fn artist_key(name: &str) -> String {
-    fold(&channel_artist(name))
+    nikgob_import::youtube_takeout::artist_key(name)
 }
 
-/// Whether a play of an export is music (the same for
-/// any export, no names of folders or playlists): a service's own history
-/// always; an entry of a watch history when its channel is an artist's
-/// «- Topic» one (under either header), when its video is one the music
-/// side knows (`known`: liked songs, the library's songs, music playlists,
-/// the library's own YouTube ids), when its channel is an official VEVO
-/// channel or an artist the user has (`artists`, by [`artist_key`]), or when
-/// YouTube Music played it and its title says it is a song
-/// ([`MUSIC_TITLE_WORDS`] / [`MUSIC_VIDEO_MARKS`]). Anything else of YouTube
-/// Music (a podcast, a vlog, a trailer) is no play, nor is plain YouTube.
+/// Whether a play of an export is music (delegated to the strict provenance
+/// filter in [`nikgob_import::is_music_watch_entry`]).
 pub(crate) fn is_music_play(p: &Play, known: &HashSet<String>, artists: &HashSet<String>) -> bool {
     let Some(w) = p.watched else { return true };
-    if w.topic || p.item.id.as_ref().is_some_and(|id| known.contains(id)) {
-        return true;
-    }
-    if non_music_title(&p.item.title) {
-        return false;
-    }
-    if w.vevo {
-        return true;
-    }
-    let artist = artist_key(&p.item.artist);
-    if artist.chars().count() >= 3 && artists.contains(&artist) {
-        return true;
-    }
-    w.music_app && music_title(&p.item.title)
+    nikgob_import::is_music_watch_entry(
+        w,
+        p.item.id.as_deref(),
+        &p.item.title,
+        &p.item.artist,
+        known,
+        artists,
+    )
 }
 
 /// Splits CSV text into rows (quotes, doubled quotes and newlines in quotes).
@@ -1387,11 +1698,7 @@ fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
 /// `name (1)` → `name`: the number a browser adds to a file downloaded
 /// again.
 fn without_copy_number(stem: &str) -> &str {
-    let Some(rest) = stem.strip_suffix(')') else { return stem };
-    match rest.rsplit_once(" (") {
-        Some((name, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !name.trim().is_empty() => name,
-        _ => stem,
-    }
+    nikgob_import::strip_copy_number(stem)
 }
 
 /// Video ids of playlists (and of the liked-music one) have no title in
@@ -1422,6 +1729,7 @@ fn fill_youtube_titles(out: &mut ExportData) {
     };
     out.likes.iter_mut().for_each(fill);
     out.saved.iter_mut().for_each(fill);
+    out.liked_video_candidates.iter_mut().for_each(fill);
     for p in &mut out.playlists {
         p.items.iter_mut().for_each(fill);
     }
@@ -1445,19 +1753,42 @@ fn html_history(text: &str, out: &mut ExportData) -> bool {
             "YouTube" => false,
             _ => continue,
         };
-        let Some((_, body)) = cell.split_once("content-cell") else { continue };
-        let Some((_, body)) = body.split_once('>') else { continue };
-        let body = body.split("</div>").next().unwrap_or(body);
-        let mut links = Anchors(body);
-        let Some((href, title)) = links.next() else { continue };
-        let Some(id) = video_id(&unescape(href)) else { continue };
-        found = true;
-        let channel = links.next().map(|(_, a)| unescape(a).into_owned());
-        let topic = channel.as_deref().is_some_and(is_topic);
-        let vevo = channel.as_deref().is_some_and(is_vevo);
-        if !music && !topic && !vevo {
-            out.plain_watched.insert(id.clone());
+        let Some((_, body_rest)) = cell.split_once("content-cell") else { continue };
+        let Some((_, body_rest)) = body_rest.split_once('>') else { continue };
+        let (body, after_body) = match body_rest.split_once("</div>") {
+            Some((b, rest)) => (b, rest),
+            None => (body_rest, ""),
+        };
+        if !after_body.is_empty() && nikgob_import::is_google_ads_label(&unescape(after_body)) {
+            out.takeout_stats.raw_entries += 1;
+            out.takeout_stats.filtered_ads += 1;
+            found = true;
+            continue;
         }
+        let mut links = Anchors(body);
+        let Some((href, title)) = links.next() else {
+            let first_line = body.split("<br>").next().unwrap_or("");
+            let unescaped_line = unescape(first_line);
+            if !unescaped_line.trim().is_empty()
+                && nikgob_import::strip_watched_title(&unescaped_line).is_empty()
+            {
+                out.takeout_stats.raw_entries += 1;
+                out.takeout_stats.filtered_removed_no_url += 1;
+                found = true;
+            }
+            continue;
+        };
+        let href_unescaped = unescape(href);
+        if nikgob_import::is_youtube_shorts_url(&href_unescaped) {
+            out.takeout_stats.raw_entries += 1;
+            out.takeout_stats.filtered_shorts += 1;
+            found = true;
+            continue;
+        }
+        let Some(parsed_url) = nikgob_import::parse_youtube_watch_url(&href_unescaped) else {
+            continue;
+        };
+        out.takeout_stats.raw_entries += 1;
         // The date is the last line that is not a link.
         let Some(start) = body
             .rsplit("<br>")
@@ -1465,17 +1796,40 @@ fn html_history(text: &str, out: &mut ExportData) -> bool {
             .find(|l| !l.is_empty() && !l.contains('<'))
             .and_then(|l| parse_activity_time(&unescape(l)))
         else {
+            out.takeout_stats.filtered_other += 1;
             continue;
         };
-        let title = unescape(title);
-        let title = if title.starts_with("http://") || title.starts_with("https://") { "" } else { title.trim() };
+        found = true;
+        let channel = links.next().map(|(_, a)| unescape(a).into_owned());
+        let topic = channel.as_deref().is_some_and(nikgob_import::is_topic_channel);
+        let vevo = channel.as_deref().is_some_and(nikgob_import::is_vevo_channel);
+        let title_unescaped = unescape(title);
+        let clean_title = if nikgob_import::is_removed_video_title(&title_unescaped) {
+            ""
+        } else {
+            title_unescaped.trim()
+        };
+        let removed = clean_title.is_empty();
+        if removed {
+            out.takeout_stats.marked_removed += 1;
+        }
+        if !music && !parsed_url.is_music_host && !topic && !vevo && !removed {
+            out.plain_watched.insert(parsed_url.video_id.clone());
+        }
         let artist = channel.as_deref().map(channel_artist).unwrap_or_default();
         out.plays.push(Play {
-            item: Item::new(Service::Youtube, Some(id), title, &artist, None),
+            item: Item::new(Service::Youtube, Some(parsed_url.video_id), clean_title, &artist, None),
             start_ms: start,
             ms_played: None,
             outcome: Outcome::Unknown,
-            watched: Some(Watched { music_app: music, topic, vevo }),
+            watched: Some(Watched {
+                music_app: music,
+                music_url: parsed_url.is_music_host,
+                topic,
+                vevo,
+                removed,
+            }),
+            precision: PlayPrecision::Second,
         });
     }
     found
@@ -1633,13 +1987,27 @@ fn zone_offset(token: &str) -> Option<i32> {
             (-1, rest.strip_prefix(['-', '\u{2212}'])?)
         };
         let (h, m) = match rest.split_once(':') {
-            Some((h, m)) => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
-            None if rest.len() > 2 && rest.bytes().all(|b| b.is_ascii_digit()) => (
-                rest[..rest.len() - 2].parse().ok()?,
-                rest[rest.len() - 2..].parse().ok()?,
+            Some((h_s, m_s))
+                if (1..=2).contains(&h_s.len())
+                    && m_s.len() == 2
+                    && h_s.bytes().all(|b| b.is_ascii_digit())
+                    && m_s.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                (h_s.parse::<i32>().ok()?, m_s.parse::<i32>().ok()?)
+            }
+            Some(_) => return None,
+            None if (3..=4).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) => (
+                rest[..rest.len() - 2].parse::<i32>().ok()?,
+                rest[rest.len() - 2..].parse::<i32>().ok()?,
             ),
-            None => (rest.parse().ok()?, 0),
+            None if (1..=2).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_digit()) => {
+                (rest.parse::<i32>().ok()?, 0)
+            }
+            None => return None,
         };
+        if !(0..=14).contains(&h) || !(0..=59).contains(&m) || h * 60 + m > 14 * 60 {
+            return None;
+        }
         return Some(sign * (h * 60 + m));
     }
     ZONES.iter().find(|(name, _)| *name == upper).map(|(_, off)| *off)
@@ -1690,9 +2058,19 @@ fn month(token: &str) -> Option<i8> {
     NAMES.iter().find(|(p, _)| t.starts_with(p)).map(|(_, m)| *m)
 }
 
+fn is_date_filler_token(lower: &str) -> bool {
+    matches!(
+        lower,
+        "г." | "г" | "р." | "р" | "в" | "at" | "de" | "à" | "um" | "alle" | "às"
+    )
+}
+
 /// A My Activity date as unix ms: `Oct 15, 2026, 4:55:46 PM IDT` (with a
 /// narrow no-break space before `PM` at times), `15 окт. 2026 г., 16:55:46
 /// MSK`, `15.10.2026, 16:55:46 GMT+03:00`, or ISO-8601.
+///
+/// Rejects timestamps carrying an unrecognized explicit timezone token rather
+/// than silently assuming UTC and corrupting dates/deduplication.
 pub(crate) fn parse_activity_time(s: &str) -> Option<UnixMs> {
     if let Some(t) = parse_time(s) {
         return Some(t);
@@ -1701,28 +2079,46 @@ pub(crate) fn parse_activity_time(s: &str) -> Option<UnixMs> {
     let (mut year, mut mon, mut day) = (None, None, None);
     let mut hms = None;
     let mut pm = None;
-    let mut offset = 0;
+    let mut offset: Option<i32> = None;
     for token in s.split_whitespace() {
         let lower = token.to_lowercase();
         if token.contains(':') && token.starts_with(|c: char| c.is_ascii_digit()) {
             let mut parts = token.split(':').map(|p| p.parse::<i8>().ok());
-            hms = Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)));
+            let h = parts.next()??;
+            let m = parts.next()??;
+            let sec = match parts.next() {
+                Some(Some(s)) => s,
+                Some(None) => return None,
+                None => 0,
+            };
+            if parts.next().is_some() {
+                return None;
+            }
+            hms = Some((h, m, sec));
         } else if matches!(lower.as_str(), "am" | "a.m." | "pm" | "p.m.") {
             pm = Some(lower.starts_with('p'));
         } else if token.bytes().all(|b| b.is_ascii_digit()) {
             match token.len() {
-                4 => year = token.parse::<i16>().ok(),
+                4 if year.is_none() => year = token.parse::<i16>().ok(),
                 1 | 2 if day.is_none() => day = token.parse::<i8>().ok(),
-                _ => {}
+                _ => return None,
             }
         } else if let [d, m, y] = token.split('.').collect::<Vec<_>>()[..]
             && let (Ok(d), Ok(m), Ok(y)) = (d.parse(), m.parse(), y.parse())
         {
             (day, mon, year) = (Some(d), Some(m), Some(y));
-        } else if let Some(m) = month(token) {
-            mon = Some(m);
         } else if let Some(o) = zone_offset(token) {
-            offset = o;
+            if offset.replace(o).is_some() {
+                return None;
+            }
+        } else if mon.is_none()
+            && let Some(m) = month(token)
+        {
+            mon = Some(m);
+        } else if is_date_filler_token(&lower) {
+            // Localized date filler token such as Russian `г.` or Ukrainian `р.`.
+        } else {
+            return None;
         }
     }
     let (mut h, mi, sec) = hms?;
@@ -1733,7 +2129,7 @@ pub(crate) fn parse_activity_time(s: &str) -> Option<UnixMs> {
     }
     let dt = jiff::civil::DateTime::new(year?, mon?, day?, h, mi, sec, 0).ok()?;
     let utc = dt.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_millisecond();
-    Some(utc - i64::from(offset) * 60_000)
+    Some(utc - i64::from(offset.unwrap_or(0)) * 60_000)
 }
 
 #[cfg(test)]

@@ -425,6 +425,7 @@ fn session_activity(session: &Session) -> (SessionActivity, bool) {
 }
 
 async fn start_session(cfg: &TorrentConfig, net: NetOptions) -> Result<Arc<Session>> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let dht = net.dht.then(|| DhtSessionConfig {
         persistence: Some(librqbit::dht::DhtPersistenceConfig {
             config_filename: Some(cfg.state_dir.join("dht.json")),

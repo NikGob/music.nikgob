@@ -251,6 +251,150 @@ impl PartialEq for ApiReply {
     }
 }
 
+/// What an AI client paired from this computer (`POST /v1/mcp/pair`) may
+/// do, as the approval dialog offers it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum McpScope {
+    /// The whole library and the player: an agent with «Полный».
+    Owner,
+    /// The catalog and the player only: no stats, likes, downloads or
+    /// settings (a guest token).
+    #[default]
+    Guest,
+}
+
+impl McpScope {
+    pub const ALL: [Self; 2] = [Self::Owner, Self::Guest];
+
+    /// `owner` or `guest`, as the pairing API spells it.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Guest => "guest",
+        }
+    }
+
+    /// The scope of [`Self::key`] (case and spaces aside).
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        Self::ALL.into_iter().find(|v| v.key().eq_ignore_ascii_case(s))
+    }
+
+    /// The preset and actor of the token an approval mints.
+    pub const fn grant(self) -> (ApiPreset, ApiActor) {
+        match self {
+            Self::Owner => (ApiPreset::Full, ApiActor::Agent),
+            Self::Guest => (ApiPreset::Control, ApiActor::Guest),
+        }
+    }
+}
+
+/// The name of a token minted by MCP pairing starts with this, so the
+/// settings' token list shows where it came from.
+pub const MCP_TOKEN_PREFIX: &str = "MCP: ";
+
+/// The longest client name a pairing request may carry (in characters).
+pub const MCP_CLIENT_NAME_MAX: usize = 64;
+
+/// The token name of a paired client (`MCP: Claude Desktop`).
+pub fn mcp_token_name(client: &str) -> String {
+    format!("{MCP_TOKEN_PREFIX}{}", client.trim())
+}
+
+/// Whether `name` begins with the reserved [`MCP_TOKEN_PREFIX`] (ignoring
+/// leading whitespace and ASCII case).
+pub fn has_reserved_mcp_prefix(name: &str) -> bool {
+    let trimmed = name.trim_start();
+    trimmed
+        .get(..MCP_TOKEN_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(MCP_TOKEN_PREFIX))
+}
+
+/// Whether a token was minted by MCP pairing (by its name).
+pub fn is_mcp_token(name: &str) -> bool {
+    has_reserved_mcp_prefix(name)
+}
+
+/// Whether a credential with `(actor, name)` is a Guest TV token (as opposed
+/// to an owner/assistant/agent credential or a Guest MCP credential).
+pub fn is_tv_guest_credentials(actor: ApiActor, name: &str) -> bool {
+    actor == ApiActor::Guest && !is_mcp_token(name)
+}
+
+/// Whether `token` is a Guest TV token (eligible for Mesh TV failover
+/// topology and TV token management, distinct from Guest MCP tokens).
+pub fn is_tv_guest_token(token: &ApiTokenView) -> bool {
+    is_tv_guest_credentials(token.actor, &token.name)
+}
+
+/// Characters that change how text around them is shown (bidi overrides,
+/// zero-width marks): a client name must not hide or reorder what the
+/// dialog says.
+fn invisible_format(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+}
+
+/// A client name as the approval dialog may show it: control and invisible
+/// format characters dropped, runs of whitespace made one space, trimmed,
+/// at most [`MCP_CLIENT_NAME_MAX`] characters. `None` when nothing is left.
+pub fn sanitize_mcp_client_name(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut space = false;
+    for c in raw.chars() {
+        if c.is_whitespace() {
+            space = !out.is_empty();
+            continue;
+        }
+        if c.is_control() || invisible_format(c) {
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+    }
+    let out: String = out.chars().take(MCP_CLIENT_NAME_MAX).collect();
+    let out = out.trim_end().to_owned();
+    (!out.is_empty()).then_some(out)
+}
+
+/// An AI client on this computer asking to connect, as the approval dialog
+/// shows it (no secret, no hash).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingMcpClient {
+    /// The pairing request's id: what [`crate::Command::ApproveMcpPair`]
+    /// and [`crate::Command::DenyMcpPair`] name.
+    pub id: String,
+    /// What the client calls itself, sanitized ([`sanitize_mcp_client_name`]).
+    pub client_name: String,
+    /// What it asked for; the dialog starts on it and the user may change it.
+    pub requested: McpScope,
+    /// Where the request came from (`127.0.0.1`, `::1`).
+    pub source: String,
+    /// When the request lapses (unix ms).
+    pub expires_unix_ms: i64,
+}
+
+/// A pairing request as the API hands it to the runtime: what the dialog
+/// shows, the id and hash of the token an approval keeps (its secret stays
+/// with the API until the client picks it up), and where the answer goes
+/// (`Ok({"scope"})` approved, `Err("denied" | "expired" | why)`).
+#[derive(Clone, PartialEq)]
+pub struct McpPairAsk {
+    pub client: PendingMcpClient,
+    pub token_id: String,
+    /// Hex BLAKE3 of the token's secret.
+    pub token_hash: String,
+    pub reply: ApiReply,
+}
+
+impl std::fmt::Debug for McpPairAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpPairAsk").field("client", &self.client).field("token_id", &self.token_id).finish_non_exhaustive()
+    }
+}
+
 /// Tags an API request changes on a song: a field left `None` keeps what
 /// the file has.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -353,6 +497,55 @@ mod tests {
         let after = p.apply(&now);
         assert_eq!((after.title.as_str(), after.artist.as_str(), after.genre.as_str(), after.recording_mbid.as_str()), ("New", "A", "Rock", "m"));
         assert_eq!(tag_fields(&after)[0], ("title", "New"));
+    }
+
+    #[test]
+    fn mcp_scopes_parse_and_grant() {
+        assert_eq!(McpScope::default(), McpScope::Guest, "least-privilege Guest by default");
+        assert_eq!(McpScope::parse(" Owner "), Some(McpScope::Owner));
+        assert_eq!(McpScope::parse("guest"), Some(McpScope::Guest));
+        assert_eq!(McpScope::parse("admin"), None);
+        assert_eq!(McpScope::Owner.grant(), (ApiPreset::Full, ApiActor::Agent));
+        assert_eq!(McpScope::Guest.grant(), (ApiPreset::Control, ApiActor::Guest));
+        assert_eq!(mcp_token_name(" Claude Desktop "), "MCP: Claude Desktop");
+        assert!(is_mcp_token("MCP: Claude Desktop") && is_mcp_token("  mcp: Cursor ") && !is_mcp_token("Claude") && !is_mcp_token("ТВ"));
+        let tv = ApiTokenView {
+            id: "tv1".into(),
+            name: "LG OLED C3".into(),
+            preset: ApiPreset::Full,
+            actor: ApiActor::Guest,
+            created_ms: 0,
+            last_used_ms: None,
+            revoked: false,
+            hash: String::new(),
+        };
+        assert!(is_tv_guest_token(&tv));
+        assert!(!is_tv_guest_token(&ApiTokenView { name: "MCP: Claude Desktop".into(), ..tv.clone() }));
+        assert!(!is_tv_guest_token(&ApiTokenView { name: "mcp: Cursor".into(), ..tv.clone() }));
+        assert!(!is_tv_guest_token(&ApiTokenView { actor: ApiActor::Agent, ..tv }));
+    }
+
+    #[test]
+    fn mcp_client_names_are_cleaned_and_bounded() {
+        assert_eq!(sanitize_mcp_client_name("  Claude\u{0}\n  Desktop\t").as_deref(), Some("Claude Desktop"));
+        assert_eq!(sanitize_mcp_client_name("evil\u{202E}txt.exe\u{200B}").as_deref(), Some("eviltxt.exe"));
+        assert_eq!(sanitize_mcp_client_name("\u{7}\u{1b}  \u{feff}"), None);
+        let long = "я".repeat(200);
+        assert_eq!(sanitize_mcp_client_name(&long).unwrap().chars().count(), MCP_CLIENT_NAME_MAX);
+        let edge = format!("{} b", "a".repeat(MCP_CLIENT_NAME_MAX - 1));
+        assert_eq!(sanitize_mcp_client_name(&edge).unwrap(), "a".repeat(MCP_CLIENT_NAME_MAX - 1), "no trailing space after the cut");
+    }
+
+    #[test]
+    fn a_pair_ask_never_prints_its_hash() {
+        let ask = McpPairAsk {
+            client: PendingMcpClient { id: "r1".into(), client_name: "Claude".into(), requested: McpScope::Owner, source: "127.0.0.1".into(), expires_unix_ms: 1 },
+            token_id: "tok".into(),
+            token_hash: "ab".repeat(32),
+            reply: ApiReply::new(|_| {}),
+        };
+        let dbg = format!("{ask:?}");
+        assert!(!dbg.contains(&"ab".repeat(32)), "{dbg}");
     }
 
     #[test]

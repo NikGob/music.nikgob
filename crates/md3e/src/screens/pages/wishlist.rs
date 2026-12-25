@@ -124,7 +124,16 @@ fn status_text(r: &WishlistRow) -> Option<String> {
             matches!(t.phase, TransferPhase::Queued(_) | TransferPhase::Paused)
                 .then(|| t.status_in(nikgob_core::i18n::locale(), r.source.as_deref()))
         }
-        St::NoTorrent | St::Failed if !r.has_copy => Some(d.not_found.to_owned()),
+        St::NoTorrent | St::Failed if r.has_copy => Some(
+            r.note.clone().unwrap_or_else(|| {
+                nikgob_core::i18n::status::fmt_wish_note_in(
+                    nikgob_core::i18n::locale(),
+                    nikgob_core::i18n::status::WishNote::HasCopy,
+                )
+                .to_owned()
+            }),
+        ),
+        St::NoTorrent | St::Failed => Some(d.not_found.to_owned()),
         St::Done if r.missing > 0 => Some(nikgob_core::i18n::downloads::fmt_without_file_in(nikgob_core::i18n::locale(), r.missing)),
         _ => None,
     }
@@ -840,7 +849,9 @@ mod tests {
         assert_eq!(status_text(&row(3, St::NoTorrent, WishlistScope::Track)).as_deref(), Some("не нашёл"));
         let mut copy = row(4, St::NoTorrent, WishlistScope::Track);
         copy.has_copy = true;
-        assert_eq!(status_text(&copy), None);
+        assert!(status_text(&copy).is_some_and(|s| s.contains("YouTube")));
+        copy.status = St::Failed;
+        assert!(status_text(&copy).is_some_and(|s| s.contains("YouTube")));
         let mut short = row(5, St::Done, WishlistScope::Album);
         short.missing = 2;
         assert_eq!(status_text(&short).as_deref(), Some("без файла 2 тр."));
@@ -865,6 +876,8 @@ mod tests {
         assert!(desktop_acts.contains(&WishAct::Folder));
 
         r.has_copy = true;
-        assert!(!widgets::row_acts(&wish_rows(&r, true)).contains(&WishAct::Youtube));
+        let copy_acts = widgets::row_acts(&wish_rows(&r, true));
+        assert!(!copy_acts.contains(&WishAct::Youtube));
+        assert!(copy_acts.contains(&WishAct::Retry));
     }
 }

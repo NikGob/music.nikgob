@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 
 use nikgob_core::i18n::activity::fmt_size_in;
 use nikgob_core::i18n::{Locale, activity_in, plural_forms};
+use nikgob_core::model::TrackId;
 use nikgob_library::Library;
 use nikgob_view::{Command, Confirm, ConfirmOption};
 
@@ -40,6 +41,9 @@ pub(crate) struct Offered {
     pub(crate) hash: String,
     /// The file itself.
     pub(crate) path: PathBuf,
+    /// Live tracks backed by this master hash (all must keep a verified local
+    /// non-lossless replacement right before removal).
+    pub(crate) tracks: Vec<TrackId>,
     /// The song: «Title — Artist».
     pub(crate) label: String,
     /// Where its copies are, its size and where the file is.
@@ -67,13 +71,17 @@ pub(crate) struct MoveWatch {
 }
 
 /// The last look before one master's file goes ([`MoveWatch`]): nothing
-/// changed since the owner said yes, and the trusted devices staying hold
-/// verified copies of it as many as the choice wants now.
+/// changed since the owner said yes, the trusted devices staying hold
+/// verified copies of it as many as the choice wants now, AND every live
+/// track of this master still has a verified local non-lossless replacement.
 struct Gate {
     watch: Arc<Mutex<MoveWatch>>,
     era: u64,
     lib: Library,
     hash: String,
+    root: PathBuf,
+    library_dir: PathBuf,
+    tracks: Vec<TrackId>,
 }
 
 impl nikgob_import::trash::MoveGate for Gate {
@@ -81,7 +89,13 @@ impl nikgob_import::trash::MoveGate for Gate {
         let w = self.watch.lock();
         let need = w.need.filter(|_| w.era == self.era)?;
         let holders = self.lib.verified_holders(&self.hash, &w.leaving).ok()?;
-        (holders.len() >= need as usize).then(|| step())
+        if holders.len() < need as usize || self.tracks.is_empty() {
+            return None;
+        }
+        let all_have_opus = self.tracks.iter().all(|t| {
+            crate::storage::has_verified_local_replacement(&self.lib, &self.root, &self.library_dir, *t, None)
+        });
+        all_have_opus.then(|| step())
     }
 }
 
@@ -149,10 +163,21 @@ pub(crate) fn keep_card(id: u64, items: &[Offered], loc: Locale) -> Confirm {
 
 /// The master files to offer: every file this computer still has (a plain
 /// file inside `masters_dir`: kept by name, or flat) of the masters `need`
-/// trusted devices (none of `leaving`) hold verified copies of, not
-/// `kept`; one line each, with where it is. Reads the library and the
-/// masters folder: never on the loop.
-pub(crate) fn offer_list(lib: &Library, need: u32, leaving: &[String], masters_dir: &Path, kept: &HashSet<String>, loc: Locale) -> Result<Vec<Offered>, String> {
+/// trusted devices (none of `leaving`) hold verified copies of, whose live
+/// tracks ALL have a verified local non-lossless (Opus) replacement on disk
+/// inside `library_dir`, and not `kept`; one line each, with where it is.
+/// Reads the library and the masters folder: never on the loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offer_list(
+    lib: &Library,
+    need: u32,
+    leaving: &[String],
+    root: &Path,
+    library_dir: &Path,
+    masters_dir: &Path,
+    kept: &HashSet<String>,
+    loc: Locale,
+) -> Result<Vec<Offered>, String> {
     let all = lib.masters_to_let_go(need, leaving).map_err(|e| e.to_string())?;
     if all.is_empty() {
         return Ok(Vec::new());
@@ -161,7 +186,14 @@ pub(crate) fn offer_list(lib: &Library, need: u32, leaving: &[String], masters_d
         lib.nodes().map(|rows| rows.into_iter().map(|r| (r.id.clone(), r.shown_name().to_owned())).collect()).unwrap_or_default();
     let mut out = Vec::new();
     for g in all {
-        if kept.contains(&g.file_hash) {
+        if kept.contains(&g.file_hash) || g.tracks.is_empty() {
+            continue;
+        }
+        if !g
+            .tracks
+            .iter()
+            .all(|t| crate::storage::has_verified_local_replacement(lib, root, library_dir, *t, None))
+        {
             continue;
         }
         let mut files: Vec<PathBuf> = g.paths.iter().map(PathBuf::from).collect();
@@ -194,6 +226,7 @@ pub(crate) fn offer_list(lib: &Library, need: u32, leaving: &[String], masters_d
             let shown = path.strip_prefix(masters_dir).unwrap_or(&path).display().to_string();
             out.push(Offered {
                 hash: g.file_hash.clone(),
+                tracks: g.tracks.clone(),
                 label: label.clone(),
                 detail: format!("{} · {} · {shown}", on.join(", "), fmt_size_in(loc, g.size)),
                 path,
@@ -288,6 +321,12 @@ impl Worker {
             return;
         }
         let Some(svc) = &self.import else { return };
+        let root = self.res.root().to_owned();
+        let library_dir = if svc.config().library_dir.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            svc.config().library_dir.clone()
+        };
         let masters_dir = svc.config().masters_dir();
         let (lib, later) = (self.lib.clone(), self.later_tx.clone());
         let (leaving, kept) = (self.replica_leaving(), self.replica.kept.clone());
@@ -295,7 +334,7 @@ impl Worker {
         self.replica.planning = true;
         let spawned = std::thread::Builder::new().name("nikgob-masters-plan".into()).spawn(move || {
             crate::quiet::lower_priority();
-            let out = offer_list(&lib, need, &leaving, &masters_dir, &kept, loc);
+            let out = offer_list(&lib, need, &leaving, &root, &library_dir, &masters_dir, &kept, loc);
             let _ = later.send(Later::new("the masters that may go", move |w| w.replica_planned(out)));
         });
         if let Err(e) = spawned {
@@ -506,6 +545,12 @@ impl Worker {
             return;
         };
         let (trash, masters) = (svc.config().trash_dir.clone(), svc.config().masters_dir());
+        let root = self.res.root().to_owned();
+        let library_dir = if svc.config().library_dir.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            svc.config().library_dir.clone()
+        };
         let (lib, later) = (self.lib.clone(), self.later_tx.clone());
         let watch = self.replica.gate.clone();
         log::debug!("replica: {need} copies wanted when the masters go");
@@ -514,10 +559,26 @@ impl Worker {
             let (mut ids, mut left) = (Vec::new(), stayed);
             for h in &ok {
                 let files: Vec<PathBuf> = items.iter().filter(|o| &o.hash == h).map(|o| o.path.clone()).collect();
+                let mut tracks: Vec<TrackId> = items
+                    .iter()
+                    .filter(|o| &o.hash == h)
+                    .flat_map(|o| o.tracks.iter().copied())
+                    .collect();
+                tracks.sort();
+                tracks.dedup();
                 // Right before each file, under the lock a forget or another
-                // choice takes: nothing changed since, and the trusted devices
-                // staying still hold enough verified copies.
-                let gate = Gate { watch: watch.clone(), era, lib: lib.clone(), hash: h.clone() };
+                // choice takes: nothing changed since, the trusted devices
+                // staying still hold enough verified copies, AND every track
+                // of this master still has a verified local non-lossless file.
+                let gate = Gate {
+                    watch: watch.clone(),
+                    era,
+                    lib: lib.clone(),
+                    hash: h.clone(),
+                    root: root.clone(),
+                    library_dir: library_dir.clone(),
+                    tracks,
+                };
                 let moved = nikgob_import::trash::trash_master_files(&lib, &trash, &masters, h, &files, &gate);
                 if let Some(e) = &moved.error {
                     log::warn!("replica: the master {h} stays (in part): {e}");
@@ -601,17 +662,44 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-    use nikgob_core::model::{Artist, ArtistCredit, Codec, Master, Track};
+    use nikgob_core::model::{Artist, ArtistCredit, Codec, Master, Source, SourceKind, Track};
+    use nikgob_import::trash::MoveGate;
     use nikgob_library::NodeRow;
     use nikgob_library::replica::Held;
 
     use super::*;
 
+    fn put_verified_opus(lib: &Library, library_dir: &Path, track_id: TrackId, rel_name: &str) -> PathBuf {
+        let p = library_dir.join(rel_name);
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&p, b"OggS-verified-opus-payload").unwrap();
+        let hash = nikgob_import::fsutil::hash_file(&p).unwrap();
+        let mut s = Source::new(track_id, SourceKind::LocalFile, rel_name, Codec::Opus);
+        s.file_hash = Some(hash);
+        s.size_bytes = Some(std::fs::metadata(&p).unwrap().len());
+        lib.add_source(&s).unwrap();
+        p
+    }
+
     #[test]
     fn the_card_lists_exactly_what_goes() {
         let items = vec![
-            Offered { hash: "h1".into(), path: "/m/A/01.flac".into(), label: "A — B".into(), detail: "Raspberry Pi · 30 МБ · A/01.flac".into() },
-            Offered { hash: "h2".into(), path: "/m/h2.flac".into(), label: "C — D".into(), detail: "Raspberry Pi · 1,2 ГБ · h2.flac".into() },
+            Offered {
+                hash: "h1".into(),
+                path: "/m/A/01.flac".into(),
+                tracks: Vec::new(),
+                label: "A — B".into(),
+                detail: "Raspberry Pi · 30 МБ · A/01.flac".into(),
+            },
+            Offered {
+                hash: "h2".into(),
+                path: "/m/h2.flac".into(),
+                tracks: Vec::new(),
+                label: "C — D".into(),
+                detail: "Raspberry Pi · 1,2 ГБ · h2.flac".into(),
+            },
         ];
         let c = keep_card(REPLICA_ID | 1, &items, Locale::Ru);
         assert!(c.yes_no && c.answerable());
@@ -628,43 +716,136 @@ mod tests {
     }
 
     /// Only a master with enough verified copies on trusted devices that
-    /// this computer still has, not one kept, is offered; with the name of
-    /// the device that holds it.
+    /// this computer still has, whose track has a verified local Opus copy,
+    /// and not one kept, is offered; with the name of the device that holds it.
     #[test]
     fn only_masters_with_enough_copies_and_a_file_here_are_offered() {
         let lib = Library::open_in_memory().unwrap();
         let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("Music");
+        let masters_dir = dir.path().join("Masters");
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&masters_dir).unwrap();
         let artist = lib.upsert_artist(&Artist::new("Кино")).unwrap();
         let credit = ArtistCredit::single(artist.name.clone(), Some(artist.id));
-        let named = dir.path().join("Кино").join("01.flac");
+        let named = masters_dir.join("Кино").join("01.flac");
         std::fs::create_dir_all(named.parent().unwrap()).unwrap();
         std::fs::write(&named, b"flac").unwrap();
-        std::fs::write(dir.path().join("hflat.flac"), b"flac").unwrap();
-        let put = |title: &str, hash: &str, path: Option<String>| {
+        std::fs::write(masters_dir.join("hflat.flac"), b"flac").unwrap();
+        let put = |title: &str, hash: &str, path: Option<String>, opus_name: &str| {
             let t = lib.upsert_track(&Track::new(title, credit.clone())).unwrap();
+            put_verified_opus(&lib, &library_dir, t.id, opus_name);
             lib.put_master(&Master { track_id: t.id, codec: Codec::Flac, file_hash: hash.into(), size_bytes: 30 << 20, origin: None, file_path: path, replicas: Vec::new() })
                 .unwrap();
         };
-        put("Группа крови", "hnamed", Some(named.to_string_lossy().into_owned()));
-        put("Кукушка", "hflat", None);
-        put("Звезда", "hgone", Some(dir.path().join("gone.flac").to_string_lossy().into_owned()));
-        put("Пачка сигарет", "hfew", None);
+        put("Группа крови", "hnamed", Some(named.to_string_lossy().into_owned()), "01.opus");
+        put("Кукушка", "hflat", None, "02.opus");
+        put("Звезда", "hgone", Some(masters_dir.join("gone.flac").to_string_lossy().into_owned()), "03.opus");
+        put("Пачка сигарет", "hfew", None, "04.opus");
         lib.put_nodes(&[NodeRow { id: "pi".into(), name: "Raspberry Pi".into(), kind: "pi".into(), scope: "owner".into(), profile: "full".into(), ..NodeRow::default() }])
             .unwrap();
         let all: Vec<String> = ["hnamed", "hflat", "hgone"].iter().map(|s| (*s).to_owned()).collect();
         let held: Vec<Held> = all.iter().map(|h| Held { hash: h.clone(), verified_ms: 1 }).collect();
         lib.set_node_replicas("pi", &all, &held).unwrap();
 
-        let out = offer_list(&lib, 1, &[], dir.path(), &HashSet::new(), Locale::Ru).unwrap();
+        let out = offer_list(&lib, 1, &[], &library_dir, &library_dir, &masters_dir, &HashSet::new(), Locale::Ru).unwrap();
         assert_eq!(out.iter().map(|o| o.hash.as_str()).collect::<Vec<_>>(), ["hflat", "hnamed"], "not one gone from here, not one without copies");
         assert_eq!(out[1].label, "Группа крови — Кино");
         assert_eq!(out[1].path, named, "the very file that would move");
         assert_eq!(out[1].detail, format!("Raspberry Pi · 30 МБ · {}", Path::new("Кино").join("01.flac").display()));
-        assert_eq!(out[0].path, dir.path().join("hflat.flac"));
-        assert!(offer_list(&lib, 2, &[], dir.path(), &HashSet::new(), Locale::Ru).unwrap().is_empty(), "two copies wanted");
-        assert!(offer_list(&lib, 1, &["pi".into()], dir.path(), &HashSet::new(), Locale::Ru).unwrap().is_empty(), "the device is being forgotten");
+        assert_eq!(out[0].path, masters_dir.join("hflat.flac"));
+        assert!(offer_list(&lib, 2, &[], &library_dir, &library_dir, &masters_dir, &HashSet::new(), Locale::Ru).unwrap().is_empty(), "two copies wanted");
+        assert!(offer_list(&lib, 1, &["pi".into()], &library_dir, &library_dir, &masters_dir, &HashSet::new(), Locale::Ru).unwrap().is_empty(), "the device is being forgotten");
         let kept: HashSet<String> = ["hflat".to_owned()].into();
-        assert_eq!(offer_list(&lib, 1, &[], dir.path(), &kept, Locale::Ru).unwrap().len(), 1);
+        assert_eq!(offer_list(&lib, 1, &[], &library_dir, &library_dir, &masters_dir, &kept, Locale::Ru).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn offer_list_excludes_flac_master_without_verified_opus_until_opus_exists() {
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("Music");
+        let masters_dir = dir.path().join("Masters");
+        std::fs::create_dir_all(&library_dir).unwrap();
+        std::fs::create_dir_all(&masters_dir).unwrap();
+
+        let artist = lib.upsert_artist(&Artist::new("Artist")).unwrap();
+        let t = lib.upsert_track(&Track::new("Track", ArtistCredit::single(artist.name, Some(artist.id)))).unwrap();
+        let flac_path = masters_dir.join("01.flac");
+        std::fs::write(&flac_path, b"flac-bytes").unwrap();
+        lib.put_master(&Master {
+            track_id: t.id,
+            codec: Codec::Flac,
+            file_hash: "h_no_opus".into(),
+            size_bytes: 1024,
+            origin: None,
+            file_path: Some(flac_path.to_string_lossy().into_owned()),
+            replicas: Vec::new(),
+        })
+        .unwrap();
+        lib.put_nodes(&[
+            NodeRow { id: "pi".into(), name: "Pi".into(), kind: "pi".into(), scope: "owner".into(), profile: "full".into(), ..NodeRow::default() },
+            NodeRow { id: "lap".into(), name: "Laptop".into(), kind: "desktop".into(), scope: "owner".into(), profile: "full".into(), ..NodeRow::default() },
+        ])
+        .unwrap();
+        let h = vec!["h_no_opus".to_owned()];
+        lib.set_node_replicas("pi", &h, &[Held { hash: "h_no_opus".into(), verified_ms: 1 }]).unwrap();
+        lib.set_node_replicas("lap", &h, &[Held { hash: "h_no_opus".into(), verified_ms: 2 }]).unwrap();
+
+        // Even with 2 verified owner replicas, no local Opus => never offered.
+        assert!(
+            offer_list(&lib, 1, &[], &library_dir, &library_dir, &masters_dir, &HashSet::new(), Locale::Ru)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Once a verified local Opus exists in library_dir, it becomes eligible.
+        put_verified_opus(&lib, &library_dir, t.id, "01.opus");
+        let offered = offer_list(&lib, 1, &[], &library_dir, &library_dir, &masters_dir, &HashSet::new(), Locale::Ru).unwrap();
+        assert_eq!(offered.len(), 1);
+        assert_eq!(offered[0].hash, "h_no_opus");
+        assert_eq!(offered[0].tracks, vec![t.id]);
+    }
+
+    #[test]
+    fn gate_refuses_removal_when_local_opus_disappears_after_offer() {
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let library_dir = dir.path().join("Music");
+        std::fs::create_dir_all(&library_dir).unwrap();
+
+        let artist = lib.upsert_artist(&Artist::new("Artist")).unwrap();
+        let t = lib.upsert_track(&Track::new("Track", ArtistCredit::single(artist.name, Some(artist.id)))).unwrap();
+        let opus_path = put_verified_opus(&lib, &library_dir, t.id, "track.opus");
+        lib.put_nodes(&[
+            NodeRow { id: "pi".into(), name: "Pi".into(), kind: "pi".into(), scope: "owner".into(), profile: "full".into(), ..NodeRow::default() },
+        ])
+        .unwrap();
+        lib.note_replica("h_gate", "pi", Some(100)).unwrap();
+
+        let watch = Arc::new(Mutex::new(MoveWatch { era: 1, need: Some(1), leaving: Vec::new() }));
+        let gate = Gate {
+            watch,
+            era: 1,
+            lib: lib.clone(),
+            hash: "h_gate".into(),
+            root: library_dir.clone(),
+            library_dir: library_dir.clone(),
+            tracks: vec![t.id],
+        };
+
+        let mut called = false;
+        assert!(gate.through(&mut || { called = true; Ok(()) }).is_some());
+        assert!(called, "gate allows move when verified local Opus exists");
+
+        // Local Opus disappears before move executes (TOCTOU): gate MUST refuse!
+        std::fs::remove_file(&opus_path).unwrap();
+        let mut called_after = false;
+        assert!(
+            gate.through(&mut || { called_after = true; Ok(()) }).is_none(),
+            "gate must refuse removal when local Opus disappeared"
+        );
+        assert!(!called_after);
     }
 
     #[test]

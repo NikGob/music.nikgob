@@ -157,6 +157,7 @@ impl Deezer {
             .enable_all()
             .build()
             .map_err(|e| StreamError::Network(format!("cannot start the runtime: {e}")))?;
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))

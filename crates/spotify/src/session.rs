@@ -485,8 +485,9 @@ pub async fn artist_top_tracks(session: &Session, id: &str) -> Result<Vec<Stream
     let Some(top) = artist
         .top_tracks
         .iter()
-        .find(|t| t.country == country)
-        .or_else(|| artist.top_tracks.iter().find(|t| t.country == "ZZ"))
+        .find(|t| t.country == country && !t.tracks.is_empty())
+        .or_else(|| artist.top_tracks.iter().find(|t| t.country == "ZZ" && !t.tracks.is_empty()))
+        .or_else(|| artist.top_tracks.iter().find(|t| !t.tracks.is_empty()))
     else {
         return Ok(Vec::new());
     };

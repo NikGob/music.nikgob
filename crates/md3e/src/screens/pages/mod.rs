@@ -93,12 +93,14 @@ impl StreamAdd {
 /// menu, which has no `PageState` at hand.
 pub(crate) fn request_stream_album_to_playlist(ctx: &Context, album: nikgob_view::RemoteId, anchor: Option<Rect>) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("stream-album-playlist-request"), Some((album, anchor))));
+    ctx.request_repaint();
 }
 
 /// Opens the "В плейлист" picker for a library album; set from its card's
 /// menu, which has no `PageState` at hand.
 pub(crate) fn request_release_to_playlist(ctx: &Context, album: nikgob_view::ReleaseId, anchor: Option<Rect>) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("release-playlist-request"), Some((album, anchor))));
+    ctx.request_repaint();
 }
 
 /// What a delete confirmation is about.
@@ -124,6 +126,7 @@ fn delete_request_key() -> egui::Id {
 /// no `PageState` at hand (cards, the player's).
 pub(crate) fn request_delete(ctx: &Context, what: Doomed, title: String, forever: bool) {
     ctx.data_mut(|d| d.insert_temp(delete_request_key(), (what, title, forever)));
+    ctx.request_repaint();
 }
 
 /// [`request_delete`] of an album. `(album, title, for good)`.
@@ -139,6 +142,7 @@ fn apart_request_key() -> egui::Id {
 /// (`title`) and the same song on the album `album`; it cannot be undone.
 pub(crate) fn request_apart(ctx: &Context, track: TrackId, title: &str, album: &str) {
     ctx.data_mut(|d| d.insert_temp(apart_request_key(), (track, title.to_owned(), album.to_owned())));
+    ctx.request_repaint();
 }
 
 fn picker_request_key() -> egui::Id {
@@ -149,6 +153,7 @@ fn picker_request_key() -> egui::Id {
 /// menus that have no `PageState` at hand (the player's, the queue's).
 pub(crate) fn request_tracks_to_playlist(ctx: &Context, tracks: Vec<TrackId>, anchor: Option<Rect>) {
     ctx.data_mut(|d| d.insert_temp(picker_request_key(), (tracks, anchor)));
+    ctx.request_repaint();
 }
 
 /// The like of a track or an album as a menu item or a tooltip says it.
@@ -437,17 +442,22 @@ pub struct PageState {
     release_source: usize,
     downloads_tab: usize,
     ask: Option<Ask>,
+    closing_ask: Option<Ask>,
     ask_text: String,
     confirm_delete: Option<nikgob_view::PlaylistId>,
+    closing_confirm_delete: Option<String>,
     /// «Связать с сервисом…» of this playlist, waiting for its yes.
     confirm_link: Option<nikgob_view::PlaylistId>,
     /// Tracks or an album waiting for the "Удалить" confirmation (into the
     /// Trash, or for good when the Trash is off).
     confirm_trash: Option<(Doomed, String)>,
+    closing_confirm_trash: Option<(bool, String)>,
     /// ... and for "Удалить навсегда".
     confirm_purge: Option<(Doomed, String)>,
+    closing_confirm_purge: Option<String>,
     /// «Разные песни»: (track, its title, the other album).
     confirm_apart: Option<(TrackId, String, String)>,
+    closing_confirm_apart: Option<(String, String)>,
     /// "Очистить корзину".
     confirm_empty_trash: bool,
     /// "Очистить сейчас" confirmation on the seeding tab.
@@ -523,11 +533,14 @@ pub struct PageState {
     /// Tracks waiting for the "В плейлист" picker.
     pending_add: Option<Vec<TrackId>>,
     pending_add_anchor: Option<Rect>,
+    /// Last anchor kept while the "В плейлист" menu plays its exit animation.
+    closing_add_anchor: Option<Rect>,
     /// (playlist name, tracks) to add once the new playlist appears.
     add_after_create: Option<(String, Vec<TrackId>)>,
     /// Stream tracks waiting for the "В плейлист" picker, and for a new
     /// playlist to appear.
     pending_add_stream: Option<StreamAdd>,
+    closing_add_stream: Option<(bool, Rect)>,
     stream_after_create: Option<(String, StreamAdd)>,
     /// The first run, while it is on screen.
     pub(crate) first_run: first_run::State,
@@ -945,6 +958,7 @@ impl PageState {
         if anchor.clicked() {
             self.pending_add = Some(tracks);
             self.pending_add_anchor = Some(anchor.rect);
+            anchor.ctx.request_repaint();
         }
     }
 }

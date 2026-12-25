@@ -371,26 +371,34 @@ impl Worker {
         if asks.is_empty() || !self.streaming.tracklist.asking.insert(release) {
             return;
         }
-        self.streaming.spawn(async move {
-            let mut last = Ok(None);
-            for (svc, id) in asks {
-                match find(svc, id, &w).await {
-                    Ok(Some(a)) if !a.tracks.is_empty() => {
-                        last = Ok(Some(a));
-                        break;
+        self.streaming.spawn_guarded(
+            async move {
+                let mut last = Ok(None);
+                for (svc, id) in asks {
+                    match find(svc, id, &w).await {
+                        Ok(Some(a)) if !a.tracks.is_empty() => {
+                            last = Ok(Some(a));
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => last = Err(e),
                     }
-                    Ok(_) => {}
-                    Err(e) => last = Err(e),
                 }
-            }
-            if let Ok(Some(a)) = &mut last
-                && a.release_date.is_none()
-                && let Some(dz) = dates.filter(|d| d.service() != a.id.service)
-            {
-                date_from(dz, a, &w).await;
-            }
-            Msg::Tracklist(TracklistMsg::Album { release, result: last })
-        });
+                if let Ok(Some(a)) = &mut last
+                    && a.release_date.is_none()
+                    && let Some(dz) = dates.filter(|d| d.service() != a.id.service)
+                {
+                    date_from(dz, a, &w).await;
+                }
+                Msg::Tracklist(TracklistMsg::Album { release, result: last })
+            },
+            move || {
+                Msg::Tracklist(TracklistMsg::Album {
+                    release,
+                    result: Err(StreamError::Network("tracklist task aborted".into())),
+                })
+            },
+        );
     }
 
     pub(crate) fn tracklist_msg(&mut self, m: TracklistMsg) {
@@ -418,6 +426,9 @@ impl Worker {
                     }
                 };
                 let day_changed = self.keep_released(release, &album);
+                if !outcome.merged.is_empty() {
+                    self.retarget_merged_tracks(&outcome.merged);
+                }
                 if outcome.added > 0 || outcome.catalog_changed {
                     self.extend_album_queue(release);
                     self.load_library();

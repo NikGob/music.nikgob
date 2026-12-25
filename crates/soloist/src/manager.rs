@@ -208,6 +208,7 @@ impl Soloist {
         let build = install::read_pointer(&builds, CURRENT);
         // A renewal staged by an earlier run goes in before Soloist starts.
         let staged = install::read_pointer_raw(&builds, PENDING).is_some();
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .user_agent(config.user_agent.clone())
             .https_only(true)

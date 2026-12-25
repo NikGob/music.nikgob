@@ -1,9 +1,9 @@
-//! The track row of the phone: a flat 64 dp row, a 48 dp thumb at x 14
-//! (radius 4) or, on an album, the number centred in that column, the title
-//! at x 74 in TitleSmall emphasized over a 12 sp line, and ⋮ at the end. A
-//! tap plays; a long press or ⋮ opens the track's menu; a swipe to the
-//! right plays it next (the queue's rows swipe left to leave, and keep
-//! their drag handle). The row that plays is a `secondary_container`
+//! A flat 70 dp phone track row with a 52 dp thumb at x 14 (radius 6)
+//! or, on an album, the number centred in that column. The TitleMedium
+//! title starts at x 78 above a BodySmall line. Liked tracks show a heart
+//! before ⋮ unless the row has a drag handle. A tap plays, a long press
+//! or ⋮ opens the track's menu, and a swipe right plays it next. Queue
+//! rows swipe left to leave. The row that plays is a `secondary_container`
 //! rectangle, radius 8, inset 8 dp on each side, the full row tall; its
 //! text stays in the normal colours and its square cover is dimmed under
 //! the live bars.
@@ -29,7 +29,7 @@ pub const CURRENT_INSET: f32 = 8.0;
 pub const CURRENT_R: f32 = 8.0;
 const MORE: f32 = 48.0;
 
-/// The 48 dp thumb of a row, centred on its height.
+/// The 52 dp thumb of a row, centred on its height.
 pub fn thumb_rect(row: Rect) -> Rect {
     Rect::from_min_size(pos2(row.left() + THUMB_X, row.center().y - THUMB * 0.5), vec2(THUMB, THUMB))
 }
@@ -294,8 +294,8 @@ fn stream_supporting(t: &nikgob_view::StreamTrackRow, numbered: bool) -> String 
     parts.join(" • ")
 }
 
-/// Draws a flat 64 dp row for a service track: single tap plays, swipe right
-/// plays next, long press or ⋮ toggles its action menu.
+/// Draws a service track in the same 70 dp row as [`track`].
+/// A tap plays, a swipe right plays next, and a long press or ⋮ toggles the menu.
 pub fn stream_track(
     ui: &mut Ui,
     rect: Rect,
@@ -357,9 +357,10 @@ pub fn stream_track(
         }
     }
     let x = row.left() + TITLE_X;
-    let text_right = row.right() - 4.0 - MORE - 8.0;
+    let heart_w = if t.liked { 24.0 } else { 0.0 };
+    let text_right = row.right() - 4.0 - MORE - heart_w - 8.0;
     let w = (text_right - x).max(16.0);
-    let ts = TypeRole::TitleSmall.emphasized();
+    let ts = TypeRole::TitleMedium.style();
     let ss = TypeRole::BodySmall.style();
     let top = row.center().y - (ts.line_height + ss.line_height) * 0.5;
     text::paint_line(ui, pos2(x, top), &t.title, ts, s.on_surface.gamma_multiply(alpha), w);
@@ -375,6 +376,12 @@ pub fn stream_track(
     let more_rect = Rect::from_min_size(pos2(row.right() - 4.0 - MORE, row.center().y - MORE * 0.5), vec2(MORE, MORE));
     if crate::parts::put(ui, more_rect, IconButton::new(Icon::MoreVert).id_salt(id.with("more"))).clicked() {
         menu_toggle = true;
+    }
+    if t.liked {
+        let c = pos2(row.right() - 4.0 - MORE - 10.0, row.center().y);
+        Icon::Favorite
+            .widget(true, crate::detail::LIKE_RED.gamma_multiply(alpha), 16.0)
+            .paint_at(ui, Rect::from_center_size(c, vec2(16.0, 16.0)));
     }
     if menu_toggle || play_next {
         tap = false;
@@ -455,6 +462,99 @@ pub fn in_sight(clip: Rect, top: f32, row_h: f32, n: usize) -> std::ops::Range<u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_track_matches_library_title_and_liked_heart() {
+        use nikgob_view::{RemoteId, Service, SourceKind, StreamTrackRow, TrackId, TrackKind};
+
+        let ctx = egui::Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        nikgob_md3e::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        nikgob_md3e::icons::install(&ctx);
+        Theme::default().install(&ctx);
+        let state = ViewState::default();
+        let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(390.0, ROW_H));
+        let local = TrackRow {
+            id: TrackId::new(),
+            title: "Test track".into(),
+            artist: "Artist".into(),
+            album: None,
+            release_id: None,
+            artists: Default::default(),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: Some(SourceKind::Youtube),
+            has_local: false,
+            recording_local: false,
+            liked: true,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        };
+        let mut stream = StreamTrackRow {
+            remote: RemoteId::new(Service::Youtube, "test"),
+            title: local.title.clone(),
+            artist: local.artist.clone(),
+            artists: Default::default(),
+            album: None,
+            album_id: None,
+            duration: None,
+            disc_no: 1,
+            track_no: 1,
+            cover_url: None,
+            kind: TrackKind::Song,
+            playable: true,
+            track: Some(local.id),
+            liked: false,
+            in_library: true,
+            has_local: false,
+            temporary: false,
+            elsewhere: None,
+            also_on: Vec::new(),
+        };
+
+        let inspect = |mut frame: egui::FullOutput| {
+            frame.textures_delta.clear();
+            let title = frame.shapes.iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == local.title => Some(&t.galley.job),
+                    _ => None,
+                })
+                .expect("painted track title");
+            let style = TypeRole::TitleMedium.style();
+            assert_eq!(title.sections[0].format.font_id, style.font_id());
+            assert_eq!(title.first_row_min_height, style.line_height);
+
+            let textures = ctx.tex_manager();
+            let textures = textures.read();
+            let heart = frame.shapes.iter().find_map(|s| {
+                let egui::Shape::Rect(r) = &s.shape else { return None };
+                let texture = textures.meta(r.fill_texture_id())?;
+                (texture.name == Icon::Favorite.uri(true)).then_some((r.rect, r.fill))
+            });
+            (title.wrap.max_width, heart)
+        };
+        let library = inspect(ctx.run_ui(Default::default(), |ui| {
+            track(ui, row, Id::new("library"), &local, Look::list(&local, &state), &state);
+        }));
+        let render_stream = |t: &StreamTrackRow| {
+            inspect(ctx.run_ui(Default::default(), |ui| {
+                stream_track(ui, row, Id::new("stream"), t, false, 0, &state);
+            }))
+        };
+        let (width, heart) = render_stream(&stream);
+        assert_eq!(heart, None);
+        stream.liked = true;
+        let (liked_width, liked_heart) = render_stream(&stream);
+        assert_eq!((liked_width, liked_heart), library);
+        assert_eq!(width - liked_width, 24.0);
+        let center = pos2(row.right() - 4.0 - MORE - 10.0, row.center().y);
+        assert_eq!(liked_heart, Some((Rect::from_center_size(center, vec2(16.0, 16.0)), crate::detail::LIKE_RED)));
+    }
 
     #[test]
     fn the_rows_in_sight() {

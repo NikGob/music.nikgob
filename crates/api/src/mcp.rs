@@ -89,7 +89,7 @@ pub async fn post(
     } else if let Some(auth) = headers.get(header::AUTHORIZATION).cloned() {
         InProcess::new(inner.0, auth)
     } else {
-        return crate::error::ApiError::unauthorized().into_response();
+        return crate::pair::mcp_unauthorized();
     };
     let server = McpServer::with_caller(backend, caller.preset, caller.actor);
     let text = String::from_utf8_lossy(&bytes);

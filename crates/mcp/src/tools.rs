@@ -578,6 +578,15 @@ impl ToolError {
                 }
                 v
             }
+            Self::Unreachable(Unreachable::NotRunning) => {
+                json!({"error": "player_unreachable", "message": Unreachable::NotRunning.message()})
+            }
+            Self::Unreachable(Unreachable::Other(why)) if why == crate::http::ERR_PAIR_DENIED => {
+                json!({"error": "pair_denied", "message": why})
+            }
+            Self::Unreachable(Unreachable::Other(why)) if why == crate::http::ERR_PAIR_EXPIRED => {
+                json!({"error": "pair_expired", "message": why})
+            }
             Self::Unreachable(u) => json!({"error": "player_unreachable", "message": u.message()}),
         }
     }
@@ -1369,6 +1378,10 @@ mod tests {
         assert!(matches!(call(&fake, "library_search", &json!({})).await, Err(ToolError::Bad(_))));
         let un = ToolError::Unreachable(Unreachable::NotRunning).to_value();
         assert_eq!(un["message"], crate::backend::NOT_RUNNING);
+        let denied = ToolError::Unreachable(Unreachable::Other(crate::http::ERR_PAIR_DENIED.to_owned())).to_value();
+        assert_eq!(denied["error"], "pair_denied");
+        let expired = ToolError::Unreachable(Unreachable::Other(crate::http::ERR_PAIR_EXPIRED.to_owned())).to_value();
+        assert_eq!(expired["error"], "pair_expired");
     }
 
     #[test]

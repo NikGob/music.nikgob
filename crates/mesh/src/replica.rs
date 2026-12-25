@@ -272,8 +272,23 @@ impl ReplicaShared {
 
     pub(crate) fn clear_assigned(&self) {
         let had = self.assigned.lock().take().is_some();
-        if had && let Some(file) = &self.assigned_file {
-            let _ = std::fs::remove_file(file);
+        if let Some(file) = &self.assigned_file {
+            let _ = crate::keys::remove_file_retry(file);
+        }
+        if had {
+            self.poke.notify_one();
+        }
+    }
+
+    pub(crate) fn clear_paused(&self) {
+        let had = {
+            let mut p = self.paused.lock();
+            let had = !p.is_empty();
+            p.clear();
+            had
+        };
+        if let Some(file) = &self.file {
+            let _ = crate::keys::remove_file_retry(file);
         }
         if had {
             self.poke.notify_one();
@@ -519,6 +534,8 @@ struct Puller {
     /// in vain; asked again once all the others were), by hash, for the
     /// session.
     sizes: HashMap<String, Option<u64>>,
+    /// The ring public key this puller's saved profile/plan belongs to.
+    ring_pub: Option<iroh::PublicKey>,
     /// The holder's last word (also kept on disk).
     saved: Option<Assigned>,
     /// Currently running pulls assigned to each primary peer.
@@ -825,25 +842,55 @@ pub(crate) fn clamp_assigned(kind: MeshKind, mut a: Assigned) -> Assigned {
 }
 
 /// This device's effective storage assignment (local edit or latest from
-/// any owner peer); cleared if this device leaves the ring.
-fn assignment(sh: &Shared, me: &str, st: &mut Puller) -> Option<Assigned> {
+/// any owner peer); cleared if this device leaves or switches rings.
+fn assignment(sh: &Shared, me: &str, st: &mut Puller, ctl: &Ctl) -> Option<Assigned> {
     let kind = sh.kind();
-    let in_ring = sh.state.lock().ring.as_ref().is_some_and(|r| r.me.scope == MeshScope::Owner);
-    if !in_ring {
-        st.saved = None;
+    let ring_pub = {
+        let s = sh.state.lock();
+        s.ring
+            .as_ref()
+            .filter(|r| r.me.scope == MeshScope::Owner && !r.me_revoked())
+            .map(|r| r.public)
+    };
+    let Some(ring_pub) = ring_pub else {
+        st.ring_pub = None;
+        if st.saved.is_some() || st.plan_for.is_some() || !st.queue.is_empty() {
+            st.saved = None;
+            st.masters.clear();
+            st.failed.clear();
+            st.peer_fails.clear();
+            drop_plan(st, ctl);
+        }
         sh.replica.clear_assigned();
         return None;
+    };
+    if st.ring_pub.is_some_and(|prev| prev != ring_pub) {
+        log::info!("replica: ring changed; clearing previous ring profile and plan");
+        st.saved = None;
+        st.masters.clear();
+        st.failed.clear();
+        st.peer_fails.clear();
+        drop_plan(st, ctl);
     }
-    // Sync with any local change made via `ReplicaShared::set_assigned`.
-    let shared_cur = sh.replica.assigned();
-    if let Some(cur) = shared_cur {
-        let clamped = clamp_assigned(kind, cur.clone());
-        if clamped != cur {
-            sh.replica.set_assigned(clamped.clone());
-            sh.notify();
+    st.ring_pub = Some(ring_pub);
+    // Sync with any local change made via `ReplicaShared::set_assigned` (or
+    // drop stale in-memory state when `clear_assigned()` was called).
+    match sh.replica.assigned() {
+        Some(cur) => {
+            let clamped = clamp_assigned(kind, cur.clone());
+            if clamped != cur {
+                sh.replica.set_assigned(clamped.clone());
+                sh.notify();
+            }
+            if st.saved.as_ref() != Some(&clamped) {
+                st.saved = Some(clamped);
+            }
         }
-        if st.saved.as_ref() != Some(&clamped) {
-            st.saved = Some(clamped);
+        None => {
+            if st.saved.is_some() {
+                st.saved = None;
+                drop_plan(st, ctl);
+            }
         }
     }
     if let Some(remote) = assigned_by_with_id(&owner_presences_with_id(sh), me) {
@@ -1044,7 +1091,7 @@ fn drop_plan(st: &mut Puller, ctl: &Ctl) {
 async fn turn(sh: &Arc<Shared>, lib: &Library, me: &str, ctl: &Arc<Ctl>, st: &mut Puller, tasks: &mut JoinSet<Done>) {
     let running = sh.node.lock().is_some();
     let peers = if running { owner_peers(sh) } else { Vec::new() };
-    let assigned = assignment(sh, me, st);
+    let assigned = assignment(sh, me, st, ctl);
     let kind = sh.kind();
     let (dirs, buffering, net_paused) = {
         let st = sh.rt.state();

@@ -16,10 +16,10 @@ use crate::no_rfd as rfd;
 use crate::{
     Icon, Theme, TypeRole,
     components::{
-        Button, ButtonRow, ConnectedGroup, Dialog, DialogAction, FilterChip, FlexibleAppBar, IconButton, ListItem,
-        LoadingIndicator, Member, MenuItem, Size, SplitButton, Style, TextField, app_bar,
+        Button, ButtonRow, ConnectedGroup, Dialog, DialogAction, Equalizer, FilterChip, FlexibleAppBar, IconButton,
+        Leading, ListItem, LoadingIndicator, Member, MenuItem, Radii, Size, SplitButton, Style, TextField, app_bar, paint,
     },
-    screens::common,
+    screens::{artist_links, common},
     tokens::shape,
 };
 use widgets::{Lead, PlayFrom, TrackListOpts};
@@ -661,6 +661,8 @@ pub fn artist(
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let s = Theme::get(ui.ctx()).scheme;
+    let loc = state.prefs.resolved_locale();
+    let det = i18n::detail_in(loc);
     let Some(a) = state.artist.as_ref().filter(|a| a.card.id == id) else {
         if let Some(c) = preview_artist(id, state) {
             return with_bar(ui, &c.name, pages, |ui, _| {
@@ -669,13 +671,13 @@ pub fn artist(
                     ui.label(
                         TypeRole::LabelLarge
                             .style()
-                            .rich(if c.character { i18n::detail().character } else { i18n::detail().artist }, s.primary),
+                            .rich(if c.character { det.character } else { det.artist }, s.primary),
                     );
                     if let Some(latin) = &c.latin {
                         ui.label(TypeRole::TitleMedium.style().rich(latin.as_str(), s.on_surface));
                     }
                     if c.track_count > 0 {
-                        ui.label(TypeRole::TitleMedium.style().rich(i18n::tracks_count(u64::from(c.track_count)), s.on_surface_variant));
+                        ui.label(TypeRole::TitleMedium.style().rich(i18n::tracks_count_in(loc, u64::from(c.track_count)), s.on_surface_variant));
                     }
                 });
                 detail_skeleton(ui, 5);
@@ -696,45 +698,52 @@ pub fn artist(
             a.card.image.as_ref(),
             Some(&a.card),
             |ui| {
-                ui.label(TypeRole::LabelLarge.style().rich(if a.card.character { i18n::detail().character } else { i18n::detail().artist }, s.primary));
+                ui.label(TypeRole::LabelLarge.style().rich(if a.card.character { det.character } else { det.artist }, s.primary));
                 // The name in Latin letters, when its own is in a script
                 // the user may not read.
                 if let Some(latin) = &a.card.latin {
                     ui.label(TypeRole::TitleMedium.style().rich(latin.as_str(), s.on_surface));
                 }
                 let n = (a.albums.len() + a.singles_eps.len()) as u64;
-                ui.label(TypeRole::TitleMedium.style().rich(
-                    i18n::detail::fmt_releases_in_library(n),
-                    s.on_surface_variant,
-                ));
+                if n > 0 || (a.popular_tracks.is_empty() && a.discography.albums.is_empty()) {
+                    ui.label(TypeRole::TitleMedium.style().rich(
+                        i18n::detail::fmt_releases_in_library_in(loc, n),
+                        s.on_surface_variant,
+                    ));
+                }
             },
         );
         ui.add_space(16.0);
+        let has_local_tracks = a.card.track_count > 0 || !a.top_tracks.is_empty();
+        let has_popular = !a.popular_tracks.is_empty();
+        let has_tracks = has_local_tracks || has_popular;
+        let common = i18n::common_in(loc);
+        let menus = i18n::menus_in(loc);
         let row = ButtonRow::new("artist-actions", Size::M).show(
             ui,
             vec![
-                Button::new(i18n::detail().artist_mix).icon(Icon::PlayArrow).size(Size::M).style(Style::Filled).into(),
-                IconButton::new(Icon::Shuffle).size(Size::M).style(Style::Tonal).tooltip(i18n::common().shuffle).into(),
-                Button::new(i18n::detail().radio).icon(Icon::Radio).size(Size::M).style(Style::Tonal).into(),
-                Button::new(if a.liked { i18n::menus().in_subscriptions } else { i18n::menus().follow })
+                Button::new(det.artist_mix).icon(Icon::PlayArrow).size(Size::M).style(Style::Filled).enabled(has_tracks).into(),
+                IconButton::new(Icon::Shuffle).size(Size::M).style(Style::Tonal).tooltip(common.shuffle).enabled(has_tracks).into(),
+                Button::new(det.radio).icon(Icon::Radio).size(Size::M).style(Style::Tonal).into(),
+                Button::new(if a.liked { menus.in_subscriptions } else { menus.follow })
                     .icon(Icon::Favorite)
                     .size(Size::M)
                     .style(Style::Outlined)
                     .selected(a.liked)
                     .into(),
-                IconButton::new(Icon::MoreVert).size(Size::M).style(Style::Tonal).tooltip(i18n::common().more).into(),
+                IconButton::new(Icon::MoreVert).size(Size::M).style(Style::Tonal).tooltip(common.more).into(),
             ],
         );
         let r = &row.responses;
-        if r[0].clicked() {
+        if has_tracks && r[0].clicked() {
             out.push(Command::PlayArtist { id, shuffle: false });
         }
-        if r[1].clicked() {
+        if has_tracks && r[1].clicked() {
             out.push(Command::PlayArtist { id, shuffle: true });
         }
         // An endless queue: the artist's tracks you like most, then what
         // sounds and is listened to like them.
-        if r[2].clone().on_hover_text(i18n::detail().radio_tip).clicked() {
+        if r[2].clone().on_hover_text(det.radio_tip).clicked() {
             out.push(Command::StartRadio { seed: nikgob_view::RadioSeed::Artist(id) });
         }
         if r[3].clicked() {
@@ -748,8 +757,48 @@ pub fn artist(
         }
 
         ui.add_space(widgets::SECTION_GAP);
-        if !a.top_tracks.is_empty() {
-            widgets::section_header(ui, i18n::detail().popular, false);
+        let showing_popular_loading = !has_popular && a.top_tracks.is_empty() && a.discography.loading;
+        if has_popular {
+            widgets::section_header(ui, det.popular_tracks, false);
+            let picks: std::sync::Arc<[nikgob_view::SearchPick]> =
+                a.popular_tracks.iter().map(nikgob_view::SearchTrack::pick).collect();
+            let mixed = a.popular_tracks.iter().any(|t| matches!(t, nikgob_view::SearchTrack::Library(_)))
+                && a.popular_tracks.iter().any(|t| matches!(t, nikgob_view::SearchTrack::Stream(_)));
+            let context = nikgob_view::QueueOrigin::Artist(a.card.name.clone());
+            for (i, track) in a.popular_tracks.iter().enumerate() {
+                let row_id = format!("artist-pop-{i}");
+                nav = match track {
+                    nikgob_view::SearchTrack::Library(t) if mixed => popular_library_row(
+                        ui,
+                        &row_id,
+                        t,
+                        || Command::PlaySearch { tracks: picks.to_vec(), start: i, context: context.clone() },
+                        state,
+                        pages,
+                        out,
+                    ),
+                    nikgob_view::SearchTrack::Library(t) => {
+                        let from = PlayFrom::Search {
+                            picks: std::sync::Arc::clone(&picks),
+                            at: i,
+                            context: context.clone(),
+                        };
+                        widgets::track_list(ui, &row_id, std::slice::from_ref(t), Lead::Cover, &from, state, pages, out)
+                    }
+                    nikgob_view::SearchTrack::Stream(t) => {
+                        let from = super::streams::StreamFrom::Search {
+                            picks: std::sync::Arc::clone(&picks),
+                            at: i,
+                            context: context.clone(),
+                        };
+                        super::streams::track_rows_ext(ui, &row_id, std::slice::from_ref(t), false, mixed, &from, state, pages, out)
+                    }
+                }
+                .or(nav.take());
+            }
+            ui.add_space(widgets::SECTION_GAP);
+        } else if !a.top_tracks.is_empty() {
+            widgets::section_header(ui, det.popular_tracks, false);
             let ids = a.top_tracks.iter().map(|t| t.id).collect();
             nav = widgets::track_list(
                 ui,
@@ -763,9 +812,17 @@ pub fn artist(
             )
             .or(nav);
             ui.add_space(widgets::SECTION_GAP);
+        } else if showing_popular_loading {
+            widgets::section_header(ui, det.popular_tracks, false);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add(LoadingIndicator::new().size(20.0));
+                ui.label(TypeRole::BodyMedium.style().rich(det.discography_loading, s.on_surface_variant));
+            });
+            ui.add_space(widgets::SECTION_GAP);
         }
         widgets::edition_offers(ui, state, Some(&a.card.name), out);
-        for (title, list) in [(i18n::library().tab_albums, &a.albums), (i18n::detail().singles_eps, &a.singles_eps)] {
+        for (title, list) in [(i18n::library_in(loc).tab_albums, &a.albums), (det.singles_eps, &a.singles_eps)] {
             if list.is_empty() {
                 continue;
             }
@@ -777,9 +834,110 @@ pub fn artist(
             });
             ui.add_space(widgets::SECTION_GAP);
         }
-        nav = discography(ui, &a.discography, &state.downloads.wishlist, out).or(nav);
+        nav = discography(ui, id, &a.discography, showing_popular_loading, state, out).or(nav);
         nav
     })
+}
+
+/// In a mixed list the library badge belongs to the song even without a file.
+fn popular_library_row(
+    ui: &mut Ui,
+    id: &str,
+    t: &nikgob_view::TrackRow,
+    play: impl FnOnce() -> Command,
+    state: &ViewState,
+    pages: &mut PageState,
+    out: &mut Vec<Command>,
+) -> Option<Route> {
+    use nikgob_view::SourceKind;
+
+    let s = Theme::get(ui.ctx()).scheme;
+    let loc = state.prefs.resolved_locale();
+    let labels = i18n::pages_in(loc);
+    let menus = i18n::menus_in(loc);
+    let mut supporting = t.artist.clone();
+    let (mut links, mut routes) = artist_links::library_spans(&t.artists, &supporting);
+    if let Some(album) = &t.album {
+        let span = artist_links::append_source(&mut supporting, album);
+        if let Some(release) = t.release_id {
+            links.push(span);
+            routes.push(Route::Release(release));
+        }
+    }
+    let badge = i18n::detail_in(loc).badge_in_library;
+    for extra in [t.clip.then_some(labels.clip), Some(badge)].into_iter().flatten() {
+        if !supporting.is_empty() {
+            supporting.push_str(" · ");
+        }
+        supporting.push_str(extra);
+    }
+    let current = state.player.current.as_ref().is_some_and(|c| c.id == t.id);
+    let downloaded = t.is_downloaded();
+    let missing = !downloaded && !matches!(t.source, Some(SourceKind::Spotify | SourceKind::Youtube));
+    let mut more = None;
+    let row = ListItem::new(&t.title)
+        .leading(Leading::Image(t.cover.as_ref().map(Cover::uri), Icon::MusicNote))
+        .supporting(supporting)
+        .supporting_links(links)
+        .selected(current)
+        .muted(missing)
+        .hover_play(!current)
+        .trailing(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            more = Some(ui.add(
+                IconButton::new(Icon::MoreVert).size(Size::Xs).tooltip(i18n::common_in(loc).more).id_salt(("track-more", id)),
+            ));
+            if !downloaded || t.temporary {
+                let wish = widgets::WishIndex::of(ui.ctx(), &state.downloads.wishlist);
+                if let Some(st) = wish.of_track(Some(t.id), t.release_id) {
+                    if widgets::wish_mark(ui, st, state.prefs.prowlarr_configured, ("track-wish", id)).clicked() {
+                        ui.ctx().data_mut(|d| d.insert_temp(Id::new(widgets::OPEN_WISHLIST), true));
+                    }
+                } else {
+                    let dl = IconButton::new(Icon::Download).size(Size::Xs).tooltip(labels.dl_tip).id_salt(("track-dl", id));
+                    if ui.add(dl).clicked() {
+                        out.push(Command::DownloadTracks(vec![t.id]));
+                    }
+                }
+            }
+            let like = IconButton::new(Icon::Favorite)
+                .size(Size::Xs)
+                .selected(t.liked)
+                .tooltip(if t.liked { menus.unlike } else { menus.like })
+                .id_salt(("track-like", id));
+            if ui.add(like).clicked() {
+                out.push(Command::Like(LikeTarget::Track(t.id), !t.liked));
+            }
+            let dur = t.duration.map(common::fmt_time).unwrap_or_default();
+            ui.label(TypeRole::BodyMedium.style().rich(dur, s.on_surface_variant));
+            if missing {
+                ui.label(TypeRole::LabelSmall.style().rich(labels.no_file, s.on_surface_variant));
+            } else if t.temporary {
+                ui.label(TypeRole::LabelSmall.style().rich(labels.temp_short, s.on_surface_variant))
+                    .on_hover_text(labels.temporary_tip);
+            }
+        })
+        .id_salt(("track", id, t.id))
+        .show(ui);
+    if current {
+        let center = pos2(row.rect.left() + 16.0 + 28.0, row.rect.center().y);
+        paint::container(
+            ui.painter(),
+            Rect::from_center_size(center, vec2(56.0, 56.0)),
+            Radii::all(shape::SMALL),
+            s.secondary_container.gamma_multiply(0.85),
+            egui::Stroke::NONE,
+        );
+        Equalizer::new(("eq", id), s.on_secondary_container)
+            .playing(state.player.status == nikgob_view::Status::Playing)
+            .paint_at(ui, Rect::from_center_size(center, vec2(24.0, 24.0)));
+    }
+    if row.response.double_clicked() || row.play_clicked {
+        out.push(if current { Command::TogglePlay } else { play() });
+    }
+    let nav = more.as_ref().and_then(|m| pages.track_menu_attach(m, t, state, out));
+    let nav = pages.track_context_menu(&row.response, t, state, out).or(nav);
+    row.link_clicked.and_then(|k| routes.get(k).cloned()).or(nav)
 }
 
 /// «Нет в библиотеке»: the artist's albums in the services the library has
@@ -788,25 +946,54 @@ pub fn artist(
 /// wishlist. Hidden while there is nothing to show.
 fn discography(
     ui: &mut Ui,
+    id: ArtistId,
     d: &nikgob_view::DiscographyView,
-    wishlist: &nikgob_view::WishlistView,
+    already_loading_above: bool,
+    state: &ViewState,
     out: &mut Vec<Command>,
 ) -> Option<Route> {
     let s = Theme::get(ui.ctx()).scheme;
+    let loc = state.prefs.resolved_locale();
+    let det = i18n::detail_in(loc);
     if d.albums.is_empty() {
-        if d.loading {
-            widgets::section_header(ui, i18n::detail().not_in_library, false);
-            ui.add(LoadingIndicator::new().size(32.0));
+        if d.loading && !already_loading_above {
+            widgets::section_header(ui, det.not_in_library, false);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.add(LoadingIndicator::new().size(24.0));
+                ui.label(TypeRole::BodyMedium.style().rich(det.discography_loading, s.on_surface_variant));
+            });
+        } else if let Some(err) = &d.error {
+            widgets::section_header(ui, det.not_in_library, false);
+            ui.label(TypeRole::BodyMedium.style().rich(det.discography_error, s.on_surface));
+            let trimmed = err.trim();
+            if !trimmed.is_empty() && trimmed != det.discography_error {
+                ui.add_space(4.0);
+                ui.label(TypeRole::BodySmall.style().rich(trimmed, s.on_surface_variant));
+            }
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    Button::new(det.discography_retry)
+                        .icon(Icon::Refresh)
+                        .size(Size::S)
+                        .style(Style::Tonal)
+                        .id_salt("artist-discog-retry"),
+                )
+                .clicked()
+            {
+                out.push(Command::LoadDiscography(id));
+            }
         }
         return None;
     }
-    widgets::section_header(ui, i18n::detail().not_in_library, false);
+    widgets::section_header(ui, det.not_in_library, false);
     ui.add_space(8.0);
     // Albums, then singles and EPs, then compilations (newest first each).
     let kinds: [(&str, fn(ReleaseType) -> bool); 3] = [
-        (i18n::library().tab_albums, |t| t == ReleaseType::Album),
-        (i18n::detail().singles_eps, |t| matches!(t, ReleaseType::Single | ReleaseType::Ep)),
-        (i18n::detail().compilations_other, |t| !matches!(t, ReleaseType::Album | ReleaseType::Single | ReleaseType::Ep)),
+        (i18n::library_in(loc).tab_albums, |t| t == ReleaseType::Album),
+        (det.singles_eps, |t| matches!(t, ReleaseType::Single | ReleaseType::Ep)),
+        (det.compilations_other, |t| !matches!(t, ReleaseType::Album | ReleaseType::Single | ReleaseType::Ep)),
     ];
     let groups: Vec<(&str, Vec<&nikgob_view::StreamAlbumCard>)> = kinds
         .iter()
@@ -821,7 +1008,7 @@ fn discography(
             ui.add_space(4.0);
         }
         nav = widgets::grid(ui, &list, widgets::CARD_W, |_, w| crate::components::MediaCard::height(w), |ui, a, w| {
-            super::streams::album_card(ui, a, w, super::streams::DISCOGRAPHY, wishlist, out)
+            super::streams::album_card(ui, a, w, super::streams::DISCOGRAPHY, &state.downloads.wishlist, out)
         })
         .or(nav);
         ui.add_space(8.0);
@@ -1423,5 +1610,295 @@ mod tests {
             assert_eq!(page_play(id, true, false, shuffle), Command::PlayReleaseMine { id, start: None, shuffle });
             assert_eq!(page_play(id, false, false, shuffle), Command::PlayRelease { id, start: None, shuffle });
         }
+    }
+}
+
+#[cfg(test)]
+mod artist_tests {
+    use super::*;
+    use nikgob_view::{
+        ArtistCard, ArtistDetail, Credit, QueueOrigin, RemoteId, SearchTrack, Service, StreamAlbumCard, StreamPage,
+        StreamPageView, StreamTrackRow, TrackKind, TrackRow, WishlistId, WishlistOrigin, WishlistRow, WishlistScope,
+        WishlistStatus,
+    };
+
+    fn remote(id: &str) -> RemoteId {
+        RemoteId::new(Service::Spotify, id)
+    }
+
+    fn stream(album: &str) -> StreamTrackRow {
+        StreamTrackRow {
+            remote: remote(album),
+            title: "Song".into(),
+            artist: "Band".into(),
+            artists: Credit::single("Band", Some(remote("artist"))),
+            album: Some(album.into()),
+            album_id: Some(remote("album")),
+            duration: None,
+            disc_no: 1,
+            track_no: 1,
+            cover_url: None,
+            kind: TrackKind::Song,
+            playable: true,
+            track: None,
+            liked: false,
+            in_library: false,
+            has_local: false,
+            temporary: false,
+            elsewhere: None,
+            also_on: Vec::new(),
+        }
+    }
+
+    fn library(album: &str, has_local: bool) -> TrackRow {
+        TrackRow {
+            id: TrackId::new(),
+            title: "Song".into(),
+            artist: "Band".into(),
+            artists: Credit::single("Band", Some(ArtistId::new())),
+            album: Some(album.into()),
+            release_id: Some(ReleaseId::new()),
+            disc_no: 1,
+            track_no: 1,
+            duration: None,
+            quality: None,
+            source: Some(nikgob_view::SourceKind::Spotify),
+            has_local,
+            recording_local: false,
+            liked: false,
+            cover: None,
+            clip: false,
+            in_library: true,
+            temporary: false,
+        }
+    }
+
+    fn artist_state(popular_tracks: Vec<SearchTrack>) -> ViewState {
+        ViewState {
+            artist: Some(ArtistDetail {
+                card: ArtistCard {
+                    id: ArtistId::new(),
+                    name: "Band".into(),
+                    image: None,
+                    liked: false,
+                    track_count: 0,
+                    latin: None,
+                    character: false,
+                },
+                top_tracks: vec![],
+                popular_tracks,
+                albums: vec![],
+                singles_eps: vec![],
+                liked: false,
+                discography: Default::default(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    struct ArtistUi {
+        ctx: Context,
+        pages: PageState,
+        shapes: Vec<egui::epaint::ClippedShape>,
+        out: Vec<Command>,
+    }
+
+    impl ArtistUi {
+        fn new() -> Self {
+            let ctx = Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            crate::typography::install_fonts(&mut fonts);
+            ctx.set_fonts(fonts);
+            crate::icons::install(&ctx);
+            Theme::default().install(&ctx);
+            Self { ctx, pages: PageState::default(), shapes: vec![], out: vec![] }
+        }
+
+        fn frame(&mut self, state: &ViewState, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1300.0))),
+                events,
+                ..Default::default()
+            };
+            let mut frame = self.ctx.run_ui(input, |ui| {
+                let nav = if let Some(v) = &state.stream_page {
+                    super::super::streams::page(ui, &v.page, state, &mut self.pages, &mut self.out)
+                } else {
+                    let id = state.artist.as_ref().unwrap().card.id;
+                    artist(ui, id, state, &mut self.pages, &mut self.out)
+                };
+                assert!(nav.is_none(), "unexpected navigation to {nav:?}");
+            });
+            frame.textures_delta.clear();
+            self.shapes = frame.shapes;
+        }
+
+        fn has_text(&self, label: &str) -> bool {
+            self.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label && !t.galley.elided))
+        }
+
+        fn icon(&self, icon: Icon) -> Option<egui::Pos2> {
+            let manager = self.ctx.tex_manager();
+            let textures = manager.read();
+            self.shapes.iter().find_map(|s| {
+                let name = &textures.meta(s.shape.texture_id())?.name;
+                (name == icon.uri(false) || name == icon.uri(true)).then(|| s.shape.visual_bounding_rect().center())
+            })
+        }
+
+        fn click(&mut self, state: &ViewState, icon: Icon) -> Vec<Command> {
+            self.frame(state, vec![]);
+            let pos = self.icon(icon).unwrap_or_else(|| panic!("missing {icon:?}"));
+            self.frame(state, vec![egui::Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(state, vec![egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            std::mem::take(&mut self.out)
+        }
+    }
+
+    #[test]
+    fn artist_play_and_shuffle_use_the_artist_queue_even_with_only_popular_tracks() {
+        let mut ui = ArtistUi::new();
+        let mut state = artist_state(vec![]);
+        let id = state.artist.as_ref().unwrap().card.id;
+        for (count, top, popular) in [(0, false, false), (0, false, true), (1, false, false), (0, true, false), (1, true, true)] {
+            let a = state.artist.as_mut().unwrap();
+            a.card.track_count = count;
+            a.top_tracks = if top { vec![library("Saved", true)] } else { vec![] };
+            a.popular_tracks = if popular { vec![SearchTrack::Stream(stream("LP"))] } else { vec![] };
+            for (icon, shuffle) in [(Icon::PlayArrow, false), (Icon::Shuffle, true)] {
+                let commands = ui.click(&state, icon);
+                if count > 0 || top || popular {
+                    assert_eq!(commands, [Command::PlayArtist { id, shuffle }]);
+                } else {
+                    assert!(commands.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_popular_rows_show_one_localized_source_after_the_album() {
+        use SearchTrack::{Library, Stream};
+        let mut ui = ArtistUi::new();
+        let mut state = artist_state(vec![
+            Library(library("Saved", true)),
+            Library(library("Playlist", false)),
+            Stream(stream("Online")),
+            Stream(StreamTrackRow { in_library: true, ..stream("Liked") }),
+            Stream(StreamTrackRow { has_local: true, ..stream("File") }),
+            Stream(StreamTrackRow { has_local: true, temporary: true, ..stream("Temp") }),
+            Stream(StreamTrackRow { has_local: true, elsewhere: Some("Other".into()), ..stream("Edition") }),
+        ]);
+        for language in [i18n::LangPref::Ru, i18n::LangPref::En] {
+            state.prefs.language = language;
+            let loc = state.prefs.resolved_locale();
+            let det = i18n::detail_in(loc);
+            ui.frame(&state, vec![]);
+            ui.frame(&state, vec![]);
+            assert!(ui.has_text(det.popular_tracks));
+            for album in ["Saved", "Playlist", "Liked", "File"] {
+                assert!(ui.has_text(&format!("Band · {album} · {}", det.badge_in_library)), "{album}");
+            }
+            for album in ["Online", "Temp"] {
+                assert!(ui.has_text(&format!("Band · {album} · {}", det.badge_stream)), "{album}");
+            }
+            let elsewhere = i18n::streams_ui::fmt_yours_in(loc, "Other");
+            assert!(ui.has_text(&format!("Band · Edition · {elsewhere} · {}", det.badge_in_library)));
+        }
+        let a = state.artist.as_ref().unwrap();
+        let tracks = a.popular_tracks.iter().map(SearchTrack::pick).collect();
+        assert_eq!(
+            ui.click(&state, Icon::MusicNote),
+            [Command::PlaySearch { tracks, start: 0, context: QueueOrigin::Artist(a.card.name.clone()) }]
+        );
+    }
+
+    #[test]
+    fn stream_download_button_only_appears_for_missing_or_temporary_files_without_a_wish() {
+        let mut ui = ArtistUi::new();
+        let id = TrackId::new();
+        let mut t = StreamTrackRow { track: Some(id), ..stream("LP") };
+        for (has_local, temporary) in [(false, false), (true, true)] {
+            t.has_local = has_local;
+            t.temporary = temporary;
+            let state = artist_state(vec![SearchTrack::Stream(t.clone())]);
+            assert_eq!(ui.click(&state, Icon::Download), [Command::DownloadStream { tracks: vec![t.remote.clone()] }]);
+        }
+        t.temporary = false;
+        let mut state = artist_state(vec![SearchTrack::Stream(t.clone())]);
+        ui.frame(&state, vec![]);
+        assert!(ui.icon(Icon::Download).is_none());
+        let si = i18n::streams_ui_in(state.prefs.resolved_locale());
+        assert!(ui.has_text(&format!("Band · LP · {}", si.yours)));
+
+        t.has_local = false;
+        state.artist.as_mut().unwrap().popular_tracks = vec![SearchTrack::Stream(t)];
+        state.downloads.wishlist.items.push(WishlistRow {
+            id: WishlistId::new(),
+            title: "Song".into(),
+            artist: "Band".into(),
+            album: None,
+            track: Some(id),
+            release: None,
+            artist_id: None,
+            status: WishlistStatus::Downloading,
+            scope: WishlistScope::Track,
+            origin: WishlistOrigin::Manual,
+            note: None,
+            next_try: None,
+            attempts: 0,
+            can_save_from_youtube: false,
+            cover: None,
+            transfer: None,
+            confirm_files: false,
+            missing: 0,
+            has_copy: false,
+            source: None,
+            upgrade: None,
+        });
+        ui.frame(&state, vec![]);
+        assert!(ui.icon(Icon::Download).is_none());
+        assert!(ui.click(&state, Icon::CloudDownload).is_empty());
+        assert_eq!(ui.ctx.data(|d| d.get_temp::<bool>(Id::new(widgets::OPEN_WISHLIST))), Some(true));
+    }
+
+    #[test]
+    fn service_artist_plays_popular_tracks_before_falling_back_to_the_newest_album() {
+        let mut ui = ArtistUi::new();
+        let mut v = StreamPageView::loading(StreamPage::Artist(remote("artist")));
+        v.loading = false;
+        v.title = "Band".into();
+        v.tracks = vec![stream("A"), stream("B")];
+        let mut state = ViewState { stream_page: Some(v), ..Default::default() };
+        let play = Command::PlayStreamTracks {
+            tracks: vec![remote("A"), remote("B")],
+            start: 0,
+            context: QueueOrigin::Artist("Band".into()),
+        };
+        assert_eq!(ui.click(&state, Icon::PlayArrow), [play.clone()]);
+        for title in ["Newest", "Older"] {
+            state.stream_page.as_mut().unwrap().albums.push(StreamAlbumCard {
+                remote: remote(title),
+                title: title.into(),
+                artist: "Band".into(),
+                artists: Default::default(),
+                year: None,
+                release_type: ReleaseType::Album,
+                cover_url: None,
+                total_tracks: None,
+                release: None,
+                have: Default::default(),
+            });
+        }
+        assert_eq!(ui.click(&state, Icon::PlayArrow), [play]);
+        state.stream_page.as_mut().unwrap().tracks.clear();
+        assert_eq!(
+            ui.click(&state, Icon::PlayArrow),
+            [Command::PlayStreamAlbum { id: remote("Newest"), start: None, shuffle: false }]
+        );
     }
 }

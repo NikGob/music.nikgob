@@ -108,6 +108,24 @@ pub struct ScreensStrings {
     // The visualizer.
     pub viz_fullscreen: &'static str,
     pub viz_close: &'static str,
+    // Local client access and pairing.
+    pub mcp_pair_title: &'static str,
+    pub mcp_pair_body: &'static str,
+    pub mcp_pair_subtitle_phone: &'static str,
+    pub mcp_pair_owner_requested: &'static str,
+    pub mcp_pair_revoke_hint_phone: &'static str,
+    pub mcp_clients: &'static str,
+    pub mcp_revoked: &'static str,
+    pub mcp_last_used: &'static str,
+    pub mcp_created: &'static str,
+    pub mcp_pair_access: &'static str,
+    pub mcp_scope_owner: &'static str,
+    pub mcp_scope_guest: &'static str,
+    pub mcp_scope_owner_hint: &'static str,
+    pub mcp_scope_guest_hint: &'static str,
+    pub mcp_pair_revoke_hint: &'static str,
+    pub mcp_pair_deny: &'static str,
+    pub mcp_pair_allow: &'static str,
 }
 
 pub static RU: ScreensStrings = ScreensStrings {
@@ -204,6 +222,23 @@ pub static RU: ScreensStrings = ScreensStrings {
     real_band: "Реальная полоса",
     viz_fullscreen: "Во весь экран (F11)",
     viz_close: "Закрыть (Esc, F12)",
+    mcp_pair_title: "Подключить AI-клиент?",
+    mcp_pair_body: "Приложение на этом компьютере просит доступ к плееру. Разреши доступ, только если ты сам запустил приложение.",
+    mcp_pair_subtitle_phone: "Приложение на этом телефоне просит доступ к плееру.",
+    mcp_pair_owner_requested: "Клиент запросил полный доступ",
+    mcp_pair_revoke_hint_phone: "Чтобы отозвать доступ, открой Настройки → Клиенты MCP.",
+    mcp_clients: "Клиенты MCP",
+    mcp_revoked: "Доступ отозван",
+    mcp_last_used: "Последний запрос",
+    mcp_created: "Подключён",
+    mcp_pair_access: "Доступ",
+    mcp_scope_owner: "Владелец",
+    mcp_scope_guest: "Гость",
+    mcp_scope_owner_hint: "Полный доступ к плееру, библиотеке и настройкам",
+    mcp_scope_guest_hint: "Только каталог и плеер — без статистики, лайков и настроек",
+    mcp_pair_revoke_hint: "Чтобы отозвать доступ, открой Настройки → Система → Подробно → API и MCP.",
+    mcp_pair_deny: "Отклонить",
+    mcp_pair_allow: "Разрешить",
 };
 
 pub static EN: ScreensStrings = ScreensStrings {
@@ -300,6 +335,23 @@ pub static EN: ScreensStrings = ScreensStrings {
     real_band: "Actual bandwidth",
     viz_fullscreen: "Fullscreen (F11)",
     viz_close: "Close (Esc, F12)",
+    mcp_pair_title: "Connect AI client?",
+    mcp_pair_body: "An app on this computer wants access to the player. Allow access only if you started the app.",
+    mcp_pair_subtitle_phone: "An app on this phone wants access to the player.",
+    mcp_pair_owner_requested: "Client requested full access",
+    mcp_pair_revoke_hint_phone: "To revoke access, go to Settings → MCP clients.",
+    mcp_clients: "MCP clients",
+    mcp_revoked: "Access revoked",
+    mcp_last_used: "Last used",
+    mcp_created: "Connected",
+    mcp_pair_access: "Access",
+    mcp_scope_owner: "Owner",
+    mcp_scope_guest: "Guest",
+    mcp_scope_owner_hint: "Full access to the player, library and settings",
+    mcp_scope_guest_hint: "Catalog and playback only — no stats, likes or settings",
+    mcp_pair_revoke_hint: "To revoke access, go to Settings → System → Detailed → API & MCP.",
+    mcp_pair_deny: "Deny",
+    mcp_pair_allow: "Allow",
 };
 
 locale_table! {
@@ -405,6 +457,32 @@ pub fn fmt_continue_from(name: &str) -> String {
     fmt_continue_from_in(locale(), name)
 }
 
+/// Formats the time left on an AI client's request
+/// (`"Истекает через 42 с"` / `"Expires in 42 s"`).
+pub fn fmt_mcp_pair_expires_in(loc: Locale, secs: u64) -> String {
+    match loc {
+        Locale::Ru => format!("Истекает через {secs} с"),
+        Locale::En => format!("Expires in {secs} s"),
+    }
+}
+
+/// Formats where an AI client's request came from
+/// (`"Этот компьютер · 127.0.0.1"` / `"This computer · 127.0.0.1"`).
+pub fn fmt_mcp_pair_source_in(loc: Locale, source: &str) -> String {
+    let here = screens_in(loc).this_computer;
+    let source = source.trim();
+    if source.is_empty() { here.to_owned() } else { format!("{here} · {source}") }
+}
+
+/// Formats the snackbar of an approved AI client
+/// (`"«Claude Desktop» подключён"` / `"“Claude Desktop” connected"`).
+pub fn fmt_mcp_pair_connected_in(loc: Locale, name: &str) -> String {
+    match loc {
+        Locale::Ru => format!("«{name}» подключён"),
+        Locale::En => format!("“{name}” connected"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +512,20 @@ mod tests {
     fn continue_from_reads_in_both_locales() {
         assert_eq!(fmt_continue_from_in(Locale::Ru, "Pixel"), "Продолжить с Pixel");
         assert_eq!(fmt_continue_from_in(Locale::En, "Pixel"), "Continue from Pixel");
+    }
+
+    #[test]
+    fn mcp_pair_strings_read_in_both_locales() {
+        assert_eq!(RU.mcp_pair_title, "Подключить AI-клиент?");
+        assert_eq!(EN.mcp_pair_title, "Connect AI client?");
+        assert_eq!((RU.mcp_pair_deny, RU.mcp_pair_allow), ("Отклонить", "Разрешить"));
+        assert_eq!((EN.mcp_scope_owner, EN.mcp_scope_guest), ("Owner", "Guest"));
+        assert_eq!(fmt_mcp_pair_expires_in(Locale::Ru, 42), "Истекает через 42 с");
+        assert_eq!(fmt_mcp_pair_expires_in(Locale::En, 42), "Expires in 42 s");
+        assert_eq!(fmt_mcp_pair_source_in(Locale::Ru, "127.0.0.1"), "Этот компьютер · 127.0.0.1");
+        assert_eq!(fmt_mcp_pair_source_in(Locale::En, " "), "This computer");
+        assert_eq!(fmt_mcp_pair_connected_in(Locale::Ru, "Claude"), "«Claude» подключён");
+        assert_eq!(fmt_mcp_pair_connected_in(Locale::En, "Claude"), "“Claude” connected");
     }
 
     #[test]

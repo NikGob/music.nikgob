@@ -5,18 +5,22 @@ use std::sync::Arc;
 
 use egui::{Color32, Galley, Id, Rect, Response, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use nikgob_core::i18n::settings::settings_choices_in;
-use nikgob_core::i18n::{mobile, mobile_in, nav_in, search, settings_tabs, settings_tabs_in};
+use nikgob_core::i18n::{
+    mobile, mobile_in, nav_in, plural, screens_in, search, settings_tabs, settings_tabs_in,
+    tracks_count_in,
+};
 use nikgob_core::streaming::{Account, LoginInput, LoginPrompt, Service};
 use nikgob_md3e::components::paint::{self, Radii};
 use nikgob_md3e::components::{
-    BottomSheet, Dialog, IconButton, LoadingIndicator, Menu, MenuItem, Size, Slider, Switch,
-    TextField, anim, sheet, wavy_progress, wavy_progress_indeterminate,
+    BottomSheet, Button, Dialog, IconButton, LoadingIndicator, Menu, MenuItem, Size, Slider, Style,
+    Switch, TextField, anim, wavy_progress, wavy_progress_indeterminate,
 };
 use nikgob_md3e::{Icon, Theme, TypeRole, TypeStyle};
 use nikgob_view::{
-    AccountView, AlbumDate, Ambient, Command, CoverShape, DownloadsTab, LangPref, Locale,
-    LogExportView, NormalizationMode, PrefPatch, Prefs, Route, StorageView,
-    ThemeMode, UpdateStatus, UpdateView, ViewState, eq_preset_of, eq_presets_in, size_in,
+    AccountView, AlbumDate, Ambient, ApiActor, ApiTokenView, Command, CoverShape, DownloadsTab,
+    LangPref, Locale, LogExportView, MCP_TOKEN_PREFIX, NormalizationMode, PrefPatch, Prefs, Route,
+    StorageView, ThemeMode, UpdateStatus, UpdateView, ViewState, actor_label_in, eq_preset_of,
+    eq_presets_in, is_mcp_token, preset_label_in, size_in,
 };
 
 use crate::parts::{self, PageOut};
@@ -126,8 +130,9 @@ pub struct Settings {
 }
 
 /// Accept the same invitation links, commands and raw tickets as the desktop.
+#[cfg(test)]
 pub fn ticket_of(pasted: &str) -> Option<String> {
-    nikgob_md3e::components::qr::extract_ticket(pasted)
+    nikgob_core::mesh_ticket::extract_ticket(pasted)
 }
 
 /// Sends `edit` of the prefs as the fields it changed, not the whole copy:
@@ -258,8 +263,6 @@ impl Settings {
                 .id_salt(("phone-settings", self.sub)),
         );
         bui.set_clip_rect(body.intersect(ui.clip_rect()));
-        let clearance =
-            settings_bottom_clearance(ui.ctx(), frame, &state.update, self.has_dialog());
         crate::scroll(&bui, scroll_salt, frame.reset).show(&mut bui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             match self.sub {
@@ -272,7 +275,7 @@ impl Settings {
                 Some(SubPage::Services) => self.services(ui, state, &p, out, &mut page),
                 Some(SubPage::System) => self.system(ui, state, &p, out, &mut page),
             }
-            ui.add_space(24.0 + clearance);
+            ui.add_space(24.0 + frame.bottom_pad);
         });
         show_purge_dialog(ui.ctx(), state, &mut self.purge_ask, out);
         self.remember(p, &out[start..], now);
@@ -374,6 +377,20 @@ impl Settings {
                 destination(g, "set-cat-storage", Storage, storage_subtitle(state, p));
             },
         );
+        let mcp_tokens: Vec<&ApiTokenView> = state
+            .api
+            .tokens
+            .iter()
+            .filter(|token| is_mcp_token(&token.name))
+            .collect();
+        if !mcp_tokens.is_empty() {
+            let wall_ms = nikgob_md3e::screens::mcp_pair_dialog::wall_ms();
+            group(ui, screens_in(loc).mcp_clients, |g| {
+                for token in mcp_tokens {
+                    g.mcp_client_row(token, loc, wall_ms, out);
+                }
+            });
+        }
         group(ui, "", |g| {
             destination(
                 g,
@@ -385,30 +402,6 @@ impl Settings {
         ui.add_space(24.0);
         nikgob_md3e::screens::brand::made_by(ui, body.x_range());
     }
-}
-
-fn settings_bottom_clearance(
-    ctx: &egui::Context,
-    frame: PageFrame,
-    update: &UpdateView,
-    dialog: bool,
-) -> f32 {
-    let pad = frame.bottom_pad;
-    if !update.banner_visible()
-        || dialog
-        || sheet::any_overlay_visible(ctx)
-        || ctx.egui_wants_keyboard_input()
-    {
-        return pad;
-    }
-    let id = Id::new("mobile-update-banner");
-    let banner = ctx.memory(|m| {
-        let layer = egui::LayerId::new(egui::Order::Middle, id);
-        m.area_rect(id).filter(|r| {
-            m.areas().visible_last_frame(&layer) && r.is_positive() && frame.rect.intersects(*r)
-        })
-    });
-    banner.map_or(pad + 180.0, |r| pad.max(frame.rect.bottom() - r.top()))
 }
 
 // All ordinary labels wrap. An identifier with no word boundary gets a
@@ -826,6 +819,168 @@ impl Group<'_> {
                 .scroll_to_rect(r.expand2(vec2(0.0, 80.0)), Some(egui::Align::Center));
         }
         input
+    }
+
+    fn mcp_client_row(
+        &mut self,
+        token: &ApiTokenView,
+        loc: Locale,
+        wall_ms: i64,
+        out: &mut Vec<Command>,
+    ) {
+        let s = Theme::get(self.ui.ctx()).scheme;
+        let st = settings_tabs_in(loc);
+        let title = mcp_client_display_name(&token.name);
+        let support = mcp_token_support(token, loc, wall_ms);
+        let (action_label, action_style) = if token.revoked {
+            (st.restore, Style::Tonal)
+        } else {
+            (st.revoke, Style::Outlined)
+        };
+        let button = Button::new(action_label)
+            .style(action_style)
+            .size(Size::S)
+            .id_salt("action");
+        let content_w = self.content_width();
+        let btn_w = button.natural_width(self.ui).ceil().min(content_w);
+        let btn_h = Size::S.height();
+        let leading = 32.0;
+        let inline_text_w = content_w - leading - btn_w - 12.0;
+        let stacked = inline_text_w < 132.0;
+        let text_w = if stacked {
+            (content_w - leading).max(1.0)
+        } else {
+            inline_text_w.max(1.0)
+        };
+        let title_ink = if token.revoked {
+            s.on_surface_variant
+        } else {
+            s.on_surface
+        };
+        let sub_ink = if token.revoked {
+            s.error
+        } else {
+            s.on_surface_variant
+        };
+        let title_g = settings_text(
+            self.ui,
+            title,
+            TypeRole::BodyLarge.emphasized(),
+            title_ink,
+            text_w,
+        );
+        let sub_g = settings_text(
+            self.ui,
+            &support,
+            TypeRole::BodyMedium.style(),
+            sub_ink,
+            text_w,
+        );
+        let title_h = title_g.size().y;
+        let sub_h = sub_g.size().y;
+        let text_h = title_h + 2.0 + sub_h;
+        let card_h = if stacked {
+            12.0 + text_h + 10.0 + btn_h + 12.0
+        } else {
+            SUB_ROW_H.max(text_h.max(btn_h) + 24.0)
+        };
+        let card_id = Id::new(("set-mcp-client", token.id.as_str()));
+        let r = self.card(card_id, card_h, false).rect;
+        let ui = &mut *self.ui;
+
+        let icon = if token.actor == ApiActor::Guest {
+            Icon::Person
+        } else {
+            Icon::AutoAwesome
+        };
+        let icon_tint = if token.revoked {
+            s.on_surface_variant
+        } else {
+            s.primary
+        };
+        let text_top = if stacked {
+            r.top() + 12.0
+        } else {
+            r.center().y - text_h * 0.5
+        };
+        let icon_center = pos2(r.left() + 26.0, text_top + title_h * 0.5);
+        icon.widget(false, icon_tint, 20.0)
+            .paint_at(ui, Rect::from_center_size(icon_center, vec2(20.0, 20.0)));
+
+        let at = pos2(r.left() + 16.0 + leading, text_top);
+        ui.painter().galley(at, title_g, title_ink);
+        ui.painter()
+            .galley(at + vec2(0.0, title_h + 2.0), sub_g, sub_ink);
+
+        let btn_rect = if stacked {
+            Rect::from_min_size(
+                pos2(r.right() - 16.0 - btn_w, r.bottom() - 12.0 - btn_h),
+                vec2(btn_w, btn_h),
+            )
+        } else {
+            Rect::from_min_size(
+                pos2(r.right() - 16.0 - btn_w, r.center().y - btn_h * 0.5),
+                vec2(btn_w, btn_h),
+            )
+        };
+        let mut btn_ui = ui.new_child(
+            UiBuilder::new()
+                .id(Id::new(("set-mcp-actions", token.id.as_str())))
+                .max_rect(btn_rect)
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::LeftToRight,
+                )),
+        );
+        if btn_ui.add(button).clicked() {
+            if token.revoked {
+                out.push(Command::ApiRestoreToken(token.id.clone()));
+            } else {
+                out.push(Command::ApiRevokeToken(token.id.clone()));
+            }
+        }
+    }
+}
+
+fn mcp_client_display_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .get(..MCP_TOKEN_PREFIX.len())
+        .filter(|p| p.eq_ignore_ascii_case(MCP_TOKEN_PREFIX))
+        .map_or(trimmed, |_| trimmed[MCP_TOKEN_PREFIX.len()..].trim());
+    if stripped.is_empty() {
+        trimmed
+    } else {
+        stripped
+    }
+}
+
+fn mcp_token_scope_label(token: &ApiTokenView, loc: Locale) -> &'static str {
+    if token.actor == ApiActor::Guest {
+        actor_label_in(ApiActor::Guest, loc)
+    } else {
+        preset_label_in(token.preset, loc)
+    }
+}
+
+fn mcp_token_support(token: &ApiTokenView, loc: Locale, wall_ms: i64) -> String {
+    let scr = screens_in(loc);
+    let scope = mcp_token_scope_label(token, loc);
+    if token.revoked {
+        format!("{scope} · {}", scr.mcp_revoked)
+    } else if let Some(used_ms) = token.last_used_ms {
+        format!(
+            "{scope} · {}: {}",
+            scr.mcp_last_used,
+            settings_tabs::ago_in(loc, wall_ms, used_ms)
+        )
+    } else if token.created_ms > 0 {
+        format!(
+            "{scope} · {}: {}",
+            scr.mcp_created,
+            settings_tabs::ago_in(loc, wall_ms, token.created_ms)
+        )
+    } else {
+        scope.to_owned()
     }
 }
 
@@ -2856,13 +3011,66 @@ fn storage_lines(state: &ViewState, loc: Locale) -> Vec<(&'static str, String)> 
 }
 
 pub(crate) fn has_cleanup(st: &StorageView) -> bool {
-    st.masters > 0 || st.lossless_bytes > 0 || st.cleaning_lossless
+    st.cleaning_lossless || st.flac_ready_tracks > 0 || st.flac_convert_tracks > 0
 }
 
 pub(crate) fn local_purge(st: &StorageView) -> PurgeAsk {
-    PurgeAsk {
-        masters: st.masters > 0,
-        convert_tracks: st.lossless_tracks > 0,
+    let has_actionable = st.flac_ready_tracks > 0 || st.flac_convert_tracks > 0;
+    let masters = st.masters > 0 && has_actionable;
+    // With no masters, enable the library pass even for ready-only files.
+    // The runtime skips two false flags and verifies Opus before deleting FLAC.
+    let convert_tracks = st.flac_convert_tracks > 0 || (!masters && st.flac_ready_tracks > 0);
+    PurgeAsk { masters, convert_tracks }
+}
+
+fn cleanup_row(loc: Locale, st: &StorageView) -> (&'static str, String) {
+    let t = words(loc);
+    let ready = st.flac_ready_tracks;
+    let conv = st.flac_convert_tracks;
+    match (ready, conv) {
+        (0, 0) => {
+            let size = size_in(loc, st.flac_unreplaceable_bytes);
+            let n = u64::from(st.flac_unreplaceable_tracks);
+            let tracks = tracks_count_in(loc, n);
+            let kept = match loc {
+                Locale::Ru => plural(
+                    loc, n, "останется нетронутым", "останутся нетронутыми", "останутся нетронутыми",
+                ),
+                Locale::En => "kept untouched",
+            };
+            (
+                t("FLAC без Opus-замены не удаляются", "FLAC without Opus alternative kept"),
+                format!("{size} · {tracks} {kept}"),
+            )
+        }
+        (_, 0) => {
+            let size = size_in(loc, st.flac_ready_bytes);
+            let tracks = tracks_count_in(loc, u64::from(ready));
+            let hint = t("уже в Opus", "already in Opus");
+            (
+                t("Удалить FLAC (есть Opus)", "Remove FLAC (Opus ready)"),
+                format!("{size} · {tracks} {hint}"),
+            )
+        }
+        (0, _) => {
+            let size = size_in(loc, st.flac_convert_bytes);
+            let hint = t(
+                "сначала создадим Opus, затем удалим FLAC",
+                "creates Opus first, then removes FLAC",
+            );
+            (
+                t("Конвертировать FLAC в Opus", "Convert FLAC to Opus"),
+                format!("{size} · {hint}"),
+            )
+        }
+        _ => {
+            let size = size_in(loc, st.flac_ready_bytes.saturating_add(st.flac_convert_bytes));
+            let hint = match loc {
+                Locale::Ru => format!("{size} · {ready} с Opus, {conv} переведём в Opus"),
+                Locale::En => format!("{size} · {ready} with Opus, {conv} to convert"),
+            };
+            (t("Заменить FLAC на Opus", "Replace FLAC with Opus"), hint)
+        }
     }
 }
 
@@ -2995,7 +3203,7 @@ impl Settings {
                 out.push(Command::ClearStreamCache);
             }
         });
-        if has_cleanup(st) {
+        if has_cleanup(st) || st.flac_unreplaceable_tracks > 0 {
             group(ui, t("Очистка", "Cleanup"), |g| {
                 if st.cleaning_lossless {
                     let title = t(
@@ -3007,33 +3215,35 @@ impl Settings {
                         Row::new(title, "", Kind::Loading),
                     );
                 } else {
-                    let action = match (st.masters > 0, st.lossless_tracks > 0) {
-                        (true, true) => t(
-                            "Удалить оригиналы и перевести FLAC-треки в Opus",
-                            "Remove masters and convert FLAC tracks to Opus",
-                        ),
-                        (true, false) => t(
-                            "Удалить FLAC-оригиналы с телефона",
-                            "Remove FLAC masters from this phone",
-                        ),
-                        _ => t("Перевести FLAC-треки в Opus", "Convert FLAC tracks to Opus"),
-                    };
-                    let hint = format!(
-                        "{} · {action}",
-                        size_in(loc, st.masters.saturating_add(st.lossless_bytes))
-                    );
-                    if g.action(
-                        "set-opus-purge",
-                        t("Удалить FLAC с телефона", "Remove FLAC from phone"),
-                        &hint,
-                        Kind::Delete,
-                    ) {
+                    let (title, hint) = cleanup_row(loc, st);
+                    if !has_cleanup(st) {
+                        g.row(Id::new("set-opus-kept"), Row::new(title, &hint, Kind::Info));
+                    } else if g.action("set-opus-purge", title, &hint, Kind::Delete) {
                         self.purge_ask = Some(local_purge(st));
                     }
                 }
             });
         }
     }
+}
+
+fn purge_dialog_labels(loc: Locale, st: &StorageView) -> (&'static str, &'static str, &'static str) {
+    let t = words(loc);
+    let (title, confirm) = match (st.known, st.flac_ready_tracks, st.flac_convert_tracks) {
+        (true, 1.., 0) => (
+            t("Удалить лишние FLAC?", "Remove redundant FLAC?"),
+            t("Удалить FLAC", "Remove FLAC"),
+        ),
+        (true, 0, 1..) => (
+            t("Перевести FLAC в Opus?", "Convert FLAC to Opus?"),
+            t("Конвертировать в Opus", "Convert to Opus"),
+        ),
+        _ => (
+            t("Заменить FLAC на Opus?", "Replace FLAC with Opus?"),
+            t("Заменить на Opus", "Replace with Opus"),
+        ),
+    };
+    (title, t("Оставить", "Keep"), confirm)
 }
 
 pub(crate) fn show_purge_dialog(
@@ -3046,78 +3256,105 @@ pub(crate) fn show_purge_dialog(
     let st = &state.downloads.storage;
     // A rescan may narrow the original request while the dialog is open.
     if st.known {
-        pending.masters &= st.masters > 0;
-        pending.convert_tracks &= st.lossless_tracks > 0 && st.lossless_bytes > 0;
+        let has_actionable = st.flac_ready_tracks > 0 || st.flac_convert_tracks > 0;
+        pending.masters &= st.masters > 0 && has_actionable;
+        pending.convert_tracks &=
+            st.flac_convert_tracks > 0 || (!pending.masters && st.flac_ready_tracks > 0);
     }
     if st.cleaning_lossless || !(pending.masters || pending.convert_tracks) {
         *ask = None;
         return;
     }
     let loc = state.prefs.resolved_locale();
-    let (title, cancel, confirm) = match loc {
-        Locale::Ru => ("Удалить FLAC с телефона?", "Оставить", "Удалить FLAC"),
-        Locale::En => ("Remove FLAC from phone?", "Keep", "Remove FLAC"),
-    };
+    let (title, cancel, confirm) = purge_dialog_labels(loc, st);
     let mut open = true;
+    let mut action = None;
     let res = Dialog::new("phone-purge-flac", title)
         .icon(Icon::Delete)
         .supporting(purge_dialog_body(loc, st, *pending))
-        .action(cancel)
-        .action(confirm)
-        .show(ctx, &mut open);
-    if res.action == Some(1) {
+        .show_with(ctx, &mut open, |ui| {
+            // Stack the text buttons when the localized actions cannot share a line.
+            ui.add_space(24.0);
+            let layout = egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), Size::S.height()), layout, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for (accept, label) in [(true, confirm), (false, cancel)] {
+                    let button = Button::new(label)
+                        .style(Style::Text)
+                        .size(Size::S)
+                        .id_salt(("purge", accept));
+                    if ui.add(button).clicked() {
+                        action = Some(accept);
+                    }
+                }
+            });
+        });
+    if action == Some(true) {
         out.push(Command::PurgeLossless {
             masters: pending.masters,
             convert_tracks: pending.convert_tracks,
         });
     }
-    if res.action.is_some() || res.dismissed || !open {
+    if action.is_some() || res.dismissed || !open {
         *ask = None;
     }
 }
 
-pub(crate) fn purge_dialog_body(loc: Locale, st: &StorageView, ask: PurgeAsk) -> String {
+pub(crate) fn purge_dialog_body(loc: Locale, st: &StorageView, _ask: PurgeAsk) -> String {
+    let t = words(loc);
     if !st.known {
-        return match loc {
-            Locale::Ru => "Удалить сохранённые на телефоне FLAC-оригиналы и перевести FLAC-треки в Opus? На ПК и Raspberry Pi оригиналы не трогаются.".to_owned(),
-            Locale::En => "Remove FLAC masters saved on this phone and convert FLAC tracks to Opus? Originals on your PC and Raspberry Pi stay untouched.".to_owned(),
-        };
+        return t(
+            "Локальные FLAC с готовым Opus будут удалены, остальные сначала переведутся в Opus и проверятся. После замены на этом устройстве останется версия в Opus.",
+            "Local FLAC files with verified Opus copies will be removed; others will be converted to Opus and verified first. An Opus copy stays on this device.",
+        )
+        .to_owned();
     }
-    let m_sz = nikgob_view::size_in(loc, st.masters);
-    let t_sz = nikgob_view::size_in(loc, st.lossless_bytes);
-    let n = st.lossless_tracks;
-    match (
-        loc,
-        ask.masters && st.masters > 0,
-        ask.convert_tracks && st.lossless_tracks > 0,
-    ) {
-        (Locale::Ru, true, true) => format!(
-            "На телефоне лежит {m_sz} оригиналов и {t_sz} треков в FLAC ({n} шт.). Оригиналы удалятся, а FLAC-треки переведутся в Opus. На ПК и Raspberry Pi всё останется."
+    let mut lines = Vec::new();
+    for (count, bytes, action) in [
+        (
+            st.flac_ready_tracks,
+            st.flac_ready_bytes,
+            t(
+                "удалим FLAC, копии в Opus на устройстве уже проверены.",
+                "remove FLAC files with verified local Opus copies.",
+            ),
         ),
-        (Locale::Ru, true, false) => format!(
-            "На телефоне лежит {m_sz} FLAC-оригиналов. Удалить их с телефона, чтобы освободить место? На ПК и Raspberry Pi оригиналы останутся."
+        (
+            st.flac_convert_tracks,
+            st.flac_convert_bytes,
+            t(
+                "сначала создадим и проверим копии в Opus, затем удалим FLAC.",
+                "encode and verify Opus copies before removing FLAC.",
+            ),
         ),
-        (Locale::Ru, false, true) => format!(
-            "На телефоне найдено {n} треков в FLAC ({t_sz}). Перевести их в Opus и удалить FLAC с телефона? На ПК и Raspberry Pi всё останется."
+        (
+            st.flac_unreplaceable_tracks,
+            st.flac_unreplaceable_bytes,
+            t(
+                "оставим FLAC без замены в Opus нетронутыми.",
+                "keep FLAC files without an Opus replacement untouched.",
+            ),
         ),
-        (Locale::En, true, true) => format!(
-            "This phone holds {m_sz} of FLAC masters and {t_sz} of FLAC tracks ({n}). Masters will be removed and FLAC tracks converted to Opus. Your PC and Raspberry Pi stay untouched."
-        ),
-        (Locale::En, true, false) => format!(
-            "This phone holds {m_sz} of FLAC masters. Delete them from this phone to free space? Originals on your PC and Raspberry Pi stay untouched."
-        ),
-        (Locale::En, false, true) => format!(
-            "Found {n} FLAC tracks ({t_sz}) on this phone. Convert them to Opus and remove the FLAC files locally? Your PC and Raspberry Pi stay untouched."
-        ),
-        (Locale::Ru, false, false) => {
-            "Удалить сохранённые FLAC-файлы с телефона? На ПК и Raspberry Pi всё останется."
-                .to_owned()
-        }
-        (Locale::En, false, false) => {
-            "Remove saved FLAC files from this phone? Your PC and Raspberry Pi stay untouched."
-                .to_owned()
+    ] {
+        if count > 0 {
+            let tracks = tracks_count_in(loc, u64::from(count));
+            let size = size_in(loc, bytes);
+            lines.push(format!("{tracks} ({size}) — {action}"));
         }
     }
+    let retention = if st.flac_remote_backed_up {
+        t(
+            "Проверенные копии оригиналов на других устройствах останутся.",
+            "Verified copies of the originals on your other devices will remain.",
+        )
+    } else {
+        t(
+            "После замены на этом устройстве останется версия в Opus.",
+            "After replacement, an Opus copy will remain on this device.",
+        )
+    };
+    lines.push(retention.to_owned());
+    lines.join("\n")
 }
 
 fn update_action(status: &UpdateStatus, loc: Locale) -> Option<(&'static str, Command)> {
@@ -3959,22 +4196,56 @@ mod tests {
 
     #[test]
     fn the_ticket_is_found_in_what_was_pasted() {
-        let ticket = "nkm1abcdefg234567hijklmnopqrstuvwxyz234567";
-        for pasted in [
-            ticket.to_owned(),
-            format!("https://music.nikgob.com/pair#{ticket}"),
-            format!("nikgob://pair?t={ticket}"),
-            format!("nikgobd pair {ticket}"),
-        ] {
-            assert_eq!(ticket_of(&pasted).as_deref(), Some(ticket), "{pasted}");
+        use nikgob_core::mesh_ticket::{RawInviteTicket, RawJoinTicket};
+
+        let invite = RawInviteTicket {
+            holder: [7; 32],
+            invite: [8; 8],
+            secret: [9; 16],
+            expires_ms: 2_000_000_000_000,
+            addrs: vec!["192.168.1.2:47220".parse().unwrap()],
+        };
+        let join = RawJoinTicket {
+            node_id: [3; 32],
+            code: *b"012345",
+            expires_ms: invite.expires_ms,
+            addrs: invite.addrs.clone(),
+            name: Some("Phone".into()),
+        };
+        for ticket in [invite.encode(), join.encode()] {
+            for pasted in [
+                ticket.clone(),
+                format!("https://music.nikgob.com/pair#{ticket}"),
+                format!("nikgob://pair?t={ticket}"),
+                format!("nikgobd pair {ticket}"),
+            ] {
+                assert_eq!(ticket_of(&pasted).as_deref(), Some(ticket.as_str()), "{pasted}");
+            }
+            assert_eq!(ticket_of(&format!("https://example.org/pair#{ticket}")), None);
         }
-        for invalid in ["hello", "nkm1", "nkm1018901890189018901890189018901890189"] {
+        for invalid in [
+            "hello",
+            "nkm1",
+            "nkj1",
+            "nkm1018901890189018901890189018901890189",
+            "nkm1abcdefg234567hijklmnopqrstuvwxyz234567",
+            "nkj1abcdefg234567hijklmnopqrstuvwxyz234567",
+        ] {
             assert_eq!(ticket_of(invalid), None);
         }
-        assert_eq!(
-            ticket_of(&format!("https://example.org/pair#{ticket}")),
-            None
-        );
+    }
+
+    fn flac_storage(ready: u32, convert: u32, kept: u32) -> StorageView {
+        StorageView {
+            known: true,
+            flac_ready_tracks: ready,
+            flac_ready_bytes: u64::from(ready) * (12 << 20),
+            flac_convert_tracks: convert,
+            flac_convert_bytes: u64::from(convert) * (16 << 20),
+            flac_unreplaceable_tracks: kept,
+            flac_unreplaceable_bytes: u64::from(kept) * (20 << 20),
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -3984,10 +4255,11 @@ mod tests {
             known: true,
             library: 5 << 30,
             masters: 14 << 30,
-            lossless_tracks: 50,
-            lossless_bytes: 1 << 30,
-            cleaning_lossless: false,
-            disks: Vec::new(),
+            flac_ready_tracks: 300,
+            flac_ready_bytes: 14 << 30,
+            flac_convert_tracks: 50,
+            flac_convert_bytes: 1 << 30,
+            ..Default::default()
         };
         assert!(phone.tap("set-opus-purge").is_empty());
         assert_eq!(
@@ -4003,8 +4275,9 @@ mod tests {
             &phone.state.downloads.storage,
             phone.settings.purge_ask.unwrap(),
         );
-        assert!(body.contains("50"), "{body}");
-        assert!(body.contains("Raspberry Pi"), "{body}");
+        assert!(body.contains("300 треков (14 ГБ)"), "{body}");
+        assert!(body.contains("50 треков (1 ГБ)"), "{body}");
+        assert!(body.contains("на этом устройстве останется версия в Opus"), "{body}");
         phone.settings.close_dialog();
         assert!(!phone.settings.has_dialog());
     }
@@ -4013,10 +4286,8 @@ mod tests {
     fn pending_cleanup_only_narrows_after_a_storage_rescan() {
         let mut phone = Phone::page(SubPage::Storage);
         let st = &mut phone.state.downloads.storage;
-        st.known = true;
-        st.masters = 1 << 20;
-        st.lossless_tracks = 1;
-        st.lossless_bytes = 4 << 20;
+        *st = flac_storage(1, 1, 0);
+        st.masters = st.flac_ready_bytes;
         phone.settings.purge_ask = Some(local_purge(st));
         st.masters = 0;
         phone.step(Vec::new());
@@ -4027,9 +4298,169 @@ mod tests {
                 convert_tracks: true
             })
         );
-        phone.state.downloads.storage.masters = 1 << 20;
-        phone.state.downloads.storage.lossless_tracks = 0;
+        phone.state.downloads.storage = flac_storage(0, 0, 2);
+        phone.state.downloads.storage.masters = 40 << 20;
         phone.step(Vec::new());
+        assert!(!phone.settings.has_dialog());
+        assert!(phone.commands.is_empty());
+    }
+
+    #[test]
+    fn unreplaceable_flac_is_read_only_and_dismisses_a_stale_request() {
+        for (lang, title, hint) in [
+            (
+                LangPref::Ru,
+                "FLAC без Opus-замены не удаляются",
+                "100 МБ · 5 треков останутся нетронутыми",
+            ),
+            (
+                LangPref::En,
+                "FLAC without Opus alternative kept",
+                "100 MB · 5 tracks kept untouched",
+            ),
+        ] {
+            let mut phone = Phone::page(SubPage::Storage);
+            phone.state.prefs.language = lang;
+            let st = &mut phone.state.downloads.storage;
+            *st = flac_storage(0, 0, 5);
+            st.masters = st.flac_unreplaceable_bytes;
+            assert!(!has_cleanup(st));
+            assert_eq!(local_purge(st), PurgeAsk { masters: false, convert_tracks: false });
+            phone.settings.purge_ask = Some(PurgeAsk { masters: true, convert_tracks: true });
+            phone.step(Vec::new());
+            assert!(!phone.settings.has_dialog());
+            assert!(phone.commands.is_empty());
+            assert!(phone.ctx.read_response(Id::new("set-opus-purge")).is_none());
+            let row = phone.ctx.read_response(Id::new("set-opus-kept")).unwrap();
+            assert!(!row.sense.senses_click());
+            assert!(phone.texts().contains(&title));
+            assert!(phone.texts().contains(&hint));
+            assert!(phone.tap("set-opus-kept").is_empty());
+            assert!(!phone.settings.has_dialog());
+        }
+    }
+
+    #[test]
+    fn cleanup_rows_and_confirmations_describe_only_the_applicable_files() {
+        for (lang, ready, convert, title, hint, labels) in [
+            (
+                LangPref::Ru, 2, 0, "Удалить FLAC (есть Opus)",
+                "24 МБ · 2 трека уже в Opus",
+                ("Удалить лишние FLAC?", "Оставить", "Удалить FLAC"),
+            ),
+            (
+                LangPref::En, 2, 0, "Remove FLAC (Opus ready)",
+                "24 MB · 2 tracks already in Opus",
+                ("Remove redundant FLAC?", "Keep", "Remove FLAC"),
+            ),
+            (
+                LangPref::Ru, 0, 3, "Конвертировать FLAC в Opus",
+                "48 МБ · сначала создадим Opus, затем удалим FLAC",
+                ("Перевести FLAC в Opus?", "Оставить", "Конвертировать в Opus"),
+            ),
+            (
+                LangPref::En, 0, 3, "Convert FLAC to Opus",
+                "48 MB · creates Opus first, then removes FLAC",
+                ("Convert FLAC to Opus?", "Keep", "Convert to Opus"),
+            ),
+            (
+                LangPref::Ru, 2, 3, "Заменить FLAC на Opus",
+                "72 МБ · 2 с Opus, 3 переведём в Opus",
+                ("Заменить FLAC на Opus?", "Оставить", "Заменить на Opus"),
+            ),
+            (
+                LangPref::En, 2, 3, "Replace FLAC with Opus",
+                "72 MB · 2 with Opus, 3 to convert",
+                ("Replace FLAC with Opus?", "Keep", "Replace with Opus"),
+            ),
+        ] {
+            let mut phone = Phone::new(Some(SubPage::Storage), 360.0, 1200.0);
+            phone.state.prefs.language = lang;
+            let loc = phone.state.prefs.resolved_locale();
+            let st = flac_storage(ready, convert, 5);
+            assert!(has_cleanup(&st));
+            assert_eq!(purge_dialog_labels(loc, &st), labels);
+            let body = purge_dialog_body(loc, &st, local_purge(&st));
+            let t = words(loc);
+            assert_eq!(body.contains(t("2 трека (24 МБ)", "2 tracks (24 MB)")), ready > 0);
+            assert_eq!(body.contains(t("3 трека (48 МБ)", "3 tracks (48 MB)")), convert > 0);
+            assert!(body.contains(t("5 треков (100 МБ)", "5 tracks (100 MB)")), "{body}");
+            phone.state.downloads.storage = st;
+            phone.step(Vec::new());
+            assert!(phone.texts().contains(&title), "{title}");
+            assert!(phone.texts().contains(&hint), "{hint}");
+            assert!(phone.ctx.read_response(Id::new("set-opus-kept")).is_none());
+            assert!(phone.tap("set-opus-purge").is_empty());
+            // Ready files in the library still need a runtime pass without masters.
+            assert_eq!(phone.settings.purge_ask, Some(PurgeAsk { masters: false, convert_tracks: true }));
+            for _ in 0..12 {
+                phone.step(Vec::new());
+            }
+            for label in [labels.0, labels.1, labels.2] {
+                assert!(phone.texts().contains(&label), "{label}");
+            }
+            let confirm = phone.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(txt) if txt.galley.text() == labels.2 => {
+                    Some(txt.galley.rect.translate(txt.pos.to_vec2()).center())
+                }
+                _ => None,
+            }).unwrap();
+            assert_eq!(
+                phone.tap_at(confirm),
+                vec![Command::PurgeLossless { masters: false, convert_tracks: true }]
+            );
+            assert!(!phone.settings.has_dialog());
+        }
+    }
+
+    #[test]
+    fn purge_retention_requires_verified_remote_copies() {
+        for loc in Locale::ALL {
+            let mut st = flac_storage(1, 2, 3);
+            let ask = local_purge(&st);
+            let t = words(loc);
+            let local = t(
+                "После замены на этом устройстве останется версия в Opus.",
+                "After replacement, an Opus copy will remain on this device.",
+            );
+            let remote = t(
+                "Проверенные копии оригиналов на других устройствах останутся.",
+                "Verified copies of the originals on your other devices will remain.",
+            );
+            let body = purge_dialog_body(loc, &st, ask);
+            assert!(body.ends_with(local), "{body}");
+            st.flac_remote_backed_up = true;
+            let backed_up = purge_dialog_body(loc, &st, ask);
+            assert!(backed_up.ends_with(remote), "{backed_up}");
+            assert!(!backed_up.contains(local));
+            st.known = false;
+            st.flac_convert_tracks = 0;
+            let unknown = purge_dialog_body(loc, &st, ask);
+            assert!(unknown.contains(t("сначала переведутся в Opus и проверятся", "converted to Opus and verified first")));
+            assert_eq!(purge_dialog_labels(loc, &st).2, t("Заменить на Opus", "Replace with Opus"));
+            for forbidden in ["ПК", "Raspberry Pi", "других устройствах", "other devices"] {
+                assert!(!body.contains(forbidden), "{body}");
+                assert!(!unknown.contains(forbidden), "{unknown}");
+            }
+        }
+    }
+
+    #[test]
+    fn ready_masters_need_no_conversion_and_cleaning_disables_the_action() {
+        let mut phone = Phone::page(SubPage::Storage);
+        let st = &mut phone.state.downloads.storage;
+        *st = flac_storage(1, 0, 0);
+        st.masters = st.flac_ready_bytes;
+        let ask = local_purge(st);
+        assert_eq!(ask, PurgeAsk { masters: true, convert_tracks: false });
+        assert_eq!(cleanup_row(Locale::Ru, st).1, "12 МБ · 1 трек уже в Opus");
+        assert_eq!(cleanup_row(Locale::En, st).1, "12 MB · 1 track already in Opus");
+        phone.settings.purge_ask = Some(ask);
+        st.cleaning_lossless = true;
+        assert!(has_cleanup(st));
+        phone.step(Vec::new());
+        assert!(phone.ctx.read_response(Id::new("set-opus-cleaning")).is_some());
+        assert!(phone.ctx.read_response(Id::new("set-opus-purge")).is_none());
         assert!(!phone.settings.has_dialog());
         assert!(phone.commands.is_empty());
     }
@@ -4364,7 +4795,8 @@ mod tests {
                 status: None,
             },
         ];
-        state.downloads.storage.masters = 50 << 20;
+        state.downloads.storage = flac_storage(4, 0, 0);
+        state.downloads.storage.masters = 48 << 20;
 
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(392.0, 1000.0));
         let frame = PageFrame {
@@ -4421,7 +4853,7 @@ mod tests {
         );
         assert!(
             ctx.read_response(Id::new("set-opus-purge")).is_some(),
-            "legacy FLAC cleanup row should remain available when FLAC files exist"
+            "verified redundant FLAC files should have a cleanup action"
         );
 
         let mut sys_settings = Settings::default();
@@ -4615,19 +5047,20 @@ mod tests {
             Some(SubPage::Library),
             Some(SubPage::PlayerLook),
             Some(SubPage::Lyrics),
-            Some(SubPage::Storage),
             Some(SubPage::System),
         ];
         for lang in [LangPref::Ru, LangPref::En] {
-            for sub in pages {
+            let storage_cases = [(21, 0, 0), (0, 3, 0), (2, 3, 5), (0, 0, 11)]
+                .map(|counts| (Some(SubPage::Storage), counts));
+            for (sub, (ready, convert, kept)) in pages.into_iter().map(|sub| (sub, (2, 0, 0))).chain(storage_cases) {
                 let mut phone = Phone::new(sub, 360.0, 2400.0);
                 phone.state.prefs.language = lang;
                 phone.state.accounts = PROVIDERS.map(account).to_vec();
                 phone.state.mesh.enabled = true;
                 phone.state.mesh.running = true;
                 phone.state.mesh.paired = true;
-                phone.state.downloads.storage.known = true;
-                phone.state.downloads.storage.masters = 32 << 20;
+                phone.state.downloads.storage = flac_storage(ready, convert, kept);
+                phone.state.downloads.storage.masters = 24 << 20;
                 phone.settings.advanced_open = true;
                 phone.step(Vec::new());
                 let elided: Vec<_> = phone
@@ -4640,7 +5073,7 @@ mod tests {
                     .collect();
                 assert!(
                     elided.is_empty(),
-                    "{lang:?} {sub:?} elided text at 360dp: {elided:?}"
+                    "{lang:?} {sub:?} ({ready}, {convert}, {kept}) elided text at 360dp: {elided:?}"
                 );
             }
         }
@@ -4817,5 +5250,91 @@ mod tests {
         assert!(phone.settings.has_dialog());
         phone.settings.close_dialog();
         assert!(!phone.settings.has_dialog());
+    }
+
+    #[test]
+    fn mcp_clients_section_lists_tokens_and_emits_revoke_and_restore() {
+        use nikgob_view::ApiPreset;
+
+        for lang in [LangPref::Ru, LangPref::En] {
+            let mut phone = Phone::new(None, 360.0, 2400.0);
+            phone.state.prefs.language = lang;
+            let loc = phone.state.prefs.resolved_locale();
+            let scr = screens_in(loc);
+            let st = settings_tabs_in(loc);
+            let now_ms = nikgob_md3e::screens::mcp_pair_dialog::wall_ms();
+
+            // Non-MCP tokens must not show the MCP clients section.
+            phone.state.api.tokens = vec![ApiTokenView {
+                id: "tv-1".into(),
+                name: "LG OLED".into(),
+                preset: ApiPreset::Control,
+                actor: ApiActor::Guest,
+                created_ms: now_ms - 120_000,
+                last_used_ms: None,
+                revoked: false,
+                hash: String::new(),
+            }];
+            phone.step(Vec::new());
+            assert!(!phone.texts().contains(&scr.mcp_clients));
+
+            // Add an Owner MCP client (used 5 min ago) and a Guest MCP client (connected 1 min ago).
+            phone.state.api.tokens.push(ApiTokenView {
+                id: "mcp-1".into(),
+                name: "MCP: Claude Desktop".into(),
+                preset: ApiPreset::Full,
+                actor: ApiActor::Agent,
+                created_ms: now_ms - 600_000,
+                last_used_ms: Some(now_ms - 5 * 60_000),
+                revoked: false,
+                hash: String::new(),
+            });
+            phone.state.api.tokens.push(ApiTokenView {
+                id: "mcp-2".into(),
+                name: "mcp: Cursor".into(),
+                preset: ApiPreset::Control,
+                actor: ApiActor::Guest,
+                created_ms: now_ms - 60_000,
+                last_used_ms: None,
+                revoked: false,
+                hash: String::new(),
+            });
+            phone.step(Vec::new());
+            phone.step(Vec::new());
+            phone.check_log_layout();
+
+            let texts = phone.texts();
+            assert!(texts.contains(&scr.mcp_clients));
+            assert!(texts.contains(&"Claude Desktop"));
+            assert!(texts.contains(&"Cursor"));
+            assert!(!texts.contains(&"MCP: Claude Desktop"));
+            assert!(!texts.contains(&"LG OLED"));
+            assert!(texts.iter().any(|t| t.contains(preset_label_in(ApiPreset::Full, loc)) && t.contains(scr.mcp_last_used)));
+            assert!(texts.iter().any(|t| t.contains(actor_label_in(ApiActor::Guest, loc)) && t.contains(scr.mcp_created)));
+            assert!(texts.contains(&st.revoke));
+
+            // Tap Revoke on mcp-1 -> emits ApiRevokeToken("mcp-1").
+            let revoke_id = Id::new(("set-mcp-actions", "mcp-1")).with(Id::new("action"));
+            let revoke_rect = phone.ctx.read_response(revoke_id).expect("mcp-1 revoke button").rect;
+            assert_eq!(
+                phone.tap_at(revoke_rect.center()),
+                vec![Command::ApiRevokeToken("mcp-1".into())]
+            );
+
+            // Once revoked, the row shows the revoked status and Restore action.
+            phone.state.api.tokens[1].revoked = true;
+            phone.step(Vec::new());
+            phone.step(Vec::new());
+            phone.check_log_layout();
+            let texts = phone.texts();
+            assert!(texts.iter().any(|t| t.contains(scr.mcp_revoked)));
+            assert!(texts.contains(&st.restore));
+
+            let restore_rect = phone.ctx.read_response(revoke_id).expect("mcp-1 restore button").rect;
+            assert_eq!(
+                phone.tap_at(restore_rect.center()),
+                vec![Command::ApiRestoreToken("mcp-1".into())]
+            );
+        }
     }
 }

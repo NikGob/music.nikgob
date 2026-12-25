@@ -504,23 +504,105 @@ pub(crate) fn merge_choices_in(
 }
 
 /// A track merged into another ([`crate::catalog::merge_track_in`]): its
-/// choices on the album the other is on go with it (the other's own win),
-/// the rest go.
-pub(crate) fn carry_track_choices_in(tx: &Connection, from: &str, into: &str) -> Result<()> {
+/// live choices on the album the other is on go with it (`into`'s own live row
+/// wins, while a tombstoned `into` row revives with a strictly newer LWW
+/// timestamp), and `from`'s live rows are tombstoned cleanly.
+pub(crate) fn carry_track_choices_in(
+    tx: &Connection,
+    from: &str,
+    into: &str,
+    device: &str,
+    now: UnixMs,
+) -> Result<()> {
+    let into_release: Option<String> = tx
+        .query_row("SELECT release_id FROM track WHERE id = ?1", [into], |r| r.get(0))
+        .optional()?
+        .flatten();
+    if let Some(rid) = into_release {
+        let from_sel: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT choice, updated_at FROM release_track_selection
+                  WHERE release_id = ?1 AND track_id = ?2 AND deleted = 0",
+                params![&rid, from],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((choice, from_at)) = from_sel {
+            let into_sel: Option<(i64, bool)> = tx
+                .query_row(
+                    "SELECT updated_at, deleted != 0 FROM release_track_selection
+                      WHERE release_id = ?1 AND track_id = ?2",
+                    params![&rid, into],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match into_sel {
+                Some((_, false)) => {}
+                Some((to_at, true)) => {
+                    let keep_at = now.max(from_at).max(to_at.saturating_add(1));
+                    tx.execute(
+                        "UPDATE release_track_selection
+                            SET choice = ?3, updated_at = ?4, updated_by = ?5, deleted = 0
+                          WHERE release_id = ?1 AND track_id = ?2",
+                        params![&rid, into, choice, keep_at, device],
+                    )?;
+                }
+                None => {
+                    let keep_at = now.max(from_at);
+                    tx.execute(
+                        "INSERT INTO release_track_selection(release_id, track_id, choice, updated_at, updated_by, deleted)
+                         VALUES (?1, ?2, ?3, ?4, ?5, 0)",
+                        params![&rid, into, choice, keep_at, device],
+                    )?;
+                }
+            }
+        }
+    }
     tx.execute(
-        "UPDATE OR IGNORE release_track_selection SET track_id = ?2
-          WHERE track_id = ?1 AND release_id = (SELECT release_id FROM track WHERE id = ?2)",
-        params![from, into],
+        "UPDATE release_track_selection SET deleted = 1, updated_at = max(updated_at, ?2), updated_by = ?3
+          WHERE track_id = ?1 AND deleted = 0",
+        params![from, now, device],
     )?;
-    tx.execute("DELETE FROM release_track_selection WHERE track_id = ?1", [from])?;
-    // Put into the library by hand: the song that stays is (its own row
-    // wins).
-    tx.execute(
-        "INSERT OR IGNORE INTO track_put(track_id, updated_at, updated_by, deleted)
-         SELECT ?2, updated_at, updated_by, deleted FROM track_put WHERE track_id = ?1",
-        params![from, into],
-    )?;
-    tx.execute("DELETE FROM track_put WHERE track_id = ?1", [from])?;
+    // Put into the library by hand: carry a live `track_put` onto `into`,
+    // reviving a tombstoned `into` row with a strictly newer LWW stamp.
+    let from_put: Option<i64> = tx
+        .query_row(
+            "SELECT updated_at FROM track_put WHERE track_id = ?1 AND deleted = 0",
+            [from],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(from_at) = from_put {
+        let into_put: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT updated_at, deleted != 0 FROM track_put WHERE track_id = ?1",
+                [into],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match into_put {
+            Some((_, false)) => {}
+            Some((to_at, true)) => {
+                let keep_at = now.max(from_at).max(to_at.saturating_add(1));
+                tx.execute(
+                    "UPDATE track_put SET deleted = 0, updated_at = ?2, updated_by = ?3 WHERE track_id = ?1",
+                    params![into, keep_at, device],
+                )?;
+            }
+            None => {
+                let keep_at = now.max(from_at);
+                tx.execute(
+                    "INSERT INTO track_put(track_id, updated_at, updated_by, deleted) VALUES (?1, ?2, ?3, 0)",
+                    params![into, keep_at, device],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE track_put SET deleted = 1, updated_at = ?2, updated_by = ?3
+              WHERE track_id = ?1 AND deleted = 0",
+            params![from, now.max(from_at), device],
+        )?;
+    }
     Ok(())
 }
 

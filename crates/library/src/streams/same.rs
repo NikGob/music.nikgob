@@ -22,7 +22,7 @@
 //! a shared artist are one song: a service names it in kanji («滑落亭»),
 //! the file in romaji («KATSURAKUTEI»). Credits are compared name by name
 //! («Kevin Penkin、immi» and «Kevin Penkin & immi»: [`credit_keys`]). With
-//! the same title and lengths within [`TIGHT_SLACK_MS`] no shared artist is
+//! the same title and lengths within [`SAME_RELEASE_SLACK_MS`] no shared artist is
 //! needed (the file says «Ohara Yuiko», the service 大原ゆい子), and a
 //! track there that has the stream's service already is that song too: a
 //! service does give one song twice, under the album's id and the
@@ -64,8 +64,8 @@
 
 use nikgob_core::clip_title::{credited_names, same_dual_title, song_titles};
 use nikgob_core::translit::{prefer_cyrillic, same_translit};
-use nikgob_core::model::{PlaylistId, SourceKind, score};
-use nikgob_core::streaming::{EntityKind, Service, StreamTrack, TrackKind};
+use nikgob_core::model::{PlaylistId, SourceKind, TrackId, score};
+use nikgob_core::streaming::{Service, StreamTrack, TrackKind};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::normal_isrc;
@@ -73,8 +73,17 @@ use crate::catalog::merge_track_in;
 use crate::db::Library;
 use crate::error::Result;
 
+/// How far (ms) two lengths of one song may be apart.
+pub const DURATION_SLACK_MS: u32 = 3_000;
+
+/// A file and its streaming release can include different amounts of silence.
+pub const SAME_RELEASE_DURATION_SLACK_MS: u32 = 5_000;
+
 /// How far two lengths of one song may be apart.
-pub(crate) const SLACK_MS: i64 = 3_000;
+pub(crate) const SLACK_MS: i64 = DURATION_SLACK_MS as i64;
+
+/// A file and its streaming release can include different amounts of silence.
+pub(crate) const SAME_RELEASE_SLACK_MS: i64 = SAME_RELEASE_DURATION_SLACK_MS as i64;
 
 /// Lengths this close (a stream gives whole seconds) make the song without
 /// agreeing albums.
@@ -99,8 +108,8 @@ const OTHER_SCRIPTS_KEY: &str = "other_script_titles_merged.v1";
 /// no shared artists and no clips, `v3` no transliterations, `v4` no places
 /// on a release, `v5` no twins of one service at a place, no artists in
 /// two scripts at a place, no typos, `v6` no places numbered past the first
-/// disc: [`real_place`]).
-const REPAIRED_KEY: &str = "stream_duplicates_merged.v7";
+/// disc: [`real_place`], `v7` no dedicated same-release reconciliation).
+const REPAIRED_KEY: &str = "stream_duplicates_merged.v8";
 
 /// What separates the artists of a credit line (lower case).
 const CREDIT_SEPARATORS: &[&str] = &[
@@ -108,6 +117,8 @@ const CREDIT_SEPARATORS: &[&str] = &[
 ];
 
 /// Words a bracket or " - " tail may consist of and still be release noise.
+/// Edition/recording qualifiers (`explicit`, `clean`, `mono`, `stereo`, `bonus`,
+/// `track`) stay out of this list so distinct editions never fold together.
 const NOISE: &[&str] = &[
     "remaster",
     "remastered",
@@ -116,18 +127,12 @@ const NOISE: &[&str] = &[
     "ремастеринг",
     "digital",
     "digitally",
-    "explicit",
-    "clean",
-    "mono",
-    "stereo",
     "album",
     "version",
     "single",
     "original",
     "deluxe",
     "edition",
-    "bonus",
-    "track",
     "anniversary",
     "expanded",
     "reissue",
@@ -137,6 +142,12 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty())
 }
 
+fn is_year(w: &str) -> bool {
+    w.len() == 4
+        && (w.starts_with("19") || w.starts_with("20"))
+        && w.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_feat(s: &str) -> bool {
     let s = s.trim_start();
     ["feat.", "feat ", "ft.", "ft ", "featuring ", "with ", "при участии "]
@@ -144,12 +155,13 @@ fn is_feat(s: &str) -> bool {
         .any(|p| s.starts_with(p))
 }
 
-/// Noise only: every word a noise word or a number ("2011", "20th").
+/// Noise only: every word a noise word or a 4-digit year ("2011", "1999").
+/// Numbered parts like "(1)"/"(2)" or "(1st Version)" are never noise.
 fn is_noise(body: &str) -> bool {
     let mut any = false;
     for w in words(body) {
         any = true;
-        if !(NOISE.contains(&w) || w.starts_with(|c: char| c.is_ascii_digit())) {
+        if !(NOISE.contains(&w) || is_year(w)) {
             return false;
         }
     }
@@ -159,6 +171,14 @@ fn is_noise(body: &str) -> bool {
 /// Lower case, `ё` → `е`, noise brackets / tails and `feat.` dropped,
 /// punctuation gone, spaces collapsed (see the module docs).
 pub(crate) fn song_key(raw: &str) -> String {
+    folded_title(raw, false)
+}
+
+fn same_release_title_key(raw: &str) -> String {
+    folded_title(raw, true)
+}
+
+fn folded_title(raw: &str, same_release: bool) -> String {
     let lower: String = raw
         .chars()
         .flat_map(char::to_lowercase)
@@ -175,7 +195,8 @@ pub(crate) fn song_key(raw: &str) -> String {
             Some(close) => (&after[..close], &after[close + 1..]),
             None => (after, ""),
         };
-        if !(is_feat(body) || is_noise(body)) {
+        let full = same_release && matches!(body.trim(), "full version" | "the full version");
+        if !(full || is_feat(body) || is_noise(body)) {
             kept.push(' ');
             kept.push_str(body);
             kept.push(' ');
@@ -205,6 +226,123 @@ pub(crate) fn song_key(raw: &str) -> String {
         }
     }
     words(&parts).collect::<Vec<_>>().join(" ")
+}
+
+fn same_release_titles_match(a: &str, b: &str) -> bool {
+    let (left, right) = (same_release_title_key(a), same_release_title_key(b));
+    !left.is_empty()
+        && !right.is_empty()
+        && (left == right || same_translit(&left, &right) || same_dual_title(a, b, same_release_title_key))
+}
+
+/// Like [`same_release_titles_match`], without folding `(Full Version)` /
+/// `(The Full Version)` — required when either track's duration is unknown so
+/// an untitled/short cut can never collapse into a full version.
+fn strict_titles_match(a: &str, b: &str) -> bool {
+    let (left, right) = (song_key(a), song_key(b));
+    !left.is_empty()
+        && !right.is_empty()
+        && (left == right || same_translit(&left, &right) || same_dual_title(a, b, song_key))
+}
+
+fn credit_parts(credit: &str) -> (Vec<nikgob_core::model::ArtistId>, Vec<String>) {
+    let Ok(parsed) = serde_json::from_str::<nikgob_core::model::ArtistCredit>(credit) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut ids = Vec::new();
+    let mut keys = Vec::new();
+    for p in parsed.0 {
+        if let Some(id) = p.artist_id
+            && !ids.contains(&id)
+        {
+            ids.push(id);
+        }
+        for k in credit_keys(&p.name) {
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    (ids, keys)
+}
+
+fn credits_compatible(a_credit: &str, b_credit: &str) -> bool {
+    let (a_ids, a_keys) = credit_parts(a_credit);
+    let (b_ids, b_keys) = credit_parts(b_credit);
+    if a_ids.iter().any(|id| b_ids.contains(id)) {
+        return true;
+    }
+    !a_keys.is_empty()
+        && !b_keys.is_empty()
+        && a_keys
+            .iter()
+            .any(|a| b_keys.iter().any(|b| a == b || same_translit(a, b)))
+}
+
+fn stream_credits_compatible(song: &Song, credit_json: &str) -> bool {
+    let (_, other_keys) = credit_parts(credit_json);
+    !song.artists.is_empty()
+        && !other_keys.is_empty()
+        && song
+            .artists
+            .iter()
+            .any(|a| other_keys.iter().any(|b| a == b || same_translit(a, b)))
+}
+
+fn is_multi_disc(conn: &Connection, release: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM track WHERE release_id = ?1 AND deleted_at IS NULL AND disc_no > 1)",
+        [release],
+        |r| r.get(0),
+    )?)
+}
+
+fn is_compilation(conn: &Connection, release: &str) -> Result<bool> {
+    let Some((release_type, artist_display)): Option<(String, String)> = conn
+        .query_row(
+            "SELECT release_type, artist_display FROM release WHERE id = ?1",
+            [release],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    if release_type == "compilation" {
+        return Ok(true);
+    }
+    let key = song_key(&artist_display);
+    if matches!(
+        key.as_str(),
+        "various artists"
+            | "various"
+            | "va"
+            | "v a"
+            | "сборник"
+            | "разные исполнители"
+            | "ost"
+            | "original soundtrack"
+            | "soundtrack"
+    ) {
+        return Ok(true);
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT DISTINCT artist_credit FROM track
+          WHERE release_id = ?1 AND has_local = 1 AND deleted_at IS NULL",
+    )?;
+    let credits: Vec<String> = stmt
+        .query_map([release], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut groups: Vec<String> = Vec::new();
+    for credit in credits {
+        if groups.iter().all(|g| !credits_compatible(g, &credit)) {
+            groups.push(credit);
+            if groups.len() > 1 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The main artist of a name or credit line ("A, B", "A & B", "A feat. B",
@@ -357,14 +495,13 @@ impl Song {
         self.title == o.title || same_translit(&self.title, &o.title)
     }
 
-    /// A twin at one place: the same title, lengths within
-    /// [`TIGHT_SLACK_MS`] (one song, whatever services both have).
+    /// A twin at one place can share a service with its file.
     pub(crate) fn twin(&self, o: &Self) -> bool {
         self.place.is_some()
             && self.place == o.place
             && !self.title.is_empty()
-            && self.same_title(o)
-            && self.duration_ms.zip(o.duration_ms).is_some_and(|(a, b)| (a - b).abs() <= TIGHT_SLACK_MS)
+            && self.duration_ms.zip(o.duration_ms).is_some_and(|(a, b)| (a - b).abs() <= SAME_RELEASE_SLACK_MS)
+            && (self.same_title(o) || same_release_titles_match(&self.raw_title, &o.raw_title))
     }
 
     /// See the module docs.
@@ -381,10 +518,15 @@ impl Song {
             return false;
         };
         if self.place.is_some() && self.place == o.place {
-            if apart <= PLACE_SLACK_MS && self.shares_artist(o) {
+            if self.twin(o) {
                 return true;
             }
-            if apart <= TIGHT_SLACK_MS && self.same_title(o) {
+            // A translated title may differ completely, but a marked
+            // alternate recording must never match by position alone.
+            if crate::version_pair(&self.raw_title, &o.raw_title) {
+                return false;
+            }
+            if apart <= PLACE_SLACK_MS && self.shares_artist(o) {
                 return true;
             }
             // A character's song: the service credits the character
@@ -552,16 +694,28 @@ pub(crate) fn same_song_track(conn: &Connection, t: &StreamTrack) -> Result<Opti
         };
         return clip_song_file(conn, &Clip::new(&t.title, &names, d), None);
     }
-    let song = Song::of_stream(t);
-    let home = match t.album.as_ref().and_then(|a| a.id.as_ref()) {
-        Some(album) => super::linked(conn, "release", album.service, EntityKind::Album, &album.id)?,
-        None => None,
-    };
-    let found = candidates(conn, &song, None, home.as_deref())?
+    let home = super::stream_home(conn, t)?;
+    let place = stream_place(conn, home.as_deref(), t)?;
+    if let Some(release) = &home
+        && let Some(id) = same_release_match(conn, release, t, place.as_ref(), None)?
+    {
+        return Ok(Some(id));
+    }
+    let song = Song::of_stream(t).at(place);
+    let eligible: Vec<Candidate> = candidates(conn, &song, None, home.as_deref())?
         .into_iter()
-        .find(|c| !has_service(conn, &c.id, t.id.service).unwrap_or(true))
-        .map(|c| c.id);
-    Ok(found)
+        .filter(|c| c.twin || !has_service(conn, &c.id, t.id.service).unwrap_or(true))
+        .collect();
+    if let Some(release) = home.as_deref() {
+        let on_home = eligible
+            .iter()
+            .filter(|c| c.release.as_deref() == Some(release))
+            .count();
+        if on_home > 1 {
+            return Ok(None);
+        }
+    }
+    Ok(eligible.into_iter().next().map(|c| c.id))
 }
 
 /// The track of `release` (not at a place: another number, no number)
@@ -583,34 +737,105 @@ pub(crate) fn same_song_on_release(conn: &Connection, t: &StreamTrack, release: 
     Ok(None)
 }
 
-/// The track at `place` of its release that the stream `t` is (see the
-/// module docs: the titles may differ), when it has no source of the
-/// stream's service yet; a track with a file first.
-pub(crate) fn same_place_track(conn: &Connection, t: &StreamTrack, place: &Place) -> Result<Option<String>> {
+pub(crate) fn stream_place(conn: &Connection, release: Option<&str>, t: &StreamTrack) -> Result<Option<Place>> {
+    let Some((rid, no)) = release.zip(t.track_no.filter(|&n| n > 0)) else {
+        return Ok(None);
+    };
+    real_place(conn, (rid.to_owned(), i64::from(t.disc_no.unwrap_or(1).max(1)), i64::from(no))).map(Some)
+}
+
+/// At the same place the credits and duration can identify a translated
+/// title. With a missing number or on compilations, require artist
+/// compatibility; refuse ambiguous multi-candidate matches; and require an
+/// explicit non-defaulted `disc_no` (and strict title match without folding
+/// `Full Version`) before bypassing duration checks.
+pub(crate) fn same_release_match(
+    conn: &Connection,
+    release: &str,
+    t: &StreamTrack,
+    place: Option<&Place>,
+    exclude: Option<&str>,
+) -> Result<Option<String>> {
     if t.kind == TrackKind::Video {
         return Ok(None);
     }
-    let song = Song::of_stream(t).at(Some(place.clone()));
+    let song = Song::of_stream(t).at(place.cloned());
+    let compilation = is_compilation(conn, release)?;
+    let multi_disc = is_multi_disc(conn, release)?;
+    let explicit_disc = t.disc_no.is_some_and(|d| d > 0);
     let mut stmt = conn.prepare_cached(
-        "SELECT id, title, artist_credit, duration_ms FROM track
-          WHERE release_id = ?1 AND disc_no = ?2 AND track_no = ?3 AND deleted_at IS NULL
+        "SELECT id, title, artist_credit, duration_ms, isrc, has_local, disc_no, track_no FROM track
+          WHERE release_id = ?1 AND deleted_at IS NULL
+            AND (?2 IS NULL OR track_no = 0 OR (track_no = ?2 AND max(1, disc_no) = ?3))
           ORDER BY has_local DESC, seq",
     )?;
-    let rows = stmt.query_map(params![place.0, place.1, place.2], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<i64>>(3)?))
-    })?;
-    for row in rows {
-        let (id, title, credit, duration) = row?;
-        let names = credit_names(&credit);
-        let artist = names.first().cloned().unwrap_or_default();
-        let other = Song::new(&title, &artist, None, duration, None)
-            .with_names(&names)
-            .at(Some(place.clone()));
-        if song.same(&other) && (song.twin(&other) || !has_service(conn, &id, t.id.service)?) {
-            return Ok(Some(id));
+    let mut rows = stmt.query(params![release, place.map(|p| p.2), place.map(|p| p.1)])?;
+    let mut matches: Vec<(String, bool, bool)> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if exclude.is_some_and(|ex| ex == id) {
+            continue;
+        }
+        let title: String = row.get(1)?;
+        let credit: String = row.get(2)?;
+        let duration: Option<i64> = row.get(3)?;
+        let isrc: Option<String> = row.get(4)?;
+        let local: bool = row.get(5)?;
+        let disc: i64 = row.get(6)?;
+        let no: i64 = row.get(7)?;
+        let same_place = place.is_some_and(|p| no > 0 && (p.1, p.2) == (disc.max(1), no));
+        if song.isrc.as_ref().zip(normal_isrc(isrc.as_deref()).as_ref()).is_some_and(|(a, b)| a != b) {
+            continue;
+        }
+        let close = song.duration_ms.zip(duration).map(|(a, b)| (a - b).abs() <= SAME_RELEASE_SLACK_MS);
+        if close == Some(false) || (!local && is_clip(conn, &id)?) {
+            continue;
+        }
+        let need_artist = compilation || t.track_no.unwrap_or(0) == 0 || no == 0;
+        let artist_ok = !need_artist || stream_credits_compatible(&song, &credit);
+        let title_match = !crate::version_pair(&song.raw_title, &title)
+            && (same_place || t.track_no.unwrap_or(0) == 0 || no == 0)
+            && artist_ok
+            && match close {
+                Some(true) => same_release_titles_match(&song.raw_title, &title),
+                Some(false) => false,
+                None => {
+                    same_place
+                        && disc > 0
+                        && (!multi_disc || explicit_disc)
+                        && strict_titles_match(&song.raw_title, &title)
+                }
+            };
+        if title_match {
+            matches.push((id, local, same_place));
+            continue;
+        }
+        if same_place && close.is_some() {
+            let names = credit_names(&credit);
+            let other = Song::new(&title, names.first().map_or("", String::as_str), None, duration, isrc.as_deref())
+                .with_names(&names)
+                .at(place.cloned());
+            if artist_ok
+                && song.same(&other)
+                && (local || song.twin(&other) || !has_service(conn, &id, t.id.service)?)
+            {
+                matches.push((id, local, same_place));
+            }
         }
     }
-    Ok(None)
+    // Prefer exact-place matches over unnumbered ones; within the winning tier,
+    // prefer local files over stream rows, and refuse ambiguous (> 1) candidates.
+    if matches.iter().any(|(_, _, sp)| *sp) {
+        matches.retain(|(_, _, sp)| *sp);
+    }
+    if matches.iter().any(|(_, local, _)| *local) {
+        matches.retain(|(_, local, _)| *local);
+    }
+    Ok(if matches.len() == 1 {
+        Some(matches.remove(0).0)
+    } else {
+        None
+    })
 }
 
 /// A live track of the same song (see [`candidates`]).
@@ -641,7 +866,8 @@ fn candidates(conn: &Connection, song: &Song, exclude: Option<&str>, home: Optio
           ORDER BY (?4 IS NOT NULL AND t.release_id = ?4) DESC, t.has_local DESC, t.seq",
     )?;
     let home = home.or(song.place.as_ref().map(|p| p.0.as_str()));
-    let rows = stmt.query_map(params![d - SLACK_MS, d + SLACK_MS, exclude, home], |r| {
+    let slack = if song.place.is_some() { SAME_RELEASE_SLACK_MS } else { SLACK_MS };
+    let rows = stmt.query_map(params![d - slack, d + slack, exclude, home], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, String>(1)?,
@@ -887,6 +1113,130 @@ fn track_exists(conn: &Connection, id: &str) -> Result<bool> {
         .is_some())
 }
 
+/// Read the candidate ids before merging. Every merge rewrites the source
+/// and recording tables used by this query. Refuses ambiguous matches (> 1
+/// local target for one stream), always excludes YouTube clips and tracks that
+/// hold a synced `node_file` on another peer, requires artist compatibility on
+/// compilations or unnumbered tracks, and never bypasses duration checks on
+/// multi-disc releases with defaulted `disc_no` or folded `Full Version` titles.
+fn same_release_pairs(
+    conn: &Connection,
+    release: Option<&str>,
+    probe: bool,
+) -> Result<Vec<(String, String, String)>> {
+    let scope = if release.is_some() { "s.release_id = ?1" } else { "?1 IS NULL" };
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT s.id, l.id, s.release_id, s.title, l.title, s.artist_credit, l.artist_credit,
+                s.isrc, l.isrc, s.disc_no, l.disc_no, s.track_no, l.track_no,
+                s.duration_ms, l.duration_ms
+           FROM track s JOIN track l ON l.release_id = s.release_id
+          WHERE {scope} AND s.release_id IS NOT NULL
+            AND s.deleted_at IS NULL AND l.deleted_at IS NULL
+            AND s.has_local = 0 AND l.has_local = 1
+            AND (s.track_no = 0 OR l.track_no = 0 OR
+                 (s.track_no > 0 AND s.track_no = l.track_no AND max(1,s.disc_no) = max(1,l.disc_no)))
+            AND (abs(s.duration_ms - l.duration_ms) <= ?2 OR
+                 ((s.duration_ms IS NULL OR l.duration_ms IS NULL) AND s.track_no > 0 AND l.track_no > 0
+                  AND s.disc_no > 0 AND l.disc_no > 0))
+            AND NOT EXISTS (SELECT 1 FROM source WHERE track_id = s.id AND kind = 'local_file')
+            AND NOT EXISTS (SELECT 1 FROM node_file WHERE track_id = s.id)
+            AND EXISTS (SELECT 1 FROM source WHERE track_id = s.id AND trashed_at IS NULL)
+            AND EXISTS (SELECT 1 FROM source WHERE track_id = l.id AND kind = 'local_file' AND trashed_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM source WHERE track_id = s.id AND kind = 'youtube'
+                               AND quality_score = ?3 AND trashed_at IS NULL)
+            AND NOT EXISTS (SELECT 1 FROM recording_apart
+                             WHERE (track_id = s.id AND other_track = l.id)
+                                OR (track_id = l.id AND other_track = s.id))
+          ORDER BY s.seq, l.seq"
+    ))?;
+    let mut release_flags: std::collections::HashMap<String, (bool, bool)> = std::collections::HashMap::new();
+    let mut groups: Vec<(String, String, Vec<(String, bool)>)> = Vec::new();
+    let mut rows = stmt.query(params![release, SAME_RELEASE_SLACK_MS, score::STREAM_YOUTUBE_CLIP])?;
+    while let Some(row) = rows.next()? {
+        let s_id: String = row.get(0)?;
+        let l_id: String = row.get(1)?;
+        let rid: String = row.get(2)?;
+        let s_title: String = row.get(3)?;
+        let l_title: String = row.get(4)?;
+        let s_credit: String = row.get(5)?;
+        let l_credit: String = row.get(6)?;
+        let a = normal_isrc(row.get::<_, Option<String>>(7)?.as_deref());
+        let b = normal_isrc(row.get::<_, Option<String>>(8)?.as_deref());
+        if a.zip(b).is_some_and(|(a, b)| a != b) {
+            continue;
+        }
+        if crate::version_pair(&s_title, &l_title) {
+            continue;
+        }
+        let s_disc: i64 = row.get(9)?;
+        let l_disc: i64 = row.get(10)?;
+        let s_no: i64 = row.get(11)?;
+        let l_no: i64 = row.get(12)?;
+        let s_dur: Option<i64> = row.get(13)?;
+        let l_dur: Option<i64> = row.get(14)?;
+        let same_place = s_no > 0 && l_no > 0 && s_no == l_no && s_disc.max(1) == l_disc.max(1);
+        let (compilation, multi_disc) = match release_flags.get(&rid) {
+            Some(&flags) => flags,
+            None => {
+                let flags = (is_compilation(conn, &rid)?, is_multi_disc(conn, &rid)?);
+                release_flags.insert(rid.clone(), flags);
+                flags
+            }
+        };
+        if (compilation || s_no == 0 || l_no == 0) && !credits_compatible(&s_credit, &l_credit) {
+            continue;
+        }
+        let matches = match (s_dur, l_dur) {
+            (Some(x), Some(y)) => (x - y).abs() <= SAME_RELEASE_SLACK_MS && same_release_titles_match(&s_title, &l_title),
+            _ => {
+                same_place
+                    && ((!multi_disc && s_disc > 0 && l_disc > 0) || (s_disc > 1 && s_disc == l_disc))
+                    && strict_titles_match(&s_title, &l_title)
+            }
+        };
+        if !matches {
+            continue;
+        }
+        if let Some(last) = groups.last_mut().filter(|g| g.0 == s_id) {
+            last.2.push((l_id, same_place));
+        } else {
+            groups.push((s_id, s_title, vec![(l_id, same_place)]));
+        }
+    }
+    let mut pairs = Vec::new();
+    for (s_id, s_title, mut cands) in groups {
+        if cands.iter().any(|(_, sp)| *sp) {
+            cands.retain(|(_, sp)| *sp);
+        }
+        if cands.len() == 1 {
+            pairs.push((s_id, cands.remove(0).0, s_title));
+            if probe {
+                break;
+            }
+        }
+    }
+    Ok(pairs)
+}
+
+pub(crate) fn reconcile_same_release_duplicates_in(
+    tx: &Connection,
+    release: Option<&str>,
+    device: &str,
+    now: i64,
+) -> Result<Vec<(TrackId, TrackId)>> {
+    let mut merged = Vec::new();
+    for (stream, local, title) in same_release_pairs(tx, release, false)? {
+        if track_exists(tx, &stream)? && track_exists(tx, &local)? {
+            let (from, into) = (super::parse(&stream)?, super::parse(&local)?);
+            if merge_track_in(tx, from, into, device, now)? {
+                prefer_cyrillic_in(tx, &local, &title, None)?;
+                merged.push((from, into));
+            }
+        }
+    }
+    Ok(merged)
+}
+
 /// One live entry of a playlist as [`playlist_gaps`] reads it: its track,
 /// title, length, whether it has a file, its place.
 struct GapEntry {
@@ -983,6 +1333,22 @@ fn fold_playlist_gaps_in(conn: &Connection, playlist: &str, device: &str, now: i
 }
 
 impl Library {
+    /// Fold stream rows brought in by sync or import since the last repair.
+    pub fn reconcile_same_release_duplicates(&self) -> Result<usize> {
+        Ok(self.reconcile_same_release_duplicates_merged()?.len())
+    }
+
+    /// Like [`Self::reconcile_same_release_duplicates`], returning every
+    /// merged `(from, into)` track pair so live runtime queues can retarget.
+    pub fn reconcile_same_release_duplicates_merged(&self) -> Result<Vec<(TrackId, TrackId)>> {
+        if self.read_one(|c| same_release_pairs(c, None, true))?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let device = self.device_id();
+        let now = self.tick();
+        self.write(|tx| reconcile_same_release_duplicates_in(tx, None, device.as_str(), now))
+    }
+
     /// The streams of a playlist that are files of the library by the
     /// order of the playlist (see the module docs) go into those files.
     /// Returns how many went.
@@ -1044,7 +1410,7 @@ impl Library {
         let device = self.device_id();
         let now = self.tick();
         Ok(self.repair(REPAIRED_KEY, |tx| {
-            let mut merged = 0;
+            let mut merged = reconcile_same_release_duplicates_in(tx, None, device.as_str(), now)?.len();
             for (id, title, credit, duration, album, isrc, seq, place) in stream_only_rows(tx)? {
                 if !track_exists(tx, &id)? {
                     continue; // folded into an earlier one
@@ -1064,7 +1430,9 @@ impl Library {
                 };
                 let mut other = None;
                 for c in candidates(tx, &song, Some(&id), None)? {
-                    if is_clip(tx, &c.id)? || (at_home && c.release != home) {
+                    if is_clip(tx, &c.id)? || (at_home && c.release != home)
+                        || crate::recordings::apart_in(tx, &id, &c.id)?
+                    {
                         continue;
                     }
                     let theirs = services_of(tx, &c.id)?;
@@ -1132,9 +1500,24 @@ mod tests {
             "Song (Instrumental)",
             "Song (Radio Edit)",
             "Song (Live 1995)",
+            "Song (Explicit)",
+            "Song (Clean)",
+            "Song (Mono)",
+            "Song (Stereo)",
+            "Song (Bonus Track)",
+            "Song (1)",
+            "Song (2)",
+            "Song - 1",
+            "Song - 2",
+            "Song (1st Version)",
+            "Song (2nd Version)",
         ] {
             assert_ne!(song_key(version), "song", "{version}");
         }
+        assert_ne!(song_key("Song (Explicit)"), song_key("Song (Clean)"));
+        assert_ne!(song_key("Song (Mono)"), song_key("Song (Stereo)"));
+        assert_ne!(song_key("Interlude (1)"), song_key("Interlude (2)"));
+        assert_ne!(song_key("Song (1st Version)"), song_key("Song (2nd Version)"));
         assert_eq!(song_key("Song (Live)"), song_key("Song - Live"));
         assert_eq!(main_artist_key("Daft Punk, Romanthony"), "daft punk");
         assert_eq!(main_artist_key("Кино & Друзья"), "кино");

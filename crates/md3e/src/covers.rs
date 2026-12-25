@@ -930,6 +930,44 @@ pub(crate) fn prefetch_like_ready(ctx: &Context, current: &str, next: &str) -> b
     all_ready
 }
 
+/// Pre-decodes and uploads `uri` at the tier it would be drawn at for
+/// `size_dp` (e.g. Now Playing's large cover while the track plays in the bar),
+/// returning `true` once the texture is ready on GPU or failed.
+pub(crate) fn warm_ready(ctx: &Context, uri: &str, size_dp: Vec2) -> bool {
+    let Some(shared) = shared(ctx) else { return true };
+    if !ours(uri) {
+        return true;
+    }
+    let target = if is_web(uri) && is_thumbnail(uri) {
+        match shared.real_of(uri) {
+            Some(real) => real,
+            None => {
+                shared.thumbnail_drawn(uri, shared.frame());
+                uri.to_owned()
+            }
+        }
+    } else {
+        uri.to_owned()
+    };
+    let tier = pick_tier(ctx, size_dp, 1.0);
+    let (wanted, origin) = sized(&shared, &target, tier);
+    let pass = shared.frame();
+    match load(ctx, &wanted) {
+        Ok(Some(texture)) => {
+            shared.used(&wanted, origin, tier, pass, texture_bytes(ctx, texture.size));
+            true
+        }
+        Ok(None) => {
+            shared.used(&wanted, origin, tier, pass, 0);
+            false
+        }
+        Err(_) => {
+            shared.used(&wanted, origin, tier, pass, 0);
+            true
+        }
+    }
+}
+
 /// The next track's cover as if drawn: a video thumbnail without its real
 /// art yet is handed to the app ([`take_thumbnails`], once while asked
 /// for), so the art is looked up while the track waits, not after it

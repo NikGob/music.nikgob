@@ -7,9 +7,10 @@
 //! invite ever crossing the network:
 //!
 //! ```text
-//! curl -fsSL "http://<host>/install/nikgobd.sh?k=<key>" -o /tmp/nikgobd-install.sh \
-//!   && echo "<sha256>  /tmp/nikgobd-install.sh" | sha256sum -c --quiet - \
-//!   && sh /tmp/nikgobd-install.sh <ticket>
+//! sh -c 'd=$(mktemp -d) && trap "rm -rf -- \"\$d\"" EXIT \
+//!   && curl -fsSL "http://<host>/install/nikgobd.sh?k=<key>" -o "$d/install.sh" \
+//!   && printf "%s  %s\n" "<sha256>" "$d/install.sh" | sha256sum -c --quiet - \
+//!   && sh "$d/install.sh" "$1"' sh '<ticket>'
 //! ```
 //!
 //! The download key is derived one way from the invite shown now
@@ -33,9 +34,6 @@ pub const LINUX_ARCHES: [&str; 2] = ["aarch64", "x86_64"];
 
 /// The install script's name under `/install/`.
 pub const INSTALL_SCRIPT: &str = "nikgobd.sh";
-
-/// Where the install line keeps the script while it checks it.
-pub const SCRIPT_TMP: &str = "/tmp/nikgobd-install.sh";
 
 /// The context of [`download_key`] (fixed: a key made by another build of
 /// the same version must match).
@@ -235,7 +233,17 @@ case "$arch" in
 esac
 name="nikgobd-$version-linux-$arch"
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+restore_service=0
+cleanup() {{
+  if [ "${{restore_service:-0}}" = 1 ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user start nikgobd >/dev/null 2>&1 || true
+  fi
+  rm -rf "$tmp"
+}}
+trap 'cleanup' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 curl -fsSL -o "$tmp/$name.tar.gz" "$base/install/$name.tar.gz?k=$key" || {{ echo "nikgobd: the build did not download" >&2; exit 1; }}
 if ! echo "$sum  $tmp/$name.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
   echo "nikgobd: the build does not match its checksum" >&2; exit 1
@@ -244,17 +252,34 @@ tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 bin="$HOME/.local/bin"
 conf="${{XDG_CONFIG_HOME:-$HOME/.config}}"
 mkdir -p "$bin" "$conf/nikgob" "$conf/systemd/user"
+has_systemctl=''
+was_active=0
 if command -v systemctl >/dev/null 2>&1; then
-  systemctl --user stop nikgobd 2>/dev/null || true
+  has_systemctl=1
+  if systemctl --user is-active --quiet nikgobd 2>/dev/null; then
+    was_active=1
+    systemctl --user stop nikgobd 2>/dev/null || true
+    restore_service=1
+  fi
 fi
-install -m 755 "$tmp/$name/nikgobd" "$bin/nikgobd"
+install -m 755 "$tmp/$name/nikgobd" "$bin/nikgobd.new"
+mv -f "$bin/nikgobd.new" "$bin/nikgobd"
 if [ ! -f "$conf/nikgob/nikgobd.toml" ]; then
   sed -e 's/^api_address/#api_address/' -e 's/^name =/#name =/' -e 's/^kind =/#kind =/' -e 's/^output_device/#output_device/' \
     "$tmp/$name/nikgobd.toml" > "$conf/nikgob/nikgobd.toml"
 fi
 install -m 644 "$tmp/$name/nikgobd.service" "$conf/systemd/user/nikgobd.service"
-"$bin/nikgobd" pair "$ticket"
-systemctl --user daemon-reload
+if [ -n "$has_systemctl" ]; then
+  systemctl --user daemon-reload 2>/dev/null || true
+fi
+if ! "$bin/nikgobd" pair "$ticket"; then
+  if [ "$was_active" = 1 ] && [ -n "$has_systemctl" ]; then
+    restore_service=0
+    systemctl --user start nikgobd >/dev/null 2>&1 || true
+  fi
+  exit 1
+fi
+restore_service=0
 systemctl --user enable --now nikgobd >/dev/null
 echo "nikgobd $version installed and paired"
 if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)" != yes ]; then
@@ -264,14 +289,39 @@ fi
     )
 }
 
+fn sh_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 /// The line to copy onto a Linux device: downloads the script with `key`
-/// from `host`, checks it against `script_sha256` and runs it with
-/// `ticket`.
+/// from `host` into a private `mktemp -d` directory, checks it against
+/// `script_sha256`, runs it with `ticket`, and removes the temporary
+/// directory on exit.
 pub fn install_command(host: &str, key: &str, script_sha256: &str, ticket: &str) -> String {
+    let safe_ticket = sh_single_quote(ticket);
     format!(
-        "curl -fsSL \"http://{host}/install/{script}?k={key}\" -o {tmp} && echo \"{script_sha256}  {tmp}\" | sha256sum -c --quiet - && sh {tmp} {ticket}",
+        "sh -c 'd=$(mktemp -d) && trap \"rm -rf -- \\\"\\$d\\\"\" EXIT && curl -fsSL \"http://{host}/install/{script}?k={key}\" -o \"$d/install.sh\" && printf \"%s  %s\\n\" \"{script_sha256}\" \"$d/install.sh\" | sha256sum -c --quiet - && sh \"$d/install.sh\" \"$1\"' sh {safe_ticket}",
         script = INSTALL_SCRIPT,
-        tmp = SCRIPT_TMP,
+    )
+}
+
+/// Where the site serves the open-source Linux installer (`install.sh` at
+/// the root of the repository).
+pub const INSTALLER_URL: &str = "https://music.nikgob.com/install.sh";
+
+/// The line to copy onto a Linux device or Raspberry Pi when this computer
+/// has no build to hand over: downloads the installer whole into a private
+/// `mktemp -d` directory (a cut-off download never runs half a script, and
+/// the shell's stdin stays the terminal), then runs it with `ticket` and
+/// cleans up on exit. The installer takes `nikgobd` of the latest GitHub
+/// release for the device's architecture, checks it against the release's
+/// `SHA256SUMS.txt`, installs it with its config and systemd user service,
+/// pairs and starts it. `_version` stays for the callers: a build not
+/// published yet still gets a daemon that pairs.
+pub fn github_install_command(_version: &str, ticket: &str) -> String {
+    let safe_ticket = sh_single_quote(ticket);
+    format!(
+        "sh -c 'd=$(mktemp -d) && trap \"rm -rf -- \\\"\\$d\\\"\" EXIT && curl -fsSL {INSTALLER_URL} -o \"$d/install.sh\" && sh \"$d/install.sh\" \"$1\"' sh {safe_ticket}",
     )
 }
 
@@ -381,10 +431,43 @@ mod tests {
         let line = install_command("192.168.0.10:47210", "0123", "ffee", "nkm1abc");
         assert_eq!(
             line,
-            "curl -fsSL \"http://192.168.0.10:47210/install/nikgobd.sh?k=0123\" -o /tmp/nikgobd-install.sh \
-             && echo \"ffee  /tmp/nikgobd-install.sh\" | sha256sum -c --quiet - && sh /tmp/nikgobd-install.sh nkm1abc"
+            "sh -c 'd=$(mktemp -d) && trap \"rm -rf -- \\\"\\$d\\\"\" EXIT \
+             && curl -fsSL \"http://192.168.0.10:47210/install/nikgobd.sh?k=0123\" -o \"$d/install.sh\" \
+             && printf \"%s  %s\\n\" \"ffee\" \"$d/install.sh\" | sha256sum -c --quiet - \
+             && sh \"$d/install.sh\" \"$1\"' sh 'nkm1abc'"
         );
+        assert!(!line.contains('\n'), "single-line pasteable command");
+        assert!(!line.contains("/tmp/nikgobd-install.sh"));
+        assert!(
+            !line.contains("| sh ")
+                && !line.contains("| sh'")
+                && !line.contains("|sh")
+                && !line.ends_with("| sh")
+                && !line.contains("sudo")
+        );
+        let odd = install_command("192.168.0.10:47210", "0123", "ffee", "nk'; rm -rf ~; '");
+        assert!(odd.ends_with(" 'nk'\\''; rm -rf ~; '\\'''"), "{odd}");
         assert_eq!(windows_url("192.168.0.10:47210", "0123", "0.0.5"), "http://192.168.0.10:47210/install/music.nikgob-0.0.5.exe?k=0123");
         assert!(plain_host("192.168.0.10:47210") && plain_host("[fe80::1]:47210") && !plain_host("x';id;'") && !plain_host(""));
+    }
+
+    /// The GitHub line downloads the installer whole into a private temporary
+    /// directory with cleanup trap, then runs it with the ticket as one quoted
+    /// argument; never root, never a predictable /tmp file, never a pipe into sh.
+    #[test]
+    fn the_github_line_downloads_the_installer_then_runs_it() {
+        let gh = github_install_command("0.2.5", "nkm1abc");
+        assert_eq!(
+            gh,
+            "sh -c 'd=$(mktemp -d) && trap \"rm -rf -- \\\"\\$d\\\"\" EXIT \
+             && curl -fsSL https://music.nikgob.com/install.sh -o \"$d/install.sh\" \
+             && sh \"$d/install.sh\" \"$1\"' sh 'nkm1abc'"
+        );
+        assert!(!gh.contains('\n'), "single-line pasteable command");
+        assert!(!gh.contains("/tmp/nikgob-install.sh"));
+        assert!(!gh.contains("| sh") && !gh.contains("sudo"));
+        assert_eq!(gh, github_install_command("9.9.9-dev", "nkm1abc"), "the installer finds the release itself");
+        let odd = github_install_command("0.2.5", "nk'; rm -rf ~; '");
+        assert!(odd.ends_with(" 'nk'\\''; rm -rf ~; '\\'''"), "{odd}");
     }
 }

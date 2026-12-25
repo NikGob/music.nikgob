@@ -25,7 +25,7 @@ use crate::Worker;
 pub(crate) enum PageData {
     Album(StreamAlbum),
     Playlist(StreamPlaylist),
-    Artist(StreamArtist),
+    Artist { artist: StreamArtist, top_tracks: Vec<StreamTrack> },
 }
 
 /// What to do with an album / playlist once it is fetched.
@@ -85,7 +85,7 @@ fn key_of_data(d: &PageData) -> Key {
     match d {
         PageData::Album(a) => (Kind::Album, a.id.clone()),
         PageData::Playlist(p) => (Kind::Playlist, p.id.clone()),
-        PageData::Artist(a) => (Kind::Artist, a.id.clone()),
+        PageData::Artist { artist, .. } => (Kind::Artist, artist.id.clone()),
     }
 }
 
@@ -167,9 +167,8 @@ impl PageCache {
     }
 }
 
-/// What playing an artist of a service plays: its newest release (the
-/// discography comes newest first), as «Слушать» of its page does.
-pub(crate) fn newest_release(a: &nikgob_core::streaming::StreamArtist) -> Option<RemoteId> {
+/// The first choice for artist playback (the discography comes newest first).
+pub(crate) fn newest_release(a: &StreamArtist) -> Option<RemoteId> {
     a.albums.first().map(|al| al.id.clone())
 }
 
@@ -270,6 +269,10 @@ impl Worker {
         // Fetched lately: shown at once, nothing is asked.
         if let Some(data) = self.streaming.pages.fresh(&key, ttl).cloned() {
             log::debug!("{:?} {}: from the page cache", key.0, key.1);
+            // The page can outlive its entries in the bounded track cache.
+            if let PageData::Artist { top_tracks, .. } = &data {
+                self.streaming.learn(top_tracks);
+            }
             let view = self.page_view(&page, &data);
             self.publish(|s| s.stream_page = Some(view));
             return;
@@ -368,15 +371,29 @@ impl Worker {
         }
         self.streaming.pages.inflight.insert(key.clone(), vec![waiter]);
         let k = key.clone();
-        self.streaming.spawn(async move {
-            let id = &k.1.id;
-            let result = match k.0 {
-                Kind::Album => svc.album(id).await.map(PageData::Album),
-                Kind::Playlist => svc.playlist(id).await.map(PageData::Playlist),
-                Kind::Artist => svc.artist(id).await.map(PageData::Artist),
-            };
-            Msg::Loaded { key: k, result }
-        });
+        let abort_key = key;
+        self.streaming.spawn_guarded(
+            async move {
+                let id = &k.1.id;
+                let result = match k.0 {
+                    Kind::Album => svc.album(id).await.map(PageData::Album),
+                    Kind::Playlist => svc.playlist(id).await.map(PageData::Playlist),
+                    Kind::Artist => match svc.artist(id).await {
+                        Ok(artist) => {
+                            // YouTube Music caches the top tracks with the artist page.
+                            let top_tracks = svc.artist_top(id).await.unwrap_or_default();
+                            Ok(PageData::Artist { artist, top_tracks })
+                        }
+                        Err(e) => Err(e),
+                    },
+                };
+                Msg::Loaded { key: k, result }
+            },
+            move || Msg::Loaded {
+                key: abort_key,
+                result: Err(StreamError::Network("page fetch aborted".into())),
+            },
+        );
     }
 
     /// A fetch came back: kept, and everyone waiting for it hears.
@@ -409,13 +426,16 @@ impl Worker {
     }
 
     pub(crate) fn remember(&mut self, data: &PageData) {
+        let guest = self.is_guest();
         match data {
             PageData::Album(a) => {
-                self.learn_album(a);
+                if !guest {
+                    self.learn_album(a);
+                }
                 self.streaming.learn(&a.tracks);
             }
             PageData::Playlist(p) => self.streaming.learn(&p.tracks),
-            PageData::Artist(_) => {}
+            PageData::Artist { top_tracks, .. } => self.streaming.learn(top_tracks),
         }
         self.streaming.pages.put(data.clone());
     }
@@ -469,7 +489,9 @@ impl Worker {
                 view.tracks = a.tracks.iter().map(|t| self.stream_row_auto(t)).collect();
                 (view.release, view.have) = self.album_have(a);
                 if let Some(r) = view.release {
-                    self.keep_released(r, a);
+                    if !self.is_guest() {
+                        self.keep_released(r, a);
+                    }
                     self.mark_elsewhere(r, &mut view.tracks);
                     view.library = self.library_have(r);
                 }
@@ -499,12 +521,15 @@ impl Worker {
                 view.playlist = self.lib.playlist_by_remote(&p.id).ok().flatten().map(|r| r.playlist_id);
                 view.editable = p.editable;
             }
-            PageData::Artist(a) => {
+            PageData::Artist { artist: a, top_tracks } => {
                 view.title = a.name.clone();
                 view.cover_url = a.image_url.clone();
+                view.tracks = top_tracks.iter().map(|t| self.stream_row_auto(t)).collect();
                 view.albums = a.albums.iter().map(|al| self.album_card(al)).collect();
                 view.artist = self.lib.artist_by_remote(&a.id).ok().flatten();
-                if let (Some(id), Some(url)) = (view.artist, &a.image_url) {
+                if !self.is_guest()
+                    && let (Some(id), Some(url)) = (view.artist, &a.image_url)
+                {
                     let _ = self.lib.set_stream_artist_image(id, url);
                 }
                 view.liked = view.artist.is_some_and(|id| self.lib.is_liked(id).unwrap_or(false));
@@ -517,10 +542,19 @@ impl Worker {
     /// A row with its library track looked up, falling back to read-only
     /// cross-release local recording matching for un-added album views.
     pub(crate) fn stream_row_auto(&self, t: &StreamTrack) -> v::StreamTrackRow {
+        self.stream_row_auto_matched(t).0
+    }
+
+    /// Like [`Self::stream_row_auto`], also returning the matched local
+    /// recording `TrackId` when `row.track` is `None` so callers such as
+    /// `artist_popular_tracks` can deduplicate against already-shown local rows.
+    pub(crate) fn stream_row_auto_matched(&self, t: &StreamTrack) -> (v::StreamTrackRow, Option<TrackId>) {
         let mut row = self.stream_row(t, self.library_track_of(t));
+        let mut matched = None;
         if !row.has_local
-            && let Ok(Some((_, album, twin_liked))) = self.lib.matching_local_recording(t)
+            && let Ok(Some((id, album, twin_liked))) = self.lib.matching_local_recording(t)
         {
+            matched = Some(id);
             row.has_local = true;
             row.temporary = false;
             row.liked = row.liked || twin_liked;
@@ -528,7 +562,100 @@ impl Worker {
                 row.elsewhere = album;
             }
         }
-        row
+        (row, matched)
+    }
+
+    /// Binds newly created/matched library `TrackId`s onto any matching
+    /// `StreamTrackRow`s currently shown in `ViewState` (`artist.popular_tracks`,
+    /// `stream_page`, `search`, `home.discover`) so like / library / download
+    /// indicators update live without navigating away.
+    pub(crate) fn bind_stream_tracks_in_views(&mut self, pairs: &[(RemoteId, TrackId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let lookup = |remote: &RemoteId| pairs.iter().find(|(r, _)| r == remote).map(|(_, id)| *id);
+        let row_needs = |r: &v::StreamTrackRow| lookup(&r.remote).is_some_and(|id| r.track != Some(id));
+        let any_needed = {
+            let s = self.state.read();
+            s.artist.as_ref().is_some_and(|a| {
+                a.popular_tracks
+                    .iter()
+                    .any(|t| matches!(t, v::SearchTrack::Stream(r) if row_needs(r)))
+            }) || s.stream_page.as_ref().is_some_and(|sp| sp.tracks.iter().any(row_needs))
+                || s.home.discover.iter().any(row_needs)
+                || s.search.streams.iter().any(|sec| sec.tracks.iter().any(row_needs))
+                || s.search
+                    .answer
+                    .tracks
+                    .iter()
+                    .any(|t| matches!(t, v::SearchTrack::Stream(r) if row_needs(r)))
+                || matches!(
+                    s.search.answer.top.as_ref(),
+                    Some(v::TopResult::Track(v::SearchTrack::Stream(r))) if row_needs(r)
+                )
+        };
+        if !any_needed {
+            return;
+        }
+        self.patch_stream_remotes_in_views(pairs);
+    }
+
+    /// Refreshes `track`, `liked`, `in_library`, and local flags for every
+    /// visible `StreamTrackRow` matching `pairs` across open artist, stream,
+    /// search, and home views.
+    fn patch_stream_remotes_in_views(&mut self, pairs: &[(RemoteId, TrackId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let mut meta: HashMap<TrackId, (bool, bool, bool, bool)> = HashMap::new();
+        for &(_, id) in pairs {
+            meta.entry(id).or_insert_with(|| {
+                let row = self.lib.get_track_row(id).ok().flatten();
+                let in_lib = self.lib.track_in_library(id).ok().flatten().unwrap_or(false);
+                let liked = row.as_ref().is_some_and(|r| r.liked);
+                let has_local = row.as_ref().is_some_and(|r| r.is_downloaded());
+                let temporary = row.as_ref().is_some_and(|r| !r.recording_local && r.is_temporary());
+                (liked, in_lib, has_local, temporary)
+            });
+        }
+        let lookup = |remote: &RemoteId| pairs.iter().find(|(r, _)| r == remote).map(|(_, id)| *id);
+        self.publish(|s| {
+            let patch = |r: &mut v::StreamTrackRow| {
+                if let Some(id) = lookup(&r.remote) {
+                    r.track = Some(id);
+                    if let Some(&(liked, in_lib, has_local, temporary)) = meta.get(&id) {
+                        r.liked = liked;
+                        r.in_library = in_lib;
+                        if has_local {
+                            r.has_local = true;
+                            r.temporary = temporary;
+                        }
+                    }
+                }
+            };
+            if let Some(a) = s.artist.as_mut() {
+                for t in &mut a.popular_tracks {
+                    if let v::SearchTrack::Stream(r) = t {
+                        patch(r);
+                    }
+                }
+            }
+            if let Some(sp) = s.stream_page.as_mut() {
+                sp.tracks.iter_mut().for_each(patch);
+            }
+            s.home.discover.iter_mut().for_each(patch);
+            for sec in &mut s.search.streams {
+                sec.tracks.iter_mut().for_each(patch);
+            }
+            for t in &mut s.search.answer.tracks {
+                if let v::SearchTrack::Stream(r) = t {
+                    patch(r);
+                }
+            }
+            if let Some(v::TopResult::Track(v::SearchTrack::Stream(r))) = s.search.answer.top.as_mut() {
+                patch(r);
+            }
+        });
     }
 
     pub(crate) fn stream_row(&self, t: &StreamTrack, track: Option<TrackId>) -> v::StreamTrackRow {
@@ -632,23 +759,39 @@ impl Worker {
         self.after_stream_play();
     }
 
-    /// `Command::PlaySearch`: a song of the search results. «Трек из
-    /// поиска» ([`v::Prefs::search_play`]) says what follows it: by
-    /// default it plays alone and autoplay goes on from it (with autoplay
-    /// off, «Радио по треку» of it, the queue still «из поиска»), or the
-    /// results shown play as one
-    /// queue from it. Stream rows become "seen" tracks, library rows are
-    /// what they are; a row the runtime does not know (any more) is left
-    /// out.
+    /// `Command::PlaySearch`: a song of the search results (or a mixed
+    /// artist popular-track list when `origin` is `QueueOrigin::Artist`).
+    /// For search results, «Трек из поиска» ([`v::Prefs::search_play`]) says
+    /// what follows it; for `QueueOrigin::Artist`, the full list always plays
+    /// with `EventContext::Artist`. When offline, uncached stream tracks are
+    /// filtered out without writing to SQLite.
     pub(crate) fn play_search(&mut self, picks: &[v::SearchPick], start: usize, origin: v::QueueOrigin) {
         let (mode, autoplay) = {
             let p = &self.state.read().prefs;
             (p.search_play, p.autoplay)
         };
+        let offline = self.effective_offline();
+        let is_artist = matches!(origin, v::QueueOrigin::Artist(_));
+        let radio_single = !is_artist && mode == v::SearchPlay::Radio;
         let alone;
-        let picks = if mode == v::SearchPlay::Radio {
+        let picks = if radio_single {
             alone = picks.get(start).cloned().into_iter().collect::<Vec<_>>();
             if !autoplay && let Some(pick) = alone.first() {
+                if offline {
+                    let ok = match pick {
+                        v::SearchPick::Library(t) => self.track_playable_offline(*t),
+                        v::SearchPick::Stream(r) => self
+                            .lib
+                            .track_by_remote(r)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|id| self.track_playable_offline(id)),
+                    };
+                    if !ok {
+                        self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+                        return;
+                    }
+                }
                 let seed = match pick {
                     v::SearchPick::Library(t) => v::RadioSeed::Track(*t),
                     v::SearchPick::Stream(r) => v::RadioSeed::Stream(r.clone()),
@@ -667,35 +810,62 @@ impl Worker {
         } else {
             picks
         };
-        let start = if mode == v::SearchPlay::Radio { 0 } else { start };
+        let start = if radio_single { 0 } else { start };
         let mut ids = Vec::with_capacity(picks.len());
-        let mut start_at = 0;
+        let mut start_at = None;
         for (i, p) in picks.iter().enumerate() {
             let id = match p {
-                v::SearchPick::Library(t) => Some(*t),
-                v::SearchPick::Stream(r) => self
-                    .streaming
-                    .known
-                    .get(r)
-                    .cloned()
-                    .and_then(|t| self.upsert_streams(std::slice::from_ref(&t)).first().copied()),
+                v::SearchPick::Library(t) => (!offline || self.track_playable_offline(*t)).then_some(*t),
+                v::SearchPick::Stream(r) => {
+                    if offline {
+                        self.lib
+                            .track_by_remote(r)
+                            .ok()
+                            .flatten()
+                            .filter(|&id| self.track_playable_offline(id))
+                    } else {
+                        self.streaming
+                            .known
+                            .get(r)
+                            .cloned()
+                            .and_then(|t| self.upsert_streams(std::slice::from_ref(&t)).first().copied())
+                    }
+                }
             };
             if let Some(id) = id {
                 if i == start {
-                    start_at = ids.len();
+                    start_at = Some(ids.len());
                 }
                 ids.push(id);
             }
         }
         if ids.is_empty() {
-            self.toast_nothing_to_play();
+            if offline {
+                self.toast_err(nikgob_core::i18n::mobile_in(self.locale()).offline_cannot_play_toast, None);
+            } else {
+                self.toast_nothing_to_play();
+            }
             return;
         }
+        if offline && start < picks.len() && start_at.is_none() {
+            self.toast_info(nikgob_core::i18n::mobile_in(self.locale()).offline_skipped_toast, None);
+        }
+        let start_at = start_at.unwrap_or(0);
+        let context_id = if is_artist {
+            self.state
+                .read()
+                .artist
+                .as_ref()
+                .filter(|a| matches!(&origin, v::QueueOrigin::Artist(name) if a.card.name == *name))
+                .map(|a| format!("artist:{}", a.card.id))
+        } else {
+            None
+        };
         self.user_switch(nikgob_core::model::EventOrigin::Manual);
         self.new_list(None);
         self.queue.set(&ids, start_at, origin);
-        self.play_context = EventContext::Search;
-        self.play_context_id = None;
+        self.play_context = if is_artist { EventContext::Artist } else { EventContext::Search };
+        self.play_context_id = context_id;
         if let Some(e) = self.queue.current() {
             self.start(e);
         }
@@ -720,8 +890,8 @@ impl Worker {
         self.with_page((Kind::Album, id), then);
     }
 
-    /// An artist of a service played, next or to the queue: its newest
-    /// release, as «Слушать» of its page plays.
+    /// Play or queue the artist's top tracks, falling back to the newest
+    /// release when the service lists no playable top tracks.
     pub(crate) fn with_artist(&mut self, id: RemoteId, then: Then) {
         self.with_page((Kind::Artist, id), then);
     }
@@ -760,34 +930,44 @@ impl Worker {
             self.follow_playlist(p);
             return;
         }
-        // An artist ([`Self::with_artist`]): its newest release, fetched in
-        // turn and taken as an album.
-        if let PageData::Artist(a) = &data {
-            match newest_release(a) {
-                Some(album) if matches!(then, Then::Play { .. } | Then::Next | Then::Enqueue) => self.with_album(album, then),
-                Some(_) => {}
-                None => self.toast_nothing_to_play(),
-            }
-            return;
-        }
-        let (tracks, name, origin, ctx, album, playlist) = match &data {
+        let (tracks, name, origin, ctx, album, playlist) = match data {
             PageData::Album(a) => (
-                a.tracks.clone(),
+                a.tracks,
                 a.title.clone(),
-                v::QueueOrigin::Album(a.title.clone()),
+                v::QueueOrigin::Album(a.title),
                 EventContext::Album,
-                Some(a.id.clone()),
+                Some(a.id),
                 None,
             ),
             PageData::Playlist(p) => (
-                p.tracks.clone(),
+                p.tracks,
                 p.name.clone(),
-                v::QueueOrigin::Playlist(p.name.clone()),
+                v::QueueOrigin::Playlist(p.name),
                 EventContext::Playlist,
                 None,
-                Some(p.id.clone()),
+                Some(p.id),
             ),
-            PageData::Artist(_) => return,
+            PageData::Artist { artist, top_tracks } => {
+                if !matches!(then, Then::Play { .. } | Then::Next | Then::Enqueue) {
+                    return;
+                }
+                if top_tracks.iter().any(|t| t.playable) {
+                    (
+                        top_tracks,
+                        artist.name.clone(),
+                        v::QueueOrigin::Artist(artist.name),
+                        EventContext::Artist,
+                        None,
+                        None,
+                    )
+                } else if let Some(album) = newest_release(&artist) {
+                    self.with_album(album, then);
+                    return;
+                } else {
+                    self.toast_nothing_to_play();
+                    return;
+                }
+            }
         };
         let playable: Vec<StreamTrack> = tracks.into_iter().filter(|t| t.playable).collect();
         match then {
@@ -830,7 +1010,7 @@ impl Worker {
                     (_, Some(p)) => self.lib.playlist_by_remote(p).ok().flatten().map(|l| format!("playlist:{}", l.playlist_id)),
                     _ => None,
                 };
-                // A service's album, or a service's playlist (a ready one).
+                // Top tracks follow the service's order like a ready playlist.
                 let kind = if album.is_some() { v::ListKind::Album } else { v::ListKind::ReadyPlaylist };
                 self.play_list(ids, start, shuffle, kind, origin, ctx, context_id);
                 self.after_stream_play();
@@ -932,6 +1112,7 @@ impl Worker {
             return;
         };
         self.command(Command::TrackInLibrary { track: id, on });
+        self.patch_stream_remotes_in_views(&[(remote.clone(), id)]);
         self.refresh_stream_page();
         // A library track is a library hit now: the sections merge again.
         self.streaming.search.forget_links();
@@ -948,6 +1129,7 @@ impl Worker {
             return;
         };
         self.command(Command::Like(LikeTarget::Track(id), on));
+        self.patch_stream_remotes_in_views(&[(remote.clone(), id)]);
         // A liked Deezer track learns its ISRC (search hits and album
         // tracks come without): one request for the track alone.
         if on
@@ -976,6 +1158,106 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::import::Internal;
+    use nikgob_core::model::{Codec, Source, SourceKind};
+    use nikgob_core::streaming::FakeService;
+    use std::sync::Arc;
+
+    fn artist_worker() -> (Worker, Arc<FakeService>, crossbeam_channel::Receiver<Internal>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let yt = Arc::new(FakeService::youtube());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let worker = Worker::new(
+            crate::RuntimeConfig {
+                library: nikgob_library::Library::open_in_memory().unwrap(),
+                streams: vec![yt.clone()],
+                library_dir: dir.path().to_path_buf(),
+                prefs: v::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            Arc::new(parking_lot::RwLock::new(v::ViewState::default())),
+            Arc::new(|| {}),
+            tx,
+        );
+        (worker, yt, rx, dir)
+    }
+
+    fn finish_page(worker: &mut Worker, rx: &crossbeam_channel::Receiver<Internal>) {
+        let Internal::Stream(Msg::Loaded { key, result }) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected a page");
+        };
+        worker.loaded(key, result);
+    }
+
+    #[test]
+    fn artist_page_shows_and_learns_top_tracks_and_refreshes_cached_rows() {
+        let (mut worker, yt, rx, _dir) = artist_worker();
+        let page = v::StreamPage::Artist(RemoteId::new(Service::Youtube, "yt-art-daft"));
+        worker.load_stream(page.clone());
+        finish_page(&mut worker, &rx);
+        let view = worker.state.read().stream_page.clone().unwrap();
+        let Some(PageData::Artist { top_tracks, .. }) = worker.streaming.pages.get(&key_of(&page)) else {
+            panic!("expected the cached artist");
+        };
+        assert!(!view.albums.is_empty());
+        assert!(!top_tracks.is_empty());
+        assert_eq!(view.tracks.len(), top_tracks.len());
+        for (row, t) in view.tracks.iter().zip(top_tracks) {
+            assert_eq!(row.remote, t.id);
+            assert_eq!(worker.streaming.known.get(&t.id), Some(t));
+            assert!(row.track.is_none() && !row.liked && !row.has_local && !row.in_library);
+        }
+
+        let track = worker.lib.upsert_stream_track(&top_tracks[0]).unwrap();
+        worker.lib.like(track).unwrap();
+        worker.lib.add_source(&Source::new(track, SourceKind::LocalFile, "song.opus", Codec::Opus)).unwrap();
+        worker.streaming.known = Default::default();
+        worker.load_stream(page);
+        let view = worker.state.read().stream_page.clone().unwrap();
+        let row = &view.tracks[0];
+        assert!(!view.loading && view.error.is_none());
+        assert_eq!(row.track, Some(track));
+        assert!(row.liked && row.has_local && row.in_library);
+        assert!(worker.streaming.known.contains_key(&row.remote));
+        assert_eq!(yt.calls("artist"), 1);
+        assert_eq!(yt.calls("artist_top"), 1);
+    }
+
+    #[test]
+    fn top_tracks_are_optional_and_requested_only_for_a_found_artist() {
+        let (mut worker, yt, rx, _dir) = artist_worker();
+        worker.load_stream(v::StreamPage::Artist(RemoteId::new(Service::Youtube, "missing")));
+        finish_page(&mut worker, &rx);
+        assert!(worker.state.read().stream_page.as_ref().unwrap().error.is_some());
+        assert_eq!(yt.calls("artist_top"), 0);
+
+        yt.rate_limit_next("artist_top", 1, None);
+        worker.load_stream(v::StreamPage::Artist(RemoteId::new(Service::Youtube, "yt-art-daft")));
+        finish_page(&mut worker, &rx);
+        let view = worker.state.read().stream_page.clone().unwrap();
+        assert!(!view.loading && view.error.is_none());
+        assert!(!view.albums.is_empty() && view.tracks.is_empty());
+        assert_eq!(yt.calls("artist_top"), 1);
+    }
+
+    #[test]
+    fn an_artist_without_releases_queues_only_playable_top_tracks() {
+        let (mut worker, _yt, _rx, _dir) = artist_worker();
+        let id = RemoteId::new(Service::Youtube, "artist");
+        let track = StreamTrack::new(RemoteId::new(Service::Youtube, "song"), "Song");
+        let mut blocked = StreamTrack::new(RemoteId::new(Service::Youtube, "blocked"), "Blocked");
+        blocked.playable = false;
+        worker.remember(&PageData::Artist {
+            artist: StreamArtist { id: id.clone(), name: "Artist".into(), image_url: None, albums: Vec::new() },
+            top_tracks: vec![blocked, track.clone()],
+        });
+        worker.with_artist(id, Then::Enqueue);
+        assert_eq!(worker.queue.len(), 1);
+        assert_eq!(worker.queue.current().unwrap().track, worker.library_track_of(&track).unwrap());
+    }
 
     fn album(id: &str) -> PageData {
         PageData::Album(StreamAlbum {
@@ -1035,5 +1317,144 @@ mod tests {
         pages.put(album("new"));
         assert!(pages.album(&stale).is_none(), "the stale page went");
         assert!(pages.album(&RemoteId::new(Service::Deezer, "1")).is_some());
+    }
+
+    #[test]
+    fn play_search_artist_origin_plays_full_list_under_radio_mode_and_filters_offline() {
+        use nikgob_core::model::{Artist, ArtistCredit, Track};
+        let (mut worker, _yt, _rx, _dir) = artist_worker();
+        let artist = worker.lib.upsert_artist(&Artist::new("Kai Angel")).unwrap();
+        let credit = ArtistCredit::single(&artist.name, Some(artist.id));
+        let mut t = Track::new("Local Track", credit);
+        t.duration_ms = Some(180_000);
+        let local_id = worker.lib.upsert_track(&t).unwrap().id;
+        worker
+            .lib
+            .add_source(&Source::new(local_id, SourceKind::LocalFile, "local.opus", Codec::Opus))
+            .unwrap();
+        // Create the file on disk so `track_playable_offline` returns true.
+        std::fs::write(worker.res.path("local.opus"), b"ogg").unwrap();
+
+        let s1 = StreamTrack::new(RemoteId::new(Service::Youtube, "art-s1"), "Stream 1");
+        let s2 = StreamTrack::new(RemoteId::new(Service::Youtube, "art-s2"), "Stream 2");
+        worker.streaming.learn(&[s1.clone(), s2.clone()]);
+
+        let tracks = worker.ranked_artist_tracks(artist.id);
+        let releases = worker.lib.releases_of_artist(artist.id).unwrap();
+        let loc = worker.locale();
+        worker.state.write().artist = Some(worker.res.artist_detail_in(&artist, &tracks, &releases, false, loc));
+
+        // Even under SearchPlay::Radio, QueueOrigin::Artist plays the full list with EventContext::Artist.
+        {
+            let mut st = worker.state.write();
+            st.prefs.search_play = v::SearchPlay::Radio;
+            st.prefs.autoplay = false;
+        }
+        let picks = vec![
+            v::SearchPick::Library(local_id),
+            v::SearchPick::Stream(s1.id.clone()),
+            v::SearchPick::Stream(s2.id.clone()),
+        ];
+        worker.play_search(&picks, 1, v::QueueOrigin::Artist("Kai Angel".into()));
+        assert_eq!(worker.queue.len(), 3, "artist origin must queue the entire popular list");
+        assert_eq!(worker.play_context, EventContext::Artist);
+        assert_eq!(worker.play_context_id.as_deref(), Some(format!("artist:{}", artist.id)).as_deref());
+
+        // Search origin under SearchPlay::Radio (with autoplay) still queues a single seed track.
+        worker.state.write().prefs.autoplay = true;
+        worker.play_search(&picks, 0, v::QueueOrigin::Search { service: None });
+        assert_eq!(worker.queue.len(), 1);
+        assert_eq!(worker.play_context, EventContext::Search);
+
+        // Offline mode filters out uncached streams without mutating SQLite.
+        let s3 = StreamTrack::new(RemoteId::new(Service::Youtube, "art-offline-only"), "Uncached");
+        worker.streaming.learn(std::slice::from_ref(&s3));
+        worker.state.write().prefs.offline_mode = true;
+        let offline_picks = vec![
+            v::SearchPick::Stream(s3.id.clone()),
+            v::SearchPick::Library(local_id),
+        ];
+        worker.play_search(&offline_picks, 0, v::QueueOrigin::Artist("Kai Angel".into()));
+        assert_eq!(worker.queue.len(), 1);
+        assert_eq!(worker.queue.current().unwrap().track, local_id);
+        assert_eq!(
+            worker.lib.track_by_remote(&s3.id).unwrap(),
+            None,
+            "offline play_search must not write uncached stream tracks to SQLite"
+        );
+    }
+
+    #[test]
+    fn artist_popular_tracks_update_live_on_like_library_and_download_upsert() {
+        use nikgob_core::model::Artist;
+        let (mut worker, _yt, _rx, _dir) = artist_worker();
+        let artist = worker.lib.upsert_artist(&Artist::new("Live Artist")).unwrap();
+        let s_like = StreamTrack::new(RemoteId::new(Service::Youtube, "live-like"), "Like Me");
+        let s_lib = StreamTrack::new(RemoteId::new(Service::Youtube, "live-lib"), "Add Me");
+        let s_dl = StreamTrack::new(RemoteId::new(Service::Youtube, "live-dl"), "Download Me");
+        worker.streaming.learn(&[s_like.clone(), s_lib.clone(), s_dl.clone()]);
+
+        let loc = worker.locale();
+        let mut page = worker.res.artist_detail_in(&artist, &[], &[], false, loc);
+        page.popular_tracks = vec![
+            v::SearchTrack::Stream(worker.stream_row(&s_like, None)),
+            v::SearchTrack::Stream(worker.stream_row(&s_lib, None)),
+            v::SearchTrack::Stream(worker.stream_row(&s_dl, None)),
+        ];
+        worker.state.write().artist = Some(page);
+
+        worker.like_stream(&s_like.id, true);
+        worker.stream_in_library(&s_lib.id, true);
+        let dl_ids = worker.upsert_streams(std::slice::from_ref(&s_dl));
+
+        let st = worker.state.read();
+        let rows = &st.artist.as_ref().unwrap().popular_tracks;
+        let v::SearchTrack::Stream(r_like) = &rows[0] else { panic!("expected stream row") };
+        assert!(r_like.track.is_some() && r_like.liked && r_like.in_library);
+        let v::SearchTrack::Stream(r_lib) = &rows[1] else { panic!("expected stream row") };
+        assert!(r_lib.track.is_some() && !r_lib.liked && r_lib.in_library);
+        let v::SearchTrack::Stream(r_dl) = &rows[2] else { panic!("expected stream row") };
+        assert_eq!(r_dl.track, Some(dl_ids[0]));
+    }
+
+    #[test]
+    fn retarget_merged_tracks_updates_queue_and_active_playing_entry() {
+        use nikgob_core::model::{ArtistCredit, Track};
+        let (mut worker, _yt, _rx, _dir) = artist_worker();
+        let credit = ArtistCredit::single("Artist", None);
+        let from = worker.lib.upsert_track(&Track::new("Dup", credit.clone())).unwrap().id;
+        let into = worker.lib.upsert_track(&Track::new("Canon", credit)).unwrap().id;
+        worker.queue.set(&[from], 0, v::QueueOrigin::Library);
+        worker.playing = worker.queue.current();
+        assert!(worker.retarget_merged_tracks(&[(from, into)]));
+        assert_eq!(worker.queue.current().unwrap().track, into);
+        assert_eq!(worker.playing.unwrap().track, into);
+    }
+
+    #[test]
+    fn with_artist_plays_top_tracks_before_falling_back_to_newest_release() {
+        let (mut worker, _yt, _rx, _dir) = artist_worker();
+        let id = RemoteId::new(Service::Youtube, "art-both");
+        let top = StreamTrack::new(RemoteId::new(Service::Youtube, "top-song"), "Top Song");
+        let album = StreamAlbum {
+            id: RemoteId::new(Service::Youtube, "alb-1"),
+            title: "Newest Album".into(),
+            artists: Vec::new(),
+            year: Some(2026),
+            release_date: None,
+            release_type: Default::default(),
+            cover_url: None,
+            total_tracks: Some(1),
+            tracks: Vec::new(),
+        };
+        worker.remember(&PageData::Artist {
+            artist: StreamArtist { id: id.clone(), name: "Both Artist".into(), image_url: None, albums: vec![album] },
+            top_tracks: vec![top.clone()],
+        });
+        worker.with_artist(id, Then::Play { start: None, shuffle: false });
+        assert_eq!(worker.queue.len(), 1);
+        assert_eq!(worker.queue.current().unwrap().track, worker.library_track_of(&top).unwrap());
+        assert_eq!(worker.play_context, EventContext::Artist);
+        assert_eq!(worker.queue.origin, v::QueueOrigin::Artist("Both Artist".into()));
     }
 }

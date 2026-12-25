@@ -480,6 +480,9 @@ pub struct ViewState {
     pub pending_mesh_join: Option<PendingMeshJoin>,
     /// Diagnostic log export & upload state ([`LogExportView`]).
     pub log_export: LogExportView,
+    /// AI clients on this computer waiting for «Разрешить» / «Отклонить»
+    /// (`POST /v1/mcp/pair`), oldest first: the dialog shows the first.
+    pub mcp_pair: Vec<PendingMcpClient>,
 }
 
 impl ViewState {

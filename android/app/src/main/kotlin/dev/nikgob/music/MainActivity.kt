@@ -2,6 +2,7 @@ package dev.nikgob.music
 
 import android.Manifest
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -18,6 +19,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PersistableBundle
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -276,6 +278,7 @@ class MainActivity : GameActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        NativeBridge.initContext(this)
         NativeBridge.ensureSslCertDir()
         // Push initial connectivity before super.onCreate() spawns android_main
         // so PhoneConfig.network_offline sees the OS state on cold offline launch.
@@ -295,18 +298,39 @@ class MainActivity : GameActivity() {
         installInsetsListener()
         syncReducedMotion()
         applyHighRefreshRateHint()
-        dispatchIntentUrl(intent)
+        val launchIntent = intent
+        val launchedFromHistory =
+            ((launchIntent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (savedInstanceState == null && !launchedFromHistory) {
+            dispatchIntentUrl(launchIntent)
+        } else if (launchIntent?.action == Intent.ACTION_VIEW) {
+            scrubConsumedIntent(launchIntent)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        setIntent(intent)
-        dispatchIntentUrl(intent)
+        if (intent.action == Intent.ACTION_VIEW) {
+            dispatchIntentUrl(intent)
+        } else {
+            setIntent(intent)
+        }
+    }
+
+    private fun scrubConsumedIntent(intent: Intent?) {
+        intent?.apply {
+            action = null
+            data = null
+            clipData = null
+            replaceExtras(null as Bundle?)
+        }
+        setIntent(Intent(Intent.ACTION_MAIN))
     }
 
     private fun dispatchIntentUrl(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW) return
-        val url = intent.dataString?.trim() ?: return
+        val url = intent.dataString?.trim().orEmpty()
+        scrubConsumedIntent(intent)
         if (url.isEmpty()) return
         // OAuth browser/Custom Tab return link (`nikgob://auth/done`): bringing
         // MainActivity (singleTask) to the front is all that is needed.
@@ -704,9 +728,29 @@ class MainActivity : GameActivity() {
         backCallback.isEnabled = true
     }
 
+    private fun isSensitiveClipboardText(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("nkm1") ||
+            lower.contains("nkj1") ||
+            lower.contains("/pair#") ||
+            lower.contains("nikgob://pair") ||
+            lower.contains("tv-pair")
+    }
+
     fun applyCopyToClipboard(text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        cm.setPrimaryClip(ClipData.newPlainText("music.nikgob", text))
+        val clip = ClipData.newPlainText("music.nikgob", text)
+        if (isSensitiveClipboardText(text)) {
+            val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ClipDescription.EXTRA_IS_SENSITIVE
+            } else {
+                "android.content.extra.IS_SENSITIVE"
+            }
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(key, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
     }
 
     fun applyInstallUpdate(path: String, fallbackUrl: String) {

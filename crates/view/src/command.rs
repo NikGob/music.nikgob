@@ -659,6 +659,15 @@ pub enum Command {
     /// card's words are made from `lines` and `caller` when it is
     /// published, in the UI's language of that moment.
     ApiConfirmDownload { lines: Vec<ApiConfirmLine>, caller: String, commands: Vec<Command> },
+    /// From the API: an AI client on this computer asks to connect
+    /// (`POST /v1/mcp/pair`); it waits in [`ViewState::mcp_pair`] until
+    /// approved, denied or lapsed, and the answer goes to its reply.
+    McpPairRequest(McpPairAsk),
+    /// «Разрешить» of the AI-client dialog: its token is kept with `scope`
+    /// (the user's pick, whatever the client asked for).
+    ApproveMcpPair { id: String, scope: McpScope },
+    /// «Отклонить» (or Esc) of the AI-client dialog.
+    DenyMcpPair { id: String },
 
     // The owner's devices («Межсеть → Устройства»): `[mesh]` of
     // settings.toml and the node table kept by the runtime, the network
@@ -674,6 +683,17 @@ pub enum Command {
     MeshCancelInvite,
     /// Joins the ring of the device that made `ticket`.
     MeshJoin { ticket: String },
+    /// Admits a Join-Me device (nkj1…) with the chosen scope over ALPN_PAIR
+    /// in code mode, even when mDNS is unavailable.
+    MeshAdmitJoinTicket { ticket: String, scope: MeshScope },
+    /// Requests the network key from online holders for an Owner awaiting it.
+    MeshSyncRingKey,
+    /// Switches rings with a graceful goodbye only after the new invite
+    /// (nkm1…) and handshake succeed.
+    MeshLeaveAndJoin { ticket: String },
+    /// Merges the current ring into the ring of `ticket`, migrating all
+    /// eligible members with a signed, time-limited migration record.
+    MeshMergeInto { ticket: String },
     /// Generates a brand-new ring key on this Owner device, creating a fresh
     /// single-member ring and disconnecting/locking out all old peers.
     MeshRotateKey,

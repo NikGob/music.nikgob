@@ -99,6 +99,17 @@ pub fn voiceless(s: &str) -> String {
     width_fold(s).chars().filter(|c| !matches!(c, '\u{3099}' | '\u{309A}')).map(unvoiced).collect()
 }
 
+/// Upper case, ASCII letters and digits only, without dashes or spaces;
+/// `None` when no ASCII alphanumeric characters remain.
+pub fn normal_isrc(raw: &str) -> Option<String> {
+    let s: String = raw
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    (!s.is_empty()).then_some(s)
+}
+
 /// Lower case, `ё` → `е`, one width ([`width_fold`]), letters and digits
 /// only: one name however it is cased, spaced and bracketed.
 pub fn name_key(name: &str) -> String {
@@ -473,5 +484,13 @@ mod tests {
         assert!(!same_name("Ado", "Odo"), "short names only as written");
         assert!(is_native("大原ゆい子") && is_native("Татьяна") && !is_native("Ohara Yuiko"));
         assert!(is_latin("Beyoncé") && !is_latin("ヒトリエ"));
+    }
+
+    #[test]
+    fn isrc_normalization_folds_case_and_separators() {
+        assert_eq!(normal_isrc("us-rc1-76-07839").as_deref(), Some("USRC17607839"));
+        assert_eq!(normal_isrc("  jp a12 3 ").as_deref(), Some("JPA123"));
+        assert_eq!(normal_isrc("  ---  "), None);
+        assert_eq!(normal_isrc(""), None);
     }
 }

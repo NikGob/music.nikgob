@@ -141,6 +141,7 @@ impl SignIn {
 }
 
 fn http_client() -> Result<Client> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     Ok(Client::builder().connect_timeout(Duration::from_secs(20)).redirect(reqwest::redirect::Policy::none()).build()?)
 }
 
@@ -706,6 +707,7 @@ mod tests {
     }
 
     fn drive(server: &MockServer) -> GoogleDrive {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut drive = GoogleDrive::from_token(
             Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
             client(),

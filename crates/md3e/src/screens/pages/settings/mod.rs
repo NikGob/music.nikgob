@@ -34,7 +34,7 @@ use egui::{Key, Modifiers, Rangef, Rect, Sense, Ui, UiBuilder, Vec2, emath::GuiR
 use nikgob_core::i18n;
 use nikgob_view::{Command, CoverShape, PrefPatch, Prefs, ViewState};
 
-pub(crate) use net::{NetState, ago, lan_ip};
+pub(crate) use net::{NetState, lan_ip};
 pub(super) use rows::fmt_speed;
 pub(crate) use services::{
     SoloistDialog, cookies_fields, login_error, login_prompt, open_url, paused_line, spotify_steps, step, token_fields,

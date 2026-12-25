@@ -13,16 +13,22 @@
 //! single thumb-reachable "Start listening" CTA.
 
 use egui::{Color32, Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{Locale, common_in, errors_in, mobile_in, settings_tabs_in};
+use nikgob_core::i18n::{Locale, common_in, errors_in, mesh_in, mobile_in, settings_tabs_in};
+use nikgob_core::mesh_ticket::{extract_ticket, is_join_ticket};
 use nikgob_core::streaming::{Account, LoginInput, Service};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{Button, IconButton, LoadingIndicator, Size, Style, Switch, TextField, anim};
+use nikgob_md3e::components::{
+    Button, IconButton, LoadingIndicator, Size, Style, Switch, TextField, anim,
+};
 use nikgob_md3e::{Icon, Theme, TypeRole};
-use nikgob_view::{Command, LangPref, LoginPrompt, MeshPairing, PrefPatch, Prefs, ThemeMode, ViewState};
+use nikgob_view::{
+    Command, LangPref, LoginPrompt, MeshPairing, MeshScope, PrefPatch, Prefs, ThemeMode, ViewState,
+};
 
+use crate::pair::{self, JoinMeCopy, JoinMePlateOpts};
 use crate::parts::{self, PageOut};
 use crate::settings::{
-    SPOTIFY_DASHBOARD_URL, SPOTIFY_REDIRECT_URI, is_valid_spotify_client_id, push_prefs, segmented_bar, ticket_of,
+    SPOTIFY_DASHBOARD_URL, SPOTIFY_REDIRECT_URI, is_valid_spotify_client_id, push_prefs, segmented_bar,
 };
 use crate::{SafeInsets, text};
 
@@ -59,12 +65,13 @@ pub struct Onboarding {
     like_downloads: bool,
     /// Mesh invite ticket pasted on the Mesh setup step.
     ticket: String,
+    mesh_pairing_submitted: bool,
     /// Spotify personal Client ID typed on the Stream setup step.
     spotify_client_id: String,
     /// Whether the Spotify 3-step guide is expanded on the Stream setup step.
     spotify_expanded: bool,
     /// Timestamp (seconds) when Redirect URI / pairing code was copied, for inline feedback.
-    copied_at: Option<(f64, CopyKind)>,
+    copied_at: Option<(CopyKind, f64)>,
     /// Screenshot override: forces onboarding visible even when `state.prefs.first_run` is false.
     shot_forced: bool,
 }
@@ -73,7 +80,7 @@ pub struct Onboarding {
 enum CopyKind {
     RedirectUri,
     LoginUrl,
-    MeshCode,
+    Mesh(JoinMeCopy),
 }
 
 impl Onboarding {
@@ -179,6 +186,7 @@ impl Onboarding {
                 out.push(Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false)));
             }
         }
+        out.push(Command::MeshClearPairing);
         out.push(Command::SetPref(PrefPatch::FirstRun(false)));
         self.closing = true;
         self.shot_forced = false;
@@ -235,6 +243,12 @@ impl Onboarding {
         let theme = Theme::get(&ctx);
         let s = theme.scheme;
         let loc = state.prefs.resolved_locale();
+
+        // Completion can arrive after the user has moved on to the last step.
+        if self.mesh_pairing_submitted && matches!(state.mesh.pairing, MeshPairing::Done { .. }) {
+            self.ticket.clear();
+            self.mesh_pairing_submitted = false;
+        }
 
         if !self.started {
             self.started = true;
@@ -589,7 +603,7 @@ impl Onboarding {
                         Locale::En => "Finish signing in in your browser — you’ll return automatically.",
                     };
                     ui.label(TypeRole::BodySmall.style().rich_para(hint, s.on_surface_variant));
-                    let copied = self.is_recently_copied(now, CopyKind::LoginUrl);
+                    let copied = pair::recent_copy(ui.ctx(), self.copied_at) == Some(CopyKind::LoginUrl);
                     let copy_lbl = match (loc, copied) {
                         (Locale::Ru, true) => "Ссылка скопирована",
                         (Locale::Ru, false) => "Скопировать ссылку входа",
@@ -598,7 +612,7 @@ impl Onboarding {
                     };
                     if ui.add(Button::new(copy_lbl).icon(Icon::ContentCopy).style(Style::Tonal).size(Size::S).id_salt("onb-sp-copy-url")).clicked() {
                         page.copy_text = Some(url.clone());
-                        self.copied_at = Some((now, CopyKind::LoginUrl));
+                        self.copied_at = Some((CopyKind::LoginUrl, now));
                     }
                 }
                 if ui.add(Button::new(common_in(loc).cancel).style(Style::Text).size(Size::S).id_salt("onb-sp-cancel")).clicked() {
@@ -677,7 +691,7 @@ impl Onboarding {
                         Locale::En => "2. Add this Redirect URI in your app settings:",
                     };
                     ui.label(TypeRole::BodySmall.style().rich_para(step2, s.on_surface_variant));
-                    let copied = self.is_recently_copied(now, CopyKind::RedirectUri);
+                    let copied = pair::recent_copy(ui.ctx(), self.copied_at) == Some(CopyKind::RedirectUri);
                     let copy_lbl = match (loc, copied) {
                         (Locale::Ru, true) => "Скопировано: 127.0.0.1:8989/login",
                         (Locale::Ru, false) => "Копировать http://127.0.0.1:8989/login",
@@ -689,7 +703,7 @@ impl Onboarding {
                         .clicked()
                     {
                         page.copy_text = Some(SPOTIFY_REDIRECT_URI.to_owned());
-                        self.copied_at = Some((now, CopyKind::RedirectUri));
+                        self.copied_at = Some((CopyKind::RedirectUri, now));
                     }
 
                     let step3 = match loc {
@@ -736,20 +750,10 @@ impl Onboarding {
     fn step_mesh(&mut self, ui: &mut Ui, state: &ViewState, now: f64, out: &mut Vec<Command>, page: &mut PageOut) {
         let loc = state.prefs.resolved_locale();
         let m = &state.mesh;
+        let ms = mesh_in(loc);
         let s = Theme::get(ui.ctx()).scheme;
 
         ui.add_space(8.0);
-        let title = match loc {
-            Locale::Ru => "Подключи ПК или сервер",
-            Locale::En => "Connect PC or Home Server",
-        };
-        let subtitle = match loc {
-            Locale::Ru => "Открой music.nikgob на компьютере → Устройства → Подключить и введи этот код.",
-            Locale::En => "Open music.nikgob on your PC → Devices → Connect and enter this code.",
-        };
-        paint_step_header(ui, title, subtitle);
-        ui.add_space(16.0);
-
         if m.paired {
             let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
             let card = slot.shrink2(vec2(16.0, 0.0));
@@ -758,8 +762,8 @@ impl Onboarding {
                 .widget(true, s.on_primary_container, 28.0)
                 .paint_at(ui, Rect::from_center_size(pos2(card.left() + 34.0, card.center().y), vec2(28.0, 28.0)));
             let ok_title = match loc {
-                Locale::Ru => "Подключено к Mesh-сети!",
-                Locale::En => "Connected to Mesh!",
+                Locale::Ru => "Подключено к Mesh",
+                Locale::En => "Connected to Mesh",
             };
             let ok_sub = match loc {
                 Locale::Ru => format!("Устройств в сети: {}", m.nodes.len() + 1),
@@ -773,32 +777,26 @@ impl Onboarding {
             return;
         }
 
-        if let Some(code) = &m.code {
-            let spaced: String = code.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
-            let g = text::centred(ui, spaced, TypeRole::DisplaySmall.style(), s.primary, ui.available_width() - 64.0, 1);
-            let copied = self.is_recently_copied(now, CopyKind::MeshCode);
-            let tap_hint = match (loc, copied) {
-                (Locale::Ru, true) => "Код скопирован",
-                (Locale::Ru, false) => "Нажми, чтобы скопировать код",
-                (Locale::En, true) => "Code copied",
-                (Locale::En, false) => "Tap to copy pairing code",
-            };
-            let hs = TypeRole::LabelMedium.style();
-            let card_h = g.size().y + hs.line_height + 34.0;
-            let (slot, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
-            let card = slot.shrink2(vec2(16.0, 0.0));
-            let cid = Id::new("onb-mesh-code");
-            let resp = ui.interact(card, cid, Sense::click());
-            paint::container(ui.painter(), card, Radii::all(CARD_R), s.surface_container_high, Stroke::NONE);
-            ui.painter().galley(pos2(card.center().x, card.top() + 14.0), g, s.primary);
-            let hg = text::centred(ui, tap_hint, hs, s.on_surface_variant, card.width() - 24.0, 1);
-            ui.painter().galley(pos2(card.center().x, card.bottom() - 12.0 - hg.size().y), hg, s.on_surface_variant);
-            if resp.clicked() {
-                page.copy_text = Some(code.clone());
-                self.copied_at = Some((now, CopyKind::MeshCode));
-            }
-            ui.add_space(16.0);
-        } else {
+        let (title, subtitle) = match loc {
+            Locale::Ru => ("Подключи ПК или сервер", "На другом устройстве открой Mesh и выбери «Добавить устройство»."),
+            Locale::En => ("Connect a PC or server", "On the other device, open Mesh and select “Add device”."),
+        };
+        paint_step_header(ui, title, subtitle);
+        ui.add_space(16.0);
+        let copied = match pair::recent_copy(ui.ctx(), self.copied_at) {
+            Some(CopyKind::Mesh(kind)) => Some(kind),
+            _ => None,
+        };
+        let opts = JoinMePlateOpts {
+            qr_size: 184.0,
+            inset_x: 16.0,
+            ..JoinMePlateOpts::new("onb-mesh-join", copied)
+        };
+        if let Some((kind, value)) = pair::join_me_plate(ui, m, loc, opts) {
+            page.copy_text = Some(value);
+            self.copied_at = Some((CopyKind::Mesh(kind), now));
+        }
+        if m.code.is_none() && m.join_qr_url.is_none() {
             let wait_txt = match loc {
                 Locale::Ru => "Получаем код этого телефона…",
                 Locale::En => "Generating pairing code…",
@@ -809,8 +807,8 @@ impl Onboarding {
             parts::put(ui, Rect::from_center_size(pos2(card.center().x, card.top() + 30.0), vec2(26.0, 26.0)), LoadingIndicator::new().size(26.0));
             let wg = text::centred(ui, wait_txt, TypeRole::BodySmall.style(), s.on_surface_variant, card.width() - 24.0, 1);
             ui.painter().galley(pos2(card.center().x, card.bottom() - 14.0 - wg.size().y), wg, s.on_surface_variant);
-            ui.add_space(16.0);
         }
+        ui.add_space(16.0);
 
         match &m.pairing {
             MeshPairing::Working => {
@@ -822,29 +820,26 @@ impl Onboarding {
             _ => {}
         }
 
-        let or_text = match loc {
-            Locale::Ru => "Или вставь приглашение с ПК / Raspberry Pi:",
-            Locale::En => "Or paste an invite link from your PC / Raspberry Pi:",
-        };
-        let og = text::centred(ui, or_text, TypeRole::BodySmall.style(), s.on_surface_variant, ui.available_width() - 32.0, 2);
-        let (or_r, _) = ui.allocate_exact_size(vec2(ui.available_width(), og.size().y + 12.0), Sense::hover());
-        ui.painter().galley(pos2(or_r.center().x, or_r.top() + 4.0), og, s.on_surface_variant);
-
-        let (fr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
+        let trimmed = self.ticket.trim();
+        let invalid = !trimmed.is_empty() && extract_ticket(trimmed).is_none();
+        let field_h = if invalid { 84.0 } else { 64.0 };
+        let (fr, _) = ui.allocate_exact_size(vec2(ui.available_width(), field_h), Sense::hover());
         let mut fui = ui.new_child(UiBuilder::new().max_rect(fr.shrink2(vec2(16.0, 0.0))));
-        TextField::new(&mut self.ticket, mobile_in(loc).invitation)
+        let field = TextField::new(&mut self.ticket, mobile_in(loc).invitation)
+            .placeholder(ms.qr_paste_placeholder)
             .leading_icon(Icon::Link)
+            .error_opt(invalid.then(|| ms.not_a_ticket.to_owned()))
             .width(fr.width() - 32.0)
             .id_salt("onb-mesh-ticket")
             .show(&mut fui);
-        let ticket = ticket_of(&self.ticket);
+        let ticket = extract_ticket(self.ticket.trim());
         let (br, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
         let mut bui = ui.new_child(
             UiBuilder::new()
                 .max_rect(br.shrink2(vec2(16.0, 0.0)))
                 .layout(egui::Layout::right_to_left(egui::Align::Center)),
         );
-        if bui
+        let clicked = bui
             .add(
                 Button::new(mobile_in(loc).connect)
                     .icon(Icon::Link)
@@ -853,11 +848,19 @@ impl Onboarding {
                     .enabled(ticket.is_some())
                     .id_salt("onb-mesh-join"),
             )
-            .clicked()
+            .clicked();
+        if (clicked || field.submitted)
             && let Some(t) = ticket
         {
-            out.push(Command::MeshJoin { ticket: t });
-            self.ticket.clear();
+            if is_join_ticket(&t) {
+                out.push(Command::MeshAdmitJoinTicket {
+                    ticket: t,
+                    scope: MeshScope::Owner,
+                });
+            } else {
+                out.push(Command::MeshJoin { ticket: t });
+            }
+            self.mesh_pairing_submitted = true;
         }
     }
 
@@ -915,10 +918,6 @@ impl Onboarding {
         if let Some(i) = segmented_bar(ui, "onb-theme", bar, &[m.theme_system, m.theme_dark, m.theme_light], at) {
             push_prefs(p, out, |n| n.theme = modes[i]);
         }
-    }
-
-    fn is_recently_copied(&self, now: f64, kind: CopyKind) -> bool {
-        self.copied_at.is_some_and(|(at, k)| k == kind && now - at < 2.5)
     }
 }
 
@@ -1220,6 +1219,7 @@ mod tests {
         state.prefs = Prefs::first_start();
         let mut out = Vec::new();
         onb.finish(false, &state, &mut out);
+        assert!(out.contains(&Command::MeshClearPairing));
         assert!(out.contains(&Command::SetPref(PrefPatch::FirstRun(false))));
         assert!(out.contains(&Command::SetPref(PrefPatch::NamePrompt(false))));
         assert!(
@@ -1233,5 +1233,104 @@ mod tests {
         let mut local_out = Vec::new();
         local_onb.finish(false, &state, &mut local_out);
         assert!(!local_out.contains(&Command::SetPref(PrefPatch::LibraryOnlyDownloaded(false))));
+    }
+
+    #[test]
+    fn mesh_step_renders_join_qr_copies_link_and_dispatches_invite_or_admit() {
+        use crate::pair::fixtures::{invite_ticket, join_ticket};
+        use nikgob_core::mesh_ticket::{pair_deep_link, pair_url};
+        use nikgob_view::MeshPairingError;
+
+        let ctx = test_ctx();
+        let mut onb = Onboarding::default();
+        let mut state = ViewState::default();
+        state.prefs = Prefs::first_start();
+        state.prefs.language = LangPref::En;
+        state.mesh.enabled = true;
+        state.mesh.running = true;
+        state.mesh.code = Some("042917".into());
+        let invite = invite_ticket();
+        let join_me = join_ticket();
+        state.mesh.join_qr_url = Some(pair_url(&join_me));
+        state.mesh.join_deep_link = Some(pair_deep_link(&join_me));
+        onb.shot_jump("mesh", 0.0);
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(392.0, 1200.0));
+        let mut t = 1.0;
+        let mut run = |onb: &mut Onboarding, state: &ViewState, events: Vec<egui::Event>| {
+            t += 0.05;
+            let mut out = Vec::new();
+            let mut page = PageOut::default();
+            let mut done = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() },
+                |root| {
+                    egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                        page = onb.show(ui, screen, SafeInsets::default(), state, &mut out);
+                    });
+                },
+            );
+            done.textures_delta.clear();
+            (page, out, done.shapes)
+        };
+        let mut tap_text = |onb: &mut Onboarding, state: &ViewState, label: &str| {
+            let (_, _, shapes) = run(onb, state, Vec::new());
+            let pos = shapes
+                .iter()
+                .rev()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(txt) if txt.galley.text() == label => {
+                        Some(txt.galley.rect.translate(txt.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run(onb, state, vec![egui::Event::PointerMoved(pos)]);
+            run(onb, state, vec![click(true)]);
+            let (page, commands, _) = run(onb, state, vec![click(false)]);
+            (page, commands)
+        };
+
+        let ms = mesh_in(Locale::En);
+        let (page, _) = tap_text(&mut onb, &state, ms.qr_join_copy_link);
+        assert_eq!(page.copy_text, state.mesh.join_qr_url);
+        let (page, _) = tap_text(&mut onb, &state, "042 917");
+        assert_eq!(page.copy_text.as_deref(), Some("042917"));
+
+        let connect = mobile_in(Locale::En).connect;
+        let pasted = pair_url(&invite);
+        onb.ticket = pasted.clone();
+        let (_, cmds) = tap_text(&mut onb, &state, connect);
+        assert_eq!(cmds, [Command::MeshJoin { ticket: invite.clone() }]);
+        assert_eq!(onb.ticket, pasted);
+
+        state.mesh.pairing = MeshPairing::Failed(MeshPairingError::NoLink);
+        let (_, cmds) = tap_text(&mut onb, &state, connect);
+        assert_eq!(cmds, [Command::MeshJoin { ticket: invite }]);
+        assert_eq!(onb.ticket, pasted);
+
+        onb.ticket = join_me.clone();
+        let (_, cmds) = tap_text(&mut onb, &state, connect);
+        assert_eq!(cmds, [Command::MeshAdmitJoinTicket {
+            ticket: join_me.clone(),
+            scope: MeshScope::Owner,
+        }]);
+        assert_eq!(onb.ticket, join_me);
+        state.mesh.pairing = MeshPairing::Working;
+        run(&mut onb, &state, vec![]);
+        assert_eq!(onb.ticket, join_me);
+        state.mesh.paired = true;
+        state.mesh.pairing = MeshPairing::Done { node_id: "pc".into() };
+        run(&mut onb, &state, vec![]);
+        assert!(onb.ticket.is_empty());
+
+        let mut out = Vec::new();
+        onb.finish(true, &state, &mut out);
+        assert!(out.contains(&Command::MeshClearPairing));
     }
 }

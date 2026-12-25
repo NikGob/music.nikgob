@@ -701,7 +701,13 @@ impl eframe::App for Window {
                     reduced_motion: state.prefs.reduced_motion,
                     desktop_mouse: true,
                 };
-                core.mobile.frame_out(ui, &env, shown, &mut core.commands);
+                let fo = core.mobile.frame_out(ui, &env, shown, &mut core.commands);
+                if let Some(text) = fo.copy_text {
+                    ui.ctx().copy_text(text);
+                }
+                if let Some(url) = fo.open_url {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
             } else {
                 nikgob_md3e::set_phone(ui.ctx(), false);
                 nikgob_md3e::set_touch_mode(ui.ctx(), false);
@@ -822,6 +828,7 @@ fn stage(name: &str) {
 fn main() -> eframe::Result {
     // The allocator's options before anything else allocates much.
     memory::tune();
+    let _ = rustls::crypto::ring::default_provider().install_default();
     LAUNCHED.get_or_init(Instant::now);
     if std::env::args().nth(1).is_some_and(|a| a == "--version" || a == "-V") {
         println!("music.nikgob {} (https://github.com/NikGob/music.nikgob)", env!("CARGO_PKG_VERSION"));
@@ -1009,10 +1016,10 @@ fn main() -> eframe::Result {
         nikgob_playback::play_missing_files_silent();
         log::info!("developer profile in {}", dir.display());
     }
-    // A sweep on a copy of the profile plays its file-less tracks as the
-    // profile does, so the screens show a track running.
+    // A sweep or demo-profile staging run plays its file-less tracks silently,
+    // so screenshots and recordings show active playback cleanly.
     #[cfg(feature = "dev")]
-    if sweeping {
+    if sweeping || std::env::var_os("NIKGOB_SILENT_MISSING").is_some() {
         nikgob_playback::play_missing_files_silent();
     }
     // Inside the dedicated `logs/` folder (demo/profile keep their own `logs/`).

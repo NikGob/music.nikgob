@@ -19,6 +19,7 @@ mod liquid_player;
 mod lyrics;
 mod lyrics_front;
 pub mod lyrics_ui;
+pub mod mcp_pair_dialog;
 mod output;
 mod pages;
 mod pane;
@@ -35,7 +36,6 @@ pub mod sweep;
 mod tag_editor;
 mod theme;
 pub mod tv_pair_dialog;
-mod update_banner;
 mod visualizer;
 mod zoom;
 #[cfg(test)]
@@ -43,6 +43,11 @@ mod tests;
 
 pub mod now_playing;
 pub use pages::brand;
+
+/// Synthetic audio levels for demo/screenshot runs (`NIKGOB_VIZ_SYNTH=1`).
+pub fn synth_levels(t: f64, bands: &mut Vec<f32>) -> f32 {
+    visualizer::synth::levels(t, bands)
+}
 pub use chrome::{PENDING_PLAY_S, settle_pending_play};
 pub use output::{HandoffPeer, handoff_candidate, handoff_dismiss, handoff_visible};
 pub(crate) use shell::looks_like_music_url;
@@ -133,6 +138,10 @@ pub struct Md3eUi {
     was_inline: bool,
     now_playing: bool,
     np_anim: Animated<f32>,
+    /// True once the opening spring has reached full coverage so an underdamped
+    /// bounce-back never exposes the hidden shell or pulls the container edges
+    /// inward.
+    np_reached_full: bool,
     /// Now Playing's content takes input (it has nearly arrived), not the
     /// moving container.
     np_live: bool,
@@ -166,6 +175,8 @@ pub struct Md3eUi {
     stage: stage::StageUi,
     /// «Найти песню…» over everything.
     find_song: find_song::FindSongUi,
+    /// Interactive approval dialog for local MCP / AI clients.
+    mcp_pair: mcp_pair_dialog::McpPairDialog,
     system_reduced_motion: bool,
     /// The window can hide to the tray and come back (not on Wayland).
     window_can_hide: bool,
@@ -215,6 +226,7 @@ impl Md3eUi {
             was_inline: true,
             now_playing: false,
             np_anim: Animated::new(0.0, crate::tokens::Motion::expressive().slow_spatial),
+            np_reached_full: false,
             np_live: false,
             np_motion: 1,
             bar_rect: Rect::NOTHING,
@@ -232,6 +244,7 @@ impl Md3eUi {
             chrome: chrome::Chrome::default(),
             stage: stage::StageUi::default(),
             find_song: find_song::FindSongUi::default(),
+            mcp_pair: mcp_pair_dialog::McpPairDialog::default(),
             system_reduced_motion: false,
             window_can_hide: true,
             fullscreen: fullscreen::Fullscreen::default(),
@@ -454,6 +467,7 @@ impl Md3eUi {
 
     pub fn set_now_playing(&mut self, ctx: &Context, open: bool) {
         self.now_playing = open;
+        self.np_reached_full = false;
         if open {
             self.chrome.np_loaded = false;
         }
@@ -617,6 +631,13 @@ impl Md3eUi {
                 for n in &next_covers {
                     all_ready &= crate::covers::prefetch_like_ready(ctx, &c, n);
                 }
+                // Pre-warm Now Playing's large cover tier on desktop while the
+                // track plays in the floating bar so opening Now Playing starts
+                // sharp on frame 1 with no mid-transition decode/upload hitch.
+                if !crate::is_phone(ctx) && !self.now_playing && vp.x > 0.0 && vp.y > 0.0 {
+                    let np_cover = now_playing::expected_cover_size(ctx.content_rect(), &state.prefs);
+                    all_ready &= crate::covers::warm_ready(ctx, &c, np_cover);
+                }
             }
             if self.prefetch_frames >= 1 && all_ready {
                 self.prefetch_pending = false;
@@ -652,8 +673,16 @@ impl Md3eUi {
         let s = theme.scheme;
         // Now Playing open all the way hides the shell under its opaque
         // surface: the pages are not laid out for nothing (with the side
-        // pane's lyrics they cost more than Now Playing itself).
-        let covered = self.now_playing && self.np_anim.value(anim::now(ctx)) >= 0.999;
+        // pane's lyrics they cost more than Now Playing itself). Latch full
+        // coverage once the opening spring reaches 1.0 so an underdamped
+        // rebound never triggers a full background page re-layout spike.
+        let np_k_now = self.np_anim.value(anim::now(ctx));
+        if self.now_playing && np_k_now >= 0.999 {
+            self.np_reached_full = true;
+        } else if !self.now_playing {
+            self.np_reached_full = false;
+        }
+        let covered = self.now_playing && (np_k_now >= 0.999 || self.np_reached_full);
         // So does the visualizer once it has faded in (open since the
         // frame before: the frame it opens on still draws the shell under
         // its fade). Keys and the state still go through.
@@ -662,22 +691,17 @@ impl Md3eUi {
         // Shown again only if the page lays out and asks for it.
         self.stage.visible = false;
         self.pages.wants_bass = false;
-        let mut first_run = false;
-        let mut compact_shell = false;
-
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(s.surface))
             .show(root, |ui| {
                 let full = ui.max_rect();
                 // The first run takes the whole window, before the shell.
                 if pages::first_run::shown(state, &mut self.pages) {
-                    first_run = true;
                     self.content_rect = full;
                     pages::first_run::show(ui, full, state, &mut self.pages, out);
                     return;
                 }
                 let class = size_class(full.width());
-                compact_shell = class == SizeClass::Compact;
                 if viz_covers {
                     self.flush_search(ctx, out);
                     return;
@@ -715,8 +739,6 @@ impl Md3eUi {
                 let _p = crate::prof::scope("layout");
                 self.layout(ui, full, class, state, out);
             });
-        let overlays_scope = crate::prof::scope("overlays");
-
         // Requests pages made this frame.
         if self.note_tab_switch() {
             crate::scroll_wheel::cancel(ctx);
@@ -727,75 +749,12 @@ impl Md3eUi {
         if let Some(tab) = self.pages.open_pane.take() {
             self.pane = Some(tab);
         }
-        // Snackbars and centred popups: over the content panel, or the whole
-        // window while Now Playing (or the visualizer) covers it.
-        let overlay_area = if self.now_playing || self.chrome.np_covering || self.chrome.visualizer {
-            ctx.content_rect()
-        } else {
-            self.content_rect
-        };
-        // Snackbars: above the floating player; on Now Playing where it
-        // leaves room (the place it chose last frame).
-        let np_spot = (self.now_playing || self.chrome.np_covering)
-            .then(|| ctx.data(|d| d.get_temp::<(Rect, f32)>(egui::Id::new(now_playing::SNACK_SPOT))))
-            .flatten();
-        let bar_shown = state.player.current.is_some()
-            || !state.queue.next.is_empty()
-            || state.target.is_some()
-            || output::handoff_visible(ctx, state).is_some();
-        let snack_bottom = if theme.glass.is_some() {
-            if bar_shown {
-                if crate::glass::liquid(ctx) { liquid_player::HEIGHT + 14.0 + 16.0 } else { 64.0 + 16.0 + 16.0 }
-            } else {
-                24.0
-            }
-        } else {
-            64.0 + 16.0 + 16.0
-        };
-        let np_active = self.now_playing || self.chrome.np_covering || self.np_anim.value(anim::now(ctx)) > 0.001;
-        let banner_rect = if !first_run && !self.chrome.visualizer && !np_active {
-            let bar_for_banner = (bar_shown && !compact_shell && self.bar_rect.is_positive()).then_some(self.bar_rect);
-            let top_clearance = if compact_shell {
-                56.0
-            } else if crate::glass::liquid(ctx) {
-                70.0
-            } else if crate::glass::sea(ctx) {
-                72.0
-            } else {
-                88.0
-            };
-            let rect = update_banner::show(ctx, self.content_rect, bar_for_banner, top_clearance, state, out);
-            if let Some(r) = rect {
-                self.chrome.wheel_block(r);
-            }
-            rect
-        } else {
-            None
-        };
-        let snack_bottom = update_banner::snackbar_bottom_clearance(
-            overlay_area,
-            snack_bottom,
-            banner_rect,
-            &state.update.status,
-        );
-        let snack = np_spot.unwrap_or((overlay_area, snack_bottom));
-        self.pages.overlays(ctx, state, overlay_area, snack, out);
-        // The devices' window and dialogs over any page (the output
-        // popover's «Добавить»), unless a page of the devices drew them.
-        pages::mesh_overlays_elsewhere(root, state, &mut self.pages, out);
-        self.chrome.overlays(ctx, state, out);
-        self.find_song.show(ctx, state, out);
-        lyrics_ui::overlays(ctx, state, out);
-        // «К исполнителю» of a track with several artists: which one.
-        if let Some(route) = artist_links::chooser(ctx) {
-            self.chrome.nav = Some(route);
-        }
 
-        drop(overlays_scope);
-        let _np_scope = crate::prof::scope("np");
-        // Now Playing overlay, transformed out of the floating player: the
-        // container grows from the pill to the window while the content,
-        // laid out for the full window, scales up from the pill and fades in.
+        // Now Playing overlay (`Order::Foreground`), transformed out of the
+        // floating player: runs before global `Order::Tooltip` overlays so
+        // menus and dialogs triggered from Now Playing (like the playlist
+        // picker) appear on the very same frame with zero latency.
+        let np_scope = crate::prof::scope("np");
         let t = anim::now(ctx);
         let (k, settled) = self.np_anim.value_and_settled(t);
         if !settled {
@@ -809,7 +768,14 @@ impl Md3eUi {
                 } else {
                     full
                 };
-                let kc = k.clamp(0.0, 1.0);
+                if self.now_playing && k >= 0.999 {
+                    self.np_reached_full = true;
+                }
+                let kc = if self.now_playing && self.np_reached_full {
+                    1.0
+                } else {
+                    k.clamp(0.0, 1.0)
+                };
                 let rect = Rect::from_min_max(
                     from.min + (full.min - from.min) * kc,
                     from.max + (full.max - from.max) * kc,
@@ -824,7 +790,7 @@ impl Md3eUi {
                 // Which layer takes the clicks only changes between presses,
                 // or a press on one and the release on the other is lost.
                 if !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
-                    self.np_live = !closing && k > 0.9;
+                    self.np_live = !closing && (k > 0.9 || self.np_reached_full);
                 }
                 let live = self.np_live && !closing;
                 let mut toggle = false;
@@ -861,13 +827,18 @@ impl Md3eUi {
                     out.append(&mut bar_out);
                 }
                 // Scaled around the point between the pill and the window
-                // centre; the spring's overshoot gives it a little bounce.
-                let pivot = from.center().lerp(full.center(), kc).to_vec2();
-                let scale = 0.86 + 0.14 * k;
-                let lift = (from.center().y - full.center().y) * (1.0 - kc) * 0.25;
-                let transform = egui::emath::TSTransform::from_translation(pivot + vec2(0.0, lift))
-                    * egui::emath::TSTransform::from_scaling(scale)
-                    * egui::emath::TSTransform::from_translation(-pivot);
+                // centre; snap to identity once nearly settled so text and
+                // covers stay crisp without sub-percent scale shimmer.
+                let transform = if settled || (self.now_playing && self.np_reached_full && (k - 1.0).abs() < 0.002) {
+                    egui::emath::TSTransform::IDENTITY
+                } else {
+                    let pivot = from.center().lerp(full.center(), kc).to_vec2();
+                    let scale = 0.86 + 0.14 * k;
+                    let lift = (from.center().y - full.center().y) * (1.0 - kc) * 0.25;
+                    egui::emath::TSTransform::from_translation(pivot + vec2(0.0, lift))
+                        * egui::emath::TSTransform::from_scaling(scale)
+                        * egui::emath::TSTransform::from_translation(-pivot)
+                };
                 let content = egui::Area::new(egui::Id::new("md3e-now-playing"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(full.min)
@@ -897,6 +868,48 @@ impl Md3eUi {
                 ctx.set_transform_layer(content.response.layer_id, transform);
             }
         }
+        drop(np_scope);
+
+        let overlays_scope = crate::prof::scope("overlays");
+        // Snackbars and centred popups: over the content panel, or the whole
+        // window while Now Playing (or the visualizer) covers it.
+        let overlay_area = if self.now_playing || self.chrome.np_covering || self.chrome.visualizer {
+            ctx.content_rect()
+        } else {
+            self.content_rect
+        };
+        // Snackbars: above the floating player; on Now Playing where it
+        // leaves room (the place it chose this frame).
+        let np_spot = (self.now_playing || self.chrome.np_covering)
+            .then(|| ctx.data(|d| d.get_temp::<(Rect, f32)>(egui::Id::new(now_playing::SNACK_SPOT))))
+            .flatten();
+        let bar_shown = state.player.current.is_some()
+            || !state.queue.next.is_empty()
+            || state.target.is_some()
+            || output::handoff_visible(ctx, state).is_some();
+        let snack_bottom = if theme.glass.is_some() {
+            if bar_shown {
+                if crate::glass::liquid(ctx) { liquid_player::HEIGHT + 14.0 + 16.0 } else { 64.0 + 16.0 + 16.0 }
+            } else {
+                24.0
+            }
+        } else {
+            64.0 + 16.0 + 16.0
+        };
+        let snack = np_spot.unwrap_or((overlay_area, snack_bottom));
+        self.pages.overlays(ctx, state, overlay_area, snack, out);
+        // The devices' window and dialogs over any page (the output
+        // popover's «Добавить»), unless a page of the devices drew them.
+        pages::mesh_overlays_elsewhere(root, state, &mut self.pages, out);
+        self.chrome.overlays(ctx, state, out);
+        self.find_song.show(ctx, state, out);
+        lyrics_ui::overlays(ctx, state, out);
+        self.mcp_pair.show(ctx, state, out);
+        // «К исполнителю» of a track with several artists: which one.
+        if let Some(route) = artist_links::chooser(ctx) {
+            self.chrome.nav = Some(route);
+        }
+        drop(overlays_scope);
 
         if let Some(id) = self.chrome.setting.take() {
             self.pages.open_setting(id);
@@ -1036,6 +1049,15 @@ impl Md3eUi {
     }
 
     fn shortcuts(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
+        // An active MCP client approval dialog sits above the visualizer and
+        // every page shortcut: Esc denies it instead of dismissing what is
+        // underneath, and background hotkeys pause until it is answered.
+        if mcp_pair_dialog::is_open(ctx) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                mcp_pair_dialog::close(ctx, out);
+            }
+            return;
+        }
         // The lyrics editor takes Space, Enter and the arrows while it is up.
         let typing = (ctx.memory(|m| m.focused().is_some()) && ctx.egui_wants_keyboard_input()) || lyrics_ui::takes_keys(ctx);
         let now_playing_open = self.now_playing || (size_class(ctx.content_rect().width()) == SizeClass::Compact && !compact_page(self.route()));
@@ -1206,5 +1228,94 @@ impl Md3eUi {
             self.pages.request_kbd_scroll(cmd);
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod mcp_escape_tests {
+    use super::*;
+
+    #[test]
+    fn active_mcp_dialog_takes_escape_priority_over_visualizer_and_shortcuts() {
+        let ctx = Context::default();
+        let mut fonts = egui::FontDefinitions::default();
+        crate::typography::install_fonts(&mut fonts);
+        ctx.set_fonts(fonts);
+        crate::icons::install(&ctx);
+
+        let mut ui = Md3eUi::new();
+        ui.fullscreen_allowed = false;
+        ui.chrome.visualizer = true;
+
+        let mut state = ViewState::default();
+        state.prefs.reduced_motion = true;
+        state.mcp_pair.push(nikgob_view::PendingMcpClient {
+            id: "viz-req".into(),
+            client_name: "Claude Desktop".into(),
+            requested: nikgob_view::McpScope::Owner,
+            source: "127.0.0.1".into(),
+            expires_unix_ms: mcp_pair_dialog::wall_ms() + 60_000,
+        });
+
+        let mut time = 0.0;
+        let mut step = |ui: &mut Md3eUi, st: &ViewState, key: Option<Key>| -> Vec<Command> {
+            time += 0.2;
+            let events = key
+                .into_iter()
+                .map(|key| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect();
+            let mut out = Vec::new();
+            let mut done = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| ui.frame(root, st, &mut out),
+            );
+            done.textures_delta.clear();
+            out
+        };
+
+        for _ in 0..3 {
+            let out = step(&mut ui, &state, None);
+            assert!(out.is_empty());
+        }
+        assert!(mcp_pair_dialog::is_open(&ctx));
+        assert!(ui.chrome.visualizer);
+
+        // Background hotkeys (F12 / Space) are blocked while the MCP dialog is open.
+        let out = step(&mut ui, &state, Some(Key::F12));
+        assert!(out.is_empty());
+        assert!(ui.chrome.visualizer);
+        let out = step(&mut ui, &state, Some(Key::Space));
+        assert!(out.is_empty());
+
+        // Escape denies the MCP dialog first without closing the visualizer underneath.
+        let out = step(&mut ui, &state, Some(Key::Escape));
+        assert!(
+            out.contains(&Command::DenyMcpPair {
+                id: "viz-req".into()
+            }),
+            "Escape must deny active MCP dialog: {out:?}"
+        );
+        assert!(!mcp_pair_dialog::is_open(&ctx));
+        assert!(
+            ui.chrome.visualizer,
+            "visualizer must stay open when Escape dismisses MCP dialog"
+        );
+
+        // Next Escape after the dialog is gone closes the visualizer.
+        state.mcp_pair.clear();
+        step(&mut ui, &state, None);
+        step(&mut ui, &state, Some(Key::Escape));
+        assert!(!ui.chrome.visualizer);
     }
 }

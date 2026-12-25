@@ -11,10 +11,12 @@
 //! stdin (the duck, the output, play and pause) for trying it by hand.
 //! `nikgobd token <name> [control|full|read] [owner|assistant|agent|guest]`
 //! makes a token for the API while the player is stopped and prints it once.
-//! `nikgobd pair <ticket>` joins the owner's devices with the ticket of
+//! `nikgobd pair [--replace] <ticket>` joins the owner's devices with the ticket of
 //! «Добавить устройство» (through the running player, or by itself when it
-//! is stopped); `nikgobd pair-code` prints the code the running player
-//! shows for «Подключить» on another device.
+//! is stopped); `nikgobd leave` leaves the current mesh ring; `nikgobd admit
+//! <nkj1> [owner|guest]` admits another device by its join ticket; `nikgobd
+//! pair-code` prints the 6-digit code and `nikgobd join-ticket` prints the
+//! `nkj1...` join ticket the running unpaired player exposes.
 
 mod config;
 mod console;
@@ -26,11 +28,15 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut asked: Option<PathBuf> = None;
     let mut console = false;
     let mut token: Option<Vec<String>> = None;
     let mut pair: Option<Vec<String>> = None;
+    let mut admit: Option<Vec<String>> = None;
+    let mut leave = false;
     let mut pair_code = false;
+    let mut join_ticket = false;
     let mut spotify_cmd: Option<(String, Vec<String>)> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -56,6 +62,17 @@ fn main() {
             }
             continue;
         }
+        if let Some(words) = admit.as_mut() {
+            if a == "--config" {
+                match args.next() {
+                    Some(p) => asked = Some(PathBuf::from(p)),
+                    None => usage("--config needs a file"),
+                }
+            } else {
+                words.push(a);
+            }
+            continue;
+        }
         if let Some(words) = token.as_mut() {
             if a == "--config" {
                 match args.next() {
@@ -70,7 +87,10 @@ fn main() {
         match a.as_str() {
             "token" => token = Some(Vec::new()),
             "pair" => pair = Some(Vec::new()),
+            "admit" => admit = Some(Vec::new()),
+            "leave" => leave = true,
             "pair-code" => pair_code = true,
+            "join-ticket" => join_ticket = true,
             "spotify-login" | "spotify-status" | "spotify-logout" | "spotify-import" => {
                 spotify_cmd = Some((a, Vec::new()));
             }
@@ -105,12 +125,31 @@ fn main() {
         pair_with(&cfg, &words);
         return;
     }
+    if let Some(words) = admit {
+        admit_with(&cfg, &words);
+        return;
+    }
+    if leave {
+        leave_ring(&cfg);
+        return;
+    }
     if pair_code {
         let paths = config::Paths::of(&cfg);
         match nikgob_mesh::read_pair_code(&paths.data) {
             Some(code) => println!("{code}"),
             None => {
                 eprintln!("nikgobd: no code: the player is paired already, not running, or its mesh is off");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if join_ticket {
+        let paths = config::Paths::of(&cfg);
+        match nikgob_mesh::read_join_ticket(&paths.data) {
+            Some(ticket) => println!("{ticket}"),
+            None => {
+                eprintln!("nikgobd: no join ticket: the player is paired already, not running, or has no LAN address");
                 std::process::exit(1);
             }
         }
@@ -151,12 +190,15 @@ fn main() {
         let w = api_wake.clone();
         host.wake.add(move || w.wake());
     }
-    let api = match nikgob_api::start(nikgob_api::ApiContext {
-        runtime: host.runtime.handle(),
-        library: host.library.clone(),
-        wake: api_wake.clone(),
-        media_roots: Vec::new(),
-    }) {
+    let api = match nikgob_api::start_with_options(
+        nikgob_api::ApiContext {
+            runtime: host.runtime.handle(),
+            library: host.library.clone(),
+            wake: api_wake.clone(),
+            media_roots: Vec::new(),
+        },
+        nikgob_api::ApiOptions { interactive_pairing: cfg.interactive_pairing() },
+    ) {
         Ok(a) => Some(a),
         Err(e) => {
             log::error!("the API did not start: {e}");
@@ -251,13 +293,51 @@ fn make_token(paths: &config::Paths, words: &[String]) {
     }
 }
 
-/// `nikgobd pair <ticket>`: through the running player (it holds the data
-/// dir's lock), or by itself while it is stopped.
+fn parse_pair_args(words: &[String]) -> Result<(&str, bool, bool), &'static str> {
+    let mut replace = false;
+    let mut merge = false;
+    let mut ticket: Option<&str> = None;
+    for w in words {
+        if w == "--replace" {
+            replace = true;
+        } else if w == "--merge" {
+            merge = true;
+        } else if w.starts_with("--") {
+            return Err("unknown pair option (expected --replace or --merge)");
+        } else if ticket.is_none() {
+            ticket = Some(w.as_str());
+        } else {
+            return Err("pair takes one ticket");
+        }
+    }
+    match ticket {
+        Some(t) if !(replace && merge) => Ok((t, replace, merge)),
+        Some(_) => Err("pair options --replace and --merge cannot be combined"),
+        None => Err("pair needs the ticket from \"Add device\""),
+    }
+}
+
+fn parse_admit_args(words: &[String]) -> Result<(&str, nikgob_view::MeshScope), &'static str> {
+    let Some(ticket) = words.first().map(String::as_str) else {
+        return Err("admit needs a join ticket (nkj1...)");
+    };
+    let scope = match words.get(1).map(String::as_str) {
+        None | Some("owner") => nikgob_view::MeshScope::Owner,
+        Some("guest") => nikgob_view::MeshScope::Guest,
+        Some(_) => return Err("admit scope must be owner or guest"),
+    };
+    if words.len() > 2 {
+        return Err("admit takes a join ticket and an optional scope (owner|guest)");
+    }
+    Ok((ticket, scope))
+}
+
+/// `nikgobd pair [--replace] <ticket>`: through the running player (it holds
+/// the data dir's lock), or by itself while it is stopped.
 fn pair_with(cfg: &config::Config, words: &[String]) {
-    let ticket = match words {
-        [t] => t.as_str(),
-        [] => usage("pair needs the ticket from \"Add device\""),
-        _ => usage("pair takes one ticket"),
+    let (ticket, replace, merge) = match parse_pair_args(words) {
+        Ok(v) => v,
+        Err(why) => usage(why),
     };
     let paths = config::Paths::of(cfg);
     if let Err(e) = std::fs::create_dir_all(&paths.data) {
@@ -266,11 +346,25 @@ fn pair_with(cfg: &config::Config, words: &[String]) {
     }
     let out = match lock::DataLock::acquire(&paths.lock) {
         // Not running: paired here, taken at the next start.
+        Ok(_lock) if merge => {
+            let name = cfg.name.clone().unwrap_or_else(nikgob_mesh::default_name);
+            nikgob_mesh::pair_offline_merging(&paths.data, &name, cfg.mesh_kind(), ticket)
+        }
         Ok(_lock) => {
             let name = cfg.name.clone().unwrap_or_else(nikgob_mesh::default_name);
-            nikgob_mesh::pair_offline(&paths.data, &name, cfg.mesh_kind(), ticket)
+            nikgob_mesh::pair_offline_replacing(&paths.data, &name, cfg.mesh_kind(), ticket, replace)
         }
-        Err(_) => nikgob_mesh::pair_through_running(&paths.data, ticket, std::time::Duration::from_secs(45)),
+        Err(_) if merge => nikgob_mesh::pair_through_running_merging(
+            &paths.data,
+            ticket,
+            std::time::Duration::from_secs(45),
+        ),
+        Err(_) => nikgob_mesh::pair_through_running_replacing(
+            &paths.data,
+            ticket,
+            replace,
+            std::time::Duration::from_secs(45),
+        ),
     };
     match out {
         Ok(holder) => println!("paired with {holder}"),
@@ -281,8 +375,63 @@ fn pair_with(cfg: &config::Config, words: &[String]) {
     }
 }
 
+/// `nikgobd leave`: leaves the current mesh ring (through the running daemon
+/// or offline while stopped).
+fn leave_ring(cfg: &config::Config) {
+    let paths = config::Paths::of(cfg);
+    if let Err(e) = std::fs::create_dir_all(&paths.data) {
+        eprintln!("nikgobd: {}: {e}", paths.data.display());
+        std::process::exit(1);
+    }
+    let out = match lock::DataLock::acquire(&paths.lock) {
+        Ok(_lock) => nikgob_mesh::leave_offline(&paths.data)
+            .map(|had| if had { "left".to_owned() } else { "not paired".to_owned() }),
+        Err(_) => nikgob_mesh::leave_through_running(&paths.data, std::time::Duration::from_secs(15)),
+    };
+    match out {
+        Ok(msg) => println!("{msg}"),
+        Err(why) => {
+            eprintln!("nikgobd: {why}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// `nikgobd admit <nkj1> [owner|guest]`: admits another device by its join
+/// ticket (through the running daemon or offline while stopped).
+fn admit_with(cfg: &config::Config, words: &[String]) {
+    let (ticket, scope) = match parse_admit_args(words) {
+        Ok(v) => v,
+        Err(why) => usage(why),
+    };
+    let paths = config::Paths::of(cfg);
+    if let Err(e) = std::fs::create_dir_all(&paths.data) {
+        eprintln!("nikgobd: {}: {e}", paths.data.display());
+        std::process::exit(1);
+    }
+    let out = match lock::DataLock::acquire(&paths.lock) {
+        Ok(_lock) => {
+            let name = cfg.name.clone().unwrap_or_else(nikgob_mesh::default_name);
+            nikgob_mesh::admit_offline(&paths.data, &name, cfg.mesh_kind(), ticket, scope)
+        }
+        Err(_) => nikgob_mesh::admit_through_running(
+            &paths.data,
+            ticket,
+            scope,
+            std::time::Duration::from_secs(45),
+        ),
+    };
+    match out {
+        Ok(peer) => println!("admitted {peer}"),
+        Err(why) => {
+            eprintln!("nikgobd: {why}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn usage(problem: &str) -> ! {
-    eprintln!("nikgobd: {problem}\nusage: nikgobd [--config <file>] [--console] | token <name> [control|full|read] [owner|assistant|agent|guest] [--config <file>] | pair <ticket> [--config <file>] | pair-code [--config <file>] | spotify-login [--client-id <id>] [--playback] [--config <file>] | spotify-status [--verify] [--audio] [--config <file>] | spotify-import [--config <file>] | spotify-logout [--config <file>] | --print-config | --version");
+    eprintln!("nikgobd: {problem}\nusage: nikgobd [--config <file>] [--console] | token <name> [control|full|read] [owner|assistant|agent|guest] [--config <file>] | pair [--replace|--merge] <ticket> [--config <file>] | leave [--config <file>] | admit <nkj1> [owner|guest] [--config <file>] | pair-code [--config <file>] | join-ticket [--config <file>] | spotify-login [--client-id <id>] [--playback] [--config <file>] | spotify-status [--verify] [--audio] [--config <file>] | spotify-import [--config <file>] | spotify-logout [--config <file>] | --print-config | --version");
     std::process::exit(2);
 }
 
@@ -695,5 +844,25 @@ mod tests {
             .expect_err("must refuse to overwrite corrupt settings.toml");
         assert!(err.contains("refusing to overwrite"), "{err}");
         assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), corrupt);
+    }
+
+    #[test]
+    fn parse_pair_and_admit_cli_arguments() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_pair_args(&s(&["nkm1abc"])), Ok(("nkm1abc", false, false)));
+        assert_eq!(parse_pair_args(&s(&["--replace", "nkm1abc"])), Ok(("nkm1abc", true, false)));
+        assert_eq!(parse_pair_args(&s(&["nkm1abc", "--replace"])), Ok(("nkm1abc", true, false)));
+        assert_eq!(parse_pair_args(&s(&["--merge", "nkm1abc"])), Ok(("nkm1abc", false, true)));
+        assert_eq!(parse_pair_args(&s(&["nkm1abc", "--merge"])), Ok(("nkm1abc", false, true)));
+        assert!(parse_pair_args(&s(&[])).is_err());
+        assert!(parse_pair_args(&s(&["--unknown", "nkm1abc"])).is_err());
+        assert!(parse_pair_args(&s(&["nkm1a", "nkm1b"])).is_err());
+
+        assert_eq!(parse_admit_args(&s(&["nkj1abc"])), Ok(("nkj1abc", nikgob_view::MeshScope::Owner)));
+        assert_eq!(parse_admit_args(&s(&["nkj1abc", "owner"])), Ok(("nkj1abc", nikgob_view::MeshScope::Owner)));
+        assert_eq!(parse_admit_args(&s(&["nkj1abc", "guest"])), Ok(("nkj1abc", nikgob_view::MeshScope::Guest)));
+        assert!(parse_admit_args(&s(&[])).is_err());
+        assert!(parse_admit_args(&s(&["nkj1abc", "admin"])).is_err());
+        assert!(parse_admit_args(&s(&["nkj1abc", "guest", "extra"])).is_err());
     }
 }

@@ -117,6 +117,7 @@ impl WebImages {
     /// the window there is). Without a runtime or a client covers simply
     /// stay placeholders.
     pub fn install(ctx: &egui::Context, cache_dir: PathBuf, wake: fastframe_shell::Waker) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let Some(rt) = runtime() else { return };
         let http = match reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
@@ -591,6 +592,7 @@ mod tests {
     }
 
     fn fetch(url: &str, max: usize) -> Result<Vec<u8>, (String, bool)> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let resp = reqwest::Client::new().get(url).send().await.map_err(|e| (e.to_string(), false))?;
@@ -668,6 +670,7 @@ mod tests {
 
     #[test]
     fn offline_gate_skips_http_queue_and_resumes_online() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let rt = runtime().expect("runtime").handle().clone();
         let offline = Arc::new(AtomicBool::new(true));
         let inner = Arc::new(Inner {

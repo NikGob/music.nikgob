@@ -445,7 +445,7 @@ impl Library {
             };
             for doc in streams.iter().flat_map(|f| &f.tracks) {
                 for r in &doc.refs {
-                    upsert_stream_track_in(tx, r, Some(doc.track_id))?;
+                    upsert_stream_track_in(self, tx, r, Some(doc.track_id))?;
                 }
                 report.stream_tracks += 1;
             }

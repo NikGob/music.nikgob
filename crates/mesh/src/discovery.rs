@@ -15,7 +15,7 @@
 //! office's) is not the home network, nor a public one heard of or kept
 //! from before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 
@@ -35,19 +35,26 @@ pub struct Txt {
     pub id: PublicKey,
     /// The tag of its ring, `None` while it is in none.
     pub ring: Option<String>,
+    /// Tag of the ring this device migrated from, while the migration record
+    /// remains live for its thirty-day grace period.
+    pub prev: Option<String>,
     pub kind: MeshKind,
     pub port: u16,
 }
 
 /// The TXT of this instance.
-pub fn txt_of(id: &PublicKey, ring: Option<&str>, kind: MeshKind, port: u16) -> Vec<(String, String)> {
-    vec![
+pub fn txt_of(id: &PublicKey, ring: Option<&str>, prev: Option<&str>, kind: MeshKind, port: u16) -> Vec<(String, String)> {
+    let mut out = vec![
         ("v".to_owned(), "1".to_owned()),
         ("id".to_owned(), id.to_string()),
         ("ring".to_owned(), ring.unwrap_or("-").to_owned()),
         ("kind".to_owned(), kind.key().to_owned()),
         ("port".to_owned(), port.to_string()),
-    ]
+    ];
+    if let Some(prev) = prev {
+        out.push(("prev".to_owned(), prev.to_owned()));
+    }
+    out
 }
 
 /// Parses a TXT record (`get` gives a key's value): `None` for another
@@ -58,9 +65,10 @@ pub fn parse_txt(get: impl Fn(&str) -> Option<String>) -> Option<Txt> {
     }
     let id = parse_id(&get("id")?)?;
     let ring = get("ring").map(|r| r.trim().to_owned()).filter(|r| !r.is_empty() && r != "-");
+    let prev = get("prev").map(|r| r.trim().to_owned()).filter(|r| r.len() == 8 && r.chars().all(|c| c.is_ascii_hexdigit()));
     let kind = get("kind").and_then(|k| MeshKind::parse(&k)).unwrap_or_default();
     let port = get("port")?.trim().parse::<u16>().ok().filter(|p| *p != 0)?;
-    Some(Txt { id, ring, kind, port })
+    Some(Txt { id, ring, prev, kind, port })
 }
 
 /// The instance's name in a full service name (`Кухня._nikgob._udp.local.`).
@@ -121,17 +129,44 @@ pub fn is_private(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether the interface named `name` is a virtual one: a VPN (Tailscale,
-/// WireGuard, ZeroTier, a tunnel), a virtual machine's or a container's
-/// switch (Hyper-V/WSL `vEthernet`, Docker, VirtualBox, VMware, libvirt).
+/// Whether the interface named `name` is a virtual or cellular modem one: a VPN
+/// (Tailscale, WireGuard, ZeroTier, a tunnel), a virtual machine's or a container's
+/// switch (Hyper-V/WSL `vEthernet`, Docker, VirtualBox, VMware, libvirt), or a
+/// cellular data interface (`rmnet*`, `ccmni*`, `pdp*`, `wwan*`, `clat*`, `radio*`,
+/// `epdg*`) that must never be treated as a home LAN.
 pub fn virtual_iface(name: &str) -> bool {
     let n = name.trim().to_ascii_lowercase();
     const STARTS: &[&str] = &[
         "tailscale", "vethernet", "docker", "veth", "br-", "virbr", "vmnet", "vboxnet", "virtualbox", "vmware", "zerotier", "zt", "wg", "tun",
         "tap", "utun", "lxc", "lxd", "podman", "cni", "flannel", "cali", "hyper-v", "wsl", "npcap", "teredo", "isatap", "loopback",
+        "rmnet", "v4-rmnet", "ccmni", "pdp", "wwan", "clat", "radio", "epdg",
     ];
-    const HAS: &[&str] = &["tailscale", "hyper-v", "virtual", "vpn", "wsl", "docker", "vmware", "zerotier", "wireguard"];
+    const HAS: &[&str] = &[
+        "tailscale", "hyper-v", "virtual", "vpn", "wsl", "docker", "vmware", "zerotier", "wireguard",
+        "wintun", "sing-tun", "singbox", "sing-box", "xray", "v2ray", "hiddify", "clash", "mihomo",
+        "nekobox", "nekoray", "amnezia", "outline", "radmin", "hamachi", "nordlynx", "mullvad", "proton",
+        "cloudflare", "warp", "meta", "tun2socks", "shadowsocks", "happ", "flclash", "v2rayn", "byedpi", "zapret",
+    ];
     STARTS.iter().any(|p| n.starts_with(p)) || HAS.iter().any(|p| n.contains(p))
+}
+
+/// Whether `name` is a Tailscale / tunnel interface that can legitimately hold
+/// a Tailscale `100.64.0.0/10` address (distinguishing Tailscale from cellular
+/// carrier CGNAT on `rmnet*`/`ccmni*`/`pdp*`/`wwan*` interfaces).
+pub fn tailscale_iface(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    n.starts_with("tailscale") || n.starts_with("utun") || n.starts_with("tun") || n.contains("tailscale")
+}
+
+/// True when `(name, ip)` is an active Tailscale address rather than cellular
+/// carrier CGNAT: IPv6 `fd7a:115c:a1e0::/48` is unique to Tailscale, while
+/// IPv4 `100.64.0.0/10` must live on a tunnel/Tailscale interface or an
+/// interface paired with a Tailscale IPv6 address.
+fn is_tailscale_on_iface(name: &str, ip: IpAddr, ts_v6_ifaces: &HashSet<&str>) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V6(v) => is_tailscale_v6(v),
+        IpAddr::V4(v) => is_tailscale_v4(v) && (tailscale_iface(name) || ts_v6_ifaces.contains(name)),
+    }
 }
 
 /// The address this computer reaches the internet from (the interface the
@@ -172,13 +207,18 @@ fn same_prefix(a: u128, b: u128, bits: u8) -> bool {
 /// (IPv4 /8+, IPv6 /16+), plus Tailscale's tailnet (`/10` IPv4, `/48` IPv6)
 /// whenever this device has an active Tailscale interface.
 pub fn subnets_in(ifaces: &[(&str, IpAddr, u8, bool)]) -> Vec<Subnet> {
+    let ts_v6_ifaces: HashSet<&str> = ifaces
+        .iter()
+        .filter(|&&(_, ip, _, usable)| usable && matches!(ip.to_canonical(), IpAddr::V6(v) if is_tailscale_v6(v)))
+        .map(|&(name, ..)| name)
+        .collect();
     let mut out: Vec<Subnet> = Vec::new();
     for &(name, ip, prefix, usable) in ifaces {
         if !usable {
             continue;
         }
         let canon = ip.to_canonical();
-        if is_tailscale(canon) {
+        if is_tailscale_on_iface(name, canon, &ts_v6_ifaces) {
             let sub = match canon {
                 IpAddr::V4(_) => Subnet { ip: IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), prefix: 10 },
                 IpAddr::V6(_) => Subnet { ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0)), prefix: 48 },
@@ -186,6 +226,10 @@ pub fn subnets_in(ifaces: &[(&str, IpAddr, u8, bool)]) -> Vec<Subnet> {
             if !out.contains(&sub) {
                 out.push(sub);
             }
+            continue;
+        }
+        if is_tailscale(canon) {
+            // Carrier CGNAT (`100.64.0.0/10`) on a non-Tailscale interface: never treat as Tailscale or LAN.
             continue;
         }
         if lan_ip_ok(canon) && !virtual_iface(name) && prefix >= if canon.is_ipv4() { 8 } else { 16 } {
@@ -257,18 +301,32 @@ impl NetSnapshot {
 /// This computer's interface addresses: name, address, prefix length,
 /// usable (up and not point-to-point, except active Tailscale tunnels).
 fn local_ifaces() -> Vec<(String, IpAddr, u8, bool)> {
-    if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
+    let raw = if_addrs::get_if_addrs().unwrap_or_default();
+    let is_down = |status: &if_addrs::IfOperStatus| {
+        matches!(
+            status,
+            if_addrs::IfOperStatus::Down | if_addrs::IfOperStatus::NotPresent | if_addrs::IfOperStatus::LowerLayerDown
+        )
+    };
+    let ts_v6_ifaces: HashSet<String> = raw
+        .iter()
+        .filter(|i| !is_down(&i.oper_status) && matches!(i.ip().to_canonical(), IpAddr::V6(v) if is_tailscale_v6(v)))
+        .map(|i| i.name.clone())
+        .collect();
+    raw.into_iter()
         .map(|i| {
-            let down = matches!(i.oper_status, if_addrs::IfOperStatus::Down | if_addrs::IfOperStatus::NotPresent | if_addrs::IfOperStatus::LowerLayerDown);
+            let down = is_down(&i.oper_status);
             let prefix = match &i.addr {
                 if_addrs::IfAddr::V4(a) => a.prefixlen,
                 if_addrs::IfAddr::V6(a) => a.prefixlen,
             };
             let ip = i.ip();
-            let usable = !down && (!i.is_p2p || is_tailscale(ip));
-            (i.name.clone(), ip, prefix, usable)
+            let is_ts = match ip.to_canonical() {
+                IpAddr::V6(v) => is_tailscale_v6(v),
+                IpAddr::V4(v) => is_tailscale_v4(v) && (tailscale_iface(&i.name) || ts_v6_ifaces.contains(&i.name)),
+            };
+            let usable = !down && (!i.is_p2p || is_ts);
+            (i.name, ip, prefix, usable)
         })
         .collect()
 }
@@ -297,11 +355,17 @@ pub fn pick_lan(ifaces: &[(&str, IpAddr, bool)], route: Option<IpAddr>) -> Vec<I
 }
 
 /// Active Tailscale addresses among `ifaces` (name, address, up), IPv4 first.
+/// Rejects carrier CGNAT (`100.64.0.0/10`) on non-Tailscale interfaces.
 pub fn pick_tailscale(ifaces: &[(&str, IpAddr, bool)]) -> Vec<IpAddr> {
+    let ts_v6_ifaces: HashSet<&str> = ifaces
+        .iter()
+        .filter(|&&(_, ip, up)| up && matches!(ip.to_canonical(), IpAddr::V6(v) if is_tailscale_v6(v)))
+        .map(|&(name, ..)| name)
+        .collect();
     let mut out: Vec<(bool, IpAddr)> = ifaces
         .iter()
-        .filter(|(_, ip, up)| *up && is_tailscale(*ip))
-        .map(|(_, ip, _)| {
+        .filter(|&&(name, ip, up)| up && is_tailscale_on_iface(name, ip, &ts_v6_ifaces))
+        .map(|&(_, ip, _)| {
             let c = ip.to_canonical();
             (c.is_ipv6(), c)
         })
@@ -417,12 +481,12 @@ impl Table {
 }
 
 /// This instance's announcement, at its LAN addresses `ips` only.
-pub fn announce(daemon: &ServiceDaemon, name: &str, id: &PublicKey, ring: Option<&str>, kind: MeshKind, port: u16, ips: &[IpAddr]) -> Result<String, String> {
+pub fn announce(daemon: &ServiceDaemon, name: &str, id: &PublicKey, ring: Option<&str>, prev: Option<&str>, kind: MeshKind, port: u16, ips: &[IpAddr]) -> Result<String, String> {
     if ips.is_empty() {
         return Err("no address on the home network".to_owned());
     }
     let host = format!("nikgob-{}.local.", &id.to_string()[..12]);
-    let props = txt_of(id, ring, kind, port);
+    let props = txt_of(id, ring, prev, kind, port);
     let info = ServiceInfo::new(SERVICE, name, &host, ips, port, props.as_slice()).map_err(|e| e.to_string())?;
     let fullname = info.get_fullname().to_owned();
     daemon.register(info).map_err(|e| e.to_string())?;
@@ -449,13 +513,31 @@ mod tests {
     use crate::ring::tests::key;
 
     #[test]
+    fn tunnels_are_filtered_without_hiding_physical_adapters() {
+        for name in [
+            "WinTun", "sing-tun", "SingBox", "sing-box", "Xray", "V2Ray", "Hiddify", "Clash", "mihomo",
+            "NekoBox", "NekoRay", "Amnezia", "Outline", "Radmin", "Hamachi", "NordLynx", "Mullvad", "Proton",
+            "Cloudflare", "WARP", "Meta", "tun2socks", "Shadowsocks", "Happ", "FlClash", "v2rayN", "ByeDPI", "zapret",
+        ] {
+            assert!(virtual_iface(name), "{name}");
+        }
+        for name in [
+            "Wi-Fi", "Ethernet", "Ethernet 2", "eth0", "wlan0", "en0", "enp3s0", "wlp2s0",
+            "Realtek PCIe GbE", "Intel Wi-Fi 6", "MediaTek Wi-Fi",
+        ] {
+            assert!(!virtual_iface(name), "{name}");
+        }
+    }
+
+    #[test]
     fn the_txt_round_trips_and_strangers_are_skipped() {
         let id = key(3).public();
-        let txt: HashMap<String, String> = txt_of(&id, None, MeshKind::Pi, 47220).into_iter().collect();
+        let txt: HashMap<String, String> = txt_of(&id, None, None, MeshKind::Pi, 47220).into_iter().collect();
         let parsed = parse_txt(|k| txt.get(k).cloned()).unwrap();
-        assert_eq!(parsed, Txt { id, ring: None, kind: MeshKind::Pi, port: 47220 });
-        let txt: HashMap<String, String> = txt_of(&id, Some("a1b2c3d4"), MeshKind::Pc, 1).into_iter().collect();
+        assert_eq!(parsed, Txt { id, ring: None, prev: None, kind: MeshKind::Pi, port: 47220 });
+        let txt: HashMap<String, String> = txt_of(&id, Some("a1b2c3d4"), Some("11223344"), MeshKind::Pc, 1).into_iter().collect();
         assert_eq!(parse_txt(|k| txt.get(k).cloned()).unwrap().ring.as_deref(), Some("a1b2c3d4"));
+        assert_eq!(parse_txt(|k| txt.get(k).cloned()).unwrap().prev.as_deref(), Some("11223344"));
         let mut other = txt.clone();
         other.insert("v".into(), "2".into());
         assert_eq!(parse_txt(|k| other.get(k).cloned()), None, "another version");
@@ -482,7 +564,7 @@ mod tests {
     fn the_table_keeps_one_entry_a_device_and_asks_about_stale_ones() {
         let me = key(2).public();
         let pi = key(3).public();
-        let txt = Txt { id: pi, ring: None, kind: MeshKind::Pi, port: 47220 };
+        let txt = Txt { id: pi, ring: None, prev: None, kind: MeshKind::Pi, port: 47220 };
         let mut t = Table::default();
         let t0 = Instant::now();
         let ips = vec!["192.168.0.157".parse().unwrap()];
@@ -605,5 +687,42 @@ mod tests {
         assert!(ts_only.lan_addrs.is_empty());
         assert_eq!(ts_only.mesh_addrs, [ip("100.101.1.2")]);
         assert_eq!(ts_only.lan_ip, Some(ip("100.101.1.2")));
+    }
+
+    #[test]
+    fn cellular_cgnat_and_modem_ifaces_are_never_treated_as_tailscale_or_home_lan() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        for name in ["rmnet0", "rmnet_data0", "v4-rmnet_data1", "ccmni0", "pdp_ip0", "wwan0", "clat4", "radio0", "epdg0"] {
+            assert!(virtual_iface(name), "{name}");
+            assert!(!tailscale_iface(name), "{name}");
+        }
+        // Cellular CGNAT (100.64/10) + cellular RFC-1918 (10/8) on Android modem interfaces.
+        let lte_only = [
+            ("rmnet_data0", ip("100.72.14.9"), 32, true),
+            ("v4-rmnet_data0", ip("10.42.0.5"), 24, true),
+            ("ccmni0", ip("100.64.1.2"), 32, true),
+            ("clat4", ip("192.0.0.4"), 32, true),
+        ];
+        let snap = NetSnapshot::from_ifaces(&lte_only, Some(ip("10.42.0.5")));
+        assert!(snap.lan_addrs.is_empty(), "{snap:?}");
+        assert!(snap.mesh_addrs.is_empty(), "{snap:?}");
+        assert!(snap.lan_subnets.is_empty(), "{snap:?}");
+        assert_eq!(snap.lan_ip, None);
+
+        // Real Tailscale on tun0 / utun3 / tailscale0 or paired with fd7a:115c:a1e0::/48 still works.
+        for iface in ["tailscale0", "tun0", "utun3", "Tailscale Tunnel"] {
+            let ts = NetSnapshot::from_ifaces(&[(iface, ip("100.101.1.2"), 32, true)], None);
+            assert_eq!(ts.mesh_addrs, [ip("100.101.1.2")], "{iface}");
+            assert_eq!(ts.lan_subnets.len(), 1, "{iface}");
+        }
+        let paired_v6 = NetSnapshot::from_ifaces(
+            &[
+                ("mesh0", ip("100.101.1.2"), 32, true),
+                ("mesh0", ip("fd7a:115c:a1e0::2"), 128, true),
+            ],
+            None,
+        );
+        assert_eq!(paired_v6.mesh_addrs, [ip("100.101.1.2"), ip("fd7a:115c:a1e0::2")]);
+        assert_eq!(paired_v6.lan_subnets.len(), 2);
     }
 }

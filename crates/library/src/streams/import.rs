@@ -23,11 +23,13 @@
 //!   service is ever returned by [`Library::external_ids`]: unknown
 //!   services are skipped there.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use nikgob_core::model::{
     Event, EventId, EventType, LikeTarget, Palette, ReleaseId, Track, TrackId, UnixMs, Uuid,
 };
 use nikgob_core::streaming::{AlbumRef, ArtistRef, EntityKind, Service, StreamTrack};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{credit_for, linked, parse, refresh_in_library, release_for, upsert_stream_track_in};
 use crate::catalog::upsert_track_in;
@@ -42,6 +44,28 @@ pub(crate) const SEEN_SERVICE: &str = "seen";
 const IMPORT_SERVICE: &str = "import";
 /// Pseudo service of the marks of songs saved in a service's library.
 pub(crate) const SAVED_SERVICE: &str = "saved";
+/// One-time repair key for deduplicating overlapping Spotify Account Data
+/// (`StreamingHistory_music_*.json`, minute-precision) vs Extended Streaming
+/// History (`Streaming_History_Audio_*.json`, second-precision) plays.
+const SPOTIFY_OVERLAP_REPAIR_KEY: &str = "spotify_history_overlap_dedup.v1";
+const SPOTIFY_HISTORY_CTX: &str = "import:spotify_history";
+const SPOTIFY_ACCOUNT_HISTORY_CTX: &str = "import:spotify_history_account";
+const YOUTUBE_HISTORY_CTX: &str = "import:youtube_history";
+const YOUTUBE_TAKEOUT_CTX: &str = "import:youtube_takeout";
+const YOUTUBE_RECENT_CTX: &str = "import:youtube_recent";
+const MINUTE_MS: i64 = 60_000;
+const DAY_MS: i64 = 86_400_000;
+/// Window (±5 min) within which a real local play deduplicates an exact-timestamp
+/// YouTube Takeout play of the same song.
+const YT_LOCAL_OVERLAP_MS: i64 = 5 * 60_000;
+/// Sub-2 s rounding tolerance for deduplicating Takeout HTML (second precision)
+/// against Takeout JSON (millisecond precision) for the same play.
+const YT_TAKEOUT_DUP_MS: i64 = 2_000;
+/// Account Data's `old_play` always marks plays >= 30s as `Complete`.
+const ACCOUNT_COMPLETE_FLOOR_MS: u32 = 30_000;
+/// Minimum Tier-1 (`>= 60s`) overlap matches required before Tier-2 (`< 60s`)
+/// deduplicates legacy untagged Account Data rows on non-`seen` tracks.
+const TIER2_MIN_EVIDENCE: usize = 5;
 
 /// Every mark of a song saved in a service's library: the service, the
 /// song's id there and its track (the user-data export).
@@ -82,7 +106,7 @@ pub struct MatchRow {
     pub duration_ms: Option<u32>,
 }
 /// Prefix of the cache keys in `meta`.
-const CACHE_PREFIX: &str = "cache.";
+pub(super) const CACHE_PREFIX: &str = "cache.";
 
 /// `meta` key of [`Library::drop_imported_non_music`].
 pub(crate) const NON_MUSIC_KEY: &str = "imported_non_music_entries_dropped.v1";
@@ -226,18 +250,534 @@ fn by_name(conn: &rusqlite::Connection, artist: &str, title: &str) -> Result<Opt
         .optional()?)
 }
 
+fn has_any_source(conn: &Connection, track: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM source WHERE track_id = ?1)",
+        [track],
+        |r| r.get(0),
+    )?)
+}
+
+/// Primary artist key extracted from `artist_credit` JSON or `artist_display`,
+/// folded via `sort_key` for song-identity matching across `seen` and Spotify tracks.
+fn primary_artist_key(credit_json: &str, display: &str) -> String {
+    if let Ok(credit) = serde_json::from_str::<nikgob_core::model::ArtistCredit>(credit_json)
+        && let Some(first) = credit.0.first()
+    {
+        let k = sort_key(&first.name);
+        if !k.is_empty() {
+            return k;
+        }
+    }
+    let head = display
+        .split([',', '&'])
+        .next()
+        .unwrap_or(display)
+        .trim();
+    sort_key(head)
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpotifyTrackMeta {
+    title_key: String,
+    artist_key: String,
+    recording_id: Option<String>,
+    is_seen_only: bool,
+}
+
+impl SpotifyTrackMeta {
+    fn same_song(&self, a: TrackId, other: &Self, b: TrackId) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.recording_id.is_some() && self.recording_id == other.recording_id {
+            return true;
+        }
+        !self.title_key.is_empty()
+            && self.title_key == other.title_key
+            && !self.artist_key.is_empty()
+            && self.artist_key == other.artist_key
+    }
+}
+
+fn load_track_meta(conn: &Connection, ids: impl IntoIterator<Item = TrackId>) -> Result<HashMap<TrackId, SpotifyTrackMeta>> {
+    let mut out = HashMap::new();
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.title_key, t.artist_credit, t.artist_display,
+                (SELECT rl.recording FROM recording_link rl WHERE rl.track_id = t.id LIMIT 1),
+                (EXISTS(SELECT 1 FROM external_id x WHERE x.kind = 'track' AND x.local_id = t.id AND x.service = ?2)
+                 AND NOT EXISTS(SELECT 1 FROM source s WHERE s.track_id = t.id))
+           FROM track t
+          WHERE t.id = ?1",
+    )?;
+    for id in ids {
+        if out.contains_key(&id) {
+            continue;
+        }
+        let meta = stmt
+            .query_row(params![id.to_string(), SEEN_SERVICE], |r| {
+                let title_key: String = r.get(0)?;
+                let credit: String = r.get(1)?;
+                let display: String = r.get(2)?;
+                let recording_id: Option<String> = r.get(3)?;
+                let is_seen_only: bool = r.get(4)?;
+                Ok(SpotifyTrackMeta {
+                    title_key,
+                    artist_key: primary_artist_key(&credit, &display),
+                    recording_id,
+                    is_seen_only,
+                })
+            })
+            .optional()?
+            .unwrap_or_default();
+        out.insert(id, meta);
+    }
+    Ok(out)
+}
+
+/// Resolves every `TrackId` in `ids` to all live `TrackId`s in the database
+/// representing the same song: itself, any `recording_link` sibling, and any
+/// live track with matching non-empty `(title_key, primary_artist_key)`.
+fn find_equivalent_tracks_in(
+    conn: &Connection,
+    ids: impl IntoIterator<Item = TrackId>,
+) -> Result<HashMap<TrackId, HashSet<TrackId>>> {
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if seen.insert(id) {
+            unique.push(id);
+        }
+    }
+    let meta = load_track_meta(conn, unique.iter().copied())?;
+    let mut rec_stmt = conn.prepare_cached(
+        "SELECT b.track_id
+           FROM recording_link a
+           JOIN recording_link b ON b.recording = a.recording
+          WHERE a.track_id = ?1",
+    )?;
+    let mut title_stmt = conn.prepare_cached(
+        "SELECT id, artist_credit, artist_display
+           FROM track
+          WHERE title_key = ?1 AND deleted_at IS NULL",
+    )?;
+    let mut out = HashMap::with_capacity(unique.len());
+    for id in unique {
+        let mut set = HashSet::from([id]);
+        {
+            let rows = rec_stmt.query_map([id.to_string()], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                if let Ok(sib) = parse::<TrackId>(&row?) {
+                    set.insert(sib);
+                }
+            }
+        }
+        if let Some(m) = meta.get(&id)
+            && !m.title_key.is_empty()
+            && !m.artist_key.is_empty()
+        {
+            let rows = title_stmt.query_map([&m.title_key], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (cand_str, credit, display) = row?;
+                if primary_artist_key(&credit, &display) == m.artist_key
+                    && let Ok(sib) = parse::<TrackId>(&cand_str)
+                {
+                    set.insert(sib);
+                }
+            }
+        }
+        out.insert(id, set);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+struct StoredSpotifyPlay {
+    start_id: Option<String>,
+    end_id: String,
+    track_id: TrackId,
+    end_ts: i64,
+    ms_played: u32,
+    end_type: EventType,
+    is_account_ctx: bool,
+}
+
+impl StoredSpotifyPlay {
+    fn can_be_account(&self) -> bool {
+        self.end_ts.rem_euclid(MINUTE_MS) == 0
+            && (self.is_account_ctx
+                || self.ms_played < ACCOUNT_COMPLETE_FLOOR_MS
+                || self.end_type == EventType::Complete)
+    }
+
+    fn strictly_richer_than(
+        &self,
+        e_meta: &SpotifyTrackMeta,
+        other: &Self,
+        a_meta: &SpotifyTrackMeta,
+    ) -> bool {
+        if self.is_account_ctx {
+            return false;
+        }
+        other.is_account_ctx
+            || self.end_ts.rem_euclid(MINUTE_MS) != 0
+            || (a_meta.is_seen_only && !e_meta.is_seen_only)
+            || (other.end_type == EventType::Complete && self.end_type == EventType::Skip)
+    }
+}
+
+/// Loads imported Spotify `(Start, Complete|Skip)` play pairs from `event`
+/// (optionally restricted to `end_ts` inside `window`). Richer end events
+/// (Extended / non-`:00` / `Skip`) claim shared `Start` events first so a
+/// `:00` `Skip` vs `Complete` collision on the same `track_id` never deletes
+/// the surviving Extended play's `Start` row.
+fn load_stored_spotify_plays(
+    conn: &Connection,
+    window: Option<(i64, i64)>,
+) -> Result<Vec<StoredSpotifyPlay>> {
+    let mut ends: Vec<(String, i64, TrackId, EventType, u32, bool)> = Vec::new();
+    let mut min_start_ts = i64::MAX;
+    let mut max_start_ts = i64::MIN;
+    {
+        let mut stmt = if window.is_some() {
+            conn.prepare_cached(
+                "SELECT id, ts, track_id, type, position_ms, context_id
+                   FROM event
+                  WHERE device = 'import'
+                    AND source_kind = 'spotify'
+                    AND context_id IN (?1, ?2)
+                    AND type IN ('complete', 'skip')
+                    AND position_ms IS NOT NULL
+                    AND ts >= ?3 AND ts <= ?4
+                  ORDER BY ts, id",
+            )?
+        } else {
+            conn.prepare_cached(
+                "SELECT id, ts, track_id, type, position_ms, context_id
+                   FROM event
+                  WHERE device = 'import'
+                    AND source_kind = 'spotify'
+                    AND context_id IN (?1, ?2)
+                    AND type IN ('complete', 'skip')
+                    AND position_ms IS NOT NULL
+                  ORDER BY ts, id",
+            )?
+        };
+        let map_row = |r: &rusqlite::Row<'_>| {
+            let id: String = r.get(0)?;
+            let ts: i64 = r.get(1)?;
+            let track_str: String = r.get(2)?;
+            let kind_str: String = r.get(3)?;
+            let pos: i64 = r.get(4)?;
+            let ctx: String = r.get(5)?;
+            Ok((id, ts, track_str, kind_str, pos, ctx))
+        };
+        let rows: Vec<_> = match window {
+            Some((lo, hi)) => stmt
+                .query_map(
+                    params![SPOTIFY_HISTORY_CTX, SPOTIFY_ACCOUNT_HISTORY_CTX, lo, hi],
+                    map_row,
+                )?
+                .collect::<rusqlite::Result<_>>()?,
+            None => stmt
+                .query_map(params![SPOTIFY_HISTORY_CTX, SPOTIFY_ACCOUNT_HISTORY_CTX], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        for (id, ts, track_str, kind_str, pos, ctx) in rows {
+            let Ok(track_id) = parse::<TrackId>(&track_str) else { continue };
+            let Some(end_type) = EventType::parse(&kind_str) else { continue };
+            let ms = u32::try_from(pos.max(0)).unwrap_or(u32::MAX);
+            let start_ts = ts.saturating_sub(i64::from(ms));
+            min_start_ts = min_start_ts.min(start_ts);
+            max_start_ts = max_start_ts.max(start_ts);
+            ends.push((id, ts, track_id, end_type, ms, ctx == SPOTIFY_ACCOUNT_HISTORY_CTX));
+        }
+    }
+    if ends.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut starts: HashMap<(TrackId, i64), VecDeque<String>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, ts, track_id
+               FROM event
+              WHERE device = 'import'
+                AND source_kind = 'spotify'
+                AND context_id IN (?1, ?2)
+                AND type = 'start'
+                AND ts >= ?3 AND ts <= ?4
+              ORDER BY ts, id",
+        )?;
+        let rows = stmt.query_map(
+            params![SPOTIFY_HISTORY_CTX, SPOTIFY_ACCOUNT_HISTORY_CTX, min_start_ts, max_start_ts],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+        )?;
+        for row in rows {
+            let (id, ts, track_str) = row?;
+            let Ok(track_id) = parse::<TrackId>(&track_str) else { continue };
+            starts.entry((track_id, ts)).or_default().push_back(id);
+        }
+    }
+
+    // Assign shared `start` rows to richer (Extended / non-:00 / Skip) end
+    // rows first so removing a duplicate Account `complete` row never deletes
+    // a shared Extended `start` row.
+    ends.sort_by_key(|(_, ts, _, kind, _, is_acct)| {
+        (
+            *is_acct,
+            ts.rem_euclid(MINUTE_MS) == 0,
+            *kind != EventType::Skip,
+            *ts,
+        )
+    });
+
+    let mut out = Vec::with_capacity(ends.len());
+    for (end_id, end_ts, track_id, end_type, ms_played, is_account_ctx) in ends {
+        let start_ts = end_ts.saturating_sub(i64::from(ms_played));
+        let start_id = starts
+            .get_mut(&(track_id, start_ts))
+            .and_then(VecDeque::pop_front);
+        out.push(StoredSpotifyPlay {
+            start_id,
+            end_id,
+            track_id,
+            end_ts,
+            ms_played,
+            end_type,
+            is_account_ctx,
+        });
+    }
+    Ok(out)
+}
+
+/// Drops a `seen`-only placeholder track when it no longer has any events,
+/// sources, likes, or playlist entries (left behind after upgrading/removing
+/// duplicate Account Data plays).
+fn drop_orphan_seen_track_in(conn: &Connection, track_id: TrackId) -> Result<()> {
+    let tid = track_id.to_string();
+    let orphan: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM track WHERE id = ?1)
+            AND EXISTS(SELECT 1 FROM external_id WHERE kind = 'track' AND local_id = ?1 AND service = ?2)
+            AND NOT EXISTS(SELECT 1 FROM source WHERE track_id = ?1)
+            AND NOT EXISTS(SELECT 1 FROM event WHERE track_id = ?1)
+            AND NOT EXISTS(SELECT 1 FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0)
+            AND NOT EXISTS(SELECT 1 FROM playlist_entry WHERE track_id = ?1 AND deleted = 0)",
+        params![&tid, SEEN_SERVICE],
+        |r| r.get(0),
+    )?;
+    if !orphan {
+        return Ok(());
+    }
+    let artists: Vec<String> = {
+        let mut stmt = conn.prepare_cached("SELECT artist_id FROM track_artist WHERE track_id = ?1")?;
+        let rows = stmt.query_map([&tid], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    conn.execute("DELETE FROM external_id WHERE kind = 'track' AND local_id = ?1", [&tid])?;
+    conn.execute("DELETE FROM track_artist WHERE track_id = ?1", [&tid])?;
+    conn.execute("DELETE FROM track WHERE id = ?1", [&tid])?;
+    for a in artists {
+        crate::repairs::drop_orphan_artist_in(conn, &a)?;
+    }
+    Ok(())
+}
+
+/// Rebuilds `stats_daily` from the cleaned `event` log.
+fn rebuild_stats_daily_in(conn: &Connection) -> Result<()> {
+    conn.execute("DELETE FROM stats_daily", [])?;
+    conn.execute(
+        "INSERT OR REPLACE INTO stats_daily (day, plays, completes, skips, early_skips, listened_ms)
+         SELECT
+             e.ts / 86400000 AS day,
+             coalesce(SUM(e.type = 'start'), 0) AS plays,
+             coalesce(SUM(e.type = 'complete'), 0) AS completes,
+             coalesce(SUM(e.type = 'skip'), 0) AS skips,
+             coalesce(SUM(e.type = 'skip' AND coalesce(e.position_ms, 0) < 30000), 0) AS early_skips,
+             coalesce(SUM(
+                 CASE
+                     WHEN e.type = 'complete' THEN MAX(0, coalesce(t.duration_ms, e.position_ms, 0))
+                     WHEN e.type = 'skip' THEN MAX(0, coalesce(e.position_ms, 0))
+                     ELSE 0
+                 END
+             ), 0) AS listened_ms
+         FROM event e
+         LEFT JOIN track t ON t.id = e.track_id
+         WHERE coalesce(e.actor, 'owner') <> 'guest'
+           AND e.type IN ('start', 'complete', 'skip')
+         GROUP BY day",
+        [],
+    )?;
+    Ok(())
+}
+
+fn dedup_spotify_history_overlap_in(tx: &Connection) -> Result<(usize, usize)> {
+    let plays = load_stored_spotify_plays(tx, None)?;
+    if plays.len() < 2 {
+        return Ok((0, 0));
+    }
+    let meta = load_track_meta(tx, plays.iter().map(|p| p.track_id))?;
+    let mut ext_buckets: HashMap<(u32, i64), Vec<usize>> = HashMap::new();
+    for (idx, p) in plays.iter().enumerate() {
+        if !p.is_account_ctx {
+            ext_buckets
+                .entry((p.ms_played, p.end_ts.div_euclid(MINUTE_MS)))
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut consumed = vec![false; plays.len()];
+    let mut to_delete: Vec<usize> = Vec::new();
+    let mut tier1_matches = 0usize;
+    let mut min_window_ts = i64::MAX;
+    let mut max_window_ts = i64::MIN;
+
+    let find_match = |a_idx: usize, consumed: &[bool]| -> Option<usize> {
+        let a = &plays[a_idx];
+        let a_meta = &meta[&a.track_id];
+        let m = a.end_ts.div_euclid(MINUTE_MS);
+        // Priority 1: floor minute (or exact :00 match); Priority 2: ceil minute.
+        for (bucket, require_non_zero_sec) in [(m, false), (m - 1, true)] {
+            if let Some(cands) = ext_buckets.get(&(a.ms_played, bucket)) {
+                for &e_idx in cands {
+                    if e_idx == a_idx || consumed[e_idx] {
+                        continue;
+                    }
+                    let e = &plays[e_idx];
+                    if require_non_zero_sec && e.end_ts.rem_euclid(MINUTE_MS) == 0 {
+                        continue;
+                    }
+                    let e_meta = &meta[&e.track_id];
+                    if a_meta.same_song(a.track_id, e_meta, e.track_id)
+                        && e.strictly_richer_than(e_meta, a, a_meta)
+                    {
+                        return Some(e_idx);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    // Tier 1 (`ms_played >= 60_000`): physically impossible for two genuine
+    // >= 60 s plays of the same song to end within < 60 s with identical ms.
+    let mut tier1_cands: Vec<usize> = plays
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.can_be_account() && p.ms_played >= 60_000)
+        .map(|(i, _)| i)
+        .collect();
+    tier1_cands.sort_by_key(|&i| {
+        let p = &plays[i];
+        (!p.is_account_ctx, !meta[&p.track_id].is_seen_only, p.end_ts)
+    });
+    for a_idx in tier1_cands {
+        if consumed[a_idx] {
+            continue;
+        }
+        if let Some(e_idx) = find_match(a_idx, &consumed) {
+            consumed[a_idx] = true;
+            consumed[e_idx] = true;
+            to_delete.push(a_idx);
+            tier1_matches += 1;
+            let ts = plays[a_idx].end_ts;
+            min_window_ts = min_window_ts.min(ts);
+            max_window_ts = max_window_ts.max(ts);
+        }
+    }
+
+    // Tier 2 (`ms_played < 60_000`): run for explicitly tagged/seen Account
+    // rows, or for legacy untagged rows strictly inside a Tier-1-proven
+    // overlap window (`>= TIER2_MIN_EVIDENCE` matches).
+    let mut tier2_cands: Vec<usize> = plays
+        .iter()
+        .enumerate()
+        .filter(|&(i, p)| {
+            if consumed[i] || !p.can_be_account() || p.ms_played >= 60_000 {
+                return false;
+            }
+            p.is_account_ctx
+                || meta[&p.track_id].is_seen_only
+                || (tier1_matches >= TIER2_MIN_EVIDENCE
+                    && p.end_ts >= min_window_ts.saturating_sub(DAY_MS)
+                    && p.end_ts <= max_window_ts.saturating_add(DAY_MS))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    tier2_cands.sort_by_key(|&i| {
+        let p = &plays[i];
+        (!p.is_account_ctx, !meta[&p.track_id].is_seen_only, p.end_ts)
+    });
+    for a_idx in tier2_cands {
+        if consumed[a_idx] {
+            continue;
+        }
+        if let Some(e_idx) = find_match(a_idx, &consumed) {
+            consumed[a_idx] = true;
+            consumed[e_idx] = true;
+            to_delete.push(a_idx);
+        }
+    }
+
+    if to_delete.is_empty() {
+        return Ok((0, 0));
+    }
+
+    let mut touched_seen: HashSet<TrackId> = HashSet::new();
+    for &a_idx in &to_delete {
+        let p = &plays[a_idx];
+        if let Some(sid) = &p.start_id {
+            tx.execute("DELETE FROM event WHERE id = ?1", [sid])?;
+        }
+        tx.execute("DELETE FROM event WHERE id = ?1", [&p.end_id])?;
+        if meta[&p.track_id].is_seen_only {
+            touched_seen.insert(p.track_id);
+        }
+    }
+    for tid in touched_seen {
+        drop_orphan_seen_track_in(tx, tid)?;
+    }
+    rebuild_stats_daily_in(tx)?;
+    crate::events::edited();
+    let n = to_delete.len();
+    Ok((n, n))
+}
+
 impl Library {
     /// The library tracks of stream tracks, created (outside the library)
     /// only when missing. Unlike [`Self::upsert_stream_tracks`], a track the
     /// library knows by its remote id keeps its metadata: an export file has
-    /// less of it than the service gave earlier.
+    /// less of it than the service gave earlier. When a `seen`-only placeholder
+    /// track from an earlier Account Data import matches `(service, artist, title)`,
+    /// it is upgraded in place so Extended and Account Data plays share one track.
     pub fn ensure_stream_tracks(&self, tracks: &[StreamTrack]) -> Result<Vec<TrackId>> {
         self.write(|tx| {
             tracks
                 .iter()
                 .map(|t| match linked(tx, "track", t.id.service, EntityKind::Track, &t.id.id)? {
                     Some(id) => parse(&id),
-                    None => upsert_stream_track_in(tx, t, None),
+                    None => {
+                        let artist = t.artists.first().map(|a| a.name.as_str()).unwrap_or("");
+                        let seen_target = if !artist.is_empty() && !t.title.trim().is_empty() {
+                            let key = seen_key(t.id.service, artist, &t.title);
+                            match key_local(tx, SEEN_SERVICE, EntityKind::Track, &key)? {
+                                Some(id) if super::exists(tx, "track", &id)? && !has_any_source(tx, &id)? => {
+                                    tx.execute(
+                                        "DELETE FROM external_id WHERE service = ?1 AND kind = 'track' AND local_id = ?2",
+                                        params![SEEN_SERVICE, &id],
+                                    )?;
+                                    Some(parse(&id)?)
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        upsert_stream_track_in(self, tx, t, seen_target)
+                    }
                 })
                 .collect()
         })
@@ -305,83 +845,692 @@ impl Library {
         })
     }
 
+    /// Stores imported Spotify plays `(start, end, minute_precision)` while
+    /// preventing overlap double-counting between Account Data (`Minute`,
+    /// `:00`-truncated `endTime`) and Extended Streaming History (`Exact`,
+    /// second-precision `ts`) regardless of import order:
+    /// - Importing Account Data after Extended skips coarse plays that match
+    ///   an existing exact play 1-to-1 (same song, exact `ms_played`, minute
+    ///   rounding window).
+    /// - Importing Extended after Account Data upgrades/replaces the matching
+    ///   coarse Account `(start, end)` pair in place with the richer Extended
+    ///   pair and cleans up any orphaned `seen`-only placeholder tracks.
+    /// Returns the number of newly added plays (upgrades do not double-count).
+    pub fn import_spotify_plays(&self, plays: &[(Event, Option<Event>, bool)]) -> Result<usize> {
+        if plays.is_empty() {
+            return Ok(0);
+        }
+        self.write(|tx| {
+            let mut min_end = i64::MAX;
+            let mut max_end = i64::MIN;
+            for (s, e, _) in plays {
+                let ts = e.as_ref().map_or(s.ts, |end| end.ts);
+                min_end = min_end.min(ts);
+                max_end = max_end.max(ts);
+            }
+            let window = (
+                min_end.saturating_sub(2 * MINUTE_MS),
+                max_end.saturating_add(2 * MINUTE_MS),
+            );
+            let mut stored = load_stored_spotify_plays(tx, Some(window))?;
+            let all_track_ids = stored
+                .iter()
+                .map(|p| p.track_id)
+                .chain(plays.iter().map(|(s, _, _)| s.track_id));
+            let meta = load_track_meta(tx, all_track_ids)?;
+
+            let mut exact_buckets: HashMap<(u32, i64), Vec<usize>> = HashMap::new();
+            let mut coarse_buckets: HashMap<(u32, i64), Vec<usize>> = HashMap::new();
+            for (idx, p) in stored.iter().enumerate() {
+                let b = p.end_ts.div_euclid(MINUTE_MS);
+                if p.can_be_account() {
+                    coarse_buckets.entry((p.ms_played, b)).or_default().push(idx);
+                }
+                if !p.is_account_ctx {
+                    exact_buckets.entry((p.ms_played, b)).or_default().push(idx);
+                }
+            }
+            let mut consumed = vec![false; stored.len()];
+            let mut exists_stmt = tx.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE track_id = ?1 AND ts = ?2 AND type = ?3)",
+            )?;
+            let mut new_plays = 0usize;
+            let mut upgraded_any = false;
+            let mut orphan_seen: HashSet<TrackId> = HashSet::new();
+
+            for (start_ev, end_ev, minute_precision) in plays {
+                let tid_str = start_ev.track_id.to_string();
+                let start_known: bool = exists_stmt.query_row(
+                    params![&tid_str, start_ev.ts, start_ev.event_type.as_str()],
+                    |r| r.get(0),
+                )?;
+                let end_known: bool = match end_ev {
+                    Some(end) => exists_stmt.query_row(
+                        params![&tid_str, end.ts, end.event_type.as_str()],
+                        |r| r.get(0),
+                    )?,
+                    None => true,
+                };
+                if start_known && end_known {
+                    continue;
+                }
+
+                let inc_meta = &meta[&start_ev.track_id];
+                if *minute_precision {
+                    // Account Data play: skip if an exact Extended play already covers it.
+                    if let Some(end) = end_ev
+                        && end.ts.rem_euclid(MINUTE_MS) == 0
+                        && let Some(ms) = end.position_ms
+                    {
+                        let m = end.ts.div_euclid(MINUTE_MS);
+                        let mut matched_exact = None;
+                        'search_exact: for (bucket, require_non_zero_sec) in [(m, false), (m - 1, true)] {
+                            if let Some(cands) = exact_buckets.get(&(ms, bucket)) {
+                                for &e_idx in cands {
+                                    if consumed[e_idx] {
+                                        continue;
+                                    }
+                                    let e = &stored[e_idx];
+                                    if require_non_zero_sec && e.end_ts.rem_euclid(MINUTE_MS) == 0 {
+                                        continue;
+                                    }
+                                    let e_meta = &meta[&e.track_id];
+                                    if inc_meta.same_song(start_ev.track_id, e_meta, e.track_id) {
+                                        matched_exact = Some(e_idx);
+                                        break 'search_exact;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(e_idx) = matched_exact {
+                            consumed[e_idx] = true;
+                            continue;
+                        }
+                    }
+                    if insert_event(tx, start_ev)? {
+                        new_plays += 1;
+                        if let Some(end) = end_ev {
+                            let _ = insert_event(tx, end)?;
+                            let idx = stored.len();
+                            let ms = end.position_ms.unwrap_or(0);
+                            stored.push(StoredSpotifyPlay {
+                                start_id: Some(start_ev.id.to_string()),
+                                end_id: end.id.to_string(),
+                                track_id: start_ev.track_id,
+                                end_ts: end.ts,
+                                ms_played: ms,
+                                end_type: end.event_type,
+                                is_account_ctx: true,
+                            });
+                            consumed.push(false);
+                            coarse_buckets
+                                .entry((ms, end.ts.div_euclid(MINUTE_MS)))
+                                .or_default()
+                                .push(idx);
+                        }
+                    }
+                    continue;
+                }
+
+                // Extended play: upgrade any matching coarse Account Data play in place.
+                let mut upgraded = false;
+                if let Some(end) = end_ev
+                    && let Some(ms) = end.position_ms
+                {
+                    let floor_m = end.ts.div_euclid(MINUTE_MS);
+                    let has_sec = end.ts.rem_euclid(MINUTE_MS) != 0;
+                    let buckets: &[(i64, bool)] = if has_sec {
+                        &[(floor_m, false), (floor_m + 1, false)]
+                    } else {
+                        &[(floor_m, true)]
+                    };
+                    let mut matched_coarse = None;
+                    'search_coarse: for &(bucket, need_richer_marker) in buckets {
+                        if let Some(cands) = coarse_buckets.get(&(ms, bucket)) {
+                            for &a_idx in cands {
+                                if consumed[a_idx] {
+                                    continue;
+                                }
+                                let a = &stored[a_idx];
+                                let a_meta = &meta[&a.track_id];
+                                if !inc_meta.same_song(start_ev.track_id, a_meta, a.track_id) {
+                                    continue;
+                                }
+                                let richer = !need_richer_marker
+                                    || a.is_account_ctx
+                                    || (a_meta.is_seen_only && !inc_meta.is_seen_only)
+                                    || (a.end_type == EventType::Complete && end.event_type == EventType::Skip);
+                                if richer {
+                                    matched_coarse = Some(a_idx);
+                                    break 'search_coarse;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(a_idx) = matched_coarse {
+                        consumed[a_idx] = true;
+                        let old = &stored[a_idx];
+                        if let Some(sid) = &old.start_id {
+                            tx.execute("DELETE FROM event WHERE id = ?1", [sid])?;
+                        }
+                        tx.execute("DELETE FROM event WHERE id = ?1", [&old.end_id])?;
+                        if meta[&old.track_id].is_seen_only && old.track_id != start_ev.track_id {
+                            orphan_seen.insert(old.track_id);
+                        }
+                        upgraded = true;
+                        upgraded_any = true;
+                    }
+                }
+
+                let inserted_start = insert_event(tx, start_ev)?;
+                if let Some(end) = end_ev {
+                    let end_known: bool = exists_stmt.query_row(
+                        params![&tid_str, end.ts, end.event_type.as_str()],
+                        |r| r.get(0),
+                    )?;
+                    if !end_known {
+                        let _ = insert_event(tx, end)?;
+                    }
+                    let idx = stored.len();
+                    let ms = end.position_ms.unwrap_or(0);
+                    stored.push(StoredSpotifyPlay {
+                        start_id: Some(start_ev.id.to_string()),
+                        end_id: end.id.to_string(),
+                        track_id: start_ev.track_id,
+                        end_ts: end.ts,
+                        ms_played: ms,
+                        end_type: end.event_type,
+                        is_account_ctx: false,
+                    });
+                    consumed.push(false);
+                    exact_buckets
+                        .entry((ms, end.ts.div_euclid(MINUTE_MS)))
+                        .or_default()
+                        .push(idx);
+                }
+                if inserted_start && !upgraded {
+                    new_plays += 1;
+                }
+            }
+            drop(exists_stmt);
+            for tid in orphan_seen {
+                drop_orphan_seen_track_in(tx, tid)?;
+            }
+            if upgraded_any {
+                crate::events::edited();
+            }
+            Ok(new_plays)
+        })
+    }
+
+    /// One-time repair (`spotify_history_overlap_dedup.v1`): removes coarse
+    /// minute-precision Spotify Account Data plays that duplicate second-precision
+    /// Extended Streaming History plays already stored in the database, cleans up
+    /// orphaned `seen`-only placeholder tracks, and rebuilds `stats_daily` while
+    /// keeping every legitimate repeat play and non-overlapping Account Data play.
+    pub fn dedup_spotify_history_overlap(&self) -> Result<usize> {
+        Ok(self
+            .repair(SPOTIFY_OVERLAP_REPAIR_KEY, |tx| dedup_spotify_history_overlap_in(tx))?
+            .unwrap_or(0))
+    }
+
+    /// Stores exact-timestamp YouTube / YouTube Music Takeout plays `(start, end)`
+    /// with full order-independent deduplication:
+    /// - Canonicalizes equivalent HTML (second-precision `.000`) and JSON
+    ///   (millisecond-precision) representations within the batch before DB
+    ///   matching, preserving the higher-precision timestamp so repeated
+    ///   imports of combined HTML+JSON exports add zero duplicates.
+    /// - Skips plays already covered 1-to-1 by a real local non-guest `start`
+    ///   event of the same song (exact timestamp or within ±5 minutes
+    ///   `300_000 ms`), consuming each local event once so a single local play
+    ///   never suppresses a legitimate repeat listen.
+    /// - Upgrades synthetic day-granularity `FEmusic_history`
+    ///   (`import:youtube_recent`) `(start, complete)` pairs 1-to-1 on the same
+    ///   `(song, utc_day)` in place with the exact Takeout timestamps (restoring
+    ///   accurate hourly rhythm and rebuilding `stats_daily` when upgraded).
+    ///
+    /// Returns the number of newly added plays (in-place upgrades of
+    /// `import:youtube_recent` do not double-count).
+    pub fn import_youtube_takeout_plays(&self, plays: &[(Event, Option<Event>)]) -> Result<usize> {
+        let mut claimed_local = HashMap::new();
+        self.import_youtube_takeout_plays_with_claimed(plays, &mut claimed_local)
+    }
+
+    /// Same as [`Self::import_youtube_takeout_plays`], carrying `claimed_local`
+    /// (`local_event_id -> ts`) across neighboring transaction batches so a
+    /// local play near a batch boundary (e.g., UTC midnight) is never matched
+    /// twice across separate transactions.
+    pub fn import_youtube_takeout_plays_with_claimed(
+        &self,
+        plays: &[(Event, Option<Event>)],
+        claimed_local: &mut HashMap<String, i64>,
+    ) -> Result<usize> {
+        if plays.is_empty() {
+            return Ok(0);
+        }
+        struct StoredTakeoutStart {
+            track_id: TrackId,
+            ts: i64,
+            consumed: bool,
+        }
+        struct StoredLocalStart {
+            id: String,
+            track_id: TrackId,
+            ts: i64,
+            consumed: bool,
+        }
+        struct StoredRecentPlay {
+            start_id: String,
+            end_id: Option<String>,
+            track_id: TrackId,
+            day: i64,
+            consumed: bool,
+        }
+        struct RecentComplete {
+            id: String,
+            ts: i64,
+            pos_ms: Option<i64>,
+            used: bool,
+        }
+        let (new_plays, newly_claimed) = self.write(|tx| {
+            let equiv = find_equivalent_tracks_in(tx, plays.iter().map(|(s, _)| s.track_id))?;
+            let mut ranges: HashMap<TrackId, (i64, i64)> = HashMap::new();
+            for (start, end) in plays {
+                let day = start.ts.div_euclid(DAY_MS);
+                let lo = day.saturating_mul(DAY_MS).saturating_sub(YT_LOCAL_OVERLAP_MS);
+                let mut hi = day
+                    .saturating_add(1)
+                    .saturating_mul(DAY_MS)
+                    .saturating_add(YT_LOCAL_OVERLAP_MS);
+                if let Some(e) = end {
+                    hi = hi.max(e.ts.saturating_add(YT_TAKEOUT_DUP_MS));
+                }
+                if let Some(sibs) = equiv.get(&start.track_id) {
+                    for &sib in sibs {
+                        ranges
+                            .entry(sib)
+                            .and_modify(|(a, b)| {
+                                *a = (*a).min(lo);
+                                *b = (*b).max(hi);
+                            })
+                            .or_insert((lo, hi));
+                    }
+                }
+            }
+
+            let mut existing_exact_non_local_starts: HashSet<(TrackId, i64)> = HashSet::new();
+            let mut existing_exact_ends: HashSet<(TrackId, i64, EventType)> = HashSet::new();
+            let mut existing_takeout_starts: Vec<StoredTakeoutStart> = Vec::new();
+            let mut existing_local_starts: Vec<StoredLocalStart> = Vec::new();
+            let mut recent_starts: HashMap<(TrackId, i64), Vec<(String, i64)>> = HashMap::new();
+            let mut recent_completes: HashMap<(TrackId, i64), Vec<RecentComplete>> = HashMap::new();
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT id, ts, type, position_ms, device, context_id
+                       FROM event
+                      WHERE track_id = ?1
+                        AND ts >= ?2 AND ts <= ?3
+                        AND coalesce(actor, 'owner') <> 'guest'
+                        AND type IN ('start', 'complete', 'skip')
+                      ORDER BY ts, id",
+                )?;
+                for (&sib, &(lo, hi)) in &ranges {
+                    let rows = stmt.query_map(params![sib.to_string(), lo, hi], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<i64>>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    })?;
+                    for row in rows {
+                        let (id, ts, kind_str, pos_ms, device, ctx) = row?;
+                        let Some(kind) = EventType::parse(&kind_str) else {
+                            continue;
+                        };
+                        let is_recent = device == "import" && ctx.as_deref() == Some(YOUTUBE_RECENT_CTX);
+                        if is_recent {
+                            let day = ts.div_euclid(DAY_MS);
+                            match kind {
+                                EventType::Start => {
+                                    recent_starts.entry((sib, day)).or_default().push((id, ts));
+                                }
+                                EventType::Complete => {
+                                    recent_completes.entry((sib, day)).or_default().push(
+                                        RecentComplete {
+                                            id,
+                                            ts,
+                                            pos_ms,
+                                            used: false,
+                                        },
+                                    );
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if device == "import" {
+                            if kind == EventType::Start {
+                                existing_exact_non_local_starts.insert((sib, ts));
+                                if matches!(ctx.as_deref(), Some(YOUTUBE_HISTORY_CTX | YOUTUBE_TAKEOUT_CTX)) {
+                                    existing_takeout_starts.push(StoredTakeoutStart {
+                                        track_id: sib,
+                                        ts,
+                                        consumed: false,
+                                    });
+                                }
+                            } else {
+                                existing_exact_ends.insert((sib, ts, kind));
+                            }
+                        } else if kind == EventType::Start {
+                            if !claimed_local.contains_key(&id) {
+                                existing_local_starts.push(StoredLocalStart {
+                                    id,
+                                    track_id: sib,
+                                    ts,
+                                    consumed: false,
+                                });
+                            }
+                        } else {
+                            existing_exact_ends.insert((sib, ts, kind));
+                        }
+                    }
+                }
+            }
+
+            let mut existing_recent: Vec<StoredRecentPlay> = Vec::new();
+            for ((track_id, day), starts) in recent_starts {
+                let mut completes = recent_completes.get_mut(&(track_id, day));
+                for (start_id, start_ts) in starts {
+                    let end_id = completes.as_deref_mut().and_then(|list| {
+                        let chosen = list
+                            .iter()
+                            .position(|c| {
+                                !c.used && c.pos_ms.is_some_and(|p| start_ts.saturating_add(p) == c.ts)
+                            })
+                            .or_else(|| list.iter().position(|c| !c.used && c.ts >= start_ts))
+                            .or_else(|| list.iter().position(|c| !c.used));
+                        chosen.map(|i| {
+                            list[i].used = true;
+                            list[i].id.clone()
+                        })
+                    });
+                    existing_recent.push(StoredRecentPlay {
+                        start_id,
+                        end_id,
+                        track_id,
+                        day,
+                        consumed: false,
+                    });
+                }
+            }
+
+            let mut skip = vec![false; plays.len()];
+            let mut newly_claimed: Vec<(String, i64)> = Vec::new();
+
+            // Pass 0a: collapse exact duplicate `(track_id, start.ts)` entries
+            // within the incoming batch.
+            let mut batch_exact: HashSet<(TrackId, i64)> = HashSet::new();
+            for (idx, (start, _)) in plays.iter().enumerate() {
+                if !batch_exact.insert((start.track_id, start.ts)) {
+                    skip[idx] = true;
+                }
+            }
+
+            // Pass 0b: canonicalize equivalent HTML (`.000` second-precision)
+            // and JSON (millisecond-precision) representations of the same play
+            // before DB matching, preserving the higher-precision JSON entry.
+            let mut html_json_pairs: Vec<(i64, bool, usize, usize)> = Vec::new();
+            for (j_idx, (j_start, _)) in plays.iter().enumerate() {
+                if skip[j_idx] || j_start.ts.rem_euclid(1_000) == 0 {
+                    continue;
+                }
+                let sibs = &equiv[&j_start.track_id];
+                for (h_idx, (h_start, _)) in plays.iter().enumerate() {
+                    if skip[h_idx] || h_idx == j_idx || h_start.ts.rem_euclid(1_000) != 0 {
+                        continue;
+                    }
+                    if !sibs.contains(&h_start.track_id) {
+                        continue;
+                    }
+                    let delta = (j_start.ts - h_start.ts).abs();
+                    if delta < YT_TAKEOUT_DUP_MS {
+                        html_json_pairs.push((delta, h_start.track_id != j_start.track_id, j_idx, h_idx));
+                    }
+                }
+            }
+            html_json_pairs.sort_unstable();
+            let mut json_paired = vec![false; plays.len()];
+            for (_, _, j_idx, h_idx) in html_json_pairs {
+                if !skip[j_idx] && !skip[h_idx] && !json_paired[j_idx] {
+                    json_paired[j_idx] = true;
+                    skip[h_idx] = true;
+                }
+            }
+
+            // Pass 1a: exact existing `(track_id, start.ts, Start)` match.
+            // Consumes matching Takeout starts and matching local starts so
+            // Pass 2 cannot reuse the same local play for a repeat listen.
+            for (idx, (start, _)) in plays.iter().enumerate() {
+                if skip[idx] {
+                    continue;
+                }
+                if existing_exact_non_local_starts.contains(&(start.track_id, start.ts)) {
+                    skip[idx] = true;
+                    if let Some(e) = existing_takeout_starts
+                        .iter_mut()
+                        .find(|e| !e.consumed && e.track_id == start.track_id && e.ts == start.ts)
+                    {
+                        e.consumed = true;
+                    }
+                } else if let Some(l) = existing_local_starts
+                    .iter_mut()
+                    .find(|l| !l.consumed && l.track_id == start.track_id && l.ts == start.ts)
+                {
+                    skip[idx] = true;
+                    l.consumed = true;
+                    newly_claimed.push((l.id.clone(), l.ts));
+                }
+            }
+
+            // Pass 1b: sub-2 s rounding dedup against previously imported Takeout
+            // starts (e.g. HTML second-precision vs JSON millisecond-precision).
+            let mut takeout_pairs: Vec<(i64, bool, usize, usize)> = Vec::new();
+            for (idx, (start, _)) in plays.iter().enumerate() {
+                if skip[idx] {
+                    continue;
+                }
+                let sibs = &equiv[&start.track_id];
+                for (e_idx, e) in existing_takeout_starts.iter().enumerate() {
+                    if e.consumed || !sibs.contains(&e.track_id) {
+                        continue;
+                    }
+                    let delta = (e.ts - start.ts).abs();
+                    if delta < YT_TAKEOUT_DUP_MS {
+                        takeout_pairs.push((delta, e.track_id != start.track_id, idx, e_idx));
+                    }
+                }
+            }
+            takeout_pairs.sort_unstable();
+            for (_, _, idx, e_idx) in takeout_pairs {
+                if !skip[idx] && !existing_takeout_starts[e_idx].consumed {
+                    skip[idx] = true;
+                    existing_takeout_starts[e_idx].consumed = true;
+                }
+            }
+
+            // Pass 2: 1-to-1 closest-match dedup against real local non-guest
+            // plays within ±5 min (`YT_LOCAL_OVERLAP_MS`).
+            let mut local_pairs: Vec<(i64, bool, usize, usize)> = Vec::new();
+            for (idx, (start, _)) in plays.iter().enumerate() {
+                if skip[idx] {
+                    continue;
+                }
+                let sibs = &equiv[&start.track_id];
+                for (l_idx, l) in existing_local_starts.iter().enumerate() {
+                    if l.consumed || !sibs.contains(&l.track_id) {
+                        continue;
+                    }
+                    let delta = (l.ts - start.ts).abs();
+                    if delta <= YT_LOCAL_OVERLAP_MS {
+                        local_pairs.push((delta, l.track_id != start.track_id, idx, l_idx));
+                    }
+                }
+            }
+            local_pairs.sort_unstable();
+            for (_, _, idx, l_idx) in local_pairs {
+                if !skip[idx] && !existing_local_starts[l_idx].consumed {
+                    skip[idx] = true;
+                    existing_local_starts[l_idx].consumed = true;
+                    newly_claimed.push((
+                        existing_local_starts[l_idx].id.clone(),
+                        existing_local_starts[l_idx].ts,
+                    ));
+                }
+            }
+
+            // Pass 3: insert remaining Takeout plays (preferring millisecond-
+            // precision JSON timestamps over `.000` ms HTML timestamps if both
+            // appear in the same batch), upgrading synthetic `import:youtube_recent`
+            // plays 1-to-1 per `(song, utc_day)`.
+            let mut order: Vec<usize> = (0..plays.len()).filter(|&i| !skip[i]).collect();
+            order.sort_by_key(|&i| (plays[i].0.ts.rem_euclid(1_000) == 0, plays[i].0.ts, i));
+
+            let mut inserted_takeout: Vec<(TrackId, i64)> = Vec::new();
+            let mut new_plays = 0usize;
+            let mut upgraded_any = false;
+            for idx in order {
+                let (start, end) = &plays[idx];
+                let sibs = &equiv[&start.track_id];
+                if inserted_takeout
+                    .iter()
+                    .any(|&(tid, ts)| sibs.contains(&tid) && (ts - start.ts).abs() < YT_TAKEOUT_DUP_MS)
+                {
+                    continue;
+                }
+                let day = start.ts.div_euclid(DAY_MS);
+                let recent_match = existing_recent
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| !r.consumed && r.day == day && sibs.contains(&r.track_id))
+                    .min_by_key(|(ri, r)| (r.track_id != start.track_id, *ri))
+                    .map(|(ri, _)| ri);
+
+                if let Some(ri) = recent_match {
+                    existing_recent[ri].consumed = true;
+                    tx.execute("DELETE FROM event WHERE id = ?1", [&existing_recent[ri].start_id])?;
+                    if let Some(eid) = &existing_recent[ri].end_id {
+                        tx.execute("DELETE FROM event WHERE id = ?1", [eid])?;
+                    }
+                    let _ = insert_event(tx, start)?;
+                    inserted_takeout.push((start.track_id, start.ts));
+                    if let Some(end_ev) = end
+                        && !existing_exact_ends.contains(&(end_ev.track_id, end_ev.ts, end_ev.event_type))
+                    {
+                        let _ = insert_event(tx, end_ev)?;
+                        existing_exact_ends.insert((end_ev.track_id, end_ev.ts, end_ev.event_type));
+                    }
+                    upgraded_any = true;
+                    continue;
+                }
+
+                if insert_event(tx, start)? {
+                    new_plays += 1;
+                    inserted_takeout.push((start.track_id, start.ts));
+                    if let Some(end_ev) = end
+                        && !existing_exact_ends.contains(&(end_ev.track_id, end_ev.ts, end_ev.event_type))
+                    {
+                        let _ = insert_event(tx, end_ev)?;
+                        existing_exact_ends.insert((end_ev.track_id, end_ev.ts, end_ev.event_type));
+                    }
+                }
+            }
+
+            if upgraded_any {
+                rebuild_stats_daily_in(tx)?;
+                crate::events::edited();
+            }
+            Ok((new_plays, newly_claimed))
+        })?;
+        claimed_local.extend(newly_claimed);
+        Ok(new_plays)
+    }
+
     /// Stores day-granularity imported plays (`(start, end)` pairs, e.g. from
     /// YouTube Music `FEmusic_history`), matching exact existing `(track_id, ts)`
-    /// hits first and then subtracting remaining `(track_id, utc_day)`
-    /// multiplicity against both previously imported and local non-guest
-    /// `start` events on the same UTC day. New plays receive collision-free
-    /// daily-ordinal UUIDs so shifted synthetic timestamps never duplicate or
-    /// silently drop genuine repeat plays. Returns how many plays were newly
-    /// inserted.
+    /// hits first and then subtracting remaining `(song, utc_day)` multiplicity
+    /// against both previously imported (including exact Takeout plays on
+    /// equivalent tracks) and local non-guest `start` events on the same UTC day.
+    /// New plays receive collision-free daily-ordinal UUIDs so shifted synthetic
+    /// timestamps never duplicate or silently drop genuine repeat plays. Returns
+    /// how many plays were newly inserted.
     pub fn import_daily_plays(&self, plays: &[(Event, Event)]) -> Result<usize> {
         if plays.is_empty() {
             return Ok(0);
         }
-        const DAY_MS: i64 = 86_400_000;
-        struct DayState {
-            remaining_existing: usize,
-            next_ordinal: usize,
-            exact_ts_counts: std::collections::HashMap<i64, usize>,
-        }
         self.write(|tx| {
-            let mut days: std::collections::HashMap<(TrackId, i64), DayState> =
-                std::collections::HashMap::new();
-            let mut ts_stmt = tx.prepare_cached(
-                "SELECT ts FROM event
-                  WHERE track_id = ?1
-                    AND type = 'start'
-                    AND ts >= ?2 AND ts < ?3
-                    AND coalesce(actor, 'owner') <> 'guest'",
-            )?;
+            let equiv = find_equivalent_tracks_in(tx, plays.iter().map(|(s, _)| s.track_id))?;
+            let mut existing_by_sib_day: HashMap<(TrackId, i64), Vec<(String, i64)>> = HashMap::new();
+            {
+                let mut ts_stmt = tx.prepare_cached(
+                    "SELECT id, ts FROM event
+                      WHERE track_id = ?1
+                        AND type = 'start'
+                        AND ts >= ?2 AND ts < ?3
+                        AND coalesce(actor, 'owner') <> 'guest'
+                      ORDER BY ts, id",
+                )?;
+                for (start, _) in plays {
+                    let day = start.ts.div_euclid(DAY_MS);
+                    let day_start = day.saturating_mul(DAY_MS);
+                    let day_end = day_start.saturating_add(DAY_MS);
+                    for &sib in &equiv[&start.track_id] {
+                        let key = (sib, day);
+                        if existing_by_sib_day.contains_key(&key) {
+                            continue;
+                        }
+                        let rows: Vec<(String, i64)> = ts_stmt
+                            .query_map(params![sib.to_string(), day_start, day_end], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                            })?
+                            .collect::<rusqlite::Result<_>>()?;
+                        existing_by_sib_day.insert(key, rows);
+                    }
+                }
+            }
+
+            let mut consumed_ids: HashSet<String> = HashSet::new();
+            let mut next_ordinals: HashMap<(TrackId, i64), usize> = HashMap::new();
             for (start, _) in plays {
                 let day = start.ts.div_euclid(DAY_MS);
-                let key = (start.track_id, day);
-                if days.contains_key(&key) {
-                    continue;
-                }
-                let day_start = day.saturating_mul(DAY_MS);
-                let day_end = day_start.saturating_add(DAY_MS);
-                let mut exact_ts_counts: std::collections::HashMap<i64, usize> =
-                    std::collections::HashMap::new();
-                let mut total = 0usize;
-                let rows = ts_stmt.query_map(
-                    params![start.track_id.to_string(), day_start, day_end],
-                    |r| r.get::<_, i64>(0),
-                )?;
-                for row in rows {
-                    let ts = row?;
-                    *exact_ts_counts.entry(ts).or_insert(0) += 1;
-                    total += 1;
-                }
-                days.insert(
-                    key,
-                    DayState {
-                        remaining_existing: total,
-                        next_ordinal: total,
-                        exact_ts_counts,
-                    },
-                );
+                next_ordinals.entry((start.track_id, day)).or_insert_with(|| {
+                    existing_by_sib_day
+                        .get(&(start.track_id, day))
+                        .map_or(0, Vec::len)
+                });
             }
-            drop(ts_stmt);
 
             let mut skip = vec![false; plays.len()];
             // Pass 1: match exact existing `(track_id, ts)` rows first so an
             // already-stored timestamp consumes its own slot rather than
             // skipping a genuine new repeat play earlier in the batch.
             for (idx, (start, _)) in plays.iter().enumerate() {
-                let key = (start.track_id, start.ts.div_euclid(DAY_MS));
-                let state = days.get_mut(&key).expect("populated above");
-                if let Some(count) = state.exact_ts_counts.get_mut(&start.ts)
-                    && *count > 0
+                let day = start.ts.div_euclid(DAY_MS);
+                if let Some(rows) = existing_by_sib_day.get(&(start.track_id, day))
+                    && let Some((ev_id, _)) = rows
+                        .iter()
+                        .find(|(id, ts)| *ts == start.ts && !consumed_ids.contains(id))
                 {
-                    *count -= 1;
-                    state.remaining_existing = state.remaining_existing.saturating_sub(1);
+                    consumed_ids.insert(ev_id.clone());
                     skip[idx] = true;
                 }
             }
 
-            // Pass 2: subtract remaining daily multiplicity and insert genuine
-            // new plays with collision-free daily-ordinal UUIDs.
+            // Pass 2: subtract remaining daily multiplicity (same track first,
+            // then song-equivalent sibling tracks) and insert genuine new plays
+            // with collision-free daily-ordinal UUIDs.
             let mut id_taken_stmt =
                 tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM event WHERE id = ?1 OR id = ?2)")?;
             let mut new = 0usize;
@@ -390,16 +1539,29 @@ impl Library {
                     continue;
                 }
                 let day = start.ts.div_euclid(DAY_MS);
-                let key = (start.track_id, day);
-                let state = days.get_mut(&key).expect("populated above");
-                if state.remaining_existing > 0 {
-                    state.remaining_existing -= 1;
+                let existing_slot = existing_by_sib_day
+                    .get(&(start.track_id, day))
+                    .and_then(|rows| rows.iter().find(|(id, _)| !consumed_ids.contains(id)))
+                    .or_else(|| {
+                        equiv[&start.track_id]
+                            .iter()
+                            .filter(|&&sib| sib != start.track_id)
+                            .find_map(|&sib| {
+                                existing_by_sib_day
+                                    .get(&(sib, day))
+                                    .and_then(|rows| rows.iter().find(|(id, _)| !consumed_ids.contains(id)))
+                            })
+                    })
+                    .map(|(id, _)| id.clone());
+                if let Some(ev_id) = existing_slot {
+                    consumed_ids.insert(ev_id);
                     continue;
                 }
+                let ord = next_ordinals.entry((start.track_id, day)).or_insert(0);
                 let (start_id, end_id) = loop {
-                    state.next_ordinal += 1;
-                    let sid = daily_event_id(day, start.track_id, start.event_type, state.next_ordinal);
-                    let eid = daily_event_id(day, end.track_id, end.event_type, state.next_ordinal);
+                    *ord += 1;
+                    let sid = daily_event_id(day, start.track_id, start.event_type, *ord);
+                    let eid = daily_event_id(day, end.track_id, end.event_type, *ord);
                     let taken: bool = id_taken_stmt.query_row(
                         params![sid.to_string(), eid.to_string()],
                         |r| r.get(0),
@@ -698,6 +1860,8 @@ impl Library {
             if let Some(r) = cover_ref {
                 let id = release.to_string();
                 tx.execute("UPDATE release SET cover_ref = ?2 WHERE id = ?1", params![id, r])?;
+                // Drop any stale service web-cover fallback when refreshing cover_ref.
+                tx.execute("DELETE FROM meta WHERE key = ?1", [super::web_cover_key(&id)])?;
                 // An in-place cover overwrite keeps the same path string, so clear
                 // `picture_src` to ensure mesh indexing re-hashes the new file.
                 crate::sync::invalidate_picture_src_in(tx, "release", &id)?;
@@ -1107,5 +2271,443 @@ mod tests {
             lib.pictures_to_index(10, 0).unwrap(),
             vec![("release".into(), rid, "Band/LP/cover.jpg".into())]
         );
+    }
+
+    fn sp_play_pair(
+        track: TrackId,
+        end_ts: UnixMs,
+        ms_played: u32,
+        end_type: EventType,
+        context_id: &str,
+    ) -> (Event, Event) {
+        let start_ts = end_ts - i64::from(ms_played);
+        let mut start = event(track, start_ts, EventType::Start);
+        start.position_ms = Some(0);
+        start.context_id = Some(context_id.to_owned());
+        start.origin = Some(nikgob_core::model::EventOrigin::Import);
+        let mut end = event(track, end_ts, end_type);
+        end.position_ms = Some(ms_played);
+        end.context_id = Some(context_id.to_owned());
+        end.origin = Some(nikgob_core::model::EventOrigin::Import);
+        (start, end)
+    }
+
+    #[test]
+    fn import_spotify_plays_deduplicates_both_orders_and_upgrades_coarse_account_plays() {
+        // Order 1: Account Data imported first (on `seen` tracks), then Extended imported later.
+        let lib1 = lib();
+        let base_min: i64 = 1_764_590_400_000; // exact minute boundary
+        let seen1 = lib1.seen_track_by_name(Service::Spotify, "Кино", "Группа крови", None).unwrap();
+        let seen2 = lib1.seen_track_by_name(Service::Spotify, "Daft Punk", "One More Time", None).unwrap();
+        let (as1, ae1) = sp_play_pair(seen1, base_min, 180_000, EventType::Complete, SPOTIFY_ACCOUNT_HISTORY_CTX);
+        let (as2, ae2) = sp_play_pair(seen2, base_min + 600_000, 45_000, EventType::Complete, SPOTIFY_ACCOUNT_HISTORY_CTX);
+        assert_eq!(
+            lib1.import_spotify_plays(&[(as1, Some(ae1), true), (as2, Some(ae2), true)]).unwrap(),
+            2
+        );
+        assert_eq!(lib1.count_events().unwrap(), 4);
+
+        // `ensure_stream_tracks` upgrades `seen1` in place; `real2` simulates a distinct
+        // real Spotify track (cross-track_id song match) and tests `:00` Skip upgrading Complete.
+        let mut st1 = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-kino-1"), "Группа крови");
+        st1.artists = vec![ArtistRef::new(None, "Кино")];
+        let upgraded1 = lib1.ensure_stream_tracks(&[st1]).unwrap()[0];
+        assert_eq!(upgraded1, seen1, "seen placeholder upgraded in place");
+        let mut st2 = StreamTrack::new(RemoteId::new(Service::Spotify, "sp-daft-1"), "One More Time");
+        st2.artists = vec![ArtistRef::new(None, "Daft Punk")];
+        let real2 = lib1.upsert_stream_track(&st2).unwrap();
+        assert_ne!(real2, seen2);
+
+        let (es1, ee1) = sp_play_pair(upgraded1, base_min + 43_000, 180_000, EventType::Complete, SPOTIFY_HISTORY_CTX);
+        let (es2, ee2) = sp_play_pair(real2, base_min + 600_000, 45_000, EventType::Skip, SPOTIFY_HISTORY_CTX);
+        assert_eq!(
+            lib1.import_spotify_plays(&[(es1, Some(ee1), false), (es2, Some(ee2), false)]).unwrap(),
+            0,
+            "upgrading existing Account plays must not add duplicate plays"
+        );
+        assert_eq!(lib1.count_events().unwrap(), 4);
+        assert!(lib1.get_track(seen2).unwrap().is_none(), "orphaned seen track cleaned up");
+        let evs1 = lib1.events_of_track(upgraded1, 10).unwrap();
+        assert!(evs1.iter().any(|e| e.event_type == EventType::Complete && e.ts == base_min + 43_000));
+        let evs2 = lib1.events_of_track(real2, 10).unwrap();
+        assert!(evs2.iter().any(|e| e.event_type == EventType::Skip && e.ts == base_min + 600_000));
+        assert!(!evs2.iter().any(|e| e.event_type == EventType::Complete));
+
+        // Order 2: Extended imported first, then Account Data (floor + ceil + 1 non-overlapping).
+        let lib2 = lib();
+        let sp = FakeService::spotify().tracks();
+        let t1 = lib2.upsert_stream_track(&sp[0]).unwrap();
+        let t2 = lib2.upsert_stream_track(&sp[1]).unwrap();
+        let (es1, ee1) = sp_play_pair(t1, base_min + 43_000, 180_000, EventType::Complete, SPOTIFY_HISTORY_CTX);
+        let (es2, ee2) = sp_play_pair(t2, base_min + 300_000 + 55_000, 150_000, EventType::Complete, SPOTIFY_HISTORY_CTX);
+        assert_eq!(
+            lib2.import_spotify_plays(&[(es1, Some(ee1), false), (es2, Some(ee2), false)]).unwrap(),
+            2
+        );
+        // Account Data: t1 truncated to floor minute, t2 rounded up to ceil minute, plus a brand-new play.
+        let (as1, ae1) = sp_play_pair(t1, base_min, 180_000, EventType::Complete, SPOTIFY_ACCOUNT_HISTORY_CTX);
+        let (as2, ae2) = sp_play_pair(t2, base_min + 360_000, 150_000, EventType::Complete, SPOTIFY_ACCOUNT_HISTORY_CTX);
+        let (as3, ae3) = sp_play_pair(t1, base_min + 7_200_000, 180_000, EventType::Complete, SPOTIFY_ACCOUNT_HISTORY_CTX);
+        assert_eq!(
+            lib2.import_spotify_plays(&[
+                (as1, Some(ae1), true),
+                (as2, Some(ae2), true),
+                (as3, Some(ae3), true),
+            ])
+            .unwrap(),
+            1,
+            "overlapping Account plays skipped, non-overlapping play kept"
+        );
+        assert_eq!(lib2.count_events().unwrap(), 6);
+    }
+
+    #[test]
+    fn dedup_spotify_history_overlap_heals_already_doubled_db_without_dropping_repeats() {
+        let lib = lib();
+        let base_min: i64 = 1_764_590_400_000;
+        let sp = FakeService::spotify().tracks();
+        let t0 = lib.upsert_stream_track(&sp[0]).unwrap();
+        let t1 = lib.upsert_stream_track(&sp[1]).unwrap();
+
+        // Simulate legacy pre-fix DB where BOTH Account Data and Extended were
+        // written via `import_events` under `import:spotify_history`, including
+        // a separate `seen`-only track created before Extended.
+        let seen_t0 = lib
+            .write(|tx| {
+                let id = TrackId::new();
+                let mut tr = Track::new(sp[0].title.clone(), nikgob_core::model::ArtistCredit::single("Кино", None));
+                tr.id = id;
+                upsert_track_in(tx, &tr)?;
+                set_key(tx, SEEN_SERVICE, EntityKind::Track, &seen_key(Service::Spotify, "Кино", &sp[0].title), &id.to_string())?;
+                tx.execute("UPDATE track SET in_library = 0 WHERE id = ?1", [id.to_string()])?;
+                Ok(id)
+            })
+            .unwrap();
+
+        let mut legacy_events = Vec::new();
+        let mut push_pair = |track: TrackId, end_ts: i64, ms: u32, kind: EventType| {
+            let (s, e) = sp_play_pair(track, end_ts, ms, kind, SPOTIFY_HISTORY_CTX);
+            legacy_events.push(s);
+            legacy_events.push(e);
+        };
+
+        // 5 Tier-1 (>= 60s) overlapping plays (including a legitimate back-to-back repeat
+        // of t0 4 minutes apart, a cross-track_id `seen_t0` duplicate, and a ceil-minute duplicate).
+        for i in 0..5i64 {
+            let m = base_min + i * 240_000;
+            let acc_track = if i == 0 { seen_t0 } else { t0 };
+            let acc_end = if i == 4 { m + 60_000 } else { m };
+            push_pair(acc_track, acc_end, 180_000, EventType::Complete);
+            push_pair(t0, m + 37_000, 180_000, EventType::Complete);
+        }
+        // 1 Tier-2 (< 60s) overlapping skip inside the proven overlap window.
+        let skip_min = base_min + 1_800_000;
+        push_pair(t1, skip_min, 15_000, EventType::Skip);
+        push_pair(t1, skip_min + 22_000, 15_000, EventType::Skip);
+        // 1 `:00` Skip (Extended) vs `:00` Complete (Account) collision on same track_id.
+        let coll_min = base_min + 2_400_000;
+        push_pair(t1, coll_min, 45_000, EventType::Complete);
+        push_pair(t1, coll_min, 45_000, EventType::Skip);
+        // 1 non-overlapping Account play (no Extended counterpart) -> must survive.
+        push_pair(t1, base_min + 3 * DAY_MS, 200_000, EventType::Complete);
+
+        lib.import_events(&legacy_events).unwrap();
+        let plays_before: i64 = lib
+            .read_one(|c| Ok(c.query_row("SELECT coalesce(sum(plays), 0) FROM stats_daily", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(plays_before, 14);
+
+        let removed = lib.dedup_spotify_history_overlap().unwrap();
+        assert_eq!(removed, 7, "5 Tier-1 + 1 Tier-2 + 1 :00 Complete/Skip collision");
+        assert_eq!(lib.dedup_spotify_history_overlap().unwrap(), 0, "one-time repair is idempotent");
+        assert!(lib.get_track(seen_t0).unwrap().is_none(), "orphaned seen track cleaned up");
+
+        // Surviving plays: 5 Extended t0 (incl. back-to-back repeats) + 1 Extended skip +
+        // 1 Extended :00 Skip (shared Start preserved!) + 1 non-overlapping Account play = 8 plays.
+        let plays_after: i64 = lib
+            .read_one(|c| Ok(c.query_row("SELECT coalesce(sum(plays), 0) FROM stats_daily", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(plays_after, 8);
+        assert_eq!(lib.count_events().unwrap(), 16);
+    }
+
+    #[test]
+    fn dedup_spotify_history_overlap_never_drops_legitimate_extended_only_short_repeats() {
+        let lib = lib();
+        let base_min: i64 = 1_764_590_400_000;
+        let t = lib.upsert_stream_track(&FakeService::spotify().tracks()[0]).unwrap();
+        // User never imported Account Data; legitimately skipped the same song at :00 and :25.
+        let (s1, e1) = sp_play_pair(t, base_min, 5_000, EventType::Skip, SPOTIFY_HISTORY_CTX);
+        let (s2, e2) = sp_play_pair(t, base_min + 25_000, 5_000, EventType::Skip, SPOTIFY_HISTORY_CTX);
+        lib.import_events(&[s1, e1, s2, e2]).unwrap();
+
+        assert_eq!(lib.dedup_spotify_history_overlap().unwrap(), 0);
+        assert_eq!(lib.count_events().unwrap(), 4, "both genuine skips stay intact");
+    }
+
+    fn yt_takeout_pair(
+        track: TrackId,
+        start_ts: UnixMs,
+        end: Option<(EventType, u32)>,
+    ) -> (Event, Option<Event>) {
+        let mut s = event(track, start_ts, EventType::Start);
+        s.source_kind = Some(SourceKind::Youtube);
+        s.position_ms = Some(0);
+        s.origin = Some(nikgob_core::model::EventOrigin::Import);
+        s.context_id = Some(YOUTUBE_HISTORY_CTX.to_owned());
+        let e = end.map(|(kind, ms)| {
+            let mut ev = event(track, start_ts + i64::from(ms), kind);
+            ev.source_kind = Some(SourceKind::Youtube);
+            ev.position_ms = Some(ms);
+            ev.origin = Some(nikgob_core::model::EventOrigin::Import);
+            ev.context_id = Some(YOUTUBE_HISTORY_CTX.to_owned());
+            ev
+        });
+        (s, e)
+    }
+
+    fn yt_recent_pair(track: TrackId, start_ts: UnixMs, len: u32) -> (Event, Event) {
+        let mut s = event(track, start_ts, EventType::Start);
+        s.source_kind = Some(SourceKind::Youtube);
+        s.position_ms = Some(0);
+        s.origin = Some(nikgob_core::model::EventOrigin::Import);
+        s.context_id = Some(YOUTUBE_RECENT_CTX.to_owned());
+        let mut c = event(track, start_ts + i64::from(len), EventType::Complete);
+        c.source_kind = Some(SourceKind::Youtube);
+        c.position_ms = Some(len);
+        c.origin = Some(nikgob_core::model::EventOrigin::Import);
+        c.context_id = Some(YOUTUBE_RECENT_CTX.to_owned());
+        (s, c)
+    }
+
+    #[test]
+    fn youtube_takeout_import_is_idempotent_and_dedups_html_json_rounding() {
+        let lib1 = lib();
+        let yt = FakeService::youtube().tracks();
+        let t = lib1.upsert_stream_track(&yt[0]).unwrap();
+        let ts_json = 20_400 * DAY_MS + 19 * 3_600_000 + 42 * 60_000 + 15_789;
+        let ts_html = 20_400 * DAY_MS + 19 * 3_600_000 + 42 * 60_000 + 15_000;
+
+        let batch = [yt_takeout_pair(t, ts_json, Some((EventType::Complete, 180_000)))];
+        assert_eq!(lib1.import_youtube_takeout_plays(&batch).unwrap(), 1);
+        assert_eq!(lib1.import_youtube_takeout_plays(&batch).unwrap(), 0, "re-import is idempotent");
+
+        // Second-precision HTML export of the same play (< 2 s away) must not duplicate.
+        let html_batch = [yt_takeout_pair(t, ts_html, Some((EventType::Complete, 180_000)))];
+        assert_eq!(lib1.import_youtube_takeout_plays(&html_batch).unwrap(), 0);
+        assert_eq!(lib1.count_events().unwrap(), 2);
+
+        // Both HTML and JSON in the same batch: JSON millisecond timestamp wins,
+        // and importing the combined batch TWICE is strictly idempotent with 0 duplicates.
+        let lib2 = lib();
+        let t2 = lib2.upsert_stream_track(&yt[0]).unwrap();
+        let combined = [
+            yt_takeout_pair(t2, ts_html, Some((EventType::Complete, 180_000))),
+            yt_takeout_pair(t2, ts_json, Some((EventType::Complete, 180_000))),
+        ];
+        assert_eq!(lib2.import_youtube_takeout_plays(&combined).unwrap(), 1);
+        assert_eq!(
+            lib2.import_youtube_takeout_plays(&combined).unwrap(),
+            0,
+            "re-importing combined HTML+JSON batch must not insert the HTML twin"
+        );
+        let evs = lib2.events_of_track(t2, 10).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert!(evs.iter().any(|e| e.event_type == EventType::Start && e.ts == ts_json));
+        assert!(evs.iter().all(|e| e.event_type != EventType::Skip));
+    }
+
+    #[test]
+    fn youtube_takeout_upgrades_femusic_history_and_dedups_both_orders_with_hourly_stats() {
+        let day = 20_405i64;
+        let day_start = day * DAY_MS;
+
+        // Order 1: FEmusic_history imported first (2 synthetic plays on day),
+        // then Takeout imported with 3 exact plays on the same day.
+        let lib1 = lib();
+        let yt = FakeService::youtube().tracks();
+        let t = lib1.upsert_stream_track(&yt[0]).unwrap();
+        let recent = [
+            yt_recent_pair(t, day_start + 12 * 3_600_000, 180_000),
+            yt_recent_pair(t, day_start + 12 * 3_600_000 - 1_000, 180_000),
+        ];
+        assert_eq!(lib1.import_daily_plays(&recent).unwrap(), 2);
+        let rep_before = lib1.listening_report(day_start, day_start + DAY_MS, 10, 0).unwrap();
+        assert_eq!(rep_before.plays, 2);
+        assert_eq!(rep_before.by_hour.iter().sum::<u32>(), 0, "synthetic recent excluded from by_hour");
+
+        let t1 = day_start + 9 * 3_600_000 + 15_123;
+        let t2 = day_start + 12 * 3_600_000; // exact collision with synthetic noon timestamp!
+        let t3 = day_start + 21 * 3_600_000 + 30_456;
+        let takeout = [
+            yt_takeout_pair(t, t3, Some((EventType::Complete, 180_000))),
+            yt_takeout_pair(t, t2, Some((EventType::Skip, 45_000))),
+            yt_takeout_pair(t, t1, Some((EventType::Complete, 180_000))),
+        ];
+        // 2 upgraded in place + 1 genuinely new play = 1 new play, 3 total plays!
+        assert_eq!(lib1.import_youtube_takeout_plays(&takeout).unwrap(), 1);
+        assert_eq!(lib1.import_youtube_takeout_plays(&takeout).unwrap(), 0, "re-import adds 0");
+        assert_eq!(lib1.count_events().unwrap(), 6, "no orphaned synthetic completes left");
+
+        let rep_after = lib1.listening_report(day_start, day_start + DAY_MS, 10, 0).unwrap();
+        assert_eq!(rep_after.plays, 3);
+        assert_eq!(rep_after.completes, 2);
+        assert_eq!(rep_after.skips, 1);
+        assert_eq!(rep_after.by_hour[9], 1);
+        assert_eq!(rep_after.by_hour[12], 1);
+        assert_eq!(rep_after.by_hour[21], 1);
+        assert_eq!(rep_after.by_hour.iter().sum::<u32>(), 3, "Takeout exact timestamps enter hourly rhythm");
+        let daily = lib1.stats_daily_summary(day, day).unwrap();
+        assert_eq!(daily.total_plays, 3);
+        assert_eq!(daily.total_completes, 2);
+        assert_eq!(daily.total_skips, 1);
+
+        // Order 2: Takeout imported first on a local library copy, then FEmusic_history
+        // arrives for the YouTube stream copy of the exact same song on the same UTC day.
+        let lib2 = lib();
+        let artist_name = yt[0]
+            .artists
+            .first()
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "Кино".into());
+        let local_credit = nikgob_core::model::ArtistCredit::single(artist_name, None);
+        let mut local_track = Track::new(yt[0].title.clone(), local_credit);
+        local_track.duration_ms = Some(180_000);
+        let local_id = lib2.upsert_track(&local_track).unwrap().id;
+        let yt_id = lib2.upsert_stream_track(&yt[0]).unwrap();
+        assert_ne!(local_id, yt_id);
+
+        assert_eq!(
+            lib2.import_youtube_takeout_plays(&[yt_takeout_pair(
+                local_id,
+                t1,
+                Some((EventType::Complete, 180_000))
+            )])
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            lib2.import_daily_plays(&[yt_recent_pair(yt_id, day_start + 12 * 3_600_000, 180_000)])
+                .unwrap(),
+            0,
+            "FEmusic_history after Takeout must not double-count across same-song tracks"
+        );
+        assert_eq!(lib2.count_events().unwrap(), 2);
+    }
+
+    #[test]
+    fn youtube_takeout_dedups_local_plays_within_five_minutes_closest_first() {
+        let lib = lib();
+        let yt = FakeService::youtube().tracks();
+        let t = lib.upsert_stream_track(&yt[0]).unwrap();
+        let base = 20_410 * DAY_MS + 14 * 3_600_000;
+
+        // One real local play at 14:00:00 and one guest play at 15:00:00 (guest must NOT block Takeout!).
+        let local = Event::new(t, EventType::Start, base, DeviceId("pc".into()));
+        lib.record_event_raw(&local).unwrap();
+        let mut guest = Event::new(t, EventType::Start, base + 3_600_000, DeviceId("tv".into()));
+        guest.actor = Some(nikgob_core::settings::ApiActor::Guest);
+        lib.record_event_raw(&guest).unwrap();
+
+        // Reverse-chronological Takeout batch:
+        // - 15:00:10 (near guest play -> MUST be imported!)
+        // - 14:10:00 (> 5 min from local -> MUST be imported!)
+        // - 14:03:00 (3 min from local, second play -> MUST survive because 14:00:15 is closer!)
+        // - 14:00:15 (15 s from local -> MUST be skipped as duplicate of local 14:00:00!)
+        let batch = [
+            yt_takeout_pair(t, base + 3_600_000 + 10_000, Some((EventType::Complete, 180_000))),
+            yt_takeout_pair(t, base + 10 * 60_000, Some((EventType::Complete, 180_000))),
+            yt_takeout_pair(t, base + 3 * 60_000, Some((EventType::Complete, 180_000))),
+            yt_takeout_pair(t, base + 15_000, Some((EventType::Complete, 180_000))),
+        ];
+        assert_eq!(lib.import_youtube_takeout_plays(&batch).unwrap(), 3);
+        let starts: Vec<i64> = lib
+            .events_of_track(t, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == EventType::Start)
+            .map(|e| e.ts)
+            .collect();
+        assert_eq!(starts.len(), 4, "1 local + 3 distinct Takeout plays");
+        assert!(!starts.contains(&(base + 15_000)), "closest play within ±5 min was deduplicated");
+        assert!(starts.contains(&(base + 3 * 60_000)), "genuine second play was not stolen");
+        assert!(starts.contains(&(base + 3_600_000 + 10_000)), "guest play did not suppress owner Takeout");
+    }
+
+    #[test]
+    fn youtube_takeout_exact_local_match_consumes_local_play_so_repeat_listen_survives() {
+        let lib = lib();
+        let yt = FakeService::youtube().tracks();
+        let t = lib.upsert_stream_track(&yt[0]).unwrap();
+        let noon = 20_415 * DAY_MS + 12 * 3_600_000;
+
+        // Local play at 12:00 for a 3-minute track.
+        let local = Event::new(t, EventType::Start, noon, DeviceId("pc".into()));
+        lib.record_event_raw(&local).unwrap();
+
+        // Takeout has an exact match at 12:00 AND a legitimate repeat listen at 12:03.
+        let batch = [
+            yt_takeout_pair(t, noon, Some((EventType::Complete, 180_000))),
+            yt_takeout_pair(t, noon + 3 * 60_000, Some((EventType::Complete, 180_000))),
+        ];
+        assert_eq!(
+            lib.import_youtube_takeout_plays(&batch).unwrap(),
+            1,
+            "12:00 deduped against local play, 12:03 repeat listen imported"
+        );
+        assert_eq!(
+            lib.import_youtube_takeout_plays(&batch).unwrap(),
+            0,
+            "re-importing is idempotent"
+        );
+        let starts: Vec<i64> = lib
+            .events_of_track(t, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == EventType::Start)
+            .map(|e| e.ts)
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert!(starts.contains(&noon));
+        assert!(starts.contains(&(noon + 3 * 60_000)));
+    }
+
+    #[test]
+    fn youtube_takeout_carries_claimed_local_ids_across_utc_midnight_batches() {
+        let lib = lib();
+        let yt = FakeService::youtube().tracks();
+        let t = lib.upsert_stream_track(&yt[0]).unwrap();
+        let midnight = 20_420 * DAY_MS;
+
+        // One real local play right at UTC midnight (00:00:00).
+        let local = Event::new(t, EventType::Start, midnight, DeviceId("pc".into()));
+        lib.record_event_raw(&local).unwrap();
+
+        // Two separate batches spanning UTC midnight, both within ±5 min of 00:00:00:
+        // Batch 1 (Day 1 23:58:00) claims the local play; Batch 2 (Day 2 00:01:00)
+        // must NOT reuse that claimed local play and must be imported.
+        let mut claimed = HashMap::new();
+        let batch_day1 = [yt_takeout_pair(t, midnight - 2 * 60_000, Some((EventType::Complete, 180_000)))];
+        let batch_day2 = [yt_takeout_pair(t, midnight + 60_000, Some((EventType::Complete, 180_000)))];
+        assert_eq!(
+            lib.import_youtube_takeout_plays_with_claimed(&batch_day1, &mut claimed).unwrap(),
+            0
+        );
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            lib.import_youtube_takeout_plays_with_claimed(&batch_day2, &mut claimed).unwrap(),
+            1,
+            "claimed local play cannot suppress second listen across batch boundary"
+        );
+        let starts: Vec<i64> = lib
+            .events_of_track(t, 10)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type == EventType::Start)
+            .map(|e| e.ts)
+            .collect();
+        assert_eq!(starts.len(), 2);
+        assert!(starts.contains(&midnight));
+        assert!(starts.contains(&(midnight + 60_000)));
     }
 }

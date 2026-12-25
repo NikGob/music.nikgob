@@ -142,6 +142,16 @@ impl Dialog {
         self.show_with(ctx, open, |_| {})
     }
 
+    /// True while the dialog `id_salt` still has an in-flight enter/exit
+    /// presence animation.
+    pub fn is_animating(ctx: &Context, id_salt: impl egui::AsId) -> bool {
+        let id = Id::new(id_salt);
+        ctx.data(|d| {
+            d.get_temp::<nikgob_motion::Animated<f32>>(id.with("p-spatial")).is_some()
+                || d.get_temp::<nikgob_motion::Animated<f32>>(id.with("p-effects")).is_some()
+        })
+    }
+
     /// Like [`Self::show`] with extra content between the supporting text
     /// and the actions.
     pub fn show_with(

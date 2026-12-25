@@ -282,19 +282,28 @@ impl PageState {
             self.pending_add = Some(tracks);
             self.pending_add_anchor = anchor;
         }
-        if let Some(tracks) = self.pending_add.clone() {
-            let mut open = true;
-            let mut menu = Menu::new("playlist-picker")
-                .item(MenuItem::new(i18n::pages().liked_short).icon(Icon::Favorite));
-            let user: Vec<_> = state.library.playlists.iter().filter(|p| !p.pinned).collect();
-            for p in &user {
+        let build_picker = |id: &'static str, liked: bool, anchor: Rect| {
+            let mut menu = Menu::new(id);
+            if liked {
+                menu = menu.item(MenuItem::new(i18n::pages().liked_short).icon(Icon::Favorite));
+            }
+            for p in state.library.playlists.iter().filter(|p| !p.pinned) {
                 menu = menu.item(MenuItem::new(&p.name).icon(Icon::QueueMusic));
             }
             menu = menu.divider().item(MenuItem::new(i18n::pages().new_playlist_dots).icon(Icon::Add));
+            if anchor.left() + 260.0 > ctx.content_rect().right() {
+                menu = menu.align_right(true);
+            }
+            menu
+        };
+        if let Some(tracks) = self.pending_add.clone() {
+            let mut open = true;
+            let user: Vec<_> = state.library.playlists.iter().filter(|p| !p.pinned).collect();
             let anchor = self
                 .pending_add_anchor
                 .unwrap_or_else(|| Rect::from_center_size(area.center(), egui::vec2(1.0, 1.0)));
-            let picked = menu.popup(ctx, anchor, &mut open);
+            self.closing_add_anchor = Some(anchor);
+            let picked = build_picker("playlist-picker", true, anchor).popup(ctx, anchor, &mut open);
             match picked {
                 Some(0) => out.push(Command::AddToPlaylist(LIKED_PLAYLIST, tracks)),
                 Some(i) if i <= user.len() => {
@@ -306,6 +315,14 @@ impl PageState {
             if picked.is_some() || !open {
                 self.pending_add = None;
                 self.pending_add_anchor = None;
+                ctx.request_repaint();
+            }
+        } else if let Some(anchor) = self.closing_add_anchor {
+            if Menu::is_animating(ctx, "playlist-picker") {
+                let mut open = false;
+                let _ = build_picker("playlist-picker", true, anchor).popup(ctx, anchor, &mut open);
+            } else {
+                self.closing_add_anchor = None;
             }
         }
 
@@ -328,19 +345,14 @@ impl PageState {
         if let Some(add) = self.pending_add_stream.clone() {
             let mut open = true;
             let liked = matches!(&add, StreamAdd::Tracks(t) if t.len() == 1) || matches!(add, StreamAdd::Release(_));
-            let mut menu = Menu::new("playlist-picker-stream");
-            if liked {
-                menu = menu.item(MenuItem::new(i18n::pages().liked_short).icon(Icon::Favorite));
-            }
             let user: Vec<_> = state.library.playlists.iter().filter(|p| !p.pinned).collect();
-            for p in &user {
-                menu = menu.item(MenuItem::new(&p.name).icon(Icon::QueueMusic));
-            }
-            menu = menu.divider().item(MenuItem::new(i18n::pages().new_playlist_dots).icon(Icon::Add));
             let anchor = self
                 .pending_add_anchor
                 .unwrap_or_else(|| Rect::from_center_size(area.center(), egui::vec2(1.0, 1.0)));
-            let picked = menu.popup(ctx, anchor, &mut open).map(|i| if liked { i } else { i + 1 });
+            self.closing_add_stream = Some((liked, anchor));
+            let picked = build_picker("playlist-picker-stream", liked, anchor)
+                .popup(ctx, anchor, &mut open)
+                .map(|i| if liked { i } else { i + 1 });
             match (picked, add) {
                 (Some(0), StreamAdd::Tracks(tracks)) => {
                     out.extend(tracks.into_iter().map(|track| Command::LikeStream { track, on: true }))
@@ -354,46 +366,59 @@ impl PageState {
             if picked.is_some() || !open {
                 self.pending_add_stream = None;
                 self.pending_add_anchor = None;
+                ctx.request_repaint();
+            }
+        } else if let Some((liked, anchor)) = self.closing_add_stream {
+            if Menu::is_animating(ctx, "playlist-picker-stream") {
+                let mut open = false;
+                let _ = build_picker("playlist-picker-stream", liked, anchor).popup(ctx, anchor, &mut open);
+            } else {
+                self.closing_add_stream = None;
             }
         }
 
         // Text input dialogs.
+        let ask_dialog = |ask: &Ask| match ask {
+            Ask::NewPlaylist { .. } | Ask::NewPlaylistStream(_) => (
+                "ask-new-playlist",
+                TextInputDialog::new("ask-new-playlist", i18n::pages().ask_title_new_playlist, i18n::pages().ask_name_label)
+                    .icon(Icon::PlaylistAdd)
+                    .buttons(i18n::pages().create_btn, i18n::common().cancel)
+                    .validate(|t| t.trim().is_empty().then(|| i18n::pages().enter_name.to_owned())),
+            ),
+            Ask::RenamePlaylist(_) => (
+                "ask-rename",
+                TextInputDialog::new("ask-rename", i18n::pages().ask_title_rename, i18n::pages().ask_name_label)
+                    .buttons(i18n::common().save, i18n::common().cancel)
+                    .validate(|t| t.trim().is_empty().then(|| i18n::pages().enter_name.to_owned())),
+            ),
+            Ask::WishMagnet(_) => (
+                "ask-wish-magnet",
+                TextInputDialog::new("ask-wish-magnet", i18n::pages().magnet_title, i18n::pages().magnet_placeholder)
+                    .icon(Icon::Link)
+                    .supporting(i18n::pages().magnet_as_track)
+                    .buttons(i18n::menus().download, i18n::common().cancel)
+                    .validate(|t| {
+                        (!t.trim().starts_with("magnet:")).then(|| i18n::pages().magnet_must_start.to_owned())
+                    }),
+            ),
+            Ask::Magnet => (
+                "ask-magnet",
+                TextInputDialog::new("ask-magnet", i18n::pages().magnet_title, i18n::pages().magnet_placeholder)
+                    .icon(Icon::Link)
+                    .buttons(i18n::menus().download, i18n::common().cancel)
+                    .validate(|t| {
+                        (!t.trim().starts_with("magnet:")).then(|| i18n::pages().magnet_must_start.to_owned())
+                    }),
+            ),
+        };
         if let Some(ask) = self.ask.clone() {
             let mut open = true;
-            let dialog = match &ask {
-                Ask::NewPlaylist { .. } | Ask::NewPlaylistStream(_) => {
-                    TextInputDialog::new("ask-new-playlist", i18n::pages().ask_title_new_playlist, i18n::pages().ask_name_label)
-                        .icon(Icon::PlaylistAdd)
-                        .buttons(i18n::pages().create_btn, i18n::common().cancel)
-                        .validate(|t| t.trim().is_empty().then(|| i18n::pages().enter_name.to_owned()))
-                }
-                Ask::RenamePlaylist(_) => {
-                    TextInputDialog::new("ask-rename", i18n::pages().ask_title_rename, i18n::pages().ask_name_label)
-                        .buttons(i18n::common().save, i18n::common().cancel)
-                        .validate(|t| t.trim().is_empty().then(|| i18n::pages().enter_name.to_owned()))
-                }
-                Ask::WishMagnet(_) => {
-                    TextInputDialog::new("ask-wish-magnet", i18n::pages().magnet_title, i18n::pages().magnet_placeholder)
-                        .icon(Icon::Link)
-                        .supporting(i18n::pages().magnet_as_track)
-                        .buttons(i18n::menus().download, i18n::common().cancel)
-                        .validate(|t| {
-                            (!t.trim().starts_with("magnet:")).then(|| i18n::pages().magnet_must_start.to_owned())
-                        })
-                }
-                Ask::Magnet => {
-                    TextInputDialog::new("ask-magnet", i18n::pages().magnet_title, i18n::pages().magnet_placeholder)
-                        .icon(Icon::Link)
-                        .buttons(i18n::menus().download, i18n::common().cancel)
-                        .validate(|t| {
-                            (!t.trim().starts_with("magnet:")).then(|| i18n::pages().magnet_must_start.to_owned())
-                        })
-                }
-            };
+            let (_, dialog) = ask_dialog(&ask);
             match dialog.show(ctx, &mut open, &mut self.ask_text) {
                 Some(TextInputResult::Confirmed) => {
                     let text = self.ask_text.trim().to_owned();
-                    match ask {
+                    match ask.clone() {
                         Ask::NewPlaylist { then_add } => {
                             out.push(Command::CreatePlaylist(text.clone()));
                             if !then_add.is_empty() {
@@ -411,14 +436,30 @@ impl PageState {
                             what: nikgob_view::WishlistAttach::Magnet(text),
                         }),
                     }
+                    self.closing_ask = Some(ask);
                     self.ask = None;
+                    ctx.request_repaint();
                 }
-                Some(TextInputResult::Cancelled) => self.ask = None,
+                Some(TextInputResult::Cancelled) => {
+                    self.closing_ask = Some(ask);
+                    self.ask = None;
+                    ctx.request_repaint();
+                }
                 None => {
                     if !open {
+                        self.closing_ask = Some(ask);
                         self.ask = None;
+                        ctx.request_repaint();
                     }
                 }
+            }
+        } else if let Some(ask) = self.closing_ask.clone() {
+            let (id, dialog) = ask_dialog(&ask);
+            if crate::components::Dialog::is_animating(ctx, id) {
+                let mut open = false;
+                let _ = dialog.show(ctx, &mut open, &mut self.ask_text);
+            } else {
+                self.closing_ask = None;
             }
         }
         // Tracks waiting for a playlist we just created.
@@ -454,7 +495,7 @@ impl PageState {
             };
             let r = crate::components::Dialog::new("confirm-delete", i18n::pages().delete_playlist_q)
                 .icon(Icon::Delete)
-                .supporting(text)
+                .supporting(&text)
                 .action(i18n::common().cancel)
                 .action_with(DialogAction::new(i18n::pages().delete_btn).cooldown(DESTRUCTIVE_COOLDOWN_S))
                 .show(ctx, &mut open);
@@ -463,7 +504,21 @@ impl PageState {
                 self.pending_nav = Some(Route::Library(LibraryTab::Playlists));
             }
             if r.action.is_some() || !open || r.dismissed {
+                self.closing_confirm_delete = Some(text);
                 self.confirm_delete = None;
+                ctx.request_repaint();
+            }
+        } else if let Some(text) = self.closing_confirm_delete.as_deref() {
+            if crate::components::Dialog::is_animating(ctx, "confirm-delete") {
+                let mut open = false;
+                let _ = crate::components::Dialog::new("confirm-delete", i18n::pages().delete_playlist_q)
+                    .icon(Icon::Delete)
+                    .supporting(text)
+                    .action(i18n::common().cancel)
+                    .action(i18n::pages().delete_btn)
+                    .show(ctx, &mut open);
+            } else {
+                self.closing_confirm_delete = None;
             }
         }
 
@@ -481,7 +536,16 @@ impl PageState {
             }
             if r.action.is_some() || !open || r.dismissed {
                 self.confirm_link = None;
+                ctx.request_repaint();
             }
+        } else if crate::components::Dialog::is_animating(ctx, "confirm-link") {
+            let mut open = false;
+            let _ = crate::components::Dialog::new("confirm-link", i18n::pages().link_service_q)
+                .icon(Icon::Sync)
+                .supporting(i18n::pages().link_service_body)
+                .action(i18n::common().cancel)
+                .action(i18n::pages().link_btn)
+                .show(ctx, &mut open);
         }
         // A deletion asked from a menu without the pages at hand (a card's,
         // the player's).
@@ -508,7 +572,21 @@ impl PageState {
                 out.push(Command::RecordingApart(track));
             }
             if r.action.is_some() || !open || r.dismissed {
+                self.closing_confirm_apart = Some((title, album));
                 self.confirm_apart = None;
+                ctx.request_repaint();
+            }
+        } else if let Some((title, album)) = self.closing_confirm_apart.as_ref() {
+            if crate::components::Dialog::is_animating(ctx, "confirm-apart") {
+                let mut open = false;
+                let _ = crate::components::Dialog::new("confirm-apart", i18n::pages().apart_q)
+                    .icon(Icon::Close)
+                    .supporting(i18n::menus::fmt_apart_body(title, album))
+                    .action(i18n::common().cancel)
+                    .action(i18n::menus().apart)
+                    .show(ctx, &mut open);
+            } else {
+                self.closing_confirm_apart = None;
             }
         }
         // Deletion: into the Trash (30 days), or for good when it is off.
@@ -538,7 +616,28 @@ impl PageState {
                 }
             }
             if r.action.is_some() || !open || r.dismissed {
+                self.closing_confirm_trash = Some((trash, title));
                 self.confirm_trash = None;
+                ctx.request_repaint();
+            }
+        } else if let Some((trash, title)) = self.closing_confirm_trash.as_ref() {
+            if crate::components::Dialog::is_animating(ctx, "confirm-trash") {
+                let mut open = false;
+                let _ = crate::components::Dialog::new(
+                    "confirm-trash",
+                    if *trash { i18n::pages().trash_q } else { i18n::pages().purge_q },
+                )
+                .icon(Icon::Delete)
+                .supporting(if *trash {
+                    i18n::pages::fill(i18n::pages().trash_note_30, title)
+                } else {
+                    i18n::pages::fill(i18n::pages().trash_note_off, title)
+                })
+                .action(i18n::common().cancel)
+                .action(if *trash { i18n::pages().delete_btn } else { i18n::pages().purge_forever_field })
+                .show(ctx, &mut open);
+            } else {
+                self.closing_confirm_trash = None;
             }
         }
         if let Some((what, title)) = self.confirm_purge.clone() {
@@ -556,7 +655,21 @@ impl PageState {
                 });
             }
             if r.action.is_some() || !open || r.dismissed {
+                self.closing_confirm_purge = Some(title);
                 self.confirm_purge = None;
+                ctx.request_repaint();
+            }
+        } else if let Some(title) = self.closing_confirm_purge.as_deref() {
+            if crate::components::Dialog::is_animating(ctx, "confirm-purge") {
+                let mut open = false;
+                let _ = crate::components::Dialog::new("confirm-purge", i18n::pages().purge_q)
+                    .icon(Icon::Delete)
+                    .supporting(i18n::pages::fill(i18n::pages().purge_note, title))
+                    .action(i18n::common().cancel)
+                    .action(i18n::pages().purge_forever_field)
+                    .show(ctx, &mut open);
+            } else {
+                self.closing_confirm_purge = None;
             }
         }
         if self.confirm_empty_trash {
@@ -573,7 +686,17 @@ impl PageState {
             }
             if r.action.is_some() || !open || r.dismissed {
                 self.confirm_empty_trash = false;
+                ctx.request_repaint();
             }
+        } else if crate::components::Dialog::is_animating(ctx, "confirm-empty-trash") {
+            let mut open = false;
+            let n = state.library.trash.len() as u64;
+            let _ = crate::components::Dialog::new("confirm-empty-trash", i18n::pages().empty_trash_q)
+                .icon(Icon::Delete)
+                .supporting(i18n::pages::fill_count(i18n::pages().empty_trash_forever, &i18n::tracks_count(n)))
+                .action(i18n::common().cancel)
+                .action(i18n::pages().clear_trash_btn)
+                .show(ctx, &mut open);
         }
 
         // Seeding cleanup.
@@ -590,7 +713,16 @@ impl PageState {
             }
             if r.action.is_some() || !open || r.dismissed {
                 self.confirm_clean = false;
+                ctx.request_repaint();
             }
+        } else if crate::components::Dialog::is_animating(ctx, "confirm-clean") {
+            let mut open = false;
+            let _ = crate::components::Dialog::new("confirm-clean", i18n::pages().clean_seeding_q)
+                .icon(Icon::Delete)
+                .supporting(i18n::pages().clean_seeding_body)
+                .action(i18n::common().cancel)
+                .action(i18n::pages().clear_trash_btn)
+                .show(ctx, &mut open);
         }
 
         // Files of a torrent ("Выбрать файлы…").
@@ -695,10 +827,14 @@ impl PageState {
             || super::home::blend_is_open(ctx)
             || self.mesh.has_overlay()
             || crate::screens::artist_links::chooser_is_open(ctx)
+            || crate::screens::mcp_pair_dialog::is_open(ctx)
     }
 
     /// Closes the topmost of those overlays. True when one was closed.
     pub(crate) fn close_modal_overlay(&mut self, ctx: &Context, out: &mut Vec<Command>) -> bool {
+        if crate::screens::mcp_pair_dialog::close(ctx, out) {
+            return true;
+        }
         if crate::screens::artist_links::close_chooser(ctx) {
             return true;
         }

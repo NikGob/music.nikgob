@@ -327,6 +327,7 @@ fn store_history_handles_spotify_extended_and_account_data_dedup() {
             ms_played: Some(180_000),
             outcome: Outcome::Complete,
             watched: None,
+            precision: export::PlayPrecision::Exact,
         },
         Play {
             item: Item {
@@ -341,6 +342,7 @@ fn store_history_handles_spotify_extended_and_account_data_dedup() {
             ms_played: Some(10_000),
             outcome: Outcome::Skip,
             watched: None,
+            precision: export::PlayPrecision::Minute,
         },
     ];
     let full = HashMap::new();
@@ -351,6 +353,78 @@ fn store_history_handles_spotify_extended_and_account_data_dedup() {
     let again = store_history(&lib, &plays, &full, &shelf, &|_| {}).unwrap();
     assert_eq!(again, 0);
     assert_eq!(lib.count_events().unwrap(), 4);
+}
+
+#[test]
+fn store_history_prevents_double_counting_account_and_extended_imports_in_either_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let acct_path = dir.path().join("StreamingHistory_music_0.json");
+    let ext_path = dir.path().join("Streaming_History_Audio_2026_0.json");
+    std::fs::write(
+        &acct_path,
+        serde_json::json!([
+            {"endTime": "2026-12-01 14:19", "artistName": "Кино", "trackName": "Группа крови", "msPlayed": 182_430},
+            {"endTime": "2026-12-01 14:30", "artistName": "Кино", "trackName": "Кукушка", "msPlayed": 45_000},
+            {"endTime": "2026-12-02 10:00", "artistName": "Кино", "trackName": "Звезда", "msPlayed": 210_000}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        &ext_path,
+        serde_json::json!([
+            {
+                "ts": "2026-12-01T14:19:43Z", "ms_played": 182_430,
+                "master_metadata_track_name": "Группа крови",
+                "master_metadata_album_artist_name": "Кино",
+                "master_metadata_album_album_name": "Группа крови",
+                "spotify_track_uri": "spotify:track:spKino1",
+                "reason_end": "trackdone", "skipped": false
+            },
+            {
+                "ts": "2026-12-01T14:30:19Z", "ms_played": 45_000,
+                "master_metadata_track_name": "Кукушка",
+                "master_metadata_album_artist_name": "Кино",
+                "master_metadata_album_album_name": "Чёрный альбом",
+                "spotify_track_uri": "spotify:track:spKino2",
+                "reason_end": "fwdbtn", "skipped": true
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    let acct_data = export::read_export(&acct_path, false, Locale::En).unwrap();
+    let ext_data = export::read_export(&ext_path, false, Locale::En).unwrap();
+    assert_eq!(acct_data.plays.len(), 3);
+    assert_eq!(ext_data.plays.len(), 2);
+    let full = HashMap::new();
+
+    // Case 1: Account Data imported first, then Extended imported second.
+    let lib_a = Library::open_in_memory().unwrap();
+    let shelf_a = Shelf::new(lib_a.match_rows().unwrap());
+    assert_eq!(store_history(&lib_a, &acct_data.plays, &full, &shelf_a, &|_| {}).unwrap(), 3);
+    let shelf_a2 = Shelf::new(lib_a.match_rows().unwrap());
+    assert_eq!(store_history(&lib_a, &ext_data.plays, &full, &shelf_a2, &|_| {}).unwrap(), 0);
+    assert_eq!(lib_a.count_events().unwrap(), 6, "3 unique plays, never doubled");
+    let kino1 = lib_a.track_by_remote(&RemoteId::new(Service::Spotify, "spKino1")).unwrap().unwrap();
+    let evs1 = lib_a.events_of_track(kino1, 10).unwrap();
+    assert!(evs1.iter().any(|e| e.event_type == EventType::Complete && e.ts % 60_000 == 43_000));
+    let kino2 = lib_a.track_by_remote(&RemoteId::new(Service::Spotify, "spKino2")).unwrap().unwrap();
+    let evs2 = lib_a.events_of_track(kino2, 10).unwrap();
+    assert!(evs2.iter().any(|e| e.event_type == EventType::Skip && e.ts % 60_000 == 19_000));
+
+    // Case 2: Extended imported first, then Account Data imported second.
+    let lib_b = Library::open_in_memory().unwrap();
+    let shelf_b = Shelf::new(lib_b.match_rows().unwrap());
+    assert_eq!(store_history(&lib_b, &ext_data.plays, &full, &shelf_b, &|_| {}).unwrap(), 2);
+    let shelf_b2 = Shelf::new(lib_b.match_rows().unwrap());
+    assert_eq!(
+        store_history(&lib_b, &acct_data.plays, &full, &shelf_b2, &|_| {}).unwrap(),
+        1,
+        "only the 1 non-overlapping Account Data play is added"
+    );
+    assert_eq!(lib_b.count_events().unwrap(), 6);
 }
 
 #[test]
@@ -401,6 +475,482 @@ fn preview_and_selective_options_filter_sections_accurately() {
     assert_eq!(data.likes.len(), 1);
     assert_eq!(data.playlists.len(), 1);
     assert_eq!(data.playlists[0].name, "Second");
+}
+
+#[test]
+fn youtube_takeout_preview_and_store_history_dedup_femusic_local_and_reimport() {
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("takeout-music-history.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        let history = serde_json::json!([
+            {
+                "header": "YouTube Music",
+                "title": "Просмотрено видео «Группа крови»",
+                "titleUrl": "https://music.youtube.com/watch?v=ytGruppaK01",
+                "subtitles": [{"name": "Кино — Тема"}],
+                "time": "2025-11-04T19:42:15.123Z"
+            },
+            {
+                "header": "YouTube Music",
+                "title": "Watched One More Time",
+                "titleUrl": "https://music.youtube.com/watch?v=ytOneMore01",
+                "subtitles": [{"name": "Daft Punk - Topic"}],
+                "time": "2025-11-04T19:47:00.000Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Watched Gaming Highlights #42",
+                "titleUrl": "https://www.youtube.com/watch?v=gamingVid01",
+                "subtitles": [{"name": "Gamer"}],
+                "time": "2025-11-04T20:00:00.000Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Watched Short",
+                "titleUrl": "https://www.youtube.com/shorts/shortVid001",
+                "subtitles": [{"name": "Daft Punk - Topic"}],
+                "time": "2025-11-04T20:01:00.000Z"
+            },
+            {
+                "header": "YouTube Music",
+                "title": "Watched Ad",
+                "titleUrl": "https://www.youtube.com/watch?v=adVid000001",
+                "details": [{"name": "From Google Ads"}],
+                "time": "2025-11-04T20:02:00.000Z"
+            }
+        ]);
+        z.start_file("Takeout/YouTube и YouTube Music/история/история-просмотров.json", opts)
+            .unwrap();
+        z.write_all(history.to_string().as_bytes()).unwrap();
+        z.finish().unwrap();
+    }
+
+    let lib = Library::open_in_memory().unwrap();
+    let preview = build_export_preview(zip_path.clone(), &lib, Locale::Ru);
+    assert!(preview.error.is_none(), "{:?}", preview.error);
+    assert_eq!(preview.services, vec![Service::Youtube]);
+    assert_eq!(preview.total_plays, 5);
+    assert_eq!(preview.music_plays, 2);
+
+    // Pre-seed: 1 synthetic FEmusic_history play for ytGruppaK01 on 2025-11-04,
+    // and 1 local play for ytOneMore01 within 2 minutes of 19:47:00Z.
+    let mut t_gruppa = StreamTrack::new(RemoteId::new(Service::Youtube, "ytGruppaK01"), "Группа крови");
+    t_gruppa.artists = vec![ArtistRef::new(None, "Кино")];
+    t_gruppa.duration_ms = Some(285_000);
+    let mut t_one = StreamTrack::new(RemoteId::new(Service::Youtube, "ytOneMore01"), "One More Time");
+    t_one.artists = vec![ArtistRef::new(None, "Daft Punk")];
+    t_one.duration_ms = Some(320_000);
+    let ids = lib.ensure_stream_tracks(&[t_gruppa, t_one]).unwrap();
+    let (id_gruppa, id_one) = (ids[0], ids[1]);
+
+    let day_start = export::parse_time("2025-11-04T00:00:00Z").unwrap();
+    let noon = day_start + 12 * 3_600_000;
+    let mut rec_s = Event::new(id_gruppa, EventType::Start, noon, DeviceId::from(IMPORT_DEVICE));
+    rec_s.source_kind = Some(nikgob_core::model::SourceKind::Youtube);
+    rec_s.position_ms = Some(0);
+    rec_s.origin = Some(EventOrigin::Import);
+    rec_s.context_id = Some("import:youtube_recent".into());
+    let mut rec_c = Event::new(id_gruppa, EventType::Complete, noon + 285_000, DeviceId::from(IMPORT_DEVICE));
+    rec_c.source_kind = Some(nikgob_core::model::SourceKind::Youtube);
+    rec_c.position_ms = Some(285_000);
+    rec_c.origin = Some(EventOrigin::Import);
+    rec_c.context_id = Some("import:youtube_recent".into());
+    assert_eq!(lib.import_daily_plays(&[(rec_s, rec_c)]).unwrap(), 1);
+
+    let local_ts = export::parse_time("2025-11-04T19:48:30Z").unwrap();
+    lib.record_event_raw(&Event::new(id_one, EventType::Start, local_ts, DeviceId("pc".into())))
+        .unwrap();
+
+    // Parse & classify Takeout, then store history.
+    let mut data = export::read_export(&zip_path, true, Locale::Ru).unwrap();
+    let cls = classify_export(&lib, &mut data);
+    data.plays
+        .retain(|p| export::is_music_play(p, &cls.known, &cls.artists));
+    assert_eq!(data.plays.len(), 2);
+
+    let shelf = Shelf::new(lib.match_rows().unwrap());
+    let full = HashMap::new();
+    // ytGruppaK01 upgrades synthetic FEmusic_history in place (0 new);
+    // ytOneMore01 is covered by the local play within ±5 min (0 new).
+    assert_eq!(store_history(&lib, &data.plays, &full, &shelf, &|_| {}).unwrap(), 0);
+    // Re-importing the exact same Takeout adds 0 duplicates.
+    assert_eq!(store_history(&lib, &data.plays, &full, &shelf, &|_| {}).unwrap(), 0);
+
+    let rep = lib.listening_report(day_start, day_start + 86_400_000, 10, 0).unwrap();
+    assert_eq!(rep.plays, 2, "1 upgraded Takeout play + 1 local play, zero double-counts");
+    assert_eq!(rep.by_hour[19], 2, "both exact timestamps contribute to 19:00 UTC hour");
+    let gruppa_evs = lib.events_of_track(id_gruppa, 10).unwrap();
+    assert!(gruppa_evs.iter().all(|e| e.context_id.as_deref() == Some("import:youtube_history")));
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "gamingVid01")).unwrap().is_none());
+
+    // A Takeout containing only non-music videos gives a clear localized error in preview.
+    let non_music_path = dir.path().join("watch-history.json");
+    std::fs::write(
+        &non_music_path,
+        serde_json::json!([
+            {
+                "header": "YouTube",
+                "title": "Watched How to Build a PC",
+                "titleUrl": "https://www.youtube.com/watch?v=buildPc0001",
+                "subtitles": [{"name": "Tech Tips"}],
+                "time": "2025-11-04T15:00:00Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Watched Short",
+                "titleUrl": "https://www.youtube.com/shorts/shortOnly01",
+                "time": "2025-11-04T15:01:00Z"
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let non_music_preview = build_export_preview(non_music_path, &lib, Locale::En);
+    assert_eq!(non_music_preview.total_plays, 2);
+    assert_eq!(non_music_preview.music_plays, 0);
+    assert!(
+        non_music_preview
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("2 entries") && e.contains("none were music")),
+        "{:?}",
+        non_music_preview.error
+    );
+}
+
+#[test]
+fn combined_html_and_json_takeout_preview_matches_commit_and_reimport_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let html = "<html><head><style>.mdl-grid{}</style></head><body>\
+         <div class=\"outer-cell mdl-cell\"><div class=\"mdl-grid\">\
+         <div class=\"header-cell\"><p class=\"mdl-typography--title\">YouTube Music<br></p></div>\
+         <div class=\"content-cell\">Watched\u{a0}<a href=\"https://music.youtube.com/watch?v=ytCombo0001\">One More Time</a><br>\
+         <a href=\"https://www.youtube.com/channel/UC1\">Daft Punk - Topic</a><br>Oct 15, 2026, 4:55:46\u{202f}PM UTC<br></div>\
+         </div></div>\
+         <div class=\"outer-cell mdl-cell\"><div class=\"mdl-grid\">\
+         <div class=\"header-cell\"><p class=\"mdl-typography--title\">YouTube Music<br></p></div>\
+         <div class=\"content-cell\">Watched\u{a0}<a href=\"https://music.youtube.com/watch?v=ytCombo0002\">Aerodynamic</a><br>\
+         <a href=\"https://www.youtube.com/channel/UC1\">Daft Punk - Topic</a><br>Oct 15, 2026, 4:59:46\u{202f}PM UTC<br></div>\
+         </div></div></body></html>";
+    let json = serde_json::json!([
+        {
+            "header": "YouTube Music",
+            "title": "Watched One More Time",
+            "titleUrl": "https://music.youtube.com/watch?v=ytCombo0001",
+            "subtitles": [{"name": "Daft Punk - Topic"}],
+            "time": "2026-10-15T16:55:46.789Z"
+        },
+        {
+            "header": "YouTube Music",
+            "title": "Watched Aerodynamic",
+            "titleUrl": "https://music.youtube.com/watch?v=ytCombo0002",
+            "subtitles": [{"name": "Daft Punk - Topic"}],
+            "time": "2026-10-15T16:59:46.234Z"
+        }
+    ]);
+    std::fs::write(dir.path().join("watch-history.html"), html).unwrap();
+    std::fs::write(dir.path().join("watch-history.json"), json.to_string()).unwrap();
+
+    let lib = Library::open_in_memory().unwrap();
+    let preview = build_export_preview(dir.path().to_path_buf(), &lib, Locale::En);
+    assert!(preview.error.is_none(), "{:?}", preview.error);
+    assert_eq!(preview.total_plays, 2);
+    assert_eq!(preview.music_plays, 2);
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let first = rt
+        .block_on(read_export_with(
+            1,
+            dir.path().to_path_buf(),
+            lib.clone(),
+            None,
+            None,
+            v::ExportImportOptions::default(),
+            Locale::En,
+            tx.clone(),
+        ))
+        .unwrap();
+    assert_eq!(first.plays, 2);
+    assert_eq!(first.new_plays, 2);
+    let rows_after_first = lib.count_events().unwrap();
+    assert_eq!(rows_after_first, 3, "start+complete for first play, start for second play");
+
+    let t1 = lib
+        .track_by_remote(&RemoteId::new(Service::Youtube, "ytCombo0001"))
+        .unwrap()
+        .unwrap();
+    let t1_evs = lib.events_of_track(t1, 10).unwrap();
+    assert!(t1_evs.iter().any(|e| {
+        e.event_type == EventType::Start
+            && e.ts == export::parse_time("2026-10-15T16:55:46.789Z").unwrap()
+    }));
+    assert!(t1_evs.iter().any(|e| e.event_type == EventType::Complete));
+    assert!(
+        t1_evs.iter().all(|e| e.event_type != EventType::Skip),
+        "no artificial 789 ms skip"
+    );
+
+    // Re-importing the exact same combined HTML+JSON export must be 100% idempotent.
+    let second = rt
+        .block_on(read_export_with(
+            2,
+            dir.path().to_path_buf(),
+            lib.clone(),
+            None,
+            None,
+            v::ExportImportOptions::default(),
+            Locale::En,
+            tx,
+        ))
+        .unwrap();
+    assert_eq!(second.plays, 2);
+    assert_eq!(second.new_plays, 0);
+    assert_eq!(lib.count_events().unwrap(), rows_after_first);
+    assert!(
+        lib.events_of_track(t1, 10)
+            .unwrap()
+            .iter()
+            .all(|e| e.event_type != EventType::Skip)
+    );
+}
+
+#[test]
+fn mixed_playlist_and_ll_likes_do_not_admit_non_music_into_history_or_likes() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = serde_json::json!([
+        {
+            "header": "YouTube",
+            "title": "Watched One More Time",
+            "titleUrl": "https://www.youtube.com/watch?v=ytTopic0001",
+            "subtitles": [{"name": "Daft Punk - Topic"}],
+            "time": "2026-10-15T16:00:00.000Z"
+        },
+        {
+            "header": "YouTube",
+            "title": "Watched RTX 5090 Tech Review",
+            "titleUrl": "https://www.youtube.com/watch?v=ytTech00001",
+            "subtitles": [{"name": "Tech Channel"}],
+            "time": "2026-10-15T16:10:00.000Z"
+        },
+        {
+            "header": "YouTube",
+            "title": "Watched Building a Wooden Desk",
+            "titleUrl": "https://www.youtube.com/watch?v=ytWood00001",
+            "subtitles": [{"name": "Woodworker"}],
+            "time": "2026-10-15T16:20:00.000Z"
+        },
+        {
+            "header": "YouTube",
+            "title": "Watched Monitor Calibration Guide",
+            "titleUrl": "https://www.youtube.com/watch?v=ytLlTech001",
+            "subtitles": [{"name": "Display Lab"}],
+            "time": "2026-10-15T16:30:00.000Z"
+        }
+    ]);
+    std::fs::write(dir.path().join("watch-history.json"), history.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("playlists.csv"),
+        "Playlist ID,Add new videos to top,Playlist Title (Original),Playlist Visibility\n\
+         PLmixedPlaylist00000001,False,Mixed,Private\n\
+         LL,False,Liked videos,Private\n",
+    )
+    .unwrap();
+    // Mixed playlist: 1 Topic song + 1 tech review + 1 neutral plain video = 33.3% >= 30%.
+    std::fs::write(
+        dir.path().join("Mixed-videos.csv"),
+        "Video ID,Playlist Video Creation Timestamp\n\
+         ytTopic0001,2026-01-01T00:00:00+00:00\n\
+         ytTech00001,2026-01-01T00:00:00+00:00\n\
+         ytWood00001,2026-01-01T00:00:00+00:00\n",
+    )
+    .unwrap();
+    // Regular YouTube `LL` Liked Videos: 1 non-music video + 1 confirmed Topic song.
+    std::fs::write(
+        dir.path().join("Liked videos-videos.csv"),
+        "Video ID,Playlist Video Creation Timestamp\n\
+         ytLlTech001,2026-01-01T00:00:00+00:00\n\
+         ytTopic0001,2026-01-01T00:00:00+00:00\n",
+    )
+    .unwrap();
+
+    let lib = Library::open_in_memory().unwrap();
+    let preview = build_export_preview(dir.path().to_path_buf(), &lib, Locale::En);
+    assert!(preview.error.is_none(), "{:?}", preview.error);
+    assert_eq!(preview.music_plays, 1, "only the Topic song enters music_plays");
+    assert_eq!(preview.likes, 1, "only the LL entry with musical evidence counts as a like");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let parsed = rt
+        .block_on(read_export_with(
+            1,
+            dir.path().to_path_buf(),
+            lib.clone(),
+            None,
+            None,
+            v::ExportImportOptions::default(),
+            Locale::En,
+            tx,
+        ))
+        .unwrap();
+
+    assert_eq!(parsed.plays, 1);
+    assert_eq!(parsed.new_plays, 1);
+    assert_eq!(parsed.likes.len(), 1);
+    assert_eq!(parsed.playlists.len(), 1);
+    assert_eq!(parsed.playlists[0].tracks.len(), 1, "non-music videos removed from mixed playlist");
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytTopic0001")).unwrap().is_some());
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytTech00001")).unwrap().is_none());
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytWood00001")).unwrap().is_none());
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytLlTech001")).unwrap().is_none());
+}
+
+#[test]
+fn classifier_rejects_plain_artist_studio_tour_and_keeps_known_track_and_ytm_song_titles() {
+    let lib = Library::open_in_memory().unwrap();
+    let credit = nikgob_core::model::ArtistCredit::single("Christopher Larkin", None);
+    let release = lib
+        .upsert_release(&nikgob_core::model::Release::new(
+            "Hollow Knight: Original Soundtrack",
+            credit.clone(),
+        ))
+        .unwrap();
+    let mut track = nikgob_core::model::Track::new("Enter Hallownest", credit);
+    track.release_id = Some(release.id);
+    let local_track = lib.upsert_track(&track).unwrap();
+    lib.add_source(&nikgob_core::model::Source::new(
+        local_track.id,
+        nikgob_core::model::SourceKind::LocalFile,
+        "Music/hallownest.opus",
+        nikgob_core::model::Codec::Opus,
+    ))
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let history = serde_json::json!([
+        {
+            "header": "YouTube",
+            "title": "Watched Studio tour",
+            "titleUrl": "https://www.youtube.com/watch?v=studioTour1",
+            "subtitles": [{"name": "Christopher Larkin"}],
+            "time": "2026-10-15T16:00:00.000Z"
+        },
+        {
+            "header": "YouTube",
+            "title": "Watched Enter Hallownest",
+            "titleUrl": "https://www.youtube.com/watch?v=hallownest1",
+            "subtitles": [{"name": "Christopher Larkin"}],
+            "time": "2026-10-15T16:10:00.000Z"
+        },
+        {
+            "header": "YouTube Music",
+            "title": "Watched Trailer",
+            "titleUrl": "https://music.youtube.com/watch?v=ytmTrailer1",
+            "time": "2026-10-15T16:20:00.000Z"
+        },
+        {
+            "header": "YouTube Music",
+            "title": "Watched Interview",
+            "titleUrl": "https://music.youtube.com/watch?v=ytmIntervw1",
+            "time": "2026-10-15T16:25:00.000Z"
+        },
+        {
+            "header": "YouTube Music",
+            "title": "Watched Vlog",
+            "titleUrl": "https://music.youtube.com/watch?v=ytmVlog0001",
+            "time": "2026-10-15T16:30:00.000Z"
+        }
+    ]);
+    std::fs::write(dir.path().join("watch-history.json"), history.to_string()).unwrap();
+
+    let preview = build_export_preview(dir.path().to_path_buf(), &lib, Locale::En);
+    assert!(preview.error.is_none(), "{:?}", preview.error);
+    assert_eq!(preview.total_plays, 5);
+    assert_eq!(preview.music_plays, 4, "Studio tour rejected; known library track and 3 YTM songs kept");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let (tx, _rx) = crossbeam_channel::unbounded();
+    let parsed = rt
+        .block_on(read_export_with(
+            1,
+            dir.path().to_path_buf(),
+            lib.clone(),
+            None,
+            None,
+            v::ExportImportOptions::default(),
+            Locale::En,
+            tx,
+        ))
+        .unwrap();
+    assert_eq!(parsed.plays, 4);
+    assert_eq!(parsed.new_plays, 4);
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "studioTour1")).unwrap().is_none());
+    assert_eq!(
+        lib.events_of_track(local_track.id, 10)
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == EventType::Start)
+            .count(),
+        1
+    );
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytmTrailer1")).unwrap().is_some());
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytmIntervw1")).unwrap().is_some());
+    assert!(lib.track_by_remote(&RemoteId::new(Service::Youtube, "ytmVlog0001")).unwrap().is_some());
+}
+
+#[test]
+fn store_history_preserves_repeat_listen_after_exact_local_play_match() {
+    let lib = Library::open_in_memory().unwrap();
+    let mut st = StreamTrack::new(RemoteId::new(Service::Youtube, "ytRepeat001"), "Repeat Song");
+    st.artists = vec![ArtistRef::new(None, "Daft Punk")];
+    let tid = lib.ensure_stream_tracks(&[st]).unwrap()[0];
+
+    let noon = export::parse_time("2026-10-15T12:00:00Z").unwrap();
+    lib.record_event_raw(&Event::new(tid, EventType::Start, noon, DeviceId("pc".into())))
+        .unwrap();
+
+    let mk_play = |start_ms: i64| Play {
+        item: Item {
+            service: Service::Youtube,
+            id: Some("ytRepeat001".into()),
+            title: "Repeat Song".into(),
+            artist: "Daft Punk".into(),
+            featured: Vec::new(),
+            album: None,
+        },
+        start_ms,
+        ms_played: Some(180_000),
+        outcome: Outcome::Complete,
+        watched: Some(export::Watched {
+            music_app: true,
+            music_url: true,
+            topic: true,
+            vevo: false,
+            removed: false,
+        }),
+        precision: export::PlayPrecision::Exact,
+    };
+
+    let plays = vec![mk_play(noon), mk_play(noon + 3 * 60_000)];
+    let shelf = Shelf::new(lib.match_rows().unwrap());
+    let full = HashMap::new();
+    assert_eq!(store_history(&lib, &plays, &full, &shelf, &|_| {}).unwrap(), 1);
+    let starts: Vec<i64> = lib
+        .events_of_track(tid, 10)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type == EventType::Start)
+        .map(|e| e.ts)
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert!(starts.contains(&noon));
+    assert!(starts.contains(&(noon + 3 * 60_000)));
 }
 
 /// A look at a real export: `NIKGOB_TAKEOUT=<folder or .zip>` (read-only;

@@ -36,6 +36,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use nikgob_core::log_scrub::{ScrubOptions, home_spellings, scrub_cow};
+
 pub const FILE: &str = "nikgob.log";
 /// Subdirectory holding `nikgob.log`, `nikgob.log.1`, and `crash.log`.
 pub const SUBDIR: &str = "logs";
@@ -61,10 +63,6 @@ const REWORDED: &[(&str, &str, Option<&str>)] = &[
     ("nikgob_soundcloud", "soundcloud: signed in as", Some("soundcloud: signed in")),
     ("nikgob_soundcloud", "soundcloud: signed in again as", Some("soundcloud: signed in again")),
 ];
-/// A run of hex digits this long is an id of the machine or the account.
-const HEX_RUN: usize = 32;
-/// How much of such an id stays, to tell two apart.
-const HEX_KEPT: usize = 6;
 
 /// Picks `<state_dir>/logs` when the platform provides a dedicated state
 /// directory (Linux `$XDG_STATE_HOME/music.nikgob/logs`), otherwise
@@ -190,343 +188,31 @@ fn capture(level: log::Level, target: &str, text: &str) {
 
 /// `text` without what says whose machine and network it is: the home dir
 /// and any user's folder become `~`, IP addresses `<ip>`, e-mail addresses
-/// `<email>`, and a hex id of [`HEX_RUN`] digits or more keeps its first
-/// [`HEX_KEPT`]. Borrowed when nothing was found.
+/// `<email>`, secrets `<redacted>`, and long hex ids shortened. Borrowed when
+/// nothing was found.
 pub fn scrub(text: &str) -> Cow<'_, str> {
-    scrub_with(text, homes())
+    scrub_cow(text, scrub_options())
 }
 
 /// The spellings of this user's home dir, taken once.
 fn homes() -> &'static [String] {
     static HOMES: OnceLock<Vec<String>> = OnceLock::new();
     HOMES.get_or_init(|| {
-        directories::BaseDirs::new().map(|d| spellings(&d.home_dir().to_string_lossy())).unwrap_or_default()
+        directories::BaseDirs::new()
+            .map(|d| home_spellings(&d.home_dir().to_string_lossy()))
+            .unwrap_or_default()
     })
 }
 
-/// A home dir as paths are printed: as it is, with every `\` doubled (a
-/// path printed with `{:?}`), and with `/` for `\`. None for a dir that is
-/// a root.
-fn spellings(home: &str) -> Vec<String> {
-    let home = home.trim_end_matches(['\\', '/']);
-    if !home.contains(['\\', '/']) {
-        return Vec::new();
-    }
-    let mut all = vec![home.to_owned()];
-    if home.contains('\\') {
-        all.push(home.replace('\\', "\\\\"));
-        all.push(home.replace('\\', "/"));
-    }
-    all
+fn scrub_options() -> &'static ScrubOptions {
+    static OPTS: OnceLock<ScrubOptions> = OnceLock::new();
+    OPTS.get_or_init(|| ScrubOptions::log_file(None).with_homes(homes().to_vec()))
 }
 
-/// [`scrub`] for the home dir of `homes` ([`spellings`]).
+/// [`scrub`] for the home dir of `homes` ([`home_spellings`]).
 fn scrub_with<'a>(text: &'a str, homes: &[String]) -> Cow<'a, str> {
-    // Most records have nothing to find: one look says which passes run.
-    let (mut sep, mut dot, mut colon, mut at, mut long, mut run) = (false, false, false, false, false, 0);
-    for c in text.bytes() {
-        match c {
-            b'\\' | b'/' => sep = true,
-            b'.' => dot = true,
-            b':' => colon = true,
-            b'@' => at = true,
-            _ => {}
-        }
-        run = if is_word(c) || c == b'-' { run + 1 } else { 0 };
-        long |= run >= 20;
-    }
-    let mut out = Cow::Borrowed(text);
-    if long {
-        out = rewrite(out, next_nikgob_secret);
-    }
-    if sep {
-        out = rewrite(out, |t, from| next_home(t, from, homes));
-        out = rewrite(out, next_user_dir);
-    }
-    if dot {
-        out = rewrite(out, next_ipv4);
-    }
-    if colon {
-        out = rewrite(out, next_ipv6);
-    }
-    if at && dot {
-        out = rewrite(out, next_email);
-    }
-    if long {
-        out = rewrite(out, next_hex);
-    }
-    out
-}
-
-/// A place in a text (start, end) and what goes there instead.
-type Hit = (usize, usize, Cow<'static, str>);
-
-/// `text` with every hit of `next` (asked from the end of the last one)
-/// replaced; as it came when there is none.
-fn rewrite<'a>(text: Cow<'a, str>, next: impl Fn(&str, usize) -> Option<Hit>) -> Cow<'a, str> {
-    let mut out: Option<String> = None;
-    let mut copied = 0;
-    while let Some((start, end, with)) = next(&*text, copied) {
-        let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        o.push_str(&text[copied..start]);
-        o.push_str(&with);
-        copied = end;
-    }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[copied..]);
-            Cow::Owned(o)
-        }
-        None => text,
-    }
-}
-
-/// A letter, a digit or `_`: what a name or an id goes on with.
-fn is_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-fn word_before(b: &[u8], at: usize) -> bool {
-    at > 0 && is_word(b[at - 1])
-}
-
-fn word_at(b: &[u8], at: usize) -> bool {
-    b.get(at).is_some_and(|c| is_word(*c))
-}
-
-/// The home dir in one of its spellings, where the name ends there.
-fn next_home(text: &str, from: usize, homes: &[String]) -> Option<Hit> {
-    homes
-        .iter()
-        .filter_map(|home| {
-            let mut at = from;
-            loop {
-                let start = at + text[at..].find(home.as_str())?;
-                let end = start + home.len();
-                if !text[end..].starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') {
-                    return Some((start, end, Cow::Borrowed("~")));
-                }
-                at = end;
-            }
-        })
-        .min_by_key(|hit| hit.0)
-}
-
-/// The folder's name after `\Users\` (in any case, `\\` and `/` as well)
-/// or `/home/`: any user's, as the paths of the machine a build was made
-/// on are in a backtrace too.
-fn next_user_dir(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        if !matches!(b[i], b'\\' | b'/') {
-            i += 1;
-            continue;
-        }
-        let rest = &b[i + 1..];
-        let after = if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"users") {
-            i + 6
-        } else if rest.starts_with(b"home") {
-            i + 5
-        } else {
-            i += 1;
-            continue;
-        };
-        let start = match &b[after..] {
-            [b'\\', b'\\', ..] => after + 2,
-            [b'\\' | b'/', ..] => after + 1,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let mut end = b[start..].iter().position(|c| ends_name(*c)).map_or(b.len(), |n| start + n);
-        // «John Smith»: a name of a few words, when the path goes on right
-        // after it.
-        if b.get(end) == Some(&b' ') {
-            let rest = &b[end..(end + SPACED_NAME).min(b.len())];
-            if let Some(n) = rest.iter().position(|c| *c != b' ' && ends_name(*c))
-                && matches!(rest[n], b'\\' | b'/')
-                && rest[n - 1] != b' '
-                && rest[..n].iter().filter(|c| **c == b' ').count() <= 2
-            {
-                end += n;
-            }
-        }
-        if end > start && &b[start..end] != b"~" {
-            return Some((start, end, Cow::Borrowed("~")));
-        }
-        i = after;
-    }
-    None
-}
-
-/// A user folder's name with spaces is looked for this far.
-const SPACED_NAME: usize = 40;
-
-/// What a folder's name in a logged path stops at.
-fn ends_name(c: u8) -> bool {
-    matches!(c, b'\\' | b'/' | b'"' | b'\'' | b':' | b'<' | b'>' | b'|' | b'*' | b'?')
-        || c.is_ascii_whitespace()
-        || c.is_ascii_control()
-}
-
-/// Four numbers up to 255 with dots between, alone: a version of three
-/// parts, or five, is not an address.
-fn next_ipv4(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let part = |c: u8| c.is_ascii_digit() || c == b'.';
-    let mut i = from;
-    while i < b.len() {
-        if !part(b[i]) {
-            i += 1;
-            continue;
-        }
-        let run = b[i..].iter().position(|c| !part(*c)).map_or(b.len(), |n| i + n);
-        // A dot that ends the sentence is not the address's.
-        let mut end = run;
-        while end > i && b[end - 1] == b'.' {
-            end -= 1;
-        }
-        if is_ipv4(&b[i..end]) && !word_before(b, i) && !word_at(b, end) {
-            return Some((i, end, Cow::Borrowed("<ip>")));
-        }
-        i = run;
-    }
-    None
-}
-
-fn is_ipv4(s: &[u8]) -> bool {
-    let mut groups = 0;
-    for g in s.split(|c| *c == b'.') {
-        groups += 1;
-        if g.is_empty() || g.len() > 3 || g.iter().fold(0u32, |n, d| n * 10 + u32::from(*d - b'0')) > 255 {
-            return false;
-        }
-    }
-    groups == 4
-}
-
-/// A run of hex digits and colons that reads as an IPv6 address
-/// ([`is_ipv6`]), alone. A colon of the sentence around it is not its own.
-fn next_ipv6(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let part = |c: u8| c.is_ascii_hexdigit() || c == b':';
-    let mut i = from;
-    while i < b.len() {
-        if !part(b[i]) {
-            i += 1;
-            continue;
-        }
-        let run = b[i..].iter().position(|c| !part(*c)).map_or(b.len(), |n| i + n);
-        let (mut start, mut end) = (i, run);
-        if end - start >= 2 && b[start] == b':' && b[start + 1] != b':' {
-            start += 1;
-        }
-        if end - start >= 2 && b[end - 1] == b':' && b[end - 2] != b':' {
-            end -= 1;
-        }
-        if is_ipv6(&b[start..end]) && !word_before(b, start) && !word_at(b, end) {
-            return Some((start, end, Cow::Borrowed("<ip>")));
-        }
-        i = run;
-    }
-    None
-}
-
-/// Groups of up to four hex digits, one of them with a digit, and either
-/// four colons with three groups or `::` with two: a clock time, `[::]`
-/// and a Rust path are none of that.
-fn is_ipv6(s: &[u8]) -> bool {
-    let (mut groups, mut digit) = (0, false);
-    for g in s.split(|c| *c == b':') {
-        if g.len() > 4 {
-            return false;
-        }
-        if !g.is_empty() {
-            groups += 1;
-            digit |= g.iter().any(u8::is_ascii_digit);
-        }
-    }
-    let colons = s.iter().filter(|c| **c == b':').count();
-    let double = s.windows(2).any(|w| w == b"::");
-    digit && ((colons >= 4 && groups >= 3) || (double && groups >= 2))
-}
-
-/// `name@host.tld`.
-fn next_email(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-');
-    let host = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-');
-    let mut at = from;
-    while let Some(n) = b[at..].iter().position(|c| *c == b'@') {
-        let i = at + n;
-        let mut start = i;
-        while start > from && name(b[start - 1]) {
-            start -= 1;
-        }
-        let mut end = i + 1;
-        while end < b.len() && host(b[end]) {
-            end += 1;
-        }
-        while end > i + 1 && !b[end - 1].is_ascii_alphanumeric() {
-            end -= 1;
-        }
-        let domain = &b[i + 1..end];
-        let tld = domain.rsplit(|c| *c == b'.').next().unwrap_or_default();
-        if start < i && tld.len() >= 2 && tld.len() < domain.len() && tld.iter().all(u8::is_ascii_alphabetic) {
-            return Some((start, end, Cow::Borrowed("<email>")));
-        }
-        at = i + 1;
-    }
-    None
-}
-
-/// Redacts Mesh invite tickets (`nkm1<base32>`) and log upload keys (`nklg_<token>`).
-fn next_nikgob_secret(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let mut i = from;
-    while i + 5 <= b.len() {
-        if !word_before(b, i) {
-            if b[i..].len() >= 24 && b[i..i + 4].eq_ignore_ascii_case(b"nkm1") {
-                let mut end = i + 4;
-                while end < b.len() && (b[end].is_ascii_alphabetic() || (b'2'..=b'7').contains(&b[end])) {
-                    end += 1;
-                }
-                if end - i >= 24 && !word_at(b, end) {
-                    return Some((i, end, Cow::Borrowed("nkm1<redacted>")));
-                }
-            } else if b[i..].len() >= 21 && b[i..i + 5].eq_ignore_ascii_case(b"nklg_") {
-                let mut end = i + 5;
-                while end < b.len() && (b[end].is_ascii_alphanumeric() || matches!(b[end], b'_' | b'-')) {
-                    end += 1;
-                }
-                if end - i >= 21 && !word_at(b, end) {
-                    return Some((i, end, Cow::Borrowed("nklg_<redacted>")));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// [`HEX_RUN`] hex digits or more, alone: cut to the first [`HEX_KEPT`].
-fn next_hex(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        if !is_word(b[i]) {
-            i += 1;
-            continue;
-        }
-        let end = b[i..].iter().position(|c| !is_word(*c)).map_or(b.len(), |n| i + n);
-        if end - i >= HEX_RUN && b[i..end].iter().all(u8::is_ascii_hexdigit) {
-            return Some((i, end, Cow::Owned(format!("{}…", &text[i..i + HEX_KEPT]))));
-        }
-        i = end;
-    }
-    None
+    let opts = ScrubOptions::log_file(None).with_homes(homes.to_vec());
+    scrub_cow(text, &opts)
 }
 
 /// A record's text as it is logged ([`REWORDED`]); `None` drops the record.
@@ -786,7 +472,7 @@ mod tests {
         assert_eq!(lines.len(), 4, "{text}");
         assert!(lines[0].ends_with("librespot_core::session] Authenticated"), "{text}");
         assert!(lines[1].ends_with("Session closed"), "{text}");
-        assert!(lines[2].ends_with("peer id 2d7251…"), "{text}");
+        assert!(lines[2].ends_with("peer id 2d7251..."), "{text}");
         assert!(lines[3].ends_with("another target's text"), "{text}");
         assert!(!text.contains("iri5cu") && !text.contains("Country"), "{text}");
     }
@@ -823,7 +509,7 @@ mod tests {
     }
 
     fn home() -> Vec<String> {
-        spellings(r"C:\Users\Rafael")
+        home_spellings(r"C:\Users\Rafael")
     }
 
     fn clean(text: &str) -> String {
@@ -844,8 +530,8 @@ mod tests {
         assert_eq!(clean(r"cannot open C:\Users\Rafael: denied"), "cannot open ~: denied");
         // Another user's folder that starts the same is not the home.
         assert_eq!(clean(r"C:\Users\Rafaela\x"), r"C:\Users\~\x");
-        assert_eq!(scrub_with("/home/nik/.config/nikgob", &spellings("/home/nik")), "~/.config/nikgob");
-        assert!(spellings("/").is_empty() && spellings(r"C:\").is_empty());
+        assert_eq!(scrub_with("/home/nik/.config/nikgob", &home_spellings("/home/nik")), "~/.config/nikgob");
+        assert!(home_spellings("/").is_empty() && home_spellings(r"C:\").is_empty());
     }
 
     #[test]
@@ -906,13 +592,34 @@ mod tests {
     #[test]
     fn a_long_hex_id_is_cut_and_a_track_id_stays() {
         let id = format!("2d7251{}", "0a".repeat(17));
-        assert_eq!(clean(&format!("starting up DHT with peer id {id}")), "starting up DHT with peer id 2d7251…");
-        assert_eq!(clean(&"AB".repeat(16)), "ABABAB…");
+        assert_eq!(clean(&format!("starting up DHT with peer id {id}")), "starting up DHT with peer id 2d7251...");
+        assert_eq!(clean(&"AB".repeat(16)), "ABABAB...");
         let short = "a".repeat(31);
         let named = format!("{}g", "ab".repeat(16));
         for same in ["track 3f2b8c1e-7a4d-4e9b-9c1a-5d6e7f8a9b0c", short.as_str(), named.as_str()] {
             assert_eq!(clean(same), same);
         }
+    }
+
+    #[test]
+    fn mesh_tickets_and_upload_keys_are_redacted() {
+        let invite = "nkm1abcdefghijklmnopqrstuvwxyz234567";
+        let join = "nkj1ahlvvgabqkyqvn6vjp7nhslea45a5yls6pnkmizfv4bbu2hxa5irumbrgiztiniaaab3wlgd3aaacbgavaasvodublijvumd2gc5bporr4";
+        let upper_join = join.to_ascii_uppercase();
+        let key = "nklg_0123456789abcdef_secret";
+        let scrubbed = clean(&format!("url=nikgob://pair?t={invite} join={join} upper={upper_join} key={key}"));
+        assert_eq!(
+            scrubbed,
+            "url=nikgob://pair?t=nkm1<redacted> join=nkj1<redacted> upper=nkj1<redacted> key=nklg_<redacted>"
+        );
+        assert_eq!(clean(&scrubbed), scrubbed, "idempotent");
+        assert_eq!(clean("short nkj1abc234 stays"), "short nkj1abc234 stays");
+        assert_eq!(
+            clean(&format!("open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%23{invite}")),
+            "open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%23nkm1<redacted>"
+        );
+        assert_eq!(clean("mesh: pairing code 042917"), "mesh: pairing code <redacted>");
+        assert_eq!(clean("Authorization: Bearer secret-tok"), "Authorization: Bearer <redacted>");
     }
 
     #[test]

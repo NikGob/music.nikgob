@@ -42,43 +42,37 @@ pub const BAR_H: f32 = 64.0;
 /// The search bar at the top of Главная and Библиотека.
 pub const SEARCH_H: f32 = 56.0;
 
-/// Width of the two 40 dp circular header shortcut buttons (History + Stats).
-pub const HEADER_SHORTCUTS_W: f32 = 88.0;
+/// Width of the 40 dp circular History shortcut in the top bar.
+pub const HEADER_SHORTCUTS_W: f32 = 40.0;
 
-/// Two compact 40 dp circular icon buttons in the top bar for History and
-/// Listening Statistics, aligned flush to `right_x` around `center_y`.
+/// A compact 40 dp circular History button in the top bar, aligned flush to
+/// `right_x` around `center_y`.
 pub fn header_shortcuts(ui: &mut Ui, right_x: f32, center_y: f32, salt: &str) -> Option<Route> {
     const D: f32 = 40.0;
-    const GAP: f32 = 8.0;
     let theme = Theme::get(ui.ctx());
     let s = theme.scheme;
-    let stats_r = Rect::from_min_size(pos2(right_x - D, center_y - D * 0.5), vec2(D, D));
-    let hist_r = Rect::from_min_size(pos2(stats_r.left() - GAP - D, center_y - D * 0.5), vec2(D, D));
-    let mut nav = None;
-    for (rect, icon, route, tag) in [
-        (hist_r, Icon::History, Route::History, "history"),
-        (stats_r, Icon::Equalizer, Route::Stats, "stats"),
-    ] {
-        let id = Id::new((salt, tag));
-        let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
-        let resp = ui.interact(hit, id, Sense::click());
-        let radii = Radii::all(D * 0.5);
-        let outline = Stroke::new(1.0, s.outline_variant.gamma_multiply(0.28));
-        paint::container(ui.painter(), rect, radii, s.surface_container_high, outline);
-        let layer = anim::fraction(
-            ui.ctx(),
-            id.with("l"),
-            if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 },
-            theme.motion.fast_effects,
-        );
-        paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
-        icon.widget(false, s.on_surface_variant, 22.0)
-            .paint_at(ui, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)));
-        if resp.clicked() {
-            nav = Some(route);
-        }
+    let rect = Rect::from_min_size(pos2(right_x - D, center_y - D * 0.5), vec2(D, D));
+    let id = Id::new((salt, "history"));
+    let hit = Rect::from_center_size(rect.center(), vec2(48.0, 48.0));
+    let resp = ui.interact(hit, id, Sense::click());
+    let radii = Radii::all(D * 0.5);
+    let outline = Stroke::new(1.0, s.outline_variant.gamma_multiply(0.28));
+    paint::container(ui.painter(), rect, radii, s.surface_container_high, outline);
+    let layer = anim::fraction(
+        ui.ctx(),
+        id.with("l"),
+        if resp.is_pointer_button_down_on() { 0.10 } else { 0.0 },
+        theme.motion.fast_effects,
+    );
+    paint::state_layer(ui.painter(), rect, radii, s.on_surface, layer);
+    Icon::History
+        .widget(false, s.on_surface_variant, 22.0)
+        .paint_at(ui, Rect::from_center_size(rect.center(), vec2(22.0, 22.0)));
+    if resp.clicked() {
+        Some(Route::History)
+    } else {
+        None
     }
-    nav
 }
 
 /// Where the search bar of a page `rect` wide goes under the status bar
@@ -215,6 +209,11 @@ mod tests {
     fn a_cover_is_across_the_page_but_never_more_than_half_the_screen() {
         assert_eq!(cover_side(392.0, 852.0), 360.0);
         assert_eq!(cover_side(412.0, 600.0), 300.0);
+    }
+
+    #[test]
+    fn header_shortcuts_reserve_one_history_button() {
+        assert_eq!(HEADER_SHORTCUTS_W, 40.0);
     }
 }
 

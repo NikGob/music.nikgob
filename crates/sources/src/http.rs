@@ -26,6 +26,7 @@ static CLIENT: OnceLock<Client> = OnceLock::new();
 static NO_REDIRECT: OnceLock<Client> = OnceLock::new();
 
 fn client_builder() -> reqwest::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)

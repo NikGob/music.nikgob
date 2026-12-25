@@ -18,7 +18,7 @@ use nikgob_mobile::app::{MobileApp, PlatformHooks};
 use nikgob_mobile::bridge::SystemEvent;
 use nikgob_mobile::host::{PhoneConfig, PhoneHost, Service, WebLogin, WebLoginError};
 
-use crate::{protocol, wifi_bind};
+use crate::{protocol, qr_scan, wifi_bind};
 
 /// Cached JVM handle + resolved `dev.nikgob.music.NativeBridge` class reference.
 /// Caching the class via the Activity's class loader guarantees JNI calls from
@@ -208,6 +208,21 @@ fn query_device_model() -> Option<String> {
         .filter(|s| !s.trim().is_empty())
 }
 
+fn query_has_camera_hardware() -> bool {
+    let Some(jvm) = JVM.get() else { return false };
+    jvm.vm
+        .attach_current_thread(|env| -> jni::errors::Result<bool> {
+            env.call_static_method(
+                &jvm.bridge_class,
+                jni_str!("hasCameraHardware"),
+                jni_sig!(() -> jboolean),
+                &[],
+            )?
+            .z()
+        })
+        .unwrap_or(false)
+}
+
 fn android_http_get(url: &str, user_agent: &str) -> Result<(u16, Vec<u8>), String> {
     let jvm = JVM.get().ok_or_else(|| "JVM not initialized".to_owned())?;
     let raw = jvm
@@ -337,6 +352,7 @@ impl PlatformHooks for AndroidHooks {
 
 struct AndroidAppShell {
     inner: MobileApp<AndroidHooks>,
+    has_camera: bool,
     frames_drawn: u8,
     first_frame_notified: bool,
 }
@@ -345,6 +361,7 @@ impl AndroidAppShell {
     fn new(host: Arc<PhoneHost>) -> Self {
         Self {
             inner: MobileApp::new(host, AndroidHooks),
+            has_camera: query_has_camera_hardware(),
             frames_drawn: 0,
             first_frame_notified: false,
         }
@@ -371,7 +388,22 @@ impl eframe::App for AndroidAppShell {
     }
 
     fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+        let scanner = eframe::egui::Id::new(qr_scan::AVAILABLE_KEY);
+        ui.ctx().data_mut(|d| d.insert_temp(scanner, self.has_camera));
         self.inner.ui(ui, frame);
+        let scan = eframe::egui::Id::new(qr_scan::REQUEST_KEY);
+        let loc = ui.ctx().data_mut(|d| {
+            let loc = d.get_temp::<Locale>(scan);
+            if loc.is_some() {
+                d.remove::<Locale>(scan);
+            }
+            loc
+        });
+        if self.has_camera
+            && let Some(loc) = loc
+        {
+            call_string(jni_str!("openQrScanner"), &qr_scan::scanner_strings(loc));
+        }
         if !self.first_frame_notified {
             let full = ui.max_rect();
             if full.width() >= 16.0 && full.height() >= 16.0 {
@@ -779,6 +811,103 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onImeKey(
     }
 }
 
+fn classify_deep_link(raw: &str) -> &'static str {
+    let clean = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
+    if clean.is_empty() {
+        return "other";
+    }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("nkm1") || lower.starts_with("nkj1") {
+        return "mesh_pair";
+    }
+    if let Some(rest) = lower.strip_prefix("nikgob://") {
+        let before_hash = rest.split('#').next().unwrap_or(rest);
+        let (path_part, query_part) = before_hash.split_once('?').unwrap_or((before_hash, ""));
+        let first_seg = path_part.trim_matches('/').split('/').next().unwrap_or("");
+        return match first_seg {
+            "pair" => "mesh_pair",
+            "tv-pair" | "tv" => "tv_pair",
+            "auth" => "auth",
+            "track" | "album" | "release" | "artist" | "playlist" => "share",
+            "open" | "" => {
+                if let Some(inner) = query_part
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("url="))
+                {
+                    if inner.contains("%2fpair")
+                        || inner.contains("/pair")
+                        || inner.contains("nkm1")
+                        || inner.contains("nkj1")
+                    {
+                        "mesh_pair"
+                    } else if inner.contains("tv-pair")
+                        || inner.contains("%2ftv")
+                        || inner.contains("/tv")
+                    {
+                        "tv_pair"
+                    } else {
+                        "share"
+                    }
+                } else {
+                    "other"
+                }
+            }
+            _ => "other",
+        };
+    }
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let (authority, path_and_q) = match rest.find(['/', '?', '#']) {
+            Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], &rest[i + 1..]),
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        };
+        let host = authority.split(':').next().unwrap_or(authority);
+        let path = path_and_q
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_matches('/');
+        let first_seg = path.split('/').next().unwrap_or("");
+        if matches!(host, "music.nikgob.com" | "music-api.nikgob.com") {
+            return match first_seg {
+                "pair" => "mesh_pair",
+                "tv" => "tv_pair",
+                "auth" => "auth",
+                "t" | "a" | "p" | "s" | "pl" => "share",
+                seg if !seg.is_empty() && path.contains('/') => "share",
+                _ => "other",
+            };
+        }
+        if matches!(
+            host,
+            "open.spotify.com"
+                | "play.spotify.com"
+                | "youtu.be"
+                | "music.youtube.com"
+                | "www.youtube.com"
+                | "youtube.com"
+                | "m.youtube.com"
+                | "deezer.com"
+                | "www.deezer.com"
+                | "soundcloud.com"
+                | "www.soundcloud.com"
+                | "m.soundcloud.com"
+        ) {
+            return "share";
+        }
+        return "other";
+    }
+    if lower.starts_with("spotify:") {
+        return "share";
+    }
+    "other"
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onOpenUrl(
     mut unowned_env: EnvUnowned<'_>,
@@ -793,8 +922,27 @@ pub extern "system" fn Java_dev_nikgob_music_NativeBridge_onOpenUrl(
     if let Some(url) = value
         && !url.trim().is_empty()
     {
-        let safe_url = url.split(['?', '#']).next().unwrap_or("");
-        log::info!("android-deep-link: opening {safe_url}");
+        let route_kind = classify_deep_link(&url);
+        log::info!("android-deep-link: opening route={route_kind}");
         push_event(SystemEvent::OpenUrl(url));
     }
+}
+
+/// Called by `QrScannerActivity` for each decoded QR payload. Returns the
+/// deep link to open, or `null` when the code is not a music.nikgob pairing code.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_nikgob_music_NativeBridge_acceptScannedQr<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    text: JString<'local>,
+) -> JObject<'local> {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<JObject<'local>> {
+            let raw = text.try_to_string(env)?;
+            match qr_scan::accept(&raw) {
+                Some(link) => Ok(JObject::from(env.new_string(link)?)),
+                None => Ok(JObject::null()),
+            }
+        })
+        .resolve::<jni::errors::LogErrorAndDefault>()
 }

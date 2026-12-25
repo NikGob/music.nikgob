@@ -53,7 +53,7 @@ postgres = [
 ]
 prometheus = ["metrics-exporter-prometheus"]
 rust-tls = [
-    "reqwest/rustls",
+    "reqwest/rustls-no-provider",
     "sha1w/sha1-ring",
     "librqbit-core/sha1-ring",
 ]

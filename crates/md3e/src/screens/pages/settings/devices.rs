@@ -33,7 +33,7 @@ pub(super) fn show(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &
     let m = &state.mesh;
     let now = anim::now(ui.ctx());
     let mem = &mut pages.net.devices;
-    group(ui, i18n::settings_tabs().g_devices);
+    group(ui, i18n::settings_tabs_in(state.prefs.resolved_locale()).g_devices);
     let on = enabled_shown(mem, m, now);
     enabled_row(ui, m, on, mem, now, out);
     if rows::item(ui, Id::MeshDevices, |ui| summary_card(ui, m, on)) == Some(true) {

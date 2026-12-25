@@ -59,12 +59,19 @@ export interface Messages {
 	readonly tvInvalidCodeHint: string;
 	readonly pairTitle: string;
 	readonly pairDescription: string;
+	readonly pairInviteTitle: string;
+	readonly pairInviteSubtitle: string;
+	readonly pairJoinTitle: string;
+	readonly pairJoinSubtitle: string;
 	readonly pairOpenApp: string;
 	readonly pairCopyInvitation: string;
+	readonly pairCopyCode: string;
 	readonly pairCopied: string;
 	readonly pairCopyFailed: string;
+	readonly pairCopyCodeFailed: string;
 	readonly pairOpeningToast: string;
 	readonly pairPrivacyHint: string;
+	readonly pairJoinPrivacyHint: string;
 	readonly pairEmptyHint: string;
 	readonly pairInvalidHint: string;
 }
@@ -117,19 +124,26 @@ export const MESSAGES: Record<Locale, Messages> = {
 		tvOpeningToast: 'Открываем music.nikgob…',
 		tvCopyCode: 'Скопировать код',
 		tvCodeCopied: 'Код скопирован',
-		tvManualHintPrefix: 'Откройте music.nikgob → Устройства → Подключить телевизор и введите код',
-		tvNoCodeHint: 'Отсканируйте QR-код на экране телевизора или откройте music.nikgob → Устройства → Подключить телевизор',
-		tvInvalidCodeHint: 'Код в ссылке неполный. Отсканируйте QR-код на телевизоре ещё раз или введите 6 цифр вручную в music.nikgob.',
-		pairTitle: 'Подключение устройства',
-		pairDescription: 'Подключи устройство к music.nikgob по приглашению',
+		tvManualHintPrefix: 'Открой music.nikgob → Устройства → Подключить телевизор и введи код',
+		tvNoCodeHint: 'Отсканируй QR-код на экране телевизора или открой music.nikgob → Устройства → Подключить телевизор',
+		tvInvalidCodeHint: 'Код в ссылке неполный. Отсканируй QR-код на телевизоре ещё раз или введи 6 цифр вручную в music.nikgob.',
+		pairTitle: 'Подключение к Mesh',
+		pairDescription: 'Подключи устройство к Mesh-сети music.nikgob',
+		pairInviteTitle: 'Войти в Mesh-сеть',
+		pairInviteSubtitle: 'Открой music.nikgob, чтобы присоединить это устройство к Mesh-сети.',
+		pairJoinTitle: 'Добавить устройство в Mesh-сеть',
+		pairJoinSubtitle: 'Открой music.nikgob на устройстве из твоей Mesh-сети, чтобы добавить это устройство.',
 		pairOpenApp: 'Открыть в music.nikgob',
 		pairCopyInvitation: 'Скопировать приглашение',
+		pairCopyCode: 'Скопировать код подключения',
 		pairCopied: 'Скопировано',
 		pairCopyFailed: 'Не удалось скопировать приглашение',
+		pairCopyCodeFailed: 'Не удалось скопировать код подключения',
 		pairOpeningToast: 'Открываем music.nikgob…',
-		pairPrivacyHint: 'Приглашение действует 15 минут. Поделись им только с устройством, которое хочешь подключить.',
-		pairEmptyHint: 'Отсканируй QR-код приглашения из music.nikgob',
-		pairInvalidHint: 'Приглашение в ссылке повреждено или неполное. Отсканируй QR-код приглашения из music.nikgob ещё раз.'
+		pairPrivacyHint: 'Приглашение действует 15 минут. Код остаётся в браузере и не отправляется на сервер.',
+		pairJoinPrivacyHint: 'Код подключения действует 15 минут. Он остаётся в браузере и не отправляется на сервер.',
+		pairEmptyHint: 'Отсканируй QR-код из раздела Mesh в music.nikgob',
+		pairInvalidHint: 'Ссылка подключения повреждена или неполная. Отсканируй QR-код из music.nikgob ещё раз.'
 	},
 	en: {
 		homeDescription: 'Share music across streaming services and open it in music.nikgob',
@@ -182,15 +196,22 @@ export const MESSAGES: Record<Locale, Messages> = {
 		tvNoCodeHint: 'Scan the QR code on your TV screen or open music.nikgob → Devices → Connect TV',
 		tvInvalidCodeHint: 'The code in this link is incomplete. Scan the QR code on your TV again or enter the 6 digits manually in music.nikgob.',
 		pairTitle: 'Pair device',
-		pairDescription: 'Pair a device with music.nikgob using an invitation',
+		pairDescription: 'Pair a device with your music.nikgob Mesh network',
+		pairInviteTitle: 'Join a Mesh network',
+		pairInviteSubtitle: 'Open music.nikgob to join this device to the Mesh network.',
+		pairJoinTitle: 'Add this device to your Mesh network',
+		pairJoinSubtitle: 'Open music.nikgob on a device in your Mesh network to add this device.',
 		pairOpenApp: 'Open in music.nikgob',
 		pairCopyInvitation: 'Copy invitation',
+		pairCopyCode: 'Copy pairing code',
 		pairCopied: 'Copied',
 		pairCopyFailed: 'Could not copy invitation',
+		pairCopyCodeFailed: 'Could not copy pairing code',
 		pairOpeningToast: 'Opening music.nikgob…',
-		pairPrivacyHint: 'This invitation expires in 15 minutes. Share it only with the device you want to pair.',
-		pairEmptyHint: 'Scan an invitation QR code from music.nikgob',
-		pairInvalidHint: 'This invitation link is invalid or incomplete. Scan the invitation QR code from music.nikgob again.'
+		pairPrivacyHint: 'This invitation is valid for 15 minutes. It stays in your browser and is never sent to the server.',
+		pairJoinPrivacyHint: 'This pairing code is valid for 15 minutes. It stays in your browser and is never sent to the server.',
+		pairEmptyHint: 'Scan a Mesh QR code from music.nikgob',
+		pairInvalidHint: 'This pairing link is invalid or incomplete. Scan the QR code from music.nikgob again.'
 	}
 };
 

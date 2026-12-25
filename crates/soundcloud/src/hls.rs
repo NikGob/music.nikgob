@@ -1079,6 +1079,7 @@ mod tests {
                 let plan = plan_of(sig);
                 Box::pin(async move { Ok(plan) })
             });
+            let _ = rustls::crypto::ring::default_provider().install_default();
             HlsStream::new(Handle::current(), reqwest::Client::new(), resolve, Arc::new(AtomicU64::new(160)), cooldown)
         }
 
@@ -1319,6 +1320,7 @@ mod tests {
                 std::future::pending::<Result<Plan, StreamError>>().await
             })
         });
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let mut s = HlsStream::new(rt.handle().clone(), reqwest::Client::new(), never, Arc::new(AtomicU64::new(160)), MediaCooldown::default());
         s.read_timeout = Duration::from_millis(80);
         let started = std::time::Instant::now();
@@ -1337,6 +1339,7 @@ mod tests {
     fn an_interrupt_ends_a_waiting_read_at_once_until_it_is_lifted() {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
         let never: ResolveFn = Arc::new(|| Box::pin(std::future::pending()));
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let s = HlsStream::new(rt.handle().clone(), reqwest::Client::new(), never, Arc::new(AtomicU64::new(160)), MediaCooldown::default());
         let interrupt = s.interrupter().unwrap();
         interrupt(true);

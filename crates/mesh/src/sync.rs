@@ -86,6 +86,7 @@ fn blocked() -> MeshSyncError {
 struct Peer {
     next: Instant,
     fails: u32,
+    was_online: bool,
     /// Last advertised `sync_rev` fully synced from this peer.
     synced_rev: Option<u64>,
     /// When `/v1/sync/heads` last completed against this peer.
@@ -101,6 +102,7 @@ impl Peer {
         Self {
             next: Instant::now(),
             fails: 0,
+            was_online: false,
             synced_rev: None,
             last_checked: None,
             view: MeshSyncView::default(),
@@ -723,6 +725,7 @@ pub(crate) async fn run(sh: Arc<Shared>) {
             }
         };
         if !owner || members.is_empty() {
+            peers.clear();
             wait = OFFLINE_WAIT;
             continue;
         }
@@ -740,11 +743,12 @@ pub(crate) async fn run(sh: Arc<Shared>) {
         let any_online = members.iter().any(|id| sh.online(id));
         if !any_online {
             for id in &members {
-                if let Some(p) = peers.get_mut(id)
-                    && p.view.running
-                {
-                    p.view.running = false;
-                    report(&sh, id, p);
+                if let Some(p) = peers.get_mut(id) {
+                    p.was_online = false;
+                    if p.view.running {
+                        p.view.running = false;
+                        report(&sh, id, p);
+                    }
                 }
             }
             // Run picture indexing and conflict retry once on startup even when offline,
@@ -771,12 +775,25 @@ pub(crate) async fn run(sh: Arc<Shared>) {
         let sweep_due = last_sweep.is_none_or(|at| at.elapsed() >= IDLE_SWEEP);
         for id in in_turn(members, turn) {
             let p = peers.entry(id.clone()).or_insert_with(Peer::new);
-            if off.contains(&id) || !sh.online(&id) {
+            let is_online = sh.online(&id);
+            if off.contains(&id) || !is_online {
+                if !is_online {
+                    p.was_online = false;
+                }
                 if p.view.running {
                     p.view.running = false;
                     report(&sh, &id, p);
                 }
                 continue;
+            }
+            if !p.was_online {
+                p.was_online = true;
+                if p.fails > 0 {
+                    p.fails = 0;
+                    p.synced_rev = None;
+                    p.last_checked = None;
+                }
+                p.next = Instant::now();
             }
             online_active.push(id.clone());
             let adv_rev = sh.peer_sync_rev(&id);

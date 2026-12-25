@@ -105,13 +105,20 @@ fn watch_history_page() {
     assert_eq!(p.item.title, "lazy cat - Eve (Live ver)");
     assert_eq!(p.item.artist, "Eve");
     assert_eq!(p.outcome, Outcome::Unknown);
-    assert_eq!(p.watched, Some(Watched { music_app: true, topic: true, vevo: false }));
+    assert_eq!(
+        p.watched,
+        Some(Watched { music_app: true, music_url: true, topic: true, vevo: false, removed: false })
+    );
     assert_eq!(p.start_ms, parse_time("2026-10-15T13:55:46Z").unwrap());
     let plain = &out.plays[1];
     assert_eq!((plain.item.id.as_deref(), plain.item.artist.as_str()), (Some("plainVideo1"), "Blogger"));
-    assert_eq!(plain.watched, Some(Watched { music_app: false, topic: false, vevo: false }));
+    assert_eq!(
+        plain.watched,
+        Some(Watched { music_app: false, music_url: false, topic: false, vevo: false, removed: false })
+    );
     assert_eq!(out.plays[2].item.title, "");
     assert_eq!(out.plays[2].item.artist, "");
+    assert!(out.plays[2].watched.is_some_and(|w| w.removed));
     assert_eq!(out.plays[2].start_ms, parse_time("2026-01-05T21:46:24Z").unwrap());
     let kino = &out.plays[3];
     assert_eq!(kino.item.id.as_deref(), Some("gruppaKrovi"));
@@ -130,7 +137,14 @@ fn entry(id: &str, at_s: i64, music_app: bool, topic: bool, title: &str, artist:
         start_ms: 1_000_000_000_000 + at_s * 1000,
         ms_played: None,
         outcome: Outcome::Unknown,
-        watched: Some(Watched { music_app, topic, vevo: false }),
+        watched: Some(Watched {
+            music_app,
+            music_url: false,
+            topic,
+            vevo: false,
+            removed: false,
+        }),
+        precision: PlayPrecision::Exact,
     }
 }
 
@@ -173,8 +187,9 @@ fn outcome_by_gap() {
 }
 
 /// A «- Topic» channel's video is music under plain «YouTube» too, as
-/// is a video the music side knows or a channel of an artist the user
-/// has; any other plain video is not.
+/// A «- Topic» or VEVO channel's video is music under plain «YouTube» too,
+/// as is a video the music side knows or a known artist's explicit music video;
+/// ordinary plain-YouTube uploads from a known artist (like "Studio tour") are not.
 #[test]
 fn topic_under_youtube_is_music() {
     let known = HashSet::from(["likedSong01".to_owned()]);
@@ -182,7 +197,9 @@ fn topic_under_youtube_is_music() {
     let is = |p: &Play| is_music_play(p, &known, &artists);
     assert!(is(&entry("v0000000001", 0, false, true, "Hanezeve Caradhina", "Kevin Penkin")));
     assert!(is(&entry("likedSong01", 0, false, false, "anything", "a channel")));
-    assert!(is(&entry("v0000000002", 0, false, false, "Tears of Suzume", "kevin penkin")));
+    assert!(!is(&entry("v0000000002", 0, false, false, "Studio tour", "kevin penkin")));
+    assert!(!is(&entry("v0000000006", 0, false, false, "Tears of Suzume", "kevin penkin")));
+    assert!(is(&entry("v0000000007", 0, false, false, "Tears of Suzume (Official Audio)", "kevin penkin")));
     assert!(is(&entry("v0000000003", 0, false, false, "Kevin Penkin - Live", "Kevin PenkinVEVO")));
     assert!(!is(&entry("v0000000004", 0, false, false, "How to cook rice", "Blogger")));
     assert!(!is(&entry("v0000000005", 0, false, false, "Some song (Official Video)", "Someone")), "plain YouTube needs more than a title");
@@ -221,8 +238,12 @@ fn activity_dates() {
     assert_eq!(t("15.10.2026, 16:55:46 GMT+03:00"), Some(at("2026-10-15T13:55:46Z")));
     assert_eq!(t("Oct 15, 2026, 4:55:46 PM GMT-04:30"), Some(at("2026-10-15T21:25:46Z")));
     assert_eq!(t("Oct 15, 2026, 4:55:46 PM UTC"), Some(at("2026-10-15T16:55:46Z")));
-    // An unknown zone is UTC.
-    assert_eq!(t("Oct 15, 2026, 4:55:46 PM XYZT"), Some(at("2026-10-15T16:55:46Z")));
+    // Complete timezone tokens resolve before month prefixes: NOVT is UTC+7, NOT November.
+    assert_eq!(t("Oct 15, 2026, 4:55:46 PM NOVT"), Some(at("2026-10-15T09:55:46Z")));
+    assert_eq!(t("Nov 15, 2026, 4:55:46 PM NOVT"), Some(at("2026-11-15T09:55:46Z")));
+    // Unrecognized explicit timezone tokens are rejected instead of silently assuming UTC.
+    assert_eq!(t("Oct 15, 2026, 4:55:46 PM XYZT"), None);
+    assert_eq!(t("Oct 15, 2026, 4:55:46 PM MAYT"), None);
     assert_eq!(t("2026-10-15T16:55:46Z"), Some(at("2026-10-15T16:55:46Z")));
     assert_eq!(t("вчера"), None);
     assert_eq!(t("Oct 2026"), None);
@@ -642,6 +663,7 @@ fn spotify_extended_account_zips_and_standalone_json() {
     }
     let data = read_export(dir.path(), true, Locale::En).unwrap();
     assert_eq!(data.plays.len(), 1, "extended supersedes old history and duplicate zips deduplicate");
+    assert_eq!(data.plays[0].precision, PlayPrecision::Exact);
     assert_eq!(data.likes.len(), 2, "liked tracks deduplicated across duplicate zips");
     assert_eq!(data.playlists.len(), 1, "podcast-only playlist dropped and duplicate zip merged");
     assert_eq!(data.playlists[0].name, "Roadtrip");
@@ -654,15 +676,18 @@ fn spotify_extended_account_zips_and_standalone_json() {
     assert_eq!(single.plays.len(), 1);
     assert_eq!(single.plays[0].item.title, "Track A");
     assert_eq!(single.plays[0].outcome, Outcome::Complete);
+    assert_eq!(single.plays[0].precision, PlayPrecision::Minute);
 }
 
 #[test]
 fn zone_offset_rejects_non_ascii_without_panicking() {
     assert_eq!(zone_offset("GMT+0530"), Some(330));
     assert_eq!(zone_offset("UTC-04:00"), Some(-240));
+    assert_eq!(zone_offset("NOVT"), Some(420));
     assert_eq!(zone_offset("GMT+москва"), None);
     assert_eq!(zone_offset("UTC-😀"), None);
-    assert_eq!(parse_activity_time("15 окт. 2026 г., 16:55:46 GMT+москва").is_some(), true);
+    assert_eq!(zone_offset("GMT+99:00"), None);
+    assert_eq!(parse_activity_time("15 окт. 2026 г., 16:55:46 GMT+москва"), None);
 }
 
 #[test]
@@ -749,4 +774,331 @@ fn reads_spotify_saved_albums_and_followed_artists_from_export() {
     assert_eq!(data.albums.len(), 1);
     assert_eq!(data.albums[0].title, "Discovery");
     assert_eq!(data.artists.len(), 2);
+}
+
+#[test]
+fn takeout_json_zip_en_and_ru_strict_music_filter_skips_ads_shorts_and_deleted() {
+    use std::io::Write;
+
+    assert_eq!(
+        kind_of("Takeout/YouTube и YouTube Music/история/история-просмотров.json"),
+        Some(Kind::YoutubeJson)
+    );
+    assert_eq!(
+        kind_of("Takeout/YouTube и YouTube Music/история/история поиска.json"),
+        None
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("takeout-yt-music.zip");
+    {
+        let f = std::fs::File::create(&zip_path).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        let ru_json = serde_json::json!([
+            {
+                "header": "YouTube Music",
+                "title": "Просмотрено видео «Группа крови»",
+                "titleUrl": "https://music.youtube.com/watch?v=ytGruppaK01",
+                "subtitles": [{"name": "Кино — Тема", "url": "https://www.youtube.com/channel/UC1"}],
+                "time": "2025-11-04T19:42:15.123Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Вы посмотрели видео Спокойная ночь",
+                "titleUrl": "https://www.youtube.com/watch?v=ytSpokoyn01",
+                "subtitles": [{"name": "Кино - тема", "url": "https://www.youtube.com/channel/UC1"}],
+                "time": "2025-11-04T19:46:15.000Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Просмотрено видео «Обзор смартфона 2025»",
+                "titleUrl": "https://www.youtube.com/watch?v=techVlog001",
+                "subtitles": [{"name": "Tech Channel"}],
+                "time": "2025-11-04T19:50:00.000Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Вы посмотрели видео Короткий клип",
+                "titleUrl": "https://www.youtube.com/shorts/shortClip01",
+                "subtitles": [{"name": "Кино - Topic"}],
+                "time": "2025-11-04T19:51:00.000Z"
+            },
+            {
+                "header": "YouTube Music",
+                "title": "Просмотрено видео «Реклама»",
+                "titleUrl": "https://www.youtube.com/watch?v=adEntry0001",
+                "details": [{"name": "Google Реклама"}],
+                "time": "2025-11-04T19:52:00.000Z"
+            },
+            {
+                "header": "YouTube Music",
+                "title": "Watched a video that has been removed",
+                "time": "2025-11-04T19:53:00.000Z"
+            }
+        ]);
+        z.start_file("Takeout/YouTube и YouTube Music/история/история-просмотров.json", opts)
+            .unwrap();
+        z.write_all(ru_json.to_string().as_bytes()).unwrap();
+
+        let en_json = serde_json::json!([
+            {
+                "header": "YouTube Music",
+                "title": "Watched Bohemian Rhapsody",
+                "titleUrl": "https://music.youtube.com/watch?v=fJ9rUzIMcZQ",
+                "subtitles": [{"name": "Queen Official"}],
+                "time": "2025-11-04T20:00:00.500Z"
+            },
+            {
+                "header": "YouTube",
+                "title": "Watched Ad Promo",
+                "titleUrl": "https://www.youtube.com/watch?v=adEntry0002",
+                "details": [{"name": "From Google Ads"}],
+                "time": "2025-11-04T20:01:00.000Z"
+            }
+        ]);
+        z.start_file("Takeout/YouTube and YouTube Music/history/watch-history.json", opts)
+            .unwrap();
+        z.write_all(en_json.to_string().as_bytes()).unwrap();
+
+        // Search history JSON inside the Takeout zip must be ignored completely.
+        z.start_file("Takeout/YouTube and YouTube Music/history/search-history.json", opts)
+            .unwrap();
+        z.write_all(b"[{\"header\":\"YouTube\",\"title\":\"Searched for kino\"}]")
+            .unwrap();
+
+        z.finish().unwrap();
+    }
+
+    let data = read_export(&zip_path, true, Locale::Ru).unwrap();
+    assert!(data.problems.is_empty(), "{:?}", data.problems);
+    assert_eq!(data.files.len(), 2);
+    assert_eq!(data.takeout_stats.filtered_ads, 2);
+    assert_eq!(data.takeout_stats.filtered_shorts, 1);
+    assert_eq!(data.takeout_stats.filtered_removed(), 1);
+    assert_eq!(data.plain_watched, HashSet::from(["techVlog001".to_owned()]));
+
+    let (known, artists) = (HashSet::new(), HashSet::new());
+    let kept: Vec<(&str, &str, &str)> = data
+        .plays
+        .iter()
+        .filter(|p| is_music_play(p, &known, &artists))
+        .map(|p| (p.item.id.as_deref().unwrap_or(""), p.item.title.as_str(), p.item.artist.as_str()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("fJ9rUzIMcZQ", "Bohemian Rhapsody", "Queen Official"),
+            ("ytGruppaK01", "Группа крови", "Кино"),
+            ("ytSpokoyn01", "Спокойная ночь", "Кино"),
+        ]
+    );
+}
+
+#[test]
+fn html_history_filters_google_ads_and_shorts() {
+    let ad_cell = "<div class=\"outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp\"><div class=\"mdl-grid\">\
+        <div class=\"header-cell mdl-cell mdl-cell--12-col\"><p class=\"mdl-typography--title\">YouTube Music<br></p></div>\
+        <div class=\"content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1\">\
+        Watched\u{a0}<a href=\"https://www.youtube.com/watch?v=adHtmlVid01\">Sponsored Ad</a><br>\
+        Oct 15, 2026, 4:50:00\u{202f}PM IDT<br></div>\
+        <div class=\"content-cell mdl-cell mdl-cell--12-col mdl-typography--caption\"><b>Details:</b><br>&emsp;From Google Ads<br></div>\
+        </div></div>".to_owned();
+    let shorts_cell = cell(
+        "YouTube",
+        "Watched\u{a0}<a href=\"https://www.youtube.com/shorts/shortHtml01\">Funny Short</a><br>\
+         <a href=\"https://www.youtube.com/channel/UC1\">Daft Punk - Topic</a><br>\
+         Oct 15, 2026, 4:52:00\u{202f}PM IDT<br>",
+    );
+    let music_cell = cell(
+        "YouTube Music",
+        "Watched\u{a0}<a href=\"https://music.youtube.com/watch?v=realSong001\">One More Time</a><br>\
+         <a href=\"https://www.youtube.com/channel/UC1\">Daft Punk - Topic</a><br>\
+         Oct 15, 2026, 4:55:00\u{202f}PM IDT<br>",
+    );
+    let html = page(&[ad_cell, shorts_cell, music_cell]);
+    let mut out = ExportData::default();
+    assert!(html_history(&html, &mut out));
+    assert_eq!(out.takeout_stats.filtered_ads, 1);
+    assert_eq!(out.takeout_stats.filtered_shorts, 1);
+    assert_eq!(out.plays.len(), 1);
+    assert_eq!(out.plays[0].item.id.as_deref(), Some("realSong001"));
+    assert_eq!(out.plays[0].item.artist, "Daft Punk");
+}
+
+#[test]
+fn combined_html_and_json_export_canonicalizes_before_gap_inference() {
+    let dir = tempfile::tempdir().unwrap();
+    let html = page(&[
+        cell(
+            "YouTube Music",
+            "Watched\u{a0}<a href=\"https://music.youtube.com/watch?v=songCombo01\">One More Time</a><br>\
+             <a href=\"https://www.youtube.com/channel/UC1\">Daft Punk - Topic</a><br>\
+             Oct 15, 2026, 4:55:46\u{202f}PM UTC<br>",
+        ),
+        cell(
+            "YouTube Music",
+            "Watched\u{a0}<a href=\"https://music.youtube.com/watch?v=songCombo02\">Aerodynamic</a><br>\
+             <a href=\"https://www.youtube.com/channel/UC1\">Daft Punk - Topic</a><br>\
+             Oct 15, 2026, 4:59:46\u{202f}PM UTC<br>",
+        ),
+    ]);
+    let json = serde_json::json!([
+        {
+            "header": "YouTube Music",
+            "title": "Watched One More Time",
+            "titleUrl": "https://music.youtube.com/watch?v=songCombo01",
+            "subtitles": [{"name": "Daft Punk - Topic"}],
+            "time": "2026-10-15T16:55:46.789Z"
+        },
+        {
+            "header": "YouTube Music",
+            "title": "Watched Aerodynamic",
+            "titleUrl": "https://music.youtube.com/watch?v=songCombo02",
+            "subtitles": [{"name": "Daft Punk - Topic"}],
+            "time": "2026-10-15T16:59:46.234Z"
+        }
+    ]);
+    std::fs::write(dir.path().join("watch-history.html"), html).unwrap();
+    std::fs::write(dir.path().join("watch-history.json"), json.to_string()).unwrap();
+
+    let mut data = read_export(dir.path(), true, Locale::En).unwrap();
+    assert_eq!(data.plays.len(), 2, "HTML second-precision duplicates must collapse into JSON plays");
+    assert_eq!(data.plays[0].start_ms, parse_time("2026-10-15T16:55:46.789Z").unwrap());
+    assert_eq!(data.plays[1].start_ms, parse_time("2026-10-15T16:59:46.234Z").unwrap());
+    assert_eq!(data.plays[0].precision, PlayPrecision::Exact);
+
+    infer_outcomes(&mut data.plays, |_| None);
+    assert_eq!(data.plays[0].outcome, Outcome::Complete, "no artificial 789 ms skip");
+    assert_eq!(data.plays[0].ms_played, Some(239_445));
+    assert_eq!(data.plays[1].outcome, Outcome::Unknown);
+}
+
+#[test]
+fn regular_youtube_ll_likes_stay_separate_from_lm_liked_music() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("playlists.csv"),
+        "Playlist ID,Add new videos to top,Playlist Title (Original),Playlist Visibility\n\
+         LL,False,Liked videos,Private\n\
+         LM,False,Liked music,Private\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Liked videos-videos.csv"),
+        "Video ID,Playlist Video Creation Timestamp\ntechLike001,2026-01-01T00:00:00+00:00\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("Liked music-videos.csv"),
+        "Video ID,Playlist Video Creation Timestamp\nmusicLike01,2026-01-01T00:00:00+00:00\n",
+    )
+    .unwrap();
+
+    let data = read_export(dir.path(), true, Locale::En).unwrap();
+    let like_ids: Vec<&str> = data.likes.iter().filter_map(|i| i.id.as_deref()).collect();
+    let cand_ids: Vec<&str> = data
+        .liked_video_candidates
+        .iter()
+        .filter_map(|i| i.id.as_deref())
+        .collect();
+    assert_eq!(like_ids, ["musicLike01"]);
+    assert_eq!(cand_ids, ["techLike001"]);
+    assert!(data.playlists.is_empty());
+}
+
+#[test]
+fn zip_budget_charges_rejected_probes_errors_and_shares_across_archives() {
+    use std::io::Write;
+
+    // 1. Partial reads that end in an error and oversized reads still charge budget.
+    struct FailAfter {
+        data: Vec<u8>,
+        pos: usize,
+    }
+    impl Read for FailAfter {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            } else {
+                Err(std::io::Error::other("corrupt deflate"))
+            }
+        }
+    }
+    let mut b = ImportBudget::new(200, 350);
+    let mut partial = FailAfter { data: vec![b'x'; 120], pos: 0 };
+    let mut sink = Vec::new();
+    let err = BudgetedReader::new(&mut partial, &mut b).read_to_end(&mut sink);
+    assert!(err.is_err());
+    assert_eq!(b.total_read, 120, "bytes read before error must be charged");
+
+    let oversized_data = vec![b'y'; 250];
+    let mut cursor = std::io::Cursor::new(&oversized_data);
+    let mut sink2 = Vec::new();
+    let mut br = BudgetedReader::new(&mut cursor, &mut b);
+    let err2 = br.read_to_end(&mut sink2);
+    assert!(err2.is_err());
+    assert!(br.entry_exceeded);
+    drop(br);
+    assert_eq!(b.total_read, 321, "oversized entry read (201 bytes) must be charged");
+
+    // 2. Folder with two archives sharing one budget: archive 1 has rejected HTML
+    // header probes that consume most of the shared budget so archive 2 hits the cap.
+    let dir = tempfile::tempdir().unwrap();
+    let write_zip = |name: &str, entries: &[(&str, Vec<u8>)]| {
+        let f = std::fs::File::create(dir.path().join(name)).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (en, bytes) in entries {
+            z.start_file(*en, opts).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap();
+    };
+
+    let junk_html = format!("<html><body>{}</body></html>", "a".repeat(900));
+    let valid_json = serde_json::json!([
+        {
+            "header": "YouTube Music",
+            "title": "Watched One More Time",
+            "titleUrl": "https://music.youtube.com/watch?v=budgetSong1",
+            "subtitles": [{"name": "Daft Punk - Topic"}],
+            "time": "2026-10-15T16:55:46.789Z"
+        }
+    ])
+    .to_string()
+    .into_bytes();
+
+    write_zip(
+        "part1.zip",
+        &[
+            ("junk1.html", junk_html.as_bytes().to_vec()),
+            ("junk2.html", junk_html.as_bytes().to_vec()),
+        ],
+    );
+    write_zip(
+        "part2.zip",
+        &[("Takeout/YouTube and YouTube Music/history/watch-history.json", valid_json.clone())],
+    );
+
+    // Budget allows 2000 total bytes: two ~925-byte rejected HTML probes consume ~1850 bytes,
+    // leaving ~150 bytes (not enough for ~220-byte JSON in part2.zip).
+    let mut shared_budget = ImportBudget::new(2_000, 2_000);
+    let data = read_export_with_budget(dir.path(), true, Locale::En, &mut shared_budget).unwrap();
+    assert!(shared_budget.total_read > 2_000);
+    assert!(shared_budget.exceeded_total);
+    assert!(data.plays.is_empty(), "oversized/budget-exhausted second archive must be blocked");
+    assert!(!data.problems.is_empty());
+
+    // With sufficient total budget, streaming JSON from part2.zip succeeds.
+    let mut roomy_budget = ImportBudget::new(4_096, 8_192);
+    let ok = read_export_with_budget(dir.path(), true, Locale::En, &mut roomy_budget).unwrap();
+    assert_eq!(ok.plays.len(), 1);
+    assert_eq!(ok.plays[0].item.id.as_deref(), Some("budgetSong1"));
+    assert!(roomy_budget.total_read >= (junk_html.len() * 2 + valid_json.len()) as u64);
 }

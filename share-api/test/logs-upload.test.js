@@ -390,13 +390,69 @@ describe('Diagnostic log upload helpers & unit validation', () => {
 		assert.equal(res.header.bodyStartLine, 6);
 	});
 
-	it('redacts standalone Mesh tickets and upload keys at their minimum lengths', () => {
+	it('redacts standalone Mesh tickets, join-me tickets and upload keys at their minimum lengths', () => {
 		const ticket = 'NKM1' + 'aBc27'.repeat(4);
+		const join = 'nKj1' + 'aBc27'.repeat(4);
 		const key = 'nklg_' + 'Ab_3-xYz'.repeat(2);
-		assert.equal(scrubDiagnosticLog(`#${ticket} (${key})`), '#nkm1<redacted> (nklg_<redacted>)');
+		assert.equal(
+			scrubDiagnosticLog(`#${ticket} #${join} (${key})`),
+			'#nkm1<redacted> #nkj1<redacted> (nklg_<redacted>)'
+		);
 		assert.equal(scrubDiagnosticLog(`${key} ${key}extra`, [key]), 'nklg_<redacted> nklg_<redacted>');
-		const short = ticket.slice(0, -1) + ' ' + key.slice(0, -1);
+		const short = [ticket, join, key].map((value) => value.slice(0, -1)).join(' ');
 		assert.equal(scrubDiagnosticLog(short), short);
+	});
+
+	it('redacts bare nk_ tokens, plaintext pairing codes, percent-encoded secrets, and IPv6 addresses without corrupting timestamps or Rust paths', () => {
+		const apiTok = 'nk_' + 'AbCdEf0123456789GhIjKlMnOpQrStUv';
+		const minTok = 'nk_' + 'a1B2c3D4e5F6g7H8i9J0';
+		const maxTok = 'nk_' + 'A1b2C3d4'.repeat(8);
+		const shortTok = 'nk_' + 'a1B2c3D4e5F6g7H8i9J';
+		const benignWord = 'link_AbCdEf9988776655GhIjKlMn';
+		const ticket = 'nkm1' + 'abc27'.repeat(4);
+		const join = 'nkj1' + 'abc27'.repeat(4);
+
+		const raw = [
+			`[2026-12-22T18:39:01.123Z INFO] nikgob::runtime::mesh a::b dead::beef mac=aa:bb:cc:dd:ee:ff file=src/main.rs:34:2`,
+			`[2026-12-22 18:39:02 WARN] bare=${apiTok} min=${minTok} max=${maxTok} short=${shortTok} keep=${benignWord}`,
+			`[2026-12-22 18:39:03 INFO] mesh: pairing code 042917 Pairing Code: 123456 PAIRING CODE=987654 pairing code 042 917 pairing_code=012345 {"pairing_code": "654321"} keep=pairing code 7778889`,
+			`[2026-12-22 18:39:04 INFO] nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%23${ticket}%26x=1`,
+			`[2026-12-22 18:39:05 INFO] url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%2F${join} tok=%3D${apiTok} dbl=%2523${ticket} dbl2=%253D${apiTok}`,
+			`[2026-12-22 18:39:06 INFO] peers [fe80::1%eth0]:47220 [2001:db8:aaaa:bbbb::1]:47220 fd7a:115c:a1e0::ab12 2001:0db8:85a3:0000:0000:8a2e:0370:7334 ::1 ::ffff:192.168.1.42 peer:2001:db8::9 connected to fe80::1.`
+		].join('\n');
+
+		const scrubbed = scrubDiagnosticLog(raw);
+		for (const leaked of [
+			apiTok,
+			minTok,
+			maxTok,
+			'042917',
+			'123456',
+			'987654',
+			'042 917',
+			'012345',
+			'654321',
+			ticket,
+			join,
+			'fe80::1',
+			'2001:db8:aaaa:bbbb::1',
+			'fd7a:115c:a1e0::ab12',
+			'2001:0db8:85a3:0000:0000:8a2e:0370:7334',
+			'::ffff:192.168.1.42',
+			'2001:db8::9'
+		]) {
+			assert.ok(!scrubbed.includes(leaked), `secret/IPv6 leaked: ${leaked}\n${scrubbed}`);
+		}
+		assert.ok(scrubbed.includes('2026-12-22T18:39:01.123Z'));
+		assert.ok(scrubbed.includes('18:39:02'));
+		assert.ok(scrubbed.includes('nikgob::runtime::mesh a::b dead::beef mac=aa:bb:cc:dd:ee:ff file=src/main.rs:34:2'));
+		assert.ok(scrubbed.includes(`bare=nk_<redacted> min=nk_<redacted> max=nk_<redacted> short=${shortTok} keep=${benignWord}`));
+		assert.ok(scrubbed.includes('mesh: pairing code <redacted> Pairing Code: <redacted> PAIRING CODE=<redacted> pairing code <redacted> pairing_code=<redacted> {"pairing_code": "<redacted>"} keep=pairing code 7778889'));
+		assert.ok(scrubbed.includes('%23nkm1<redacted>%26x=1'));
+		assert.ok(scrubbed.includes('%2Fnkj1<redacted>'));
+		assert.ok(scrubbed.includes('%3Dnk_<redacted>'));
+		assert.ok(scrubbed.includes('dbl=%2523nkm1<redacted> dbl2=%253Dnk_<redacted>'));
+		assert.ok(scrubbed.includes('peers [<ip>]:47220 [<ip>]:47220 <ip> <ip> <ip> <ip> peer:<ip> connected to <ip>.'));
 	});
 
 	it('counts high-diversity tokens, including those without digits, and respects the body ratio', () => {
@@ -822,11 +878,12 @@ describe('POST /api/logs/upload HTTP integration', () => {
 		const url = `https://cdn.example.org/${segment}?id=${id}`;
 		const path = `/opt/music/target/debug/${segment}/src/main.rs:34:2`;
 		const ticket = 'NkM1' + 'AbCdE23456'.repeat(12);
+		const join = 'NkJ1' + 'AbCdE23456'.repeat(40);
 		const key = 'nklg_' + 'Ab89_-cd'.repeat(10);
 		const body = [
 			`[2026-12-22T18:39:01.123Z INFO] GET ${url}`,
 			`[2026-12-22T18:39:02Z INFO] device=${id} commit=9b5d63fe`,
-			`[2026-12-22T18:39:03Z WARN] invitation=${ticket} previous=${key}`,
+			`[2026-12-22T18:39:03Z WARN] invitation=${ticket} join=${join} previous=${key}`,
 			'stack backtrace:',
 			`    at ${path}`
 		].join('\n');
@@ -838,7 +895,11 @@ describe('POST /api/logs/upload HTTP integration', () => {
 			});
 			assert.equal(res.status, 201);
 			const uploaded = env.upstreamCalls[0].fileInfo.text;
-			assert.equal(uploaded, makeValidLog(body.replace(ticket, 'nkm1<redacted>').replace(key, 'nklg_<redacted>')));
+			const expected = body
+				.replace(ticket, 'nkm1<redacted>')
+				.replace(join, 'nkj1<redacted>')
+				.replace(key, 'nklg_<redacted>');
+			assert.equal(uploaded, makeValidLog(expected));
 		});
 	});
 

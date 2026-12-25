@@ -461,6 +461,8 @@ pub enum MeshPairingError {
     InviteNotMade,
     /// Only the ring's holder adds devices.
     OnlyHolderAdds,
+    /// A two-ring merge requires an Owner invite that carries the target key.
+    MergeOwnerRequired,
     /// The ring could not be made.
     RingNotMade,
     /// The invite was cancelled.
@@ -481,6 +483,10 @@ pub enum MeshPairingError {
     Protocol,
     /// No link to the device.
     NoLink,
+    /// This device has no address it can advertise for pairing.
+    NoLocalAddress,
+    /// None of the ticket's addresses are on a reachable subnet.
+    DifferentNetwork,
     /// The ring could not be saved.
     SaveFailed,
 }
@@ -534,6 +540,7 @@ impl MeshPairingError {
             Self::NotRunning => s.mesh_not_running,
             Self::InviteNotMade => s.invite_not_made,
             Self::OnlyHolderAdds => s.only_holder_adds,
+            Self::MergeOwnerRequired => s.merge_owner_required,
             Self::RingNotMade => s.ring_not_made,
             Self::InviteCancelled => s.invite_cancelled,
             Self::NoSuchDevice => s.no_such_device,
@@ -552,6 +559,8 @@ impl MeshPairingError {
             Self::Protocol => s.bad_answer,
             Self::Ticket(e) => return e.text_in(loc),
             Self::NoLink => s.no_link,
+            Self::NoLocalAddress => s.no_local_address,
+            Self::DifferentNetwork => s.different_network,
             Self::SaveFailed => s.pair_save_failed,
         }
         .to_owned()
@@ -568,13 +577,33 @@ pub struct MeshInvite {
     pub scope: MeshScope,
 }
 
-/// A Mesh invite ticket arrived via QR / deep link (`nikgob://pair...` or
-/// `https://music.nikgob.com/pair#...`), waiting for explicit user confirmation
-/// before joining.
+impl MeshInvite {
+    pub fn qr_url(&self) -> String {
+        format!("https://music.nikgob.com/pair#{}", self.ticket)
+    }
+
+    pub fn deep_link(&self) -> String {
+        format!("nikgob://pair?t={}", self.ticket)
+    }
+}
+
+/// Direction of a pending Mesh QR / deep-link pairing confirmation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MeshPendingKind {
+    /// An invitation (nkm1…) to join another device's Mesh network.
+    #[default]
+    Invite,
+    /// An unpaired device (nkj1…) asks this Owner to admit it.
+    AdmitDevice,
+}
+
+/// A QR code or deep link awaiting explicit pairing confirmation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingMeshJoin {
     pub ticket: String,
+    pub kind: MeshPendingKind,
     pub host_hint: Option<String>,
+    pub device_name: Option<String>,
     pub seq: u64,
 }
 
@@ -594,9 +623,35 @@ pub struct MeshView {
     pub invite: Option<MeshInvite>,
     /// This instance holds the ring's key: it pairs and forgets devices.
     pub ring_holder: bool,
-    /// This instance is in a ring.
+    /// The ring has other members or revocations.
     pub paired: bool,
-    /// This instance's 6-digit code while it is in no ring (another
+    /// A one-device ring with no revocations behaves as unpaired.
+    pub solo_empty: bool,
+    /// Active ring identifier (ring public key hex) when a ring exists;
+    /// changes on every ring switch, rotation, or leave so cached per-ring
+    /// state can be isolated cleanly.
+    pub ring_tag: Option<String>,
+    /// True once the mesh service authoritatively loaded `ring.json` state
+    /// (absent, wiped after revocation, or parsed); false before load or when
+    /// `ring.json` was unreadable on disk.
+    pub ring_loaded: bool,
+    /// Join-Me credentials for this device while reachable and unpaired.
+    pub join_ticket: Option<String>,
+    pub join_qr_url: Option<String>,
+    pub join_deep_link: Option<String>,
+    /// This device's role, Owner while unpaired.
+    pub my_scope: MeshScope,
+    /// A paired Owner still needs the network key from a holder.
+    pub awaiting_ring_key: bool,
+    /// Display names of online key holders capable of sending `ring.key`
+    /// (`>= 0.2.5` or `ctl_ext`), sorted alphabetically.
+    pub online_holders: Vec<String>,
+    /// Display names of online key holders on older builds (`< 0.2.5` without
+    /// `ctl_ext`) that must be updated before they can push `ring.key`.
+    pub outdated_holders: Vec<String>,
+    /// True briefly while a user-initiated `MeshSyncRingKey` request is in flight.
+    pub ring_key_sync_busy: bool,
+    /// This instance's 6-digit code while unpaired (another
     /// device's «Подключить» asks for it).
     pub code: Option<String>,
     /// Why the service cannot run (no network, a port), as data: its words
@@ -624,6 +679,18 @@ impl MeshView {
         self.running && (self.ring_holder || !self.paired)
     }
 
+    pub fn is_guest(&self) -> bool {
+        self.paired && self.my_scope == MeshScope::Guest
+    }
+
+    pub fn online_holder_name(&self) -> Option<&str> {
+        self.online_holders.first().map(String::as_str)
+    }
+
+    pub fn outdated_holder_name(&self) -> Option<&str> {
+        self.outdated_holders.first().map(String::as_str)
+    }
+
     pub fn node(&self, id: &str) -> Option<&MeshNodeView> {
         self.nodes.iter().find(|n| n.id == id)
     }
@@ -648,6 +715,24 @@ pub struct MeshSnapshot {
     pub invite: Option<MeshInvite>,
     pub ring_holder: bool,
     pub paired: bool,
+    /// A one-device ring with no revocations behaves as unpaired.
+    pub solo_empty: bool,
+    /// Active ring public key hex when in a ring (`None` when unpaired).
+    pub ring_tag: Option<String>,
+    /// Authoritative disk-load flag (false only before load or on unreadable `ring.json`).
+    pub ring_loaded: bool,
+    /// Join-Me credentials for this device while reachable and unpaired.
+    pub join_ticket: Option<String>,
+    pub join_qr_url: Option<String>,
+    pub join_deep_link: Option<String>,
+    /// This device's role, Owner while unpaired.
+    pub my_scope: MeshScope,
+    /// A paired Owner still needs the network key from a holder.
+    pub awaiting_ring_key: bool,
+    /// Display names of online key holders capable of sending `ring.key`, sorted alphabetically.
+    pub online_holders: Vec<String>,
+    /// Display names of online key holders on older builds (`< 0.2.5`) that cannot send `ring.key`.
+    pub outdated_holders: Vec<String>,
     pub code: Option<String>,
     pub error: Option<MeshServiceError>,
 }
@@ -672,10 +757,17 @@ mod tests {
     /// reads in both languages.
     #[test]
     fn failures_read_in_both_languages() {
+        for loc in [Locale::Ru, Locale::En] {
+            let s = nikgob_core::i18n::mesh_in(loc);
+            assert_eq!(MeshPairingError::NoLocalAddress.text_in(loc), s.no_local_address);
+            assert_eq!(MeshPairingError::DifferentNetwork.text_in(loc), s.different_network);
+        }
         assert_eq!(MeshPairingError::MeshOff.text_in(Locale::Ru), "Mesh-сеть выключена");
         assert_eq!(MeshPairingError::MeshOff.text_in(Locale::En), "Mesh is off");
         assert_eq!(MeshPairingError::NoLink.text_in(Locale::Ru), "Нет связи с устройством");
         assert_eq!(MeshPairingError::NoLink.text_in(Locale::En), "Cannot connect to the device");
+        assert_eq!(MeshPairingError::MergeOwnerRequired.text_in(Locale::Ru), nikgob_core::i18n::mesh_in(Locale::Ru).merge_owner_required);
+        assert_eq!(MeshPairingError::MergeOwnerRequired.text_in(Locale::En), nikgob_core::i18n::mesh_in(Locale::En).merge_owner_required);
         assert_eq!(MeshPairingError::Refused(MeshRefusal::Full).text_in(Locale::En), "No room for another device in the ring");
         assert_eq!(MeshPairingError::Ticket(MeshTicketError::Expired).text_in(Locale::Ru), "Приглашение истекло");
         assert_eq!(MeshSyncError::Conflicts(3).text_in(Locale::Ru), "Не все изменения приняты: 3");
@@ -703,6 +795,24 @@ mod tests {
         }
         assert_eq!(MeshProfile::Favorites { cap_bytes: 1 }.format(), MeshFormat::Orig, "originals only for now");
         assert!(MeshFormat::Orig.ready() && !MeshFormat::Mp3.ready());
+    }
+
+    #[test]
+    fn invite_links_and_pairing_roles() {
+        let invite = MeshInvite { ticket: "nkm1abc".into(), ..Default::default() };
+        assert_eq!(invite.qr_url(), "https://music.nikgob.com/pair#nkm1abc");
+        assert_eq!(invite.deep_link(), "nikgob://pair?t=nkm1abc");
+        assert_eq!(PendingMeshJoin::default().kind, MeshPendingKind::Invite);
+        let mut v = MeshView { running: true, solo_empty: true, ..Default::default() };
+        assert!(v.can_pair() && !v.is_guest());
+        assert_eq!(v.online_holder_name(), None);
+        v.solo_empty = false;
+        v.paired = true;
+        v.online_holders = vec!["Kitchen".into(), "PC".into()];
+        assert_eq!(v.online_holder_name(), Some("Kitchen"));
+        assert!(!v.can_pair() && !v.is_guest());
+        v.my_scope = MeshScope::Guest;
+        assert!(v.is_guest() && !v.can_pair());
     }
 
     #[test]

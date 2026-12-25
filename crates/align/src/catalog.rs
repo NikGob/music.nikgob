@@ -433,6 +433,7 @@ impl Catalog {
         }
         fs::create_dir_all(&dir)?;
         let total = spec.size();
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_secs(20))
             .timeout(None)

@@ -24,6 +24,7 @@ mod shot_fakes;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use egui::{Color32, Id, LayerId, Order, Rect, Stroke, pos2, vec2};
 use nikgob_core::streaming::{FakeService, Service, StreamService};
@@ -132,6 +133,9 @@ struct Phone {
     preset: usize,
     /// The last clipboard request copied.
     copied: u64,
+    started: Instant,
+    synthetic_levels: bool,
+    bands_buf: Vec<f32>,
 }
 
 impl eframe::App for Phone {
@@ -139,6 +143,9 @@ impl eframe::App for Phone {
         // The glyph atlas never as large as the GPU allows.
         raw_input.max_texture_side = Some(raw_input.max_texture_side.unwrap_or(4096).min(4096));
         if let Some(s) = self.shot.as_mut() {
+            if let Some(t) = s.synthetic_time(self.started.elapsed().as_secs_f64()) {
+                raw_input.time = Some(t);
+            }
             s.raw_input(raw_input);
         }
     }
@@ -162,7 +169,13 @@ impl eframe::App for Phone {
             let (w, h) = PRESETS[self.preset];
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, h)));
         }
-        let (bass, bands) = self.host.levels();
+        let (bass, bands) = if self.synthetic_levels {
+            let t = nikgob_md3e::components::anim::now(&ctx);
+            let bass = nikgob_md3e::screens::synth_levels(t, &mut self.bands_buf);
+            (bass, self.bands_buf.clone())
+        } else {
+            self.host.levels()
+        };
         let env = MobileEnv {
             insets: SafeInsets {
                 top: if self.knobs.insets { STATUS_BAR } else { 0.0 },
@@ -240,6 +253,9 @@ fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     nikgob_mobile::fonts::warm_up();
     let opts = options();
+    if opts.demo || std::env::var_os("NIKGOB_SILENT_MISSING").is_some() {
+        nikgob_playback::play_missing_files_silent();
+    }
     let cfg = match build_config(&opts) {
         Ok(c) => c,
         Err(e) => {
@@ -279,6 +295,9 @@ fn main() -> eframe::Result {
                 shot: shot::Shot::from_env(),
                 preset: DEFAULT_PRESET,
                 copied: 0,
+                started: Instant::now(),
+                synthetic_levels: std::env::var_os("NIKGOB_VIZ_SYNTH").is_some(),
+                bands_buf: Vec::new(),
             }))
         }),
     );

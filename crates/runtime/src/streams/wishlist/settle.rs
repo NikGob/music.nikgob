@@ -63,7 +63,8 @@ impl Worker {
         self.streaming.wish.upgrade_have.clear();
         if let Some(item) = self.streaming.wish.saving.remove(path) {
             let _ = std::fs::remove_file(path);
-            if self.stream_only_downloads {
+            let copy_is_final = self.stream_only_downloads || !self.can_download();
+            if copy_is_final {
                 self.streaming.wish.from.remove(&item);
                 self.set_item(item, |i| {
                     i.status = WishlistStatus::Done;
@@ -71,26 +72,33 @@ impl Worker {
                     i.note = Some(note_code(WishNote::Done));
                 });
                 self.wish_line_drop(item);
-                self.publish_wishlist();
-                return;
+            } else {
+                self.set_item(item, |i| {
+                    i.status = WishlistStatus::NoTorrent;
+                    i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                    i.note = Some(note_code(WishNote::HasCopy));
+                });
             }
-            self.set_item(item, |i| {
-                i.status = WishlistStatus::NoTorrent;
-                i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
-                i.note = Some(note_code(WishNote::HasCopy));
-            });
             if let Some(release) = self.lib.get_track(track).ok().flatten().and_then(|t| t.release_id) {
                 for album in self.lib.wishlist_for_release(release).unwrap_or_default() {
                     if album.scope == WishlistScope::Album
                         && album.origin != WishlistOrigin::Upgrade
-                        && matches!(album.status, WishlistStatus::NoTorrent | WishlistStatus::Failed | WishlistStatus::Waiting)
+                        && !matches!(album.status, WishlistStatus::Done | WishlistStatus::Dismissed)
                         && self.album_youtube_state(&album) == (false, true)
                     {
-                        self.set_item(album.id, |i| {
-                            i.status = WishlistStatus::NoTorrent;
-                            i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
-                            i.note = Some(note_code(WishNote::HasCopy));
-                        });
+                        if copy_is_final {
+                            self.set_item(album.id, |i| {
+                                i.status = WishlistStatus::Done;
+                                i.next_try_at = None;
+                                i.note = Some(note_code(WishNote::Done));
+                            });
+                        } else {
+                            self.set_item(album.id, |i| {
+                                i.status = WishlistStatus::NoTorrent;
+                                i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                                i.note = Some(note_code(WishNote::HasCopy));
+                            });
+                        }
                     }
                 }
             }
@@ -136,6 +144,7 @@ impl Worker {
                                 | WishlistStatus::Confirm
                                 | WishlistStatus::NoTorrent
                                 | WishlistStatus::New
+                                | WishlistStatus::Searching
                                 | WishlistStatus::Waiting
                         )
                 })
@@ -157,6 +166,19 @@ impl Worker {
             }
             // An album is «Скачано» once every one of its tracks has a file
             // and nothing waits in «Подтверди».
+            if i.scope == WishlistScope::Album
+                && self.can_download()
+                && !self.stream_only_downloads
+                && self.album_youtube_state(&i) == (false, true)
+            {
+                self.set_item(i.id, |i| {
+                    i.status = WishlistStatus::NoTorrent;
+                    i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                    i.note = Some(note_code(WishNote::HasCopy));
+                });
+                changed = true;
+                continue;
+            }
             if i.scope == WishlistScope::Album && !self.album_complete(&i) {
                 continue;
             }

@@ -289,6 +289,10 @@ pub async fn guard(State(sh): State<Arc<Shared>>, mut req: Request, next: Next) 
     });
     // Against the tokens as they are now: a revoke counts from the next request.
     let Some(caller) = secret.as_deref().and_then(|s| sh.caller(s)) else {
+        // An MCP client without a token learns where to pair (unless headless).
+        if path == "/mcp" {
+            return crate::pair::mcp_unauthorized_for(sh.interactive_pairing);
+        }
         return ApiError::unauthorized().into_response();
     };
     if caller.actor == ApiActor::Guest && guest_path_blocked(&path) {
@@ -368,8 +372,24 @@ fn parse_lan_v4(raw: &str) -> Option<std::net::Ipv4Addr> {
     (ip.is_private() && !ip.is_loopback() && !ip.is_link_local() && !cgnat && !ics).then_some(ip)
 }
 
+fn parse_semver_triple(version: &str) -> Option<(u32, u32, u32)> {
+    let core = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor, patch))
+}
+
+/// True when `version` parses as a release older than `0.2.4` (which does not
+/// sync `Presence.guest_tokens`, so it cannot accept a Mesh-synced TV token).
+fn is_pre_guest_token_sync_version(version: &str) -> bool {
+    parse_semver_triple(version).is_some_and(|v| v < (0, 2, 4))
+}
+
 fn ring_hosts_from_state(st: &nikgob_view::ViewState) -> Vec<TvHostInfo> {
-    use nikgob_view::MeshKind;
+    use nikgob_view::{MeshKind, MeshScope};
     let port = st.api.port;
     let slot_of = |k: MeshKind| match k {
         MeshKind::Phone => "phone",
@@ -397,18 +417,25 @@ fn ring_hosts_from_state(st: &nikgob_view::ViewState) -> Vec<TvHostInfo> {
             TvHostInfo { host: format!("http://{ip}:{port}"), label, slot: slot_of(kind).to_owned() },
         ));
     };
-    let self_addr = if !st.api.address.trim().is_empty() {
-        Some(st.api.address.as_str())
-    } else {
-        st.mesh.this.addr.as_deref()
-    };
-    let self_name = if !st.mesh.name_setting.trim().is_empty() {
-        st.mesh.name_setting.as_str()
-    } else {
-        st.mesh.this.name.as_str()
-    };
-    push(self_addr, self_name, st.mesh.this.kind, true);
+    if !st.mesh.is_guest() {
+        let self_addr = if !st.api.address.trim().is_empty() {
+            Some(st.api.address.as_str())
+        } else {
+            st.mesh.this.addr.as_deref()
+        };
+        let self_name = if !st.mesh.name_setting.trim().is_empty() {
+            st.mesh.name_setting.as_str()
+        } else {
+            st.mesh.this.name.as_str()
+        };
+        push(self_addr, self_name, st.mesh.this.kind, true);
+    }
     for node in &st.mesh.nodes {
+        if node.scope == MeshScope::Guest
+            || node.version.as_deref().is_some_and(is_pre_guest_token_sync_version)
+        {
+            continue;
+        }
         push(node.addr.as_deref(), &node.name, node.kind, node.online);
     }
     ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.host.cmp(&b.1.host)));
@@ -421,6 +448,14 @@ fn ring_hosts_from_state(st: &nikgob_view::ViewState) -> Vec<TvHostInfo> {
     out
 }
 
+fn token_info_for_state(caller: &Caller, st: &nikgob_view::ViewState) -> TokenInfo {
+    let mut info = token_info(caller);
+    if nikgob_view::is_tv_guest_credentials(caller.actor, &caller.name) {
+        info.hosts = ring_hosts_from_state(st);
+    }
+    info
+}
+
 /// Who the token is and what it may do (the MCP server shows its tools by
 /// it).
 #[utoipa::path(get, path = "/v1/token", tag = "player", responses((status = 200, body = TokenInfo)), security(("bearer" = [])))]
@@ -428,11 +463,12 @@ pub async fn whoami(
     State(sh): State<Arc<Shared>>,
     axum::Extension(caller): axum::Extension<Caller>,
 ) -> crate::error::Json<TokenInfo> {
-    let mut info = token_info(&caller);
-    if caller.actor == ApiActor::Guest {
+    let info = if nikgob_view::is_tv_guest_credentials(caller.actor, &caller.name) {
         let st = sh.rt.state();
-        info.hosts = ring_hosts_from_state(&st);
-    }
+        token_info_for_state(&caller, &st)
+    } else {
+        token_info(&caller)
+    };
     crate::error::Json(info)
 }
 
@@ -623,5 +659,128 @@ mod tests {
         assert!(!u.note("a", t0 + std::time::Duration::from_millis(300)));
         assert!(u.note("b", t0));
         assert!(u.note("a", t0 + std::time::Duration::from_millis(1100)));
+    }
+
+    #[test]
+    fn ring_hosts_excludes_guest_and_pre_024_peers() {
+        use nikgob_view::{MeshKind, MeshNodeView, MeshScope};
+        let mut st = nikgob_view::ViewState::default();
+        st.api.port = 47210;
+        st.mesh.paired = true;
+        st.mesh.this = MeshNodeView {
+            id: "self".into(),
+            name: "Main PC".into(),
+            kind: MeshKind::Pc,
+            scope: MeshScope::Owner,
+            addr: Some("192.168.1.10:47220".into()),
+            ..Default::default()
+        };
+        st.mesh.nodes = vec![
+            MeshNodeView {
+                id: "pi".into(),
+                name: "Pi".into(),
+                kind: MeshKind::Pi,
+                scope: MeshScope::Owner,
+                online: true,
+                addr: Some("192.168.1.20:47220".into()),
+                version: Some("0.2.5".into()),
+                ..Default::default()
+            },
+            MeshNodeView {
+                id: "guest-phone".into(),
+                name: "Guest Phone".into(),
+                kind: MeshKind::Phone,
+                scope: MeshScope::Guest,
+                online: true,
+                addr: Some("192.168.1.30:47220".into()),
+                version: Some("0.2.6".into()),
+                ..Default::default()
+            },
+            MeshNodeView {
+                id: "old-pc".into(),
+                name: "Old PC".into(),
+                kind: MeshKind::Pc,
+                scope: MeshScope::Owner,
+                online: true,
+                addr: Some("192.168.1.40:47220".into()),
+                version: Some("0.2.3".into()),
+                ..Default::default()
+            },
+        ];
+        let hosts = ring_hosts_from_state(&st);
+        let urls: Vec<&str> = hosts.iter().map(|h| h.host.as_str()).collect();
+        assert_eq!(urls, vec!["http://192.168.1.20:47210", "http://192.168.1.10:47210"]);
+
+        // If this node itself is a Guest, it must not advertise itself as a failover host.
+        st.mesh.my_scope = MeshScope::Guest;
+        st.mesh.this.scope = MeshScope::Guest;
+        let hosts_from_guest = ring_hosts_from_state(&st);
+        let urls_from_guest: Vec<&str> = hosts_from_guest.iter().map(|h| h.host.as_str()).collect();
+        assert_eq!(urls_from_guest, vec!["http://192.168.1.20:47210"]);
+    }
+
+    #[test]
+    fn token_info_exposes_mesh_hosts_only_to_tv_guest_tokens() {
+        use nikgob_view::{MeshKind, MeshNodeView, MeshScope};
+        let mut st = nikgob_view::ViewState::default();
+        st.api.port = 47210;
+        st.mesh.paired = true;
+        st.mesh.this = MeshNodeView {
+            id: "self".into(),
+            name: "Main PC".into(),
+            kind: MeshKind::Pc,
+            scope: MeshScope::Owner,
+            addr: Some("192.168.1.10:47220".into()),
+            ..Default::default()
+        };
+        st.mesh.nodes = vec![MeshNodeView {
+            id: "pi".into(),
+            name: "Pi".into(),
+            kind: MeshKind::Pi,
+            scope: MeshScope::Owner,
+            online: true,
+            addr: Some("192.168.1.20:47220".into()),
+            version: Some("0.2.6".into()),
+            ..Default::default()
+        }];
+
+        let tv_guest = Caller {
+            token_id: "tv1".into(),
+            name: "LG OLED C3".into(),
+            preset: ApiPreset::Full,
+            actor: ApiActor::Guest,
+        };
+        let tv_info = token_info_for_state(&tv_guest, &st);
+        assert_eq!(tv_info.hosts.len(), 2, "TV guest receives Mesh LAN failover hosts");
+
+        for non_tv in [
+            Caller {
+                token_id: "mcp1".into(),
+                name: "MCP: Claude Desktop".into(),
+                preset: ApiPreset::Control,
+                actor: ApiActor::Guest,
+            },
+            Caller {
+                token_id: "mcp2".into(),
+                name: "mcp: Cursor".into(),
+                preset: ApiPreset::Control,
+                actor: ApiActor::Guest,
+            },
+            Caller {
+                token_id: "mcp3".into(),
+                name: "MCP: Claude Desktop".into(),
+                preset: ApiPreset::Full,
+                actor: ApiActor::Agent,
+            },
+            Caller {
+                token_id: "owner".into(),
+                name: "CLI".into(),
+                preset: ApiPreset::Full,
+                actor: ApiActor::Owner,
+            },
+        ] {
+            let info = token_info_for_state(&non_tv, &st);
+            assert!(info.hosts.is_empty(), "non-TV credential `{}` must never receive Mesh hosts", non_tv.name);
+        }
     }
 }

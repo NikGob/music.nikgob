@@ -255,6 +255,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::install_crypto_provider();
         let http = reqwest::Client::new();
         let got = fetch_from(&http, &server.uri(), "test-tok", Some("test-ct"), TRACK_ID)
             .await
@@ -291,6 +292,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        crate::install_crypto_provider();
         let http = reqwest::Client::new();
         let got = fetch_from(&http, &server.uri(), "tok", None, TRACK_ID)
             .await
@@ -303,6 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn classifies_404_403_401_429_gracefully() {
+        crate::install_crypto_provider();
         let http = reqwest::Client::new();
 
         // 404 -> Ok(None) (track has no lyrics).

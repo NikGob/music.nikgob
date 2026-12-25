@@ -66,6 +66,8 @@ pub struct MeshStrings {
     pub install_pi_hint: &'static str,
     pub install_linux_hint: &'static str,
     pub install_windows_hint: &'static str,
+    pub install_step_download: &'static str,
+    pub install_step_connect: &'static str,
     pub copy_command: &'static str,
     pub download_github: &'static str,
     pub copy_network_link: &'static str,
@@ -171,10 +173,47 @@ pub struct MeshStrings {
     pub qr_guest_badge: &'static str,
     pub qr_create_new_network: &'static str,
     pub qr_create_new_hint: &'static str,
+    pub no_local_address: &'static str,
+    pub different_network: &'static str,
+    pub join_me_qr_title: &'static str,
+    pub join_me_qr_hint: &'static str,
+    pub copy_ticket: &'static str,
+    pub copy_offline_link: &'static str,
+    pub admit_device_title: &'static str,
+    pub admit_device_body: &'static str,
+    pub admit_as_owner: &'static str,
+    pub admit_as_guest: &'static str,
+    pub leave_and_join: &'static str,
+    pub leave_and_join_body: &'static str,
+    pub merge_networks: &'static str,
+    pub merge_networks_body: &'static str,
+    pub switch_device_only: &'static str,
+    pub switch_device_only_body: &'static str,
+    pub merge_old_version_warning: &'static str,
+    pub merge_owner_required: &'static str,
+    pub guest_cannot_add: &'static str,
+    pub awaiting_ring_key_title: &'static str,
+    pub awaiting_ring_key_offline: &'static str,
+    pub sync_ring_key_btn: &'static str,
     pub qr_paste_placeholder: &'static str,
     pub qr_join_btn: &'static str,
+    pub connect_by_code_or_link: &'static str,
+    pub ring_key_synced_toast: &'static str,
+    pub ring_key_sync_requested: &'static str,
+    pub ring_key_holder_offline: &'static str,
+    pub ring_key_holder_outdated: &'static str,
     pub network_off: &'static str,
     pub network_unpaired: &'static str,
+    // Built-in camera QR scanner (Android).
+    pub qr_scan_button: &'static str,
+    pub qr_scan_aim: &'static str,
+    pub qr_scan_not_nikgob: &'static str,
+    pub qr_scan_no_permission: &'static str,
+    pub qr_scan_allow: &'static str,
+    pub qr_scan_open_settings: &'static str,
+    pub qr_scan_no_camera: &'static str,
+    pub qr_scan_torch_on: &'static str,
+    pub qr_scan_torch_off: &'static str,
 }
 
 pub static RU: MeshStrings = MeshStrings {
@@ -223,14 +262,16 @@ pub static RU: MeshStrings = MeshStrings {
     local_only: "Доступ открыт только на этом компьютере",
     enable_home_network: "Включить домашнюю сеть",
     enable_lan_api: "Включить API для сети",
-    only_holder_adds: "Добавлять устройства может только главное устройство",
-    only_holder_pairs: "Привязывать может только главное устройство",
+    only_holder_adds: "Чтобы добавлять устройства, нужен ключ сети",
+    only_holder_pairs: "Для подключения нужен ключ сети",
     platform_pi: "Pi / сервер",
     platform_linux: "Linux",
     platform_windows: "Windows",
-    install_pi_hint: "nikgobd — плеер без окна для Raspberry Pi и серверов",
+    install_pi_hint: "Установит nikgobd (плеер без окна) и сразу подключит к сети",
     install_linux_hint: "Полная версия плеера для ПК и ноутбуков с Linux",
     install_windows_hint: "Полная версия плеера для ПК и ноутбуков с Windows",
+    install_step_download: "1. Скачай и запусти плеер на том устройстве",
+    install_step_connect: "2. Открой эту ссылку там, чтобы подключить к сети",
     copy_command: "Скопировать команду",
     download_github: "Скачать с GitHub",
     copy_network_link: "Скопировать ссылку сети",
@@ -241,7 +282,7 @@ pub static RU: MeshStrings = MeshStrings {
     invite_cancelled: "Приглашение отменено: слишком много неверных попыток",
     device_busy: "Устройство занято другой привязкой",
     device_paired: "Устройство уже привязано",
-    ring_full: "В кольце нет места для нового устройства",
+    ring_full: "В Mesh-сети нет места для нового устройства",
     bad_answer: "Устройство ответило не так",
     no_link: "Нет связи с устройством",
     pair_save_failed: "Не удалось сохранить привязку",
@@ -249,21 +290,21 @@ pub static RU: MeshStrings = MeshStrings {
     newer_invite: "Приглашение от более новой версии",
     invite_expired: "Приглашение истекло",
     invite_not_made: "Не удалось создать приглашение",
-    ring_not_made: "Не удалось создать кольцо",
+    ring_not_made: "Не удалось создать Mesh-сеть",
     no_such_device: "Нет такого устройства",
     code_six_digits: "Код — шесть цифр",
     device_gone: "Устройство пропало из сети",
     already_paired: "Это устройство уже привязано",
     forget_no_device: "нет такого устройства",
-    forget_only_holder: "забывать устройства может только главное устройство",
+    forget_only_holder: "для удаления устройств нужен ключ сети",
     forget_not_linked: "это устройство ни с кем не связано",
-    forget_ring_disk: "не удалось записать кольцо на диск",
+    forget_ring_disk: "не удалось сохранить данные Mesh-сети",
     player_silent: "Плеер не ответил: он запущен, и Mesh-сеть в нём включена?",
     sync_blocked: "Синхронизация остановлена: метка базы не записана",
     sync_refused: "Устройство не принимает синхронизацию",
     sync_clock_ahead: "Часы устройства спешат",
     sync_failed: "Синхронизация не удалась",
-    ask_not_in_ring: "устройство не в кольце",
+    ask_not_in_ring: "устройство не в Mesh-сети",
     ask_unreachable: "устройство недоступно",
     ask_request_failed: "запрос не прошёл",
     ask_no_answer: "устройство не ответило",
@@ -271,7 +312,7 @@ pub static RU: MeshStrings = MeshStrings {
     ask_player_silent: "плеер не ответил",
     ask_busy_now: "слишком много дел сразу",
     connect_tv: "Подключить телевизор",
-    tv_pair_subtitle: "Введите 6-значный код с экрана телевизора",
+    tv_pair_subtitle: "Введи 6-значный код с экрана телевизора",
     tv_pair_code_label: "Код с экрана ТВ",
     tv_pair_mode_tv: "Звук на ТВ",
     tv_pair_mode_remote: "Пульт для этого ПК",
@@ -284,7 +325,7 @@ pub static RU: MeshStrings = MeshStrings {
     tv_pair_mobile_sub: "По коду или QR с экрана LG TV",
     tv_pair_done: "Готово",
     tv_pair_other_code: "Другой код",
-    tv_pair_err_code: "Введите 6 цифр с экрана телевизора",
+    tv_pair_err_code: "Введи 6 цифр с экрана телевизора",
     tv_pair_err_not_found: "Код не найден или истёк",
     tv_pair_err_no_lan: "Не удалось определить адрес в домашней сети",
     tv_pair_err_api_start: "Не удалось запустить локальный API для ТВ",
@@ -300,20 +341,20 @@ pub static RU: MeshStrings = MeshStrings {
     leave_network_title: "Выйти из сети?",
     leave_network_body: "Устройство отключится от синхронизации. Скачанная музыка и плейлисты останутся на месте.",
     leave_network_confirm: "Выйти",
-    qr_join_title: "Подключиться к сети Mesh?",
+    qr_join_title: "Подключиться к Mesh-сети?",
     qr_join_body: "Синхронизируются библиотека, плейлисты и управление воспроизведением.",
     qr_join_confirm: "Подключиться",
     qr_join_cancel: "Отмена",
     qr_join_retrying: "Mesh автоматически повторит попытку подключения.",
     qr_join_copy_link: "Скопировать ссылку",
     qr_join_have_invite: "Есть ссылка или код приглашения?",
-    qr_already_paired_title: "Уже в сети Mesh",
-    qr_already_paired_body: "Чтобы добавить другое устройство в эту сеть, покажите ему свой QR-код.",
+    qr_already_paired_title: "Уже в Mesh-сети",
+    qr_already_paired_body: "Чтобы добавить другое устройство в эту сеть, покажи ему свой QR-код.",
     qr_open_add_device: "Добавить устройство",
     tv_connect_by_code: "Подключить телевизор по коду",
-    tv_code_hint: "Введите или вставьте 6 цифр с экрана ТВ",
+    tv_code_hint: "Введи или вставь 6 цифр с экрана ТВ",
     security_section: "Безопасность сети",
-    security_hint: "Ключ сети хранится только на устройствах владельца; гостевые устройства его не получают.",
+    security_hint: "Ключ сети хранится только на устройствах владельца. Гости его не получают.",
     this_device_code: "Код этого устройства",
     nearby_devices: "Рядом",
     install_other_devices: "Установить на другое устройство",
@@ -324,17 +365,53 @@ pub static RU: MeshStrings = MeshStrings {
     cloud_backup_link: "Облачный бэкап FLAC",
     leave_current_network: "Выйти из текущей сети",
     lan_network_label: "Локальная сеть",
-    this_device_code_hint: "Введите на другом устройстве в «Рядом»",
+    this_device_code_hint: "Введи на другом устройстве в «Рядом»",
     nearby_pair_title: "Подключение рядом",
-    qr_scan_hint: "Отсканируйте камерой или отправьте ссылку",
+    qr_scan_hint: "Отсканируй камерой или отправь ссылку",
     qr_guest_hint: "Только прослушивание, без ключа сети",
     qr_guest_badge: "Гость",
     qr_create_new_network: "Создать новую сеть (QR)",
     qr_create_new_hint: "Сеть создастся, когда подключится второе устройство",
-    qr_paste_placeholder: "Ссылка приглашения или код nkm1…",
+    no_local_address: "Нет адреса для подключения. Подключись к локальной сети или Tailscale.",
+    different_network: "Устройства в разных сетях. Подключи их к одной локальной сети или к Tailscale.",
+    join_me_qr_title: "QR-код этого устройства",
+    join_me_qr_hint: "Отсканируй код на устройстве владельца, чтобы добавить это устройство в Mesh-сеть.",
+    copy_ticket: "Скопировать код подключения",
+    copy_offline_link: "Скопировать прямую ссылку",
+    admit_device_title: "Добавить устройство в Mesh-сеть?",
+    admit_device_body: "Владелец может менять библиотеку и добавлять устройства. Гость может только слушать музыку.",
+    admit_as_owner: "Добавить как владельца",
+    admit_as_guest: "Добавить как гостя",
+    leave_and_join: "Сменить сеть",
+    leave_and_join_body: "Устройство выйдет из текущей Mesh-сети, только если удастся подключиться к новой.",
+    merge_networks: "Объединить сети",
+    merge_networks_body: "Перенести все устройства текущей сети ({n}) в новую и объединить библиотеки",
+    switch_device_only: "Только это устройство",
+    switch_device_only_body: "Выйти из текущей сети только этим устройством; остальные останутся в старой",
+    merge_old_version_warning: "Устройства ниже 0.2.6 нужно будет обновить или подключить заново",
+    merge_owner_required: "Объединить сети может только устройство с ключом сети и приглашение владельца",
+    guest_cannot_add: "Гости не могут добавлять устройства.",
+    awaiting_ring_key_title: "Ожидание ключа сети",
+    awaiting_ring_key_offline: "Открой плеер на устройстве владельца, где хранится ключ сети.",
+    sync_ring_key_btn: "Запросить ключ",
+    qr_paste_placeholder: "Ссылка или код (nkm1… или nkj1…)",
     qr_join_btn: "Войти",
+    connect_by_code_or_link: "Подключить по ссылке или коду",
+    ring_key_synced_toast: "Ключ сети получен",
+    ring_key_sync_requested: "Запрос ключа сети отправлен",
+    ring_key_holder_offline: "Основное устройство не в сети — открой плеер на нём, чтобы получить ключ",
+    ring_key_holder_outdated: "Обнови плеер на основном устройстве, чтобы получить ключ сети",
     network_off: "Выключена",
     network_unpaired: "Не подключено",
+    qr_scan_button: "Сканировать QR-код",
+    qr_scan_aim: "Наведи камеру на QR-код music.nikgob",
+    qr_scan_not_nikgob: "Это не QR-код music.nikgob",
+    qr_scan_no_permission: "Разреши доступ к камере, чтобы сканировать QR-коды",
+    qr_scan_allow: "Разрешить",
+    qr_scan_open_settings: "Открыть настройки",
+    qr_scan_no_camera: "Камера недоступна",
+    qr_scan_torch_on: "Включить фонарик",
+    qr_scan_torch_off: "Выключить фонарик",
 };
 
 pub static EN: MeshStrings = MeshStrings {
@@ -383,14 +460,16 @@ pub static EN: MeshStrings = MeshStrings {
     local_only: "Access is limited to this computer",
     enable_home_network: "Enable home network",
     enable_lan_api: "Enable API on LAN",
-    only_holder_adds: "Only the main device can add devices",
-    only_holder_pairs: "Only the main device can pair",
+    only_holder_adds: "You need the network key to add devices",
+    only_holder_pairs: "Pairing requires the network key",
     platform_pi: "Pi / server",
     platform_linux: "Linux",
     platform_windows: "Windows",
-    install_pi_hint: "Headless player for Raspberry Pi and servers (nikgobd)",
+    install_pi_hint: "Installs nikgobd (headless player) and connects it to your network",
     install_linux_hint: "Full desktop player for Linux PCs and laptops",
     install_windows_hint: "Desktop player for Windows PCs and laptops",
+    install_step_download: "1. Download and launch the player on that device",
+    install_step_connect: "2. Open this link there to join your network",
     copy_command: "Copy command",
     download_github: "Download from GitHub",
     copy_network_link: "Copy network link",
@@ -415,7 +494,7 @@ pub static EN: MeshStrings = MeshStrings {
     device_gone: "The device left the network",
     already_paired: "This device is already paired",
     forget_no_device: "no such device",
-    forget_only_holder: "only the main device can forget devices",
+    forget_only_holder: "you need the network key to forget devices",
     forget_not_linked: "this device is not linked to any others",
     forget_ring_disk: "could not save the ring to disk",
     player_silent: "The player did not respond. Is it running with Mesh enabled?",
@@ -473,7 +552,7 @@ pub static EN: MeshStrings = MeshStrings {
     tv_connect_by_code: "Connect TV by code",
     tv_code_hint: "Type or paste the 6 digits shown on your TV",
     security_section: "Network security",
-    security_hint: "The network key is stored only on owner devices; guest devices never receive it.",
+    security_hint: "Only owner devices store the network key. Guests never receive it.",
     this_device_code: "This device's code",
     nearby_devices: "Nearby",
     install_other_devices: "Install on another device",
@@ -491,10 +570,46 @@ pub static EN: MeshStrings = MeshStrings {
     qr_guest_badge: "Guest",
     qr_create_new_network: "Create a new network (QR)",
     qr_create_new_hint: "The network starts when a second device joins",
-    qr_paste_placeholder: "Invite link or nkm1… code",
+    no_local_address: "No local address available. Connect to a local network or Tailscale.",
+    different_network: "The devices are on different networks. Connect both to the same local network or Tailscale.",
+    join_me_qr_title: "QR code for this device",
+    join_me_qr_hint: "Scan this code on an owner device to add this device to your Mesh network.",
+    copy_ticket: "Copy pairing code",
+    copy_offline_link: "Copy offline link",
+    admit_device_title: "Add this device to your Mesh network?",
+    admit_device_body: "Owners can edit the library and add devices. Guests can only listen to music.",
+    admit_as_owner: "Add as owner",
+    admit_as_guest: "Add as guest",
+    leave_and_join: "Switch networks",
+    leave_and_join_body: "This device will leave its current Mesh network only if it can join the new one.",
+    merge_networks: "Merge networks",
+    merge_networks_body: "Move all devices from this network ({n}) into the new one and merge libraries",
+    switch_device_only: "This device only",
+    switch_device_only_body: "Leave the current network on this device only; other devices stay in the old one",
+    merge_old_version_warning: "Devices older than 0.2.6 will need an update or manual reconnect",
+    merge_owner_required: "Only a device holding the network key can merge networks, and the invite must be for an owner",
+    guest_cannot_add: "Guests can’t add devices.",
+    awaiting_ring_key_title: "Waiting for the network key",
+    awaiting_ring_key_offline: "Open the player on an owner device that has the network key.",
+    sync_ring_key_btn: "Request key",
+    qr_paste_placeholder: "Pairing link or code (nkm1… or nkj1…)",
     qr_join_btn: "Join",
+    connect_by_code_or_link: "Connect by link or code",
+    ring_key_synced_toast: "Network key synced",
+    ring_key_sync_requested: "Network key request sent",
+    ring_key_holder_offline: "No key holder is online — open the player on an owner device to sync the key",
+    ring_key_holder_outdated: "Update the player on your owner device to receive the network key",
     network_off: "Off",
     network_unpaired: "Not connected",
+    qr_scan_button: "Scan QR code",
+    qr_scan_aim: "Point the camera at a music.nikgob QR code",
+    qr_scan_not_nikgob: "This isn’t a music.nikgob QR code",
+    qr_scan_no_permission: "Allow camera access to scan QR codes",
+    qr_scan_allow: "Allow",
+    qr_scan_open_settings: "Open settings",
+    qr_scan_no_camera: "Camera unavailable",
+    qr_scan_torch_on: "Turn on flashlight",
+    qr_scan_torch_off: "Turn off flashlight",
 };
 
 locale_table! {
@@ -598,9 +713,107 @@ pub fn fmt_sync_conflicts_in(loc: Locale, n: u32) -> String {
     }
 }
 
+pub fn fmt_admit_device_title_in(loc: Locale, name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return mesh_in(loc).admit_device_title.to_owned();
+    }
+    match loc {
+        Locale::Ru => format!("Добавить «{name}» в Mesh-сеть?"),
+        Locale::En => format!("Add “{name}” to your Mesh network?"),
+    }
+}
+
+pub fn fmt_awaiting_ring_key_from_in(loc: Locale, holder_name: &str) -> String {
+    let holder_name = holder_name.trim();
+    if holder_name.is_empty() {
+        return mesh_in(loc).awaiting_ring_key_title.to_owned();
+    }
+    match loc {
+        Locale::Ru => format!("Ждём ключ сети от устройства «{holder_name}»…"),
+        Locale::En => format!("Waiting for the network key from “{holder_name}”…"),
+    }
+}
+
+pub fn fmt_ring_key_holder_outdated_in(loc: Locale, holder_name: &str) -> String {
+    let holder_name = holder_name.trim();
+    if holder_name.is_empty() {
+        return mesh_in(loc).ring_key_holder_outdated.to_owned();
+    }
+    match loc {
+        Locale::Ru => format!("Обнови плеер на «{holder_name}», чтобы получить ключ сети"),
+        Locale::En => format!("Update the player on “{holder_name}” to receive the network key"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pairing_and_key_prompts_in_both_languages() {
+        assert_eq!(mesh_in(Locale::Ru).qr_join_title, "Подключиться к Mesh-сети?");
+        assert_eq!(mesh_in(Locale::Ru).qr_already_paired_title, "Уже в Mesh-сети");
+        for loc in [Locale::Ru, Locale::En] {
+            let s = mesh_in(loc);
+            for label in [
+                s.no_local_address,
+                s.different_network,
+                s.join_me_qr_title,
+                s.join_me_qr_hint,
+                s.copy_ticket,
+                s.copy_offline_link,
+                s.admit_device_title,
+                s.admit_device_body,
+                s.admit_as_owner,
+                s.admit_as_guest,
+                s.leave_and_join,
+                s.leave_and_join_body,
+                s.guest_cannot_add,
+                s.awaiting_ring_key_title,
+                s.awaiting_ring_key_offline,
+                s.sync_ring_key_btn,
+                s.connect_by_code_or_link,
+                s.ring_key_synced_toast,
+                s.ring_key_sync_requested,
+                s.ring_key_holder_offline,
+                s.ring_key_holder_outdated,
+            ] {
+                assert!(!label.trim().is_empty());
+            }
+            assert!(s.qr_paste_placeholder.contains("nkm1…") && s.qr_paste_placeholder.contains("nkj1…"));
+            assert!(fmt_admit_device_title_in(loc, "Кухня").contains("Кухня"));
+            assert!(fmt_awaiting_ring_key_from_in(loc, "Laptop").contains("Laptop"));
+            assert!(fmt_ring_key_holder_outdated_in(loc, "PC").contains("PC"));
+            assert_eq!(fmt_admit_device_title_in(loc, "  "), s.admit_device_title);
+            assert_eq!(fmt_awaiting_ring_key_from_in(loc, ""), s.awaiting_ring_key_title);
+            assert_eq!(fmt_ring_key_holder_outdated_in(loc, "  "), s.ring_key_holder_outdated);
+        }
+    }
+
+    #[test]
+    fn qr_scanner_strings_are_single_line_in_both_languages() {
+        assert_eq!(mesh_in(Locale::Ru).qr_scan_button, "Сканировать QR-код");
+        assert_eq!(mesh_in(Locale::En).qr_scan_button, "Scan QR code");
+        for loc in [Locale::Ru, Locale::En] {
+            let s = mesh_in(loc);
+            for label in [
+                s.qr_scan_button,
+                s.qr_scan_aim,
+                s.qr_scan_not_nikgob,
+                s.qr_scan_no_permission,
+                s.qr_scan_allow,
+                s.qr_scan_open_settings,
+                s.qr_scan_no_camera,
+                s.qr_scan_torch_on,
+                s.qr_scan_torch_off,
+            ] {
+                // The Android scanner receives these as one newline-separated payload.
+                assert!(!label.trim().is_empty() && !label.contains('\n'), "{label:?}");
+            }
+        }
+        assert!(!mesh_in(Locale::Ru).qr_scan_no_permission.contains("Разрешите"));
+    }
 
     #[test]
     fn profile_choices_and_sync_words_say_themselves() {

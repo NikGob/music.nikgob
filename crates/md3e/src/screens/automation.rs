@@ -23,6 +23,17 @@ impl Md3eUi {
         self.show_queue(ctx, out);
     }
 
+    /// Switches the visualizer to `concept`, opening it if needed (scripted
+    /// screenshots).
+    pub fn set_viz_concept(&mut self, ctx: &Context, concept: nikgob_view::VizConcept) {
+        let now = anim::now(ctx);
+        if !self.chrome.visualizer {
+            self.chrome.visualizer = true;
+            self.chrome.viz.open(now);
+        }
+        self.chrome.viz.set_concept(concept, now);
+    }
+
     /// Opens the side pane on the lyrics (scripted screenshots).
     pub fn open_lyrics(&mut self) {
         if self.now_playing {

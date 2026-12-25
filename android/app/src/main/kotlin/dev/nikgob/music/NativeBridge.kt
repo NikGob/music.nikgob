@@ -2,7 +2,9 @@ package dev.nikgob.music
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
+import android.hardware.camera2.CameraManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
@@ -412,10 +414,29 @@ object NativeBridge {
     @JvmStatic external fun onImeDeleteSurrounding(before: Int, after: Int)
     @JvmStatic external fun onImeKey(keyCode: Int, pressed: Boolean)
     @JvmStatic external fun onOpenUrl(url: String)
+    @JvmStatic external fun acceptScannedQr(text: String): String?
 
     // --- Rust -> Kotlin ---
     @JvmStatic
     fun deviceModel(): String = Build.MODEL ?: "Android"
+
+    /**
+     * Reports whether this device has at least one accessible camera suitable
+     * for the built-in QR scanner.
+     */
+    @JvmStatic
+    fun hasCameraHardware(): Boolean {
+        val ctx = activityRef.get() ?: appContext ?: return false
+        return try {
+            if (!ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                return false
+            }
+            val manager = ctx.getSystemService(Context.CAMERA_SERVICE) as? CameraManager ?: return false
+            manager.cameraIdList.isNotEmpty()
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     /**
      * Performs a synchronous HTTP GET via Android's platform stack (used as a
@@ -527,6 +548,26 @@ object NativeBridge {
     }
 
     internal fun currentActivity(): MainActivity? = activityRef.get()
+
+    /**
+     * Opens the built-in QR scanner above MainActivity. `strings` carries the
+     * scanner labels in the app's language, one per line.
+     */
+    @JvmStatic
+    fun openQrScanner(strings: String) {
+        mainHandler.post {
+            val act = activityRef.get() ?: return@post
+            try {
+                act.startActivity(
+                    Intent(act, QrScannerActivity::class.java)
+                        .putExtra(QrScannerActivity.EXTRA_STRINGS, strings)
+                        .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                )
+            } catch (t: RuntimeException) {
+                Log.w("nikgob", "qr-scanner: failed to open: ${t.message}")
+            }
+        }
+    }
 
     @JvmStatic
     fun installUpdate(payload: String) {

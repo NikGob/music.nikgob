@@ -1,14 +1,14 @@
 //! Diagnostic log collection, defense-in-depth secret scrubbing, local file
 //! export, and secure short-link upload (`POST {share_api_base}/api/logs/upload`).
 
-use std::borrow::Cow;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use nikgob_core::i18n::Locale;
+use nikgob_core::log_scrub::{ScrubOptions, scrub_line, utc_parts};
 use nikgob_core::settings::Settings;
 use nikgob_view::{LogExportStatus, MeshKind};
 use serde::Deserialize;
@@ -25,13 +25,6 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const TRUNCATION_NOTICE: &str = "... [truncated older logs to fit 10 MB limit] ...\n";
 /// Placeholder under `--- nikgob.log ---` when no log files exist yet.
 const NO_LOG_ENTRIES: &str = "(no log entries)\n";
-/// Maximum unbroken non-whitespace token length allowed in exported logs
-/// (stays well under the server's 8192-char anti-smuggling check).
-const MAX_TOKEN_BYTES: usize = 4096;
-/// Contiguous hex digit run length treated as an opaque identifier/token.
-const HEX_RUN: usize = 32;
-/// Leading hex digits kept when shortening a long hex identifier.
-const HEX_KEPT: usize = 6;
 /// Maximum raw bytes read from the tail of a single log file before scrubbing.
 const MAX_RAW_READ_BYTES: usize = MAX_EXPORT_BYTES + 2 * 1024 * 1024;
 
@@ -43,28 +36,6 @@ pub(crate) fn logs_api_base() -> String {
         .map(|s| s.trim().trim_end_matches('/').to_owned())
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         .unwrap_or_else(|| crate::streams::DEFAULT_SHARE_API.to_owned())
-}
-
-/// Converts `now` to `(year, month, day, hour, minute, second)` in UTC.
-fn utc_parts(now: SystemTime) -> (i64, u64, u64, u64, u64, u64) {
-    let total_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let days = (total_secs / 86_400) as i64;
-    let rem = total_secs % 86_400;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-    // Howard Hinnant civil-from-days algorithm (exact for all Gregorian dates).
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = y + i64::from(m <= 2);
-    (y, m, d, hour, min, sec)
 }
 
 /// Formats `now` as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -295,526 +266,13 @@ pub(crate) fn tail_lines_within(text: &str, max_bytes: usize) -> (&str, bool) {
 
 // ------------------------------------------------------------------ scrubbing
 
-type Hit = (usize, usize, Cow<'static, str>);
-
-fn rewrite<'a>(text: Cow<'a, str>, next: impl Fn(&str, usize) -> Option<Hit>) -> Cow<'a, str> {
-    let mut out: Option<String> = None;
-    let mut copied = 0;
-    while let Some((start, end, with)) = next(&text, copied) {
-        let o = out.get_or_insert_with(|| String::with_capacity(text.len()));
-        o.push_str(&text[copied..start]);
-        o.push_str(&with);
-        copied = end;
-    }
-    match out {
-        Some(mut o) => {
-            o.push_str(&text[copied..]);
-            Cow::Owned(o)
-        }
-        None => text,
-    }
-}
-
-fn is_word(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-fn word_before(b: &[u8], at: usize) -> bool {
-    at > 0 && is_word(b[at - 1])
-}
-
-fn word_at(b: &[u8], at: usize) -> bool {
-    b.get(at).is_some_and(|c| is_word(*c))
-}
-
 /// Defense-in-depth scrubbing and server-compatibility sanitization for diagnostic logs.
 pub(crate) fn scrub_diagnostic_text(raw: &str, upload_key: Option<&str>) -> String {
-    // 1. Strip ANSI CSI escape sequences and forbidden control characters (0x00, < 0x20 except \t/\n/\r, 0x7F).
-    let mut clean = strip_ansi_and_control(raw);
-
-    // 2. Redact the user's own upload key if it ever appeared anywhere in the logs.
-    if let Some(key) = upload_key.map(str::trim).filter(|k| k.len() >= 4)
-        && clean.contains(key)
-    {
-        clean = clean.replace(key, "<redacted>");
+    let mut opts = ScrubOptions::diagnostic(None);
+    if let Some(key) = upload_key {
+        opts = opts.with_literal_secret(key);
     }
-
-    // 3. Scrub headers, Bearer tokens, cookies, Mesh tickets, upload keys, and key=value secrets.
-    let mut out = Cow::Owned(clean);
-    out = rewrite(out, next_nikgob_secret);
-    out = rewrite(out, next_bearer);
-    out = rewrite(out, next_header_secret);
-    out = rewrite(out, next_kv_secret);
-
-    // 4. Scrub user directory paths, IPs, emails, and long hex tokens.
-    out = rewrite(out, next_user_dir);
-    out = rewrite(out, next_ipv4);
-    out = rewrite(out, next_ipv6);
-    out = rewrite(out, next_email);
-    out = rewrite(out, next_hex);
-
-    // 5. Neutralize HTML/SVG/data-URI snippets that upstream error responses might have logged.
-    out = rewrite(out, next_forbidden_markup);
-
-    // 6. Cap overly long unbroken tokens so logs never trigger anti-smuggling rejection.
-    cap_long_tokens(&out)
-}
-
-fn strip_ansi_and_control(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 0x1B && bytes.get(i + 1) == Some(&b'[') {
-            // Skip ANSI CSI sequence: ESC '[' [0-9;?]* [ -/]* [@-~]
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'\r' {
-            if bytes.get(i + 1) == Some(&b'\n') {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            out.push('\n');
-            continue;
-        }
-        if b == b'\n' || b == b'\t' {
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b < 0x20 || b == 0x7F {
-            i += 1;
-            continue;
-        }
-        // Valid UTF-8 scalar from `&raw[i..]`.
-        if let Some(ch) = raw[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
-fn eq_ascii_ci(slice: &[u8], pat: &[u8]) -> bool {
-    slice.len() >= pat.len() && slice[..pat.len()].eq_ignore_ascii_case(pat)
-}
-
-fn is_secret_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'&' | b')' | b']' | b'}' | b'>')
-}
-
-/// Redacts `Bearer <token>` (case-insensitive).
-fn next_bearer(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let pat = b"bearer ";
-    let mut i = from;
-    while i + pat.len() < b.len() {
-        if eq_ascii_ci(&b[i..], pat) && !word_before(b, i) {
-            let mut val_start = i + pat.len();
-            while val_start < b.len() && b[val_start] == b' ' {
-                val_start += 1;
-            }
-            if b[val_start..].starts_with(b"<redacted>") {
-                i = val_start + b"<redacted>".len();
-                continue;
-            }
-            let val_end = b[val_start..]
-                .iter()
-                .position(|c| is_secret_delim(*c))
-                .map_or(b.len(), |n| val_start + n);
-            if val_end > val_start {
-                return Some((val_start, val_end, Cow::Borrowed("<redacted>")));
-            }
-            i = val_end;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Redacts `Cookie: ...`, `Set-Cookie: ...`, `X-Log-Key: ...`, `X-Share-Token: ...`,
-/// and non-Bearer `Authorization: ...` header values to end of line.
-fn next_header_secret(text: &str, from: usize) -> Option<Hit> {
-    const HEADERS: &[&[u8]] = &[
-        b"set-cookie:",
-        b"cookie:",
-        b"x-log-key:",
-        b"x-share-token:",
-        b"authorization:",
-    ];
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        let matched = HEADERS
-            .iter()
-            .find(|h| eq_ascii_ci(&b[i..], h) && !word_before(b, i) && (i == 0 || b[i - 1] != b'-'));
-        if let Some(hdr) = matched {
-            let mut val_start = i + hdr.len();
-            while val_start < b.len() && matches!(b[val_start], b' ' | b'\t') {
-                val_start += 1;
-            }
-            let val_end = b[val_start..]
-                .iter()
-                .position(|c| matches!(*c, b'\n' | b'\r'))
-                .map_or(b.len(), |n| val_start + n);
-            if val_end > val_start && &b[val_start..val_end] != b"<redacted>" {
-                // Keep `Bearer <redacted>` readable if already handled by `next_bearer`.
-                if hdr.eq_ignore_ascii_case(b"authorization:")
-                    && &b[val_start..val_end] == b"Bearer <redacted>"
-                {
-                    i = val_end;
-                    continue;
-                }
-                return Some((val_start, val_end, Cow::Borrowed("<redacted>")));
-            }
-            i = val_end;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Redacts Mesh invite tickets (`nkm1<base32>`) and log upload keys (`nklg_<token>`).
-fn next_nikgob_secret(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let mut i = from;
-    while i + 5 <= b.len() {
-        if !word_before(b, i) {
-            if b[i..].len() >= 24 && b[i..i + 4].eq_ignore_ascii_case(b"nkm1") {
-                let mut end = i + 4;
-                while end < b.len() && (b[end].is_ascii_alphabetic() || (b'2'..=b'7').contains(&b[end])) {
-                    end += 1;
-                }
-                if end - i >= 24 && !word_at(b, end) {
-                    return Some((i, end, Cow::Borrowed("nkm1<redacted>")));
-                }
-            } else if b[i..].len() >= 21 && b[i..i + 5].eq_ignore_ascii_case(b"nklg_") {
-                let mut end = i + 5;
-                while end < b.len() && (b[end].is_ascii_alphanumeric() || matches!(b[end], b'_' | b'-')) {
-                    end += 1;
-                }
-                if end - i >= 21 && !word_at(b, end) {
-                    return Some((i, end, Cow::Borrowed("nklg_<redacted>")));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Redacts `token=...`, `api_key=...`, `password=...`, `secret=...`, etc.
-fn next_kv_secret(text: &str, from: usize) -> Option<Hit> {
-    const KEYS: &[&[u8]] = &[
-        b"access_token=",
-        b"refresh_token=",
-        b"oauth_token=",
-        b"log_upload_key=",
-        b"client_secret=",
-        b"api_key=",
-        b"apikey=",
-        b"password=",
-        b"secret=",
-        b"token=",
-    ];
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        let matched = KEYS
-            .iter()
-            .find(|k| eq_ascii_ci(&b[i..], k) && !word_before(b, i));
-        if let Some(key) = matched {
-            let mut val_start = i + key.len();
-            if b.get(val_start).is_some_and(|c| matches!(*c, b'"' | b'\'')) {
-                val_start += 1;
-            }
-            if b[val_start..].starts_with(b"<redacted>") {
-                i = val_start + b"<redacted>".len();
-                continue;
-            }
-            let val_end = b[val_start..]
-                .iter()
-                .position(|c| is_secret_delim(*c))
-                .map_or(b.len(), |n| val_start + n);
-            if val_end > val_start {
-                return Some((val_start, val_end, Cow::Borrowed("<redacted>")));
-            }
-            i = val_end;
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-const SPACED_NAME: usize = 40;
-
-fn ends_name(c: u8) -> bool {
-    matches!(c, b'\\' | b'/' | b'"' | b'\'' | b':' | b'<' | b'>' | b'|' | b'*' | b'?')
-        || c.is_ascii_whitespace()
-        || c.is_ascii_control()
-}
-
-/// Replaces `<user>` in `\Users\<user>`, `\\Users\\<user>`, `/Users/<user>`, and `/home/<user>` with `~`.
-fn next_user_dir(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        if !matches!(b[i], b'\\' | b'/') {
-            i += 1;
-            continue;
-        }
-        let rest = &b[i + 1..];
-        let after = if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case(b"users") {
-            i + 6
-        } else if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(b"home") {
-            i + 5
-        } else {
-            i += 1;
-            continue;
-        };
-        let start = match &b[after..] {
-            [b'\\', b'\\', ..] => after + 2,
-            [b'\\' | b'/', ..] => after + 1,
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let mut end = b[start..].iter().position(|c| ends_name(*c)).map_or(b.len(), |n| start + n);
-        if b.get(end) == Some(&b' ') {
-            let tail = &b[end..(end + SPACED_NAME).min(b.len())];
-            if let Some(n) = tail.iter().position(|c| *c != b' ' && ends_name(*c))
-                && matches!(tail[n], b'\\' | b'/')
-                && n > 0
-                && tail[n - 1] != b' '
-                && tail[..n].iter().filter(|c| **c == b' ').count() <= 2
-            {
-                end += n;
-            }
-        }
-        if end > start && &b[start..end] != b"~" {
-            return Some((start, end, Cow::Borrowed("~")));
-        }
-        i = after;
-    }
-    None
-}
-
-fn next_ipv4(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let part = |c: u8| c.is_ascii_digit() || c == b'.';
-    let mut i = from;
-    while i < b.len() {
-        if !part(b[i]) {
-            i += 1;
-            continue;
-        }
-        let run = b[i..].iter().position(|c| !part(*c)).map_or(b.len(), |n| i + n);
-        let mut end = run;
-        while end > i && b[end - 1] == b'.' {
-            end -= 1;
-        }
-        if is_ipv4(&b[i..end]) && !word_before(b, i) && !word_at(b, end) {
-            return Some((i, end, Cow::Borrowed("<ip>")));
-        }
-        i = run;
-    }
-    None
-}
-
-fn is_ipv4(s: &[u8]) -> bool {
-    let mut groups = 0;
-    for g in s.split(|c| *c == b'.') {
-        groups += 1;
-        if g.is_empty() || g.len() > 3 || g.iter().fold(0u32, |n, d| n * 10 + u32::from(*d - b'0')) > 255 {
-            return false;
-        }
-    }
-    groups == 4
-}
-
-fn next_ipv6(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let part = |c: u8| c.is_ascii_hexdigit() || c == b':';
-    let mut i = from;
-    while i < b.len() {
-        if !part(b[i]) {
-            i += 1;
-            continue;
-        }
-        let run = b[i..].iter().position(|c| !part(*c)).map_or(b.len(), |n| i + n);
-        let (mut start, mut end) = (i, run);
-        if end - start >= 2 && b[start] == b':' && b[start + 1] != b':' {
-            start += 1;
-        }
-        if end - start >= 2 && b[end - 1] == b':' && b[end - 2] != b':' {
-            end -= 1;
-        }
-        if is_ipv6(&b[start..end]) && !word_before(b, start) && !word_at(b, end) {
-            return Some((start, end, Cow::Borrowed("<ip>")));
-        }
-        i = run;
-    }
-    None
-}
-
-fn is_ipv6(s: &[u8]) -> bool {
-    let (mut groups, mut digit) = (0, false);
-    for g in s.split(|c| *c == b':') {
-        if g.len() > 4 {
-            return false;
-        }
-        if !g.is_empty() {
-            groups += 1;
-            digit |= g.iter().any(u8::is_ascii_digit);
-        }
-    }
-    let colons = s.iter().filter(|c| **c == b':').count();
-    let double = s.windows(2).any(|w| w == b"::");
-    digit && ((colons >= 4 && groups >= 3) || (double && groups >= 2))
-}
-
-fn next_email(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let name = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'%' | b'+' | b'-');
-    let host = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-');
-    let mut at = from;
-    while let Some(n) = b[at..].iter().position(|c| *c == b'@') {
-        let i = at + n;
-        let mut start = i;
-        while start > from && name(b[start - 1]) {
-            start -= 1;
-        }
-        let mut end = i + 1;
-        while end < b.len() && host(b[end]) {
-            end += 1;
-        }
-        while end > i + 1 && !b[end - 1].is_ascii_alphanumeric() {
-            end -= 1;
-        }
-        let domain = &b[i + 1..end];
-        let tld = domain.rsplit(|c| *c == b'.').next().unwrap_or_default();
-        if start < i && tld.len() >= 2 && tld.len() < domain.len() && tld.iter().all(u8::is_ascii_alphabetic) {
-            return Some((start, end, Cow::Borrowed("<email>")));
-        }
-        at = i + 1;
-    }
-    None
-}
-
-fn next_hex(text: &str, from: usize) -> Option<Hit> {
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        if !is_word(b[i]) {
-            i += 1;
-            continue;
-        }
-        let end = b[i..].iter().position(|c| !is_word(*c)).map_or(b.len(), |n| i + n);
-        if end - i >= HEX_RUN && b[i..end].iter().all(u8::is_ascii_hexdigit) {
-            return Some((i, end, Cow::Owned(format!("{}...", &text[i..i + HEX_KEPT]))));
-        }
-        i = end;
-    }
-    None
-}
-
-fn next_forbidden_markup(text: &str, from: usize) -> Option<Hit> {
-    const PATTERNS: &[(&[u8], &str)] = &[
-        (b"<!doctype", "[html-doctype]"),
-        (b"<html", "[html-tag]"),
-        (b"<script", "[script-tag]"),
-        (b"<svg", "[svg-tag]"),
-        (b"data:image/", "[data-image]/"),
-        (b"data:video/", "[data-video]/"),
-        (b"data:audio/", "[data-audio]/"),
-        (b"data:application/", "[data-app]/"),
-    ];
-    let b = text.as_bytes();
-    let mut i = from;
-    while i < b.len() {
-        if matches!(b[i], b'<' | b'd' | b'D') {
-            for &(pat, repl) in PATTERNS {
-                if eq_ascii_ci(&b[i..], pat) {
-                    return Some((i, i + pat.len(), Cow::Borrowed(repl)));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_base64_blob_token(bytes: &[u8]) -> bool {
-    bytes.len() >= 120
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=' | b'_' | b'-'))
-        && bytes.iter().any(u8::is_ascii_alphanumeric)
-}
-
-fn cap_long_tokens(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut needs_cap = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        let end = bytes[i..]
-            .iter()
-            .position(|c| c.is_ascii_whitespace())
-            .map_or(bytes.len(), |n| i + n);
-        let tok = &bytes[i..end];
-        if tok.len() > MAX_TOKEN_BYTES || is_base64_blob_token(tok) {
-            needs_cap = true;
-            break;
-        }
-        i = end;
-    }
-    if !needs_cap {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace() {
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        let end = bytes[i..]
-            .iter()
-            .position(|c| c.is_ascii_whitespace())
-            .map_or(bytes.len(), |n| i + n);
-        let tok = &bytes[i..end];
-        if tok.len() <= MAX_TOKEN_BYTES && !is_base64_blob_token(tok) {
-            out.push_str(&text[i..end]);
-        } else {
-            let keep = if is_base64_blob_token(tok) { 48 } else { 256 };
-            let mut cut = (i + keep).min(end);
-            while cut > i && !text.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.push_str(&text[i..cut]);
-            out.push_str("...<truncated-token>");
-        }
-        i = end;
-    }
-    out
+    scrub_line(raw, &opts)
 }
 
 // ------------------------------------------------------------------ HTTP upload
@@ -1103,6 +561,7 @@ impl Worker {
                 }
             };
 
+            let _ = rustls::crypto::ring::default_provider().install_default();
             let client = match reqwest::Client::builder().timeout(UPLOAD_TIMEOUT).build() {
                 Ok(c) => c,
                 Err(e) => {
@@ -1198,6 +657,8 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+    use std::time::UNIX_EPOCH;
+
     use flate2::read::GzDecoder;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1307,6 +768,7 @@ mod tests {
              contact=nik@example.com from 192.168.1.42 and 2001:db8::42\n\
              path=C:\\Users\\Nik\\Music\\track.flac and /home/alice/music and /Users/Bob/Audio\n\
              query https://example.test/?access_token=tok12345&password=p4ssword\n\
+             mesh invite=nkm1abcdefghijklmnopqrstuvwxyz234567 join=nkj1ahlvvgabqkyqvn6vjp7nhslea45a5yls6pnkmizfv4bbu2hxa5irumbrgiztiniaaab3wlgd3aaacbgavaasvodublijvumd2gc5bporr4\n\
              hex=0123456789abcdef0123456789abcdefdeadbeef\n\
              err=<!DOCTYPE html><html><script>alert(1)</script>data:image/png;base64,AAA\0\x07\n\
              version=0.2.4 time=18:39:10\n"
@@ -1324,6 +786,10 @@ mod tests {
         assert!(!clean.contains("/Bob/"), "{clean}");
         assert!(!clean.contains("tok12345"), "{clean}");
         assert!(!clean.contains("p4ssword"), "{clean}");
+        assert!(!clean.contains("abcdefghijklmnopqrstuvwxyz234567"), "{clean}");
+        assert!(!clean.contains("ahlvvgabqkyqvn6vjp7"), "{clean}");
+        assert!(clean.contains("invite=nkm1<redacted>"), "{clean}");
+        assert!(clean.contains("join=nkj1<redacted>"), "{clean}");
         assert!(!clean.contains("deadbeef"), "{clean}");
         assert!(!clean.contains('\0') && !clean.contains('\x1b') && !clean.contains('\x07'), "{clean:?}");
         assert!(!clean.to_ascii_lowercase().contains("<!doctype"), "{clean}");
@@ -1363,6 +829,7 @@ mod tests {
             .mount(&server)
             .await;
 
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::new();
         let ok = upload_log_payload(&client, &server.uri(), "good-key", payload)
             .await

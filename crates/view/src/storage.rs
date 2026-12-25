@@ -23,6 +23,24 @@ pub struct StorageView {
     pub lossless_bytes: u64,
     /// Background FLAC cleanup/conversion is currently running on this device.
     pub cleaning_lossless: bool,
+    /// Local FLACs (library + masters) whose tracks already have a verified
+    /// local non-lossless (Opus) replacement on disk (safe to delete now).
+    pub flac_ready_tracks: u32,
+    /// Total bytes of local FLACs that already have a verified local Opus copy.
+    pub flac_ready_bytes: u64,
+    /// Local FLACs (library lossless sources + single-track non-CUE masters)
+    /// without Opus yet that can be transcoded to Opus first.
+    pub flac_convert_tracks: u32,
+    /// Total bytes of local FLACs that require convert-to-Opus first.
+    pub flac_convert_bytes: u64,
+    /// Local FLACs without Opus that cannot be auto-converted (multi-track CUE
+    /// disc-image masters, external sources outside `library_dir`, etc.).
+    pub flac_unreplaceable_tracks: u32,
+    /// Total bytes of unreplaceable local FLACs kept untouched.
+    pub flac_unreplaceable_bytes: u64,
+    /// True only when every removable master hash has at least one verified
+    /// remote owner/cloud holder in `replica`.
+    pub flac_remote_backed_up: bool,
     /// The disks the library and the originals are on, the library's
     /// first; empty when their free space could not be read.
     pub disks: Vec<DiskSpace>,

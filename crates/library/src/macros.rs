@@ -46,8 +46,8 @@ macro_rules! track_row_cols {
 }
 
 /// A row of an album's page (alias `t`): live, and not a stream track
-/// outside the library at the place of a file as long within 2 s (that
-/// file's song under another title, see `streams::same`).
+/// outside the library at the place of a file as long within 5 s (that
+/// file's song under another title, see `streams::same::SAME_RELEASE_SLACK_MS`).
 macro_rules! page_row {
     () => {
         "t.deleted_at IS NULL
@@ -55,7 +55,7 @@ macro_rules! page_row {
              SELECT 1 FROM track o WHERE o.release_id = t.release_id AND o.id != t.id
                 AND o.deleted_at IS NULL AND o.has_local = 1
                 AND o.disc_no = t.disc_no AND o.track_no = t.track_no
-                AND abs(o.duration_ms - t.duration_ms) <= 2000))"
+                AND abs(o.duration_ms - t.duration_ms) <= 5000))"
     };
 }
 

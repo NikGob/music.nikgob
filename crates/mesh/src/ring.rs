@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::keys::write_atomic;
 
 /// Members a ring may have at once (the holder too)…
-pub const MAX_MEMBERS: usize = 64;
+pub const MAX_MEMBERS: usize = 16;
 /// …and forgotten devices it remembers (one revocation each). Both lists
 /// in one control message stay well under its 256 KiB.
 pub const MAX_REVOKED: usize = 512;
@@ -55,6 +55,85 @@ fn signature(hex_sig: &str) -> Option<Signature> {
     let bytes = unhex(hex_sig)?;
     let arr: [u8; 64] = bytes.as_slice().try_into().ok()?;
     Some(Signature::from_bytes(&arr))
+}
+
+const MIGRATION_DOMAIN: &[u8] = b"nikgob-mesh-migrate-v1\0";
+pub const MIGRATION_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// A signed, time-limited description of a Ring A → Ring B switch. The old
+/// ring snapshot is retained so a holder can authenticate a sleeping member
+/// after the active ring has changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RingMigration {
+    pub from_ring: String,
+    pub to_ring: String,
+    pub issued_ms: i64,
+    pub expires_ms: i64,
+    pub old_members: Vec<Cert>,
+    pub old_revoked: Vec<Revocation>,
+    pub sig_old_ring: String,
+    #[serde(default)]
+    pub to_addrs: Vec<String>,
+}
+
+fn migration_message(from_ring: &str, to_ring: &str, issued_ms: i64) -> Vec<u8> {
+    let mut out = MIGRATION_DOMAIN.to_vec();
+    out.extend_from_slice(from_ring.as_bytes());
+    out.push(0);
+    out.extend_from_slice(to_ring.as_bytes());
+    out.push(0);
+    out.extend_from_slice(issued_ms.to_string().as_bytes());
+    out
+}
+
+/// Verifies the old-ring signature and the domain values of a migration
+/// announcement before any target-ring state is accepted.
+pub fn verify_migration(old_ring: &Ring, from_ring: &str, to_ring: &str, issued_ms: i64, sig_old_ring: &str) -> bool {
+    if from_ring != old_ring.public.to_string() || to_ring == from_ring {
+        return false;
+    }
+    signature(sig_old_ring).is_some_and(|sig| old_ring.public.verify(&migration_message(from_ring, to_ring, issued_ms), &sig).is_ok())
+}
+
+impl RingMigration {
+    pub fn new(old_ring: &Ring, to_ring: &Ring, old_key: &SecretKey, issued_ms: i64, to_addrs: Vec<String>) -> Self {
+        let from_ring = old_ring.public.to_string();
+        let to_ring_id = to_ring.public.to_string();
+        let sig_old_ring = hex(&old_key.sign(&migration_message(&from_ring, &to_ring_id, issued_ms)).to_bytes());
+        Self {
+            from_ring,
+            to_ring: to_ring_id,
+            issued_ms,
+            expires_ms: issued_ms.saturating_add(MIGRATION_TTL_MS),
+            old_members: old_ring.members.clone(),
+            old_revoked: old_ring.revoked.clone(),
+            sig_old_ring,
+            to_addrs,
+        }
+    }
+
+    pub fn active(&self, now_ms: i64) -> bool {
+        now_ms >= self.issued_ms && now_ms < self.expires_ms
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let text = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
+        write_atomic(path, &text, false)
+    }
+
+    pub fn load(path: &Path, active_ring: &PublicKey, now_ms: i64) -> std::io::Result<Option<Self>> {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let m: Self = serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        if !m.active(now_ms) || m.to_ring != active_ring.to_string() {
+            let _ = crate::keys::remove_file_retry(path);
+            return Ok(None);
+        }
+        Ok(Some(m))
+    }
 }
 
 /// A member's certificate, signed by the ring's key.
@@ -169,6 +248,8 @@ pub enum RingError {
     /// The certificate is not this device's, or not the ring's.
     BadCert,
     Revoked,
+    /// Verified, non-revoked membership exceeds [`MAX_MEMBERS`].
+    TooManyMembers,
 }
 
 impl std::fmt::Display for RingError {
@@ -178,6 +259,7 @@ impl std::fmt::Display for RingError {
             Self::BadKey => write!(f, "not a ring key"),
             Self::BadCert => write!(f, "the certificate is not this device's or not the ring's"),
             Self::Revoked => write!(f, "this device was forgotten by the ring"),
+            Self::TooManyMembers => write!(f, "ring has more than {MAX_MEMBERS} members"),
         }
     }
 }
@@ -190,18 +272,37 @@ impl Ring {
     }
 
     /// A ring received: its key (hex), this device's certificate, the
-    /// members and revocations as given (the invalid ones dropped).
+    /// members and revocations as given (the invalid ones dropped). Rejects
+    /// rings whose verified, non-revoked membership exceeds [`MAX_MEMBERS`].
     pub fn received(ring: &str, me: &PublicKey, cert: Cert, members: &[Cert], revoked: &[Revocation]) -> Result<Self, RingError> {
         let public = parse_id(ring).ok_or(RingError::BadKey)?;
         if !cert.verify(&public) || cert.node_id().as_ref() != Some(me) {
             return Err(RingError::BadCert);
         }
         let mut r = Self { public, me: cert.clone(), members: vec![cert], revoked: Vec::new() };
-        r.merge(members, revoked);
+        for rev in revoked {
+            r.take_revocation(rev);
+        }
+        let mut distinct = std::collections::HashSet::with_capacity(MAX_MEMBERS + 1);
+        distinct.insert(r.me.node.as_str());
+        for c in members {
+            if c.verify(&public) && !r.is_revoked(&c.node, c.issued_ms) {
+                distinct.insert(c.node.as_str());
+                if distinct.len() > MAX_MEMBERS {
+                    return Err(RingError::TooManyMembers);
+                }
+            }
+        }
+        r.merge(members, &[]);
         if r.me_revoked() {
             return Err(RingError::Revoked);
         }
         Ok(r)
+    }
+
+    /// Only this device remains and the ring has no revocations.
+    pub fn is_solo_empty(&self) -> bool {
+        self.members.len() == 1 && self.revoked.is_empty()
     }
 
     pub fn tag(&self) -> String {
@@ -272,6 +373,9 @@ impl Ring {
             changed |= self.take_revocation(r);
         }
         changed |= self.prune();
+        let mut added = false;
+        let before_members: Option<Vec<(String, i64, String)>> = (self.members.len() + certs.len() > MAX_MEMBERS)
+            .then(|| self.members.iter().map(|m| (m.node.clone(), m.issued_ms, m.sig.clone())).collect());
         for c in certs {
             if !c.verify(&self.public) || self.is_revoked(&c.node, c.issued_ms) {
                 continue;
@@ -285,11 +389,35 @@ impl Ring {
                     changed = true;
                 }
                 Some(_) => {}
-                None if self.members.len() < MAX_MEMBERS => {
+                None => {
                     self.members.push(c.clone());
+                    added = true;
+                }
+            }
+        }
+        if added {
+            if self.members.len() > MAX_MEMBERS {
+                self.members.sort_by(|a, b| (a.issued_ms, &a.node, &a.sig).cmp(&(b.issued_ms, &b.node, &b.sig)));
+                if let Some(me_pos) = self.members.iter().position(|m| m.node == self.me.node)
+                    && me_pos >= MAX_MEMBERS
+                {
+                    let me_cert = self.members.remove(me_pos);
+                    self.members.truncate(MAX_MEMBERS - 1);
+                    self.members.push(me_cert);
+                } else {
+                    self.members.truncate(MAX_MEMBERS);
+                }
+                if let Some(mut prev) = before_members {
+                    let mut after: Vec<(String, i64, String)> =
+                        self.members.iter().map(|m| (m.node.clone(), m.issued_ms, m.sig.clone())).collect();
+                    prev.sort();
+                    after.sort();
+                    changed |= after != prev;
+                } else {
                     changed = true;
                 }
-                None => {}
+            } else {
+                changed = true;
             }
         }
         if let Some(newer) = self.members.iter().find(|m| {
@@ -377,6 +505,20 @@ pub(crate) mod tests {
 
     pub(crate) fn key(n: u8) -> SecretKey {
         SecretKey::from_bytes(&[n; 32])
+    }
+
+    #[test]
+    fn only_a_single_member_without_revocations_is_solo_empty() {
+        let rk = key(1);
+        let peer = key(3).public();
+        let mut ring = Ring::create(&rk, &key(2).public(), "PC", MeshKind::Pc, 1);
+        assert!(ring.is_solo_empty());
+        ring.admit(Cert::issue(&rk, &peer, "Pi", MeshKind::Pi, MeshScope::Owner, 2));
+        assert_eq!(ring.members.len(), 2);
+        assert!(!ring.is_solo_empty());
+        assert!(ring.revoke(&rk, &peer, 3));
+        assert_eq!((ring.members.len(), ring.revoked.len()), (1, 1));
+        assert!(!ring.is_solo_empty());
     }
 
     #[test]
@@ -534,6 +676,31 @@ pub(crate) mod tests {
         assert_eq!(Ring::received(&holder.public.to_string(), &pi, wrong, &[], &[]), Err(RingError::BadCert));
         let rev = Revocation::issue(&ring_key, &pi, 20);
         assert_eq!(Ring::received(&holder.public.to_string(), &pi, cert, &[], &[rev]), Err(RingError::Revoked));
+    }
+
+    #[test]
+    fn a_received_ring_rejects_oversized_membership_instead_of_truncating() {
+        let ring_key = key(1);
+        let me = many(0);
+        let me_cert = Cert::issue(&ring_key, &me, "Me", MeshKind::Pc, MeshScope::Owner, 10);
+        let mut members: Vec<Cert> = (1..=MAX_MEMBERS)
+            .map(|i| Cert::issue(&ring_key, &many(i), &format!("Node-{i}"), MeshKind::Pc, MeshScope::Owner, 10 + i as i64))
+            .collect();
+        // `me` + MAX_MEMBERS other verified non-revoked members = MAX_MEMBERS + 1 -> rejected.
+        assert_eq!(
+            Ring::received(&ring_key.public().to_string(), &me, me_cert.clone(), &members, &[]),
+            Err(RingError::TooManyMembers)
+        );
+        // Revoking one extra member brings active count back to MAX_MEMBERS -> accepted.
+        let rev = Revocation::issue(&ring_key, &many(MAX_MEMBERS), 100);
+        let ok = Ring::received(&ring_key.public().to_string(), &me, me_cert.clone(), &members, &[rev]).unwrap();
+        assert_eq!(ok.members.len(), MAX_MEMBERS);
+        // Duplicate or forged certs do not falsely trigger TooManyMembers.
+        members.pop();
+        members.push(members[0].clone());
+        members.push(Cert::issue(&key(99), &many(500), "Forged", MeshKind::Pc, MeshScope::Owner, 50));
+        let ok2 = Ring::received(&ring_key.public().to_string(), &me, me_cert, &members, &[]).unwrap();
+        assert_eq!(ok2.members.len(), MAX_MEMBERS);
     }
 
     #[test]

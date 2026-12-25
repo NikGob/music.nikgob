@@ -430,7 +430,7 @@ impl<'a> TextField<'a> {
                     .vertical_align(Align::Center)
                     .interactive(enabled)
                     .password(password);
-                if float > 0.5
+                if (float > 0.5 || self.label.is_empty())
                     && let Some(p) = placeholder
                 {
                     te = te.hint_text(RichText::new(p).color(hint_color));

@@ -127,7 +127,7 @@ impl Library {
                 }
             };
             let tid = target.to_string();
-            upsert_stream_track_in(tx, &song, Some(target))?;
+            upsert_stream_track_in(self, tx, &song, Some(target))?;
             tx.execute(
                 "DELETE FROM source WHERE track_id = ?1 AND kind = ?2 AND locator = ?3",
                 params![tid, video.service.source_kind().as_str(), video.id],

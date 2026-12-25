@@ -86,6 +86,83 @@ fn normal_mbid(mbid: Option<&str>) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Edition qualifiers that distinguish separate mixes/masters of a song.
+const EDITION_QUALIFIERS: &[(&str, &str)] = &[
+    ("explicit", "explicit"),
+    ("clean", "clean"),
+    ("mono", "mono"),
+    ("stereo", "stereo"),
+    ("bonus", "bonus"),
+    ("бонус", "bonus"),
+];
+
+/// Release-only noise words that may accompany "version" without marking an
+/// alternate recording ("(Album Version)", "(Original Version)", "(The Full Version)").
+const VERSION_RELEASE_NOISE: &[&str] = &[
+    "album",
+    "original",
+    "single",
+    "remaster",
+    "remastered",
+    "remastering",
+    "ремастер",
+    "ремастеринг",
+    "digital",
+    "digitally",
+    "deluxe",
+    "edition",
+    "anniversary",
+    "expanded",
+    "reissue",
+    "full",
+    "the",
+    "version",
+    "ver",
+    "версия",
+];
+
+fn is_year(w: &str) -> bool {
+    w.len() == 4
+        && (w.starts_with("19") || w.starts_with("20"))
+        && w.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn extract_edition_tags(segment: &str, tags: &mut Vec<String>) {
+    let trimmed = segment.trim_start().to_lowercase();
+    if ["feat.", "feat ", "ft.", "ft ", "featuring ", "with ", "при участии "]
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+    {
+        return;
+    }
+    let words: Vec<&str> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return;
+    }
+    for &word in &words {
+        if let Some((_, canonical)) = EDITION_QUALIFIERS.iter().find(|(k, _)| *k == word) {
+            tags.push((*canonical).to_owned());
+        }
+    }
+    // Non-year bare numeric qualifier like "(1)" vs "(2)" or " - 1" vs " - 2".
+    if words.len() == 1 && words[0].bytes().all(|b| b.is_ascii_digit()) && !is_year(words[0]) {
+        tags.push(format!("num:{}", words[0]));
+        return;
+    }
+    // Qualified version labels like "(Japanese Version)", "(English Version)",
+    // "(Alternate Version)", "(1st Version)", "(Ver. 2)".
+    let has_ver_word = words.iter().any(|w| matches!(*w, "version" | "ver" | "версия"));
+    if has_ver_word && words.iter().any(|w| !VERSION_RELEASE_NOISE.contains(w) && !is_year(w)) {
+        let f = fold(&trimmed);
+        if !f.is_empty() {
+            tags.push(f);
+        }
+    }
+}
+
 fn version_tags(title: &str) -> Vec<String> {
     let mut cur = title.to_owned();
     let mut tags = Vec::new();
@@ -96,11 +173,49 @@ fn version_tags(title: &str) -> Vec<String> {
         }
         cur = base;
     }
+    // Also detect edition qualifiers in remaining brackets or dash tails
+    // (only when a non-empty base title precedes them, so songs literally
+    // named "Clean" or "Bonus" keep no qualifier tag).
+    let mut rest = cur.as_str();
+    let mut has_base = false;
+    while let Some(open) = rest.find(['(', '[', '（', '【']) {
+        if !fold(&rest[..open]).is_empty() {
+            has_base = true;
+        }
+        let ch = rest[open..].chars().next().unwrap_or('(');
+        let close = match ch {
+            '(' => ')',
+            '[' => ']',
+            '（' => '）',
+            _ => '】',
+        };
+        let after = &rest[open + ch.len_utf8()..];
+        let (body, next) = match after.find(close) {
+            Some(c) => (&after[..c], &after[c + close.len_utf8()..]),
+            None => (after, ""),
+        };
+        if has_base || !fold(next).is_empty() {
+            extract_edition_tags(body, &mut tags);
+        }
+        rest = next;
+    }
+    for sep in [" - ", " – ", " — "] {
+        let mut parts = cur.split(sep);
+        if let Some(first) = parts.next()
+            && !fold(first).is_empty()
+        {
+            for tail in parts {
+                extract_edition_tags(tail, &mut tags);
+            }
+        }
+    }
     tags.sort();
+    tags.dedup();
     tags
 }
 
-fn version_pair(a: &str, b: &str) -> bool {
+/// Whether two titles carry different recording versions (live, remix, etc.).
+pub fn version_pair(a: &str, b: &str) -> bool {
     version_tags(a) != version_tags(b)
 }
 
@@ -283,7 +398,7 @@ pub(crate) fn twins_in(c: &Connection, track: &str) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn apart_in(c: &Connection, a: &str, b: &str) -> Result<bool> {
+pub(crate) fn apart_in(c: &Connection, a: &str, b: &str) -> Result<bool> {
     Ok(c
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM recording_apart

@@ -66,25 +66,47 @@ const dark = buildM3Theme(BASELINE_SEED_ARGB).dark;
 const strings = {
 	ru: {
 		title: 'Связать устройства',
-		scan: 'Отсканируй QR-код приглашения из music.nikgob',
+		scan: 'Отсканируй QR-код из раздела Mesh в music.nikgob',
 		open: 'Открыть в music.nikgob',
-		copy: 'Скопировать приглашение',
 		copied: 'Скопировано',
 		failed: 'Не удалось скопировать. Разреши доступ к буферу обмена и попробуй ещё раз.',
-		validity: 'Приглашение действует 15 минут.',
+		validity: 'Ссылка действует 15 минут.',
+		invite: {
+			title: 'Войти в Mesh-сеть',
+			subtitle: 'Открой music.nikgob, чтобы присоединить это устройство к Mesh-сети.',
+			copy: 'Скопировать приглашение',
+			validity: 'Приглашение действует 15 минут.'
+		},
+		join: {
+			title: 'Добавить устройство в Mesh-сеть',
+			subtitle: 'Открой music.nikgob на устройстве из твоей Mesh-сети, чтобы добавить это устройство.',
+			copy: 'Скопировать код подключения',
+			validity: 'Код подключения действует 15 минут.'
+		},
 		network: 'Подключи оба устройства к одной локальной сети (LAN) или сети Tailscale.',
-		privacy: 'Эта страница никогда не отправляет секретный код на сервер.'
+		privacy: 'Эта страница не отправляет код на сервер.'
 	},
 	en: {
 		title: 'Pair your devices',
-		scan: 'Scan the invitation QR code from music.nikgob',
+		scan: 'Scan a Mesh QR code from music.nikgob',
 		open: 'Open in music.nikgob',
-		copy: 'Copy invitation',
 		copied: 'Copied',
 		failed: 'Couldn’t copy. Allow clipboard access and try again.',
-		validity: 'The invitation is valid for 15 minutes.',
+		validity: 'The link is valid for 15 minutes.',
+		invite: {
+			title: 'Join a Mesh network',
+			subtitle: 'Open music.nikgob to join this device to the Mesh network.',
+			copy: 'Copy invitation',
+			validity: 'The invitation is valid for 15 minutes.'
+		},
+		join: {
+			title: 'Add this device to your Mesh network',
+			subtitle: 'Open music.nikgob on a device in your Mesh network to add this device.',
+			copy: 'Copy pairing code',
+			validity: 'The pairing code is valid for 15 minutes.'
+		},
 		network: 'Connect both devices to the same LAN or Tailscale network.',
-		privacy: 'This page never sends your secret code to the server.'
+		privacy: 'This page never sends the code to the server.'
 	}
 } as const;
 
@@ -135,7 +157,8 @@ const styles = `
 		letter-spacing: -.04em;
 		text-wrap: balance;
 	}
-	#scan { margin-top: 12px; text-wrap: balance }
+	#scan, #subtitle { margin-top: 12px; text-wrap: balance }
+	#subtitle { color: ${dark.onSurfaceVariant}; font-size: .9375rem }
 	a, button {
 		width: 100%;
 		border: 0;
@@ -234,8 +257,32 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 <script nonce="${nonce}">
 (() => {
 	let ticket = readTicket();
-	let initialInvitation = true;
+	let initialTicket = true;
 	let scan, open, copy, status;
+
+	// Validate the length-prefixed UTF-8 name without turning it into display text.
+	function validJoinName(bytes, offset) {
+		if (offset >= bytes.length) return false;
+		const length = bytes[offset++];
+		if (length > 63 || offset + length !== bytes.length) return false;
+		while (offset < bytes.length) {
+			const lead = bytes[offset++];
+			if (lead < 0x20 || lead === 0x7f) return false;
+			if (lead < 0x80) continue;
+			if (lead < 0xc2 || lead > 0xf4) return false;
+			const count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+			if (offset + count > bytes.length) return false;
+			// Limit the second byte to exclude C1 controls (U+0080..U+009F), overlong forms, surrogates and values above U+10FFFF.
+			const second = bytes[offset];
+			if ((lead === 0xc2 && second < 0xa0)
+				|| (lead === 0xe0 && second < 0xa0) || (lead === 0xed && second > 0x9f)
+				|| (lead === 0xf0 && second < 0x90) || (lead === 0xf4 && second > 0x8f)) return false;
+			for (let i = 0; i < count; i++) {
+				if ((bytes[offset++] & 0xc0) !== 0x80) return false;
+			}
+		}
+		return true;
+	}
 
 	function readTicket() {
 		const hash = window.location.hash;
@@ -245,14 +292,14 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 			// Some browsers restrict history changes.
 		}
 
-		const fragment = hash.replace(/^#/, '').trim();
-		const headerSize = 66;
+		const fragment = hash.replace(/^#/, '').trim().replace(/^(?:t|ticket)=/i, '');
 		const maxAddresses = 8;
-		const size = Math.floor((fragment.length - 4) * 5 / 8);
-		if (size < headerSize || size > headerSize + maxAddresses * 19) return '';
-		if (!/^nkm1[a-z2-7]+$/i.test(fragment)) return '';
-
+		const maxBytes = 48 + maxAddresses * 19 + 1 + 63; // Join header, IPv6 entries and name.
+		if (fragment.length > 4 + Math.ceil(maxBytes * 8 / 5) || !/^nk[mj]1[a-z2-7]+$/i.test(fragment)) return '';
 		const normalized = fragment.toLowerCase();
+		const join = normalized.startsWith('nkj1');
+		const headerSize = join ? 48 : 66;
+
 		const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
 		const bytes = [];
 		let value = 0;
@@ -271,15 +318,19 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 
 		// The v1 header ends with the address count. Each IP is followed by a two-byte port.
 		const count = bytes[headerSize - 1];
-		if (bytes[0] !== 1 || count > maxAddresses) return '';
+		if (bytes.length < headerSize || bytes[0] !== 1 || count > maxAddresses) return '';
+		if (!bytes.slice(1, 33).some(byte => byte !== 0)) return '';
+		if (join && bytes.slice(33, 39).some(byte => byte < 0x30 || byte > 0x39)) return '';
 		let offset = headerSize;
 		for (let i = 0; i < count; i++) {
-			const family = bytes[offset++];
-			if (family === 4) offset += 4 + 2;
-			else if (family === 6) offset += 16 + 2;
-			else return '';
+			const family = bytes[offset];
+			const size = family === 4 ? 7 : family === 6 ? 19 : 0;
+			if (!size || offset + size > bytes.length) return '';
+			if ((bytes[offset + size - 2] | bytes[offset + size - 1]) === 0) return '';
+			offset += size;
 		}
-		return offset === bytes.length ? normalized : '';
+		if (join ? !validJoinName(bytes, offset) : offset !== bytes.length) return '';
+		return normalized;
 	}
 
 	async function copyTicket(current) {
@@ -304,7 +355,7 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 		}
 	}
 
-	async function copyInvitation() {
+	async function onCopy() {
 		if (!ticket) return;
 		const current = ticket;
 		status.textContent = '';
@@ -314,7 +365,15 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 		}
 	}
 
-	function showInvitation(autoOpen) {
+	function showTicket(autoOpen) {
+		const text = !ticket ? ${JSON.stringify({ title: t.title, validity: t.validity })}
+			: ticket.startsWith('nkj1') ? ${JSON.stringify(t.join)} : ${JSON.stringify(t.invite)};
+		document.getElementById('title').textContent = text.title;
+		const subtitle = document.getElementById('subtitle');
+		subtitle.textContent = text.subtitle || '';
+		subtitle.hidden = !ticket;
+		document.getElementById('copy-label').textContent = text.copy || '';
+		document.getElementById('validity-text').textContent = text.validity;
 		status.textContent = '';
 		scan.hidden = Boolean(ticket);
 		open.hidden = !ticket;
@@ -340,13 +399,13 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 		open = document.getElementById('open');
 		copy = document.getElementById('copy');
 		status = document.getElementById('status');
-		copy.addEventListener('click', copyInvitation);
-		showInvitation(initialInvitation);
+		copy.addEventListener('click', onCopy);
+		showTicket(initialTicket);
 	}, { once: true });
 	window.addEventListener('hashchange', () => {
-		initialInvitation = false;
+		initialTicket = false;
 		ticket = readTicket();
-		if (open) showInvitation(false);
+		if (open) showTicket(false);
 	});
 })();
 </script>
@@ -357,15 +416,16 @@ function pairHtml(lang: 'ru' | 'en', nonce: string): string {
 <main>
 	<header>${icon('M2 10v4m5-9v14m5-17v20m5-15v10m5-7v4')}music.nikgob</header>
 	${artwork}
-	<h1>${t.title}</h1>
+	<h1 id="title">${t.title}</h1>
+	<p id="subtitle" hidden></p>
 	<p id="scan">${t.scan}</p>
 	<a id="open" hidden>${t.open}${icon('M5 19 19 5M6 5h13v13')}</a>
 	<button id="copy" type="button" hidden disabled>
-		${icon('M8 8h13v13H8zM15 4V3H3v12h1')}${t.copy}
+		${icon('M8 8h13v13H8zM15 4V3H3v12h1')}<span id="copy-label"></span>
 	</button>
 	<p id="status" role="status" aria-atomic="true"></p>
 	<ul>
-		<li>${icon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2')}${t.validity}</li>
+		<li>${icon('M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3 2')}<span id="validity-text">${t.validity}</span></li>
 		<li>${icon('M2 8a16 16 0 0 1 20 0M5 12a11 11 0 0 1 14 0M8 16a6 6 0 0 1 8 0M12 20h.01')}${t.network}</li>
 		<li>${icon('M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 15v2')}${t.privacy}</li>
 	</ul>

@@ -628,6 +628,12 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
     tx.execute("UPDATE source SET track_id = ?2, is_active = 0 WHERE track_id = ?1", params![f, t])?;
     crate::recordings::carry_recording_in(tx, &f, &t)?;
     tx.execute(
+        "UPDATE playlist_entry SET deleted = 1, updated_at = ?3, updated_by = ?4
+          WHERE track_id = ?1 AND deleted = 0 AND playlist_id IN
+                (SELECT playlist_id FROM playlist_entry WHERE track_id = ?2 AND deleted = 0)",
+        params![f, t, now, device],
+    )?;
+    tx.execute(
         "UPDATE playlist_entry SET track_id = ?2, updated_at = ?3, updated_by = ?4
           WHERE track_id = ?1 AND deleted = 0",
         params![f, t, now, device],
@@ -640,16 +646,22 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
         )
         .optional()?;
     if let Some(from_at) = from_like_at {
-        let into_like_at: Option<i64> = tx
+        let into_like: Option<(i64, bool)> = tx
             .query_row(
-                "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+                "SELECT updated_at, deleted != 0 FROM likes WHERE target_kind = 'track' AND target_id = ?1",
                 [&t],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        // Preserve the original historical like timestamp so merging duplicate
-        // editions never bumps an older liked song to the top of «Любимые».
-        let keep_at = into_like_at.map_or(from_at, |a| a.min(from_at));
+        // Preserve the earliest historical timestamp when both are live so
+        // merging editions never bumps an older song up in «Любимые»; when
+        // reviving a tombstoned like on `into`, stamp strictly newer than both
+        // rows so LWW merges preserve the revival.
+        let keep_at = match into_like {
+            Some((to_at, false)) => to_at.min(from_at),
+            Some((to_at, true)) => now.max(from_at).max(to_at.saturating_add(1)),
+            None => from_at,
+        };
         tx.execute(
             "INSERT INTO likes(target_kind, target_id, updated_at, updated_by, deleted)
              VALUES ('track', ?1, ?2, ?3, 0)
@@ -660,7 +672,7 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
         tx.execute(
             "UPDATE likes SET deleted = 1, updated_at = ?2, updated_by = ?3
               WHERE target_kind = 'track' AND target_id = ?1",
-            params![f, now, device],
+            params![f, now.max(from_at), device],
         )?;
     }
     tx.execute("UPDATE event SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
@@ -671,6 +683,7 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
             AND key != (SELECT title_key FROM track WHERE id = ?2)",
         params![f, t],
     )?;
+    tx.execute("DELETE FROM track_alias WHERE track_id = ?1", [&f])?;
     // Ids in the services and their likes follow; a "seen" marker would
     // hide `into` from the library, so it goes.
     tx.execute("DELETE FROM external_id WHERE kind = 'track' AND local_id = ?1 AND service = 'seen'", [&f])?;
@@ -678,11 +691,60 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
     tx.execute("UPDATE remote_like SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
     tx.execute("UPDATE wishlist SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
     dedupe_wishlist_of_track(tx, &t)?;
-    // Its place among the user's songs of the album `into` is on.
-    crate::selection::carry_track_choices_in(tx, &f, &t)?;
+    // Its place among the user's songs of the album `into` is on (and `track_put`).
+    crate::selection::carry_track_choices_in(tx, &f, &t, device, now)?;
     // What is not taken for the song again follows it.
     tx.execute("UPDATE OR IGNORE wrong_audio SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
     tx.execute("DELETE FROM wrong_audio WHERE track_id = ?1", [&f])?;
+    tx.execute("UPDATE wrong_audio SET sounds_like = ?2 WHERE sounds_like = ?1", params![f, t])?;
+    // Remote peer file records, prints, same-audio offers, unwanted links, and feedback.
+    tx.execute("UPDATE node_file SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
+    tx.execute("UPDATE audio_print SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
+    tx.execute(
+        "DELETE FROM same_audio WHERE (track_id = ?1 AND other_track = ?2) OR (track_id = ?2 AND other_track = ?1)",
+        params![f, t],
+    )?;
+    tx.execute("UPDATE same_audio SET track_id = ?2 WHERE track_id = ?1", params![f, t])?;
+    tx.execute("UPDATE same_audio SET other_track = ?2 WHERE other_track = ?1", params![f, t])?;
+    tx.execute("DELETE FROM same_audio WHERE track_id = other_track", [])?;
+    crate::unwanted::unlink_unwanted_in(tx, &f)?;
+    let from_feedback: Option<(i64, i64)> = tx
+        .query_row(
+            "SELECT dislike, updated_at FROM rec_feedback WHERE target_kind = 'track' AND target_id = ?1",
+            [&f],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((dislike, from_at)) = from_feedback {
+        if dislike != 0 {
+            let into_feedback: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT dislike, updated_at FROM rec_feedback WHERE target_kind = 'track' AND target_id = ?1",
+                    [&t],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            match into_feedback {
+                None => {
+                    tx.execute(
+                        "INSERT INTO rec_feedback(target_kind, target_id, dislike, updated_at)
+                         VALUES ('track', ?1, 1, ?2)",
+                        params![t, now.max(from_at)],
+                    )?;
+                }
+                Some((0, to_at)) if from_at >= to_at => {
+                    let keep_at = now.max(from_at).max(to_at.saturating_add(1));
+                    tx.execute(
+                        "UPDATE rec_feedback SET dislike = 1, updated_at = ?2
+                          WHERE target_kind = 'track' AND target_id = ?1",
+                        params![t, keep_at],
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        tx.execute("DELETE FROM rec_feedback WHERE target_kind = 'track' AND target_id = ?1", [&f])?;
+    }
     // The item of a stream twin merged into the track with the file.
     crate::masters::settle_wishlist_in(tx, &t)?;
     // What it leaves behind: its artists and its album, when nothing else
@@ -697,7 +759,25 @@ pub(crate) fn merge_track_in(tx: &Connection, from: TrackId, into: TrackId, devi
         first_string(tx, "SELECT release_id FROM track WHERE id = ?1 AND release_id IS NOT NULL", [&f])?,
         first_string(tx, "SELECT release_id FROM track WHERE id = ?1 AND release_id IS NOT NULL", [&t])?,
     );
-    for table in ["track_artist", "lyrics", "lyrics_text", "lyrics_pick", "analysis", "analysis_failed", "sound_embedding", "sound_sketch", "master"] {
+    // Carry lossless master, user per-track settings, lyrics, and derived
+    // analysis onto `into` when `into` has no row of its own; clean up `from`.
+    for table in [
+        "master",
+        "track_fx",
+        "lyrics",
+        "lyrics_text",
+        "lyrics_pick",
+        "lyrics_show",
+        "lyrics_align",
+        "lyrics_align_done",
+        "analysis",
+        "sound_embedding",
+        "sound_sketch",
+    ] {
+        tx.execute(&format!("UPDATE OR IGNORE {table} SET track_id = ?2 WHERE track_id = ?1"), params![f, t])?;
+        tx.execute(&format!("DELETE FROM {table} WHERE track_id = ?1"), [&f])?;
+    }
+    for table in ["track_artist", "analysis_failed"] {
         tx.execute(&format!("DELETE FROM {table} WHERE track_id = ?1"), [&f])?;
     }
     tx.execute("DELETE FROM track WHERE id = ?1", [&f])?;
@@ -772,11 +852,18 @@ pub(crate) fn carry_release_like_in(
 }
 
 /// What points at the release `from` that goes into `to`: its ids in the
-/// services and its «Хочу скачать» items follow, its tracklist mark goes.
+/// services and its «Хочу скачать» items follow, its cached cover fallback
+/// transfers if `to` lacks one, and its tracklist mark goes.
 fn carry_release_links(tx: &Connection, from: &str, to: &str) -> Result<()> {
     tx.execute("UPDATE external_id SET local_id = ?2 WHERE kind = 'release' AND local_id = ?1", params![from, to])?;
     tx.execute("UPDATE wishlist SET release_id = ?2 WHERE release_id = ?1", params![from, to])?;
     tx.execute("DELETE FROM meta WHERE key = ?1", [format!("cache.tracklist.{from}")])?;
+    let (from_cover, to_cover) = (crate::streams::web_cover_key(from), crate::streams::web_cover_key(to));
+    tx.execute(
+        "INSERT OR IGNORE INTO meta(key, value) SELECT ?2, value FROM meta WHERE key = ?1",
+        params![&from_cover, &to_cover],
+    )?;
+    tx.execute("DELETE FROM meta WHERE key = ?1", [&from_cover])?;
     Ok(())
 }
 
@@ -875,6 +962,7 @@ impl Library {
                   WHERE release_id = ?1",
                 params![f, t],
             )?;
+            crate::streams::reconcile_same_release_duplicates_in(tx, Some(&t), device.as_str(), now)?;
             carry_release_like_in(tx, &f, &t, device.as_str(), now)?;
             carry_release_links(tx, &f, &t)?;
             crate::streams::refresh_in_library_of_release(tx, &t)?;
@@ -938,6 +1026,7 @@ impl Library {
                   WHERE release_id = ?1",
                 params![f, t],
             )?;
+            crate::streams::reconcile_same_release_duplicates_in(tx, Some(&t), device.as_str(), now)?;
             carry_release_like_in(tx, &f, &t, device.as_str(), now)?;
             carry_release_links(tx, &f, &t)?;
             crate::streams::refresh_in_library_of_release(tx, &t)?;
@@ -1204,6 +1293,38 @@ impl Library {
 
     pub fn get_release(&self, id: ReleaseId) -> Result<Option<Release>> {
         self.read_one(|c| release_by_id(c, id))
+    }
+
+    /// A YouTube thumbnail for each release, including sources currently
+    /// outranked by a local file or another service (excluding music-video clips).
+    pub fn release_youtube_covers(&self) -> Result<HashMap<ReleaseId, String>> {
+        self.read_one(|c| {
+            let mut stmt = c.prepare_cached(
+                "SELECT t.release_id, s.locator FROM source s JOIN track t ON t.id = s.track_id
+                  WHERE t.release_id IS NOT NULL AND t.deleted_at IS NULL
+                    AND s.kind = 'youtube' AND s.trashed_at IS NULL AND s.locator != ''
+                    AND s.quality_score != ?1
+                  ORDER BY s.quality_score DESC, s.is_active DESC, t.disc_no, t.track_no, t.seq, s.added_at",
+            )?;
+            let mut covers = HashMap::new();
+            let mut rows = stmt.query([nikgob_core::model::score::STREAM_YOUTUBE_CLIP])?;
+            while let Some(row) = rows.next()? {
+                covers.entry(get_id::<ReleaseId>(row, 0)?).or_insert(row.get::<_, String>(1)?);
+            }
+            Ok(covers)
+        })
+    }
+
+    pub fn track_youtube_locator(&self, track: TrackId) -> Result<Option<String>> {
+        self.read_one(|c| {
+            Ok(c.query_row(
+                "SELECT locator FROM source WHERE track_id = ?1 AND kind = 'youtube'
+                    AND trashed_at IS NULL AND locator != '' AND quality_score != ?2
+                  ORDER BY is_active DESC, quality_score DESC, added_at LIMIT 1",
+                params![track.to_string(), nikgob_core::model::score::STREAM_YOUTUBE_CLIP],
+                |r| r.get(0),
+            ).optional()?)
+        })
     }
 
     pub fn get_artist(&self, id: ArtistId) -> Result<Option<Artist>> {

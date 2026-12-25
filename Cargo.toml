@@ -5,7 +5,7 @@ exclude = ["vendor"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 authors = ["NikGob <https://github.com/NikGob>"]
 edition = "2024"
 rust-version = "1.98"
@@ -26,6 +26,7 @@ eframe = { version = "0.36.1", default-features = false, features = ["glow", "de
 egui_extras = { version = "0.36.1", default-features = false, features = ["svg"] }
 material-colors = "0.4"
 log = "0.4"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 unicode-bidi = "0.3.18"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
@@ -304,13 +305,15 @@ epaint_default_fonts = { git = "https://github.com/crmne/egui", rev = "ba6790fe7
 winit = { path = "vendor/winit" }
 # rustypipe 0.11.4 patched so offline visitor_data network errors return Err instead of panicking (vendor/rustypipe/README.nikgob.md).
 rustypipe = { path = "vendor/rustypipe" }
-# librespot-core 0.8.0 with a one-line fix so it builds next to librqbit (vendor/librespot-core/README.nikgob.md).
+# librespot-core 0.8.0 patched for governor clock compatibility with librqbit and to drop legacy hyper-proxy2 rustls 0.22 (vendor/librespot-core/README.nikgob.md).
 librespot-core = { path = "vendor/librespot-core" }
 # librqbit-dualstack-sockets 0.7.0 that skips Windows per-datagram UDP receive errors, which
 # otherwise stop DHT and uTP for the session (vendor/librqbit-dualstack-sockets/README.nikgob.md).
 librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }
-# librqbit 9.0.1 patched for passive seeding, global outgoing connect concurrency cap, and PEX fix (vendor/librqbit/README.nikgob.md).
+# librqbit 9.0.1 patched for passive seeding, global outgoing connect concurrency cap, PEX fix, and ring-only rustls (vendor/librqbit/README.nikgob.md).
 librqbit = { path = "vendor/librqbit" }
+# librqbit-sha1-wrapper 9.0.1 patched so `sha1-ring` uses `ring::digest` instead of `aws-lc-rs` (vendor/librqbit-sha1-wrapper/README.nikgob.md).
+librqbit-sha1-wrapper = { path = "vendor/librqbit-sha1-wrapper" }
 # librqbit-dht 9.0.1 patched to remove duplicate DHT node requests and calm requery cadence (vendor/librqbit-dht/README.nikgob.md).
 librqbit-dht = { path = "vendor/librqbit-dht" }
 # librqbit-tracker-comms 9.0.1 patched with UDP/HTTP tracker backoff, 300s min interval, and single EVENT_COMPLETED (vendor/librqbit-tracker-comms/README.nikgob.md).

@@ -499,7 +499,10 @@ fn a_youtube_copy_keeps_looking_and_a_better_file_replaces_it() {
     let t = yt.tracks().into_iter().find(|t| t.id.id == "yt-gruppa-2").unwrap();
     let track = lib.upsert_stream_track(&t).unwrap();
     let row = lib.get_track(track).unwrap().unwrap();
+    let qobuz = FakeSource::new(SourceKey::Qobuz);
     let r = rig(&lib, vec![Arc::new(yt)], Prefs::default());
+    r.rt.add_source(qobuz.clone());
+    wait_for(&r.rt, "the lossless source", |s| s.downloads.sources.iter().any(|v| v.key == SourceKey::Qobuz && v.available));
     // Nothing to search with yet: the item waits; the copy comes.
     r.rt.send(Command::Like(LikeTarget::Track(track), true));
     wait_until("the item", || wish_status(&lib, track).is_some());
@@ -515,7 +518,6 @@ fn a_youtube_copy_keeps_looking_and_a_better_file_replaces_it() {
 
     // A lossy file better than the copy: it downloads at once (no
     // «Подтверди») and replaces the copy.
-    let qobuz = FakeSource::new(SourceKey::Qobuz);
     let mp3 = Format { bitrate_kbps: Some(320), ..Format::new(Codec::Mp3) };
     // As long as the track is now (the copy's length).
     let ms = lib.get_track(track).unwrap().unwrap().duration_ms.unwrap_or(3_000);
@@ -535,7 +537,10 @@ fn the_users_own_file_replaces_a_youtube_copy() {
     let yt = FakeService::youtube().logged_out();
     let t = yt.tracks().into_iter().find(|t| t.id.id == "yt-gruppa-2").unwrap();
     let track = lib.upsert_stream_track(&t).unwrap();
+    let qobuz = FakeSource::new(SourceKey::Qobuz);
     let r = rig(&lib, vec![Arc::new(yt)], Prefs::default());
+    r.rt.add_source(qobuz);
+    wait_for(&r.rt, "the lossless source", |s| s.downloads.sources.iter().any(|v| v.key == SourceKey::Qobuz && v.available));
     r.rt.send(Command::Like(LikeTarget::Track(track), true));
     wait_until("the item", || wish_status(&lib, track).is_some());
     let item = lib.wishlist_for_track(track).unwrap().pop().unwrap();
@@ -570,7 +575,10 @@ fn the_weekly_search_of_a_youtube_copy_replaces_it_by_itself() {
     let t = yt.tracks().into_iter().find(|t| t.id.id == "yt-gruppa-2").unwrap();
     let track = lib.upsert_stream_track(&t).unwrap();
     let row = lib.get_track(track).unwrap().unwrap();
+    let qobuz = FakeSource::new(SourceKey::Qobuz);
     let r = rig(&lib, vec![Arc::new(yt)], Prefs::default());
+    r.rt.add_source(qobuz);
+    wait_for(&r.rt, "the lossless source", |s| s.downloads.sources.iter().any(|v| v.key == SourceKey::Qobuz && v.available));
     r.rt.send(Command::Like(LikeTarget::Track(track), true));
     wait_until("the item", || wish_status(&lib, track).is_some());
     let item = lib.wishlist_for_track(track).unwrap().pop().unwrap();
@@ -594,6 +602,62 @@ fn the_weekly_search_of_a_youtube_copy_replaces_it_by_itself() {
     });
     wait_until("the item done", || wish_status(&lib, track) == Some(WishlistStatus::Done));
     assert_eq!(*tidal.fetched.lock().unwrap(), 1);
+}
+
+/// Saving every track of an album from YouTube leaves the parent searchable
+/// when a lossless source is configured, with the copy note and retry action
+/// visible instead of a blank Searching row.
+#[test]
+fn an_album_youtube_copy_with_lossless_sources_shows_has_copy_and_retry() {
+    let lib = Library::open_in_memory().unwrap();
+    let yt = FakeService::youtube().logged_out();
+    let tracks: Vec<TrackId> = ["yt-gruppa-1", "yt-gruppa-2"]
+        .iter()
+        .map(|id| {
+            let t = yt.tracks().into_iter().find(|t| t.id.id == *id).unwrap();
+            lib.upsert_stream_track(&t).unwrap()
+        })
+        .collect();
+    let release = lib.get_track(tracks[0]).unwrap().unwrap().release_id.unwrap();
+    let mut album = nikgob_core::model::WishlistItem::new(WishlistStatus::Searching, nikgob_library::now_ms());
+    album.scope = nikgob_core::model::WishlistScope::Album;
+    album.origin = nikgob_core::model::WishlistOrigin::Manual;
+    album.release_id = Some(release);
+    album.title = Some("Группа крови".into());
+    album.artist = Some("Кино".into());
+    lib.put_wishlist_item(&album).unwrap();
+
+    let r = rig(&lib, vec![Arc::new(yt)], Prefs::default());
+    r.rt.send(Command::LoadWishlist);
+    wait_for(&r.rt, "album row savable from YouTube", |s| {
+        s.downloads.wishlist.items.iter().any(|i| i.id == album.id && i.can_save_from_youtube)
+    });
+    let qobuz = FakeSource::new(SourceKey::Qobuz);
+    r.rt.add_source(qobuz);
+    wait_for(&r.rt, "lossless source", |s| {
+        s.downloads.sources.iter().any(|source| source.key == SourceKey::Qobuz && source.available)
+    });
+
+    r.rt.send(Command::WishlistSaveFromYoutube(album.id));
+    wait_until("both album tracks saved from YouTube", || {
+        tracks.iter().all(|&track| {
+            lib.active_source(track)
+                .unwrap()
+                .is_some_and(|source| source.kind.is_local() && source.quality_score == score::SAVED_STREAM)
+        })
+    });
+    wait_for(&r.rt, "album row with a YouTube copy", |s| {
+        s.downloads.wishlist.items.iter().any(|i| {
+            i.id == album.id
+                && i.status == WishlistStatus::NoTorrent
+                && i.has_copy
+                && i.note.as_deref().is_some_and(|note| note.contains("YouTube"))
+        })
+    });
+    let parent = lib.get_wishlist_item(album.id).unwrap().unwrap();
+    assert_eq!(parent.status, WishlistStatus::NoTorrent);
+    assert_eq!(parent.note.as_deref(), Some("has_copy"));
+    assert!(parent.next_try_at.is_some());
 }
 
 #[test]

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Cleartext HTTP remains permitted for arbitrary RFC-1918 / CGNAT LAN IPs
+        (192.168.x.x, 10.x.x.x, 172.16-31.x.x, 100.64-127.x.x), mDNS/local hosts,
+        and user-configured LAN HTTP endpoints (LG webOS, local API, HTTP cover/radio
+        streams) because Android network_security_config cannot wildcard IP ranges.
+        Auth, pairing, and first-party API domains strictly forbid cleartext below.
+    -->
+    <base-config cleartextTrafficPermitted="true" />
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">nikgob.com</domain>
+        <domain includeSubdomains="true">google.com</domain>
+        <domain includeSubdomains="true">youtube.com</domain>
+        <domain includeSubdomains="true">soundcloud.com</domain>
+        <domain includeSubdomains="true">spotify.com</domain>
+        <domain includeSubdomains="true">genius.com</domain>
+    </domain-config>
+</network-security-config>

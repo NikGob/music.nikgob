@@ -600,6 +600,7 @@ fn fetch_covers(jobs: &[(Vec<String>, PathBuf)]) -> Vec<bool> {
             return none;
         }
     };
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let http = match reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(20))

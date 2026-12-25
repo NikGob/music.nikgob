@@ -17,7 +17,7 @@ soloist = ["dep:nikgob-soloist"]
 [dependencies]
 nikgob-core.workspace = true
 log.workspace = true
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "form", "query", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "form", "query", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -35,9 +35,9 @@ librespot-audio = { version = "0.8", default-features = false, features = ["rust
 librespot-metadata = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots"] }
 librespot-protocol = "0.8"
 protobuf = "3"
-# librespot's hyper-rustls enables ring next to reqwest's aws-lc-rs, so a
-# process default provider has to be picked (see `install_crypto_provider`).
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+# Install ring as the process-default rustls crypto provider for reqwest 0.13
+# (`rustls-no-provider`; see `install_crypto_provider`).
+rustls.workspace = true
 
 [target.'cfg(any(windows, target_os = "linux"))'.dependencies]
 keyring-core = "1"

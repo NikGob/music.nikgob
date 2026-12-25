@@ -402,6 +402,15 @@ pub async fn discography(
         let lib = sh.lib.clone();
         return blocking(move || Ok(discography_answer(artist, &name, kept.as_ref(), false, &lib))).await.map(Json);
     }
+    // Guest callers or Guest-scoped hosts do not persist discography refreshes to
+    // SQLite; fail fast instead of polling `kept_discography` for 25 seconds.
+    if caller.actor == nikgob_view::ApiActor::Guest || sh.rt.state().mesh.is_guest() {
+        return Err(ApiError::of(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Discography refresh is not available in guest mode",
+        ));
+    }
     let asked = [Service::Spotify, Service::Deezer, Service::Youtube].iter().filter(|s| sh.rt.service(**s).is_some()).count();
     if asked == 0 {
         return Err(ApiError::of(StatusCode::SERVICE_UNAVAILABLE, "no_services", "No connected services for the discography"));

@@ -16,7 +16,7 @@ on:
         default: true
         type: boolean
       fast:
-        description: 'Fast release (Windows, Android, Linux tar.gz, Raspberry Pi only)'
+        description: 'Fast release (Windows, Android, Linux tar.gz, x86_64 and ARM64 daemons)'
         required: false
         default: false
         type: boolean
@@ -185,7 +185,6 @@ jobs:
   linux-x86_64-daemon:
     name: Linux x86_64 headless daemon (Server)
     needs: resolve-meta
-    if: needs.resolve-meta.outputs.fast != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -222,6 +221,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux-x64-daemon
+          if-no-files-found: error
           path: releases/nikgobd-*-linux-x86_64.tar.gz
 
   linux-aarch64-daemon:
@@ -263,6 +263,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux-arm64
+          if-no-files-found: error
           path: releases/nikgobd-*-linux-aarch64.tar.gz
 
   nixos-x86_64:
@@ -445,7 +446,7 @@ jobs:
       (needs.linux-x86_64.result == 'success' || needs.linux-x86_64.result == 'skipped') &&
       (needs.linux-x86_64-tarball.result == 'success' || needs.linux-x86_64-tarball.result == 'skipped') &&
       (needs.linux-x86_64.result == 'success' || needs.linux-x86_64-tarball.result == 'success') &&
-      (needs.linux-x86_64-daemon.result == 'success' || needs.linux-x86_64-daemon.result == 'skipped') &&
+      needs.linux-x86_64-daemon.result == 'success' &&
       (needs.nixos-x86_64.result == 'success' || needs.nixos-x86_64.result == 'skipped') &&
       (needs.tv-webos-ipk.result == 'success' || needs.tv-webos-ipk.result == 'skipped')
     runs-on: ubuntu-latest

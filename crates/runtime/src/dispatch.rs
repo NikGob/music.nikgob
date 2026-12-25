@@ -157,20 +157,7 @@ impl Worker {
                     self.plus_queued(id);
                 }
             }
-            Command::PlayArtist { id, shuffle } => {
-                let rows = self
-                    .log_err(nikgob_core::i18n::LibOp::Artist.label_in(self.locale()), self.lib.tracks_of_artist(id, 0, 500))
-                    .unwrap_or_default();
-                let origin = self
-                    .lib
-                    .get_artist(id)
-                    .ok()
-                    .flatten()
-                    .map_or(nikgob_view::QueueOrigin::None, |a| nikgob_view::QueueOrigin::Artist(a.name));
-                let ids = self.playable(&rows, None);
-                // Without «Перемешать» it is the artist's «Слушать микс».
-                self.play_list(ids, None, shuffle, nikgob_view::ListKind::Mix, origin, EventContext::Artist, Some(format!("artist:{id}")));
-            }
+            Command::PlayArtist { id, shuffle } => self.play_artist(id, shuffle),
             Command::PlayTracks {
                 tracks,
                 start,
@@ -891,12 +878,19 @@ impl Worker {
             | Command::ApiSourceSearch { .. }
             | Command::ApiConfirmDownload { .. }
             | Command::ApiKnow(_)
-            | Command::ApiCreatePlaylist { .. }) => self.api_command(c),
+            | Command::ApiCreatePlaylist { .. }
+            | Command::McpPairRequest(_)
+            | Command::ApproveMcpPair { .. }
+            | Command::DenyMcpPair { .. }) => self.api_command(c),
             c @ (Command::MeshSetEnabled(_)
             | Command::MeshPairNearby { .. }
             | Command::MeshCreateInvite { .. }
             | Command::MeshCancelInvite
             | Command::MeshJoin { .. }
+            | Command::MeshAdmitJoinTicket { .. }
+            | Command::MeshSyncRingKey
+            | Command::MeshLeaveAndJoin { .. }
+            | Command::MeshMergeInto { .. }
             | Command::MeshRotateKey
             | Command::MeshLeave
             | Command::ClearPendingMeshJoin { .. }
@@ -999,126 +993,155 @@ impl Worker {
     }
 }
 
-/// Commands that mutate the owner's library, playlists, taste feedback, tags,
-/// lyrics, or downloads and must be blocked for Guest actors and devices with
-/// `mesh.this.scope == MeshScope::Guest`.
+/// Default-deny allowlist of commands permitted for Guest API actors and
+/// devices with `mesh.this.scope == MeshScope::Guest`.
+///
+/// Any new [`Command`] variant is automatically denied for guests until
+/// explicitly reviewed and added here.
+pub(crate) fn guest_allowed(c: &Command) -> bool {
+    match c {
+        // Playback, transport, volume, ducking, and local queue management.
+        Command::TogglePlay
+        | Command::Play
+        | Command::Pause
+        | Command::Next
+        | Command::Previous
+        | Command::Seek(_)
+        | Command::SeekBy(_)
+        | Command::SleepTimer(_)
+        | Command::SetVolume(_)
+        | Command::ToggleMute
+        | Command::ToggleShuffle
+        | Command::CycleRepeat
+        | Command::PlayRelease { .. }
+        | Command::PlayReleaseWhole { .. }
+        | Command::PlayReleaseMine { .. }
+        | Command::PlayArtist { .. }
+        | Command::PlayTracks { .. }
+        | Command::PlayAll { .. }
+        | Command::PlayNext(_)
+        | Command::Enqueue(_)
+        | Command::PlayReleaseNext(_)
+        | Command::EnqueueRelease(_)
+        | Command::PlayArtistNext(_)
+        | Command::EnqueueArtist(_)
+        | Command::PlayQueueEntry(_)
+        | Command::RemoveFromQueue(_)
+        | Command::MoveInQueue { .. }
+        | Command::ClearQueue
+        | Command::UndoClearQueue
+        | Command::PlayStreamTracks { .. }
+        | Command::PlaySearch { .. }
+        | Command::PlayStreamAlbum { .. }
+        | Command::PlayStreamPlaylist { .. }
+        | Command::PlayStreamNext(_)
+        | Command::EnqueueStream(_)
+        | Command::PlayStreamAlbumNext(_)
+        | Command::EnqueueStreamAlbum(_)
+        | Command::PlayStreamPlaylistNext(_)
+        | Command::EnqueueStreamPlaylist(_)
+        | Command::PlayStreamArtist(_)
+        | Command::PlayStreamArtistNext(_)
+        | Command::EnqueueStreamArtist(_)
+        | Command::SetDuck { .. }
+        | Command::ClearDuck { .. }
+        | Command::ApiShuffle(_) => true,
+
+        // Non-Liked playlists only (Liked Songs are private to the owner).
+        Command::PlayPlaylist { id, .. }
+        | Command::PlayPlaylistNext(id)
+        | Command::EnqueuePlaylist(id)
+        | Command::LoadPlaylist(id) => *id != LIKED_PLAYLIST,
+
+        // Read-only browsing, search, and non-mutating UI helpers.
+        // (`LoadDiscography` runs read-only without SQLite writes in Guest mode;
+        // `OpenUrl` explicitly guards `LIKED_PLAYLIST` and `TvPair` in Guest mode.)
+        Command::LoadLibrary
+        | Command::LoadTracks { .. }
+        | Command::FilterTracks(_)
+        | Command::SortReleases(_)
+        | Command::LoadRelease(_)
+        | Command::LoadArtist(_)
+        | Command::LoadWorld(_)
+        | Command::LoadHome
+        | Command::LoadDownloaded
+        | Command::LoadMoreDownloaded
+        | Command::HomeMore(_)
+        | Command::HomeMoreFeed
+        | Command::Search(_)
+        | Command::SetSearchSources(_)
+        | Command::LoadStream(_)
+        | Command::LoadDiscography(_)
+        | Command::TrackInfo(_)
+        | Command::RealCovers(_)
+        | Command::DismissToast(_)
+        | Command::WindowState { .. }
+        | Command::DownloadsShown(_)
+        | Command::DevProfile(_)
+        | Command::ClearStreamCache
+        | Command::CloseTagEditor
+        | Command::CloseTorrentFiles
+        | Command::CloseExportPreview
+        | Command::CloseFindSong
+        | Command::ClearCraft
+        | Command::CancelCraft
+        | Command::ClearTvPair
+        | Command::Share(_)
+        | Command::OpenUrl(_) => true,
+
+        // Safe Mesh ring recovery/exit actions for a Guest device.
+        Command::MeshLeave
+        | Command::MeshLeaveAndJoin { .. }
+        | Command::MeshSyncRingKey
+        | Command::MeshClearPairing
+        | Command::ClearPendingMeshJoin { .. } => true,
+
+        // Internal runtime / platform / service lifecycle events (must continue
+        // working on a local Guest device; `ApiRun` re-checks each inner command).
+        Command::SetNetworkOnline(_)
+        | Command::SetNetworkMetered(_)
+        | Command::MeshPicturesSynced
+        | Command::MeshUpdate(_)
+        | Command::MeshSyncReport { .. }
+        | Command::MeshForgetFailed { .. }
+        | Command::ApiStatus { .. }
+        | Command::ApiTokensUsed(_)
+        | Command::ApiRun { .. }
+        | Command::ApiKnow(_)
+        | Command::ApiShare { .. }
+        | Command::ApiReadTags { .. }
+        | Command::ConnectReport(_)
+        | Command::ReplicaRechecked { .. }
+        | Command::ReplicaCopiesChanged
+        | Command::ReplicaFileKept
+        | Command::CheckForUpdates { .. }
+        | Command::StartUpdateDownload
+        | Command::InstallReadyUpdate
+        | Command::DismissUpdate { .. }
+        | Command::UpdateInstallFailed(_) => true,
+
+        _ => false,
+    }
+}
+
+/// Commands blocked for Guest actors and devices with `mesh.this.scope == MeshScope::Guest`.
 pub(crate) fn guest_blocked(c: &Command) -> bool {
-    matches!(
-        c,
-        Command::Like(..)
-            | Command::LikeStream { .. }
-            | Command::LikeStreamAlbum { .. }
-            | Command::StreamInLibrary { .. }
-            | Command::RecFeedback { .. }
-            | Command::Dislike { .. }
-            | Command::SaveTracksAsPlaylist { .. }
-            | Command::SaveQueueAsPlaylist(_)
-            | Command::CreatePlaylist(_)
-            | Command::RenamePlaylist(..)
-            | Command::DeletePlaylist(_)
-            | Command::AddToPlaylist(..)
-            | Command::AddAlbumToPlaylist(..)
-            | Command::RemoveFromPlaylist(..)
-            | Command::RestoreToPlaylist { .. }
-            | Command::MoveInPlaylist { .. }
-            | Command::SetPlaylistCover(..)
-            | Command::SetPlaylistCoverMode(..)
-            | Command::SetPlaylistSync { .. }
-            | Command::AddStreamToPlaylist(..)
-            | Command::AddStreamAlbumToPlaylist(..)
-            | Command::FollowStreamPlaylist(_)
-            | Command::ApiCreatePlaylist { .. }
-            | Command::AddWholeAlbum { .. }
-            | Command::UndoWholeAlbum { .. }
-            | Command::AlbumVersions { .. }
-            | Command::TrackInLibrary { .. }
-            | Command::TrackLibraryRestore { .. }
-            | Command::AlbumTrackMine { .. }
-            | Command::AlbumTrackChoice { .. }
-            | Command::TrashTrack(_)
-            | Command::TrashRelease(_)
-            | Command::UndoTrash(_)
-            | Command::RestoreTracks(_)
-            | Command::DeleteForever(_)
-            | Command::DeleteReleaseForever(_)
-            | Command::EmptyTrash
-            | Command::ApiTrash { .. }
-            | Command::SaveTags { .. }
-            | Command::ApiRetag { .. }
-            | Command::WrongFile(_)
-            | Command::UndoWrongFile(_)
-            | Command::ReplaceTrack { .. }
-            | Command::UndoReplace(_)
-            | Command::FakeToMp3(_)
-            | Command::UndoFakeToMp3(_)
-            | Command::RecordingApart(_)
-            | Command::MergeEditions(_)
-            | Command::KeepEditionsApart(_)
-            | Command::SaveLyrics { .. }
-            | Command::SaveOwnLyrics { .. }
-            | Command::DropOwnLyrics(_)
-            | Command::RestoreOwnLyrics(_)
-            | Command::DownloadTracks(_)
-            | Command::DownloadPlaylist(_)
-            | Command::DownloadRelease(_)
-            | Command::DownloadWholeRelease(_)
-            | Command::DownloadStream { .. }
-            | Command::DownloadStreamAlbum(_)
-            | Command::DownloadMix { .. }
-            | Command::DownloadTorrent { .. }
-            | Command::AddTorrentFile(_)
-            | Command::AddMagnet(_)
-            | Command::WishlistDownload(_)
-            | Command::WishlistDismiss(_)
-            | Command::WishlistRestore(_)
-            | Command::WishlistUndoDismiss { .. }
-            | Command::WishlistSaveFromYoutube(_)
-            | Command::SaveTrackFromYoutube(_)
-            | Command::SaveReleaseFromYoutube(_)
-            | Command::SaveStreamFromYoutube(_)
-            | Command::WishlistAttach { .. }
-            | Command::ImportFiles(_)
-            | Command::ImportFolder(_)
-            | Command::ImportFromService(_)
-            | Command::ImportExportFiles(_)
-            | Command::CommitExportFiles { .. }
-            | Command::PurgeLossless { .. }
-            | Command::PlayWave { .. }
-            | Command::PlayMix { .. }
-            | Command::StartRadio { .. }
-            | Command::PlayBlend { .. }
-            | Command::SetWave(_)
-            | Command::OtherVibe
-            | Command::PlayMixNext { .. }
-            | Command::EnqueueMix { .. }
-            | Command::RefreshMix { .. }
-            | Command::SetTrackSpeed { .. }
-            | Command::ResetTrackSpeed(_)
-            | Command::SetPref(_)
-            | Command::SetPrefs(_)
-            | Command::SetOutputDevice(_)
-            | Command::LoadDiscography(_)
-            | Command::SetLogUploadKey(_)
-            | Command::ExportLogsUpload
-            | Command::ExportLogsSave(_)
-            | Command::MeshRotateKey
-    ) || matches!(
-        c,
-        Command::PlayPlaylist { id, .. } | Command::PlayPlaylistNext(id) | Command::EnqueuePlaylist(id)
-            if *id == LIKED_PLAYLIST
-    )
+    !guest_allowed(c)
 }
 
 #[cfg(test)]
 mod guest_tests {
     use super::*;
-    use nikgob_core::model::{PlaylistId, ReleaseId};
+    use nikgob_core::model::{ArtistId, PlaylistId, ReleaseId};
 
     #[test]
-    fn guest_blocks_mutations_but_allows_playback_and_navigation() {
+    fn guest_blocks_mutations_and_admin_commands_by_default_while_allowing_playback_and_safe_navigation() {
         let t = TrackId::new();
         let r = ReleaseId::new();
+        let a = ArtistId::new();
         let p = PlaylistId::new();
+
+        // Library, playlists, taste, downloads, lyrics, speed, prefs, logs.
         assert!(guest_blocked(&Command::Like(LikeTarget::Track(t), true)));
         assert!(guest_blocked(&Command::CreatePlaylist("x".into())));
         assert!(guest_blocked(&Command::AddToPlaylist(p, vec![t])));
@@ -1136,23 +1159,67 @@ mod guest_tests {
         assert!(guest_blocked(&Command::PlayPlaylist { id: LIKED_PLAYLIST, start: None, shuffle: false }));
         assert!(guest_blocked(&Command::PlayPlaylistNext(LIKED_PLAYLIST)));
         assert!(guest_blocked(&Command::EnqueuePlaylist(LIKED_PLAYLIST)));
+        assert!(guest_blocked(&Command::LoadPlaylist(LIKED_PLAYLIST)));
+        assert!(guest_blocked(&Command::LoadStats(nikgob_view::StatsPeriod::Month)));
+        assert!(guest_blocked(&Command::LoadHistory));
+        assert!(guest_blocked(&Command::LoadTrash));
         assert!(guest_blocked(&Command::SetTrackSpeed { track: t, variant: nikgob_view::SpeedVariant::Fast }));
         assert!(guest_blocked(&Command::SetOutputDevice(None)));
         assert!(guest_blocked(&Command::SetPref(nikgob_view::PrefPatch::Edit {
             before: Box::new(nikgob_view::Prefs::default()),
             after: Box::new(nikgob_view::Prefs::default()),
         })));
-        assert!(!guest_blocked(&Command::PlayPlaylist { id: p, start: None, shuffle: false }));
 
+        // Privileged API, Mesh, Streaming auth, Cloud backup, TV pairing, Connect, Logs commands.
+        assert!(guest_blocked(&Command::SetApiEnabled(true)));
+        assert!(guest_blocked(&Command::SetApiAccess(nikgob_view::ApiAccess::Network)));
+        assert!(guest_blocked(&Command::SetApiPort(47210)));
+        assert!(guest_blocked(&Command::ApiCreateToken(nikgob_view::ApiNewToken {
+            id: "id".into(),
+            name: "pwn".into(),
+            preset: nikgob_view::ApiPreset::Full,
+            actor: nikgob_view::ApiActor::Owner,
+            hash: "00".repeat(32),
+        })));
+        assert!(guest_blocked(&Command::ApiRevokeToken("id".into())));
+        assert!(guest_blocked(&Command::ApproveMcpPair { id: "r1".into(), scope: nikgob_view::McpScope::Owner }));
+        assert!(guest_blocked(&Command::MeshSetScope { node_id: "self".into(), scope: nikgob_view::MeshScope::Owner }));
+        assert!(guest_blocked(&Command::MeshForget { node_id: "peer".into() }));
+        assert!(guest_blocked(&Command::MeshCreateInvite { scope: nikgob_view::MeshScope::Owner }));
+        assert!(guest_blocked(&Command::MeshSetEnabled(false)));
+        assert!(guest_blocked(&Command::MeshRename { node_id: None, name: "X".into() }));
+        assert!(guest_blocked(&Command::MeshRotateKey));
+        assert!(guest_blocked(&Command::MeshAdmitJoinTicket { ticket: "nkj1".into(), scope: nikgob_view::MeshScope::Guest }));
+        assert!(guest_blocked(&Command::StreamLogin {
+            service: nikgob_core::streaming::Service::Youtube,
+            input: nikgob_core::streaming::LoginInput::Playback,
+        }));
+        assert!(guest_blocked(&Command::StreamLogout(nikgob_core::streaming::Service::Youtube)));
+        assert!(guest_blocked(&Command::CloudBackupSetEnabled(true)));
+        assert!(guest_blocked(&Command::CloudBackupSyncNow));
+        assert!(guest_blocked(&Command::ApproveTvPair { code: "123456".into(), remote: false, target_host: None }));
+        assert!(guest_blocked(&Command::OutputTransfer { node_id: Some("pc".into()) }));
+        assert!(guest_blocked(&Command::ExportLogsUpload));
+        assert!(guest_blocked(&Command::SetLogUploadKey("secret".into())));
+
+        // Allowed playback, navigation, read-only discography, and safe Mesh recovery/exit.
+        assert!(!guest_blocked(&Command::PlayPlaylist { id: p, start: None, shuffle: false }));
+        assert!(!guest_blocked(&Command::LoadPlaylist(p)));
+        assert!(!guest_blocked(&Command::PlayArtist { id: a, shuffle: false }));
+        assert!(!guest_blocked(&Command::LoadDiscography(a)));
         assert!(!guest_blocked(&Command::TogglePlay));
         assert!(!guest_blocked(&Command::Next));
         assert!(!guest_blocked(&Command::SetVolume(0.5)));
         assert!(!guest_blocked(&Command::PlayNext(vec![t])));
         assert!(!guest_blocked(&Command::Search("kino".into())));
         assert!(!guest_blocked(&Command::LoadRelease(r)));
-        assert!(!guest_blocked(&Command::MeshSetScope { node_id: "self".into(), scope: nikgob_view::MeshScope::Owner }));
-        assert!(guest_blocked(&Command::MeshRotateKey));
+        assert!(!guest_blocked(&Command::OpenUrl("https://open.spotify.com/track/123".into())));
+        assert!(!guest_blocked(&Command::MeshSyncRingKey));
+        assert!(!guest_blocked(&Command::MeshLeaveAndJoin { ticket: "nkm1".into() }));
+        assert!(guest_blocked(&Command::MeshMergeInto { ticket: "nkm1".into() }));
         assert!(!guest_blocked(&Command::MeshLeave));
         assert!(!guest_blocked(&Command::ClearPendingMeshJoin { seq: 1 }));
+        assert!(!guest_blocked(&Command::MeshUpdate(Box::new(nikgob_view::MeshSnapshot::default()))));
+        assert!(!guest_blocked(&Command::SetNetworkOnline(true)));
     }
 }

@@ -75,6 +75,7 @@ impl Prowlarr {
             base.set_path(&path);
         }
         // Redirects are handled by hand: a download may answer with a `magnet:` Location.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let client = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())

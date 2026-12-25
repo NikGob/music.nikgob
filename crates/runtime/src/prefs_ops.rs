@@ -194,6 +194,19 @@ impl Worker {
         self.stream_analysis_pref(previews && !self.effective_offline());
         if !self.effective_offline() {
             self.start_enrich();
+            let (open_artist, open_release) = {
+                let s = self.state.read();
+                (
+                    s.artist.as_ref().map(|a| a.card.id),
+                    s.release.as_ref().map(|r| r.card.id),
+                )
+            };
+            if let Some(artist) = open_artist {
+                self.load_discography(artist, false);
+            }
+            if let Some(release) = open_release {
+                self.complete_tracklist(release);
+            }
         }
     }
 

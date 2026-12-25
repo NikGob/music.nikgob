@@ -33,6 +33,7 @@ pub mod tags;
 pub mod trash;
 pub mod watch;
 pub mod wrong_file;
+pub mod youtube_takeout;
 
 pub use album::{AlbumTrack, album_files, folder_has_album};
 pub use config::{ImportConfig, normalize_masters_dir};
@@ -61,3 +62,13 @@ pub use trash::{
 };
 pub use watch::InboxWatcher;
 pub use wrong_file::{WrongFile, mark_wrong_file, undo_wrong_file};
+pub use youtube_takeout::{
+    ParsedYoutubeUrl, TakeoutParseStats, TakeoutWatchEntry, TakeoutWatchHistory, TakeoutWatchMeta,
+    extract_channel_artist, filter_music_watch_entries, is_google_ads_label, is_music_watch_entry,
+    is_removed_video_title, is_takeout_search_history_stem, is_takeout_watch_history_html_path,
+    is_takeout_watch_history_json_path, is_takeout_watch_history_stem, is_topic_channel,
+    is_vevo_channel, is_youtube_shorts_url, is_youtube_video_id, music_title, music_video_title,
+    non_music_channel, non_music_title, parse_rfc3339_ms, parse_watch_history_json,
+    parse_watch_history_json_bytes, parse_youtube_watch_url, strip_copy_number,
+    strip_watched_title,
+};

@@ -74,7 +74,7 @@ impl Default for UpdateView {
 }
 
 impl UpdateView {
-    /// Whether the UI should display the floating update prompt right now.
+    /// Whether an update is available for a settings surface to highlight.
     pub fn banner_visible(&self) -> bool {
         if self.dismissed_for_session {
             return false;

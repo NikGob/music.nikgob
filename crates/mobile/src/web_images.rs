@@ -97,6 +97,7 @@ impl WebImages {
         on_stored: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         let Some(rt) = runtime() else { return };
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = match reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
             .timeout(Duration::from_secs(20))
@@ -638,6 +639,7 @@ mod tests {
     /// A loader with no disk cache and no network: only what it keeps in
     /// memory is looked at.
     fn loader() -> (WebImages, Arc<Inner>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let inner = Arc::new(Inner {
             state: Mutex::default(),
             http: reqwest::Client::new(),
@@ -743,6 +745,7 @@ mod tests {
 
     #[test]
     fn offline_mode_skips_http_queue_and_store_notifies_callback() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().expect("tempdir");
         let offline = Arc::new(AtomicBool::new(true));
         let stored = Arc::new(std::sync::atomic::AtomicUsize::new(0));

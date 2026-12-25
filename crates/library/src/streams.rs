@@ -82,6 +82,8 @@ macro_rules! picked_reason {
 /// ([`crate::selection`]). A saved album's like keeps its songs in, unless
 /// it stands for the user's songs only (mode `mine`: it came with the like
 /// of one of them).
+const _: () = assert!(SAME_RELEASE_DURATION_SLACK_MS == 5_000);
+
 const IN_LIBRARY_EXPR: &str = concat!(
     "(",
     own_reason!(),
@@ -99,7 +101,7 @@ const IN_LIBRARY_EXPR: &str = concat!(
                 SELECT 1 FROM track o WHERE o.release_id = track.release_id AND o.id != track.id
                    AND o.deleted_at IS NULL AND o.has_local = 1
                    AND o.disc_no = track.disc_no AND o.track_no = track.track_no
-                   AND abs(o.duration_ms - track.duration_ms) <= 2000))))"
+                   AND abs(o.duration_ms - track.duration_ms) <= 5000))))"
 );
 
 /// A library track (aliased `track`) for a reason of its own, not for its
@@ -252,13 +254,8 @@ pub(crate) fn parse<T: std::str::FromStr>(s: &str) -> Result<T> {
 }
 
 /// Upper case, without dashes and spaces; `None` when empty.
-pub(crate) fn normal_isrc(isrc: Option<&str>) -> Option<String> {
-    let s: String = isrc?
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    (!s.is_empty()).then_some(s)
+pub fn normal_isrc(isrc: Option<&str>) -> Option<String> {
+    isrc.and_then(nikgob_core::normal_isrc)
 }
 
 // ------------------------------------------------------------ stream tracks
@@ -268,7 +265,7 @@ pub(crate) fn normal_isrc(isrc: Option<&str>) -> Option<String> {
 /// "Кино" lands on the library's Кино), else the one it is an alias of
 /// («Ohara Yuiko» is 大原ゆい子), else a new one. With the name to credit
 /// it under: the artist's own when the service spells an alias of it.
-fn artist_for(conn: &Connection, a: &ArtistRef) -> Result<(ArtistId, String)> {
+fn artist_for(conn: &Connection, a: &ArtistRef, create: bool) -> Result<(Option<ArtistId>, String)> {
     let own = |id: &str| -> Result<String> {
         let name: Option<String> = conn.query_row("SELECT name FROM artist WHERE id = ?1", [id], |r| r.get(0)).optional()?;
         let aliased: bool = conn.query_row(
@@ -287,7 +284,7 @@ fn artist_for(conn: &Connection, a: &ArtistRef) -> Result<(ArtistId, String)> {
             &remote.id,
         )?
     {
-        return Ok((parse(&id)?, own(&id)?));
+        return Ok((Some(parse(&id)?), own(&id)?));
     }
     let by_name: Option<String> = conn
         .query_row(
@@ -302,9 +299,10 @@ fn artist_for(conn: &Connection, a: &ArtistRef) -> Result<(ArtistId, String)> {
     };
     let (id, name) = match by_name {
         Some(id) => (parse(&id)?, own(&id)?),
+        None if !create => return Ok((None, a.name.clone())),
         None => (upsert_artist_in(conn, &Artist::new(a.name.clone()))?.id, a.name.clone()),
     };
-    if let Some(remote) = &a.id {
+    if create && let Some(remote) = &a.id {
         set_external(
             conn,
             remote.service,
@@ -313,13 +311,17 @@ fn artist_for(conn: &Connection, a: &ArtistRef) -> Result<(ArtistId, String)> {
             &id.to_string(),
         )?;
     }
-    Ok((id, name))
+    Ok((Some(id), name))
 }
 
 /// The credit of a service's artists; a name that is several artists
 /// («Kevin Penkin、immi» from YouTube, «リコ(CV:富田美憂)») is each of them,
 /// without the service's id (it stands for the pair).
 fn credit_for(conn: &Connection, artists: &[ArtistRef]) -> Result<ArtistCredit> {
+    stream_credit(conn, artists, true)
+}
+
+fn stream_credit(conn: &Connection, artists: &[ArtistRef], create: bool) -> Result<ArtistCredit> {
     let mut credit = ArtistCredit::default();
     // The bracket closing the previous name's voice credit.
     let mut tail = String::new();
@@ -327,15 +329,15 @@ fn credit_for(conn: &Connection, artists: &[ArtistRef]) -> Result<ArtistCredit> 
         let parts = nikgob_core::credit::split_credit(&a.name);
         let before = format!("{}, ", std::mem::take(&mut tail));
         if parts.len() < 2 {
-            let (id, name) = artist_for(conn, a)?;
-            credit.push(&before, name, Some(id));
+            let (id, name) = artist_for(conn, a, create)?;
+            credit.push(&before, name, id);
             continue;
         }
         let last = parts.last().map(|p| p.1.clone()).unwrap_or_default();
         for (i, (join, name)) in parts.into_iter().enumerate() {
             let one = ArtistRef::new(None, name.clone());
-            let (id, name) = artist_for(conn, &one)?;
-            credit.push(if i == 0 { before.as_str() } else { join.as_str() }, name, Some(id));
+            let (id, name) = artist_for(conn, &one, create)?;
+            credit.push(if i == 0 { before.as_str() } else { join.as_str() }, name, id);
         }
         tail = nikgob_core::credit::closing_tail(&a.name, &last);
     }
@@ -345,38 +347,40 @@ fn credit_for(conn: &Connection, artists: &[ArtistRef]) -> Result<ArtistCredit> 
     Ok(credit)
 }
 
-/// The library release of a stream album: linked by remote id, else the one
-/// with the same title and album artist, else a new one.
-fn release_for(
-    conn: &Connection,
-    album: &AlbumRef,
-    track_artists: &[ArtistRef],
-) -> Result<ReleaseId> {
-    if let Some(remote) = &album.id
-        && let Some(id) = linked(
-            conn,
-            "release",
-            remote.service,
-            EntityKind::Album,
-            &remote.id,
-        )?
-    {
-        return parse(&id);
-    }
-    let artists = if album.artists.is_empty() {
-        track_artists
-    } else {
-        &album.artists
-    };
-    let credit = credit_for(conn, artists)?;
-    let same: Option<String> = conn
+fn release_by_credit(conn: &Connection, album: &AlbumRef, credit: &ArtistCredit) -> Result<Option<String>> {
+    Ok(conn
         .query_row(
             "SELECT id FROM release WHERE title_key = ?1 AND artist_key = ?2 ORDER BY seq LIMIT 1",
             params![sort_key(&album.title), sort_key(&credit.display())],
             |r| r.get(0),
         )
-        .optional()?;
-    let id = match same {
+        .optional()?)
+}
+
+/// Read-only counterpart of `release_for`, including names resolved by alias.
+fn stream_home(conn: &Connection, t: &StreamTrack) -> Result<Option<String>> {
+    let Some(album) = &t.album else { return Ok(None) };
+    if let Some(remote) = &album.id
+        && let Some(id) = linked(conn, "release", remote.service, EntityKind::Album, &remote.id)?
+    {
+        return Ok(Some(id));
+    }
+    let artists = if album.artists.is_empty() { &t.artists } else { &album.artists };
+    let credit = stream_credit(conn, artists, false)?;
+    release_by_credit(conn, album, &credit)
+}
+
+/// The library release of a stream album: linked by remote id, else the one
+/// with the same title and album artist, else a new one.
+fn release_for(conn: &Connection, album: &AlbumRef, track_artists: &[ArtistRef]) -> Result<ReleaseId> {
+    if let Some(remote) = &album.id
+        && let Some(id) = linked(conn, "release", remote.service, EntityKind::Album, &remote.id)?
+    {
+        return parse(&id);
+    }
+    let artists = if album.artists.is_empty() { track_artists } else { &album.artists };
+    let credit = credit_for(conn, artists)?;
+    let id = match release_by_credit(conn, album, &credit)? {
         Some(id) => parse(&id)?,
         None => {
             let mut r = Release::new(album.title.clone(), credit);
@@ -443,6 +447,33 @@ pub fn is_web_ref(cover_ref: &str) -> bool {
     cover_ref.starts_with("https://") || cover_ref.starts_with("http://")
 }
 
+/// Service artwork kept separately from a desktop file reference.
+pub const RELEASE_WEB_COVER_PREFIX: &str = "release_web_cover.";
+
+pub(crate) fn web_cover_key(release: &str) -> String {
+    format!("{}{RELEASE_WEB_COVER_PREFIX}{release}", import::CACHE_PREFIX)
+}
+
+fn web_cover_cached(conn: &Connection, release: &str, url: &str) -> Result<bool> {
+    Ok(meta_get(conn, &web_cover_key(release))?
+        .is_some_and(|v| v.split_once('|').is_some_and(|(_, stored)| stored == url)))
+}
+
+fn remember_release_web_cover_in(conn: &Connection, release: &str, url: &str) -> Result<bool> {
+    if !is_web_ref(url) || !exists(conn, "release", release)? {
+        return Ok(false);
+    }
+    let filled = conn.execute(
+        "UPDATE release SET cover_ref = ?2 WHERE id = ?1 AND (cover_ref IS NULL OR cover_ref = '')",
+        params![release, url],
+    )? > 0;
+    if web_cover_cached(conn, release, url)? {
+        return Ok(filled);
+    }
+    meta_set(conn, &web_cover_key(release), &format!("{}|{url}", crate::util::now_ms()))?;
+    Ok(true)
+}
+
 /// Gives the release of a stream track the stream's cover url: when it has
 /// no cover, or (`own`, the stream owns the track's metadata) when its
 /// cover is another url. A cover file always stays.
@@ -453,14 +484,16 @@ fn set_stream_cover(conn: &Connection, track: TrackId, t: &StreamTrack, own: boo
     if t.kind == TrackKind::Video {
         return Ok(()); // a frame of the clip, not the album's cover
     }
-    conn.execute(
-        "UPDATE release SET cover_ref = ?2
-          WHERE id = (SELECT release_id FROM track WHERE id = ?1)
-            AND (cover_ref IS NULL OR cover_ref = ''
-                 OR (?3 AND (cover_ref LIKE 'https://%' OR cover_ref LIKE 'http://%')))
-            AND cover_ref IS NOT ?2",
-        params![track.to_string(), url, own],
-    )?;
+    if let Some(release) = release_of(conn, &track.to_string())? {
+        remember_release_web_cover_in(conn, &release, url)?;
+        if own {
+            conn.execute(
+                "UPDATE release SET cover_ref = ?2 WHERE id = ?1 AND cover_ref IS NOT ?2
+                    AND (cover_ref LIKE 'https://%' OR cover_ref LIKE 'http://%')",
+                params![release, url],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -574,10 +607,28 @@ fn stream_score(t: &StreamTrack) -> i32 {
     }
 }
 
+fn attach_stream_meta(conn: &Connection, id: TrackId, t: &StreamTrack) -> Result<TrackId> {
+    link_known(conn, id, t)?;
+    set_stream_cover(conn, id, t, false)?;
+    same::prefer_cyrillic_in(conn, &id.to_string(), &t.title, t.album.as_ref().map(|a| a.title.as_str()))?;
+    Ok(id)
+}
+
 pub(crate) fn upsert_stream_track_in(
+    lib: &Library,
     conn: &Connection,
     t: &StreamTrack,
     want: Option<TrackId>,
+) -> Result<TrackId> {
+    upsert_stream_track_collecting(lib, conn, t, want, None)
+}
+
+pub(crate) fn upsert_stream_track_collecting(
+    lib: &Library,
+    conn: &Connection,
+    t: &StreamTrack,
+    want: Option<TrackId>,
+    mut merged: Option<&mut Vec<(TrackId, TrackId)>>,
 ) -> Result<TrackId> {
     let service = t.id.service;
     let isrc = normal_isrc(t.isrc.as_deref());
@@ -602,7 +653,29 @@ pub(crate) fn upsert_stream_track_in(
             // YouTube copy attached to a Spotify track does not rename it).
             Some(id) => {
                 let better = better_stream_source(conn, &id, service)?;
-                (Some(parse(&id)?), !better)
+                let mut existing = parse(&id)?;
+                if t.kind != TrackKind::Video && !has_local_source(conn, &id)? {
+                    let home = match stream_home(conn, t)? {
+                        Some(rid) => Some(rid),
+                        None => release_of(conn, &id)?,
+                    };
+                    if let Some(rid) = home {
+                        let place = same::stream_place(conn, Some(&rid), t)?;
+                        if let Some(local) = same::same_release_match(conn, &rid, t, place.as_ref(), Some(&id))?
+                            && local != id && has_local_source(conn, &local)?
+                            && !crate::recordings::apart_in(conn, &id, &local)?
+                        {
+                            let into = parse(&local)?;
+                            if crate::catalog::merge_track_in(conn, existing, into, lib.device_id().as_str(), lib.tick())? {
+                                if let Some(out) = merged.as_deref_mut() {
+                                    out.push((existing, into));
+                                }
+                                existing = into;
+                            }
+                        }
+                    }
+                }
+                (Some(existing), !better)
             }
             None => {
                 let by_isrc: Option<String> = match &isrc {
@@ -629,13 +702,7 @@ pub(crate) fn upsert_stream_track_in(
     let id = match existing {
         // Another service's or a local file's track: only gains a source
         // (and its album and artists learn their ids in this service).
-        Some(id) if !own || has_local_source(conn, &id.to_string())? => {
-            link_known(conn, id, t)?;
-            set_stream_cover(conn, id, t, false)?;
-            // A title tagged in Latin letters takes the service's Cyrillic.
-            same::prefer_cyrillic_in(conn, &id.to_string(), &t.title, t.album.as_ref().map(|a| a.title.as_str()))?;
-            id
-        }
+        Some(id) if !own || has_local_source(conn, &id.to_string())? => attach_stream_meta(conn, id, t)?,
         _ => write_stream_meta(conn, t, existing.or(want), existing.is_none())?,
     };
     let mut source = Source::new(id, service.source_kind(), t.id.id.clone(), service.codec());
@@ -664,6 +731,13 @@ fn write_stream_meta(conn: &Connection, t: &StreamTrack, id: Option<TrackId>, fr
         .as_ref()
         .map(|a| release_for(conn, a, &t.artists))
         .transpose()?;
+    if id.is_none() && let Some(rid) = release_id {
+        let rid = rid.to_string();
+        let place = same::stream_place(conn, Some(&rid), t)?;
+        if let Some(existing) = same::same_release_match(conn, &rid, t, place.as_ref(), None)? {
+            return attach_stream_meta(conn, parse(&existing)?, t);
+        }
+    }
     let prev: Option<(String, u32, u32)> = match id {
         Some(id) => conn
             .query_row(
@@ -844,7 +918,7 @@ fn remote_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<PlaylistR
 
 /// Semantic outcome of adopting a streaming service's album tracklist into a
 /// local release, distinguishing true no-ops from real catalog/release changes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdoptOutcome {
     /// Newly inserted tracks on this release.
     pub added: usize,
@@ -856,6 +930,8 @@ pub struct AdoptOutcome {
     /// that only needs the open release page refreshed when `catalog_changed`
     /// is false.
     pub release_changed: bool,
+    /// `(from, into)` track merges performed while adopting the tracklist.
+    pub merged: Vec<(TrackId, TrackId)>,
 }
 
 impl Library {
@@ -875,16 +951,28 @@ impl Library {
     /// remote track returns the same id and refreshes the metadata of a
     /// stream-only track (a track with a local file keeps its tags).
     pub fn upsert_stream_track(&self, track: &StreamTrack) -> Result<TrackId> {
-        self.write(|tx| upsert_stream_track_in(tx, track, None))
+        self.write(|tx| upsert_stream_track_in(self, tx, track, None))
     }
 
     /// [`Self::upsert_stream_track`] for many tracks in one transaction.
     pub fn upsert_stream_tracks(&self, tracks: &[StreamTrack]) -> Result<Vec<TrackId>> {
+        Ok(self.upsert_stream_tracks_detailed(tracks)?.0)
+    }
+
+    /// Like [`Self::upsert_stream_tracks`], also returning any `(from, into)`
+    /// duplicate track merges performed during the transaction so live queues
+    /// can retarget merged ids.
+    pub fn upsert_stream_tracks_detailed(
+        &self,
+        tracks: &[StreamTrack],
+    ) -> Result<(Vec<TrackId>, Vec<(TrackId, TrackId)>)> {
         self.write(|tx| {
-            tracks
+            let mut merged = Vec::new();
+            let ids = tracks
                 .iter()
-                .map(|t| upsert_stream_track_in(tx, t, None))
-                .collect()
+                .map(|t| upsert_stream_track_collecting(self, tx, t, None, Some(&mut merged)))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((ids, merged))
         })
     }
 
@@ -990,6 +1078,8 @@ impl Library {
             };
             let (before_known, before_in_lib, before_unnumbered) = counts(tx)?;
             let mut numbers_fixed = false;
+            let mut merged: Vec<(TrackId, TrackId)> = Vec::new();
+            let device = self.device_id();
             let reference = AlbumRef {
                 id: Some(album.id.clone()),
                 title: album.title.clone(),
@@ -1000,7 +1090,7 @@ impl Library {
             for (i, t) in album.tracks.iter().enumerate() {
                 let mut t = t.clone();
                 t.album = Some(reference.clone());
-                let no = t.track_no.unwrap_or(i as u32 + 1);
+                let no = t.track_no.filter(|&n| n > 0).unwrap_or(i as u32 + 1);
                 t.track_no = Some(no);
                 // A song the user deleted from the album stays out of it.
                 if crate::unwanted::unwanted_stream_in(tx, &rid, &t, (t.disc_no.unwrap_or(1).max(1), no))? {
@@ -1009,27 +1099,39 @@ impl Library {
                 // The track at its place, whatever its title («滑落亭» of
                 // the service is the file «KATSURAKUTEI»).
                 let place = same::real_place(tx, (rid.clone(), i64::from(t.disc_no.unwrap_or(1).max(1)), i64::from(no)))?;
-                let here = |tx: &Connection| -> Result<Option<TrackId>> {
-                    let found = match same::same_place_track(tx, &t, &place)? {
+                let here = |tx: &Connection, exclude: Option<&str>| -> Result<Option<TrackId>> {
+                    let found = match same::same_release_match(tx, &rid, &t, Some(&place), exclude)? {
                         Some(id) => Some(id),
                         None => same::same_song_on_release(tx, &t, &rid)?,
                     };
                     found.map(|id| parse(&id)).transpose()
                 };
                 let target = match linked(tx, "track", service, EntityKind::Track, &t.id.id)? {
-                    Some(l) if release_of(tx, &l)?.as_deref() == Some(rid.as_str()) => None,
-                    // A track of another album: it keeps its file, the
-                    // stream comes here (a stream-only track it is the
-                    // only source of moves here with it).
-                    Some(l) if has_local_source(tx, &l)? || other_source_of_any(tx, &l, &t.id.id)? => {
-                        Some(here(tx)?.unwrap_or_default())
+                    Some(l) if !has_local_source(tx, &l)? => {
+                        // A single already in the catalog may be the file
+                        // at this album position. Fold it before moving it.
+                        if let Some(h) = here(tx, Some(&l))?
+                            && h.to_string() != l
+                            && !crate::recordings::apart_in(tx, &l, &h.to_string())?
+                        {
+                            let from = parse(&l)?;
+                            if crate::catalog::merge_track_in(tx, from, h, device.as_str(), self.tick())? {
+                                merged.push((from, h));
+                            }
+                            Some(h)
+                        } else if release_of(tx, &l)?.as_deref() != Some(rid.as_str())
+                            && other_source_of_any(tx, &l, &t.id.id)?
+                        {
+                            Some(TrackId::new())
+                        } else {
+                            None
+                        }
                     }
-                    Some(_) => None,
-                    // Nothing found by the stream's id: never a track of
-                    // another album (by ISRC or name).
-                    None => Some(here(tx)?.unwrap_or_default()),
+                    Some(l) if release_of(tx, &l)?.as_deref() == Some(rid.as_str()) => None,
+                    // A file of another edition stays there.
+                    Some(_) | None => Some(here(tx, None)?.unwrap_or_default()),
                 };
-                let id = upsert_stream_track_in(tx, &t, target)?;
+                let id = upsert_stream_track_collecting(self, tx, &t, target, Some(&mut merged))?;
                 let updated = tx.execute(
                     "UPDATE track SET track_no = ?2, disc_no = ?3
                       WHERE id = ?1 AND release_id = ?4 AND track_no = 0",
@@ -1039,6 +1141,7 @@ impl Library {
                     numbers_fixed = true;
                 }
             }
+            merged.extend(same::reconcile_same_release_duplicates_in(tx, Some(&rid), device.as_str(), self.tick())?);
             let total = album.total_tracks.unwrap_or(0).max(album.tracks.len() as u32);
             if total > 0 {
                 tx.execute(
@@ -1077,9 +1180,9 @@ impl Library {
             )?;
             let added = (after_known - before_known).max(0) as usize;
             let meta_changed = before_total != after_total || before_year != after_year || title_changed;
-            let catalog_changed = added > 0 || after_in_lib != before_in_lib || took || dropped_empty || meta_changed;
+            let catalog_changed = added > 0 || !merged.is_empty() || after_in_lib != before_in_lib || took || dropped_empty || meta_changed;
             let release_changed = catalog_changed || numbers_fixed || after_unnumbered != before_unnumbered;
-            Ok(AdoptOutcome { added, catalog_changed, release_changed })
+            Ok(AdoptOutcome { added, catalog_changed, release_changed, merged })
         })
     }
 
@@ -1093,6 +1196,22 @@ impl Library {
                 params![release.to_string(), year],
             )? > 0)
         })
+    }
+
+    /// Keep a web fallback even when the release's cover path only exists
+    /// on the device that imported it.
+    pub fn remember_release_web_cover(&self, release: ReleaseId, url: &str) -> Result<bool> {
+        let rid = release.to_string();
+        if !is_web_ref(url) || self.read(|c| {
+            Ok(web_cover_cached(c, &rid, url)? && c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM release WHERE id = ?1 AND coalesce(cover_ref, '') != '')",
+                [&rid],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })? {
+            return Ok(false);
+        }
+        self.write(|tx| remember_release_web_cover_in(tx, &rid, url))
     }
 
     /// What a service says about an album the library links to (search
@@ -1115,6 +1234,9 @@ impl Library {
             let Some(id) = linked(c, "release", album.service, EntityKind::Album, &album.id)? else {
                 return Ok(false);
             };
+            if let Some(url) = cover && !web_cover_cached(c, &id, url)? {
+                return Ok(true);
+            }
             Ok(c.query_row(
                 "SELECT (total_tracks IS NULL AND ?2 IS NOT NULL)
                      OR ((cover_ref IS NULL OR cover_ref = '') AND ?3 IS NOT NULL)
@@ -1132,14 +1254,15 @@ impl Library {
             let Some(id) = linked(tx, "release", album.service, EntityKind::Album, &album.id)? else {
                 return Ok(false);
             };
+            let remembered = match cover {
+                Some(url) => remember_release_web_cover_in(tx, &id, url)?,
+                None => false,
+            };
             Ok(tx.execute(
-                "UPDATE release SET total_tracks = coalesce(total_tracks, ?2),
-                        cover_ref = CASE WHEN cover_ref IS NULL OR cover_ref = '' THEN ?3 ELSE cover_ref END
-                  WHERE id = ?1
-                    AND ((total_tracks IS NULL AND ?2 IS NOT NULL)
-                         OR ((cover_ref IS NULL OR cover_ref = '') AND ?3 IS NOT NULL))",
-                params![id, total_tracks, cover],
-            )? > 0)
+                "UPDATE release SET total_tracks = ?2
+                  WHERE id = ?1 AND total_tracks IS NULL AND ?2 IS NOT NULL",
+                params![id, total_tracks],
+            )? > 0 || remembered)
         })
     }
 
@@ -1205,7 +1328,7 @@ impl Library {
             {
                 crate::catalog::merge_track_in(tx, parse(&other)?, track, device.as_str(), now)?;
             }
-            upsert_stream_track_in(tx, t, Some(track))?;
+            upsert_stream_track_in(self, tx, t, Some(track))?;
             if let Some(isrc) = normal_isrc(t.isrc.as_deref()) {
                 tx.execute(
                     "UPDATE track SET isrc = ?2 WHERE id = ?1 AND (isrc IS NULL OR isrc = '')",
@@ -1406,7 +1529,7 @@ impl Library {
             let mut new = Vec::new();
             for t in liked {
                 let song = songs.get(&t.id.id).filter(|s| s.id.service == t.id.service);
-                let Ok(track) = upsert_stream_track_in(tx, song.unwrap_or(t), None) else {
+                let Ok(track) = upsert_stream_track_in(self, tx, song.unwrap_or(t), None) else {
                     continue;
                 };
                 if song.is_some() {
@@ -1751,8 +1874,8 @@ pub use clips::LikedClip;
 pub use replace::TrackSnapshot;
 pub use import::{MatchRow, event_id};
 pub(crate) use import::{put_saved_mark_in, saved_marks_in};
-pub(crate) use same::{SLACK_MS, albums_agree, credit_keys, song_key};
-pub use same::other_scripts;
+pub(crate) use same::{SLACK_MS, albums_agree, credit_keys, reconcile_same_release_duplicates_in, song_key};
+pub use same::{DURATION_SLACK_MS, SAME_RELEASE_DURATION_SLACK_MS, other_scripts};
 
 #[cfg(test)]
 mod tests;

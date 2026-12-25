@@ -215,7 +215,8 @@ impl Shot {
 
     /// The view state with the `fake:` steps so far laid over it, if any.
     pub fn overlay(&self, state: &nikgob_view::ViewState) -> Option<nikgob_view::ViewState> {
-        self.fakes.any().then(|| self.fakes.apply(state))
+        let clock_t = self.clock.map(|(t, _)| t);
+        self.fakes.any().then(|| self.fakes.apply_at(state, clock_t))
     }
 
     /// Whether this screenshot run exercises hiding to the tray (`hide:`).
@@ -555,6 +556,24 @@ impl Shot {
                 ui.set_now_playing(ctx, true);
                 self.wait = arg.parse().unwrap_or(60);
             }
+            "close_np" => {
+                ui.set_now_playing(ctx, false);
+                self.wait = arg.parse().unwrap_or(40);
+            }
+            "viz_mode" => {
+                let concept = match arg {
+                    "cover" => Some(nikgob_view::VizConcept::Cover),
+                    "spectrum" => Some(nikgob_view::VizConcept::Spectrum),
+                    "shapes" => Some(nikgob_view::VizConcept::Shapes),
+                    "calm" => Some(nikgob_view::VizConcept::Calm),
+                    _ => None,
+                };
+                if let Some(concept) = concept {
+                    ui.set_viz_concept(ctx, concept);
+                    out.push(Command::SetPref(nikgob_view::PrefPatch::VizConcept(concept)));
+                }
+                self.wait = 0;
+            }
             "move" => {
                 // `move:x,y,frames`: how long to wait after it (default 20;
                 // 1 = the next step on the next frame, for fast sweeps).
@@ -781,12 +800,14 @@ impl Shot {
                 self.wait = 40;
             }
             // `devices_add` opens «Добавить устройство» on «Подключить»
-            // (`devices_add:install` on «Установить»); Settings → Межсеть
-            // or «Карта сети» must be on screen (they draw it).
+            // (`devices_add:install` on «Установить»; optional `,frames` sets
+            // the wait after opening). Settings → Межсеть or «Карта сети»
+            // must be on screen (they draw it).
             "devices_add" => {
+                let (tab, wait) = arg.split_once(',').unwrap_or((arg, ""));
                 let shown = self.overlay(state);
-                ui.open_add_device(ctx, shown.as_ref().unwrap_or(state), arg == "install", out);
-                self.wait = 40;
+                ui.open_add_device(ctx, shown.as_ref().unwrap_or(state), tab == "install", out);
+                self.wait = wait.parse().unwrap_or(40);
             }
             // `devices_pair` opens the code window of the first nearby
             // device (over Settings → Межсеть or the map).

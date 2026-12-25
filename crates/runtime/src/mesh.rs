@@ -25,6 +25,8 @@ use crate::{Later, Worker};
 const FORGET_AFTER_MS: i64 = 5_000;
 /// A device's last-seen time is written at most this often.
 const SEEN_SAVE_MS: i64 = 60_000;
+/// How long the "Sync network key" action stays visibly busy before timing out.
+const RING_KEY_SYNC_BUSY: Duration = Duration::from_secs(5);
 
 /// What the loop keeps of the mesh between turns.
 #[derive(Default)]
@@ -67,6 +69,8 @@ pub(crate) struct MeshKeep {
     detail_again: Option<bool>,
     /// Monotonic sequence counter for QR / deep-link [`nikgob_view::PendingMeshJoin`] confirmations.
     pending_join_seq: u64,
+    /// Deadline until which `MeshView::ring_key_sync_busy` stays true after an explicit `MeshSyncRingKey`.
+    ring_key_sync_until: Option<Instant>,
 }
 
 /// The pins as the view shows them.
@@ -227,6 +231,43 @@ pub(crate) fn merge(keep: &MeshKeep) -> MeshView {
     if let Some(t) = live.this.transfer.as_mut() {
         t.paused = t.paused || keep.paused.contains(&live.this.id);
     }
+    let mut online_holders = Vec::new();
+    let mut outdated_holders = Vec::new();
+    let mut saw_visible_holder = false;
+    for n in nodes.iter().filter(|n| n.online && n.holder) {
+        saw_visible_holder = true;
+        let raw_name = live
+            .nodes
+            .iter()
+            .find(|raw| raw.view.id == n.id)
+            .map(|raw| raw.view.name.as_str())
+            .unwrap_or(n.name.as_str());
+        let is_outdated = !live.online_holders.iter().any(|h| h == raw_name)
+            && live.outdated_holders.iter().any(|h| h == raw_name);
+        if is_outdated {
+            outdated_holders.push(n.name.clone());
+        } else {
+            online_holders.push(n.name.clone());
+        }
+    }
+    if !saw_visible_holder {
+        online_holders = live.online_holders;
+        outdated_holders = live.outdated_holders;
+        // A fallback from an older snapshot must not reintroduce a peer
+        // hidden by a pending forget, even when it was the last holder.
+        for n in live.nodes.iter().filter(|n| hidden(&n.view.id) && n.view.online && n.view.holder) {
+            if let Some(i) = online_holders.iter().position(|name| name == &n.view.name) {
+                online_holders.swap_remove(i);
+            }
+            if let Some(i) = outdated_holders.iter().position(|name| name == &n.view.name) {
+                outdated_holders.swap_remove(i);
+            }
+        }
+    }
+    online_holders.sort_by_key(|name| name.to_lowercase());
+    outdated_holders.sort_by_key(|name| name.to_lowercase());
+    let ring_key_sync_busy = live.awaiting_ring_key
+        && keep.ring_key_sync_until.is_some_and(|until| Instant::now() < until);
     let pairing = match (&keep.failed, live.pairing) {
         (Some(why), MeshPairing::Idle) => MeshPairing::Failed(why.clone()),
         (_, p) => p,
@@ -241,6 +282,17 @@ pub(crate) fn merge(keep: &MeshKeep) -> MeshView {
         invite: live.invite,
         ring_holder: live.ring_holder,
         paired: live.paired,
+        solo_empty: live.solo_empty,
+        ring_tag: live.ring_tag,
+        ring_loaded: live.ring_loaded,
+        join_ticket: live.join_ticket,
+        join_qr_url: live.join_qr_url,
+        join_deep_link: live.join_deep_link,
+        my_scope: live.my_scope,
+        awaiting_ring_key: live.awaiting_ring_key,
+        online_holders,
+        outdated_holders,
+        ring_key_sync_busy,
         code: live.code,
         error: live.error,
         name_setting: keep.settings.name.clone(),
@@ -514,7 +566,15 @@ impl Worker {
                 f(c);
             }
             None => {
-                if matches!(c, Command::MeshPairNearby { .. } | Command::MeshCreateInvite { .. } | Command::MeshJoin { .. }) {
+                if matches!(
+                    c,
+                    Command::MeshPairNearby { .. }
+                        | Command::MeshCreateInvite { .. }
+                        | Command::MeshJoin { .. }
+                        | Command::MeshAdmitJoinTicket { .. }
+                        | Command::MeshLeaveAndJoin { .. }
+                        | Command::MeshMergeInto { .. }
+                ) {
                     self.mesh.failed = Some(MeshPairingError::NotRunning);
                     self.mesh_publish();
                 } else if c == Command::MeshClearPairing && self.mesh.failed.take().is_some() {
@@ -541,7 +601,9 @@ impl Worker {
         self.publish(move |s| {
             s.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
                 ticket: info.ticket,
+                kind: info.kind,
                 host_hint: info.host_hint,
+                device_name: info.device_name,
                 seq,
             });
         });
@@ -611,47 +673,92 @@ impl Worker {
             Command::MeshUpdate(snap) => {
                 let now = nikgob_library::now_ms();
                 let had_owners = self.mesh.online_owners();
-                let mut write = rows_to_write(&snap, &self.mesh.rows, now);
-                let mut updated_peers: Vec<(String, i64)> = Vec::new();
-                // Persist peer-chosen (or default ring-holder) profiles reported via presence.
-                for n in &snap.nodes {
-                    let v = &n.view;
-                    let local_ts = self.mesh.profile_updated.get(&v.id).copied().unwrap_or(0);
-                    let peer_wins = (v.profile_updated_ms > 0 && v.profile_updated_ms > local_ts)
-                        || (local_ts == 0 && v.holder && v.profile == MeshProfile::Full);
-                    if peer_wins {
-                        if v.profile_updated_ms > 0 {
-                            self.mesh.profile_updated.insert(v.id.clone(), v.profile_updated_ms);
-                            updated_peers.push((v.id.clone(), v.profile_updated_ms));
-                        }
-                        let key = v.profile.key();
-                        if let Some(w) = write.iter_mut().find(|r| r.id == v.id) {
-                            w.profile = key;
-                        } else if let Some(mut old) = self.mesh.rows.iter().find(|r| r.id == v.id).cloned()
-                            && old.profile != key
-                        {
-                            old.profile = key;
-                            write.push(old);
-                        }
-                    }
-                }
                 let was_paired = self.mesh.live.as_ref().is_some_and(|l| l.paired);
-                if was_paired && !snap.paired {
+                let prev_ring_tag = self.mesh.live.as_ref().and_then(|l| l.ring_tag.clone());
+                let was_awaiting_key = self.mesh.live.as_ref().is_some_and(|l| l.awaiting_ring_key);
+                let prev_ring_holder = self.mesh.live.as_ref().is_some_and(|l| l.ring_holder);
+                let ring_changed = prev_ring_tag.is_some() && prev_ring_tag != snap.ring_tag;
+                let left_ring = was_paired && !snap.paired;
+                let orphan_unpaired = snap.ring_loaded
+                    && !snap.paired
+                    && (!self.mesh.rows.is_empty()
+                        || !self.mesh.forgetting.is_empty()
+                        || !self.mesh.sent.is_empty()
+                        || self.mesh.ask.is_some()
+                        || !self.mesh.paused.is_empty()
+                        || !self.mesh.sync.is_empty()
+                        || !self.mesh.profile_updated.is_empty());
+
+                if ring_changed || left_ring || orphan_unpaired {
                     self.mesh.forgetting.clear();
                     self.mesh.sent.clear();
                     self.mesh.ask = None;
                     self.mesh.sync.clear();
+                    self.mesh.paused.clear();
                     self.mesh.profile_updated.clear();
-                    if !self.mesh.settings.profile_updated.is_empty() {
-                        self.mesh_edit(|m| {
-                            let had = !m.profile_updated.is_empty();
-                            m.profile_updated.clear();
-                            had
-                        });
+                    self.mesh.ring_key_sync_until = None;
+                    let reset_own_profile = ring_changed || left_ring;
+                    let need_profile_reset = reset_own_profile
+                        && (self.mesh.settings.profile.is_some() || self.mesh.settings.profile_updated_ms != 0);
+                    if need_profile_reset
+                        || !self.mesh.settings.profile_updated.is_empty()
+                        || !self.mesh.settings.pins.is_empty()
+                    {
+                        if reset_own_profile {
+                            self.mesh.settings.profile = None;
+                            self.mesh.settings.profile_updated_ms = 0;
+                        }
+                        self.mesh.settings.pins.clear();
+                        self.mesh.settings.profile_updated.clear();
+                        if self.settings_path.is_some() {
+                            self.mesh_edit(move |m| {
+                                let mut changed = false;
+                                if reset_own_profile && (m.profile.is_some() || m.profile_updated_ms != 0) {
+                                    m.profile = None;
+                                    m.profile_updated_ms = 0;
+                                    changed = true;
+                                }
+                                if !m.pins.is_empty() {
+                                    m.pins.clear();
+                                    changed = true;
+                                }
+                                if !m.profile_updated.is_empty() {
+                                    m.profile_updated.clear();
+                                    changed = true;
+                                }
+                                changed
+                            });
+                        }
                     }
                     let all_ids: Vec<String> = self.mesh.rows.iter().map(|r| r.id.clone()).collect();
                     self.mesh_remove(&all_ids);
-                } else {
+                }
+
+                if snap.paired {
+                    let mut write = rows_to_write(&snap, &self.mesh.rows, now);
+                    let mut updated_peers: Vec<(String, i64)> = Vec::new();
+                    // Persist peer-chosen (or default ring-holder) profiles reported via presence.
+                    for n in &snap.nodes {
+                        let v = &n.view;
+                        let local_ts = self.mesh.profile_updated.get(&v.id).copied().unwrap_or(0);
+                        let peer_wins = (v.profile_updated_ms > 0 && v.profile_updated_ms > local_ts)
+                            || (local_ts == 0 && v.holder && v.profile == MeshProfile::Full);
+                        if peer_wins {
+                            if v.profile_updated_ms > 0 {
+                                self.mesh.profile_updated.insert(v.id.clone(), v.profile_updated_ms);
+                                updated_peers.push((v.id.clone(), v.profile_updated_ms));
+                            }
+                            let key = v.profile.key();
+                            if let Some(w) = write.iter_mut().find(|r| r.id == v.id) {
+                                w.profile = key;
+                            } else if let Some(mut old) = self.mesh.rows.iter().find(|r| r.id == v.id).cloned()
+                                && old.profile != key
+                            {
+                                old.profile = key;
+                                write.push(old);
+                            }
+                        }
+                    }
                     let gone = rows_gone(&snap, &self.mesh.rows, &self.mesh.forgetting);
                     if !updated_peers.is_empty() || !gone.is_empty() {
                         let gone_set = gone.clone();
@@ -677,9 +784,14 @@ impl Worker {
                     self.mesh_put(write);
                     self.mesh_remove(&gone);
                 }
+
                 self.mesh.sent.retain(|id| snap.nodes.iter().any(|n| n.view.id == *id));
                 if snap.pairing != MeshPairing::Idle {
                     self.mesh.failed = None;
+                }
+                let got_ring_key = was_awaiting_key && !prev_ring_holder && snap.ring_holder;
+                if !snap.awaiting_ring_key || got_ring_key {
+                    self.mesh.ring_key_sync_until = None;
                 }
                 self.mesh.live = Some(*snap);
                 let now_owners = self.mesh.online_owners();
@@ -688,6 +800,9 @@ impl Worker {
                     self.connect_clear_unpullable();
                 }
                 self.mesh_publish();
+                if got_ring_key {
+                    self.toast_ok(nikgob_core::i18n::mesh_in(self.locale()).ring_key_synced_toast, None);
+                }
             }
             Command::MeshSetKeepMasters(keep) => {
                 self.mesh_edit(|m| {
@@ -791,15 +906,49 @@ impl Worker {
                 self.mesh_forward(Command::MeshRotateKey);
             }
             Command::MeshLeave => {
-                if self.mesh.link.is_none() || !self.state.read().mesh.paired {
+                let can_leave = {
+                    let st = self.state.read();
+                    st.mesh.paired || st.mesh.solo_empty
+                };
+                if self.mesh.link.is_none() || !can_leave {
                     return;
                 }
+                self.mesh.forgetting.clear();
+                self.mesh.ask = None;
                 self.mesh_forward(Command::MeshLeave);
+            }
+            Command::MeshSyncRingKey => {
+                let loc = self.locale();
+                let strings = nikgob_core::i18n::mesh_in(loc);
+                if self.mesh.link.is_none() {
+                    self.toast_err(strings.mesh_not_running, None);
+                    return;
+                }
+                let view = self.state.read().mesh.clone();
+                self.mesh_forward(Command::MeshSyncRingKey);
+                if !view.awaiting_ring_key {
+                    return;
+                }
+                if !view.online_holders.is_empty() {
+                    self.mesh.ring_key_sync_until = Some(Instant::now() + RING_KEY_SYNC_BUSY);
+                    self.mesh_publish();
+                    self.toast_info(strings.ring_key_sync_requested, None);
+                } else if let Some(outdated) = view.outdated_holder_name() {
+                    self.toast_err(
+                        nikgob_core::i18n::mesh::fmt_ring_key_holder_outdated_in(loc, outdated),
+                        None,
+                    );
+                } else {
+                    self.toast_info(strings.ring_key_holder_offline, None);
+                }
             }
             c @ (Command::MeshPairNearby { .. }
             | Command::MeshCreateInvite { .. }
             | Command::MeshCancelInvite
             | Command::MeshJoin { .. }
+            | Command::MeshAdmitJoinTicket { .. }
+            | Command::MeshLeaveAndJoin { .. }
+            | Command::MeshMergeInto { .. }
             | Command::MeshSetScope { .. }
             | Command::MeshClearPairing) => self.mesh_forward(c),
             other => log::warn!("mesh: not a mesh command {other:?}"),
@@ -857,6 +1006,7 @@ impl Worker {
             self.publish_now_playing();
         }
         if changes.catalog {
+            self.reconcile_same_release_live();
             self.quality.kick();
             self.storage_changed();
         }
@@ -940,18 +1090,10 @@ impl Worker {
                 let artist = artist_id.and_then(|id| {
                     let art = lib.get_artist(id).ok().flatten()?;
                     let releases = lib.releases_of_artist(id).unwrap_or_default();
-                    let tracks = lib.tracks_of_artist(id, 0, 500).unwrap_or_default();
-                    let track_ids: Vec<nikgob_core::model::TrackId> = tracks.iter().map(|t| t.id).collect();
-                    let stats = lib.track_stats_many(&track_ids).unwrap_or_default();
-                    let mut plays: Vec<(u32, usize)> = tracks
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| (stats.get(&t.id).map_or(0, |s| s.plays), i))
-                        .collect();
-                    plays.sort_by_key(|p| std::cmp::Reverse(p.0));
-                    let top: Vec<_> = plays.iter().take(5).map(|&(_, i)| tracks[i].clone()).collect();
+                    let tracks = crate::streams::discography::ranked_artist_tracks_in(&lib, id);
+                    let top = &tracks[..tracks.len().min(5)];
                     let liked = lib.is_liked(id).unwrap_or(false);
-                    let detail = res.artist_detail_in(&art, &top, &releases, liked, loc);
+                    let detail = res.artist_detail_in(&art, top, &releases, liked, loc);
                     Some((id, detail))
                 });
 
@@ -1029,6 +1171,11 @@ impl Worker {
                             world_to_set = Some((key, Some(view)));
                         }
 
+                        let rebuilt_popular = artist
+                            .as_ref()
+                            .filter(|(id, _)| w.state.read().artist.as_ref().is_some_and(|cur| cur.card.id == *id))
+                            .and_then(|(id, _)| w.rebuild_artist_popular_tracks(*id));
+
                         w.publish(|s| {
                             if let Some((id, mut detail)) = release
                                 && let Some(cur) = s.release.as_mut().filter(|r| r.card.id == id)
@@ -1045,6 +1192,9 @@ impl Worker {
                                 && let Some(cur) = s.artist.as_mut().filter(|a| a.card.id == id)
                             {
                                 detail.discography = std::mem::take(&mut cur.discography);
+                                if let Some(popular) = rebuilt_popular {
+                                    detail.popular_tracks = popular;
+                                }
                                 *cur = detail;
                             }
                             if let Some((id, detail)) = playlist
@@ -1088,9 +1238,13 @@ impl Worker {
         }
     }
 
-    /// The loop's tick: a device whose «Отменить» is gone is forgotten for
-    /// good (its row goes; the ring holder revokes it).
+    /// The loop's tick: expires `ring_key_sync_busy` and forwards forgets whose
+    /// «Отменить» snackbar is gone.
     pub(crate) fn mesh_tick(&mut self) {
+        if self.mesh.ring_key_sync_until.is_some_and(|until| Instant::now() >= until) {
+            self.mesh.ring_key_sync_until = None;
+            self.mesh_publish();
+        }
         let now = nikgob_library::now_ms();
         if self.mesh.forgetting.is_empty() {
             return;
@@ -1460,6 +1614,54 @@ mod tests {
     }
 
     #[test]
+    fn merge_exposes_join_links_and_uses_visible_holder_aliases() {
+        let mut keep = MeshKeep {
+            live: Some(MeshSnapshot {
+                running: true,
+                solo_empty: true,
+                join_ticket: Some("nkj1abc".into()),
+                join_qr_url: Some("https://music.nikgob.com/pair#nkj1abc".into()),
+                join_deep_link: Some("nikgob://pair?t=nkj1abc".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let v = merge(&keep);
+        assert!(v.solo_empty && !v.paired && v.can_pair());
+        assert_eq!(v.join_ticket.as_deref(), Some("nkj1abc"));
+        assert_eq!(v.join_qr_url.as_deref(), Some("https://music.nikgob.com/pair#nkj1abc"));
+        assert_eq!(v.join_deep_link.as_deref(), Some("nikgob://pair?t=nkj1abc"));
+
+        let mut peers = vec![node("a", "Phone", true), node("b", "PC", true), node("c", "TV", true), node("d", "Pi", false)];
+        for n in &mut peers {
+            n.view.holder = true;
+        }
+        let mut alias = row("a", "Phone");
+        alias.alias = Some("Desk".into());
+        keep.rows.push(alias);
+        keep.forgetting.push(("c".into(), 1));
+        keep.live = Some(MeshSnapshot {
+            paired: true,
+            my_scope: MeshScope::Owner,
+            awaiting_ring_key: true,
+            online_holders: vec!["Phone".into(), "PC".into(), "TV".into()],
+            nodes: peers,
+            ..Default::default()
+        });
+        let v = merge(&keep);
+        assert!(v.awaiting_ring_key && !v.is_guest());
+        assert_eq!(v.online_holders, ["Desk", "PC"]);
+        keep.sent.extend(["a".to_owned(), "b".to_owned()]);
+        assert!(merge(&keep).online_holders.is_empty());
+        keep.live = Some(MeshSnapshot {
+            paired: true, my_scope: MeshScope::Guest, online_holders: vec!["PC".into()], ..Default::default()
+        });
+        let v = merge(&keep);
+        assert!(v.is_guest() && !v.awaiting_ring_key);
+        assert_eq!(v.online_holder_name(), Some("PC"));
+    }
+
+    #[test]
     fn mesh_rotate_key_and_leave_forward_and_clean_stale_rows() {
         let dir = tempfile::tempdir().unwrap();
         let lib = nikgob_library::Library::open_in_memory().unwrap();
@@ -1482,7 +1684,27 @@ mod tests {
         );
         let sent = Arc::new(parking_lot::Mutex::new(Vec::<Command>::new()));
         let sent_ref = sent.clone();
+        let admit = Command::MeshAdmitJoinTicket { ticket: "nkj1abc".into(), scope: MeshScope::Guest };
+        let switch = Command::MeshLeaveAndJoin { ticket: "nkm1abc".into() };
+        let merge = Command::MeshMergeInto { ticket: "nkm1merge".into() };
+        w.mesh_command(Command::MeshSyncRingKey);
+        assert!(w.mesh.failed.is_none());
+        for cmd in [admit.clone(), switch.clone(), merge.clone()] {
+            w.mesh_command(cmd);
+            assert_eq!(w.mesh.failed, Some(MeshPairingError::NotRunning));
+            w.mesh_command(Command::MeshClearPairing);
+        }
         w.mesh.link = Some(Arc::new(move |c| sent_ref.lock().push(c)));
+        let commands = vec![admit, Command::MeshSyncRingKey, switch, merge];
+        for cmd in &commands {
+            w.mesh_command(cmd.clone());
+        }
+        assert_eq!(*sent.lock(), commands);
+        sent.lock().clear();
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot { solo_empty: true, ..Default::default() })));
+        w.mesh_command(Command::MeshLeave);
+        assert_eq!(*sent.lock(), vec![Command::MeshLeave]);
+        sent.lock().clear();
 
         // Pair with one peer as ring holder.
         w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
@@ -1546,5 +1768,112 @@ mod tests {
         assert!(lib.nodes().unwrap().is_empty(), "confirmed leave must clear persisted peer rows");
         assert!(!state.read().mesh.paired);
         assert!(state.read().mesh.nodes.is_empty());
+    }
+
+    #[test]
+    fn ring_switch_resets_ring_state_cleans_orphans_and_sync_ring_key_gives_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = nikgob_library::Library::open_in_memory().unwrap();
+        let state = Arc::new(parking_lot::RwLock::new(nikgob_view::ViewState::default()));
+        let (internal_tx, _internal_rx) = crossbeam_channel::unbounded();
+        let mut w = Worker::new(
+            crate::RuntimeConfig {
+                library: lib.clone(),
+                streams: Vec::new(),
+                library_dir: dir.path().to_path_buf(),
+                prefs: nikgob_view::Prefs::default(),
+                prefs_path: None,
+                settings_path: None,
+                import: None,
+            },
+            Box::new(crate::NullPlayback),
+            state.clone(),
+            Arc::new(|| {}),
+            internal_tx,
+        );
+        let sent = Arc::new(parking_lot::Mutex::new(Vec::<Command>::new()));
+        let sent_ref = sent.clone();
+        w.mesh.link = Some(Arc::new(move |c| sent_ref.lock().push(c)));
+
+        // Cold startup with orphan DB row + ring_loaded=true & paired=false cleans orphan row.
+        lib.put_nodes(&[row("orphan", "Old Pi")]).unwrap();
+        w.mesh.rows = lib.nodes().unwrap();
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: false,
+            ring_loaded: true,
+            ..Default::default()
+        })));
+        assert!(lib.nodes().unwrap().is_empty(), "orphan node rows must be cleared on authoritative unpaired snapshot");
+
+        // Join Ring A awaiting ring key, with only an outdated 0.2.4 holder online -> update toast.
+        let mut old_pc = node("old-pc", "Old PC", true);
+        old_pc.view.holder = true;
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_tag: Some("ring-a".into()),
+            ring_loaded: true,
+            my_scope: MeshScope::Owner,
+            awaiting_ring_key: true,
+            outdated_holders: vec!["Old PC".into()],
+            nodes: vec![old_pc],
+            ..Default::default()
+        })));
+        assert_eq!(state.read().mesh.outdated_holders, vec!["Old PC"]);
+        assert!(state.read().mesh.online_holders.is_empty());
+        w.mesh_command(Command::MeshSyncRingKey);
+        assert!(!state.read().mesh.ring_key_sync_busy);
+        assert!(state.read().toasts.iter().any(|t| t.text.contains("Old PC")));
+
+        // Modern holder comes online -> MeshSyncRingKey marks busy and toasts request.
+        let mut new_pc = node("new-pc", "New PC", true);
+        new_pc.view.holder = true;
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_tag: Some("ring-a".into()),
+            ring_loaded: true,
+            my_scope: MeshScope::Owner,
+            awaiting_ring_key: true,
+            online_holders: vec!["New PC".into()],
+            nodes: vec![new_pc.clone()],
+            ..Default::default()
+        })));
+        w.mesh_command(Command::MeshSyncRingKey);
+        assert!(state.read().mesh.ring_key_sync_busy);
+
+        // Ring key arrives -> clears busy and shows success toast.
+        let toasts_before = state.read().toasts.len();
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_tag: Some("ring-a".into()),
+            ring_loaded: true,
+            ring_holder: true,
+            my_scope: MeshScope::Owner,
+            awaiting_ring_key: false,
+            online_holders: vec!["New PC".into()],
+            nodes: vec![new_pc],
+            ..Default::default()
+        })));
+        assert!(!state.read().mesh.ring_key_sync_busy);
+        assert!(state.read().toasts.len() > toasts_before);
+
+        // Direct Ring A -> Ring B switch wipes Ring A's paused/rows and inserts Ring B's peer cleanly.
+        w.mesh.paused.push("new-pc".into());
+        w.mesh_command(Command::MeshUpdate(Box::new(MeshSnapshot {
+            running: true,
+            paired: true,
+            ring_tag: Some("ring-b".into()),
+            ring_loaded: true,
+            ring_holder: true,
+            my_scope: MeshScope::Owner,
+            nodes: vec![node("ring-b-pi", "New Pi", true)],
+            ..Default::default()
+        })));
+        assert!(w.mesh.paused.is_empty(), "direct ring switch must clear previous ring's paused state");
+        let db_ids: Vec<String> = lib.nodes().unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(db_ids, vec!["ring-b-pi"]);
     }
 }

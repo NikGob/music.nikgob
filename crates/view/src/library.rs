@@ -238,6 +238,9 @@ pub struct ArtistCard {
 pub struct ArtistDetail {
     pub card: ArtistCard,
     pub top_tracks: Vec<TrackRow>,
+    /// Library tracks ranked by plays, combined with the artist's streaming
+    /// top tracks. A recording in both lists keeps its library row.
+    pub popular_tracks: Vec<SearchTrack>,
     pub albums: Vec<ReleaseCard>,
     pub singles_eps: Vec<ReleaseCard>,
     pub liked: bool,

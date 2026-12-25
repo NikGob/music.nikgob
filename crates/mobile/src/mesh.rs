@@ -18,6 +18,7 @@ use nikgob_view::{
     free_in, size_in,
 };
 
+use crate::pair::{self, JoinMeCopy, JoinMePlateOpts};
 use crate::parts::{self, PageOut};
 use crate::settings::{self, settings_text, words};
 use crate::{PageFrame, detail, tv_pair};
@@ -35,7 +36,7 @@ pub struct MeshPage {
     forget_open: bool,
     forget_ask: Option<MeshForgetAsk>,
     purge_ask: Option<settings::PurgeAsk>,
-    copied_at: Option<f64>,
+    copied: Option<(JoinMeCopy, f64)>,
 }
 
 fn profile_rank(profile: MeshProfile) -> u8 {
@@ -82,7 +83,7 @@ fn profile_selector(
         note(
             ui,
             words(loc)(
-                "Выберите профиль для телефона",
+                "Выбери профиль для телефона",
                 "Choose a phone storage profile",
             ),
         );
@@ -168,11 +169,11 @@ fn this_mesh_subtitle(mesh: &MeshView, loc: Locale) -> String {
 }
 
 fn guest_tvs(state: &ViewState) -> impl Iterator<Item = &ApiTokenView> {
-    state
-        .api
-        .tokens
-        .iter()
-        .filter(|token| !token.revoked && token.actor == ApiActor::Guest)
+    state.api.tokens.iter().filter(|token| {
+        !token.revoked
+            && token.actor == ApiActor::Guest
+            && !nikgob_view::is_mcp_token(&token.name)
+    })
 }
 
 pub(crate) fn mesh_subtitle(state: &ViewState, loc: Locale) -> String {
@@ -186,6 +187,8 @@ pub(crate) fn mesh_subtitle(state: &ViewState, loc: Locale) -> String {
         t("Запуск Mesh", "Starting Mesh").to_owned()
     } else if !mesh.paired {
         t("Нет связанных устройств", "No paired devices").to_owned()
+    } else if mesh.awaiting_ring_key {
+        mesh_in(loc).awaiting_ring_key_title.to_owned()
     } else if mesh.this.transfer.is_some() || mesh.this.copy.is_some_and(|c| c.done < c.goal) {
         this_mesh_subtitle(mesh, loc)
     } else {
@@ -713,6 +716,7 @@ impl MeshPage {
         let subtitle = this_mesh_subtitle(mesh, loc);
         let mut device = DeviceRow::new("mesh-this", local_name(mesh, loc), &subtitle, node.kind);
         device.playing = state.target.is_none() && state.player.status == Status::Playing;
+        device.guest = mesh.is_guest();
         let row = device.show(
             ui,
             loc,
@@ -748,64 +752,16 @@ impl MeshPage {
                 out.push(cmd);
             }
         }
-        if !mesh.paired
-            && let Some(code) = &mesh.code
-        {
+        if mesh.paired && mesh.awaiting_ring_key {
             ui.add_space(12.0);
-            let s = Theme::get(ui.ctx()).scheme;
-            let now = anim::now(ui.ctx());
-            let copied = self.copied_at.is_some_and(|at| now - at < 2.5);
-            let caption = if copied {
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(250));
-                words(loc)("Скопировано", "Copied")
-            } else {
-                m.this_device_code
-            };
-            let caption = settings_text(
-                ui,
-                caption,
-                TypeRole::LabelLarge.style(),
-                s.on_surface_variant,
-                ui.available_width(),
-            );
-            let digits = settings_text(
-                ui,
-                &tv_pair_dialog::format_six_digits(code).1,
-                TypeRole::DisplaySmall.style(),
-                s.primary,
-                ui.available_width(),
-            );
-            let rect = slot(ui, caption.size().y + digits.size().y + 28.0);
-            let tap = ui.interact(rect, Id::new("mesh-copy-code"), Sense::click());
-            tap.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, m.this_device_code)
-            });
-            paint::container(
-                ui.painter(),
-                rect,
-                Radii::all(16.0),
-                s.surface_container_high,
-                Stroke::NONE,
-            );
-            let x = rect.center().x;
-            ui.painter().galley(
-                pos2(x - caption.size().x * 0.5, rect.top() + 12.0),
-                caption,
-                s.on_surface_variant,
-            );
-            ui.painter().galley(
-                pos2(
-                    x - digits.size().x * 0.5,
-                    rect.bottom() - digits.size().y - 12.0,
-                ),
-                digits,
-                s.primary,
-            );
-            if tap.clicked() {
-                page.copy_text = Some(code.clone());
-                self.copied_at = Some(now);
-                ui.ctx().request_repaint();
+            pair::awaiting_key_block(ui, mesh, loc, out, "mesh-sync-ring-key");
+        }
+        if !mesh.paired && (mesh.join_qr_url.is_some() || mesh.code.is_some()) {
+            ui.add_space(12.0);
+            let opts = JoinMePlateOpts::new("mesh-this-join", pair::recent_copy(ui.ctx(), self.copied));
+            if let Some((kind, value)) = pair::join_me_plate(ui, mesh, loc, opts) {
+                page.copy_text = Some(value);
+                self.copied = Some((kind, anim::now(ui.ctx())));
             }
         }
         if mesh.paired && !node.id.is_empty() {
@@ -906,6 +862,7 @@ fn name_editor(
     ui: &mut Ui,
     loc: Locale,
     name: &mut String,
+    current: &str,
     peer: Option<&str>,
     out: &mut Vec<Command>,
 ) -> bool {
@@ -921,15 +878,16 @@ fn name_editor(
         .id_salt(("mesh-rename", peer))
         .show(ui);
     ui.add_space(12.0);
-    let name = name.trim();
+    let trimmed = name.trim();
+    let changed = !trimmed.is_empty() && trimmed != current.trim();
     let save = Button::new(common_in(loc).save)
         .style(Style::Tonal)
-        .enabled(!name.is_empty())
+        .enabled(changed)
         .id_salt(("mesh-save", peer));
-    if (ui.add(save).clicked() || edit.submitted) && !name.is_empty() {
+    if (ui.add(save).clicked() || edit.submitted) && changed {
         out.push(Command::MeshRename {
             node_id: peer.map(str::to_owned),
-            name: name.to_owned(),
+            name: trimmed.to_owned(),
         });
         edit.response.surrender_focus();
         return true;
@@ -1208,7 +1166,7 @@ impl MeshPage {
         }
         if let Some(name) = &mut self.rename {
             ui.add_space(12.0);
-            if name_editor(ui, loc, name, Some(&node.id), out) {
+            if name_editor(ui, loc, name, &node.name, Some(&node.id), out) {
                 self.rename = None;
             }
         }
@@ -1296,15 +1254,13 @@ impl MeshPage {
             out.push(Command::MeshSetEnabled(on));
         }
         ui.add_space(12.0);
-        name_editor(ui, loc, &mut self.name, None, out);
-        ui.add_space(8.0);
-        ui.add(Divider::new());
-        ui.add_space(8.0);
-        heading(ui, m.security_section);
-        ui.add_space(6.0);
-        note(ui, m.security_hint);
+        name_editor(ui, loc, &mut self.name, local_name(mesh, loc), None, out);
         if mesh.paired {
-            ui.add_space(16.0);
+            ui.add_space(8.0);
+            ui.add(Divider::new());
+            ui.add_space(8.0);
+            heading(ui, m.security_section);
+            ui.add_space(12.0);
             if full_button(
                 ui,
                 Button::new(m.leave_network)
@@ -1392,10 +1348,12 @@ impl MeshPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pair::fixtures::join_ticket;
     use egui::{Event, Pos2};
-    use nikgob_view::{
-        ApiPreset, LangPref, MeshNearbyView, RemoteLink, RemoteTarget,
-    };
+    use nikgob_core::i18n::mesh::{fmt_awaiting_ring_key_from_in, fmt_ring_key_holder_outdated_in};
+    use nikgob_core::i18n::settings_tabs_in;
+    use nikgob_core::mesh_ticket::{pair_deep_link, pair_url};
+    use nikgob_view::{ApiPreset, LangPref, MeshNearbyView, RemoteLink, RemoteTarget};
 
     fn tv() -> ApiTokenView {
         ApiTokenView {
@@ -1561,6 +1519,8 @@ mod tests {
         phone.state.mesh.this.profile = MeshProfile::Full;
         phone.state.downloads.storage.known = true;
         phone.state.downloads.storage.masters = 20 << 20;
+        phone.state.downloads.storage.flac_ready_tracks = 5;
+        phone.state.downloads.storage.flac_ready_bytes = 20 << 20;
         phone.tap(mesh_in(Locale::En).profile_library);
         assert_eq!(
             phone.commands,
@@ -1579,6 +1539,27 @@ mod tests {
             }]
         );
         assert!(!phone.page.has_overlay());
+    }
+
+    #[test]
+    fn profile_downgrade_keeps_unreplaceable_flac_without_a_cleanup_prompt() {
+        let mut phone = Phone::new();
+        phone.state.mesh.this.profile = MeshProfile::Full;
+        let storage = &mut phone.state.downloads.storage;
+        storage.known = true;
+        storage.masters = 20 << 20;
+        storage.flac_unreplaceable_tracks = 1;
+        storage.flac_unreplaceable_bytes = storage.masters;
+        assert_eq!((storage.flac_ready_tracks, storage.flac_convert_tracks), (0, 0));
+        phone.tap(mesh_in(Locale::En).profile_library);
+        assert_eq!(
+            phone.commands,
+            [Command::MeshSetProfile {
+                node_id: "local".into(),
+                profile: MeshProfile::Library,
+            }]
+        );
+        assert!(phone.page.purge_ask.is_none());
     }
 
     #[test]
@@ -1813,15 +1794,113 @@ mod tests {
     }
 
     #[test]
+    fn awaiting_ring_key_shows_holder_or_offline_and_requests_key_sync() {
+        let mut phone = Phone::new();
+        let m = mesh_in(Locale::En);
+        phone.state.mesh.ring_holder = false;
+        phone.state.mesh.awaiting_ring_key = true;
+        phone.state.mesh.online_holders = vec!["Studio PC".into()];
+        phone.settle();
+        assert_eq!(mesh_subtitle(&phone.state, Locale::En), m.awaiting_ring_key_title);
+        assert!(
+            phone
+                .text(&fmt_awaiting_ring_key_from_in(Locale::En, "Studio PC"))
+                .is_some()
+        );
+        phone.tap(m.sync_ring_key_btn);
+        assert_eq!(phone.commands, [Command::MeshSyncRingKey]);
+
+        phone.state.mesh.online_holders.clear();
+        phone.settle();
+        assert!(phone.text(m.awaiting_ring_key_offline).is_some());
+    }
+
+    #[test]
+    fn this_device_shows_outdated_holders_and_blocks_repeated_key_requests() {
+        let mut phone = Phone::new();
+        let loc = Locale::En;
+        let m = mesh_in(loc);
+        let mesh = &mut phone.state.mesh;
+        mesh.ring_holder = false;
+        mesh.awaiting_ring_key = true;
+        mesh.online_holders = vec!["Studio PC".into()];
+        mesh.outdated_holders = vec!["Laptop".into()];
+        mesh.ring_key_sync_busy = true;
+        let outdated = fmt_ring_key_holder_outdated_in(loc, "Laptop");
+        phone.tap(m.sync_ring_key_btn);
+        assert!(phone.commands.is_empty());
+        assert!(phone.text(m.ring_key_sync_requested).is_some());
+        assert!(phone.text(&fmt_awaiting_ring_key_from_in(loc, "Studio PC")).is_some());
+        assert!(phone.text(&outdated).is_some());
+
+        phone.state.mesh.online_holders.clear();
+        phone.state.mesh.ring_key_sync_busy = false;
+        phone.tap(m.sync_ring_key_btn);
+        assert_eq!(phone.commands, [Command::MeshSyncRingKey]);
+        assert!(phone.text(&outdated).is_some());
+        assert!(phone.text(m.awaiting_ring_key_offline).is_none());
+        assert!(phone.text(m.ring_key_sync_requested).is_none());
+    }
+
+    #[test]
+    fn unpaired_join_qr_copies_share_link_and_settings_hides_security_when_unpaired() {
+        let mut phone = Phone::new();
+        let m = mesh_in(Locale::En);
+        phone.state.mesh.paired = false;
+        let ticket = join_ticket();
+        phone.state.mesh.join_qr_url = Some(pair_url(&ticket));
+        phone.state.mesh.join_deep_link = Some(pair_deep_link(&ticket));
+        phone.tap(m.qr_join_copy_link);
+        assert_eq!(phone.copied, Some(pair_url(&ticket)));
+        phone.draw(vec![]);
+        assert!(phone.text(settings_tabs_in(Locale::En).copied).is_some());
+        assert!(phone.text(m.copy_offline_link).is_none());
+
+        phone.settings();
+        phone.settle();
+        assert!(phone.text(m.security_section).is_none());
+        assert!(phone.text(m.security_hint).is_none());
+        // Save stays disabled while the name is unchanged.
+        phone.tap(common_in(Locale::En).save);
+        assert!(phone.commands.is_empty());
+        phone.page.name = "Travel phone".into();
+        phone.tap(common_in(Locale::En).save);
+        assert_eq!(
+            phone.commands,
+            [Command::MeshRename {
+                node_id: None,
+                name: "Travel phone".into(),
+            }]
+        );
+    }
+
+    #[test]
     fn zero_elision_at_360dp_in_ru_and_en() {
         for lang in [LangPref::Ru, LangPref::En] {
-            for (enabled, paired) in [(true, true), (true, false), (false, false)] {
+            for (enabled, paired, awaiting_key) in [
+                (true, true, false),
+                (true, true, true),
+                (true, false, false),
+                (false, false, false),
+            ] {
                 let mut phone = Phone::new();
                 phone.state.prefs.language = lang;
                 let mesh = &mut phone.state.mesh;
                 mesh.enabled = enabled;
                 mesh.paired = paired;
+                mesh.ring_holder = paired && !awaiting_key;
+                mesh.awaiting_ring_key = awaiting_key;
+                if awaiting_key {
+                    mesh.online_holders = vec!["Desktop".into()];
+                    mesh.outdated_holders = vec!["Living room laptop".into()];
+                    mesh.ring_key_sync_busy = true;
+                }
                 mesh.code = Some("042917".into());
+                if !paired {
+                    let ticket = join_ticket();
+                    mesh.join_qr_url = Some(pair_url(&ticket));
+                    mesh.join_deep_link = Some(pair_deep_link(&ticket));
+                }
                 mesh.this.name = "Длинное имя телефона для проверки переноса".into();
                 mesh.nodes.push(MeshNodeView {
                     scope: MeshScope::Guest,
@@ -1834,7 +1913,27 @@ mod tests {
                     ..Default::default()
                 });
                 phone.state.api.tokens.push(tv());
+                phone.state.api.tokens.push(ApiTokenView {
+                    id: "mcp-guest".into(),
+                    name: nikgob_view::mcp_token_name("Claude Desktop"),
+                    preset: ApiPreset::Control,
+                    actor: ApiActor::Guest,
+                    created_ms: 0,
+                    last_used_ms: None,
+                    revoked: false,
+                    hash: String::new(),
+                });
                 phone.draw(vec![]);
+                assert!(phone.text("MCP: Claude Desktop").is_none());
+                let m = mesh_in(phone.state.prefs.resolved_locale());
+                if enabled && !paired {
+                    assert!(phone.text("042 917").is_some());
+                    assert!(phone.text(m.join_me_qr_hint).is_some());
+                    assert!(phone.text(m.copy_ticket).is_none());
+                }
+                if awaiting_key {
+                    assert!(phone.text(m.ring_key_sync_requested).is_some());
+                }
                 assert!(
                     phone
                         .text(mesh_in(phone.state.prefs.resolved_locale()).add_device)
@@ -1844,7 +1943,7 @@ mod tests {
                     if let egui::Shape::Text(txt) = &shape.shape {
                         assert!(
                             !txt.galley.elided,
-                            "{lang:?} {enabled} {paired}: {}",
+                            "{lang:?} {enabled} {paired} {awaiting_key}: {}",
                             txt.galley.text()
                         );
                         let bounds = txt.galley.rect.translate(txt.pos.to_vec2());

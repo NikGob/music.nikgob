@@ -373,12 +373,11 @@ fn saved_from_youtube_is_a_low_quality_file_of_the_same_track() {
     let src = lib.active_source(track).unwrap().unwrap();
     assert_eq!(src.quality_score, score::SAVED_STREAM);
     assert_eq!(src.origin, nikgob_core::model::SourceOrigin::Stream);
-    wait_until("the item back to searching", || {
-        wish_status(&lib, track) == Some(WishlistStatus::NoTorrent)
+    wait_until("the item done without lossless download sources", || {
+        wish_status(&lib, track) == Some(WishlistStatus::Done)
     });
     let item = lib.get_wishlist_item(item.id).unwrap().unwrap();
-    // Kept as a code, rendered in the UI's language («Есть копия с YouTube…»).
-    assert_eq!(item.note.as_deref(), Some("has_copy"));
+    assert_eq!(item.note.as_deref(), Some("done"));
     assert!(!r.cfg.downloads_dir.join(".youtube").join("yt-gruppa-2.wav").exists(), "temp file gone");
 }
 

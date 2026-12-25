@@ -51,6 +51,11 @@ describe('Mesh pairing page', () => {
 		assert.deepEqual(html.match(/<script\b[^>]*>/g), [`<script nonce="${nonce}">`]);
 		assert.deepEqual(html.match(/<style\b[^>]*>/g), [`<style nonce="${nonce}">`]);
 		assert.doesNotMatch(html, /\b(?:src|href)=|\b(?:fetch|sendBeacon|XMLHttpRequest)\b|\.innerHTML/);
+		assert.doesNotMatch(html, /location\.search|URLSearchParams|TextDecoder/);
+		assert.match(html, /<h1 id="title">Pair your devices<\/h1>/);
+		assert.match(html, /<p id="subtitle" hidden><\/p>/);
+		assert.match(html, /<\/svg><span id="copy-label">/);
+		assert.match(html, /<\/svg><span id="validity-text">The link is valid for 15 minutes\.<\/span>/);
 
 		const head = await request('/pair', { method: 'HEAD' });
 		assert.notEqual(assertPairHeaders(head), nonce);
@@ -60,7 +65,7 @@ describe('Mesh pairing page', () => {
 
 	it('ignores query tickets, injected markup and language overrides', async (t) => {
 		const request = await serve(t);
-		const secret = 'nkm1secret12345678901234567890';
+		const secret = encodeJoin(joinBytes(Buffer.from('Private device')));
 		const injection = '</script><img src=x onerror=alert(1)>';
 		const clean = await request('/pair');
 		const dirty = await request(`/pair?t=${secret}&lang=ru&x=${encodeURIComponent(injection)}`);
@@ -96,21 +101,38 @@ describe('Mesh pairing page', () => {
 
 const ipv4 = [4, 192, 168, 0, 10, 0xb8, 0x74];
 const ipv6 = [6, 0xfe, 0x80, ...Array(13).fill(0), 1, 0xb8, 0x74];
+const ipv4ZeroPort = [4, 192, 168, 0, 10, 0, 0];
+const ipv6ZeroPort = [6, 0xfe, 0x80, ...Array(13).fill(0), 1, 0, 0];
 
 function ticketBytes(...addresses) {
-	return [1, ...Array(64).fill(0), addresses.length, ...addresses.flat()];
+	return [1, ...Array(31).fill(0), 1, ...Array(32).fill(0), addresses.length, ...addresses.flat()];
 }
 
-function encodeTicket(bytes) {
+function joinBytes(name = [], ...addresses) {
+	const node = [...Array(31).fill(0), 1];
+	const code = Buffer.from('012349');
+	const expires = [0, 0, 1, 0xa2, 0xf0, 0x11, 0x22, 0x33];
+	return [1, ...node, ...code, ...expires, addresses.length, ...addresses.flat(), name.length, ...name];
+}
+
+function encodeJoin(bytes) {
+	return encodeTicket(bytes, 'nkj1');
+}
+
+function encodeTicket(bytes, prefix = 'nkm1') {
 	const alphabet = 'abcdefghijklmnopqrstuvwxyz234567';
 	const bits = bytes.map((byte) => byte.toString(2).padStart(8, '0')).join('');
-	return 'nkm1' + bits.replace(/.{1,5}/g, (group) => alphabet[parseInt(group.padEnd(5, '0'), 2)]);
+	return prefix + bits.replace(/.{1,5}/g, (group) => alphabet[parseInt(group.padEnd(5, '0'), 2)]);
 }
 
 // Run the actual inline script with only the browser capabilities the page needs.
 function runPage(html, hash, { clipboard, search = '', blockHistory = false, beforeLoad } = {}) {
 	const elements = {
-		scan: { hidden: false },
+		title: {},
+		subtitle: { hidden: true },
+		'copy-label': {},
+		'validity-text': {},
+		scan: { hidden: false, textContent: html.match(/<p id="scan">([^<]+)<\/p>/)[1] },
 		open: { hidden: true, removeAttribute(name) { delete this[name]; } },
 		copy: { hidden: true, disabled: true, focus() {}, addEventListener(name, fn) { this[name] = fn; } },
 		status: {}
@@ -167,12 +189,12 @@ function runPage(html, hash, { clipboard, search = '', blockHistory = false, bef
 	};
 }
 
-describe('Mesh invitation in the browser', () => {
+describe('Mesh pairing in the browser', () => {
 	it('keeps links and copy disabled for missing or invalid fragments, even with a valid query ticket', async (t) => {
 		const request = await serve(t);
 		const ticket = encodeTicket(ticketBytes());
 		const html = await (await request('/pair?t=' + ticket, { headers: { 'Accept-Language': 'ru' } })).text();
-		assert.ok(html.includes('Отсканируй QR-код приглашения из music.nikgob'));
+		assert.ok(html.includes('Отсканируй QR-код из раздела Mesh в music.nikgob'));
 		assert.match(html, /<a id="open" hidden>/);
 		assert.match(html, /<button id="copy"[^>]*hidden disabled>/);
 		for (const hash of [
@@ -192,16 +214,20 @@ describe('Mesh invitation in the browser', () => {
 		}
 	});
 
-	it('rejects invalid versions, incomplete or extra bytes and malformed address records', async (t) => {
+	it('rejects invalid versions, zero keys, zero ports, incomplete or extra bytes and malformed address records', async (t) => {
 		const request = await serve(t);
 		const html = await (await request('/pair')).text();
 		const header = ticketBytes();
 		for (const bytes of [
 			[0, ...header.slice(1)],
 			[2, ...header.slice(1)],
+			[1, ...Array(64).fill(0), 0],
 			header.slice(0, -1),
 			[...header, 0],
 			ticketBytes([]),
+			ticketBytes(ipv4ZeroPort),
+			ticketBytes(ipv6ZeroPort),
+			ticketBytes(ipv4, ipv6ZeroPort),
 			ticketBytes(ipv4).slice(0, -1),
 			ticketBytes(ipv4, ipv6).slice(0, -1),
 			ticketBytes([5, ...ipv4.slice(1)]),
@@ -216,16 +242,133 @@ describe('Mesh invitation in the browser', () => {
 		}
 	});
 
-	it('rejects redundant base32 symbols and nonzero unused bits', async (t) => {
+	it('ignores a valid join-me query and clears it before load, even alongside a fragment', async (t) => {
+		const request = await serve(t);
+		const join = encodeJoin(joinBytes());
+		const search = '?t=' + join;
+		const html = await (await request('/pair' + search)).text();
+		assert.ok(!html.includes(join));
+		const page = runPage(html, '', { search });
+		assert.equal(page.location.search, '');
+		assert.equal(page.open.hidden, true);
+		assert.equal(page.copy.hidden, true);
+		assert.equal(page.copy.disabled, true);
+		assert.deepEqual(page.attempts, []);
+		const invite = encodeTicket(ticketBytes());
+		const both = runPage(html, '#' + invite, { search });
+		assert.equal(both.location.search, '');
+		assert.equal(both.hashBeforeLoad, '');
+		assert.deepEqual(both.attempts, ['nikgob://pair?t=' + invite]);
+	});
+
+	it('rejects malformed join-me headers, addresses, zero ports, name lengths and extra data', async (t) => {
 		const request = await serve(t);
 		const html = await (await request('/pair')).text();
-		const ticket = encodeTicket(ticketBytes());
-		for (const invalid of [ticket + 'a', ticket.slice(0, -1) + 'b']) {
-			const page = runPage(html, '#' + invalid);
-			assert.equal(page.hashBeforeLoad, '');
+		const empty = joinBytes();
+		for (const bytes of [
+			empty.with(0, 0), empty.with(0, 2), empty.with(32, 0),
+			empty.with(33, 0x2f), empty.with(36, 0), empty.with(38, 0x3a),
+			joinBytes([], ipv4ZeroPort), joinBytes([], ipv6ZeroPort),
+			joinBytes([], ...Array(9).fill(ipv4)), joinBytes([], ipv4).with(48, 5),
+			empty.slice(0, 47), empty.slice(0, 48), joinBytes([], ipv4).slice(0, -1),
+			joinBytes([], ipv4).slice(0, -2), joinBytes([], ipv4, ipv6).slice(0, -4),
+			joinBytes(Array(64).fill(0x61)), joinBytes([0x61]).slice(0, -1), [...empty, 0]
+		]) {
+			const page = runPage(html, '#' + encodeJoin(bytes));
+			assert.deepEqual(page.attempts, [], bytes.join(','));
 			assert.equal(page.open.href, undefined);
 			assert.equal(page.copy.disabled, true);
-			assert.deepEqual(page.attempts, []);
+		}
+	});
+
+	it('rejects ASCII/C1 controls and malformed UTF-8 device names without browser decoding APIs', async (t) => {
+		const request = await serve(t);
+		const html = await (await request('/pair')).text();
+		for (const name of [
+			[0], [0x61, 0x1f], [0x7f], [0x80], [0xbf], [0xff],
+			[0xc2, 0x80], [0xc2, 0x85], [0xc2, 0x9f], [0x61, 0xc2, 0x90],
+			[0xc0, 0x80], [0xc1, 0xbf], [0xe0, 0x9f, 0xbf], [0xf0, 0x8f, 0xbf, 0xbf],
+			[0xed, 0xa0, 0x80], [0xed, 0xbf, 0xbf], [0xf4, 0x90, 0x80, 0x80], [0xf5, 0x80, 0x80, 0x80],
+			[0xc2], [0xe2, 0x82], [0xf0, 0x9f, 0x8e], [0xc2, 0x61], [0xe2, 0x82, 0x61], [0xf0, 0x90, 0x80, 0x61]
+		]) {
+			const page = runPage(html, '#' + encodeJoin(joinBytes(name, ipv6)));
+			assert.deepEqual(page.attempts, [], name.join(','));
+			assert.equal(page.open.href, undefined);
+			assert.equal(page.copy.disabled, true);
+		}
+	});
+
+	it('rejects padding, redundant base32 symbols and nonzero unused bits in both kinds', async (t) => {
+		const request = await serve(t);
+		const html = await (await request('/pair')).text();
+		// With 50 bytes, an extra zero symbol leaves five unused bits and no extra byte.
+		const redundant = runPage(html, '#' + encodeJoin(joinBytes([0x61])) + 'a');
+		assert.equal(redundant.open.href, undefined);
+		assert.deepEqual(redundant.attempts, []);
+		for (const ticket of [encodeTicket(ticketBytes()), encodeJoin(joinBytes())]) {
+			for (const invalid of [ticket + '=', ticket + 'a', ticket.slice(0, -1) + 'b', ticket + '&x=1']) {
+				const page = runPage(html, '#' + invalid);
+				assert.equal(page.hashBeforeLoad, '');
+				assert.equal(page.open.href, undefined);
+				assert.equal(page.copy.disabled, true);
+				assert.deepEqual(page.attempts, []);
+			}
+		}
+	});
+
+	it('switches trusted titles, subtitles, labels and validity on load and hash changes in both languages', async (t) => {
+		const request = await serve(t);
+		const invite = encodeTicket(ticketBytes());
+		const join = encodeJoin(joinBytes(Buffer.from('Untrusted <b>name</b>')));
+		for (const lang of ['ru', 'en']) {
+			const html = await (await request('/pair', { headers: { 'Accept-Language': lang } })).text();
+			const ru = lang === 'ru';
+			const page = runPage(html, '#' + join);
+			const check = (ticket, title, subtitle, label, validity) => {
+				assert.equal(page.title.textContent, title);
+				assert.equal(page.subtitle.textContent, subtitle);
+				assert.equal(page.subtitle.hidden, !ticket);
+				assert.equal(page['copy-label'].textContent, label);
+				assert.equal(page['validity-text'].textContent, validity);
+				assert.equal(page.scan.hidden, Boolean(ticket));
+				assert.equal(page.open.hidden, !ticket);
+				assert.equal(page.open.href, ticket ? 'nikgob://pair?t=' + ticket : undefined);
+				assert.equal(page.copy.hidden, !ticket);
+				assert.equal(page.copy.disabled, !ticket);
+				assert.equal(page.location.hash, '');
+				assert.equal(page.status.textContent, '');
+			};
+			const checkJoin = () => check(join,
+				ru ? 'Добавить устройство в Mesh-сеть' : 'Add this device to your Mesh network',
+				ru ? 'Открой music.nikgob на устройстве из твоей Mesh-сети, чтобы добавить это устройство.'
+					: 'Open music.nikgob on a device in your Mesh network to add this device.',
+				ru ? 'Скопировать код подключения' : 'Copy pairing code',
+				ru ? 'Код подключения действует 15 минут.' : 'The pairing code is valid for 15 minutes.'
+			);
+			const checkInvite = () => check(invite,
+				ru ? 'Войти в Mesh-сеть' : 'Join a Mesh network',
+				ru ? 'Открой music.nikgob, чтобы присоединить это устройство к Mesh-сети.'
+					: 'Open music.nikgob to join this device to the Mesh network.',
+				ru ? 'Скопировать приглашение' : 'Copy invitation',
+				ru ? 'Приглашение действует 15 минут.' : 'The invitation is valid for 15 minutes.'
+			);
+			const checkDefault = () => check(null, ru ? 'Связать устройства' : 'Pair your devices', '', '',
+				ru ? 'Ссылка действует 15 минут.' : 'The link is valid for 15 minutes.'
+			);
+			assert.equal(page.scan.textContent, ru
+				? 'Отсканируй QR-код из раздела Mesh в music.nikgob' : 'Scan a Mesh QR code from music.nikgob');
+			checkJoin();
+			page.changeHash('#' + invite);
+			checkInvite();
+			page.changeHash('#' + join);
+			checkJoin();
+			page.changeHash('#bad');
+			checkDefault();
+			page.changeHash('#' + invite);
+			checkInvite();
+			page.changeHash('');
+			checkDefault();
+			assert.deepEqual(page.attempts, ['nikgob://pair?t=' + join]);
 		}
 	});
 
@@ -233,7 +376,7 @@ describe('Mesh invitation in the browser', () => {
 		const request = await serve(t);
 		const html = await (await request('/pair')).text();
 		const first = encodeTicket(ticketBytes(ipv4));
-		const next = encodeTicket(ticketBytes(ipv6));
+		const next = encodeJoin(joinBytes([], ipv6));
 		const page = runPage(html, '#' + first);
 		await page.copy.click();
 		page.changeHash('#bad');
@@ -256,7 +399,7 @@ describe('Mesh invitation in the browser', () => {
 		const request = await serve(t);
 		const html = await (await request('/pair')).text();
 		const first = encodeTicket(ticketBytes());
-		const next = encodeTicket(ticketBytes(ipv4));
+		const next = encodeJoin(joinBytes([], ipv4));
 		const page = runPage(html, '#' + first, {
 			beforeLoad(window) {
 				window.location.hash = '#' + next;
@@ -277,8 +420,17 @@ describe('Mesh invitation in the browser', () => {
 	it('normalizes valid fragments, tries once and preserves manual opening and copying when blocked', async (t) => {
 		const request = await serve(t);
 		const html = await (await request('/pair')).text();
-		for (const bytes of [ticketBytes(), ticketBytes(ipv4, ipv6), ticketBytes(...Array(8).fill(ipv6))]) {
-			const ticket = encodeTicket(bytes);
+		const joins = [
+			joinBytes(),
+			joinBytes(Buffer.from('Laptop'), ipv4),
+			joinBytes(Buffer.from('Плеер 音楽 🎵'), ipv4, ipv6),
+			joinBytes(Buffer.from('音'.repeat(21)), ...Array(8).fill(ipv6)),
+			joinBytes(Buffer.from('\u00a0\u07ff\u0800\ud7ff\ue000\uffff\u{10000}\u{10ffff}'))
+		];
+		for (const ticket of [
+			encodeTicket(ticketBytes()), encodeTicket(ticketBytes(ipv4, ipv6)),
+			encodeTicket(ticketBytes(...Array(8).fill(ipv6))), ...joins.map(encodeJoin)
+		]) {
 			const written = [];
 			const clipboard = { writeText: async (value) => written.push(value) };
 			const page = runPage(html, '# ' + ticket.toUpperCase() + ' ', { clipboard });
@@ -296,6 +448,29 @@ describe('Mesh invitation in the browser', () => {
 			assert.deepEqual(page.replacements, [[null, '', '/pair']]);
 			assert.deepEqual(page.fallback, []);
 			assert.equal(page.status.textContent, 'Copied');
+		}
+	});
+
+	it('accepts #t= and #ticket= fragment prefixes alongside bare ticket fragments', async (t) => {
+		const request = await serve(t);
+		const html = await (await request('/pair')).text();
+		const invite = encodeTicket(ticketBytes(ipv4));
+		const join = encodeJoin(joinBytes(Buffer.from('Phone'), ipv6));
+		for (const [hash, expected] of [
+			[`#t=${invite}`, invite],
+			[`#T=${invite.toUpperCase()}`, invite],
+			[`#ticket=${join}`, join],
+			[`#TICKET=${join.toUpperCase()}`, join]
+		]) {
+			const page = runPage(html, hash);
+			assert.equal(page.hashBeforeLoad, '');
+			assert.equal(page.open.href, 'nikgob://pair?t=' + expected);
+			assert.deepEqual(page.attempts, ['nikgob://pair?t=' + expected]);
+		}
+		for (const invalid of [`#t=t=${invite}`, '#t=', '#ticket=', `#t=${invite}&extra=1`]) {
+			const page = runPage(html, invalid);
+			assert.equal(page.open.href, undefined);
+			assert.deepEqual(page.attempts, []);
 		}
 	});
 

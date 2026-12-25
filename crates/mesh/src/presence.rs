@@ -7,11 +7,21 @@
 use nikgob_view::{ApiActor, MeshCopy, MeshKind, MeshPlaying, MeshProfile, MeshScope, MeshStorage, MeshTransfer, PlaylistId, Status, SyncedGuestToken, TrackRow, ViewState};
 use serde::{Deserialize, Serialize};
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Presence {
     pub name: String,
     pub kind: MeshKind,
     pub version: String,
+    /// Accepts key requests, graceful disconnects and unknown control frames.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ctl_ext: bool,
+    /// Best-effort goodbye for peers without control extensions.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub leaving: bool,
     pub storage: Option<MeshStorage>,
     /// What this device's replica plan gives it and how much of that it
     /// holds now (none: it keeps no copies, or has no plan yet).
@@ -153,6 +163,7 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         .iter()
         .filter(|t| {
             t.actor == ApiActor::Guest
+                && !nikgob_view::is_mcp_token(&t.name)
                 && !t.id.is_empty()
                 && !t.hash.is_empty()
                 && !st.api.pending_token_ids.iter().any(|p| p == &t.id)
@@ -170,6 +181,8 @@ pub fn of_view(st: &ViewState, name: &str, kind: MeshKind, version: &str, now_ms
         name: name.to_owned(),
         kind,
         version: version.to_owned(),
+        ctl_ext: true,
+        leaving: false,
         storage,
         copy: None,
         playing,
@@ -211,7 +224,9 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
     if old.name != new.name || old.kind != new.kind || old.version != new.version || old.storage != new.storage || old.copy != new.copy {
         return true;
     }
-    if old.holder != new.holder
+    if old.ctl_ext != new.ctl_ext
+        || old.leaving != new.leaving
+        || old.holder != new.holder
         || old.assign != new.assign
         || old.pause != new.pause
         || old.addrs != new.addrs
@@ -239,6 +254,21 @@ pub fn differs(old: &Presence, new: &Presence) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_capabilities_are_optional_and_changes_are_published() {
+        let legacy = serde_json::to_value(Presence::default()).unwrap();
+        assert!(legacy.get("ctl_ext").is_none() && legacy.get("leaving").is_none());
+        let old: Presence = serde_json::from_value(legacy).unwrap();
+        assert!(!old.ctl_ext && !old.leaving);
+        let current = of_view(&ViewState::default(), "PC", MeshKind::Pc, "0.2.6", 0);
+        assert!(current.ctl_ext && !current.leaving);
+        assert!(differs(&old, &Presence { ctl_ext: true, ..old.clone() }));
+        let bye = Presence { leaving: true, ..current.clone() };
+        assert!(differs(&current, &bye));
+        let back: Presence = serde_json::from_slice(&serde_json::to_vec(&bye).unwrap()).unwrap();
+        assert_eq!(back, bye);
+    }
 
     fn playing(pos: i64, at: i64, rate: f32) -> Presence {
         Presence {
@@ -436,5 +466,35 @@ mod tests {
         let gp = of_view(&st, "TV", MeshKind::Tv, "0.2.4", 1);
         assert!(!gp.holder);
         assert!(gp.assign.is_empty());
+    }
+
+    #[test]
+    fn localhost_mcp_guest_tokens_are_excluded_from_mesh_tv_gossip() {
+        let mut st = ViewState::default();
+        st.api.tokens = vec![
+            nikgob_view::ApiTokenView {
+                id: "tv_1".into(),
+                name: "Living Room TV".into(),
+                preset: nikgob_core::settings::ApiPreset::Full,
+                actor: ApiActor::Guest,
+                created_ms: 100,
+                last_used_ms: None,
+                revoked: false,
+                hash: "aa".repeat(32),
+            },
+            nikgob_view::ApiTokenView {
+                id: "mcp_1".into(),
+                name: nikgob_view::mcp_token_name("Claude Desktop"),
+                preset: nikgob_core::settings::ApiPreset::Control,
+                actor: ApiActor::Guest,
+                created_ms: 200,
+                last_used_ms: None,
+                revoked: false,
+                hash: "bb".repeat(32),
+            },
+        ];
+        let p = of_view(&st, "PC", MeshKind::Pc, "0.2.6", 1);
+        let ids: Vec<&str> = p.guest_tokens.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["tv_1"]);
     }
 }

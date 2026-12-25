@@ -28,6 +28,8 @@ pub struct Resolver {
     releases_can_get_better: Option<HashSet<ReleaseId>>,
     better: Option<CoverCache>,
     hd: Option<CoverCache>,
+    web_covers: Option<CoverCache>,
+    yt_release_covers: Option<HashMap<ReleaseId, String>>,
     hd_seen: u64,
     copies: Option<HashMap<String, PathBuf>>,
     lib: Library,
@@ -203,6 +205,8 @@ impl Resolver {
             releases_can_get_better: None,
             better: None,
             hd: None,
+            web_covers: None,
+            yt_release_covers: None,
             hd_seen: 0,
             copies: None,
             photos: None,
@@ -226,6 +230,8 @@ impl Resolver {
             releases_can_get_better: None,
             better: None,
             hd: None,
+            web_covers: None,
+            yt_release_covers: None,
             hd_seen: 0,
             copies: None,
             photos: None,
@@ -264,6 +270,8 @@ impl Resolver {
             self.releases_can_get_better = None;
             self.better = None;
             self.hd = None;
+            self.web_covers = None;
+            self.yt_release_covers = None;
             self.copies = None;
             self.artist_covers = None;
         }
@@ -306,9 +314,28 @@ impl Resolver {
         (!url.is_empty()).then(|| url.clone())
     }
 
+    fn web_cover_url(&mut self, id: ReleaseId) -> Option<String> {
+        let prefix = nikgob_library::RELEASE_WEB_COVER_PREFIX;
+        let cache = self.web_covers.get_or_insert_with(|| self.lib.cache_prefix(prefix).unwrap_or_default());
+        let (_, url) = cache.get(&format!("{prefix}{id}"))?;
+        nikgob_library::is_web_ref(url).then(|| url.clone())
+    }
+
+    fn yt_release_cover_url(&mut self, id: ReleaseId) -> Option<String> {
+        let cache = self.yt_release_covers.get_or_insert_with(|| self.lib.release_youtube_covers().unwrap_or_default());
+        cache.get(&id).map(|video| format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg"))
+    }
+
+    fn fallback_cover(&mut self, id: ReleaseId, better: Option<String>) -> Option<v::Cover> {
+        better.or_else(|| self.hd_url(id))
+            .or_else(|| self.web_cover_url(id))
+            .or_else(|| self.yt_release_cover_url(id))
+            .map(v::Cover::web)
+    }
+
     fn local_cover(&mut self, id: ReleaseId, reference: &str) -> Option<PathBuf> {
         let path = self.path(reference);
-        if path.exists() {
+        if path.is_file() {
             return Some(path);
         }
         let copies = self.copies.get_or_insert_with(|| self.lib.local_pictures("release").unwrap_or_default());
@@ -327,7 +354,7 @@ impl Resolver {
         let better = cache.get(&crate::better_covers::Target::Release(id).key())
             .and_then(|(_, value)| crate::better_covers::cached_url(value, cover_ref));
         let cover = match cover_ref {
-            None => better.map(v::Cover::web),
+            None => self.fallback_cover(id, better),
             // A stream album's cover (or real art found for a poor thumbnail) until a file brings one.
             Some(r) if nikgob_library::is_web_ref(r) => Some(v::Cover::web(better.unwrap_or_else(|| r.to_owned()))),
             Some(r) => {
@@ -344,7 +371,7 @@ impl Resolver {
                         Some(v::Cover { ambient, path, seed: seeds.get(&id).copied() })
                     }
                 } else {
-                    better.or_else(|| self.hd_url(id)).map(v::Cover::web)
+                    self.fallback_cover(id, better)
                 }
             }
         };
@@ -525,9 +552,6 @@ impl Resolver {
             // the video's own picture. So has a song YouTube Music named no
             // album for (its top search result) until its details come: its
             // picture is the album art between black bars, cut out on load.
-            // When a release's local desktop cover has not synced yet,
-            // `cover_for` returns `None` so tracks with a YouTube source
-            // still show their track/YouTube art instead of a missing path.
             cover: self.cover_for(r.release_id, r.cover_ref.as_deref()).or_else(|| {
                 let art = r
                     .is_clip()
@@ -536,7 +560,12 @@ impl Resolver {
                 if let Some(url) = art {
                     return Some(v::Cover::web(url));
                 }
-                let video = r.youtube_id.as_deref()?;
+                let video = r.youtube_id.clone().or_else(|| {
+                    r.release_id
+                        .is_none()
+                        .then(|| self.lib.track_youtube_locator(r.id).ok().flatten())
+                        .flatten()
+                })?;
                 Some(v::Cover::web(format!("https://i.ytimg.com/vi/{video}/hqdefault.jpg")))
             }),
             clip,
@@ -842,6 +871,7 @@ impl Resolver {
             }
         }
         let (latin, character) = self.latin_name(a.id, &a.name);
+        let top_tracks: Vec<_> = top.iter().map(|t| self.track_in(t, loc)).collect();
         v::ArtistDetail {
             card: v::ArtistCard {
                 id: a.id,
@@ -852,7 +882,8 @@ impl Resolver {
                 latin,
                 character,
             },
-            top_tracks: top.iter().map(|t| self.track_in(t, loc)).collect(),
+            popular_tracks: top_tracks.iter().cloned().map(v::SearchTrack::Library).collect(),
+            top_tracks,
             albums,
             singles_eps: singles,
             liked,
@@ -1300,7 +1331,7 @@ mod tests {
         let row = lib.get_track_row(t.id).unwrap().unwrap();
 
         let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
-        assert!(res.release_cover(r.id).is_none());
+        assert_eq!(res.release_cover(r.id).unwrap().web_url(), Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
         let cover = res.track(&row).cover.expect("YouTube fallback cover");
         assert_eq!(cover.web_url(), Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"));
 
@@ -1312,6 +1343,90 @@ mod tests {
         res.invalidate();
         let cover = res.track(&row).cover.expect("synced local cover");
         assert_eq!(cover.file(), Some(synced.as_path()));
+    }
+
+    #[test]
+    fn missing_desktop_art_uses_inactive_youtube_then_album_art_until_sync() {
+        use nikgob_core::model::{ArtistCredit, Track};
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let credit = ArtistCredit::single("9mice, Kai Angel", None);
+        let reference = "9mice, Kai Angel/2024 - Heavy Metal 2/cover.jpg";
+        let mut r = Release::new("Heavy Metal 2", credit.clone());
+        r.cover_ref = Some(reference.into());
+        let r = lib.upsert_release(&r).unwrap();
+        let mut t = Track::new("2017", credit);
+        t.release_id = Some(r.id);
+        let t = lib.upsert_track(&t).unwrap();
+        lib.add_source(&Source::new(t.id, SourceKind::Youtube, "video-2017", Codec::Opus)).unwrap();
+        lib.add_source(&Source::new(t.id, SourceKind::LocalFile, "2017.opus", Codec::Opus)).unwrap();
+        let row = lib.get_track_row(t.id).unwrap().unwrap();
+        assert!(row.has_local && row.youtube_id.is_none());
+        assert_eq!(lib.track_youtube_locator(t.id).unwrap().as_deref(), Some("video-2017"));
+        let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
+        let yt = "https://i.ytimg.com/vi/video-2017/hqdefault.jpg";
+        assert_eq!(res.release_cover(r.id).unwrap().web_url(), Some(yt));
+        assert_eq!(res.track(&row).cover.unwrap().web_url(), Some(yt));
+        let mut fork = res.fork();
+        assert_eq!(fork.release_cover(r.id).unwrap().web_url(), Some(yt));
+
+        let url = "https://cdn.example/heavy-metal-2.jpg";
+        assert!(!lib.remember_release_web_cover(r.id, reference).unwrap());
+        assert!(lib.remember_release_web_cover(r.id, url).unwrap());
+        assert!(!lib.remember_release_web_cover(r.id, url).unwrap());
+        assert_eq!(lib.get_release(r.id).unwrap().unwrap().cover_ref.as_deref(), Some(reference));
+        res.invalidate();
+        assert_eq!(res.release_cover(r.id).unwrap().web_url(), Some(url));
+        assert_eq!(fork.track(&row).cover.unwrap().web_url(), Some(url));
+
+        let synced = dir.path().join("synced.jpg");
+        std::fs::write(&synced, [0xFF, 0xD8, 0xFF]).unwrap();
+        lib.put_picture("release", &r.id.to_string(), reference, Some(("h2", synced.as_path()))).unwrap();
+        res.invalidate();
+        assert_eq!(res.track(&row).cover.unwrap().file(), Some(synced.as_path()));
+        assert_eq!(fork.release_cover(r.id).unwrap().file(), Some(synced.as_path()));
+    }
+
+    #[test]
+    fn youtube_clip_sources_never_become_release_or_track_fallback_covers() {
+        use nikgob_core::model::{ArtistCredit, Track, score};
+        let lib = Library::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let credit = ArtistCredit::single("Artist", None);
+        let r = lib.upsert_release(&Release::new("Album", credit.clone())).unwrap();
+        let mut t = Track::new("Song", credit.clone());
+        t.release_id = Some(r.id);
+        let t = lib.upsert_track(&t).unwrap();
+        let mut clip = Source::new(t.id, SourceKind::Youtube, "clip-16x9", Codec::Opus);
+        clip.quality_score = score::STREAM_YOUTUBE_CLIP;
+        lib.add_source(&clip).unwrap();
+        lib.add_source(&Source::new(t.id, SourceKind::LocalFile, "song.opus", Codec::Opus)).unwrap();
+
+        assert!(lib.release_youtube_covers().unwrap().is_empty());
+        assert_eq!(lib.track_youtube_locator(t.id).unwrap(), None);
+        let mut res = Resolver::new(lib.clone(), dir.path().to_owned());
+        assert_eq!(res.release_cover(r.id), None);
+        let row = lib.get_track_row(t.id).unwrap().unwrap();
+        assert_eq!(res.track(&row).cover, None);
+
+        // A standalone loose track with a YouTube clip source also ignores the clip locator,
+        // while a normal YouTube song source still provides fallback cover art.
+        let loose = lib.upsert_track(&Track::new("Loose", credit)).unwrap();
+        let mut loose_clip = Source::new(loose.id, SourceKind::Youtube, "loose-clip", Codec::Opus);
+        loose_clip.quality_score = score::STREAM_YOUTUBE_CLIP;
+        lib.add_source(&loose_clip).unwrap();
+        lib.add_source(&Source::new(loose.id, SourceKind::LocalFile, "loose.opus", Codec::Opus)).unwrap();
+        let loose_row = lib.get_track_row(loose.id).unwrap().unwrap();
+        assert_eq!(res.track(&loose_row).cover, None);
+
+        let mut song_src = Source::new(loose.id, SourceKind::Youtube, "loose-song", Codec::Opus);
+        song_src.quality_score = score::STREAM_YOUTUBE;
+        lib.add_source(&song_src).unwrap();
+        assert_eq!(lib.track_youtube_locator(loose.id).unwrap().as_deref(), Some("loose-song"));
+        assert_eq!(
+            res.track(&loose_row).cover.and_then(|c| c.web_url().map(str::to_owned)).as_deref(),
+            Some("https://i.ytimg.com/vi/loose-song/hqdefault.jpg")
+        );
     }
 
     #[test]

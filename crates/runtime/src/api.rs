@@ -20,7 +20,9 @@ use nikgob_core::i18n::Locale;
 use nikgob_core::model::{ReleaseId, TrackId, WishlistItem, WishlistScope, WishlistStatus};
 use nikgob_core::settings::{ApiSettings, ApiTokenRecord, Settings};
 use nikgob_core::source::SourceError;
-use nikgob_view::{ApiActor, ApiConfirmLine, ApiReply, ApiTokenView, ApiView, Command, Confirm, ConfirmOption};
+use nikgob_view::{
+    ApiActor, ApiConfirmLine, ApiReply, ApiTokenView, ApiView, Command, Confirm, ConfirmOption, McpPairAsk, McpScope, PendingMcpClient,
+};
 
 use crate::{PlaybackEvent, Worker};
 
@@ -35,6 +37,56 @@ const API_SKIPS_KEPT: usize = 32;
 const OFFERS_ANSWERED: usize = 12;
 /// A source's dry search at most (the API waits a little longer).
 const SOURCE_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
+/// AI clients waiting for «Разрешить» at once at most (the API caps them
+/// too); one more is refused.
+const MCP_PAIRS_MAX: usize = 4;
+
+/// Whether a pairing request from the API may wait for the user: a sane
+/// id, name and hash, not lapsed, not a repeat, room left. The reason in
+/// words otherwise (the client hears `denied` or `expired`).
+pub(crate) fn mcp_admit(waiting: &[McpPairAsk], ask: &McpPairAsk, now_ms: i64) -> Result<(), &'static str> {
+    let c = &ask.client;
+    if c.id.trim().is_empty() || nikgob_view::sanitize_mcp_client_name(&c.client_name).as_deref() != Some(c.client_name.as_str()) {
+        return Err("malformed");
+    }
+    if ask.token_id.trim().is_empty() || nikgob_core::api_token::Hashed::parse(&ask.token_hash).is_none() {
+        return Err("malformed");
+    }
+    if c.expires_unix_ms <= now_ms {
+        return Err("expired");
+    }
+    if waiting.iter().any(|w| w.client.id == c.id || w.token_id == ask.token_id) {
+        return Err("duplicate");
+    }
+    if waiting.len() >= MCP_PAIRS_MAX {
+        return Err("busy");
+    }
+    Ok(())
+}
+
+/// The requests lapsed at `now_ms`, taken out of `waiting` (the rest stay
+/// in order).
+pub(crate) fn mcp_take_expired(waiting: &mut Vec<McpPairAsk>, now_ms: i64) -> Vec<McpPairAsk> {
+    let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(waiting).into_iter().partition(|a| a.client.expires_unix_ms <= now_ms);
+    *waiting = keep;
+    gone
+}
+
+/// The token an approval keeps: named `MCP: <client>`, with the preset and
+/// actor of the scope the user picked.
+pub(crate) fn mcp_token_record(ask: &McpPairAsk, scope: McpScope, now_ms: i64) -> ApiTokenRecord {
+    let (preset, actor) = scope.grant();
+    ApiTokenRecord {
+        id: ask.token_id.clone(),
+        name: nikgob_view::mcp_token_name(&ask.client.client_name),
+        preset,
+        actor,
+        hash: ask.token_hash.clone(),
+        created_ms: now_ms,
+        last_used_ms: None,
+        revoked_ms: None,
+    }
+}
 
 /// A download of the API waiting in «Подтверди»: what it asks for as data,
 /// its card made in the UI's language of the moment it is published.
@@ -108,6 +160,9 @@ pub(crate) struct ApiKeep {
     /// approval succeeds (never written to `settings.toml` or gossiped over
     /// Mesh while pending, while accepted by the local HTTP API).
     pub(crate) pending_tv_tokens: Vec<ApiTokenView>,
+    /// AI clients on this computer waiting for «Разрешить» / «Отклонить»,
+    /// oldest first, with the replies their API requests wait on.
+    pub(crate) mcp_pairs: Vec<McpPairAsk>,
 }
 
 /// What a device event says of the sound: `Some(true)` it comes out,
@@ -164,6 +219,8 @@ fn apply(view: &mut ApiView, api: &ApiSettings, pending: &[ApiTokenView], config
 const GUEST_REVOKED_KEPT_MS: i64 = 30 * 24 * 3600 * 1000;
 /// Cap on tombstoned Guest tokens retained in settings.toml to prevent unbounded growth.
 const MAX_GUEST_TOMBSTONES: usize = 128;
+/// Cap on simultaneously active synced Guest tokens retained in settings.toml.
+const MAX_ACTIVE_SYNCED_GUEST_TOKENS: usize = 16;
 
 /// Normalized device-name key for deduplicating Guest TV tokens (trimmed,
 /// lowercased).
@@ -171,7 +228,13 @@ pub(crate) fn guest_token_name_key(name: &str) -> String {
     name.trim().to_lowercase()
 }
 
-/// Tombstones superseded active [`ApiActor::Guest`] tokens that share the same
+/// True for Guest TV tokens synced across Mesh peers; false for localhost MCP
+/// tokens even when approved with `McpScope::Guest`.
+pub(crate) fn is_tv_guest_token(t: &ApiTokenRecord) -> bool {
+    nikgob_view::is_tv_guest_credentials(t.actor, &t.name)
+}
+
+/// Tombstones superseded active [`ApiActor::Guest`] TV tokens that share the same
 /// normalized device name, keeping only the single newest token per name
 /// (deterministically ordered by `(created_ms, id)` so every owner peer in the
 /// Mesh ring converges on the exact same winner). Returns `true` if any token
@@ -179,7 +242,7 @@ pub(crate) fn guest_token_name_key(name: &str) -> String {
 pub(crate) fn dedupe_guest_tokens(tokens: &mut [ApiTokenRecord], now: i64) -> bool {
     let mut winners: std::collections::HashMap<String, (i64, String)> = std::collections::HashMap::new();
     for t in tokens.iter() {
-        if t.actor != ApiActor::Guest || t.revoked_ms.is_some() {
+        if !is_tv_guest_token(t) || t.revoked_ms.is_some() {
             continue;
         }
         let key = guest_token_name_key(&t.name);
@@ -196,7 +259,7 @@ pub(crate) fn dedupe_guest_tokens(tokens: &mut [ApiTokenRecord], now: i64) -> bo
     }
     let mut changed = false;
     for t in tokens.iter_mut() {
-        if t.actor != ApiActor::Guest || t.revoked_ms.is_some() {
+        if !is_tv_guest_token(t) || t.revoked_ms.is_some() {
             continue;
         }
         let key = guest_token_name_key(&t.name);
@@ -225,12 +288,13 @@ pub(crate) fn merge_synced_guest_tokens(
         let name = tok.name.trim();
         if tok.id.is_empty()
             || name.is_empty()
+            || nikgob_view::is_mcp_token(name)
             || nikgob_core::api_token::Hashed::parse(&tok.hash).is_none()
         {
             continue;
         }
         if let Some(existing) = api.tokens.iter_mut().find(|t| t.id == tok.id) {
-            if existing.actor == ApiActor::Guest && tok.revoked && existing.revoked_ms.is_none() {
+            if is_tv_guest_token(existing) && tok.revoked && existing.revoked_ms.is_none() {
                 existing.revoked_ms = Some(now);
                 changed = true;
             }
@@ -252,7 +316,7 @@ pub(crate) fn merge_synced_guest_tokens(
             let key = guest_token_name_key(name);
             let superseded = !key.is_empty()
                 && api.tokens.iter().any(|t| {
-                    t.actor == ApiActor::Guest
+                    is_tv_guest_token(t)
                         && guest_token_name_key(&t.name) == key
                         && (t.created_ms, t.id.as_str()) > (tok.created_ms, tok.id.as_str())
                 });
@@ -275,15 +339,35 @@ pub(crate) fn merge_synced_guest_tokens(
     if dedupe_guest_tokens(&mut api.tokens, now) {
         changed = true;
     }
-    // Keep at most `MAX_GUEST_TOMBSTONES` most recently revoked Guest tombstones
+    // Cap simultaneously active Guest TV tokens deterministically by newest `(created_ms, id)`
+    // so a rogue or misconfigured peer cannot flood `settings.toml` with unlimited guest tokens.
+    let active_guests: Vec<(i64, String)> = api
+        .tokens
+        .iter()
+        .filter(|t| is_tv_guest_token(t) && t.revoked_ms.is_none())
+        .map(|t| (t.created_ms, t.id.clone()))
+        .collect();
+    if active_guests.len() > MAX_ACTIVE_SYNCED_GUEST_TOKENS {
+        let mut sorted = active_guests;
+        sorted.sort();
+        let excess = sorted.len() - MAX_ACTIVE_SYNCED_GUEST_TOKENS;
+        let revoke_ids: std::collections::HashSet<String> = sorted.into_iter().take(excess).map(|(_, id)| id).collect();
+        for t in &mut api.tokens {
+            if revoke_ids.contains(&t.id) && t.revoked_ms.is_none() {
+                t.revoked_ms = Some(now);
+                changed = true;
+            }
+        }
+    }
+    // Keep at most `MAX_GUEST_TOMBSTONES` most recently revoked Guest TV tombstones
     // (evicting the oldest `revoked_ms` first so revoking a long-lived older
     // token never immediately drops its fresh tombstone).
-    let tombstone_count = api.tokens.iter().filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_some()).count();
+    let tombstone_count = api.tokens.iter().filter(|t| is_tv_guest_token(t) && t.revoked_ms.is_some()).count();
     if tombstone_count > MAX_GUEST_TOMBSTONES {
         let mut tombstones: Vec<(i64, i64, String)> = api
             .tokens
             .iter()
-            .filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_some())
+            .filter(|t| is_tv_guest_token(t) && t.revoked_ms.is_some())
             .map(|t| (t.revoked_ms.unwrap_or(0), t.created_ms, t.id.clone()))
             .collect();
         tombstones.sort();
@@ -305,7 +389,7 @@ pub(crate) fn purgeable(tokens: &[ApiTokenRecord], now: i64, undo_up: impl Fn(&s
     tokens
         .iter()
         .filter(|t| {
-            let keep = if t.actor == ApiActor::Guest { GUEST_REVOKED_KEPT_MS } else { REVOKED_KEPT_MS };
+            let keep = if is_tv_guest_token(t) { GUEST_REVOKED_KEPT_MS } else { REVOKED_KEPT_MS };
             t.revoked_ms.is_some_and(|at| now - at >= keep) && !undo_up(&t.id)
         })
         .map(|t| t.id.clone())
@@ -328,7 +412,7 @@ impl Worker {
         let now = nikgob_library::now_ms();
         let before = settings.api.tokens.len();
         settings.api.tokens.retain(|t| {
-            t.revoked_ms.is_none_or(|at| t.actor == ApiActor::Guest && now - at < GUEST_REVOKED_KEPT_MS)
+            t.revoked_ms.is_none_or(|at| is_tv_guest_token(t) && now - at < GUEST_REVOKED_KEPT_MS)
         });
         let deduped = dedupe_guest_tokens(&mut settings.api.tokens, now);
         if (settings.api.tokens.len() != before || deduped)
@@ -471,6 +555,9 @@ impl Worker {
         let loc = self.locale();
         match c {
             Command::SetApiEnabled(on) => {
+                if !on {
+                    self.mcp_pair_deny_all();
+                }
                 self.api_edit(|a| {
                     a.enabled = on;
                     true
@@ -565,20 +652,10 @@ impl Worker {
                     return;
                 }
                 let at = nikgob_library::now_ms();
-                let _ = self.api_save(move |a| {
-                    let (changed, added_live) = merge_synced_guest_tokens(a, incoming, at);
-                    if added_live {
-                        a.enabled = true;
-                        let trimmed = a.address.trim();
-                        if trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost") {
-                            a.address.clear();
-                        }
-                        if a.address.trim().is_empty() && a.access == nikgob_core::settings::ApiAccess::Local {
-                            a.access = nikgob_core::settings::ApiAccess::Network;
-                        }
-                    }
-                    changed
-                });
+                // Only merge guest token records: never silently flip `enabled` or
+                // upgrade `ApiAccess::Local` to `ApiAccess::Network`, which would
+                // expose loopback-only Owner tokens on the LAN without consent.
+                let _ = self.api_save(move |a| merge_synced_guest_tokens(a, incoming, at).0);
             }
             Command::ApiStatus { listening, error } => {
                 self.publish(move |s| {
@@ -648,7 +725,101 @@ impl Worker {
             }
             Command::ApiKnow(tracks) => self.streaming.learn(&tracks),
             Command::ApiCreatePlaylist { id, name, tracks } => self.api_create_playlist(id, &name, &tracks),
+            Command::McpPairRequest(ask) => self.mcp_pair_request(ask),
+            Command::ApproveMcpPair { id, scope } => self.mcp_pair_answer(&id, Some(scope)),
+            Command::DenyMcpPair { id } => self.mcp_pair_answer(&id, None),
             other => log::warn!("api: not an API command {other:?}"),
+        }
+    }
+
+    /// The AI clients waiting into the view (their dialog).
+    fn publish_mcp_pairs(&mut self) {
+        let list: Vec<PendingMcpClient> = self.api.mcp_pairs.iter().map(|a| a.client.clone()).collect();
+        self.publish(move |s| s.mcp_pair = list);
+    }
+
+    /// The requests lapsed by `now_ms` answer `expired` and leave the dialog.
+    fn mcp_pair_expire(&mut self, now_ms: i64) {
+        let gone = mcp_take_expired(&mut self.api.mcp_pairs, now_ms);
+        if gone.is_empty() {
+            return;
+        }
+        for a in gone {
+            log::info!("api: the MCP client «{}» was not answered in time", a.client.client_name);
+            a.reply.send(Err("expired".to_owned()));
+        }
+        self.publish_mcp_pairs();
+    }
+
+    /// Denies and clears all waiting MCP pairing requests (e.g. when the API
+    /// is turned off or the runtime shuts down).
+    fn mcp_pair_deny_all(&mut self) {
+        if self.api.mcp_pairs.is_empty() {
+            return;
+        }
+        for a in std::mem::take(&mut self.api.mcp_pairs) {
+            a.reply.send(Err("denied".to_owned()));
+        }
+        self.publish_mcp_pairs();
+    }
+
+    /// [`Command::McpPairRequest`]: the request waits for the user, or is
+    /// refused at once.
+    fn mcp_pair_request(&mut self, ask: McpPairAsk) {
+        let now = nikgob_library::now_ms();
+        self.mcp_pair_expire(now);
+        if self.is_guest() {
+            ask.reply.send(Err("denied".to_owned()));
+            return;
+        }
+        if let Err(why) = mcp_admit(&self.api.mcp_pairs, &ask, now) {
+            log::warn!("api: an MCP pairing request refused: {why}");
+            ask.reply.send(Err(if why == "expired" { "expired" } else { "denied" }.to_owned()));
+            return;
+        }
+        log::info!("api: the MCP client «{}» asks to connect", ask.client.client_name);
+        self.api.mcp_pairs.push(ask);
+        self.publish_mcp_pairs();
+    }
+
+    /// «Разрешить» (`Some(scope)`) or «Отклонить» (`None`) of request `id`:
+    /// an approval keeps the token in settings.toml (it shows in «API и
+    /// MCP», revocable there) and only then tells the waiting client.
+    fn mcp_pair_answer(&mut self, id: &str, scope: Option<McpScope>) {
+        let now = nikgob_library::now_ms();
+        self.mcp_pair_expire(now);
+        let Some(at) = self.api.mcp_pairs.iter().position(|a| a.client.id == id) else { return };
+        let ask = self.api.mcp_pairs.remove(at);
+        self.publish_mcp_pairs();
+        let Some(scope) = scope else {
+            log::info!("api: the MCP client «{}» denied", ask.client.client_name);
+            ask.reply.send(Err("denied".to_owned()));
+            return;
+        };
+        let loc = self.locale();
+        let record = mcp_token_record(&ask, scope, now);
+        let failed = match self.api_save(move |a| {
+            if a.tokens.iter().any(|t| t.id == record.id || t.hash == record.hash) {
+                return false;
+            }
+            a.tokens.push(record);
+            true
+        }) {
+            Ok(true) => None,
+            Ok(false) => Some(activity_in(loc).token_exists),
+            Err(why) => Some(why),
+        };
+        match failed {
+            None => {
+                log::info!("api: the MCP client «{}» connected as {}", ask.client.client_name, scope.key());
+                ask.reply.send(Ok(serde_json::json!({"scope": scope.key()})));
+                let text = nikgob_core::i18n::screens::fmt_mcp_pair_connected_in(loc, &ask.client.client_name);
+                self.toast_ok(text, None);
+            }
+            Some(why) => {
+                ask.reply.send(Err(why.to_owned()));
+                self.toast_err(why, None);
+            }
         }
     }
 
@@ -784,6 +955,7 @@ impl Worker {
     /// good; the tokens' last uses are written now and then.
     pub(crate) fn api_tick(&mut self) {
         let now = nikgob_library::now_ms();
+        self.mcp_pair_expire(now);
         let revoked: Vec<(String, bool)> = {
             let st = self.state.read();
             st.api
@@ -813,8 +985,10 @@ impl Worker {
         }
     }
 
-    /// At the end: the tokens' last uses not written yet.
+    /// At the end: the tokens' last uses not written yet; the AI clients
+    /// still waiting hear `denied`.
     pub(crate) fn api_flush(&mut self) {
+        self.mcp_pair_deny_all();
         if self.api.used_unsaved {
             self.api_edit(|_| true);
         }
@@ -1076,5 +1250,131 @@ mod tests {
             Some(9_999)
         );
         assert!(!api.tokens.iter().any(|t| t.id == "tomb_001"));
+    }
+
+    #[test]
+    fn active_synced_guest_tokens_are_capped_deterministically() {
+        let hash = nikgob_core::api_token::hash("nk_cap_test_secret_123");
+        let incoming: Vec<nikgob_view::SyncedGuestToken> = (0..(MAX_ACTIVE_SYNCED_GUEST_TOKENS + 6))
+            .map(|i| nikgob_view::SyncedGuestToken {
+                id: format!("tv_{i:02}"),
+                name: format!("TV {i:02}"),
+                hash: hash.clone(),
+                preset: nikgob_core::settings::ApiPreset::Full,
+                created_ms: 1_000 + i as i64,
+                revoked: false,
+            })
+            .collect();
+        let mut api = ApiSettings::default();
+        let (changed, _) = merge_synced_guest_tokens(&mut api, incoming, 50_000);
+        assert!(changed);
+        let live: Vec<&str> = api
+            .tokens
+            .iter()
+            .filter(|t| t.actor == ApiActor::Guest && t.revoked_ms.is_none())
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(live.len(), MAX_ACTIVE_SYNCED_GUEST_TOKENS);
+        assert!(!live.contains(&"tv_00"), "oldest synced guest tokens must be tombstoned past cap");
+        assert!(live.contains(&"tv_21"), "newest synced guest tokens must be kept");
+    }
+
+    fn mcp_ask(id: &str, name: &str, expires_unix_ms: i64) -> McpPairAsk {
+        McpPairAsk {
+            client: PendingMcpClient {
+                id: id.into(),
+                client_name: name.into(),
+                requested: McpScope::Owner,
+                source: "127.0.0.1".into(),
+                expires_unix_ms,
+            },
+            token_id: format!("tok_{id}"),
+            token_hash: nikgob_core::api_token::hash(&format!("nk_{id}")),
+            reply: ApiReply::new(|_| {}),
+        }
+    }
+
+    /// A pairing request waits only when it is well formed, fresh, new and
+    /// there is room; the queue holds at most four.
+    #[test]
+    fn mcp_requests_are_admitted_within_bounds() {
+        let now = 1_000;
+        let mut waiting = Vec::new();
+        for i in 0..MCP_PAIRS_MAX {
+            let a = mcp_ask(&format!("r{i}"), "Claude Desktop", now + 60_000);
+            assert_eq!(mcp_admit(&waiting, &a, now), Ok(()));
+            waiting.push(a);
+        }
+        assert_eq!(mcp_admit(&waiting, &mcp_ask("r9", "Claude Desktop", now + 60_000), now), Err("busy"));
+        waiting.pop();
+        assert_eq!(mcp_admit(&waiting, &mcp_ask("r0", "Claude Desktop", now + 60_000), now), Err("duplicate"));
+        assert_eq!(mcp_admit(&waiting, &mcp_ask("r8", "Claude Desktop", now), now), Err("expired"));
+        assert_eq!(mcp_admit(&waiting, &mcp_ask("r8", "  ", now + 1), now), Err("malformed"));
+        assert_eq!(mcp_admit(&waiting, &mcp_ask("r8", "bad\u{202E}name", now + 1), now), Err("malformed"), "unsanitized names never reach the dialog");
+        let mut bad_hash = mcp_ask("r8", "Claude", now + 1);
+        bad_hash.token_hash = "zz".into();
+        assert_eq!(mcp_admit(&waiting, &bad_hash, now), Err("malformed"));
+    }
+
+    /// Lapsed requests leave in one go; the rest keep their order.
+    #[test]
+    fn mcp_requests_expire_in_order() {
+        let mut waiting = vec![mcp_ask("a", "A", 100), mcp_ask("b", "B", 300), mcp_ask("c", "C", 200), mcp_ask("d", "D", 400)];
+        let gone: Vec<String> = mcp_take_expired(&mut waiting, 200).into_iter().map(|a| a.client.id).collect();
+        assert_eq!(gone, ["a", "c"]);
+        let left: Vec<&str> = waiting.iter().map(|a| a.client.id.as_str()).collect();
+        assert_eq!(left, ["b", "d"]);
+        assert!(mcp_take_expired(&mut waiting, 250).is_empty());
+    }
+
+    /// The token kept on approval carries the scope the user picked, not
+    /// the one the client asked for, under an `MCP:` name.
+    #[test]
+    fn an_approved_mcp_client_is_a_named_scoped_token() {
+        let ask = mcp_ask("r1", "Claude Desktop", 5_000);
+        let owner = mcp_token_record(&ask, McpScope::Owner, 42);
+        assert_eq!(owner.name, "MCP: Claude Desktop");
+        assert_eq!((owner.preset, owner.actor), (nikgob_core::settings::ApiPreset::Full, ApiActor::Agent));
+        assert_eq!((owner.id.as_str(), owner.created_ms, owner.revoked_ms), ("tok_r1", 42, None));
+        assert!(nikgob_core::api_token::matches("nk_r1", &owner.hash));
+        let guest = mcp_token_record(&ask, McpScope::Guest, 42);
+        assert_eq!((guest.preset, guest.actor), (nikgob_core::settings::ApiPreset::Control, ApiActor::Guest));
+        let mut view = ApiView::default();
+        apply(&mut view, &ApiSettings { tokens: vec![owner], ..ApiSettings::default() }, &[], true);
+        assert_eq!(view.live_tokens().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["MCP: Claude Desktop"], "listed with the other tokens");
+    }
+
+    #[test]
+    fn synced_guest_tokens_ignore_and_preserve_localhost_mcp_guest_tokens() {
+        let hash = nikgob_core::api_token::hash("nk_mcp_guest_test_123");
+        let mut api = ApiSettings {
+            tokens: vec![
+                guest_record("mcp_local", "MCP: Claude Desktop", 10, None),
+                guest_record("tv_old", "Living Room TV", 50, None),
+            ],
+            ..ApiSettings::default()
+        };
+        let incoming = vec![
+            nikgob_view::SyncedGuestToken {
+                id: "mcp_remote".into(),
+                name: "MCP: Cursor".into(),
+                hash: hash.clone(),
+                preset: nikgob_core::settings::ApiPreset::Control,
+                created_ms: 200,
+                revoked: false,
+            },
+            nikgob_view::SyncedGuestToken {
+                id: "mcp_local".into(),
+                name: "MCP: Claude Desktop".into(),
+                hash,
+                preset: nikgob_core::settings::ApiPreset::Control,
+                created_ms: 10,
+                revoked: true,
+            },
+        ];
+        let (changed, added_live) = merge_synced_guest_tokens(&mut api, incoming, 500);
+        assert!(!changed && !added_live);
+        assert!(!api.tokens.iter().any(|t| t.id == "mcp_remote"));
+        assert!(api.tokens.iter().find(|t| t.id == "mcp_local").unwrap().revoked_ms.is_none());
     }
 }

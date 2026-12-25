@@ -35,7 +35,7 @@ use nikgob_runtime::RuntimeHandle;
 use nikgob_view::{Command, MeshKind};
 use tokio::sync::{mpsc, oneshot};
 
-pub use keys::{MeshPaths, read_pair_code};
+pub use keys::{MeshPaths, read_join_ticket, read_pair_code};
 pub use ticket::linux_command;
 
 pub const ALPN_PAIR: &[u8] = b"nikgob/pair/1";
@@ -54,16 +54,9 @@ pub type SocketBinder = Arc<dyn Fn(&[u16]) + Send + Sync>;
 
 static SOCKET_BINDER: std::sync::Mutex<Option<SocketBinder>> = std::sync::Mutex::new(None);
 static ACTIVE_PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+static ACTIVE_SERVICES: std::sync::Mutex<Vec<std::sync::Weak<service::Shared>>> = std::sync::Mutex::new(Vec::new());
 
-/// Registers a platform socket binder and invokes it immediately if mesh
-/// sockets are already open.
-pub fn set_socket_binder(binder: SocketBinder) {
-    *SOCKET_BINDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(binder);
-    rebind_sockets();
-}
-
-/// Re-invokes the registered socket binder on the currently open mesh UDP ports.
-pub fn rebind_sockets() {
+fn invoke_socket_binder() {
     let binder = SOCKET_BINDER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -79,9 +72,39 @@ pub fn rebind_sockets() {
     }
 }
 
+/// Registers a platform socket binder and invokes it immediately if mesh
+/// sockets are already open.
+pub fn set_socket_binder(binder: SocketBinder) {
+    *SOCKET_BINDER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(binder);
+    invoke_socket_binder();
+}
+
+/// Wakes every live mesh service after an OS network transition (e.g. Android
+/// Wi-Fi / LTE / Tailscale switch) so subnets, mDNS, and disconnected peers
+/// reconnect immediately.
+pub fn notify_network_changed() {
+    let mut services = ACTIVE_SERVICES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    services.retain(|w| match w.upgrade() {
+        Some(sh) => {
+            sh.network_changed();
+            true
+        }
+        None => false,
+    });
+}
+
+/// Re-invokes the registered socket binder on the currently open mesh UDP ports
+/// and wakes live mesh services to re-probe subnets and reconnect peers.
+pub fn rebind_sockets() {
+    invoke_socket_binder();
+    notify_network_changed();
+}
+
 pub(crate) fn record_bound_ports(ports: Vec<u16>) {
     *ACTIVE_PORTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = ports;
-    rebind_sockets();
+    invoke_socket_binder();
 }
 
 /// What the mesh needs of its host.
@@ -188,6 +211,12 @@ impl MeshHandle {
         self.client.sh.set_backgrounded(backgrounded);
     }
 
+    /// Wakes the mesh after a host network change (e.g. Wi-Fi reconnect or VPN
+    /// toggle) so subnets refresh and disconnected peers dial immediately.
+    pub fn network_changed(&self) {
+        self.client.sh.network_changed();
+    }
+
     pub fn stop(mut self) {
         self.shutdown();
     }
@@ -223,6 +252,13 @@ pub fn start(ctx: MeshContext) -> std::io::Result<MeshHandle> {
     let runtime = ctx.runtime.clone();
     let (api, data_dir) = (ctx.api.clone(), ctx.data_dir.clone());
     let sh = Arc::new(service::Shared::new(ctx)?);
+    {
+        let mut services = ACTIVE_SERVICES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        services.retain(|w| w.strong_count() > 0);
+        services.push(Arc::downgrade(&sh));
+    }
     let client = MeshClient { sh: sh.clone(), rt: rt.handle().clone() };
     // `/install/` asks the invite itself, not the view of it.
     let held = Arc::downgrade(&sh);
@@ -248,9 +284,37 @@ pub fn start(ctx: MeshContext) -> std::io::Result<MeshHandle> {
 /// ring in `data_dir` (the instance takes it at its next start). The
 /// holder's name.
 pub fn pair_offline(data_dir: &std::path::Path, name: &str, kind: MeshKind, ticket: &str) -> Result<String, String> {
+    pair_offline_replacing(data_dir, name, kind, ticket, false)
+}
+
+/// Like [`pair_offline`], optionally replacing an existing paired ring when
+/// `replace` is true (`nikgobd pair --replace <ticket>`).
+pub fn pair_offline_replacing(
+    data_dir: &std::path::Path,
+    name: &str,
+    kind: MeshKind,
+    ticket: &str,
+    replace: bool,
+) -> Result<String, String> {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
     let paths = MeshPaths::of(data_dir);
-    let out = rt.block_on(service::join_offline(&paths, name, kind, ticket));
+    let out = rt.block_on(service::join_offline(&paths, name, kind, ticket, replace));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    out
+}
+
+/// Like [`pair_offline_replacing`], merges the existing ring into the target
+/// invite before switching this device. The old ring stays on disk until all
+/// target eligibility checks pass.
+pub fn pair_offline_merging(
+    data_dir: &std::path::Path,
+    name: &str,
+    kind: MeshKind,
+    ticket: &str,
+) -> Result<String, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
+    let paths = MeshPaths::of(data_dir);
+    let out = rt.block_on(service::merge_offline(&paths, name, kind, ticket));
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
     out
 }
@@ -259,5 +323,59 @@ pub fn pair_offline(data_dir: &std::path::Path, name: &str, kind: MeshKind, tick
 /// ticket to it and waits (at most `wait`) for what came of it. The
 /// holder's name.
 pub fn pair_through_running(data_dir: &std::path::Path, ticket: &str, wait: std::time::Duration) -> Result<String, String> {
-    service::hand_over(&MeshPaths::of(data_dir), ticket, wait)
+    pair_through_running_replacing(data_dir, ticket, false, wait)
+}
+
+/// Like [`pair_through_running`], optionally replacing an existing ring when
+/// `replace` is true (`nikgobd pair --replace <ticket>`).
+pub fn pair_through_running_replacing(
+    data_dir: &std::path::Path,
+    ticket: &str,
+    replace: bool,
+    wait: std::time::Duration,
+) -> Result<String, String> {
+    service::hand_over_replacing(&MeshPaths::of(data_dir), ticket, replace, wait)
+}
+
+/// Like [`pair_through_running_replacing`], but migrates the existing ring's
+/// eligible members into the target ring before switching this device.
+pub fn pair_through_running_merging(data_dir: &std::path::Path, ticket: &str, wait: std::time::Duration) -> Result<String, String> {
+    service::hand_over_merging(&MeshPaths::of(data_dir), ticket, wait)
+}
+
+/// `nikgobd leave` while no instance of `data_dir` runs: removes local ring
+/// files and cached replica state so the daemon starts unpaired.
+pub fn leave_offline(data_dir: &std::path::Path) -> Result<bool, String> {
+    service::leave_offline(&MeshPaths::of(data_dir))
+}
+
+/// `nikgobd leave` while the instance of `data_dir` runs: asks the live mesh
+/// service to leave its ring cleanly.
+pub fn leave_through_running(data_dir: &std::path::Path, wait: std::time::Duration) -> Result<String, String> {
+    service::hand_over_leave(&MeshPaths::of(data_dir), wait)
+}
+
+/// `nikgobd admit <nkj1> [owner|guest]` while no instance of `data_dir` runs.
+pub fn admit_offline(
+    data_dir: &std::path::Path,
+    name: &str,
+    kind: MeshKind,
+    ticket: &str,
+    scope: nikgob_view::MeshScope,
+) -> Result<String, String> {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().map_err(|e| e.to_string())?;
+    let paths = MeshPaths::of(data_dir);
+    let out = rt.block_on(service::admit_offline(&paths, name, kind, ticket, scope));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    out
+}
+
+/// `nikgobd admit <nkj1> [owner|guest]` while the instance of `data_dir` runs.
+pub fn admit_through_running(
+    data_dir: &std::path::Path,
+    ticket: &str,
+    scope: nikgob_view::MeshScope,
+    wait: std::time::Duration,
+) -> Result<String, String> {
+    service::hand_over_admit(&MeshPaths::of(data_dir), ticket, scope, wait)
 }

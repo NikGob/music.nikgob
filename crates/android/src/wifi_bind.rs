@@ -26,7 +26,8 @@ static WIFI_NET: AtomicU64 = AtomicU64::new(0);
 static TAILSCALE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Updates the physical Wi-Fi network handle and Tailscale VPN state reported
-/// by `ConnectivityManager`, and immediately rebinds open mesh UDP sockets.
+/// by `ConnectivityManager`, immediately rebinds open mesh UDP sockets, and
+/// wakes the mesh service to refresh subnets and reconnect disconnected peers.
 pub fn set_wifi_network(handle: u64, tailscale_active: bool) {
     let prev_net = WIFI_NET.swap(handle, Ordering::AcqRel);
     let prev_ts = TAILSCALE_ACTIVE.swap(tailscale_active, Ordering::AcqRel);
@@ -35,6 +36,7 @@ pub fn set_wifi_network(handle: u64, tailscale_active: bool) {
             "android-wifi: network changed wifi={prev_net}->{handle} tailscale={prev_ts}->{tailscale_active}"
         );
     }
+    // Rebinds LAN UDP/TCP sockets AND wakes live Mesh services via `nikgob_mesh::rebind_sockets()`.
     nikgob_mobile::host::rebind_sockets();
 }
 

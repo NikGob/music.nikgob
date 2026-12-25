@@ -457,7 +457,10 @@ pub struct MeshStatusAnswer {
     pub enabled: bool,
     pub running: bool,
     pub paired: bool,
+    pub solo_empty: bool,
     pub ring_holder: bool,
+    pub awaiting_ring_key: bool,
+    pub online_holders: Vec<String>,
     pub keep_masters: String,
     pub target_node_id: Option<String>,
     pub this: MeshNodeOut,
@@ -535,7 +538,10 @@ pub async fn status(State(sh): State<Arc<Shared>>) -> Json<MeshStatusAnswer> {
         enabled: mesh.enabled,
         running: mesh.running,
         paired: mesh.paired,
+        solo_empty: mesh.solo_empty,
         ring_holder: mesh.ring_holder,
+        awaiting_ring_key: mesh.awaiting_ring_key,
+        online_holders: mesh.online_holders.clone(),
         keep_masters: keep_masters_key(mesh.keep_masters).to_owned(),
         target_node_id,
         this: node_out(&mesh.this, now),
@@ -1131,6 +1137,9 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{v}");
         assert_eq!(v["this"]["id"], this_id);
         assert_eq!(v["nodes"][0]["id"], node_id);
+        assert_eq!(v["solo_empty"], false);
+        assert_eq!(v["awaiting_ring_key"], false);
+        assert!(v["online_holders"].is_array());
 
         // 4. Mesh pins: exceeds limit (> 5 playlists) -> requires confirm_token first
         let mut pids = Vec::new();

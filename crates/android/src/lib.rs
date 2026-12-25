@@ -8,6 +8,7 @@
 //! `GameActivity`, `MediaPlaybackService`, and in-app Google sign-in WebView.
 
 pub mod protocol;
+pub mod qr_scan;
 
 #[cfg(target_os = "android")]
 mod android_entry;

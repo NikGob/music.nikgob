@@ -14,6 +14,7 @@
 
 pub mod backend;
 pub mod http;
+pub mod pair;
 pub mod prompts;
 pub mod protocol;
 pub mod resources;

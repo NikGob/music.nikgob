@@ -21,7 +21,7 @@ pub(crate) use analysis::AskRoom;
 mod clips;
 mod cold;
 mod complete;
-mod discography;
+pub(crate) mod discography;
 mod export;
 mod held;
 mod likes;
@@ -469,6 +469,37 @@ impl Streams {
         let tx = self.internal.clone();
         self.rt.spawn(async move {
             let msg = f.await;
+            let _ = tx.send(Internal::Stream(msg));
+        })
+    }
+
+    /// Runs `f` on the streaming runtime; if the task panics or is cancelled
+    /// before completing, delivers `on_abort()` to the worker so inflight sets
+    /// (`loading`, `inflight`, `asking`) never strand for the session.
+    pub(crate) fn spawn_guarded<F, A>(&self, f: F, on_abort: A) -> tokio::task::JoinHandle<()>
+    where
+        F: std::future::Future<Output = Msg> + Send + 'static,
+        A: FnOnce() -> Msg + Send + 'static,
+    {
+        struct AbortGuard<A: FnOnce() -> Msg + Send + 'static> {
+            tx: Sender<Internal>,
+            on_abort: Option<A>,
+        }
+        impl<A: FnOnce() -> Msg + Send + 'static> Drop for AbortGuard<A> {
+            fn drop(&mut self) {
+                if let Some(make) = self.on_abort.take() {
+                    let _ = self.tx.send(Internal::Stream(make()));
+                }
+            }
+        }
+        let tx = self.internal.clone();
+        self.rt.spawn(async move {
+            let mut guard = AbortGuard {
+                tx: tx.clone(),
+                on_abort: Some(on_abort),
+            };
+            let msg = f.await;
+            guard.on_abort = None;
             let _ = tx.send(Internal::Stream(msg));
         })
     }
@@ -956,8 +987,24 @@ impl Worker {
     }
 
     pub(crate) fn upsert_streams(&mut self, tracks: &[StreamTrack]) -> Vec<TrackId> {
-        self.log_err(nikgob_core::i18n::LibOp::StreamTracks.label_in(self.locale()), self.lib.upsert_stream_tracks(tracks))
-            .unwrap_or_default()
+        let Some((ids, merged)) = self.log_err(
+            nikgob_core::i18n::LibOp::StreamTracks.label_in(self.locale()),
+            self.lib.upsert_stream_tracks_detailed(tracks),
+        ) else {
+            return Vec::new();
+        };
+        if !merged.is_empty() {
+            self.retarget_merged_tracks(&merged);
+        }
+        if !tracks.is_empty() && tracks.len() == ids.len() {
+            let pairs: Vec<(RemoteId, TrackId)> = tracks
+                .iter()
+                .zip(&ids)
+                .map(|(t, &id)| (t.id.clone(), id))
+                .collect();
+            self.bind_stream_tracks_in_views(&pairs);
+        }
+        ids
     }
 
     /// Where saved stream audio waits for the importer.

@@ -335,16 +335,20 @@ pub(crate) fn device_label(mesh: &MeshView, loc: Locale) -> String {
 }
 
 fn sanitize_tv_device_name(raw: Option<&str>) -> String {
-    let cleaned: String = raw
+    let filtered: String = raw
         .unwrap_or("")
         .chars()
         .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(48)
         .collect();
-    if cleaned.is_empty() {
+    let mut slice = filtered.trim_start();
+    while nikgob_view::has_reserved_mcp_prefix(slice) {
+        slice = slice
+            .get(nikgob_view::MCP_TOKEN_PREFIX.len()..)
+            .unwrap_or("")
+            .trim_start();
+    }
+    let cleaned: String = slice.trim().chars().take(48).collect::<String>().trim_end().to_owned();
+    if cleaned.is_empty() || nikgob_view::is_mcp_token(&cleaned) {
         "LG TV".to_owned()
     } else {
         cleaned
@@ -512,6 +516,7 @@ impl RelayError {
 }
 
 fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::Client::builder().timeout(RELAY_TIMEOUT).build()
 }
 
@@ -646,7 +651,7 @@ fn commit_approved_tv_token(
     let max_prev = api
         .tokens
         .iter()
-        .filter(|t| t.actor == ApiActor::Guest && crate::api::guest_token_name_key(&t.name) == device_key)
+        .filter(|t| crate::api::is_tv_guest_token(t) && crate::api::guest_token_name_key(&t.name) == device_key)
         .map(|t| t.created_ms)
         .max();
     if let Some(prev) = max_prev {
@@ -663,7 +668,7 @@ fn commit_approved_tv_token(
 fn supersede_same_tv_tokens(tokens: &mut [ApiTokenRecord], keep_id: &str, device_key: &str, now: i64) -> bool {
     let mut changed = false;
     for t in tokens.iter_mut() {
-        if t.actor == ApiActor::Guest
+        if crate::api::is_tv_guest_token(t)
             && t.revoked_ms.is_none()
             && t.id != keep_id
             && crate::api::guest_token_name_key(&t.name) == device_key
@@ -1192,5 +1197,60 @@ mod tests {
         let committed = api.tokens.iter().find(|t| t.id == "new_tv").unwrap();
         assert_eq!(committed.revoked_ms, None);
         assert_eq!(committed.created_ms, 501);
+    }
+
+    #[test]
+    fn sanitize_tv_device_name_strips_reserved_mcp_prefix() {
+        assert_eq!(sanitize_tv_device_name(Some("LG OLED C3")), "LG OLED C3");
+        assert_eq!(sanitize_tv_device_name(Some("MCP: Claude Desktop")), "Claude Desktop");
+        assert_eq!(sanitize_tv_device_name(Some("mcp: Living Room TV")), "Living Room TV");
+        assert_eq!(sanitize_tv_device_name(Some("  MCP:  mcp:  TV ")), "TV");
+        assert_eq!(sanitize_tv_device_name(Some("MCP:   ")), "LG TV");
+        assert_eq!(sanitize_tv_device_name(Some("MCP: \u{0} Bedroom")), "Bedroom");
+        for raw in [
+            Some("MCP: Claude Desktop"),
+            Some("mcp: Living Room TV"),
+            Some("  Mcp:  "),
+            None,
+        ] {
+            assert!(!nikgob_view::is_mcp_token(&sanitize_tv_device_name(raw)));
+        }
+    }
+
+    #[test]
+    fn tv_supersession_and_commit_never_revoke_or_clamp_guest_mcp_tokens() {
+        let make = |id: &str, name: &str, actor: ApiActor, created_ms: i64| ApiTokenRecord {
+            id: id.into(),
+            name: name.into(),
+            preset: ApiPreset::Control,
+            actor,
+            hash: "22".repeat(32),
+            created_ms,
+            last_used_ms: None,
+            revoked_ms: None,
+        };
+        let mut api = ApiSettings {
+            tokens: vec![
+                make("mcp_guest", "MCP: Claude Desktop", ApiActor::Guest, 9_000),
+                make("old_tv", "Claude Desktop", ApiActor::Guest, 500),
+            ],
+            ..ApiSettings::default()
+        };
+
+        // Even if a caller passes an MCP-prefixed key directly, MCP guest tokens
+        // are neither revoked nor used for timestamp clamping.
+        assert!(!supersede_same_tv_tokens(&mut api.tokens, "new_tv", "mcp: claude desktop", 777));
+        assert_eq!(api.tokens.iter().find(|t| t.id == "mcp_guest").unwrap().revoked_ms, None);
+
+        let sanitized_name = sanitize_tv_device_name(Some("MCP: Claude Desktop"));
+        assert_eq!(sanitized_name, "Claude Desktop");
+        let new_tv = make("new_tv", &sanitized_name, ApiActor::Guest, 200);
+        let key = crate::api::guest_token_name_key(&sanitized_name);
+        assert!(commit_approved_tv_token(&mut api, new_tv, &key, 999));
+
+        assert_eq!(api.tokens.iter().find(|t| t.id == "mcp_guest").unwrap().revoked_ms, None);
+        assert_eq!(api.tokens.iter().find(|t| t.id == "old_tv").unwrap().revoked_ms, Some(999));
+        let committed = api.tokens.iter().find(|t| t.id == "new_tv").unwrap();
+        assert_eq!(committed.created_ms, 501, "clamped against old_tv (500), not mcp_guest (9000)");
     }
 }

@@ -9,7 +9,7 @@
 use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
 use nikgob_core::i18n::{Locale, common, common_in, mobile, mobile_in};
 use nikgob_md3e::components::paint::{self, Radii};
-use nikgob_md3e::components::{Button, IconButton, SearchBar, Size, Style, anim};
+use nikgob_md3e::components::{Button, Card, IconButton, SearchBar, Size, Style, anim};
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_shapes::{MaterialShape, paint::fill_shape};
 use nikgob_view::{
@@ -27,6 +27,106 @@ const DEBOUNCE: f64 = 0.32;
 const HISTORY_IDLE: f64 = 1.6;
 /// Maximum recent searches kept in preferences.
 const HISTORY_MAX: usize = 15;
+
+/// Keep pairing secrets local even when a paste is too damaged to decode.
+/// Music links follow the desktop search bar in md3e/src/screens/shell.rs.
+pub(crate) fn looks_like_open_url(raw: &str) -> bool {
+    if nikgob_core::mesh_ticket::looks_like_mesh_ticket_or_pair_url(raw) {
+        return true;
+    }
+    let clean = raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'));
+    let mut lower = clean.to_ascii_lowercase();
+    // As on desktop, only recognize an open wrapper if its destination is
+    // supported. Decode at most two layers and leave the actual paste intact.
+    for _ in 0..2 {
+        let Some((route, query)) = lower.strip_prefix("nikgob://").and_then(|s| s.split_once('?')) else {
+            break;
+        };
+        if !matches!(route.trim_end_matches('/'), "open" | "") {
+            break;
+        }
+        let Some(target) = open_link_target(query) else {
+            return false;
+        };
+        lower = target;
+    }
+
+    let mut after_daemon = false;
+    for word in lower.split_whitespace() {
+        let token = word.trim_matches(['"', '\'', '<', '>', '(', ')']);
+        if token.starts_with("nkm1") || token.starts_with("nkj1") || (after_daemon && token == "pair") {
+            return true;
+        }
+        after_daemon = matches!(token.rsplit(['/', '\\']).next(), Some("nikgobd" | "nikgobd.exe"));
+    }
+
+    let has_space = lower.contains(char::is_whitespace);
+    if let Some(rest) = lower.strip_prefix("nikgob://") {
+        let route = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        return route == "pair" || (!has_space && matches!(
+            route,
+            "track" | "album" | "release" | "artist" | "playlist" | "tv" | "tv-pair" | "auth"
+        ));
+    }
+    if let Some(uri) = lower.strip_prefix("spotify:") {
+        return !has_space && !uri.starts_with("//");
+    }
+    let http = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+    let rest = http.unwrap_or_else(|| lower.strip_prefix("//").unwrap_or(&lower));
+    let Some((authority, path)) = rest.split(['?', '#']).next().and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    if authority.contains(['@', '\\']) {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok_and(|n| n > 0) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    let path = path.trim_matches('/');
+    let first = path.split('/').next().unwrap_or_default();
+    if matches!(host, "music.nikgob.com" | "music-api.nikgob.com") && first == "pair" {
+        return true;
+    }
+    if http.is_none() || has_space || path.is_empty() {
+        return false;
+    }
+    match host {
+        "open.spotify.com" | "play.spotify.com" | "music.youtube.com" | "youtu.be"
+        | "deezer.com" | "www.deezer.com" | "soundcloud.com" | "www.soundcloud.com" | "m.soundcloud.com" => true,
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" => {
+            matches!(first, "watch" | "playlist" | "channel" | "browse" | "shorts")
+        }
+        "music.nikgob.com" | "music-api.nikgob.com" => {
+            matches!(path, "tv" | "pl")
+                || (!matches!(first, "api" | "_app" | "static" | "assets")
+                    && path.split('/').filter(|s| !s.is_empty()).count() == 2)
+        }
+        _ => false,
+    }
+}
+
+fn open_link_target(query: &str) -> Option<String> {
+    let value = query.split('#').next()?.split('&').find_map(|part| part.strip_prefix("url=").filter(|url| !url.is_empty()))?;
+    let mut parts = value.split('%');
+    let mut bytes = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        let (hex, rest) = part.split_at_checked(2)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        bytes.push(u8::from_str_radix(hex, 16).ok()?);
+        bytes.extend_from_slice(rest.as_bytes());
+    }
+    let mut target = String::from_utf8(bytes).ok()?;
+    target.make_ascii_lowercase();
+    Some(target)
+}
+
+fn keep_in_history(query: &str) -> bool {
+    !query.contains("://") && !looks_like_open_url(query)
+}
 
 #[derive(Default)]
 pub struct Search {
@@ -49,7 +149,7 @@ pub struct Search {
 /// [`HISTORY_MAX`]). Returns `Some(next)` only when the list changes.
 pub fn push_history(current: &[String], query: &str) -> Option<Vec<String>> {
     let q = query.trim();
-    if q.chars().count() < 2 {
+    if q.chars().count() < 2 || !keep_in_history(q) {
         return None;
     }
     let ql = q.to_lowercase();
@@ -59,7 +159,7 @@ pub fn push_history(current: &[String], query: &str) -> Option<Vec<String>> {
     let mut next: Vec<String> = Vec::with_capacity((current.len() + 1).min(HISTORY_MAX));
     next.push(q.to_owned());
     for item in current {
-        if item.trim().to_lowercase() != ql {
+        if item.trim().to_lowercase() != ql && keep_in_history(item) {
             next.push(item.clone());
             if next.len() >= HISTORY_MAX {
                 break;
@@ -76,6 +176,7 @@ pub fn remove_history(current: &[String], index: usize) -> Option<Vec<String>> {
     }
     let mut next = current.to_vec();
     next.remove(index);
+    next.retain(|item| keep_in_history(item));
     Some(next)
 }
 
@@ -145,6 +246,30 @@ fn history_radii(i: usize, n: usize) -> Radii {
     Radii([top, top, bottom, bottom])
 }
 
+fn open_link_card(ui: &mut Ui, loc: Locale) -> bool {
+    let label = match loc {
+        Locale::Ru => "Открыть ссылку",
+        Locale::En => "Open link",
+    };
+    let s = Theme::get(ui.ctx()).scheme;
+    let area = ui.available_rect_before_wrap().shrink2(vec2(16.0, 0.0));
+    let mut row = ui.new_child(UiBuilder::new().max_rect(area));
+    Card::filled()
+        .id_salt("phone-search-open-link")
+        .clickable(true)
+        .label(label)
+        .min_height(56.0)
+        .show(&mut row, |ui| {
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+            Icon::Link.widget(false, s.primary, 24.0).paint_at(ui, Rect::from_min_size(line.min, vec2(24.0, 24.0)));
+            let style = TypeRole::TitleMedium.emphasized();
+            let at = pos2(line.left() + 36.0, line.center().y - style.line_height * 0.5);
+            text::paint_line(ui, at, label, style, s.on_surface, line.width() - 36.0);
+        })
+        .response
+        .clicked()
+}
+
 impl Search {
     /// Puts `q` in the bar, looked for on the next frame (screenshot runs).
     pub fn set_query(&mut self, q: &str, now: f64) {
@@ -156,10 +281,16 @@ impl Search {
         }
     }
 
-    fn debounce(&mut self, now: f64, submitted: bool, out: &mut Vec<Command>) {
+    /// Returns true for links, which need an explicit open action even after idle.
+    fn debounce(&mut self, now: f64, submitted: bool, out: &mut Vec<Command>) -> bool {
+        let q = self.query.trim();
+        if looks_like_open_url(q) {
+            self.edited = None;
+            self.history_pending = None;
+            return true;
+        }
         if submitted || self.edited.is_some_and(|t| now - t >= DEBOUNCE) {
             self.edited = None;
-            let q = self.query.trim();
             if q != self.sent {
                 q.clone_into(&mut self.sent);
                 if !q.is_empty() {
@@ -167,6 +298,17 @@ impl Search {
                 }
             }
         }
+        false
+    }
+
+    fn open_link(&mut self, bar: &egui::Response, out: &mut Vec<Command>) {
+        out.push(Command::OpenUrl(self.query.trim().to_owned()));
+        self.query.clear();
+        self.sent.clear();
+        self.edited = None;
+        self.history_pending = None;
+        bar.surrender_focus();
+        bar.ctx.request_repaint();
     }
 
     fn ensure_sources(&mut self, state: &ViewState, out: &mut Vec<Command>) {
@@ -200,18 +342,25 @@ impl Search {
         if std::mem::take(&mut self.focus) {
             o.response.request_focus();
         }
-        if o.response.changed() || o.cleared {
+        let body = Rect::from_min_max(pos2(rect.left(), bar.bottom() + 8.0), rect.max);
+        let mut cui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("phone-search-body"));
+        cui.set_clip_rect(body.intersect(ui.clip_rect()));
+        let changed = o.response.changed() || o.cleared;
+        if changed {
             self.edited = Some(now);
-            let trimmed = self.query.trim();
-            if trimmed.chars().count() >= 2 {
-                self.history_pending = Some((trimmed.to_owned(), now));
-            } else {
-                self.history_pending = None;
+        }
+        let loc = state.prefs.resolved_locale();
+        if self.debounce(now, o.submitted, out) {
+            if o.submitted || open_link_card(&mut cui, loc) {
+                self.open_link(&o.response, out);
             }
+            return page;
+        }
+        let q = self.query.trim();
+        if changed {
+            self.history_pending = (q.chars().count() >= 2 && !q.contains("://")).then(|| (q.to_owned(), now));
         }
         let mut record_history = false;
-        self.debounce(now, o.submitted, out);
-        let q = self.query.trim();
         if self.edited.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
@@ -227,18 +376,17 @@ impl Search {
             }
         }
 
-        let body = Rect::from_min_max(pos2(rect.left(), bar.bottom() + 8.0), rect.max);
-        let mut cui = ui.new_child(UiBuilder::new().max_rect(body).id_salt("phone-search-body"));
-        cui.set_clip_rect(body.intersect(ui.clip_rect()));
         if q.is_empty() {
             if let Some(picked) = self.show_history(&mut cui, frame, &state.prefs.search_history, out) {
-                self.query = picked.clone();
-                self.sent = picked.clone();
-                self.edited = None;
+                self.query = picked;
+                self.sent.clear();
                 self.history_pending = None;
+                if self.debounce(now, true, out) {
+                    self.open_link(&o.response, out);
+                    return page;
+                }
                 o.response.surrender_focus();
-                out.push(Command::Search(picked.clone()));
-                if let Some(next) = push_history(&state.prefs.search_history, &picked) {
+                if let Some(next) = push_history(&state.prefs.search_history, &self.query) {
                     out.push(Command::SetPref(PrefPatch::SearchHistory(next)));
                 }
             }
@@ -252,7 +400,6 @@ impl Search {
             self.early = Some((state.revision, library_answer(view)));
         }
         let offline = state.network_offline || state.prefs.offline_mode;
-        let loc = state.prefs.resolved_locale();
         let waiting = is_waiting(view, from, &self.sent, q, offline);
         let a = self.early.as_ref().map_or(&view.answer, |(_, early)| early);
         let mut interacted_result = false;
@@ -687,6 +834,216 @@ fn artist_face(a: &SearchArtist) -> (Option<String>, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pair::fixtures::{invite_ticket, join_ticket};
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2};
+    use nikgob_core::mesh_ticket;
+    use nikgob_view::LangPref;
+
+    #[test]
+    fn music_links_match_desktop_search() {
+        for link in [
+            "nikgob://track/123",
+            "nikgob://tv-pair?code=482917",
+            "nikgob://open?url=https%3A%2F%2Fyoutu.be%2Fabc",
+            "nikgob://open?url=nikgob%3A%2F%2Fopen%3Furl%3Dhttps%253A%252F%252Fyoutu.be%252Fabc",
+            "nikgob://?url=spotify%3Aalbum%3Aabc",
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT",
+            "  \"HTTPS://OPEN.SPOTIFY.COM:443/track/abc\"  ",
+            "http://play.spotify.com/album/abc",
+            "https://music.youtube.com/watch?v=abc",
+            "https://m.youtube.com/watch?v=abc",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://youtube.com/channel/UC123",
+            "https://youtube.com/browse/MPREb_123",
+            "https://youtube.com/shorts/abc",
+            "<http://youtu.be/abc>",
+            "https://deezer.com/track/123",
+            "https://www.deezer.com/en/album/123",
+            "https://soundcloud.com/artist/song",
+            "https://m.soundcloud.com/artist/song",
+            "https://www.soundcloud.com/artist/sets/album",
+            "https://music.nikgob.com/t/BB10fQ7S",
+            "https://music.nikgob.com/a/TGMg25eJ",
+            "https://music-api.nikgob.com/p/pl123456",
+            "https://music.nikgob.com/artist/title",
+            "https://music.nikgob.com/tv?code=482917",
+            "https://music.nikgob.com/pl#abc",
+        ] {
+            assert!(looks_like_open_url(link), "{link}");
+            assert_eq!(push_history(&[], link), None);
+        }
+        for query in [
+            "", "кино группа крови", "spotify", "spotify: my mix", "nikgobd pair-code",
+            "https://example.com/music", "https://youtube.com/", "https://youtube.com/results?search_query=kino",
+            "https://open.spotify.com?next=/track/abc", "https://music.nikgob.com/api/card",
+            "https://music.nikgob.com/static/logo", "https://music.nikgob.com/one/two/three",
+            "https://music.nikgob.com:443@evil.example/pair#nkm1broken",
+            "https://music.nikgob.com\\@evil.example/pair#nkm1broken",
+            "https://music.nikgob.com:evil.example/pair#nkm1broken",
+            "nikgob://pair.evil.example#nkm1broken", "nikgob://user:pass@track/123",
+            "nikgob://open?url=https%3A%2F%2Fuser%40open.spotify.com%2Ftrack%2F123",
+            "nikgob://open?url=https%3A%2F%2Fevil.example%2Ftrack%2F123",
+            "nikgob://open?url=https%3A%2F%2Fyoutu.be%2Fabc%zz",
+            "spotify://example.org", "https://open.spotify.com:0/track/abc",
+            "https://music.nikgob.com?x=/pair#nkm1broken", "music.nikgob.com/pairing",
+        ] {
+            assert!(!looks_like_open_url(query), "{query}");
+        }
+    }
+
+    #[test]
+    fn mesh_pastes_never_reach_search_or_history() {
+        let mut inputs = Vec::new();
+        for ticket in [invite_ticket(), join_ticket()] {
+            assert_eq!(mesh_ticket::extract_ticket(&ticket).as_deref(), Some(ticket.as_str()));
+            inputs.extend([
+                mesh_ticket::linux_command(&ticket),
+                mesh_ticket::pair_url(&ticket),
+                mesh_ticket::pair_deep_link(&ticket),
+                format!("Invitation received\n<{ticket}>"),
+                format!("music.nikgob.com/pair#{ticket}"),
+                ticket,
+            ]);
+        }
+        inputs.extend([
+            "nkm1!".to_owned(),
+            "  'NKJ1invalid-0'  ".to_owned(),
+            "nikgobd  pair broken".to_owned(),
+            "/usr/local/bin/nikgobd PAIR\n<damaged>".to_owned(),
+            "MUSIC.NIKGOB.COM/pair?t=damaged".to_owned(),
+            "//music.nikgob.com/pair#broken".to_owned(),
+        ]);
+        for query in inputs {
+            assert!(looks_like_open_url(&query));
+            assert_eq!(push_history(&[], &query), None);
+            let mut search = Search { query, edited: Some(0.0), ..Default::default() };
+            let mut out = Vec::new();
+            search.debounce(HISTORY_IDLE, false, &mut out);
+            search.debounce(HISTORY_IDLE, true, &mut out);
+            assert!(out.is_empty());
+        }
+    }
+
+    struct SearchUi {
+        ctx: egui::Context,
+        state: ViewState,
+        search: Search,
+        time: f64,
+        out: Vec<Command>,
+    }
+
+    impl SearchUi {
+        fn new(language: LangPref) -> Self {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            nikgob_md3e::typography::install_fonts(&mut fonts);
+            ctx.set_fonts(fonts);
+            nikgob_md3e::icons::install(&ctx);
+            Theme::default().install(&ctx);
+            nikgob_md3e::set_phone(&ctx, true);
+            let mut state = ViewState::default();
+            state.prefs.language = language;
+            state.search.sources = SearchSources::all();
+            let search = Search { focus: true, ..Default::default() };
+            Self { ctx, state, search, time: 0.0, out: vec![] }
+        }
+
+        fn step(&mut self, events: Vec<Event>) -> Vec<egui::epaint::ClippedShape> {
+            self.time += 0.1;
+            let rect = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 720.0));
+            let frame = PageFrame { rect, top: 0.0, bottom_pad: 0.0, reset: false };
+            let input = egui::RawInput { screen_rect: Some(rect), time: Some(self.time), events, ..Default::default() };
+            let mut done = self.ctx.run_ui(input, |root| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(root, |ui| {
+                    self.search.show(ui, frame, &self.state, &mut self.out);
+                });
+            });
+            done.textures_delta.clear();
+            done.shapes
+        }
+
+        fn tap(&mut self, label: &str) {
+            let shapes = self.step(vec![]);
+            let mut labels = shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+                _ => None,
+            });
+            let text = labels.next().expect("visible action");
+            assert!(labels.next().is_none() && !text.galley.elided);
+            let bounds = text.galley.rect.translate(text.pos.to_vec2());
+            assert!(bounds.left() >= 16.0 && bounds.right() <= 304.0 && bounds.top() >= 72.0);
+            let pos = bounds.center();
+            self.step(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.step(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+        }
+
+        fn expect_opened(&mut self, raw: &str) {
+            assert!(self.search.query.is_empty() && self.search.sent.is_empty());
+            assert!(self.search.edited.is_none() && self.search.history_pending.is_none());
+            assert!(!self.ctx.memory(|m| m.has_focus(Id::new("phone-search").with("edit"))));
+            self.time += HISTORY_IDLE;
+            self.step(vec![]);
+            assert_eq!(self.out, [Command::OpenUrl(raw.trim().to_owned())]);
+        }
+    }
+
+    #[test]
+    fn enter_opens_music_and_mesh_only_once_even_after_idle() {
+        for raw in ["https://open.spotify.com/track/AbC", "spotify:album:AbC", &invite_ticket(), &join_ticket()] {
+            let mut phone = SearchUi::new(LangPref::En);
+            phone.search.sent = "previous".into();
+            phone.step(vec![]);
+            phone.step(vec![Event::Paste(format!("  {raw}  "))]);
+            phone.time += HISTORY_IDLE;
+            phone.step(vec![]);
+            assert!(phone.out.is_empty() && phone.search.history_pending.is_none());
+            phone.step(vec![Event::Key {
+                key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }]);
+            phone.expect_opened(raw);
+        }
+    }
+
+    #[test]
+    fn one_link_card_opens_from_either_locale() {
+        for (language, label, raw) in [
+            (LangPref::Ru, "Открыть ссылку", mesh_ticket::pair_url(&invite_ticket())),
+            (LangPref::En, "Open link", "https://youtu.be/AbC".to_owned()),
+        ] {
+            let mut phone = SearchUi::new(language);
+            phone.step(vec![]);
+            phone.step(vec![Event::Paste(format!(" {raw} "))]);
+            phone.tap(label);
+            phone.expect_opened(&raw);
+        }
+    }
+
+    #[test]
+    fn old_history_links_open_without_searching_or_resaving() {
+        for raw in ["spotify:track:AbC", "nkj1broken!"] {
+            let mut phone = SearchUi::new(LangPref::En);
+            phone.state.prefs.search_history = vec![raw.into()];
+            phone.step(vec![]);
+            phone.tap(raw);
+            phone.expect_opened(raw);
+        }
+    }
+
+    #[test]
+    fn plain_text_still_searches_then_saves_after_idle() {
+        let mut phone = SearchUi::new(LangPref::Ru);
+        phone.step(vec![]);
+        phone.step(vec![Event::Text("  Кино  ".into())]);
+        assert!(phone.out.is_empty());
+        phone.time += DEBOUNCE;
+        phone.step(vec![]);
+        assert_eq!(phone.out, [Command::Search("Кино".into())]);
+        phone.time += HISTORY_IDLE;
+        phone.step(vec![]);
+        assert_eq!(phone.out, [Command::Search("Кино".into()), Command::SetPref(PrefPatch::SearchHistory(vec!["Кино".into()]))]);
+    }
 
     #[test]
     fn returning_to_the_sent_query_stops_debouncing() {

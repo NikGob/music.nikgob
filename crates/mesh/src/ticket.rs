@@ -1,18 +1,27 @@
 //! The invite ticket (`nkm1…`): what a device without a window needs to
 //! join the ring — the holder's node id and LAN addresses, the invite's id,
 //! a one-time secret (128 bits, the SPAKE2 password) and when it expires.
-//! Base32, lowercase, so it survives a shell and a QR code.
+//! A Join-Me ticket (`nkj1…`) instead carries the unpaired device's address,
+//! name and six-digit code. Both formats use lowercase unpadded base32 and
+//! delegate v1 binary wire codec + URL extraction to [`nikgob_core::mesh_ticket`],
+//! adding Ed25519 curve validation via [`iroh::PublicKey::from_bytes`].
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use iroh::PublicKey;
+use nikgob_core::mesh_ticket::{
+    self as core_ticket, RawInviteTicket, RawJoinTicket, RawTicketError,
+};
 
-pub const PREFIX: &str = "nkm1";
-const VERSION: u8 = 1;
+pub use nikgob_core::mesh_ticket::ExtractedTicket;
+
+pub const PREFIX: &str = core_ticket::INVITE_PREFIX;
+pub const JOIN_PREFIX: &str = core_ticket::JOIN_PREFIX;
+pub const MAX_NAME_BYTES: usize = core_ticket::MAX_NAME_BYTES;
 /// Addresses a ticket carries at most.
-pub const MAX_ADDRS: usize = 8;
+pub const MAX_ADDRS: usize = core_ticket::MAX_ADDRS;
 /// How long an invite works.
-pub const LIFETIME_MS: i64 = 15 * 60 * 1000;
+pub const LIFETIME_MS: i64 = core_ticket::LIFETIME_MS;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Ticket {
@@ -35,6 +44,28 @@ impl std::fmt::Debug for Ticket {
     }
 }
 
+/// An unpaired device asks an Owner to connect directly with its pairing code.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JoinTicket {
+    pub node_id: PublicKey,
+    pub code: String,
+    pub expires_ms: i64,
+    pub addrs: Vec<SocketAddr>,
+    pub name: Option<String>,
+}
+
+impl std::fmt::Debug for JoinTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinTicket")
+            .field("node_id", &self.node_id)
+            .field("code", &"<redacted>")
+            .field("expires_ms", &self.expires_ms)
+            .field("addrs", &self.addrs)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum TicketError {
     /// Not a ticket of this player.
@@ -42,6 +73,15 @@ pub enum TicketError {
     /// A ticket of a newer player.
     Version,
     Expired,
+}
+
+impl From<RawTicketError> for TicketError {
+    fn from(e: RawTicketError) -> Self {
+        match e {
+            RawTicketError::NotATicket => Self::NotATicket,
+            RawTicketError::Version => Self::Version,
+        }
+    }
 }
 
 impl TicketError {
@@ -68,65 +108,28 @@ impl std::fmt::Display for TicketError {
 
 impl Ticket {
     pub fn encode(&self) -> String {
-        let mut b = Vec::with_capacity(70 + self.addrs.len() * 19);
-        b.push(VERSION);
-        b.extend_from_slice(self.holder.as_bytes());
-        b.extend_from_slice(&self.invite);
-        b.extend_from_slice(&self.secret);
-        b.extend_from_slice(&self.expires_ms.to_be_bytes());
-        let addrs: Vec<&SocketAddr> = self.addrs.iter().take(MAX_ADDRS).collect();
-        b.push(addrs.len() as u8);
-        for a in addrs {
-            match a.ip() {
-                IpAddr::V4(ip) => {
-                    b.push(4);
-                    b.extend_from_slice(&ip.octets());
-                }
-                IpAddr::V6(ip) => {
-                    b.push(6);
-                    b.extend_from_slice(&ip.octets());
-                }
-            }
-            b.extend_from_slice(&a.port().to_be_bytes());
+        RawInviteTicket {
+            holder: *self.holder.as_bytes(),
+            invite: self.invite,
+            secret: self.secret,
+            expires_ms: self.expires_ms,
+            addrs: self.addrs.clone(),
         }
-        format!("{PREFIX}{}", data_encoding::BASE32_NOPAD.encode(&b).to_ascii_lowercase())
+        .encode()
     }
 
     /// A ticket as pasted: spaces and line breaks are ignored, the case too.
     /// An expired one decodes (the caller says so with [`Self::expired`]).
     pub fn decode(text: &str) -> Result<Self, TicketError> {
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        let lower = compact.to_ascii_lowercase();
-        let body = lower.strip_prefix(PREFIX).ok_or(TicketError::NotATicket)?;
-        let bytes = data_encoding::BASE32_NOPAD.decode(body.to_ascii_uppercase().as_bytes()).map_err(|_| TicketError::NotATicket)?;
-        let mut r = Reader { b: &bytes, at: 0 };
-        match r.u8()? {
-            VERSION => {}
-            v if v > VERSION => return Err(TicketError::Version),
-            _ => return Err(TicketError::NotATicket),
-        }
-        let holder = PublicKey::from_bytes(&r.array::<32>()?).map_err(|_| TicketError::NotATicket)?;
-        let invite = r.array::<8>()?;
-        let secret = r.array::<16>()?;
-        let expires_ms = i64::from_be_bytes(r.array::<8>()?);
-        let n = r.u8()? as usize;
-        if n > MAX_ADDRS {
-            return Err(TicketError::NotATicket);
-        }
-        let mut addrs = Vec::with_capacity(n);
-        for _ in 0..n {
-            let ip = match r.u8()? {
-                4 => IpAddr::V4(Ipv4Addr::from(r.array::<4>()?)),
-                6 => IpAddr::V6(Ipv6Addr::from(r.array::<16>()?)),
-                _ => return Err(TicketError::NotATicket),
-            };
-            let port = u16::from_be_bytes(r.array::<2>()?);
-            addrs.push(SocketAddr::new(ip, port));
-        }
-        if r.at != bytes.len() {
-            return Err(TicketError::NotATicket);
-        }
-        Ok(Self { holder, invite, secret, expires_ms, addrs })
+        let raw = RawInviteTicket::decode(text)?;
+        let holder = PublicKey::from_bytes(&raw.holder).map_err(|_| TicketError::NotATicket)?;
+        Ok(Self {
+            holder,
+            invite: raw.invite,
+            secret: raw.secret,
+            expires_ms: raw.expires_ms,
+            addrs: raw.addrs,
+        })
     }
 
     pub fn expired(&self, now_ms: i64) -> bool {
@@ -134,209 +137,73 @@ impl Ticket {
     }
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
-    at: usize,
-}
-
-impl Reader<'_> {
-    fn u8(&mut self) -> Result<u8, TicketError> {
-        let v = *self.b.get(self.at).ok_or(TicketError::NotATicket)?;
-        self.at += 1;
-        Ok(v)
+impl JoinTicket {
+    pub fn encode(&self) -> String {
+        let Ok(code): Result<[u8; 6], _> = self.code.as_bytes().try_into() else {
+            return String::new();
+        };
+        RawJoinTicket {
+            node_id: *self.node_id.as_bytes(),
+            code,
+            expires_ms: self.expires_ms,
+            addrs: self.addrs.clone(),
+            name: self.name.clone(),
+        }
+        .encode()
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], TicketError> {
-        let s = self.b.get(self.at..self.at + N).ok_or(TicketError::NotATicket)?;
-        self.at += N;
-        let mut a = [0u8; N];
-        a.copy_from_slice(s);
-        Ok(a)
+    pub fn decode(text: &str) -> Result<Self, TicketError> {
+        let raw = RawJoinTicket::decode(text)?;
+        let node_id = PublicKey::from_bytes(&raw.node_id).map_err(|_| TicketError::NotATicket)?;
+        let code = raw.code_str().ok_or(TicketError::NotATicket)?.to_owned();
+        Ok(Self {
+            node_id,
+            code,
+            expires_ms: raw.expires_ms,
+            addrs: raw.addrs,
+            name: raw.name,
+        })
+    }
+
+    pub fn expired(&self, now_ms: i64) -> bool {
+        now_ms >= self.expires_ms
     }
 }
 
 /// The one-line command that pairs a Linux device with a ticket.
 pub fn linux_command(ticket: &str) -> String {
-    format!("nikgobd pair {ticket}")
+    core_ticket::linux_command(ticket)
 }
 
 /// Decentralized pairing URL carrying `ticket` in the URL fragment so the
 /// secret never leaves the device over HTTP.
 pub fn pair_url(ticket: &str) -> String {
-    format!("https://music.nikgob.com/pair#{ticket}")
+    core_ticket::pair_url(ticket)
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
-        return None;
-    }
-    let head = s.get(..prefix.len())?;
-    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+/// Opens either pairing direction directly, without a web request.
+pub fn pair_deep_link(ticket: &str) -> String {
+    core_ticket::pair_deep_link(ticket)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                    out.push((hi << 4) | lo);
-                    i += 3;
-                } else {
-                    out.push(b'%');
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k.eq_ignore_ascii_case(key) && !v.is_empty()).then_some(v)
-    })
-}
-
-fn try_decode_canonical(raw: &str) -> Option<String> {
-    Ticket::decode(raw).ok().map(|t| t.encode())
-}
-
-fn extract_from_uri_parts(tail_segs: &[&str], query: &str, fragment: &str) -> Option<String> {
-    if !fragment.is_empty() {
-        let frag = percent_decode(fragment);
-        let frag = frag.trim();
-        let cand = strip_prefix_ci(frag, "t=")
-            .or_else(|| strip_prefix_ci(frag, "ticket="))
-            .unwrap_or(frag);
-        if let Some(t) = try_decode_canonical(cand) {
-            return Some(t);
-        }
-    }
-    if let Some(v) = query_param(query, "t").or_else(|| query_param(query, "ticket")) {
-        let decoded = percent_decode(v);
-        if let Some(t) = try_decode_canonical(&decoded) {
-            return Some(t);
-        }
-    }
-    if let Some(seg) = tail_segs.first() {
-        let decoded = percent_decode(seg);
-        if let Some(t) = try_decode_canonical(&decoded) {
-            return Some(t);
-        }
-    }
-    None
-}
-
-fn extract_depth(input: &str, depth: u8) -> Option<String> {
-    if depth > 2 {
-        return None;
-    }
-    let clean = input.trim().trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>'));
-    if clean.is_empty() {
-        return None;
-    }
-    // 1. Raw ticket (allows whitespace / line breaks / uppercase).
-    if let Some(t) = try_decode_canonical(clean) {
-        return Some(t);
-    }
-    // 2. Custom `nikgob://` scheme.
-    if let Some(rest) = strip_prefix_ci(clean, "nikgob://") {
-        let (before_hash, fragment) = rest.split_once('#').unwrap_or((rest, ""));
-        let (path_part, query_part) = before_hash.split_once('?').unwrap_or((before_hash, ""));
-        let segs: Vec<&str> = path_part.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-        if matches!(segs.first().copied(), Some("open") | None)
-            && let Some(inner) = query_param(query_part, "url")
-        {
-            return extract_depth(&percent_decode(inner), depth + 1);
-        }
-        if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("pair")) {
-            return extract_from_uri_parts(&segs[1..], query_part, fragment);
-        }
-        return None;
-    }
-    // 3. `https://music.nikgob.com/pair...` (never accepts arbitrary foreign hosts or `@` userinfo).
-    if let Some(rest) = strip_prefix_ci(clean, "https://").or_else(|| strip_prefix_ci(clean, "http://")) {
-        let (authority, path_and_q) = match rest.find(['/', '?', '#']) {
-            Some(i) if rest.as_bytes()[i] == b'/' => (&rest[..i], &rest[i + 1..]),
-            Some(i) => (&rest[..i], &rest[i..]),
-            None => (rest, ""),
-        };
-        if authority.is_empty()
-            || authority.contains('@')
-            || authority.contains('\\')
-            || authority.chars().any(char::is_whitespace)
-        {
-            return None;
-        }
-        let (host, port) = match authority.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (authority, None),
-        };
-        if let Some(p) = port
-            && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return None;
-        }
-        let host = host.to_ascii_lowercase();
-        if !matches!(host.as_str(), "music.nikgob.com" | "music-api.nikgob.com") {
-            return None;
-        }
-        let (before_hash, fragment) = path_and_q.split_once('#').unwrap_or((path_and_q, ""));
-        let (path_part, query_part) = before_hash.split_once('?').unwrap_or((before_hash, ""));
-        let segs: Vec<&str> = path_part.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
-        if segs.first().is_some_and(|s| s.eq_ignore_ascii_case("pair")) {
-            return extract_from_uri_parts(&segs[1..], query_part, fragment);
-        }
-        return None;
-    }
-    // 4. `nikgobd pair <ticket>` (including multiline wrapped paste).
-    if let Some(after_cmd) = strip_prefix_ci(clean, "nikgobd") {
-        let after_cmd = after_cmd.trim_start();
-        if let Some(after_pair) = strip_prefix_ci(after_cmd, "pair")
-            && after_pair.starts_with(char::is_whitespace)
-            && let Some(t) = try_decode_canonical(after_pair.trim().trim_matches(|c| matches!(c, '"' | '\'')))
-        {
-            return Some(t);
-        }
-    }
-    // 5. Fallback token scan for pasted text snippets containing a standalone `nkm1...` token.
-    for tok in clean.split_whitespace() {
-        let trimmed = tok.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ',' | ';' | ')' | '('));
-        if strip_prefix_ci(trimmed, PREFIX).is_some()
-            && let Some(t) = try_decode_canonical(trimmed)
-        {
-            return Some(t);
-        }
-    }
-    None
-}
-
-/// Extracts and validates a canonical lowercase `nkm1...` invite ticket from
-/// raw text, `nikgobd pair <ticket>`, `nikgob://pair?t=...`, `nikgob://pair/...`,
+/// Extracts and validates (including Ed25519 curve check) a canonical lowercase
+/// `nkm1...` invite ticket from raw text, `nikgobd pair <ticket>`,
+/// `nikgob://pair?t=...`, `nikgob://pair/...`,
 /// `https://music.nikgob.com/pair#...`, or `https://music.nikgob.com/pair?t=...`.
 pub fn extract(input: &str) -> Option<String> {
-    extract_depth(input, 0)
+    core_ticket::extract_with(input, |raw| Ticket::decode(raw).ok().map(|t| t.encode()))
+}
+
+/// Extracts a canonical Join-Me ticket (including Ed25519 curve check) from the
+/// same paste and URL forms.
+pub fn extract_join(input: &str) -> Option<String> {
+    core_ticket::extract_with(input, |raw| JoinTicket::decode(raw).ok().map(|t| t.encode()))
+}
+
+pub fn extract_any(input: &str) -> Option<ExtractedTicket> {
+    extract(input)
+        .map(ExtractedTicket::Invite)
+        .or_else(|| extract_join(input).map(ExtractedTicket::JoinMe))
 }
 
 #[cfg(test)]
@@ -350,6 +217,138 @@ mod tests {
             secret: [9; 16],
             expires_ms: 1_763_300_000_000,
             addrs: vec!["192.168.0.10:47220".parse().unwrap(), "[fe80::1]:47220".parse().unwrap()],
+        }
+    }
+
+    fn join_sample() -> JoinTicket {
+        let t = sample();
+        JoinTicket {
+            node_id: t.holder,
+            code: "012345".into(),
+            expires_ms: t.expires_ms,
+            addrs: t.addrs,
+            name: Some("Кухня".into()),
+        }
+    }
+
+    fn decode_raw_body(text: &str, prefix: &str) -> Vec<u8> {
+        let body = text.strip_prefix(prefix).unwrap();
+        data_encoding::BASE32_NOPAD.decode(body.to_ascii_uppercase().as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn join_me_matches_the_v1_interoperability_vector() {
+        let wire = "nkj1ahlvvgabqkyqvn6vjp7nhslea45a5yls6pnkmizfv4bbu2hxa5irumbrgiztiniaaab3wlgd3aaacbgavaasvodublijvumd2gc5bporr4";
+        let jt = JoinTicket::decode(wire).unwrap();
+        assert_eq!(jt.node_id.to_string(), "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+        assert_eq!(jt.code, "012345");
+        assert_eq!(jt.expires_ms, 4_102_444_800_000);
+        assert_eq!(jt.addrs, ["192.168.1.42:47220".parse::<SocketAddr>().unwrap()]);
+        assert_eq!(jt.name.as_deref(), Some("Кухня"));
+        assert_eq!(jt.encode(), wire);
+    }
+
+    #[test]
+    fn join_me_wire_layout_and_paste_round_trip() {
+        let t = join_sample();
+        let s = t.encode();
+        assert!(s.starts_with("nkj1"));
+        assert_eq!(s.to_ascii_lowercase(), s);
+        let b = decode_raw_body(&s, JOIN_PREFIX);
+        assert_eq!(b[0], 1);
+        assert_eq!(&b[1..33], t.node_id.as_bytes());
+        assert_eq!(&b[33..39], b"012345");
+        assert_eq!(&b[39..47], &t.expires_ms.to_be_bytes());
+        assert_eq!(&b[47..53], &[2, 4, 192, 168, 0, 10]);
+        assert_eq!(&b[53..55], &47220u16.to_be_bytes());
+        assert_eq!(b[55], 6);
+        assert_eq!(b[74] as usize, "Кухня".len());
+        assert_eq!(&b[75..], "Кухня".as_bytes());
+        assert_eq!(JoinTicket::decode(&s), Ok(t.clone()));
+        let pasted = format!("  {}\n{} ", &s[..17].to_ascii_uppercase(), &s[17..]);
+        assert_eq!(JoinTicket::decode(&pasted), Ok(t.clone()));
+        assert!(!t.expired(t.expires_ms - 1));
+        assert!(t.expired(t.expires_ms));
+        let dbg = format!("{t:?}");
+        assert!(dbg.contains("<redacted>") && !dbg.contains(&t.code));
+    }
+
+    #[test]
+    fn join_me_sanitizes_and_limits_names_and_addresses() {
+        let mut t = JoinTicket { name: Some("  \t ".into()), addrs: vec![], ..join_sample() };
+        let empty = JoinTicket::decode(&t.encode()).unwrap();
+        assert_eq!(empty.name, None);
+        assert!(empty.addrs.is_empty());
+        t.name = Some(format!("  A\n{} ", "ю".repeat(34)));
+        t.addrs = vec!["10.0.0.2:10".parse().unwrap(); MAX_ADDRS + 2];
+        let back = JoinTicket::decode(&t.encode()).unwrap();
+        assert_eq!(back.name, Some(format!("A{}", "ю".repeat(31))));
+        assert_eq!(back.addrs.len(), MAX_ADDRS);
+        t.name = Some("ю".repeat(32));
+        assert_eq!(JoinTicket::decode(&t.encode()).unwrap().name.unwrap().len(), 62);
+    }
+
+    #[test]
+    fn join_me_rejects_bad_headers_addresses_ports_and_names() {
+        let t = JoinTicket { name: Some("A".into()), addrs: vec![], ..join_sample() };
+        let mut b = decode_raw_body(&t.encode(), JOIN_PREFIX);
+        let decode = |bytes: &[u8]| JoinTicket::decode(&format!("{JOIN_PREFIX}{}", data_encoding::BASE32_NOPAD.encode(bytes)));
+        for (i, value) in [(0, 0), (33, b' '), (38, b':'), (47, 9), (48, 0), (49, 0xff), (49, b'\n')] {
+            let mut bad = b.clone();
+            bad[i] = value;
+            assert_eq!(decode(&bad), Err(TicketError::NotATicket));
+        }
+        let mut long = b[..48].to_vec();
+        long.push(64);
+        long.extend_from_slice(&[b'x'; 64]);
+        assert_eq!(decode(&long), Err(TicketError::NotATicket));
+        assert_eq!(decode(&b[..49]), Err(TicketError::NotATicket));
+        b.push(0);
+        assert_eq!(decode(&b), Err(TicketError::NotATicket));
+        b.pop();
+        b[0] = 2;
+        assert_eq!(decode(&b), Err(TicketError::Version));
+        b[0] = 1;
+        b[1..33].fill(0);
+        assert_eq!(decode(&b), Err(TicketError::NotATicket));
+        let mut invite = decode_raw_body(&sample().encode(), PREFIX);
+        invite[1..33].fill(0);
+        let text = format!("{PREFIX}{}", data_encoding::BASE32_NOPAD.encode(&invite));
+        assert_eq!(Ticket::decode(&text), Err(TicketError::NotATicket));
+
+        // Port 0 is rejected on decode for both nkm1 and nkj1.
+        let mut zero_port_inv = decode_raw_body(&sample().encode(), PREFIX);
+        zero_port_inv[71] = 0;
+        zero_port_inv[72] = 0;
+        let ztext = format!("{PREFIX}{}", data_encoding::BASE32_NOPAD.encode(&zero_port_inv));
+        assert_eq!(Ticket::decode(&ztext), Err(TicketError::NotATicket));
+    }
+
+    #[test]
+    fn both_pairing_directions_keep_their_own_links_and_reject_spoofing() {
+        let s = join_sample().encode();
+        let invite = sample().encode();
+        assert_eq!(pair_deep_link(&s), format!("nikgob://pair?t={s}"));
+        assert_eq!(extract_any(&pair_deep_link(&invite)), Some(ExtractedTicket::Invite(invite.clone())));
+        assert_eq!(extract_join(&invite), None);
+        for raw in [
+            s.clone(),
+            format!(" {}\n{} ", &s[..15].to_ascii_uppercase(), &s[15..]),
+            pair_deep_link(&s),
+            format!("nikgob://pair/{s}"),
+            format!("nikgob://pair#{s}"),
+            format!("nikgob://open?url=https%3A%2F%2Fmusic.nikgob.com%2Fpair%23{s}"),
+            pair_url(&s),
+            format!("https://music.nikgob.com/pair#t={s}"),
+            format!("https://music.nikgob.com/pair?t={s}"),
+            format!("Please pair ({s}) here"),
+        ] {
+            assert_eq!(extract_join(&raw).as_deref(), Some(s.as_str()));
+            assert_eq!(extract_any(&raw), Some(ExtractedTicket::JoinMe(s.clone())));
+            assert_eq!(extract(&raw), None);
+        }
+        for host in ["evil.example", "music.nikgob.com:443@evil.example", "music.nikgob.com\\@evil.example", "x@music.nikgob.com"] {
+            assert_eq!(extract_any(&format!("https://{host}/pair#{s}")), None);
         }
     }
 

@@ -349,6 +349,7 @@ impl Failures {
 }
 
 fn client_builder(user_agent: &str) -> reqwest::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
@@ -844,6 +845,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(500).set_body_bytes(vec![b'x'; 1 << 20]))
             .mount(&server)
             .await;
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let get = |p: &str| reqwest::get(format!("{}{p}", server.uri()));
         let err = ok_body(get("/big").await.unwrap()).await.unwrap_err();
         assert!(matches!(err, MetadataError::Parse(_)), "{err:?}");
@@ -870,6 +872,7 @@ mod tests {
             let head = format!("{:x}\r\n", chunk.len());
             while sock.write_all(head.as_bytes()).is_ok() && sock.write_all(&chunk).is_ok() && sock.write_all(b"\r\n").is_ok() {}
         });
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let resp = reqwest::get(url).await.unwrap();
         let read = tokio::time::timeout(Duration::from_secs(20), ok_body_within(resp, 1 << 20)).await;
         let err = read.expect("the read did not stop at the limit").unwrap_err();

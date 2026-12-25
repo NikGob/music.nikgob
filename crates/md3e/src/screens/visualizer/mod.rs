@@ -106,6 +106,16 @@ impl Viz {
         self.previous = None;
     }
 
+    /// Switches the active visualizer concept with a smooth crossfade.
+    pub fn set_concept(&mut self, concept: VizConcept, now: f64) {
+        if let Some(prev) = self.concept
+            && prev != concept
+        {
+            self.previous = Some((prev, now));
+        }
+        self.concept = Some(concept);
+    }
+
     /// Whether the visualizer hides everything under it at `now` (opened
     /// and faded in), so the shell need not lay it out.
     pub fn covers(&self, now: f64) -> bool {

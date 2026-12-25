@@ -694,11 +694,12 @@ fn takeout_videos_become_the_library_songs_and_nothing_else_comes_in() {
     let dir = tempfile::tempdir().unwrap();
     let put = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
     let cell = |header: &str, id: &str, title: &str, channel: &str, time: &str| {
+        let host = if header == "YouTube Music" { "music.youtube.com" } else { "www.youtube.com" };
         format!(
             "<div class=\"outer-cell mdl-cell mdl-cell--12-col mdl-shadow--2dp\"><div class=\"mdl-grid\">\
              <div class=\"header-cell mdl-cell mdl-cell--12-col\"><p class=\"mdl-typography--title\">{header}<br></p></div>\
              <div class=\"content-cell mdl-cell mdl-cell--6-col mdl-typography--body-1\">\
-             Watched\u{a0}<a href=\"https://music.youtube.com/watch?v={id}\">{title}</a><br>\
+             Watched\u{a0}<a href=\"https://{host}/watch?v={id}\">{title}</a><br>\
              <a href=\"https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx\">{channel}</a><br>Oct 15, 2026, {time}\u{202f}PM IDT<br>\
              </div></div></div>"
         )

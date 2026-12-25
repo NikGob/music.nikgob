@@ -70,6 +70,7 @@ impl RemoteClient {
         if !(base.starts_with("http://") || base.starts_with("https://")) {
             return Err(Error::Config(format!("not an http(s) address: {base}")));
         }
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .build()

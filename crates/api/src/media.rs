@@ -540,6 +540,14 @@ enum CoverAt {
     Web(String),
 }
 
+/// Validates that a cover redirect target uses `http(s)://` and is a valid
+/// HTTP `Location` header value (preventing `Redirect::temporary` panics on
+/// malformed or control-character-bearing strings).
+fn valid_redirect_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && HeaderValue::from_str(url).is_ok()
+}
+
 /// `GET /v1/media/albums/{id}/cover`.
 #[utoipa::path(
     get,
@@ -568,8 +576,8 @@ pub async fn cover(State(sh): State<Arc<Shared>>, Path(id): Path<String>, header
     .await?;
     match at {
         Some(CoverAt::File(f, p)) => serve_file(f, &p, &headers).await,
-        Some(CoverAt::Web(url)) => Ok(Redirect::temporary(&url).into_response()),
-        None => Err(ApiError::not_found("No cover")),
+        Some(CoverAt::Web(url)) if valid_redirect_url(&url) => Ok(Redirect::temporary(&url).into_response()),
+        Some(CoverAt::Web(_)) | None => Err(ApiError::not_found("No cover")),
     }
 }
 
@@ -605,6 +613,16 @@ mod tests {
         assert_eq!(content_type(FsPath::new("x.m4a")), "audio/mp4");
         assert_eq!(content_type(FsPath::new("cover.jpg")), "image/jpeg");
         assert_eq!(content_type(FsPath::new("noext")), "application/octet-stream");
+    }
+
+    #[test]
+    fn cover_redirect_url_validation_rejects_bad_schemes_and_control_chars() {
+        assert!(valid_redirect_url("https://cdn.example.com/cover.jpg"));
+        assert!(valid_redirect_url("http://192.168.1.10/cover.png"));
+        assert!(!valid_redirect_url("javascript:alert(1)"));
+        assert!(!valid_redirect_url("file:///etc/passwd"));
+        assert!(!valid_redirect_url("https://cdn.example.com/cover.jpg\r\nX-Injected: 1"));
+        assert!(!valid_redirect_url(""));
     }
 
     /// A file is served whole, or the part asked for with its headers.

@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use nikgob_core::settings::{ApiActor, ApiPreset};
 use serde_json::{Value, json};
 
-use crate::backend::{ApiRequest, Backend};
+use crate::backend::{ApiRequest, Backend, Unreachable};
 use crate::resources::ReadError;
 use crate::{prompts, resources, tools};
 
@@ -103,12 +103,37 @@ pub fn tool_result(value: &Value, is_error: bool) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
 }
 
+/// Returns `true` when `text` is a JSON-RPC `"initialize"` request (or a batch
+/// containing one), so stdio can record `clientInfo.name` before dispatching
+/// subsequent pipelined requests.
+pub fn is_initialize_message(text: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let is_init = |m: &Value| m.get("method").and_then(Value::as_str) == Some("initialize");
+    match &v {
+        Value::Object(_) => is_init(&v),
+        Value::Array(batch) => batch.iter().any(is_init),
+        _ => false,
+    }
+}
+
 /// Where the preset and actor of the session's token come from.
 enum CallerScope {
     /// The API server knows them (`/mcp`).
     Known(ApiPreset, ApiActor),
-    /// Asked of the API once it answers (stdio).
-    Asked(Mutex<Option<(ApiPreset, ApiActor)>>),
+    /// Asked of the API once it answers (stdio), keyed by backend auth generation.
+    Asked(Mutex<Option<(u64, ApiPreset, ApiActor)>>),
+}
+
+enum ScopeOutcome {
+    Known(ApiPreset, ApiActor),
+    /// The player is not running / not listening: `tools/list` still shows the
+    /// static catalog while `tools/call` reports unreachable.
+    NotRunning,
+    /// Terminal authentication or pairing failure (denied, expired, 401/403,
+    /// headless refusal): never fall back to Owner or re-trigger pairing.
+    Error(tools::ToolError),
 }
 
 /// An MCP server over the API that `backend` reaches.
@@ -133,24 +158,44 @@ impl<B: Backend> McpServer<B> {
         Self { backend, scope: CallerScope::Known(preset, actor) }
     }
 
-    /// The token's `(preset, actor)`; `None` while the API cannot say (not running).
-    async fn scope(&self) -> Option<(ApiPreset, ApiActor)> {
+    /// Resolves the token's `(preset, actor)`, propagating terminal auth or
+    /// pairing failures instead of falling back to Owner.
+    async fn scope(&self) -> ScopeOutcome {
         let cell = match &self.scope {
-            CallerScope::Known(p, a) => return Some((*p, *a)),
+            CallerScope::Known(p, a) => return ScopeOutcome::Known(*p, *a),
             CallerScope::Asked(cell) => cell,
         };
-        if let Some(s) = *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
-            return Some(s);
+        let auth_gen = self.backend.auth_generation();
+        if let Some((saved_gen, p, a)) = *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            && saved_gen == auth_gen
+        {
+            return ScopeOutcome::Known(p, a);
         }
-        let r = self.backend.call(ApiRequest::get("/v1/token")).await.ok().filter(|r| r.ok())?;
-        let p: ApiPreset = serde_json::from_value(r.body.get("preset")?.clone()).ok()?;
-        let a: ApiActor = r
-            .body
-            .get("actor")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or(ApiActor::Owner);
-        *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((p, a));
-        Some((p, a))
+        match self.backend.call(ApiRequest::get("/v1/token")).await {
+            Ok(r) if r.ok() => {
+                let new_gen = self.backend.auth_generation();
+                let Some(p) = r
+                    .body
+                    .get("preset")
+                    .and_then(|v| serde_json::from_value::<ApiPreset>(v.clone()).ok())
+                else {
+                    return ScopeOutcome::Error(tools::ToolError::Api {
+                        status: r.status,
+                        body: json!({"error": "invalid_token_info", "message": "Player returned invalid token scope"}),
+                    });
+                };
+                let a: ApiActor = r
+                    .body
+                    .get("actor")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(ApiActor::Owner);
+                *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((new_gen, p, a));
+                ScopeOutcome::Known(p, a)
+            }
+            Ok(r) => ScopeOutcome::Error(tools::ToolError::Api { status: r.status, body: r.body }),
+            Err(Unreachable::NotRunning) => ScopeOutcome::NotRunning,
+            Err(e) => ScopeOutcome::Error(tools::ToolError::Unreachable(e)),
+        }
     }
 
     /// One message as text (or a batch of them); the answer to send back,
@@ -198,6 +243,15 @@ impl<B: Backend> McpServer<B> {
     async fn request(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
             "initialize" => {
+                if let Some(name) = params
+                    .get("clientInfo")
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.backend.note_client(name);
+                }
                 let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
                 let version = PROTOCOL_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(PROTOCOL_VERSIONS[0]);
                 Ok(json!({
@@ -212,17 +266,26 @@ impl<B: Backend> McpServer<B> {
                 }))
             }
             "ping" | "logging/setLevel" => Ok(json!({})),
-            "tools/list" => {
-                let scope = self.scope().await;
-                Ok(json!({"tools": tools::list_for(scope.map(|s| s.0), scope.map(|s| s.1))}))
-            }
+            "tools/list" => match self.scope().await {
+                ScopeOutcome::Known(p, a) => Ok(json!({"tools": tools::list_for(Some(p), Some(a))})),
+                ScopeOutcome::NotRunning => Ok(json!({"tools": tools::list_for(None, None)})),
+                ScopeOutcome::Error(e) => Err(RpcError::new(RpcError::INTERNAL, e.to_value().to_string())),
+            },
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(RpcError::INVALID_PARAMS, "No tool name"))?;
                 let Some(tool) = tools::find(name) else {
                     return Err(RpcError::new(RpcError::INVALID_PARAMS, format!("Unknown tool: {name}")));
                 };
-                let scope = self.scope().await;
-                if !tools::visible_for(tool, scope.map(|s| s.0), scope.map(|s| s.1)) {
+                let (preset, actor) = match self.scope().await {
+                    ScopeOutcome::Known(p, a) => (p, a),
+                    ScopeOutcome::NotRunning => {
+                        return Ok(tool_result(&tools::ToolError::Unreachable(Unreachable::NotRunning).to_value(), true));
+                    }
+                    ScopeOutcome::Error(e) => {
+                        return Ok(tool_result(&e.to_value(), true));
+                    }
+                };
+                if !tools::visible_for(tool, Some(preset), Some(actor)) {
                     let e = json!({"error": "forbidden", "message": "The token lacks the right"});
                     return Ok(tool_result(&e, true));
                 }
@@ -255,7 +318,7 @@ impl<B: Backend> McpServer<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{ApiResponse, Unreachable};
+    use crate::backend::ApiResponse;
 
     /// An API whose token has `preset`; every other route answers `{}`.
     struct Api(&'static str);
@@ -349,6 +412,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn initialize_notes_client_name_and_scope_refreshes_on_auth_generation_change() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Dynamic {
+            client: Mutex<Option<String>>,
+            generation: AtomicU64,
+        }
+
+        impl Backend for Dynamic {
+            async fn call(&self, r: ApiRequest) -> Result<ApiResponse, Unreachable> {
+                if r.path == "/v1/token" {
+                    let g = self.generation.load(Ordering::Acquire);
+                    let (preset, actor) = if g == 0 { ("full", "agent") } else { ("control", "guest") };
+                    return Ok(ApiResponse { status: 200, body: json!({"id": "x", "preset": preset, "actor": actor}) });
+                }
+                Ok(ApiResponse { status: 200, body: json!({}) })
+            }
+
+            fn note_client(&self, name: &str) {
+                *self.client.lock().unwrap() = Some(name.to_owned());
+            }
+
+            fn auth_generation(&self) -> u64 {
+                self.generation.load(Ordering::Acquire)
+            }
+        }
+
+        let s = McpServer::new(Dynamic { client: Mutex::new(None), generation: AtomicU64::new(0) });
+        let _ = ask(&s, "initialize", json!({"protocolVersion": "2025-03-26", "clientInfo": {"name": "Claude Desktop", "version": "1"}})).await;
+        assert_eq!(s.backend.client.lock().unwrap().as_deref(), Some("Claude Desktop"));
+
+        let owner_tools = ask(&s, "tools/list", json!({})).await["result"]["tools"].as_array().unwrap().len();
+        assert_eq!(owner_tools, 22);
+
+        // Simulate token revocation + re-pairing as Guest (generation advances).
+        s.backend.generation.store(1, Ordering::Release);
+        let guest_tools = ask(&s, "tools/list", json!({})).await["result"]["tools"].as_array().unwrap().len();
+        assert_eq!(guest_tools, 7);
+    }
+
+    #[tokio::test]
     async fn resources_and_prompts() {
         let s = McpServer::new(Api("read"));
         assert_eq!(ask(&s, "resources/list", json!({})).await["result"]["resources"].as_array().unwrap().len(), 4);
@@ -397,5 +501,67 @@ mod tests {
         assert_eq!(err("3").await["error"]["code"], RpcError::INVALID_REQUEST);
         // A valid one still runs.
         assert_eq!(ask(&s, "ping", json!({})).await["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn pairing_denial_and_expiration_propagate_without_owner_fallback_or_second_prompt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct AuthFail {
+            err: Result<ApiResponse, Unreachable>,
+            calls: AtomicUsize,
+        }
+
+        impl Backend for AuthFail {
+            async fn call(&self, _: ApiRequest) -> Result<ApiResponse, Unreachable> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                self.err.clone()
+            }
+        }
+
+        // Denied pairing: `tools/list` errors instead of exposing Owner tools.
+        let denied_list = McpServer::new(AuthFail {
+            err: Err(Unreachable::Other(crate::http::ERR_PAIR_DENIED.to_owned())),
+            calls: AtomicUsize::new(0),
+        });
+        let list_res = ask(&denied_list, "tools/list", json!({})).await;
+        assert!(list_res.get("result").is_none(), "must not return Owner tool list on denial: {list_res}");
+        assert_eq!(list_res["error"]["code"], RpcError::INTERNAL);
+        assert!(list_res["error"]["message"].as_str().unwrap().contains("pair_denied"));
+        assert_eq!(denied_list.backend.calls.load(Ordering::Acquire), 1);
+
+        // Denied pairing: `tools/call` fails cleanly in ONE backend call (no second prompt).
+        let denied_call = McpServer::new(AuthFail {
+            err: Err(Unreachable::Other(crate::http::ERR_PAIR_DENIED.to_owned())),
+            calls: AtomicUsize::new(0),
+        });
+        let call_res = ask(&denied_call, "tools/call", json!({"name": "status_get", "arguments": {}})).await;
+        assert_eq!(call_res["result"]["isError"], true);
+        let payload: Value = serde_json::from_str(call_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "pair_denied");
+        assert_eq!(denied_call.backend.calls.load(Ordering::Acquire), 1, "must not re-trigger pairing after denial");
+
+        // Expired pairing: also propagates terminally in ONE backend call.
+        let expired_call = McpServer::new(AuthFail {
+            err: Err(Unreachable::Other(crate::http::ERR_PAIR_EXPIRED.to_owned())),
+            calls: AtomicUsize::new(0),
+        });
+        let exp_res = ask(&expired_call, "tools/call", json!({"name": "status_get", "arguments": {}})).await;
+        assert_eq!(exp_res["result"]["isError"], true);
+        let payload: Value = serde_json::from_str(exp_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["error"], "pair_expired");
+        assert_eq!(expired_call.backend.calls.load(Ordering::Acquire), 1);
+
+        // HTTP 401 from `/v1/token` propagates as terminal error too.
+        let unauth_list = McpServer::new(AuthFail {
+            err: Ok(ApiResponse { status: 401, body: json!({"error": "unauthorized", "message": "bad token"}) }),
+            calls: AtomicUsize::new(0),
+        });
+        let r = ask(&unauth_list, "tools/list", json!({})).await;
+        assert!(r.get("result").is_none());
+        assert_eq!(unauth_list.backend.calls.load(Ordering::Acquire), 1);
+
+        assert!(is_initialize_message(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#));
+        assert!(!is_initialize_message(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#));
     }
 }

@@ -93,6 +93,16 @@ impl Unreachable {
 /// The API, as the MCP server reaches it.
 pub trait Backend: Send + Sync {
     fn call(&self, request: ApiRequest) -> impl Future<Output = Result<ApiResponse, Unreachable>> + Send;
+
+    /// Records the MCP client name from `initialize` (`clientInfo.name`) so
+    /// auto-pairing can show the real app name in the player's dialog.
+    fn note_client(&self, _name: &str) {}
+
+    /// Monotonic counter incremented whenever the backend acquires a new
+    /// token, so cached token scope can be refreshed after re-pairing.
+    fn auth_generation(&self) -> u64 {
+        0
+    }
 }
 
 /// `s` for a query string: everything but the unreserved characters

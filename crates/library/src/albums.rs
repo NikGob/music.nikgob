@@ -465,11 +465,11 @@ impl Library {
         })
     }
 
-    /// Every one-time repair of the catalog, in order: what went first,
+    /// Repairs of the catalog, in order: what went first,
     /// then credits and artists, then duplicates, places and editions.
     /// A repair that fails is logged and the next one runs.
     pub fn repair_catalog(&self) {
-        let steps: [(&str, &dyn Fn() -> Result<usize>); 13] = [
+        let steps: [(&str, &dyn Fn() -> Result<usize>); 15] = [
             ("orphans", &|| self.drop_orphans()),
             ("combined credits", &|| self.split_combined_credits()),
             ("various artists", &|| self.unbind_various_artists().map(usize::from)),
@@ -479,10 +479,12 @@ impl Library {
             ("edition places", &|| self.fix_edition_places().map(usize::from)),
             ("album editions", &|| self.fold_album_editions().map(usize::from)),
             ("tracklists", &|| self.reidentify_tracklists().map(usize::from)),
+            ("same-release duplicates", &|| self.reconcile_same_release_duplicates()),
             ("album years", &|| self.ask_album_years_again()),
             ("downloaded wishes", &|| self.settle_downloaded_wishes()),
             ("old status texts", &|| self.translate_legacy_status_texts()),
             ("event contexts", &|| self.fix_event_contexts()),
+            ("spotify history overlap", &|| self.dedup_spotify_history_overlap()),
         ];
         for (what, step) in steps {
             match step() {

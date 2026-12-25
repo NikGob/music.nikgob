@@ -209,7 +209,7 @@ fn yt_variant(id: &str, title: &str, secs: u64) -> StreamTrack {
 
 /// The old upsert: a stream track of its own even when the song is known.
 fn separate(lib: &Library, t: &StreamTrack) -> TrackId {
-    lib.write(|tx| upsert_stream_track_in(tx, t, Some(TrackId::new())))
+    lib.write(|tx| upsert_stream_track_in(lib, tx, t, Some(TrackId::new())))
         .unwrap()
 }
 
@@ -249,7 +249,7 @@ fn the_same_song_from_both_services_is_one_track_other_versions_are_not() {
         ("Группа крови (Live)", 285),
         ("Группа крови (TV Size)", 285),
         ("Группа крови (Instrumental)", 285),
-        ("Группа крови", 290),
+        ("Группа крови", 291),
     ]
     .into_iter()
     .enumerate()
@@ -266,7 +266,7 @@ fn the_same_song_from_both_services_is_one_track_other_versions_are_not() {
     // Another album of the artist, 2 s off: another recording (as close
     // as 1.5 s it would be the song whatever the album).
     let mut live_album = yt_variant("yt-live", "Группа крови", 287);
-    live_album.album.as_mut().unwrap().title = "Последний концерт".into();
+    live_album.album = Some(nikgob_core::streaming::AlbumRef::new(None, "Последний концерт"));
     assert_ne!(lib.upsert_stream_track(&live_album).unwrap(), id);
 }
 
@@ -1683,6 +1683,190 @@ fn release_of(lib: &Library, title: &str, artist: &str) -> ReleaseId {
     lib.upsert_release(&Release::new(title, ArtistCredit::single(artist, Some(a.id)))).unwrap().id
 }
 
+const FOREVER: &str = "FOREVER (The Full Version)";
+const DISPIRITO: &str = "AJ Dispirito";
+
+fn forever_file(lib: &Library) -> (ReleaseId, TrackId) {
+    let release = release_of(lib, FOREVER, DISPIRITO);
+    let file = abyss_file(lib, release, FOREVER, ArtistCredit::single(DISPIRITO, None), 1, 310_000);
+    (release, file)
+}
+
+fn forever_stream(video: &str) -> StreamTrack {
+    let mut t = yt(video, FOREVER, DISPIRITO, 311_000, false);
+    t.album = Some(AlbumRef::new(Some(RemoteId::new(Service::Youtube, "forever-album")), FOREVER));
+    t.disc_no = Some(1);
+    t.track_no = Some(1);
+    t
+}
+
+fn assert_forever_downloaded(lib: &Library, release: ReleaseId, file: TrackId) {
+    let tracks = lib.tracks_of_release_all(release).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!((tracks[0].id, tracks[0].track_no, tracks[0].duration_ms), (file, 1, Some(310_000)));
+    assert_eq!(lib.active_source(file).unwrap().unwrap().kind, SourceKind::LocalFile);
+    let progress = lib.release_progress(release).unwrap().unwrap();
+    assert_eq!((progress.local, progress.total), (1, 1));
+}
+
+#[test]
+fn forever_repairs_linked_likes_playlists_history_and_sources_once() {
+    use nikgob_core::model::{EventContext, EventType};
+    for versioned in [false, true] {
+        let lib = lib();
+        let (release, file) = forever_file(&lib);
+        let song = forever_stream("forever-stream");
+        let stream = separate(&lib, &song);
+        lib.like_at(stream, 100).unwrap();
+        lib.like_at(file, 200).unwrap();
+        lib.link_recording(file, stream, "audio").unwrap();
+        assert!(lib.is_liked(stream).unwrap() && lib.is_liked(file).unwrap());
+        assert_eq!(lib.tracks_of_release_all(release).unwrap().len(), 2);
+        assert_eq!(lib.liked_tracks(0, 10).unwrap().len(), 1);
+        let list = lib.create_playlist("Stream").unwrap();
+        let entry = lib.playlist_add(list.id, stream).unwrap();
+        let both = lib.create_playlist("Both").unwrap();
+        lib.playlist_add_many(both.id, &[stream, file]).unwrap();
+        let play = lib.record_event(stream, EventType::Start, Some(SourceKind::Youtube), None, EventContext::Album).unwrap();
+        lib.put_remote_like(&RemoteLike { remote: song.id.clone(), track_id: stream, pulled: true, seen_at: 1 }).unwrap();
+        lib.add_track_alias(stream, "Forever alternate title", "merged").unwrap();
+        let mut wish = WishlistItem::new(WishlistStatus::Waiting, 100);
+        wish.track_id = Some(stream);
+        lib.put_wishlist_item(&wish).unwrap();
+
+        if versioned {
+            lib.write(|tx| meta_set(tx, "stream_duplicates_merged.v7", "1")).unwrap();
+            assert_eq!(lib.merge_duplicate_stream_tracks().unwrap(), 1);
+            assert_eq!(lib.merge_duplicate_stream_tracks().unwrap(), 0);
+        } else {
+            assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 1);
+        }
+        assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+        assert_forever_downloaded(&lib, release, file);
+        assert!(lib.get_track(stream).unwrap().is_none());
+        assert!(lib.is_liked(file).unwrap());
+        let likes = lib.liked_tracks(0, 10).unwrap();
+        assert_eq!(likes.len(), 1);
+        assert_eq!(likes[0].id, file);
+        let at: i64 = lib.read_one(|c| Ok(c.query_row(
+            "SELECT updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1 AND deleted = 0",
+            [file.to_string()], |r| r.get(0),
+        )?)).unwrap();
+        assert_eq!(at, 100);
+        assert_eq!(lib.track_by_remote(&song.id).unwrap(), Some(file));
+        assert_eq!(lib.remote_likes_of(file).unwrap()[0].remote, song.id);
+        assert!(lib.sources_of_track(file).unwrap().iter().any(|s| s.locator == song.id.id));
+        let moved = lib.playlist_entries(list.id, 0, 10).unwrap();
+        assert_eq!((moved[0].entry.id, moved[0].track.id), (entry.id, file));
+        let entries = lib.playlist_entries(both.id, 0, 10).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].track.id, file);
+        assert_eq!(lib.events_of_track(file, 10).unwrap()[0].id, play.id);
+        assert_eq!(lib.track_aliases(file).unwrap(), ["Forever alternate title"]);
+        assert!(lib.track_aliases(stream).unwrap().is_empty());
+        assert_eq!(lib.list_wishlist().unwrap()[0].track_id, Some(file));
+    }
+}
+
+#[test]
+fn forever_upsert_reuses_the_file_even_with_another_video_and_repairs_a_linked_row() {
+    let lib = lib();
+    let (release, file) = forever_file(&lib);
+    lib.add_source(&Source::new(file, SourceKind::Youtube, "earlier-video", Codec::Opus)).unwrap();
+    let mut t = forever_stream("album-video");
+    assert_eq!(lib.track_for_stream(&t).unwrap(), Some(file));
+    assert_eq!(lib.upsert_stream_track(&t).unwrap(), file);
+    t.id = RemoteId::new(Service::Youtube, "unnumbered");
+    t.title = "FOREVER".into();
+    t.track_no = None;
+    t.duration_ms = Some(315_000);
+    assert_eq!(lib.upsert_stream_track(&t).unwrap(), file);
+    let linked = forever_stream("single-video");
+    let duplicate = separate(&lib, &linked);
+    lib.like(duplicate).unwrap();
+    assert_eq!(lib.upsert_stream_track(&linked).unwrap(), file);
+    assert!(lib.get_track(duplicate).unwrap().is_none());
+    assert!(lib.is_liked(file).unwrap());
+    assert_forever_downloaded(&lib, release, file);
+}
+
+#[test]
+fn forever_album_adopts_an_already_linked_single_without_a_second_row() {
+    let lib = lib();
+    let (release, file) = forever_file(&lib);
+    let single = release_of(&lib, "FOREVER", DISPIRITO);
+    let stream = stream_at(&lib, single, "forever-video", FOREVER, DISPIRITO, 1, 311_000);
+    lib.link_recording(file, stream, "audio").unwrap();
+    lib.like(stream).unwrap();
+    let album = yt_album("forever-album", FOREVER, DISPIRITO, &[(1, "forever-video", FOREVER, 311_000)]);
+    assert_eq!(lib.adopt_stream_album(release, &album).unwrap(), 0);
+    assert_eq!(lib.track_by_remote(&album.tracks[0].id).unwrap(), Some(file));
+    assert!(lib.get_track(stream).unwrap().is_none());
+    assert!(lib.is_liked(file).unwrap());
+    assert_forever_downloaded(&lib, release, file);
+    assert_eq!(lib.adopt_stream_album(release, &album).unwrap(), 0);
+}
+
+#[test]
+fn forever_release_merge_immediately_reconciles_the_new_neighbors() {
+    for edition in [false, true] {
+        let lib = lib();
+        let (release, file) = forever_file(&lib);
+        let other = release_of(&lib, "FOREVER", DISPIRITO);
+        let stream = stream_at(&lib, other, "single-video", FOREVER, DISPIRITO, 1, 314_000);
+        if edition {
+            lib.absorb_edition(other, release).unwrap();
+        } else {
+            lib.merge_releases(other, release).unwrap();
+        }
+        assert!(lib.get_track(stream).unwrap().is_none());
+        assert_forever_downloaded(&lib, release, file);
+    }
+}
+
+#[test]
+fn forever_versions_never_match_by_place_and_artist_alone() {
+    let lib = lib();
+    let (release, file) = forever_file(&lib);
+    for version in ["Live", "Remix", "Instrumental", "Acoustic", "TV Size", "Radio Edit", "Karaoke", "Demo"] {
+        let mut t = forever_stream(version);
+        t.title = format!("FOREVER ({version})");
+        t.duration_ms = Some(310_000);
+        assert_ne!(lib.upsert_stream_track(&t).unwrap(), file, "{version}");
+    }
+    let mut short = forever_stream("short");
+    short.title = "FOREVER (TV Size)".into();
+    short.duration_ms = Some(90_000);
+    assert_ne!(lib.upsert_stream_track(&short).unwrap(), file);
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert_eq!(lib.merge_duplicate_stream_tracks().unwrap(), 0);
+    assert_eq!(places(&lib, release).len(), 10);
+}
+
+#[test]
+fn same_release_repair_requires_a_place_for_unknown_lengths_and_respects_isrcs() {
+    let lib = lib();
+    let (release, file) = forever_file(&lib);
+    let mut local = lib.get_track(file).unwrap().unwrap();
+    local.isrc = Some("ZZFAK9900001".into());
+    lib.upsert_track(&local).unwrap();
+    let mut t = forever_stream("different-isrc");
+    t.isrc = Some("ZZ-FAK-99-00002".into());
+    let different = separate(&lib, &t);
+    let mut unknown = forever_stream("unknown");
+    unknown.duration_ms = None;
+    unknown.track_no = None;
+    let unplaced = separate(&lib, &unknown);
+    unknown.id = RemoteId::new(Service::Youtube, "placed");
+    unknown.track_no = Some(1);
+    let placed = separate(&lib, &unknown);
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 1);
+    assert!(lib.get_track(placed).unwrap().is_none());
+    assert!(lib.get_track(unplaced).unwrap().is_some());
+    assert!(lib.get_track(different).unwrap().is_some());
+    assert_eq!(places(&lib, release).len(), 3);
+}
+
 #[test]
 fn a_twin_of_one_service_at_the_place_of_a_file_is_merged() {
     let lib = lib();
@@ -1713,7 +1897,7 @@ fn one_title_at_one_place_needs_no_shared_artist() {
     let stream = stream_at(&lib, release, "DisOzS-ZjPQ", "Clover", "大原ゆい子", 1, 260_000);
     // Not the song: too far apart, another place, another title.
     let far = abyss_file(&lib, release, "Kimi no Kioku", ArtistCredit::single("Ohara Yuiko", None), 2, 240_000);
-    let far_stream = stream_at(&lib, release, "yt-kioku", "Kimi no Kioku", "大原ゆい子", 2, 242_000);
+    let far_stream = stream_at(&lib, release, "yt-kioku", "Kimi no Kioku", "大原ゆい子", 2, 245_001);
     let moved = stream_at(&lib, release, "yt-moved", "Clover", "大原ゆい子", 3, 260_000);
     let other = stream_at(&lib, release, "yt-other", "Hanabi", "大原ゆい子", 1, 260_000);
 
@@ -1729,7 +1913,8 @@ fn one_title_at_one_place_needs_no_shared_artist() {
     let a = Song::new("Clover", "Ohara Yuiko", None, Some(260_049), None).at(place.clone());
     let b = Song::new("Clover", "大原ゆい子", None, Some(260_000), None).at(place.clone());
     assert!(a.same(&b) && a.twin(&b));
-    assert!(!a.same(&Song { duration_ms: Some(262_000), ..b.clone() }), "2 s apart");
+    assert!(a.same(&Song { duration_ms: Some(265_049), ..b.clone() }), "5 s apart");
+    assert!(!a.same(&Song { duration_ms: Some(265_050), ..b.clone() }), "over 5 s apart");
     assert!(!a.same(&Song { place: Some(("clover".into(), 1, 2)), ..b.clone() }), "another place");
     let inst = Song::new("Clover (Instrumental)", "大原ゆい子", None, Some(260_000), None).at(place);
     assert!(!a.same(&inst), "a version");
@@ -2223,4 +2408,368 @@ fn historical_remote_likes_stay_below_existing_local_likes() {
 
     let order: Vec<TrackId> = lib.liked_tracks(0, 10).unwrap().into_iter().map(|t| t.id).collect();
     assert_eq!(order, vec![recent_local, old_local, yt1, yt2]);
+}
+
+#[test]
+fn distinct_editions_languages_and_numbers_never_merge_on_same_release() {
+    let lib = lib();
+    let artist = "Edition Artist";
+    let release = release_of(&lib, "Editions Album", artist);
+    let credit = ArtistCredit::single(artist, None);
+    let pairs = [
+        (1, "Song (Explicit)", "Song (Clean)"),
+        (2, "Song (Mono)", "Song (Stereo)"),
+        (3, "Song", "Song (Bonus Track)"),
+        (4, "Interlude (1)", "Interlude (2)"),
+        (5, "Theme (1st Version)", "Theme (2nd Version)"),
+        (6, "Opening (Japanese Version)", "Opening (English Version)"),
+        (7, "Ending (Original Version)", "Ending (Alternate Version)"),
+    ];
+    let mut locals = Vec::new();
+    let mut streams = Vec::new();
+    for (no, local_title, stream_title) in pairs {
+        let local = abyss_file(&lib, release, local_title, credit.clone(), no, 200_000);
+        locals.push((local_title, local));
+        let mut st = yt(&format!("yt-ed-{no}"), stream_title, artist, 200_400, false);
+        st.album = Some(AlbumRef::new(None, "Editions Album"));
+        st.disc_no = Some(1);
+        st.track_no = Some(no);
+        let up = lib.upsert_stream_track(&st).unwrap();
+        assert_ne!(up, local, "{stream_title} must not upsert into {local_title}");
+        streams.push((stream_title, up));
+    }
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert_eq!(lib.merge_duplicate_stream_tracks().unwrap(), 0);
+    for (title, id) in locals.into_iter().chain(streams) {
+        assert!(lib.get_track(id).unwrap().is_some(), "{title} must stay separate");
+    }
+}
+
+#[test]
+fn compilations_ambiguous_multidisc_clips_and_node_files_are_guarded() {
+    // 1. VA compilation: same title + same track_no + close duration by two
+    // different artists must NEVER merge.
+    let lib = lib();
+    let va_artist = lib.upsert_artist(&Artist::new("Various Artists")).unwrap();
+    let mut comp = Release::new("Summer Hits", ArtistCredit::single("Various Artists", Some(va_artist.id)));
+    comp.release_type = ReleaseType::Compilation;
+    let comp_id = lib.upsert_release(&comp).unwrap().id;
+    let local_a = abyss_file(&lib, comp_id, "Intro", ArtistCredit::single("Artist A", None), 1, 180_000);
+    let stream_b = stream_at(&lib, comp_id, "yt-va-b", "Intro", "Artist B", 1, 180_500);
+    let mut st_b = yt("yt-va-b-up", "Intro", "Artist B", 180_500, false);
+    st_b.album = Some(AlbumRef::new(None, "Summer Hits"));
+    st_b.disc_no = Some(1);
+    st_b.track_no = Some(1);
+    assert_ne!(lib.upsert_stream_track(&st_b).unwrap(), local_a);
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert!(lib.get_track(stream_b).unwrap().is_some());
+
+    // 2. Ambiguous unnumbered stream against two local tracks of the same title.
+    let amb_rel = release_of(&lib, "Double Interlude", "Solo Act");
+    let solo = ArtistCredit::single("Solo Act", None);
+    let i1 = abyss_file(&lib, amb_rel, "Interlude", solo.clone(), 1, 90_000);
+    let i2 = abyss_file(&lib, amb_rel, "Interlude", solo.clone(), 5, 90_000);
+    let amb_stream = stream_at(&lib, amb_rel, "yt-amb-int", "Interlude", "Solo Act", 0, 90_500);
+    let mut st_amb = yt("yt-amb-up", "Interlude", "Solo Act", 90_500, false);
+    st_amb.album = Some(AlbumRef::new(None, "Double Interlude"));
+    st_amb.track_no = None;
+    let up_amb = lib.upsert_stream_track(&st_amb).unwrap();
+    assert!(up_amb != i1 && up_amb != i2, "ambiguous unnumbered stream must not guess");
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert!(lib.get_track(amb_stream).unwrap().is_some());
+
+    // 3. Multi-disc release with unknown duration: defaulted disc_no (None / 1)
+    // must NOT merge into Disc 1, whereas explicit disc_no = 2 merges into Disc 2.
+    let md_rel = release_of(&lib, "Symphony Set", "Orchestra");
+    let orch = ArtistCredit::single("Orchestra", None);
+    let d1 = abyss_file(&lib, md_rel, "Overture", orch.clone(), 1, 200_000);
+    let mut d2_track = Track::new("Overture", orch.clone());
+    d2_track.release_id = Some(md_rel);
+    d2_track.disc_no = 2;
+    d2_track.track_no = 1;
+    d2_track.duration_ms = Some(200_000);
+    let d2 = lib.upsert_track(&d2_track).unwrap().id;
+    lib.add_source(&Source::new(d2, SourceKind::LocalFile, "Music/Symphony/CD2/01 Overture.opus", Codec::Opus)).unwrap();
+    let mut defaulted = yt("yt-md-def", "Overture", "Orchestra", 200_000, false);
+    defaulted.album = Some(AlbumRef::new(None, "Symphony Set"));
+    defaulted.disc_no = None;
+    defaulted.track_no = Some(1);
+    defaulted.duration_ms = None;
+    let def_id = lib.upsert_stream_track(&defaulted).unwrap();
+    assert!(def_id != d1 && def_id != d2, "defaulted disc_no with unknown duration must not merge");
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    let mut explicit_d2 = yt("yt-md-d2", "Overture", "Orchestra", 200_000, false);
+    explicit_d2.album = Some(AlbumRef::new(None, "Symphony Set"));
+    explicit_d2.disc_no = Some(2);
+    explicit_d2.track_no = Some(1);
+    explicit_d2.duration_ms = None;
+    assert_eq!(lib.upsert_stream_track(&explicit_d2).unwrap(), d2, "explicit disc 2 matches disc 2");
+
+    // 4. "FOREVER (The Full Version)" vs untitled "FOREVER" with unknown duration
+    // must NOT merge without duration evidence.
+    let (forever_rel, forever_local) = forever_file(&lib);
+    let short_unknown = stream_at(&lib, forever_rel, "yt-forever-unk", "FOREVER", DISPIRITO, 1, 310_000);
+    lib.write(|tx| {
+        tx.execute("UPDATE track SET duration_ms = NULL WHERE id = ?1", [short_unknown.to_string()])?;
+        Ok(())
+    }).unwrap();
+    let mut up_short = yt("yt-forever-unk-up", "FOREVER", DISPIRITO, 310_000, false);
+    up_short.album = Some(AlbumRef::new(None, FOREVER));
+    up_short.disc_no = Some(1);
+    up_short.track_no = Some(1);
+    up_short.duration_ms = None;
+    assert_ne!(lib.upsert_stream_track(&up_short).unwrap(), forever_local);
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert!(lib.get_track(short_unknown).unwrap().is_some());
+
+    // 5. STREAM_YOUTUBE_CLIP numbered at track 1 within 5s must stay excluded.
+    let clip_rel = release_of(&lib, "Clip Test", "Clip Artist");
+    let _clip_local = abyss_file(&lib, clip_rel, "Track One", ArtistCredit::single("Clip Artist", None), 1, 210_000);
+    let clip_track = separate(&lib, &yt("yt-clip-num", "Track One", "Clip Artist", 210_500, true));
+    lib.write(|tx| {
+        tx.execute(
+            "UPDATE track SET release_id = ?2, disc_no = 1, track_no = 1 WHERE id = ?1",
+            params![clip_track.to_string(), clip_rel.to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert!(lib.get_track(clip_track).unwrap().is_some());
+
+    // 6. Stream track with a synced `node_file` on another peer is protected
+    // from deletion by same-release reconciliation.
+    let nf_rel = release_of(&lib, "Peer Owned", "Mesh Artist");
+    let _nf_local = abyss_file(&lib, nf_rel, "Synced Song", ArtistCredit::single("Mesh Artist", None), 1, 195_000);
+    let nf_stream = stream_at(&lib, nf_rel, "yt-peer-owned", "Synced Song", "Mesh Artist", 1, 195_500);
+    lib.write(|tx| {
+        tx.execute(
+            "INSERT INTO node_file(node_id, source_id, track_id, file_hash, codec, size_bytes, quality_score)
+             VALUES ('peer-1', 'src-peer-1', ?1, 'hash-1', 'opus', 1024, 500)",
+            [nf_stream.to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(lib.reconcile_same_release_duplicates().unwrap(), 0);
+    assert!(lib.get_track(nf_stream).unwrap().is_some());
+}
+
+#[test]
+fn merge_track_into_preserves_flac_master_revives_tombstoned_like_and_migrates_per_track_tables() {
+    let lib = lib();
+    let rel = release_of(&lib, "Integrity Album", "Integrity Artist");
+    let credit = ArtistCredit::single("Integrity Artist", None);
+    let into = abyss_file(&lib, rel, "Song A", credit.clone(), 1, 200_000);
+    let from = stream_at(&lib, rel, "yt-song-a", "Song A", "Integrity Artist", 1, 200_500);
+    let third = abyss_file(&lib, rel, "Song B", credit.clone(), 2, 180_000);
+
+    // Tombstone a like on `into` at updated_at = 2000; live-like `from` at 1000.
+    lib.like_at(into, 1_500).unwrap();
+    lib.write(|tx| {
+        tx.execute(
+            "UPDATE likes SET deleted = 1, updated_at = 2000 WHERE target_kind = 'track' AND target_id = ?1",
+            [into.to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    lib.like_at(from, 1_000).unwrap();
+
+    // Populate FLAC master + all remaining per-track tables on `from`, and a
+    // tombstoned `track_put` on `into` that must be revived.
+    lib.write(|tx| {
+        let f = from.to_string();
+        let t = into.to_string();
+        let o = third.to_string();
+        tx.execute(
+            "INSERT INTO master(track_id, codec, file_hash, size_bytes, origin_kind)
+             VALUES (?1, 'flac', 'blake3-from-flac', 40000000, 'inbox')",
+            [&f],
+        )?;
+        tx.execute("INSERT INTO track_fx(track_id, variant, updated_at) VALUES (?1, 'slowed', 500)", [&f])?;
+        tx.execute(
+            "INSERT INTO track_put(track_id, updated_at, updated_by, deleted) VALUES (?1, 3000, 'dev', 1)",
+            [&t],
+        )?;
+        tx.execute(
+            "INSERT INTO track_put(track_id, updated_at, updated_by, deleted) VALUES (?1, 1000, 'dev', 0)",
+            [&f],
+        )?;
+        tx.execute("INSERT INTO lyrics_show(track_id, sync) VALUES (?1, 'word')", [&f])?;
+        tx.execute(
+            "INSERT INTO lyrics_align(track_id, source, text_hash, fit, timing, offset_ms, covered, made_by, made_at, saved)
+             VALUES (?1, 'lrclib', 'h1', 0.95, 'fits', 0, 0.98, 'align-v1', 100, 1)",
+            [&f],
+        )?;
+        tx.execute(
+            "INSERT INTO lyrics_align_done(track_id, state, made_by, at) VALUES (?1, 'done', 'align-v1', 100)",
+            [&f],
+        )?;
+        tx.execute(
+            "INSERT INTO rec_feedback(target_kind, target_id, dislike, updated_at) VALUES ('track', ?1, 1, 700)",
+            [&f],
+        )?;
+        tx.execute(
+            "INSERT INTO node_file(node_id, source_id, track_id, file_hash, codec, size_bytes, quality_score)
+             VALUES ('peer-x', 'src-x', ?1, 'hx', 'opus', 2048, 500)",
+            [&f],
+        )?;
+        tx.execute(
+            "INSERT INTO audio_print(source_id, track_id, duration_ms, at) VALUES ('src-ap', ?1, 200000, 100)",
+            [&f],
+        )?;
+        // One self-pair (from <-> into) to drop, one cross-track pair (from <-> third) to preserve.
+        tx.execute(
+            "INSERT INTO same_audio(source_id, other_source, track_id, other_track, similarity, kept, at)
+             VALUES ('sa1', 'sa2', ?1, ?2, 0.99, 0, 100)",
+            params![&f, &t],
+        )?;
+        tx.execute(
+            "INSERT INTO same_audio(source_id, other_source, track_id, other_track, similarity, kept, at)
+             VALUES ('sa3', 'sa4', ?1, ?2, 0.97, 0, 100)",
+            params![&f, &o],
+        )?;
+        tx.execute(
+            "INSERT INTO unwanted(release_id, title_key, title, artist, disc_no, track_no, track_id, at)
+             VALUES (?1, 'song a', 'Song A', 'Integrity Artist', 1, 1, ?2, 100)",
+            params![rel.to_string(), &f],
+        )?;
+        tx.execute(
+            "INSERT INTO wrong_audio(track_id, key, sounds_like, at) VALUES (?1, 'k1', ?2, 100)",
+            params![&o, &f],
+        )?;
+        Ok(())
+    }).unwrap();
+
+    assert!(lib.merge_track_into(from, into).unwrap());
+    assert!(lib.get_track(from).unwrap().is_none());
+
+    // FLAC master migrated intact onto `into`.
+    let master_hash: String = lib.read_one(|c| {
+        Ok(c.query_row("SELECT file_hash FROM master WHERE track_id = ?1", [into.to_string()], |r| r.get(0))?)
+    }).unwrap();
+    assert_eq!(master_hash, "blake3-from-flac");
+
+    // Tombstoned like on `into` revived with strictly newer LWW timestamp (> 2000).
+    let (like_deleted, like_at): (i64, i64) = lib.read_one(|c| {
+        Ok(c.query_row(
+            "SELECT deleted, updated_at FROM likes WHERE target_kind = 'track' AND target_id = ?1",
+            [into.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }).unwrap();
+    assert_eq!(like_deleted, 0);
+    assert!(like_at > 2_000, "revived like timestamp {like_at} must exceed prior tombstone 2000");
+
+    // Verify per-track tables moved onto `into` and none remain on `from`.
+    lib.read(|c| {
+        let f = from.to_string();
+        let t = into.to_string();
+        let variant: String = c.query_row("SELECT variant FROM track_fx WHERE track_id = ?1", [&t], |r| r.get(0))?;
+        assert_eq!(variant, "slowed");
+        let (put_del, put_at): (i64, i64) = c.query_row(
+            "SELECT deleted, updated_at FROM track_put WHERE track_id = ?1",
+            [&t],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(put_del, 0);
+        assert!(put_at > 3_000);
+        let sync: String = c.query_row("SELECT sync FROM lyrics_show WHERE track_id = ?1", [&t], |r| r.get(0))?;
+        assert_eq!(sync, "word");
+        let align_cnt: i64 = c.query_row("SELECT count(*) FROM lyrics_align WHERE track_id = ?1", [&t], |r| r.get(0))?;
+        assert_eq!(align_cnt, 1);
+        let done_cnt: i64 = c.query_row("SELECT count(*) FROM lyrics_align_done WHERE track_id = ?1", [&t], |r| r.get(0))?;
+        assert_eq!(done_cnt, 1);
+        let fb: i64 = c.query_row(
+            "SELECT dislike FROM rec_feedback WHERE target_kind = 'track' AND target_id = ?1",
+            [&t],
+            |r| r.get(0),
+        )?;
+        assert_eq!(fb, 1);
+        let nf: String = c.query_row("SELECT track_id FROM node_file WHERE source_id = 'src-x'", [], |r| r.get(0))?;
+        assert_eq!(nf, t);
+        let ap: String = c.query_row("SELECT track_id FROM audio_print WHERE source_id = 'src-ap'", [], |r| r.get(0))?;
+        assert_eq!(ap, t);
+        let sa_self: i64 = c.query_row("SELECT count(*) FROM same_audio WHERE source_id = 'sa1'", [], |r| r.get(0))?;
+        assert_eq!(sa_self, 0, "self-pair dropped");
+        let sa_other: String = c.query_row("SELECT track_id FROM same_audio WHERE source_id = 'sa3'", [], |r| r.get(0))?;
+        assert_eq!(sa_other, t);
+        let unw_tid: Option<String> = c.query_row(
+            "SELECT track_id FROM unwanted WHERE release_id = ?1 AND title_key = 'song a'",
+            [rel.to_string()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(unw_tid, None, "unwanted.track_id unlinked");
+        let sounds_like: String = c.query_row("SELECT sounds_like FROM wrong_audio WHERE key = 'k1'", [], |r| r.get(0))?;
+        assert_eq!(sounds_like, t);
+        for table in [
+            "master",
+            "track_fx",
+            "lyrics_show",
+            "lyrics_align",
+            "lyrics_align_done",
+            "node_file",
+            "audio_print",
+        ] {
+            let left: i64 = c.query_row(&format!("SELECT count(*) FROM {table} WHERE track_id = ?1"), [&f], |r| r.get(0))?;
+            assert_eq!(left, 0, "{table} still references deleted track");
+        }
+        Ok(())
+    }).unwrap();
+
+    // When both tracks already have a FLAC master, `into` keeps its own master.
+    let into2 = abyss_file(&lib, rel, "Song C", credit.clone(), 3, 210_000);
+    let from2 = stream_at(&lib, rel, "yt-song-c", "Song C", "Integrity Artist", 3, 210_200);
+    lib.write(|tx| {
+        tx.execute(
+            "INSERT INTO master(track_id, codec, file_hash, size_bytes) VALUES (?1, 'flac', 'keep-into', 10)",
+            [into2.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO master(track_id, codec, file_hash, size_bytes) VALUES (?1, 'flac', 'drop-from', 20)",
+            [from2.to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    let merged = lib.reconcile_same_release_duplicates_merged().unwrap();
+    assert_eq!(merged, vec![(from2, into2)]);
+    let kept_hash: String = lib.read_one(|c| {
+        Ok(c.query_row("SELECT file_hash FROM master WHERE track_id = ?1", [into2.to_string()], |r| r.get(0))?)
+    }).unwrap();
+    assert_eq!(kept_hash, "keep-into");
+}
+
+#[test]
+fn release_youtube_covers_and_web_cover_cache_stay_clean() {
+    let lib = lib();
+    let rel_clip = release_of(&lib, "Clip Only", "Artist");
+    let clip_id = separate(&lib, &yt("clip-video-id", "Song (Official Video)", "Artist", 210_000, true));
+    lib.write(|tx| {
+        tx.execute("UPDATE track SET release_id = ?2 WHERE id = ?1", params![clip_id.to_string(), rel_clip.to_string()])?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        !lib.release_youtube_covers().unwrap().contains_key(&rel_clip),
+        "STREAM_YOUTUBE_CLIP must never become release fallback cover"
+    );
+    assert_eq!(
+        lib.track_youtube_locator(clip_id).unwrap(),
+        None,
+        "STREAM_YOUTUBE_CLIP must never become track fallback cover"
+    );
+
+    // Web cover cache carries on release merge and drops stale key on orphan cleanup.
+    let rel_a = release_of(&lib, "Cover A", "Cover Artist");
+    let rel_b = release_of(&lib, "Cover B", "Cover Artist");
+    let _t = abyss_file(&lib, rel_b, "Track", ArtistCredit::single("Cover Artist", None), 1, 180_000);
+    assert!(lib.remember_release_web_cover(rel_a, "https://cdn.example/a.jpg").unwrap());
+    lib.merge_releases(rel_a, rel_b).unwrap();
+    assert_eq!(lib.cache_get(&format!("release_web_cover.{rel_a}")).unwrap(), None);
+    assert_eq!(
+        lib.cache_get(&format!("release_web_cover.{rel_b}")).unwrap().map(|(_, u)| u).as_deref(),
+        Some("https://cdn.example/a.jpg")
+    );
+
+    let ghost = ReleaseId::new();
+    lib.cache_put(&format!("release_web_cover.{ghost}"), crate::now_ms(), "https://cdn.example/stale.jpg").unwrap();
+    assert!(lib.drop_orphans().unwrap() >= 1);
+    assert_eq!(lib.cache_get(&format!("release_web_cover.{ghost}")).unwrap(), None);
 }

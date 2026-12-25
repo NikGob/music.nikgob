@@ -27,6 +27,7 @@ pub struct ExportImportStrings {
     pub plays_forms: PluralForms,
     pub tracks_forms: PluralForms,
     pub playlists_forms: PluralForms,
+    pub entries_forms: PluralForms,
 }
 
 pub static RU: ExportImportStrings = ExportImportStrings {
@@ -54,6 +55,7 @@ pub static RU: ExportImportStrings = ExportImportStrings {
     plays_forms: PluralForms { one: "прослушивание", few: "прослушивания", many: "прослушиваний" },
     tracks_forms: PluralForms { one: "трек", few: "трека", many: "треков" },
     playlists_forms: PluralForms { one: "плейлист", few: "плейлиста", many: "плейлистов" },
+    entries_forms: PluralForms { one: "запись", few: "записи", many: "записей" },
 };
 
 pub static EN: ExportImportStrings = ExportImportStrings {
@@ -81,6 +83,7 @@ pub static EN: ExportImportStrings = ExportImportStrings {
     plays_forms: PluralForms { one: "play", few: "plays", many: "plays" },
     tracks_forms: PluralForms { one: "track", few: "tracks", many: "tracks" },
     playlists_forms: PluralForms { one: "playlist", few: "playlists", many: "playlists" },
+    entries_forms: PluralForms { one: "entry", few: "entries", many: "entries" },
 };
 
 locale_table! {
@@ -113,4 +116,19 @@ pub fn fmt_tracks_in(loc: Locale, n: usize) -> String {
 
 pub fn fmt_tracks(n: usize) -> String {
     fmt_tracks_in(locale(), n)
+}
+
+pub fn fmt_no_music_in_takeout_in(loc: Locale, filtered: usize) -> String {
+    let entries = format!(
+        "{filtered} {}",
+        plural_forms(loc, filtered as u64, &export_import_in(loc).entries_forms)
+    );
+    match loc {
+        Locale::Ru => format!(
+            "В истории YouTube нашлось {entries}, но среди них нет музыки — обычные видео, Shorts и реклама пропущены."
+        ),
+        Locale::En => format!(
+            "Found {entries} in YouTube watch history, but none were music — regular videos, Shorts, and ads were filtered out."
+        ),
+    }
 }

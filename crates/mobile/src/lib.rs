@@ -25,11 +25,13 @@ mod home;
 #[cfg(feature = "host")]
 pub mod host;
 mod library;
+mod mcp_pair;
 mod menu;
 mod mesh;
 mod nav;
 mod onboarding;
 mod output;
+mod pair;
 mod parts;
 mod player;
 mod queue;
@@ -38,8 +40,6 @@ mod search;
 mod settings;
 mod sheets;
 mod text;
-mod tv_pair;
-mod update_banner;
 #[cfg(feature = "host")]
 pub mod web_images;
 mod worlds;
@@ -52,6 +52,7 @@ use nikgob_view::{Command, LIKED_PLAYLIST, LibraryTab, Route, Status, TrackRow, 
 
 pub use nav::Tab;
 use nav::{Nav, Opened};
+pub(crate) use pair as tv_pair;
 use parts::PageOut;
 
 /// The parts of the screen the system draws over, in dp: the status bar
@@ -573,7 +574,7 @@ impl MobileUi {
                     self.player.lyrics = true;
                     self.player.lyrics_fullscreen = false;
                 }
-                60
+                arg.parse().unwrap_or(60)
             }
             "lyrics_fs" => {
                 if state.player.current.is_some() {
@@ -581,7 +582,13 @@ impl MobileUi {
                     self.player.lyrics = true;
                     self.player.lyrics_fullscreen = true;
                 }
-                60
+                arg.parse().unwrap_or(60)
+            }
+            "mesh_add" => {
+                self.player.close(now, state);
+                self.select(Tab::Mesh, now, out);
+                nikgob_md3e::screens::tv_pair_dialog::request_open_add_device(ctx);
+                arg.parse().unwrap_or(40)
             }
             "sleep" => {
                 if state.player.current.is_some() {
@@ -698,7 +705,15 @@ impl MobileUi {
         let page = match &top {
             Some(Route::Release(_)) => state.release.as_ref().and_then(|r| r.tracks.first()),
             Some(Route::Playlist(_)) => state.playlist.as_ref().and_then(|p| p.tracks.first()),
-            Some(Route::Artist(_)) => state.artist.as_ref().and_then(|a| a.top_tracks.first()),
+            Some(Route::Artist(_)) => state.artist.as_ref().and_then(|a| {
+                a.popular_tracks
+                    .iter()
+                    .find_map(|t| match t {
+                        nikgob_view::SearchTrack::Library(r) => Some(r),
+                        nikgob_view::SearchTrack::Stream(_) => None,
+                    })
+                    .or_else(|| a.top_tracks.first())
+            }),
             _ => None,
         };
         let here = top.clone().unwrap_or(Route::Home);
@@ -803,17 +818,41 @@ impl MobileUi {
         if self.onboarding.is_active(state) {
             let back_unhandled = env.back_pressed
                 && !splash_blocking
+                && !nikgob_md3e::screens::mcp_pair_dialog::close(&ctx, out)
                 && !self.tv_pair.back(state, out)
                 && !self.onboarding.handle_back(now);
             let po = self.onboarding.show(ui, full, env.insets, state, out);
             // A scanned invitation can be the very first launch of the app.
             let copied = self.tv_pair.show(&ctx, state, out);
+            mcp_pair::overlay(&ctx, state, out);
+            let mcp_open = nikgob_md3e::screens::mcp_pair_dialog::is_open(&ctx);
+            let slot = snack_slot(
+                full,
+                env.insets,
+                full.bottom() - env.insets.bottom.max(env.insets.ime_bottom),
+                [None, None, None],
+                false,
+                None,
+                self.tv_pair.is_open() || mcp_open,
+            );
+            // Onboarding asks for a name on its final step. Keep the shared
+            // snackbars available without opening the desktop prompt.
+            if state.prefs.name_prompt {
+                let mut masked = state.clone();
+                masked.prefs.name_prompt = false;
+                self.shell.overlays(&ctx, &masked, full, slot.bottom_inset(full), out);
+            } else {
+                self.shell.overlays(&ctx, state, full, slot.bottom_inset(full), out);
+            }
+            self.snackbar = keep_snack_in_slot(&ctx, state, slot, self.snackbar);
             if splash_alpha > 0.001 {
                 paint_splash(&ctx, full, s.surface, splash_alpha, splash_blocking);
             }
             return FrameOut {
                 back_unhandled,
-                can_go_back: self.tv_pair.is_open() || self.onboarding.can_go_back(),
+                can_go_back: mcp_open
+                    || self.tv_pair.is_open()
+                    || self.onboarding.can_go_back(),
                 wants_keyboard: ctx.egui_wants_keyboard_input(),
                 light_status_bar: !Theme::get(&ctx).dark,
                 keep_screen_on: false,
@@ -1194,28 +1233,13 @@ impl MobileUi {
             self.select(Tab::Settings, now, out);
             self.settings.open_sub(settings::SubPage::Lyrics);
         }
+        mcp_pair::overlay(&ctx, state, out);
         let overlay_visible = self.overlay_visible(&ctx);
-        let banner_rect = if !self.player.is_open()
-            && k <= 0.001
-            && !self.player.mini_drag_active()
-            && !overlay_visible
-            && !keyboard
-            && !splash_blocking
-        {
-            let floor = handoff_rect.map_or_else(|| handoff_floor(bar_top, mini), |r| r.top());
-            let rect = update_banner::show(ui, full, ins.top, floor, state, out);
-            if let Some(r) = rect {
-                nikgob_md3e::add_occluded_rect(&ctx, r);
-            }
-            rect
-        } else {
-            None
-        };
         let slot = snack_slot(
             full,
             ins,
             content_bottom,
-            [has_track.then_some(mini_rest), handoff_rect, banner_rect],
+            [has_track.then_some(mini_rest), handoff_rect, None],
             self.player.is_open() || self.player.expand(now) > 0.25 || po.header.is_some(),
             po.header,
             overlay_visible,
@@ -2084,7 +2108,7 @@ mod tests {
         }
     }
 
-    const TICKET: &str = "nkm1abcdefg234567hijklmnopqrstuvwxyz234567";
+    use crate::pair::fixtures::invite_ticket;
 
     #[test]
     fn output_sheet_network_map_opens_mesh_tab() {
@@ -2107,8 +2131,10 @@ mod tests {
     fn pending_mesh_join_opens_confirmation_and_back_clears_the_request() {
         let mut phone = Phone::new();
         phone.state.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
-            ticket: TICKET.into(),
+            ticket: invite_ticket(),
+            kind: nikgob_view::MeshPendingKind::Invite,
             host_hint: Some("192.168.1.42".into()),
+            device_name: None,
             seq: 1,
         });
         for _ in 0..6 {
@@ -2128,17 +2154,61 @@ mod tests {
     }
 
     #[test]
+    fn onboarding_shows_pairing_errors_without_opening_the_desktop_name_dialog() {
+        use nikgob_view::{Toast, ToastKind};
+
+        let mut phone = Phone::new();
+        phone.state.prefs.first_run = true;
+        phone.state.prefs.name_prompt = true;
+        phone.state.prefs.user_name.clear();
+        let message = nikgob_core::i18n::mesh_in(nikgob_core::i18n::Locale::En).invite_expired;
+        phone.state.toasts.push(Toast {
+            id: 17,
+            text: message.into(),
+            action: None,
+            open: None,
+            at: std::time::Instant::now(),
+            kind: ToastKind::Error,
+            long: false,
+            again: 0,
+        });
+
+        let dialog = egui::Id::new("home-name-dialog");
+        for _ in 0..6 {
+            let frame = phone.step(Vec::new(), false);
+            assert!(!frame.wants_keyboard);
+            assert_ne!(
+                phone.ctx.data(|d| d.get_temp::<bool>(dialog.with("focused"))),
+                Some(true)
+            );
+        }
+        assert!(phone.ctx.read_response(egui::Id::new("onb-skip")).is_some());
+        assert!(phone.state.prefs.name_prompt);
+        let bar = phone.ctx.read_response(egui::Id::new("toasts").with(("bar", 17_u64)))
+            .expect("onboarding snackbar");
+        let bounds = phone.ctx.layer_transform_to_global(bar.layer_id).unwrap_or_default() * bar.rect;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(392.0, 852.0));
+        assert!(screen.contains_rect(bounds));
+        assert!(phone.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == message
+                && !t.galley.elided && s.clip_rect.intersects(t.galley.rect.translate(t.pos.to_vec2())))
+        }));
+    }
+
+    #[test]
     fn onboarding_back_unwinds_leave_confirmation_before_dismissing_invite() {
         let mut phone = Phone::new();
         phone.state.prefs.first_run = true;
         phone.state.mesh.paired = true;
         phone.state.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
-            ticket: TICKET.into(),
+            ticket: invite_ticket(),
+            kind: nikgob_view::MeshPendingKind::Invite,
             host_hint: None,
+            device_name: None,
             seq: 7,
         });
         let m = nikgob_core::i18n::mesh_in(nikgob_core::i18n::Locale::En);
-        phone.tap(m.leave_current_network);
+        phone.tap(m.leave_and_join);
         phone.out.clear();
         let first = phone.step(Vec::new(), true);
         assert!(first.can_go_back && !first.back_unhandled);
@@ -2193,7 +2263,7 @@ mod tests {
         phone.state.mesh.paired = true;
         phone.state.mesh.ring_holder = true;
         phone.state.mesh.invite = Some(nikgob_view::MeshInvite {
-            ticket: TICKET.into(),
+            ticket: invite_ticket(),
             expires_ms: i64::MAX,
             scope: nikgob_view::MeshScope::Owner,
         });
@@ -2201,7 +2271,45 @@ mod tests {
         let fo = phone.tap("Copy link");
         assert_eq!(
             fo.copy_text,
-            Some(format!("https://music.nikgob.com/pair#{TICKET}"))
+            Some(nikgob_core::mesh_ticket::pair_url(&invite_ticket()))
         );
+    }
+
+    #[test]
+    fn onboarding_renders_mcp_pair_overlay_and_back_denies_it() {
+        let mut phone = Phone::new();
+        phone.state.prefs.first_run = true;
+        phone.state.mcp_pair.push(nikgob_view::PendingMcpClient {
+            id: "onb-mcp-1".into(),
+            client_name: "Cursor".into(),
+            requested: nikgob_view::McpScope::Owner,
+            source: "127.0.0.1".into(),
+            expires_unix_ms: nikgob_md3e::screens::mcp_pair_dialog::wall_ms() + 60_000,
+        });
+
+        let mut fo = FrameOut::default();
+        for _ in 0..6 {
+            fo = phone.step(Vec::new(), false);
+        }
+        assert!(nikgob_md3e::screens::mcp_pair_dialog::is_open(&phone.ctx));
+        assert!(fo.can_go_back);
+        let scr = nikgob_core::i18n::screens_in(nikgob_core::i18n::Locale::En);
+        assert!(phone.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "“Cursor”")
+        }));
+        assert!(phone.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == scr.mcp_pair_subtitle_phone)
+        }));
+        assert!(phone.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == scr.mcp_pair_owner_requested)
+        }));
+
+        phone.out.clear();
+        let after = phone.step(Vec::new(), true);
+        assert!(!after.back_unhandled);
+        assert!(phone.out.contains(&Command::DenyMcpPair {
+            id: "onb-mcp-1".into(),
+        }));
+        assert!(!nikgob_md3e::screens::mcp_pair_dialog::is_open(&phone.ctx));
     }
 }

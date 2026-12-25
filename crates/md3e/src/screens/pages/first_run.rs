@@ -10,7 +10,7 @@
 //! the side it comes from while its parts fade in one after another.
 
 use egui::{Align2, Color32, CursorIcon, Id, Rect, Sense, Ui, UiBuilder, Vec2, pos2, vec2};
-use nikgob_core::i18n;
+use nikgob_core::i18n::{self, Locale};
 use nikgob_view::first_run::{self as fr, Choices, Keep, Source};
 use nikgob_view::presets::Area;
 use nikgob_view::{Account, AccountView, Command, LoginInput, PrefPatch, Prefs, Service, ThemeMode, ViewState};
@@ -54,8 +54,8 @@ impl Step {
         v
     }
 
-    fn title(self) -> &'static str {
-        let f = i18n::first_run();
+    fn title_in(self, loc: Locale) -> &'static str {
+        let f = i18n::first_run_in(loc);
         match self {
             Self::Sources => f.step_sources,
             Self::Keep => f.step_keep,
@@ -104,20 +104,18 @@ fn step_path(st: &State) -> Vec<Step> {
     v
 }
 
-/// Short friendly 1-line subtitle under each step's heading.
-fn step_subtitle(step: Step, ru: bool) -> Option<&'static str> {
-    Some(match (step, ru) {
-        (Step::Sources, true) => "Выбери один или несколько способов — всё можно поменять в Настройках",
-        (Step::Sources, false) => "Pick one or more — you can change this anytime in Settings",
-        (Step::Keep, true) => "Можно просто слушать онлайн или сохранять любимые треки на диск",
-        (Step::Keep, false) => "Stream online without storing files, or save liked tracks to disk",
-        (Step::Connect, true) => "Можно настроить сейчас или нажать «Далее» и вернуться позже в Настройках",
-        (Step::Connect, false) => "Set up now, or press Next to configure later in Settings",
-        (Step::Lyrics, true) => "Наведи на карточку, чтобы увидеть анимацию вживую",
-        (Step::Lyrics, false) => "Hover any card to preview the live animation",
-        (Step::More, true) => "Последние штрихи перед запуском",
-        (Step::More, false) => "A few quick touches before you start",
-    })
+/// Short 1-line subtitle under steps that genuinely need extra guidance.
+fn step_subtitle(step: Step, loc: Locale) -> Option<&'static str> {
+    match (step, loc) {
+        (Step::Sources, Locale::Ru) => Some("Можно выбрать несколько — меняется в Настройках"),
+        (Step::Sources, Locale::En) => Some("Pick one or more — editable in Settings"),
+        (Step::Keep, _) => None,
+        (Step::Connect, Locale::Ru) => Some("Настрой сейчас или пропусти — всё есть в Настройках"),
+        (Step::Connect, Locale::En) => Some("Set up now or skip — available in Settings"),
+        (Step::Lyrics, Locale::Ru) => Some("Наведи на карточку, чтобы увидеть анимацию"),
+        (Step::Lyrics, Locale::En) => Some("Hover a card to preview"),
+        (Step::More, _) => None,
+    }
 }
 
 /// What the first run keeps between frames.
@@ -194,6 +192,7 @@ pub(crate) fn jump(state: &ViewState, pages: &mut PageState, step: Step, picks: 
 /// Draws the first run over `full`.
 pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     let ctx = ui.ctx().clone();
+    let loc = state.prefs.resolved_locale();
     let now = anim::now(&ctx);
     {
         let st = &mut pages.first_run;
@@ -226,7 +225,7 @@ pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageS
     let top = Rect::from_min_size(full.min + vec2(margin, 8.0), vec2(full.width() - 2.0 * margin, 56.0));
     indicator(ui, top.center(), path.len(), at);
     let close = Rect::from_center_size(pos2(top.right() - 20.0, top.center().y), Vec2::splat(40.0));
-    if ui.put(close, IconButton::new(Icon::Close).tooltip(i18n::common().close).id_salt("first-run-close")).clicked() {
+    if ui.put(close, IconButton::new(Icon::Close).tooltip(i18n::common_in(loc).close).id_salt("first-run-close")).clicked() {
         finish(pages, state, false, out);
         return;
     }
@@ -261,7 +260,11 @@ pub(crate) fn show(ui: &mut Ui, full: Rect, state: &ViewState, pages: &mut PageS
         });
 
     // Esc goes back a step (the first one keeps it).
-    if at > 0 && act.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    if at > 0
+        && act.is_none()
+        && !pages.mesh.has_overlay_for(&ctx, state)
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
         act = Some(Act::Back);
     }
     match act {
@@ -373,19 +376,19 @@ impl Slide {
 fn column(ui: &mut Ui, step: Step, at: usize, steps: usize, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> Option<Act> {
     let s = Theme::get(ui.ctx()).scheme;
     let w = ui.available_width();
-    let ru = i18n::locale() == i18n::Locale::Ru;
+    let loc = state.prefs.resolved_locale();
     slide.part(ui, 0, |ui| {
         if step == Step::Sources {
             super::brand::mark(ui, 56.0);
             ui.add_space(16.0);
         }
-        let mut job = TypeRole::HeadlineMedium.style().job(step.title(), s.on_surface);
+        let mut job = TypeRole::HeadlineMedium.style().job(step.title_in(loc), s.on_surface);
         job.halign = egui::Align::Center;
         job.wrap.max_width = w;
         let g = crate::typography::layout(ui.painter(), job);
         let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
         ui.painter().galley(pos2(r.center().x, r.top()), g, s.on_surface);
-        if let Some(sub) = step_subtitle(step, ru) {
+        if let Some(sub) = step_subtitle(step, loc) {
             ui.add_space(6.0);
             let mut sjob = TypeRole::BodyMedium.style().job(sub, s.on_surface_variant);
             sjob.halign = egui::Align::Center;
@@ -413,14 +416,14 @@ fn column(ui: &mut Ui, step: Step, at: usize, steps: usize, slide: &Slide, state
         }
     };
     ui.add_space(32.0);
-    slide.part(ui, 7, |ui| buttons(ui, at, steps, step, chosen))
+    slide.part(ui, 7, |ui| buttons(ui, at, steps, step, chosen, loc))
 }
 
 /// «Назад» at the left; at the right «Далее» once something is chosen,
 /// «Пропустить» while nothing is, «Готово» on the last step — one line.
-fn buttons(ui: &mut Ui, at: usize, steps: usize, step: Step, chosen: bool) -> Option<Act> {
-    let f = i18n::first_run();
-    let c = i18n::common();
+fn buttons(ui: &mut Ui, at: usize, steps: usize, step: Step, chosen: bool, loc: Locale) -> Option<Act> {
+    let f = i18n::first_run_in(loc);
+    let c = i18n::common_in(loc);
     let w = ui.available_width();
     let (row, _) = ui.allocate_exact_size(vec2(w, Size::M.height()), Sense::hover());
     let mut act = None;
@@ -589,6 +592,7 @@ fn grid(ui: &mut Ui, n: usize, min_w: f32, max_w: f32, h: f32, gap: f32) -> Vec<
 /// Step 1: the sources, several at once, plus an optional Home Server / Device
 /// pairing shortcut underneath. True when one is picked.
 fn sources(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> bool {
+    let loc = state.prefs.resolved_locale();
     let st = &mut pages.first_run;
     let rects = slide.part(ui, 1, |ui| grid(ui, Source::ALL.len(), 136.0, 164.0, 136.0, 12.0));
     let mut changed = false;
@@ -599,7 +603,7 @@ fn sources(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState,
             None => Art::Icon(Icon::DownloadDone),
         };
         let picked = st.choices.picks.has(*src);
-        if slide.part(ui, 2 + i.min(4), |ui| tile(ui, *r, Id::new(("first-run-source", *src)), art, src.label(), picked)) {
+        if slide.part(ui, 2 + i.min(4), |ui| tile(ui, *r, Id::new(("first-run-source", *src)), art, src.label_in(loc), picked)) {
             st.choices.picks.toggle(*src);
             changed = true;
         }
@@ -608,7 +612,7 @@ fn sources(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState,
         write_choices(st, state, out);
     }
     ui.add_space(16.0);
-    let ru = i18n::locale() == i18n::Locale::Ru;
+    let ru = loc == Locale::Ru;
     let nearby_n = state.mesh.nearby.len();
     let srv_label = if nearby_n > 0 {
         if ru {
@@ -644,8 +648,9 @@ fn sources(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState,
 fn keep(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) -> bool {
     let st = &mut pages.first_run;
     let rects = slide.part(ui, 1, |ui| grid(ui, 2, 220.0, 260.0, 168.0, 12.0));
-    let f = i18n::first_run();
-    let ru = i18n::locale() == i18n::Locale::Ru;
+    let loc = state.prefs.resolved_locale();
+    let f = i18n::first_run_in(loc);
+    let ru = loc == Locale::Ru;
     let options = [
         (
             Keep::Listen,
@@ -764,7 +769,8 @@ fn signed_in(ui: &mut Ui, who: &str) {
 
 fn service_card(ui: &mut Ui, service: Service, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     let s = Theme::get(ui.ctx()).scheme;
-    let tabs = i18n::settings_tabs();
+    let loc = state.prefs.resolved_locale();
+    let tabs = i18n::settings_tabs_in(loc);
     let acc = state.account(service);
     let registered = acc.is_some_and(|a| a.registered);
     let busy = acc.is_some_and(|a| a.busy || matches!(a.account, Account::LoggingIn(_)));
@@ -837,7 +843,7 @@ fn service_card(ui: &mut Ui, service: Service, state: &ViewState, pages: &mut Pa
                 {
                     out.push(Command::StreamLogin { service, input: LoginInput::Playback });
                 }
-                let import_lbl = if i18n::locale() == i18n::Locale::Ru { "Импортировать медиатеку" } else { "Import Spotify library" };
+                let import_lbl = if loc == Locale::Ru { "Импортировать медиатеку" } else { "Import Spotify library" };
                 if ui
                     .add(Button::new(import_lbl).icon(Icon::Download).style(Style::Tonal).enabled(!busy && enabled).id_salt("first-run-sp-import"))
                     .clicked()
@@ -857,7 +863,8 @@ fn service_card(ui: &mut Ui, service: Service, state: &ViewState, pages: &mut Pa
 fn manual(ui: &mut Ui, service: Service, p: &Prefs, pages: &mut PageState, can: bool, out: &mut Vec<Command>) {
     let youtube = service == Service::Youtube;
     let open = if youtube { pages.yt_form } else { pages.sc_form };
-    let st = i18n::settings_tabs();
+    let loc = p.resolved_locale();
+    let st = i18n::settings_tabs_in(loc);
     let (label, salt) = if youtube { (st.paste_cookies, "first-run-yt-cookies") } else { (st.paste_token, "first-run-sc-token") };
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), Size::S.height()), Sense::hover());
     // The text under the name (the mark's 40 and its 16), the button's
@@ -878,7 +885,7 @@ fn manual(ui: &mut Ui, service: Service, p: &Prefs, pages: &mut PageState, can: 
     if youtube {
         settings::cookies_fields(ui, p, pages, can, out);
     } else {
-        let f = i18n::first_run();
+        let f = i18n::first_run_in(loc);
         settings::step(ui, 1, f.sc_step1);
         settings::step(ui, 2, f.sc_step2);
         ui.add_space(4.0);
@@ -932,10 +939,11 @@ fn accept_folder(path: &std::path::Path, prefs: &Prefs, previous: Option<&std::p
 }
 
 fn folder_card(ui: &mut Ui, prefs: &Prefs, pages: &mut PageState, out: &mut Vec<Command>) {
-    let f = i18n::first_run();
+    let loc = prefs.resolved_locale();
+    let f = i18n::first_run_in(loc);
     let picked = pages.first_run.folder.clone();
     let previous = pages.first_run.folder_path.clone();
-    card_head(ui, Art::Icon(Icon::Folder), Source::Folder.label(), |ui| {
+    card_head(ui, Art::Icon(Icon::Folder), Source::Folder.label_in(loc), |ui| {
         let text = if picked.is_some() { f.other_folder } else { f.pick_folder };
         let style = if picked.is_some() { Style::Text } else { Style::Tonal };
         if ui.add(Button::new(text).style(style).id_salt("first-run-folder")).clicked() {
@@ -964,7 +972,8 @@ fn folder_card(ui: &mut Ui, prefs: &Prefs, pages: &mut PageState, out: &mut Vec<
 /// Home Server / Device pairing card shown on Step 3 when requested.
 fn home_server_card(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     let s = Theme::get(ui.ctx()).scheme;
-    let ru = i18n::locale() == i18n::Locale::Ru;
+    let loc = state.prefs.resolved_locale();
+    let ru = loc == Locale::Ru;
     let m = &state.mesh;
     let title = if ru { "Домашний сервер и устройства" } else { "Home server & devices" };
     egui::Frame::new()
@@ -984,7 +993,7 @@ fn home_server_card(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: 
                     };
                     signed_in(ui, &lbl);
                 } else if !m.enabled {
-                    let btn_lbl = if ru { "Включить Межсеть" } else { "Enable sync" };
+                    let btn_lbl = if ru { "Включить Mesh-сеть" } else { "Enable Mesh" };
                     if ui.add(Button::new(btn_lbl).icon(Icon::DeveloperBoard).style(Style::Tonal).id_salt("first-run-mesh-enable")).clicked() {
                         out.push(Command::MeshSetEnabled(true));
                     }
@@ -1017,7 +1026,7 @@ fn home_server_card(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: 
                             ui.label(TypeRole::BodyMedium.style().rich(&d.name, s.on_surface));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let b = ui.add(
-                                    Button::new(i18n::settings_tabs().connect)
+                                    Button::new(i18n::settings_tabs_in(loc).connect)
                                         .style(Style::Filled)
                                         .size(Size::Xs)
                                         .enabled(m.can_pair())
@@ -1035,13 +1044,13 @@ fn home_server_card(ui: &mut Ui, state: &ViewState, pages: &mut PageState, out: 
                 }
             } else if m.nodes.is_empty() {
                 let hint = if !m.enabled {
-                    if ru { "Включи Межсеть, чтобы получить QR-код и связать устройства" } else { "Enable sync to show a QR code and pair devices" }
+                    if ru { "Включи Mesh-сеть, чтобы показать QR-код и связать устройства" } else { "Enable Mesh to show a QR code and pair devices" }
                 } else if !m.can_pair() {
                     if ru { "Подготавливаем подключение устройств…" } else { "Preparing device pairing…" }
                 } else if ru {
-                    "Отсканируй QR с телефона или открой nikgob на другом устройстве в одной сети"
+                    "Отсканируй QR с телефона или открой nikgob в той же сети"
                 } else {
-                    "Scan the QR from your phone or open nikgob on another device on the same network"
+                    "Scan the QR from your phone or open nikgob on the same network"
                 };
                 ui.add(egui::Label::new(TypeRole::BodySmall.style().rich_para(hint, s.on_surface_variant)).wrap());
             }
@@ -1054,7 +1063,7 @@ fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>)
     let ctx = ui.ctx().clone();
     let theme = Theme::get(&ctx);
     let s = theme.scheme;
-    let names = Area::Lyrics.names();
+    let names = Area::Lyrics.names_in(state.prefs.resolved_locale());
     let current = Area::Lyrics.current(&state.prefs);
     let label_h = TypeRole::LabelLarge.style().line_height + 8.0;
     // Three in a row on a wide page (balanced 3x2 for six looks), two on a narrow one.
@@ -1109,10 +1118,11 @@ fn lyrics(ui: &mut Ui, slide: &Slide, state: &ViewState, out: &mut Vec<Command>)
 /// bring that history over.
 fn more(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, out: &mut Vec<Command>) {
     let p = &state.prefs;
+    let loc = p.resolved_locale();
     slide.part(ui, 1, |ui| {
-        let themes = i18n::first_run::themes_in(i18n::locale());
+        let themes = i18n::first_run::themes_in(loc);
         let w = themes.iter().map(|l| Button::new(*l).size(Size::S).natural_width(ui)).sum::<f32>() + 2.0 * 2.0;
-        setting_row(ui, SettingId::Theme.label(), w, |ui| {
+        setting_row(ui, SettingId::Theme.label_in(loc), w, |ui| {
             let i = match p.theme {
                 ThemeMode::Light => 0,
                 ThemeMode::Dark => 1,
@@ -1130,8 +1140,8 @@ fn more(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, ou
         ui.add_space(6.0);
         let st = &mut pages.first_run;
         let bg = Theme::get(ui.ctx()).scheme.surface;
-        setting_row(ui, SettingId::UserName.label(), 260.0, |ui| {
-            let field = TextField::new(&mut st.name, i18n::settings_tabs().name_hint)
+        setting_row(ui, SettingId::UserName.label_in(loc), 260.0, |ui| {
+            let field = TextField::new(&mut st.name, i18n::settings_tabs_in(loc).name_hint)
                 .leading_icon(Icon::Person)
                 .background(bg)
                 .width(ui.available_width())
@@ -1145,7 +1155,7 @@ fn more(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, ou
         });
     });
     slide.part(ui, 3, |ui| {
-        setting_row(ui, SettingId::Autostart.label(), 52.0, |ui| {
+        setting_row(ui, SettingId::Autostart.label_in(loc), 52.0, |ui| {
             let mut on = p.autostart;
             if ui.add(Switch::new(&mut on).id_salt("first-run-autostart")).changed() {
                 out.push(Command::SetPref(PrefPatch::Autostart(on)));
@@ -1154,7 +1164,7 @@ fn more(ui: &mut Ui, slide: &Slide, state: &ViewState, pages: &mut PageState, ou
     });
     if pages.first_run.choices.picks.has_history() {
         ui.add_space(16.0);
-        slide.part(ui, 4, |ui| history(ui, pages, out));
+        slide.part(ui, 4, |ui| history(ui, pages, out, loc));
     }
 }
 
@@ -1180,10 +1190,10 @@ fn setting_row(ui: &mut Ui, label: &str, width: f32, control: impl FnOnce(&mut U
 /// «Перенести историю»: a text button; open, the buttons that order the
 /// export where it is made and pick the archive (the import of Настройки →
 /// «Сервисы»), with no words around them.
-fn history(ui: &mut Ui, pages: &mut PageState, out: &mut Vec<Command>) {
+fn history(ui: &mut Ui, pages: &mut PageState, out: &mut Vec<Command>, loc: Locale) {
     let s = Theme::get(ui.ctx()).scheme;
-    let f = i18n::first_run();
-    let st_tabs = i18n::settings_tabs();
+    let f = i18n::first_run_in(loc);
+    let st_tabs = i18n::settings_tabs_in(loc);
     let st = &mut pages.first_run;
     let icon = if st.history { Icon::ExpandLess } else { Icon::ExpandMore };
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), Size::S.height()), Sense::hover());
@@ -1258,17 +1268,8 @@ mod tests {
         ctx
     }
 
-    /// One frame of the whole window `width` wide (a click at `click`),
-    /// the prefs patches it sent applied; the text it painted.
-    fn frame(ctx: &egui::Context, ui: &mut crate::screens::Md3eUi, state: &mut ViewState, time: f64, width: f32, click: Option<(egui::Pos2, bool)>) -> String {
-        let events = click
-            .map(|(pos, pressed)| {
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-                ]
-            })
-            .unwrap_or_default();
+    /// One frame of the whole window, with prefs patches applied.
+    fn frame(ctx: &egui::Context, ui: &mut crate::screens::Md3eUi, state: &mut ViewState, time: f64, width: f32, events: Vec<egui::Event>) -> String {
         let mut commands = Vec::new();
         let mut output = ctx.run_ui(
             egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 800.0))), time: Some(time), events, ..Default::default() },
@@ -1280,8 +1281,92 @@ mod tests {
                 patch.apply(&mut state.prefs);
             }
         }
-        output.shapes.iter().map(|s| format!("{:?}", s.shape)).collect::<Vec<_>>().join("
-")
+        output.shapes.iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn escape() -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn escape_closes_mesh_settings_before_going_back() {
+        let ctx = context();
+        let mut ui = crate::screens::Md3eUi::new();
+        let mut state = ViewState::default();
+        state.prefs.first_run = true;
+        ui.pages.first_run.step = Step::Keep;
+        ui.pages.mesh.open_settings(&state.mesh);
+        frame(&ctx, &mut ui, &mut state, 0.0, 1280.0, vec![]);
+        assert!(ui.pages.mesh.has_overlay());
+
+        frame(&ctx, &mut ui, &mut state, 1.0, 1280.0, escape());
+        assert_eq!(ui.pages.first_run.step, Step::Keep);
+        assert!(!ui.pages.mesh.has_overlay());
+        frame(&ctx, &mut ui, &mut state, 2.0, 1280.0, escape());
+        assert_eq!(ui.pages.first_run.step, Step::Sources);
+    }
+
+    #[test]
+    fn escape_on_the_first_frame_of_a_mesh_invite_keeps_the_step() {
+        let ctx = context();
+        let mut ui = crate::screens::Md3eUi::new();
+        let mut state = ViewState::default();
+        state.prefs.first_run = true;
+        ui.pages.first_run.step = Step::Keep;
+        frame(&ctx, &mut ui, &mut state, 0.0, 1280.0, vec![]);
+
+        state.pending_mesh_join = Some(nikgob_view::PendingMeshJoin {
+            seq: 1,
+            ticket: "nkm1abcdefghijklmn234567".into(),
+            ..Default::default()
+        });
+        assert!(!ui.pages.mesh.has_overlay());
+        frame(&ctx, &mut ui, &mut state, 1.0, 1280.0, escape());
+        assert_eq!(ui.pages.first_run.step, Step::Keep);
+    }
+
+    #[test]
+    fn steps_follow_language_preferences_without_switching_the_process_locale() {
+        let ctx = context();
+        let mut ui = crate::screens::Md3eUi::new();
+        let mut state = ViewState::default();
+        state.prefs.first_run = true;
+        let mut time = 0.0;
+        for (language, loc) in [(i18n::LangPref::En, Locale::En), (i18n::LangPref::Ru, Locale::Ru)] {
+            state.prefs.language = language;
+            let f = i18n::first_run_in(loc);
+            let c = i18n::common_in(loc);
+            for (step, picks, labels) in [
+                (Step::Sources, "", [f.step_sources, f.source_folder, c.skip]),
+                (Step::Keep, "", [f.step_keep, f.keep_no, c.back]),
+                (Step::Connect, "folder+server", [f.step_connect, f.pick_folder, f.next]),
+                (Step::Lyrics, "", [f.step_lyrics, Area::Lyrics.names_in(loc)[0], f.next]),
+                (Step::More, "youtube", [f.step_more, f.history_btn, c.done]),
+            ] {
+                jump(&state, &mut ui.pages, step, picks, &mut Vec::new());
+                frame(&ctx, &mut ui, &mut state, time, 1280.0, vec![]);
+                time += 2.0;
+                let page = frame(&ctx, &mut ui, &mut state, time, 1280.0, vec![]);
+                for label in labels.into_iter().chain(step_subtitle(step, loc)) {
+                    assert!(page.lines().any(|line| line == label), "{step:?} {loc:?} missing {label:?}");
+                }
+            }
+        }
     }
 
     /// Shown over the whole window while the prefs say so, at any width;
@@ -1293,22 +1378,28 @@ mod tests {
             let mut ui = crate::screens::Md3eUi::new();
             let mut state = ViewState::default();
             state.prefs.first_run = true;
+            state.prefs.language = i18n::LangPref::Ru;
             state.home.library_empty = true;
             let mut page = String::new();
             for i in 0..30 {
-                page = frame(&ctx, &mut ui, &mut state, f64::from(i) * 0.1, width, None);
+                page = frame(&ctx, &mut ui, &mut state, f64::from(i) * 0.1, width, vec![]);
             }
             assert!(page.contains("Откуда брать музыку?") && page.contains("Пропустить"), "{width}");
             assert!(!page.contains(nikgob_core::i18n::pages_in(nikgob_core::i18n::Locale::Ru).empty_line), "nothing of the shell under it at {width}");
             // ✕ at the top right.
-            let close = pos2(width - if width < 600.0 { 16.0 } else { 24.0 } - 20.0, 36.0);
-            frame(&ctx, &mut ui, &mut state, 3.1, width, Some((close, true)));
-            frame(&ctx, &mut ui, &mut state, 3.2, width, Some((close, false)));
+            let pos = pos2(width - if width < 600.0 { 16.0 } else { 24.0 } - 20.0, 36.0);
+            for (time, pressed) in [(3.1, true), (3.2, false)] {
+                let events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ];
+                frame(&ctx, &mut ui, &mut state, time, width, events);
+            }
             assert!(!state.prefs.first_run, "closed at {width}");
             assert!(state.prefs.name_prompt == ViewState::default().prefs.name_prompt, "closed, not finished: the name is asked as before");
             let mut page = String::new();
             for i in 0..30 {
-                page = frame(&ctx, &mut ui, &mut state, 4.0 + f64::from(i) * 0.1, width, None);
+                page = frame(&ctx, &mut ui, &mut state, 4.0 + f64::from(i) * 0.1, width, vec![]);
             }
             assert!(!page.contains("Откуда брать музыку?"), "{width}");
             if width >= 600.0 {

@@ -10,8 +10,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 #[test]
 fn both_tls_stacks_get_a_crypto_provider() {
     install_crypto_provider();
-    // Without a process default this panics: ring (librespot) and aws-lc-rs
-    // (reqwest) are both compiled in.
+    // Without a process default this panics because `reqwest 0.13` uses
+    // `rustls-no-provider` and expects the caller to install `ring`.
     let _ = rustls::ClientConfig::builder();
     assert!(reqwest::Client::builder().build().is_ok());
 }

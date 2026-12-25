@@ -191,6 +191,11 @@ pub(crate) fn drop_empty_release_in(conn: &Connection, release: &str, prefer: Op
             // The album taken whole stays whole there (the same album).
             crate::selection::carry_release_choices_in(conn, release, t, false, now, device)?;
             crate::catalog::carry_release_like_in(conn, release, t, device, now)?;
+            let (from_cover, to_cover) = (crate::streams::web_cover_key(release), crate::streams::web_cover_key(t));
+            conn.execute(
+                "INSERT OR IGNORE INTO meta(key, value) SELECT ?2, value FROM meta WHERE key = ?1",
+                params![&from_cover, &to_cover],
+            )?;
             crate::streams::refresh_in_library_of_release(conn, t)?;
         }
         None => {
@@ -211,6 +216,7 @@ pub(crate) fn drop_empty_release_in(conn: &Connection, release: &str, prefer: Op
     conn.execute("DELETE FROM release_artist WHERE release_id = ?1", [release])?;
     conn.execute("DELETE FROM palette WHERE release_id = ?1", [release])?;
     conn.execute("DELETE FROM meta WHERE key = ?1", [format!("cache.tracklist.{release}")])?;
+    conn.execute("DELETE FROM meta WHERE key = ?1", [crate::streams::web_cover_key(release)])?;
     crate::selection::drop_release_choices_in(conn, release)?;
     conn.execute("DELETE FROM release WHERE id = ?1", [release])?;
     match &target {
@@ -279,8 +285,12 @@ impl Orphans {
                   ORDER BY seq",
             )?,
             tracklist_marks: strings(
-                "SELECT key FROM meta m WHERE key LIKE 'cache.tracklist.%'
-                    AND NOT EXISTS (SELECT 1 FROM release r WHERE r.id = substr(m.key, 17)) ORDER BY key",
+                "SELECT key FROM meta m
+                  WHERE (key LIKE 'cache.tracklist.%'
+                         AND NOT EXISTS (SELECT 1 FROM release r WHERE r.id = substr(m.key, 17)))
+                     OR (key LIKE 'cache.release_web_cover.%'
+                         AND NOT EXISTS (SELECT 1 FROM release r WHERE r.id = substr(m.key, 25)))
+                  ORDER BY key",
             )?,
         })
     }
@@ -369,12 +379,20 @@ impl Library {
         let (_, n) = self.trial(&apply)?;
         let stamp = now_ms().to_string();
         if n == 0 {
-            self.write(|tx| meta_set(tx, key, &stamp))?;
+            self.write(|tx| {
+                if meta_get(tx, key)?.is_some() {
+                    return Ok(());
+                }
+                meta_set(tx, key, &stamp)
+            })?;
             return Ok(None);
         }
         log::info!("library: {key}: {n} changes");
         self.backup_before(key)?;
         self.write(|tx| {
+            if meta_get(tx, key)?.is_some() {
+                return Ok(None);
+            }
             let (out, done) = apply(tx)?;
             meta_set(tx, key, &stamp)?;
             log::info!("library: {key}: {done} changes made");

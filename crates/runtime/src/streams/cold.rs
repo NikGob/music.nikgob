@@ -386,7 +386,10 @@ fn is_music(
 /// known, says nothing of music ([`export::music_video_title`]). A video
 /// of unknown kind or title stays in.
 fn no_music_video(kind: Option<bool>, song: bool, title: &str) -> bool {
-    kind == Some(false) && !song && !title.trim().is_empty() && !export::music_video_title(title)
+    kind == Some(false)
+        && !song
+        && !title.trim().is_empty()
+        && (export::non_music_title(title) || !export::music_video_title(title))
 }
 
 /// Whether a YouTube playlist of an export is music: at least
@@ -572,11 +575,40 @@ fn store_history(
             tracks.insert(remote.clone(), t);
         }
     }
+    const DAY_MS: i64 = 86_400_000;
+    const YT_LOCAL_OVERLAP_MS: i64 = 5 * 60_000;
+    const YT_BATCH_EXTEND_CAP: usize = HISTORY_BATCH * 4;
     let mut named: HashMap<(Service, String, String), TrackId> = HashMap::new();
+    let mut claimed_local: HashMap<String, i64> = HashMap::new();
     let mut new = 0;
-    for (n, chunk) in plays.chunks(HISTORY_BATCH).enumerate() {
-        let mut events = Vec::with_capacity(chunk.len() * 2);
-        for p in chunk {
+    let mut order: Vec<usize> = (0..plays.len()).collect();
+    order.sort_by_key(|&i| (plays[i].start_ms, i));
+    let mut cursor = 0usize;
+    while cursor < order.len() {
+        let mut end = (cursor + HISTORY_BATCH).min(order.len());
+        // Keep YouTube Takeout plays on the same UTC day (and within the ±5 min
+        // overlap band across UTC midnight) inside one transaction where feasible,
+        // while `claimed_local` carries matched local IDs across any batch split.
+        if end < order.len() && plays[order[end - 1]].item.service == Service::Youtube {
+            let max_end = (cursor + YT_BATCH_EXTEND_CAP).min(order.len());
+            let day = plays[order[end - 1]].start_ms.div_euclid(DAY_MS);
+            while end < max_end && plays[order[end]].item.service == Service::Youtube {
+                let prev_ts = plays[order[end - 1]].start_ms;
+                let next_ts = plays[order[end]].start_ms;
+                let same_day = next_ts.div_euclid(DAY_MS) == day;
+                let in_overlap_band = next_ts.saturating_sub(prev_ts) <= 2 * YT_LOCAL_OVERLAP_MS;
+                if same_day || in_overlap_band {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        let mut spotify_pairs: Vec<(Event, Option<Event>, bool)> = Vec::new();
+        let mut youtube_pairs: Vec<(Event, Option<Event>)> = Vec::new();
+        let mut other_events = Vec::new();
+        for &idx in &order[cursor..end] {
+            let p = &plays[idx];
             let track = match &p.item.id {
                 Some(id) => match tracks.get(&RemoteId::new(p.item.service, id.clone())) {
                     Some(&t) => t,
@@ -597,41 +629,70 @@ fn store_history(
             };
             let kind = Some(p.item.service.source_kind());
             let position = p.ms_played.map(|ms| u32::try_from(ms).unwrap_or(u32::MAX));
-            let context_id = Some(format!("import:{}_history", p.item.service.as_str()));
-            let mut push = |ts: UnixMs, t: EventType| {
-                events.push(Event {
-                    id: event_id(ts, track, t),
-                    ts,
-                    track_id: track,
-                    source_kind: kind,
-                    event_type: t,
-                    position_ms: if t == EventType::Start { Some(0) } else { position },
-                    context: EventContext::Other,
-                    device: device.clone(),
-                    origin: Some(EventOrigin::Import),
-                    context_id: context_id.clone(),
-                    end_reason: None,
-                    attention: None,
-                    volume: None,
-                    actor: None,
-                });
+            let minute_precision = p.precision == export::PlayPrecision::Minute;
+            let context_id = Some(if p.item.service == Service::Spotify && minute_precision {
+                "import:spotify_history_account".to_owned()
+            } else {
+                format!("import:{}_history", p.item.service.as_str())
+            });
+            let make = |ts: UnixMs, t: EventType| Event {
+                id: event_id(ts, track, t),
+                ts,
+                track_id: track,
+                source_kind: kind,
+                event_type: t,
+                position_ms: if t == EventType::Start { Some(0) } else { position },
+                context: EventContext::Other,
+                device: device.clone(),
+                origin: Some(EventOrigin::Import),
+                context_id: context_id.clone(),
+                end_reason: None,
+                attention: None,
+                volume: None,
+                actor: None,
             };
-            push(p.start_ms, EventType::Start);
+            let start_ev = make(p.start_ms, EventType::Start);
             let end = p
                 .start_ms
                 .saturating_add(i64::try_from(p.ms_played.unwrap_or(0)).unwrap_or(0));
-            match p.outcome {
-                Outcome::Complete => push(end, EventType::Complete),
-                Outcome::Skip => push(end, EventType::Skip),
-                Outcome::Unknown => {}
+            let end_ev = match p.outcome {
+                Outcome::Complete => Some(make(end, EventType::Complete)),
+                Outcome::Skip => Some(make(end, EventType::Skip)),
+                Outcome::Unknown => None,
+            };
+            if p.item.service == Service::Spotify {
+                spotify_pairs.push((start_ev, end_ev, minute_precision));
+            } else if p.item.service == Service::Youtube {
+                youtube_pairs.push((start_ev, end_ev));
+            } else {
+                other_events.push(start_ev);
+                if let Some(end_ev) = end_ev {
+                    other_events.push(end_ev);
+                }
             }
         }
-        // A play is new when its start is.
-        let (starts, ends): (Vec<Event>, Vec<Event>) =
-            events.into_iter().partition(|e| e.event_type == EventType::Start);
-        new += lib.import_events(&starts)?;
-        lib.import_events(&ends)?;
-        progress((n + 1) * HISTORY_BATCH);
+        if !spotify_pairs.is_empty() {
+            new += lib.import_spotify_plays(&spotify_pairs)?;
+        }
+        if !youtube_pairs.is_empty() {
+            let min_ts = youtube_pairs
+                .iter()
+                .map(|(s, _)| s.ts)
+                .min()
+                .unwrap_or(i64::MIN);
+            let keep_from = min_ts.saturating_sub(YT_LOCAL_OVERLAP_MS);
+            claimed_local.retain(|_, ts| *ts >= keep_from);
+            new += lib.import_youtube_takeout_plays_with_claimed(&youtube_pairs, &mut claimed_local)?;
+        }
+        if !other_events.is_empty() {
+            // A play is new when its start is.
+            let (starts, ends): (Vec<Event>, Vec<Event>) =
+                other_events.into_iter().partition(|e| e.event_type == EventType::Start);
+            new += lib.import_events(&starts)?;
+            lib.import_events(&ends)?;
+        }
+        cursor = end;
+        progress(cursor);
     }
     Ok(new)
 }
@@ -755,6 +816,84 @@ fn send(tx: &Sender<Internal>, m: ColdMsg) {
     let _ = tx.send(Internal::Stream(Msg::Cold(m)));
 }
 
+/// Whether an individual item inside a kept YouTube playlist has independent
+/// musical validation allowing its video id into `known` (confirmed music ids).
+/// Keeps playlist candidates separate from confirmed music ids so non-music
+/// videos inside a >=30% mixed playlist never leak into listening history.
+fn is_validated_playlist_music_item(
+    item: &Item,
+    explicit_music_playlist: bool,
+    known: &HashSet<String>,
+    music: &HashSet<String>,
+    plain: &HashSet<String>,
+    full: &HashMap<String, StreamTrack>,
+    songs: &HashMap<RemoteId, TrackId>,
+) -> bool {
+    if item.service != Service::Youtube {
+        return false;
+    }
+    let Some(id) = item.id.as_deref() else {
+        return false;
+    };
+    if known.contains(id) {
+        return true;
+    }
+    let title = full.get(id).map_or(item.title.as_str(), |t| t.title.as_str());
+    if export::non_music_title(title) || nikgob_import::non_music_channel(&item.artist) {
+        return false;
+    }
+    if songs.contains_key(&RemoteId::new(Service::Youtube, id.to_owned())) {
+        return true;
+    }
+    if full.get(id).is_some_and(|t| t.kind == TrackKind::Song) {
+        return true;
+    }
+    if music.contains(id) {
+        return true;
+    }
+    if explicit_music_playlist && !plain.contains(id) {
+        return true;
+    }
+    !title.trim().is_empty() && export::music_video_title(title)
+}
+
+/// Whether an entry from regular YouTube «Liked videos» (`LL`) has independent
+/// musical evidence (unlike YouTube Music's `LM` liked music, ordinary YouTube
+/// likes include non-music videos and are never promoted unconditionally).
+fn is_validated_liked_video(
+    item: &Item,
+    known: &HashSet<String>,
+    music: &HashSet<String>,
+    plain: &HashSet<String>,
+    full: &HashMap<String, StreamTrack>,
+    songs: &HashMap<RemoteId, TrackId>,
+    shelf: &Shelf,
+) -> bool {
+    if item.service != Service::Youtube {
+        return false;
+    }
+    let Some(id) = item.id.as_deref() else {
+        return false;
+    };
+    if known.contains(id) {
+        return true;
+    }
+    let title = full.get(id).map_or(item.title.as_str(), |t| t.title.as_str());
+    if export::non_music_title(title) || nikgob_import::non_music_channel(&item.artist) {
+        return false;
+    }
+    if songs.contains_key(&RemoteId::new(Service::Youtube, id.to_owned())) {
+        return true;
+    }
+    if music.contains(id) {
+        return true;
+    }
+    if !plain.contains(id) && full.get(id).is_some_and(|t| t.kind == TrackKind::Song) {
+        return true;
+    }
+    !title.trim().is_empty() && shelf.find(&Probe::of(item, None, false)).is_some()
+}
+
 /// Fast local classification shared by preview and commit so both agree on
 /// detected music playlists and music plays without hitting the network.
 struct ExportClassification {
@@ -762,11 +901,14 @@ struct ExportClassification {
     artists: HashSet<String>,
     music: HashSet<String>,
     plain: HashSet<String>,
+    shelf: Shelf,
+    confirmed_ll_likes: usize,
     skipped_playlists: usize,
     music_plays: usize,
 }
 
 fn classify_export(lib: &Library, data: &mut ExportData) -> ExportClassification {
+    export::canonicalize_youtube_plays(&mut data.plays);
     export::infer_outcomes(&mut data.plays, |_| None);
     let mut known: HashSet<String> = data
         .likes
@@ -782,12 +924,19 @@ fn classify_export(lib: &Library, data: &mut ExportData) -> ExportClassification
             .filter(|r| r.service == Service::Youtube)
             .map(|r| r.id),
     );
+    let match_rows = lib.match_rows().unwrap_or_default();
     let mut artists: HashSet<String> = lib
         .artist_names()
         .unwrap_or_default()
         .iter()
         .map(|(_, n)| export::artist_key(n))
         .collect();
+    artists.extend(
+        match_rows
+            .iter()
+            .flat_map(|r| r.artists.iter())
+            .map(|a| export::artist_key(a)),
+    );
     artists.extend(
         data.likes
             .iter()
@@ -803,12 +952,40 @@ fn classify_export(lib: &Library, data: &mut ExportData) -> ExportClassification
     );
     artists.retain(|a| a.chars().count() >= 3);
 
+    // Ordinary YouTube videos from a known artist channel do not pass solely
+    // on channel match, but if a video matches a known track in the user's
+    // library by title + artist it is confirmed music.
+    let shelf = Shelf::new(match_rows);
+    for p in &data.plays {
+        let Some(w) = p.watched else { continue };
+        if w.removed || w.topic || w.vevo || w.music_app || w.music_url {
+            continue;
+        }
+        let Some(id) = p.item.id.as_deref() else { continue };
+        if known.contains(id)
+            || export::non_music_title(&p.item.title)
+            || nikgob_import::non_music_channel(&p.item.artist)
+        {
+            continue;
+        }
+        let artist_k = export::artist_key(&p.item.artist);
+        if artist_k.chars().count() >= 3
+            && artists.contains(&artist_k)
+            && shelf.find(&Probe::of(&p.item, None, true)).is_some()
+        {
+            known.insert(id.to_owned());
+        }
+    }
+
     let music: HashSet<String> = data
         .plays
         .iter()
         .filter(|p| {
-            export::is_music_play(p, &known, &artists)
-                || (!export::non_music_title(&p.item.title) && export::music_video_title(&p.item.title))
+            !p.watched.is_some_and(|w| w.removed)
+                && (export::is_music_play(p, &known, &artists)
+                    || (!export::non_music_title(&p.item.title)
+                        && !nikgob_import::non_music_channel(&p.item.artist)
+                        && export::music_video_title(&p.item.title)))
         })
         .map(|p| &p.item)
         .chain(&data.likes)
@@ -828,14 +1005,37 @@ fn classify_export(lib: &Library, data: &mut ExportData) -> ExportClassification
         }
         ok
     });
+    let empty_full = HashMap::new();
+    let empty_songs = HashMap::new();
     let mut preview_known = known.clone();
-    preview_known.extend(
-        data.playlists
-            .iter()
-            .filter(|p| p.service == Service::Youtube)
-            .flat_map(|p| &p.items)
-            .filter_map(|i| i.id.clone()),
-    );
+    let mut confirmed_ll_likes = 0usize;
+    for item in &data.liked_video_candidates {
+        if is_validated_liked_video(item, &known, &music, &plain, &empty_full, &empty_songs, &shelf) {
+            confirmed_ll_likes += 1;
+            if let Some(id) = &item.id {
+                preview_known.insert(id.clone());
+            }
+        }
+    }
+    for p in &data.playlists {
+        if p.service != Service::Youtube {
+            continue;
+        }
+        for item in &p.items {
+            if is_validated_playlist_music_item(
+                item,
+                p.explicit_music,
+                &known,
+                &music,
+                &plain,
+                &empty_full,
+                &empty_songs,
+            ) && let Some(id) = &item.id
+            {
+                preview_known.insert(id.clone());
+            }
+        }
+    }
     let music_plays = data
         .plays
         .iter()
@@ -846,6 +1046,8 @@ fn classify_export(lib: &Library, data: &mut ExportData) -> ExportClassification
         artists,
         music,
         plain,
+        shelf,
+        confirmed_ll_likes,
         skipped_playlists,
         music_plays,
     }
@@ -865,6 +1067,7 @@ fn apply_import_options(data: &mut ExportData, options: &v::ExportImportOptions)
     }
     if !options.import_likes {
         data.likes.clear();
+        data.liked_video_candidates.clear();
         data.albums.clear();
         data.artists.clear();
     }
@@ -905,6 +1108,7 @@ fn build_export_preview(path: PathBuf, lib: &Library, loc: Locale) -> v::ExportP
     for svc in [Service::Spotify, Service::Youtube, Service::Soundcloud, Service::Deezer] {
         let present = data.plays.iter().any(|p| p.item.service == svc)
             || data.likes.iter().any(|i| i.service == svc)
+            || (svc == Service::Youtube && cls.confirmed_ll_likes > 0)
             || (svc == Service::Spotify && (!data.albums.is_empty() || !data.artists.is_empty()))
             || data.saved.iter().any(|i| i.service == svc)
             || data.playlists.iter().any(|p| p.service == svc || p.items.iter().any(|i| i.service == svc));
@@ -923,17 +1127,31 @@ fn build_export_preview(path: PathBuf, lib: &Library, loc: Locale) -> v::ExportP
             tracks: p.items.len(),
         })
         .collect();
+    let total_plays = data.plays.len() + data.takeout_stats.dropped_before_plays();
+    let filtered_non_music = total_plays.saturating_sub(cls.music_plays);
+    if filtered_non_music > 0 {
+        log::info!(
+            "export preview: {} of {total_plays} history entries are music ({filtered_non_music} filtered: {} ads, {} shorts, {} removed)",
+            cls.music_plays,
+            data.takeout_stats.filtered_ads,
+            data.takeout_stats.filtered_shorts,
+            data.takeout_stats.filtered_removed(),
+        );
+    }
+    let total_likes = data.likes.len() + cls.confirmed_ll_likes;
     let empty = cls.music_plays == 0
-        && data.likes.is_empty()
+        && total_likes == 0
         && data.albums.is_empty()
         && data.artists.is_empty()
         && data.saved.is_empty()
         && playlists.is_empty();
     let error = empty.then(|| {
-        if data.problems.is_empty() {
-            nikgob_core::i18n::export_import_in(loc).empty_error.to_owned()
-        } else {
+        if !data.problems.is_empty() {
             data.problems.join("; ")
+        } else if total_plays > 0 {
+            nikgob_core::i18n::export_import::fmt_no_music_in_takeout_in(loc, total_plays)
+        } else {
+            nikgob_core::i18n::export_import_in(loc).empty_error.to_owned()
         }
     });
     v::ExportPreviewView {
@@ -943,9 +1161,9 @@ fn build_export_preview(path: PathBuf, lib: &Library, loc: Locale) -> v::ExportP
         error,
         services,
         files: data.files.len(),
-        total_plays: data.plays.len(),
+        total_plays,
         music_plays: cls.music_plays,
-        likes: data.likes.len(),
+        likes: total_likes,
         saved: data.saved.len(),
         playlists,
         skipped_playlists: cls.skipped_playlists,
@@ -979,6 +1197,7 @@ async fn read_export_with(
     let artists = cls.artists;
     let music = cls.music;
     let plain = cls.plain;
+    let shelf = Arc::new(cls.shelf);
     let mut skipped_playlists = cls.skipped_playlists;
     apply_import_options(&mut data, &options);
     let mut keep = |p: &export::ExportPlaylist, full: &HashMap<String, StreamTrack>, optimistic: bool| {
@@ -1000,6 +1219,11 @@ async fn read_export_with(
             .iter()
             .chain(data.playlists.iter().flat_map(|p| &p.items))
             .chain(data.plays.iter().filter(|p| export::is_music_play(p, &known, &artists)).map(|p| &p.item))
+            .chain(
+                data.liked_video_candidates
+                    .iter()
+                    .filter(|i| i.id.as_deref().is_some_and(|id| !plain.contains(id))),
+            )
             .filter(|i| i.service == Service::Youtube && i.title.is_empty())
             .filter_map(|i| i.id.clone())
             .filter(|id| seen.insert(id.clone()))
@@ -1022,23 +1246,9 @@ async fn read_export_with(
         }
     }
     data.playlists.retain(|p| keep(p, &full, false));
-    // The videos of the music playlists are known songs too; the rest of a
-    // watch history is no play.
-    known.extend(
-        data.playlists
-            .iter()
-            .filter(|p| p.service == Service::Youtube)
-            .flat_map(|p| &p.items)
-            .filter_map(|i| i.id.clone()),
-    );
-    let read = data.plays.len();
-    data.plays.retain(|p| export::is_music_play(p, &known, &artists));
-    if data.plays.len() < read {
-        log::info!("export: {} of {read} history entries are music", data.plays.len());
-    }
-    // The songs of the playlists and likes: the library's, else the
-    // services' (see the module docs).
-    let shelf = Arc::new(Shelf::new(lib.match_rows().map_err(|e| e.to_string())?));
+    // Resolve songs for likes, kept playlists, and eligible `LL` candidates
+    // BEFORE deciding which playlist/`LL` items are individually validated music
+    // and BEFORE filtering watch history.
     let topic: HashSet<String> = data
         .plays
         .iter()
@@ -1050,8 +1260,24 @@ async fn read_export_with(
     let mut ask: Vec<(RemoteId, Probe)> = Vec::new();
     let mut seen = HashSet::new();
     // A playlist's name may name the work its songs are from.
-    let listed = data.likes.iter().map(|i| (i, "")).chain(data.playlists.iter().flat_map(|p| p.items.iter().map(|i| (i, p.name.as_str()))));
-    for (i, list) in listed {
+    let listed = data
+        .likes
+        .iter()
+        .map(|i| (i, "", false))
+        .chain(data.playlists.iter().flat_map(|p| p.items.iter().map(|i| (i, p.name.as_str(), false))))
+        .chain(data.liked_video_candidates.iter().filter_map(|i| {
+            let id = i.id.as_deref()?;
+            let title = full.get(id).map_or(i.title.as_str(), |t| t.title.as_str());
+            if export::non_music_title(title) || nikgob_import::non_music_channel(&i.artist) {
+                return None;
+            }
+            let eligible = music.contains(id)
+                || (!plain.contains(id)
+                    && (full.get(id).is_some_and(|t| t.kind == TrackKind::Song)
+                        || (!title.trim().is_empty() && export::music_video_title(title))));
+            eligible.then_some((i, "", true))
+        }));
+    for (i, list, is_ll_candidate) in listed {
         let Some(id) = &i.id else { continue };
         let remote = RemoteId::new(i.service, id.clone());
         if !seen.insert(remote.clone()) {
@@ -1065,8 +1291,14 @@ async fn read_export_with(
                 }
                 songs.insert(remote, t);
             }
-            // Spotify's ids are its songs already; a video's song is asked.
-            None if i.service == Service::Youtube && !probe.is_empty() => ask.push((remote, probe)),
+            // Spotify's ids are its songs already; a video's song is asked
+            // unless it carries explicit non-music title markers.
+            None if i.service == Service::Youtube && !probe.is_empty() => {
+                let title = full.get(id).map_or(i.title.as_str(), |t| t.title.as_str());
+                if !export::non_music_title(title) && (!is_ll_candidate || !plain.contains(id)) {
+                    ask.push((remote, probe));
+                }
+            }
             None => {}
         }
     }
@@ -1098,6 +1330,55 @@ async fn read_export_with(
     }
     if let Err(e) = lib.set_import_keys(EntityKind::Track, &keys) {
         log::warn!("export: import keys: {e}");
+    }
+    // Promote ONLY individually confirmed music entries from regular YouTube
+    // `LL` likes and kept playlists into `known` (and `data.likes` for `LL`).
+    let mut existing_like_ids: HashSet<String> = data
+        .likes
+        .iter()
+        .filter(|i| i.service == Service::Youtube)
+        .filter_map(|i| i.id.clone())
+        .collect();
+    for item in std::mem::take(&mut data.liked_video_candidates) {
+        if is_validated_liked_video(&item, &known, &music, &plain, &full, &songs, &shelf)
+            && let Some(id) = item.id.clone()
+        {
+            known.insert(id.clone());
+            if existing_like_ids.insert(id) {
+                data.likes.push(item);
+            }
+        }
+    }
+    for p in &data.playlists {
+        if p.service != Service::Youtube {
+            continue;
+        }
+        for item in &p.items {
+            if is_validated_playlist_music_item(
+                item,
+                p.explicit_music,
+                &known,
+                &music,
+                &plain,
+                &full,
+                &songs,
+            ) && let Some(id) = &item.id
+            {
+                known.insert(id.clone());
+            }
+        }
+    }
+    let read = data.plays.len() + data.takeout_stats.dropped_before_plays();
+    data.plays.retain(|p| export::is_music_play(p, &known, &artists));
+    if data.plays.len() < read {
+        let filtered = read.saturating_sub(data.plays.len());
+        log::info!(
+            "export: {} of {read} history entries are music ({filtered} filtered: {} ads, {} shorts, {} removed)",
+            data.plays.len(),
+            data.takeout_stats.filtered_ads,
+            data.takeout_stats.filtered_shorts,
+            data.takeout_stats.filtered_removed(),
+        );
     }
     let wanted_of = |i: &Item| match i.id.as_ref().and_then(|id| songs.get(&RemoteId::new(i.service, id.clone()))) {
         Some(t) => Wanted::Known(*t),
@@ -1873,6 +2154,15 @@ impl Worker {
             self.toast_info(text, None);
         }
         self.after_like_change(crate::Held::Tracks(None), Vec::new());
+        if why.is_none() && j.counts.plays > 0 {
+            if self.stats_seq > 0 {
+                let period = self.state.read().stats.period;
+                self.load_stats(period);
+            }
+            if self.history_seq > 0 {
+                self.load_history();
+            }
+        }
         self.publish_wishlist();
         self.wish_tick();
         self.enrich_tick();

@@ -1,5 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
+import { isIPv6 } from 'node:net';
 import { Readable } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import type { SlidingWindowLimiter } from './ratelimit.js';
@@ -34,7 +35,7 @@ const BASE64_BINARY_PREFIX_RE =
 const FORBIDDEN_MARKUP_RE = /<!doctype|<html|<script|<svg|data:image\/|data:video\/|data:audio\/|data:application\//i;
 const URL_RE = /^(?:https?|wss?|file|nikgob):\/\//i;
 const FILE_PATH_RE = /^(?:[a-z]:[\\/]|\\\\|(?:~|\.{1,2})\/)|[\\/][^\\/]+\.[a-z0-9]{1,8}(?::\d+)*$/i;
-const BENIGN_TOKEN_RE = /^(?:[a-f0-9]{64}|[a-f0-9]{96}|[a-f0-9]{128}|nkm1[a-z2-7]{20,}|nklg_[a-z0-9_-]{16,})$/i;
+const BENIGN_TOKEN_RE = /^(?:[a-f0-9]{64}|[a-f0-9]{96}|[a-f0-9]{128}|nk[mj]1[a-z2-7]{20,}|nklg_[a-z0-9_-]{16,})$/i;
 const SAFE_SLUG_RE = /^[A-Za-z0-9_-]{2,64}$/;
 
 const ALLOWED_CONTENT_TYPES = new Set(['text/plain', 'application/octet-stream']);
@@ -552,10 +553,52 @@ function escapeRegExp(value: string): string {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function scrubIpv6Addresses(text: string): string {
+	// Scan candidate runs containing hex/colon/dot (plus optional %zone) and validate via RFC 4291 parser.
+	return text.replace(/(?<![A-Za-z0-9_])[0-9A-Fa-f:][0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?(?![A-Za-z0-9_])/g, (match) => {
+		if (!match.includes(':')) return match;
+		let prefix = '';
+		let suffix = '';
+		let body = match;
+		if (body.length >= 2 && body[0] === ':' && body[1] !== ':') {
+			prefix = ':';
+			body = body.slice(1);
+		}
+		const zoneIdx = body.indexOf('%');
+		let core = zoneIdx === -1 ? body : body.slice(0, zoneIdx);
+		const zone = zoneIdx === -1 ? '' : body.slice(zoneIdx);
+		if (!zone) {
+			while (core.length >= 2 && core[core.length - 1] === '.') {
+				suffix = `.${suffix}`;
+				core = core.slice(0, -1);
+			}
+			if (core.length >= 2 && core[core.length - 1] === ':' && core[core.length - 2] !== ':') {
+				suffix = `:${suffix}`;
+				core = core.slice(0, -1);
+			}
+		}
+		if (core === '::' || !isIPv6(core)) return match;
+		// Avoid redacting short hex-only Rust module paths like `a::b` or `dead::beef`.
+		const colons = core.match(/:/g)?.length ?? 0;
+		if (!/\d/.test(core) && colons < 4) return match;
+		return `${prefix}<ip>${suffix}`;
+	});
+}
+
 export function scrubDiagnosticLog(text: string, secretsToScrub: readonly string[] = []): string {
-	// Match whole tokens before replacing configured values that might be prefixes.
-	let out = text.replace(/nklg_[a-z0-9_-]{16,}/gi, 'nklg_<redacted>');
-	out = out.replace(/nkm1[a-z2-7]{20,}/gi, 'nkm1<redacted>');
+	// Match whole tokens (including after single/double percent-encoded delimiters like %23/%2F/%3D/%2523) before configured values.
+	let out = text.replace(
+		/(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2}))nklg_[a-z0-9_-]{16,}/gi,
+		'nklg_<redacted>'
+	);
+	out = out.replace(
+		/(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2}))(nk[mj]1)[a-z2-7]{20,}/gi,
+		(_, prefix: string) => `${prefix.toLowerCase()}<redacted>`
+	);
+	out = out.replace(
+		/(?:(?<![A-Za-z0-9_])|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2}))nk_[A-Za-z0-9]{20,64}(?![A-Za-z0-9_])/g,
+		'nk_<redacted>'
+	);
 
 	// Scrub explicit secret values (submitted upload key, configured keys, upstream token).
 	const uniqueSecrets = new Set<string>();
@@ -577,6 +620,16 @@ export function scrubDiagnosticLog(text: string, secretsToScrub: readonly string
 			);
 		}
 	}
+
+	// Scrub plaintext 6-digit pairing codes (plain, spaced/dashed, or JSON).
+	out = out.replace(
+		/(\bpairing[ \t_-]+code(?:[ \t]*[:=])?[ \t]*)(?:\d{6}|\d{3}[ \t-]\d{3})(?!\d)/gi,
+		'$1<redacted>'
+	);
+	out = out.replace(
+		/("pairing_code"[ \t]*:[ \t]*")(?:\d{6}|\d{3}[ \t-]\d{3})(")/gi,
+		'$1<redacted>$2'
+	);
 
 	// Scrub HTTP authentication & cookie headers (plain text and JSON-serialized).
 	out = out.replace(
@@ -604,6 +657,9 @@ export function scrubDiagnosticLog(text: string, secretsToScrub: readonly string
 
 	// Scrub email addresses.
 	out = out.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '<email>');
+
+	// Scrub IPv6 addresses before IPv4 so IPv4-mapped IPv6 (`::ffff:192.168.1.42`) becomes a single `<ip>`.
+	out = scrubIpv6Addresses(out);
 
 	// Scrub IPv4 addresses (guarded against matching inside longer dotted identifiers).
 	out = out.replace(

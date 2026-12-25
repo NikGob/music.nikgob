@@ -694,10 +694,14 @@ impl Worker {
                 self.toast_info(err.everything_downloaded, None);
                 return;
             }
-            if !self.stream_only_downloads && matches!(item.status, WishlistStatus::Waiting | WishlistStatus::Failed) {
+            if self.can_download()
+                && !self.stream_only_downloads
+                && matches!(item.status, WishlistStatus::New | WishlistStatus::Searching | WishlistStatus::Waiting | WishlistStatus::Failed)
+            {
                 self.set_item(id, |i| {
                     i.status = WishlistStatus::NoTorrent;
                     i.next_try_at = Some(Self::now() + RETRY_AFTER.as_millis() as i64);
+                    i.note = Some(note_code(WishNote::HasCopy));
                 });
             }
             self.save_tracks_from_youtube(&tracks, yt, true);
@@ -987,7 +991,7 @@ mod youtube_save_tests {
         let release = lib.get_track(tracks[0]).unwrap().unwrap().release_id.unwrap();
         assert_eq!(lib.get_track(tracks[1]).unwrap().unwrap().release_id, Some(release));
 
-        let mut album_wish = WishlistItem::new(WishlistStatus::NoTorrent, nikgob_library::now_ms());
+        let mut album_wish = WishlistItem::new(WishlistStatus::New, nikgob_library::now_ms());
         album_wish.scope = WishlistScope::Album;
         album_wish.origin = WishlistOrigin::Manual;
         album_wish.release_id = Some(release);
@@ -1013,12 +1017,12 @@ mod youtube_save_tests {
                     .is_some_and(|s| s.kind.is_local() && s.quality_score == score::SAVED_STREAM)
             })
         });
-        wait_state(&rt, "album row marked has_copy after all tracks saved", |s| {
+        wait_state(&rt, "album row marked done after all tracks saved without download sources", |s| {
             s.downloads
                 .wishlist
                 .items
                 .iter()
-                .any(|r| r.id == album_wish.id && !r.can_save_from_youtube && r.has_copy)
+                .any(|r| r.id == album_wish.id && r.status == WishlistStatus::Done && !r.has_copy)
         });
     }
 

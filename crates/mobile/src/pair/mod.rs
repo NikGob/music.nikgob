@@ -1,25 +1,26 @@
 //! Mobile Add Device sheet and confirmation for incoming Mesh invitations.
 //! Clipboard values travel through FrameOut so Android can use its native bridge.
 
+mod add_sheet;
+mod join_confirm;
+mod scan;
+mod tv;
+
 use std::time::Duration;
 
-use egui::{Align, Context, Id, Layout, Rect, Sense, Stroke, Ui, UiBuilder, pos2, vec2};
-use nikgob_core::i18n::{Locale, common_in, mesh_in, mobile_in};
+use egui::{Context, Id, Rect, Sense, Stroke, Ui, pos2, vec2};
+use nikgob_core::i18n::mesh::{fmt_awaiting_ring_key_from_in, fmt_ring_key_holder_outdated_in};
+use nikgob_core::i18n::{Locale, common_in, mesh_in, settings_tabs_in};
 use nikgob_md3e::components::{
-    BottomSheet, Button, Divider, FilterChip, IconButton, LoadingIndicator, Radii, Size, Style,
-    TextField, anim, paint, qr,
+    BottomSheet, Button, IconButton, LoadingIndicator, Radii, Size, Style, anim, paint, qr,
 };
-use nikgob_md3e::screens::{
-    phone,
-    tv_pair_dialog::{
-        format_six_digits, pair_entry, pair_entry_with_id, pair_feedback, pair_header,
-        request_open_add_device, take_open_add_device_request, take_open_request,
-    },
+use nikgob_md3e::screens::tv_pair_dialog::{
+    format_six_digits, take_open_add_device_request, take_open_request,
 };
 use nikgob_md3e::{Icon, Theme, TypeRole};
 use nikgob_view::{
-    Command, MeshNearbyView, MeshPairing, MeshScope, MeshServiceError, MeshView, PendingMeshJoin,
-    TvPairStatus, ViewState,
+    Command, MeshNearbyView, MeshPairing, MeshScope, MeshServiceError, MeshView, TvPairStatus,
+    ViewState,
 };
 
 use crate::{parts, text};
@@ -53,8 +54,46 @@ enum SheetView {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CopyTarget {
-    Code,
     Link,
+    JoinMe(JoinMeCopy),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JoinMeCopy {
+    Link,
+    Code,
+}
+
+pub(crate) struct JoinMePlateOpts<'a> {
+    pub(crate) id_salt: &'a str,
+    pub(crate) show_qr: bool,
+    pub(crate) qr_size: f32,
+    pub(crate) inset_x: f32,
+    pub(crate) show_code_hint: bool,
+    pub(crate) show_scan: bool,
+    pub(crate) copied: Option<JoinMeCopy>,
+}
+
+impl<'a> JoinMePlateOpts<'a> {
+    pub(crate) fn new(id_salt: &'a str, copied: Option<JoinMeCopy>) -> Self {
+        Self {
+            id_salt,
+            show_qr: true,
+            qr_size: 176.0,
+            inset_x: 0.0,
+            show_code_hint: false,
+            show_scan: true,
+            copied,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinAction {
+    Join,
+    Admit(MeshScope),
+    LeaveAndJoin,
+    Merge,
 }
 
 #[derive(Default)]
@@ -62,6 +101,7 @@ enum JoinStartup {
     #[default]
     Idle,
     Waiting {
+        action: JoinAction,
         since: f64,
         saw_enabled: bool,
     },
@@ -77,9 +117,11 @@ pub struct TvPairSheet {
     body_h: f32,
     guest: bool,
     expanded: bool,
+    paste_expanded: bool,
     confirm_leave: bool,
     requested_at: Option<f64>,
     has_invite: bool,
+    switching_network: bool,
     copied: Option<(CopyTarget, f64)>,
     ticket: String,
     pairing_active: bool,
@@ -96,6 +138,8 @@ pub struct TvPairSheet {
     seen_join_seq: Option<u64>,
     join_confirm_leave: bool,
     join_startup: JoinStartup,
+    join_pairing_active: bool,
+    join_last_pairing: MeshPairing,
 }
 
 impl TvPairSheet {
@@ -103,22 +147,20 @@ impl TvPairSheet {
         self.open || self.join_open
     }
 
-    fn reset_join(&mut self) {
-        self.join_open = false;
-        self.join_confirm_leave = false;
-        self.join_startup = JoinStartup::Idle;
-    }
-
     pub fn close(&mut self, out: &mut Vec<Command>) {
-        if self.join_open
-            && let Some(seq) = self.seen_join_seq
-        {
-            out.push(Command::ClearPendingMeshJoin { seq });
+        if self.join_open {
+            if let Some(seq) = self.seen_join_seq {
+                out.push(Command::ClearPendingMeshJoin { seq });
+            }
+            if self.join_pairing_active {
+                out.push(Command::MeshClearPairing);
+            }
         }
         self.reset_join();
         if self.open {
             self.open = false;
             self.confirm_leave = false;
+            self.paste_expanded = false;
             self.cancel_invite(out);
             if self.pairing_active {
                 out.push(Command::MeshClearPairing);
@@ -135,6 +177,12 @@ impl TvPairSheet {
         if self.join_open {
             if self.join_confirm_leave {
                 self.join_confirm_leave = false;
+                self.join_startup = JoinStartup::Idle;
+                if self.join_pairing_active {
+                    self.join_pairing_active = false;
+                    self.join_last_pairing.clone_from(&state.mesh.pairing);
+                    out.push(Command::MeshClearPairing);
+                }
                 return true;
             }
             self.close(out);
@@ -167,58 +215,6 @@ impl TvPairSheet {
         true
     }
 
-    fn cancel_invite(&mut self, out: &mut Vec<Command>) {
-        if self.requested_at.take().is_some() || self.has_invite {
-            out.push(Command::MeshCancelInvite);
-            self.has_invite = false;
-        }
-    }
-
-    fn open_add(&mut self, mesh: &MeshView, out: &mut Vec<Command>) {
-        if !self.open {
-            // A still-pending deep link must not reopen a dismissed sheet.
-            *self = Self {
-                open: true,
-                seen_tv_seq: self.seen_tv_seq,
-                seen_join_seq: self.seen_join_seq,
-                join_h: self.join_h,
-                ..Self::default()
-            };
-            if matches!(
-                mesh.pairing,
-                MeshPairing::Done { .. } | MeshPairing::FailedWrongCode
-            ) {
-                // Ignore the previous session's result until the runtime clears it.
-                self.last_pairing = mesh.pairing.clone();
-                out.push(Command::MeshClearPairing);
-            }
-        }
-        self.view = SheetView::Main;
-        self.has_invite = mesh.invite.is_some();
-        self.focus = false;
-    }
-
-    fn open_nearby(&mut self, device: &MeshNearbyView) {
-        self.view = SheetView::Nearby;
-        self.nearby = device.clone();
-        self.nearby_code.clear();
-        self.nearby_error = false;
-        self.focus = true;
-    }
-
-    fn open_tv(&mut self, pending: Option<&str>, out: &mut Vec<Command>) {
-        self.cancel_invite(out);
-        self.view = SheetView::Tv;
-        self.tv_used = true;
-        self.focus = pending.is_none();
-        if let Some(raw) = pending {
-            self.code = format_six_digits(raw).1;
-        } else {
-            self.code.clear();
-            out.push(Command::ClearTvPair);
-        }
-    }
-
     fn requests(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
         if let Some(join) = &state.pending_mesh_join {
             if self.seen_join_seq != Some(join.seq) {
@@ -229,6 +225,7 @@ impl TvPairSheet {
                 self.join_open = false;
                 self.close(out);
                 self.seen_join_seq = Some(join.seq);
+                self.join_last_pairing.clone_from(&state.mesh.pairing);
                 self.join_open = true;
             }
         } else {
@@ -262,99 +259,6 @@ impl TvPairSheet {
         }
     }
 
-    fn follow_pairing(&mut self, mesh: &MeshView, out: &mut Vec<Command>) {
-        if self.view == SheetView::Tv {
-            // Ignore late QR results while editing the TV code and on return.
-            self.last_pairing.clone_from(&mesh.pairing);
-            return;
-        }
-        self.has_invite = mesh.invite.is_some();
-        if self.last_pairing == mesh.pairing {
-            return;
-        }
-        self.last_pairing = mesh.pairing.clone();
-        match mesh.pairing {
-            MeshPairing::Done { .. } => {
-                self.pairing_active = true;
-                self.close(out);
-            }
-            MeshPairing::FailedWrongCode if self.view == SheetView::Nearby => {
-                self.nearby_code.clear();
-                self.nearby_error = true;
-                self.focus = true;
-                self.pairing_active = false;
-                out.push(Command::MeshClearPairing);
-            }
-            MeshPairing::Working | MeshPairing::WaitingCode { .. } | MeshPairing::Failed(_) => {
-                self.pairing_active = true;
-            }
-            MeshPairing::Idle | MeshPairing::FailedWrongCode => self.pairing_active = false,
-        }
-    }
-
-    fn scope(&self) -> MeshScope {
-        if self.guest {
-            MeshScope::Guest
-        } else {
-            MeshScope::Owner
-        }
-    }
-
-    fn renew_invite(&mut self, ctx: &Context, mesh: &MeshView, out: &mut Vec<Command>) {
-        if !mesh.enabled
-            || !mesh.can_pair()
-            || (!mesh.paired && !self.expanded)
-            || mesh.pairing == MeshPairing::Working
-        {
-            return;
-        }
-        let now = anim::now(ctx);
-        let scope = self.scope();
-        let due = mesh.invite.as_ref().is_none_or(|inv| {
-            inv.scope != scope
-                || inv.ticket.is_empty()
-                || inv.expires_ms.saturating_sub(wall_ms()) <= RENEW_BEFORE_MS
-        });
-        if self
-            .requested_at
-            .is_none_or(|at| due && now - at >= RENEW_EVERY_S)
-        {
-            self.requested_at = Some(now);
-            out.push(Command::MeshCreateInvite { scope });
-        }
-        ctx.request_repaint_after(Duration::from_secs_f64(RENEW_EVERY_S));
-    }
-
-    fn follow_queued_join(&mut self, ctx: &Context, state: &ViewState, out: &mut Vec<Command>) {
-        let JoinStartup::Waiting { since, saw_enabled } = &mut self.join_startup else {
-            return;
-        };
-        let mesh = &state.mesh;
-        if mesh.paired {
-            self.join_startup = JoinStartup::Idle;
-        } else if let Some(err) = &mesh.error {
-            self.join_startup = JoinStartup::Failed(err.clone());
-        } else if *saw_enabled && !mesh.enabled {
-            self.join_startup = JoinStartup::Disabled;
-        } else if anim::now(ctx) - *since >= JOIN_STARTUP_TIMEOUT_S {
-            self.join_startup = JoinStartup::TimedOut;
-        } else if mesh.enabled && mesh.running {
-            if let Some(join) = &state.pending_mesh_join
-                && self.seen_join_seq == Some(join.seq)
-            {
-                out.push(Command::MeshJoin {
-                    ticket: join.ticket.clone(),
-                });
-                self.close(out);
-            }
-        } else {
-            // Allow time for MeshSetEnabled to reach the runtime.
-            *saw_enabled |= mesh.enabled;
-            return;
-        }
-        ctx.request_repaint();
-    }
-
     /// The host copies the returned value once, on the frame of the tap.
     pub fn show(
         &mut self,
@@ -366,6 +270,9 @@ impl TvPairSheet {
         self.requests(ctx, state, out);
         if self.open {
             self.follow_pairing(&state.mesh, out);
+        }
+        if self.join_open {
+            self.follow_join_pairing(&state.mesh, out);
         }
 
         let mut copy = None;
@@ -400,455 +307,19 @@ impl TvPairSheet {
         copy
     }
 
-    fn main_view(
-        &mut self,
-        ui: &mut Ui,
-        state: &ViewState,
-        out: &mut Vec<Command>,
-    ) -> Option<String> {
-        let loc = state.prefs.resolved_locale();
-        let m = mesh_in(loc);
-        let mesh = &state.mesh;
-        let working = mesh.pairing == MeshPairing::Working;
-        let mut copy = None;
-        heading(ui, m.add_device);
-        if !mesh.enabled {
-            banner(ui, Icon::Sync, m.mesh_off);
-            ui.add_space(16.0);
-            if action(ui, m.turn_on, Style::Filled) {
-                out.push(Command::MeshSetEnabled(true));
-            }
-        } else if mesh.paired && !mesh.ring_holder {
-            banner(ui, Icon::Info, m.only_holder_adds);
-            ui.add_space(16.0);
-            if self.confirm_leave {
-                paragraph(ui, m.leave_network_body);
-                ui.add_space(12.0);
-                if action(ui, m.leave_network_confirm, Style::Filled) {
-                    out.push(Command::MeshLeave);
-                    self.close(out);
-                }
-                ui.add_space(8.0);
-                if action(ui, common_in(loc).cancel, Style::Text) {
-                    self.confirm_leave = false;
-                }
-            } else if action(ui, m.leave_network, Style::Outlined) {
-                self.confirm_leave = true;
-            }
-        } else {
-            if mesh.paired {
-                copy = self.invite(ui, mesh, loc);
-                ui.add_space(16.0);
-                let enabled = mesh.can_pair() && !working;
-                let chip = FilterChip::new(m.guest, self.guest)
-                    .enabled(enabled)
-                    .id_salt("phone-add-guest");
-                if ui.vertical_centered(|ui| ui.add(chip)).inner.clicked() && enabled {
-                    self.guest = !self.guest;
-                    self.copied = None;
-                    self.requested_at = None;
-                }
-                ui.add_space(8.0);
-                if self.guest {
-                    caption(
-                        ui,
-                        words(
-                            loc,
-                            "Только прослушивание, без ключа сети",
-                            "Listening only, no network key",
-                        ),
-                    );
-                }
-            } else {
-                self.guest = false;
-                copy = self.unpaired(ui, mesh, loc, out);
-            }
-            pairing_feedback(ui, mesh, loc);
-            if !mesh.nearby.is_empty() {
-                ui.add_space(16.0);
-                ui.label(
-                    TypeRole::TitleMedium
-                        .emphasized()
-                        .rich_para(m.nearby_devices, Theme::get(ui.ctx()).scheme.on_surface),
-                );
-                ui.add_space(4.0);
-                for device in &mesh.nearby {
-                    if nearby_row(ui, device, m.connect, mesh.can_pair() && !working) {
-                        self.open_nearby(device);
-                    }
-                }
-            }
-        }
-
-        ui.add_space(8.0);
-        ui.add(Divider::new());
-        let tv = Button::new(m.tv_connect_by_code)
-            .icon(Icon::Tv)
-            .style(Style::Text)
-            .enabled(!working)
-            .min_width(ui.available_width())
-            .id_salt("phone-add-tv");
-        if ui.add(tv).clicked() && !working {
-            self.open_tv(None, out);
-        }
-        copy
+    fn copied(&self, ctx: &Context) -> Option<CopyTarget> {
+        recent_copy(ctx, self.copied)
     }
+}
 
-    fn copied(&self, ctx: &Context, target: CopyTarget) -> bool {
-        if let Some((kind, at)) = self.copied
-            && kind == target
-        {
-            let left = 2.5 - (anim::now(ctx) - at);
-            if left > 0.0 {
-                ctx.request_repaint_after(Duration::from_secs_f64(left));
-                return true;
-            }
-        }
-        false
+pub(crate) fn recent_copy<T: Copy>(ctx: &Context, copied: Option<(T, f64)>) -> Option<T> {
+    let (kind, at) = copied?;
+    let left = 2.5 - (anim::now(ctx) - at);
+    if left <= 0.0 {
+        return None;
     }
-
-    fn invite(&mut self, ui: &mut Ui, mesh: &MeshView, loc: Locale) -> Option<String> {
-        let m = mesh_in(loc);
-        let s = Theme::get(ui.ctx()).scheme;
-        let invite = mesh.invite.as_ref().filter(|inv| {
-            inv.scope == self.scope() && inv.expires_ms > wall_ms() && !inv.ticket.is_empty()
-        });
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 196.0), Sense::hover());
-        let rect = Rect::from_center_size(row.center(), vec2(196.0, 196.0));
-        if let Some(inv) = invite {
-            let badge = self.guest.then_some(words(loc, "Гостевой QR", "Guest QR"));
-            qr::paint_qr(
-                ui,
-                rect,
-                &qr::pair_url(&inv.ticket),
-                Id::new("phone-add-qr"),
-                badge,
-            );
-        } else {
-            paint::container(
-                ui.painter(),
-                rect,
-                Radii::all(20.0),
-                s.surface_container_high,
-                Stroke::NONE,
-            );
-            spinner(ui, rect);
-        }
-        ui.add_space(10.0);
-        caption(ui, m.qr_scan_hint);
-        ui.add_space(12.0);
-        let (label, icon) = if invite.is_some() && self.copied(ui.ctx(), CopyTarget::Link) {
-            (words(loc, "Скопировано", "Copied"), Icon::Check)
-        } else {
-            (m.qr_join_copy_link, Icon::ContentCopy)
-        };
-        let button = primary(ui, label)
-            .icon(icon)
-            .enabled(invite.is_some())
-            .id_salt("phone-add-copy-invite");
-        if ui.add(button).clicked()
-            && let Some(inv) = invite
-        {
-            self.copied = Some((CopyTarget::Link, anim::now(ui.ctx())));
-            return Some(qr::pair_url(&inv.ticket));
-        }
-        None
-    }
-
-    fn unpaired(
-        &mut self,
-        ui: &mut Ui,
-        mesh: &MeshView,
-        loc: Locale,
-        out: &mut Vec<Command>,
-    ) -> Option<String> {
-        let m = mesh_in(loc);
-        let mob = mobile_in(loc);
-        let mut copy = None;
-        if let Some(raw) = &mesh.code {
-            let (digits, display) = format_six_digits(raw);
-            let copied = self.copied(ui.ctx(), CopyTarget::Code);
-            if code_plate(ui, loc, &display, copied) {
-                self.copied = Some((CopyTarget::Code, anim::now(ui.ctx())));
-                copy = Some(digits);
-            }
-            ui.add_space(8.0);
-            caption(
-                ui,
-                words(
-                    loc,
-                    "Введите на другом устройстве в разделе «Рядом»",
-                    "Enter on another device under Nearby",
-                ),
-            );
-            ui.add_space(16.0);
-        }
-        let working = mesh.pairing == MeshPairing::Working;
-        let field = TextField::new(&mut self.ticket, m.qr_join_have_invite)
-            .placeholder(m.qr_paste_placeholder)
-            .filled()
-            .leading_icon(Icon::Link)
-            .enabled(!working)
-            .id_salt("phone-add-ticket")
-            .show(ui);
-        ui.add_space(12.0);
-        let ticket = qr::extract_ticket(&self.ticket);
-        let join = primary(ui, mob.connect)
-            .enabled(ticket.is_some() && !working)
-            .id_salt("phone-add-join");
-        if (ui.add(join).clicked() || field.submitted)
-            && !working
-            && let Some(ticket) = ticket
-        {
-            out.push(Command::MeshJoin { ticket });
-            self.ticket.clear();
-            self.pairing_active = true;
-        }
-
-        ui.add_space(8.0);
-        let label = words(
-            loc,
-            "Показать QR для создания новой сети",
-            "Show QR to create a new network",
-        );
-        if disclosure(ui, label, self.expanded) {
-            self.expanded = !self.expanded;
-            self.copied = None;
-            if !self.expanded {
-                self.cancel_invite(out);
-            }
-        }
-        if self.expanded {
-            ui.add_space(8.0);
-            copy = self.invite(ui, mesh, loc).or(copy);
-            ui.add_space(8.0);
-            caption(
-                ui,
-                words(
-                    loc,
-                    "Сеть создастся, когда подключится второе устройство",
-                    "The network is created once a second device joins",
-                ),
-            );
-        }
-        copy
-    }
-
-    fn nearby_view(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let loc = state.prefs.resolved_locale();
-        let m = mesh_in(loc);
-        let mesh = &state.mesh;
-        let mesh_working = mesh.pairing == MeshPairing::Working;
-        let device = &self.nearby;
-        if back_row(ui, loc, &device.name, true) {
-            self.back(state, out);
-            return;
-        }
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-        phone::device_avatar(ui, row.center(), 48.0, &device.id, device.kind, true, false);
-        ui.add_space(12.0);
-        caption(
-            ui,
-            words(
-                loc,
-                "Введите код с этого устройства",
-                "Enter the code shown on that device",
-            ),
-        );
-        ui.add_space(16.0);
-        let before = self.nearby_code.clone();
-        let focus = ui.is_enabled() && std::mem::take(&mut self.focus);
-        let (ready, enter) = pair_entry_with_id(
-            ui,
-            Id::new("phone-nearby-pair-code"),
-            &mut self.nearby_code,
-            m.this_device_code,
-            focus,
-            mesh_working,
-            self.nearby_error,
-        );
-        let edited = before != self.nearby_code;
-        if edited {
-            self.nearby_error = false;
-        }
-        pairing_feedback(ui, mesh, loc);
-        if !mesh_working {
-            ui.add_space(16.0);
-            let clicked = ui
-                .add(
-                    primary(ui, m.connect)
-                        .enabled(ready)
-                        .id_salt("phone-nearby-submit"),
-                )
-                .clicked();
-            if ready && (edited || enter || clicked) {
-                let (digits, _) = format_six_digits(&self.nearby_code);
-                out.push(Command::MeshPairNearby {
-                    nearby_id: device.id.clone(),
-                    code: digits,
-                });
-                self.pairing_active = true;
-            }
-        }
-    }
-
-    fn tv_view(&mut self, ui: &mut Ui, state: &ViewState, out: &mut Vec<Command>) {
-        let loc = state.prefs.resolved_locale();
-        let m = mesh_in(loc);
-        let mob = mobile_in(loc);
-        let c = common_in(loc);
-        let status = &state.tv_pair.status;
-        let working = matches!(status, TvPairStatus::Working);
-        let done = matches!(status, TvPairStatus::Done { .. });
-        if back_row(ui, loc, "", !working) {
-            self.view = SheetView::Main;
-            out.push(Command::ClearTvPair);
-            return;
-        }
-        pair_header(ui, m, done);
-        let mut ready = false;
-        let mut submit = false;
-        if !done {
-            let focus = ui.is_enabled() && std::mem::take(&mut self.focus);
-            (ready, submit) = pair_entry(
-                ui,
-                &mut self.code,
-                m.tv_pair_code_label,
-                focus,
-                working,
-                matches!(status, TvPairStatus::Error(_)),
-            );
-            ui.add_space(12.0);
-            server_badge(ui, mob.this_phone, &state.mesh.this.name);
-        }
-        pair_feedback(ui, m, status);
-        if !working {
-            ui.add_space(16.0);
-            let label = if done { m.tv_pair_done } else { m.connect_tv };
-            let clicked = ui
-                .add(
-                    primary(ui, label)
-                        .enabled(ready || done)
-                        .id_salt("phone-tv-submit"),
-                )
-                .clicked();
-            if done && clicked {
-                self.close(out);
-            } else if ready && (submit || clicked) {
-                let (code, _) = format_six_digits(&self.code);
-                out.push(Command::ApproveTvPair {
-                    code,
-                    remote: false,
-                    target_host: None,
-                });
-            }
-        }
-        ui.add_space(8.0);
-        if action(
-            ui,
-            if done { m.tv_pair_other_code } else { c.cancel },
-            Style::Text,
-        ) {
-            if done {
-                self.open_tv(None, out);
-            } else {
-                self.close(out);
-            }
-        }
-    }
-
-    fn confirm_join(
-        &mut self,
-        ui: &mut Ui,
-        state: &ViewState,
-        join: &PendingMeshJoin,
-        out: &mut Vec<Command>,
-    ) {
-        let loc = state.prefs.resolved_locale();
-        let m = mesh_in(loc);
-        let c = common_in(loc);
-        if state.mesh.paired {
-            if self.join_confirm_leave {
-                heading(ui, m.leave_network_title);
-                paragraph(ui, m.leave_network_body);
-                ui.add_space(20.0);
-                if action(ui, m.leave_network_confirm, Style::Filled) {
-                    out.push(Command::MeshLeave);
-                    self.close(out);
-                }
-                ui.add_space(8.0);
-                if action(ui, c.cancel, Style::Text) {
-                    self.join_confirm_leave = false;
-                }
-            } else {
-                heading(ui, m.qr_already_paired_title);
-                paragraph(ui, m.qr_already_paired_body);
-                ui.add_space(20.0);
-                if action(ui, m.qr_open_add_device, Style::Filled) {
-                    self.close(out);
-                    request_open_add_device(ui.ctx());
-                    ui.ctx().request_repaint();
-                }
-                ui.add_space(8.0);
-                if action(ui, m.leave_current_network, Style::Outlined) {
-                    self.join_confirm_leave = true;
-                }
-                ui.add_space(8.0);
-                if action(ui, c.close, Style::Text) {
-                    self.close(out);
-                }
-            }
-        } else {
-            self.join_confirm_leave = false;
-            heading(ui, m.qr_join_title);
-            if let Some(host) = join
-                .host_hint
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-            {
-                pill(ui, &format!("{} · {host}", m.lan_network_label), None);
-                ui.add_space(12.0);
-            }
-            paragraph(ui, m.qr_join_body);
-            if matches!(self.join_startup, JoinStartup::Waiting { .. }) {
-                ui.add_space(16.0);
-                let (row, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
-                spinner(ui, row);
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            } else {
-                let error = match &self.join_startup {
-                    JoinStartup::Failed(err) => Some(err.text_in(loc)),
-                    JoinStartup::Disabled => Some(m.mesh_off.to_owned()),
-                    JoinStartup::TimedOut => Some(m.mesh_no_answer.to_owned()),
-                    _ => state.mesh.error.as_ref().map(|err| err.text_in(loc)),
-                };
-                let label = if let Some(error) = error {
-                    ui.add_space(12.0);
-                    banner(ui, Icon::Error, &error);
-                    c.retry
-                } else {
-                    m.qr_join_confirm
-                };
-                ui.add_space(20.0);
-                if action(ui, label, Style::Filled) {
-                    if !state.mesh.enabled {
-                        out.push(Command::MeshSetEnabled(true));
-                    }
-                    self.join_startup = JoinStartup::Waiting {
-                        since: anim::now(ui.ctx()),
-                        saw_enabled: state.mesh.enabled,
-                    };
-                    ui.ctx().request_repaint();
-                }
-            }
-            ui.add_space(8.0);
-            if action(ui, m.qr_join_cancel, Style::Text) {
-                self.close(out);
-            }
-        }
-    }
+    ctx.request_repaint_after(Duration::from_secs_f64(left));
+    Some(kind)
 }
 
 // Measure wrapped text on the first spring frame. The sheet provides scrolling
@@ -889,10 +360,52 @@ fn bottom_sheet(
     (measured, result.dismissed)
 }
 
-fn words(loc: Locale, ru: &'static str, en: &'static str) -> &'static str {
-    match loc {
-        Locale::Ru => ru,
-        Locale::En => en,
+pub(crate) fn awaiting_key_block(
+    ui: &mut Ui,
+    mesh: &MeshView,
+    loc: Locale,
+    out: &mut Vec<Command>,
+    sync_id: &str,
+) {
+    let m = mesh_in(loc);
+    let holder = mesh.online_holder_name();
+    if let Some(name) = holder {
+        banner(ui, Icon::Sync, &fmt_awaiting_ring_key_from_in(loc, name));
+    } else {
+        ui.label(TypeRole::TitleMedium.emphasized().rich_para(
+            m.awaiting_ring_key_title,
+            Theme::get(ui.ctx()).scheme.on_surface,
+        ));
+    }
+    if let Some(name) = mesh.outdated_holder_name() {
+        ui.add_space(8.0);
+        banner(ui, Icon::Info, &fmt_ring_key_holder_outdated_in(loc, name));
+    } else if holder.is_none() {
+        ui.add_space(8.0);
+        banner(ui, Icon::Info, m.awaiting_ring_key_offline);
+    }
+    if mesh.ring_key_sync_busy {
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            ui.add(LoadingIndicator::new().size(20.0));
+            let ink = Theme::get(ui.ctx()).scheme.on_surface_variant;
+            let status = TypeRole::BodyMedium
+                .style()
+                .rich_para(m.ring_key_sync_requested, ink);
+            ui.add(egui::Label::new(status).wrap());
+        });
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(16.0);
+    let sync = Button::new(m.sync_ring_key_btn)
+        .icon(Icon::Sync)
+        .style(Style::Tonal)
+        .size(Size::M)
+        .min_width(ui.available_width())
+        .enabled(mesh.running && !mesh.ring_key_sync_busy)
+        .id_salt(sync_id);
+    if ui.add(sync).clicked() && mesh.running && !mesh.ring_key_sync_busy {
+        out.push(Command::MeshSyncRingKey);
     }
 }
 
@@ -923,7 +436,7 @@ fn caption(ui: &mut Ui, body: &str) {
         TypeRole::BodyMedium.style(),
         ink,
         ui.available_width(),
-        3,
+        usize::MAX,
     );
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.size().y), Sense::hover());
     ui.painter().galley(row.center_top(), g, ink);
@@ -940,7 +453,7 @@ fn action(ui: &mut Ui, label: &str, style: Style) -> bool {
     let button = if style == Style::Filled {
         primary(ui, label)
     } else {
-        let size = if style == Style::Outlined {
+        let size = if matches!(style, Style::Outlined | Style::Tonal) {
             Size::M
         } else {
             Size::S
@@ -995,16 +508,6 @@ fn banner(ui: &mut Ui, icon: Icon, body: &str) {
                 ui.add(egui::Label::new(TypeRole::BodyMedium.style().rich_para(body, ink)).wrap());
             });
         });
-}
-
-fn server_badge(ui: &mut Ui, phone: &str, name: &str) {
-    let name = name.trim();
-    let label = if name.is_empty() {
-        phone.to_owned()
-    } else {
-        format!("{phone} · {name}")
-    };
-    pill(ui, &label, Some(Icon::Smartphone));
 }
 
 fn pill(ui: &mut Ui, label: &str, icon: Option<Icon>) {
@@ -1069,40 +572,73 @@ fn back_row(ui: &mut Ui, loc: Locale, title: &str, enabled: bool) -> bool {
     clicked && enabled
 }
 
-fn nearby_row(ui: &mut Ui, device: &MeshNearbyView, connect: &str, enabled: bool) -> bool {
-    let s = Theme::get(ui.ctx()).scheme;
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::hover());
-    let mut right = ui.new_child(
-        UiBuilder::new()
-            .max_rect(row)
-            .layout(Layout::right_to_left(Align::Center)),
-    );
-    let button = right.add(
-        Button::new(connect)
-            .style(Style::Tonal)
-            .enabled(enabled)
-            .id_salt(("phone-add-nearby", &device.id)),
-    );
-    phone::device_avatar(
-        ui,
-        row.left_center() + vec2(16.0, 0.0),
-        32.0,
-        &device.id,
-        device.kind,
-        true,
-        false,
-    );
-    let x = row.left() + 44.0;
-    let g = text::line(
-        ui,
-        &device.name,
-        TypeRole::BodyLarge.style(),
-        s.on_surface,
-        button.rect.left() - x - 8.0,
-    );
-    ui.painter()
-        .galley(pos2(x, row.center().y - g.size().y * 0.5), g, s.on_surface);
-    button.clicked() && enabled
+/// The QR, offline link and local pairing code all identify this device.
+/// Only the tapped value goes to the host clipboard.
+pub(crate) fn join_me_plate(
+    ui: &mut Ui,
+    mesh: &MeshView,
+    loc: Locale,
+    opts: JoinMePlateOpts<'_>,
+) -> Option<(JoinMeCopy, String)> {
+    let m = mesh_in(loc);
+    let mut copy = None;
+    ui.push_id(opts.id_salt, |ui| {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(opts.inset_x as i8, 0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if opts.show_qr
+                    && let Some(url) = &mesh.join_qr_url
+                {
+                    let size = opts.qr_size.min(ui.available_width());
+                    let (row, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::hover());
+                    let rect = Rect::from_center_size(row.center(), vec2(size, size));
+                    let qr_id = ui.id().with("qr");
+                    qr::paint_qr(ui, rect, url, qr_id, None);
+                    ui.add_space(10.0);
+                    caption(ui, m.join_me_qr_hint);
+                    ui.add_space(10.0);
+                    let (label, icon) = if opts.copied == Some(JoinMeCopy::Link) {
+                        (settings_tabs_in(loc).copied, Icon::Check)
+                    } else {
+                        (m.qr_join_copy_link, Icon::ContentCopy)
+                    };
+                    let button = Button::new(label)
+                        .icon(icon)
+                        .style(Style::Tonal)
+                        .size(Size::S)
+                        .min_width(ui.available_width())
+                        .id_salt("link");
+                    if ui.add(button).clicked() {
+                        copy = Some((JoinMeCopy::Link, url.clone()));
+                    }
+                    if mesh.code.is_some() {
+                        ui.add_space(14.0);
+                    }
+                }
+                if let Some(raw) = &mesh.code {
+                    let (digits, display) = format_six_digits(raw);
+                    if code_plate(ui, loc, &display, opts.copied == Some(JoinMeCopy::Code)) {
+                        copy = Some((JoinMeCopy::Code, digits));
+                    }
+                    if opts.show_code_hint {
+                        ui.add_space(8.0);
+                        caption(ui, m.this_device_code_hint);
+                    }
+                }
+                if opts.show_scan && scan::available(ui.ctx()) {
+                    if mesh.code.is_some() || (opts.show_qr && mesh.join_qr_url.is_some()) {
+                        ui.add_space(12.0);
+                    }
+                    scan::button(ui, loc, mesh.pairing != MeshPairing::Working, "scan");
+                }
+            });
+    });
+    if copy.is_some() {
+        ui.ctx().request_repaint();
+    }
+    copy
 }
 
 fn code_plate(ui: &mut Ui, loc: Locale, display: &str, copied: bool) -> bool {
@@ -1110,7 +646,7 @@ fn code_plate(ui: &mut Ui, loc: Locale, display: &str, copied: bool) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(vec2(width, 88.0), Sense::click());
     let label = if copied {
-        words(loc, "Скопировано", "Copied")
+        settings_tabs_in(loc).copied
     } else {
         mesh_in(loc).this_device_code
     };
@@ -1198,14 +734,42 @@ fn disclosure(ui: &mut Ui, label: &str, expanded: bool) -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    use nikgob_core::mesh_ticket::{RawInviteTicket, RawJoinTicket};
+
+    pub(crate) fn invite_ticket() -> String {
+        RawInviteTicket {
+            holder: [7; 32],
+            invite: [3; 8],
+            secret: [9; 16],
+            expires_ms: i64::MAX,
+            addrs: vec!["192.168.1.42:47220".parse().unwrap()],
+        }
+        .encode()
+    }
+
+    pub(crate) fn join_ticket() -> String {
+        RawJoinTicket {
+            node_id: [5; 32],
+            code: *b"042917",
+            expires_ms: i64::MAX,
+            addrs: vec!["192.168.1.55:47220".parse().unwrap()],
+            name: Some("Phone".into()),
+        }
+        .encode()
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fixtures::{invite_ticket, join_ticket};
     use super::*;
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, Shape};
+    use nikgob_core::i18n::{mesh::fmt_admit_device_title_in, mobile_in};
+    use nikgob_core::mesh_ticket::{pair_deep_link, pair_url};
     use nikgob_md3e::components::sheet;
-    use nikgob_view::{LangPref, MeshInvite, MeshPairingError};
-
-    const TICKET: &str = "nkm1abcdefg234567hijklmnopqrstuvwxyz234567";
-    const EXPAND: &str = "Show QR to create a new network";
+    use nikgob_md3e::screens::tv_pair_dialog::request_open_add_device;
+    use nikgob_view::{LangPref, MeshInvite, MeshNodeView, MeshPairingError, MeshPendingKind, PendingMeshJoin};
 
     struct Phone {
         ctx: Context,
@@ -1281,7 +845,7 @@ mod tests {
 
         fn invite(&mut self, scope: MeshScope) {
             self.state.mesh.invite = Some(MeshInvite {
-                ticket: TICKET.into(),
+                ticket: invite_ticket(),
                 scope,
                 expires_ms: i64::MAX,
             });
@@ -1289,11 +853,31 @@ mod tests {
 
         fn pending(&mut self, seq: u64) {
             self.state.pending_mesh_join = Some(PendingMeshJoin {
-                ticket: TICKET.into(),
+                ticket: invite_ticket(),
+                kind: MeshPendingKind::Invite,
                 host_hint: Some("192.168.1.42".into()),
+                device_name: None,
                 seq,
             });
             self.settle();
+        }
+
+        fn pending_admit(&mut self, seq: u64, device_name: Option<&str>) {
+            self.state.pending_mesh_join = Some(PendingMeshJoin {
+                ticket: join_ticket(),
+                kind: MeshPendingKind::AdmitDevice,
+                host_hint: Some("192.168.1.55".into()),
+                device_name: device_name.map(str::to_owned),
+                seq,
+            });
+            self.settle();
+        }
+
+        fn count_text(&self, label: &str) -> usize {
+            self.shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+                .count()
         }
 
         fn text_rect(&self, label: &str) -> Option<Rect> {
@@ -1363,6 +947,7 @@ mod tests {
     fn owner_shares_only_the_selected_scope_and_cancels_on_close() {
         let mut p = Phone::new();
         let m = mesh_in(Locale::En);
+        let copied = settings_tabs_in(Locale::En).copied;
         p.state.mesh.paired = true;
         p.state.mesh.ring_holder = true;
         p.open();
@@ -1375,34 +960,115 @@ mod tests {
         assert!(p.copy.is_none());
         p.invite(MeshScope::Owner);
         p.settle();
-        assert!(!p.has(TICKET));
+        assert!(!p.has(&invite_ticket()));
         assert!(p.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
             if r.rect.size() == vec2(196.0, 196.0) && r.rect.center().x == 180.0)));
         p.tap(m.qr_join_copy_link);
-        assert_eq!(
-            p.copy.take(),
-            Some(format!("https://music.nikgob.com/pair#{TICKET}"))
-        );
-        assert!(p.has("Copied"));
+        assert_eq!(p.copy.take(), Some(pair_url(&invite_ticket())));
+        assert!(p.has(copied));
+        assert!(!p.has(m.copy_offline_link));
         p.tap(m.guest);
         p.expect(&[Command::MeshCreateInvite {
             scope: MeshScope::Guest,
         }]);
-        assert!(p.has("Listening only, no network key"));
-        assert!(!p.has("Copied") && !p.has("Guest QR"));
+        assert!(p.has(m.qr_guest_hint));
+        assert!(!p.has(copied) && p.count_text(m.qr_guest_badge) == 1);
         p.tap(m.qr_join_copy_link);
         assert!(p.copy.is_none());
         p.invite(MeshScope::Guest);
         p.settle();
-        assert!(p.has("Guest QR"));
+        assert_eq!(p.count_text(m.qr_guest_badge), 2);
         p.tap(m.qr_join_copy_link);
-        assert_eq!(p.copy.take(), Some(qr::pair_url(TICKET)));
+        assert_eq!(p.copy.take(), Some(pair_url(&invite_ticket())));
         p.time += 2.5;
         p.step(vec![]);
-        assert!(p.has(m.qr_join_copy_link) && !p.has("Copied"));
+        assert!(p.has(m.qr_join_copy_link) && !p.has(copied));
         p.sheet.close(&mut p.out);
         p.sheet.close(&mut p.out);
         p.expect(&[Command::MeshCancelInvite]);
+    }
+
+    #[test]
+    fn scanner_is_offered_only_when_the_host_has_a_camera() {
+        fn take_request(p: &Phone) -> Option<Locale> {
+            let key = Id::new(scan::REQUEST_KEY);
+            p.ctx.data_mut(|d| {
+                let loc = d.get_temp::<Locale>(key);
+                if loc.is_some() {
+                    d.remove::<Locale>(key);
+                }
+                loc
+            })
+        }
+
+        let mut p = Phone::new();
+        let m = mesh_in(Locale::En);
+        p.open();
+        assert!(!p.has(m.qr_scan_button));
+        p.sheet.close(&mut p.out);
+        p.settle();
+        p.out.clear();
+
+        p.ctx
+            .data_mut(|d| d.insert_temp(Id::new(scan::AVAILABLE_KEY), true));
+        // Mesh off: user can still scan a desktop QR (join_confirm turns Mesh on).
+        p.state.mesh.enabled = false;
+        p.open();
+        assert_eq!(p.count_text(m.qr_scan_button), 1);
+        p.out.clear();
+        p.tap(m.qr_scan_button);
+        assert_eq!(take_request(&p), Some(Locale::En));
+        assert!(p.out.is_empty());
+        p.sheet.close(&mut p.out);
+        p.settle();
+        p.state.mesh.enabled = true;
+
+        // Unpaired with Join-Me QR and code shown: still only one scan button.
+        p.state.mesh.join_qr_url = Some(pair_url(&join_ticket()));
+        p.state.mesh.code = Some("123456".into());
+        p.open();
+        assert_eq!(p.count_text(m.qr_scan_button), 1);
+        p.sheet.close(&mut p.out);
+        p.settle();
+        p.state.mesh.join_qr_url = None;
+        p.state.mesh.code = None;
+
+        // Unpaired: tapping Scan QR code requests the host scanner without closing.
+        p.open();
+        assert_eq!(p.count_text(m.qr_scan_button), 1);
+        p.out.clear();
+        p.tap(m.qr_scan_button);
+        assert_eq!(take_request(&p), Some(Locale::En));
+        assert!(p.out.is_empty() && p.sheet.is_open());
+
+        // TV code entry: the TV's QR code carries the code.
+        p.tap(m.tv_connect_by_code);
+        assert_eq!(p.sheet.view, SheetView::Tv);
+        p.out.clear();
+        p.tap(m.qr_scan_button);
+        assert_eq!(take_request(&p), Some(Locale::En));
+        assert!(p.out.is_empty());
+        p.sheet.close(&mut p.out);
+        p.settle();
+        p.out.clear();
+
+        // Owner: admit a new device by scanning its Join-Me QR.
+        p.state.prefs.language = LangPref::Ru;
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.open();
+        let ru = mesh_in(Locale::Ru);
+        assert!(p.has(ru.qr_scan_button));
+        p.out.clear();
+        p.tap(ru.qr_scan_button);
+        assert_eq!(take_request(&p), Some(Locale::Ru));
+        assert!(p.out.is_empty());
+
+        // Pairing in progress: the scanner cannot start another attempt.
+        p.state.mesh.pairing = MeshPairing::Working;
+        p.settle();
+        p.tap(ru.qr_scan_button);
+        assert_eq!(take_request(&p), None);
     }
 
     #[test]
@@ -1416,7 +1082,7 @@ mod tests {
         p.invite(MeshScope::Guest);
         p.state.mesh.invite.as_mut().unwrap().expires_ms = wall_ms();
         p.settle();
-        assert!(!p.has("Guest QR"));
+        assert_eq!(p.count_text(m.qr_guest_badge), 1);
         p.tap(m.qr_join_copy_link);
         assert!(p.copy.is_none());
 
@@ -1428,7 +1094,7 @@ mod tests {
         p.expect(&[Command::MeshCreateInvite {
             scope: MeshScope::Guest,
         }]);
-        assert!(!p.has("Guest QR"));
+        assert_eq!(p.count_text(m.qr_guest_badge), 1);
         p.tap(m.qr_join_copy_link);
         assert!(p.copy.is_none());
     }
@@ -1468,24 +1134,29 @@ mod tests {
     fn unpaired_keeps_its_code_and_only_requests_a_qr_while_expanded() {
         let mut p = Phone::new();
         let m = mesh_in(Locale::En);
+        let copied = settings_tabs_in(Locale::En).copied;
         p.state.mesh.code = Some("042917".into());
         p.open();
-        assert!(p.has(m.this_device_code) && p.has(EXPAND) && !p.has(m.qr_join_copy_link));
+        assert!(
+            p.has(m.this_device_code)
+                && p.has(m.qr_create_new_network)
+                && !p.has(m.qr_join_copy_link)
+        );
         p.tap("042 917");
         assert_eq!(p.copy.take().as_deref(), Some("042917"));
-        assert!(p.has("Copied"));
+        assert!(p.has(copied));
         p.expect(&[]);
-        p.tap(EXPAND);
+        p.tap(m.qr_create_new_network);
         p.expect(&[Command::MeshCreateInvite {
             scope: MeshScope::Owner,
         }]);
         p.invite(MeshScope::Owner);
         p.settle();
-        assert!(p.has("042 917") && p.has("The network is created once a second device joins"));
+        assert!(p.has("042 917") && !p.has(m.qr_create_new_hint));
         assert!(!p.has(m.guest));
         p.tap(m.qr_join_copy_link);
-        assert_eq!(p.copy.take(), Some(qr::pair_url(TICKET)));
-        p.tap(EXPAND);
+        assert_eq!(p.copy.take(), Some(pair_url(&invite_ticket())));
+        p.tap(m.qr_create_new_network);
         p.expect(&[Command::MeshCancelInvite]);
         p.state.mesh.invite = None;
         p.time += 20.0;
@@ -1503,11 +1174,11 @@ mod tests {
         p.tap(connect);
         p.expect(&[]);
         p.tap(m.qr_join_have_invite);
-        p.step(vec![Event::Paste(qr::pair_url(TICKET))]);
-        assert_eq!(p.sheet.ticket, qr::pair_url(TICKET));
+        p.step(vec![Event::Paste(pair_url(&invite_ticket()))]);
+        assert_eq!(p.sheet.ticket, pair_url(&invite_ticket()));
         p.tap(connect);
         p.expect(&[Command::MeshJoin {
-            ticket: TICKET.into(),
+            ticket: invite_ticket(),
         }]);
         p.state.mesh.pairing = MeshPairing::Working;
         p.settle();
@@ -1517,10 +1188,10 @@ mod tests {
         p.settle();
         assert!(p.has(m.no_link));
         p.tap(m.qr_join_have_invite);
-        p.step(vec![Event::Paste(TICKET.into())]);
+        p.step(vec![Event::Paste(invite_ticket())]);
         p.step(vec![key(Key::Enter)]);
         p.expect(&[Command::MeshJoin {
-            ticket: TICKET.into(),
+            ticket: invite_ticket(),
         }]);
         p.state.mesh.pairing = MeshPairing::Done {
             node_id: "pc".into(),
@@ -1531,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn disabled_and_guest_actions_do_not_offer_an_invite() {
+    fn disabled_guest_and_awaiting_key_actions_do_not_offer_an_invite() {
         let mut p = Phone::new();
         let m = mesh_in(Locale::Ru);
         p.state.prefs.language = LangPref::Ru;
@@ -1540,10 +1211,29 @@ mod tests {
         assert!(p.has(m.mesh_off));
         p.tap(m.turn_on);
         p.expect(&[Command::MeshSetEnabled(true)]);
+
+        // Owner awaiting ring.key sees holder name and Request key button.
         p.state.mesh.enabled = true;
         p.state.mesh.paired = true;
+        p.state.mesh.awaiting_ring_key = true;
+        p.state.mesh.online_holders = vec!["ПК".into()];
         p.settle();
-        assert!(p.has(m.only_holder_adds) && !p.has(m.qr_join_copy_link));
+        assert!(
+            p.has(&fmt_awaiting_ring_key_from_in(Locale::Ru, "ПК")) && !p.has(m.qr_join_copy_link)
+        );
+        p.tap(m.sync_ring_key_btn);
+        p.expect(&[Command::MeshSyncRingKey]);
+
+        // Offline holder falls back to offline instruction.
+        p.state.mesh.online_holders.clear();
+        p.settle();
+        assert!(p.has(m.awaiting_ring_key_offline));
+
+        // Guest sees guest_cannot_add and Leave network confirmation.
+        p.state.mesh.awaiting_ring_key = false;
+        p.state.mesh.my_scope = MeshScope::Guest;
+        p.settle();
+        assert!(p.has(m.guest_cannot_add) && !p.has(m.sync_ring_key_btn));
         p.tap(m.leave_network);
         assert!(p.has(m.leave_network_body));
         p.tap(common_in(Locale::Ru).cancel);
@@ -1553,6 +1243,50 @@ mod tests {
         p.tap(m.leave_network_confirm);
         p.expect(&[Command::MeshLeave]);
         assert!(!p.sheet.is_open());
+    }
+
+    #[test]
+    fn awaiting_key_shows_outdated_holders_and_disables_repeat_requests_while_busy() {
+        let mut p = Phone::new();
+        let loc = Locale::En;
+        let m = mesh_in(loc);
+        p.state.mesh.paired = true;
+        p.state.mesh.awaiting_ring_key = true;
+        p.state.mesh.online_holders = vec!["Desktop".into()];
+        p.state.mesh.outdated_holders = vec!["Laptop".into()];
+        p.state.mesh.ring_key_sync_busy = true;
+        p.open();
+        let outdated = fmt_ring_key_holder_outdated_in(loc, "Laptop");
+        assert!(p.has(&fmt_awaiting_ring_key_from_in(loc, "Desktop")));
+        assert!(p.has(&outdated) && !p.has(m.awaiting_ring_key_offline));
+        let status = p.text_rect(m.ring_key_sync_requested).expect("sync status");
+        assert!(
+            p.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Mesh(_))
+                    && s.shape
+                        .visual_bounding_rect()
+                        .intersects(Rect::from_min_max(
+                            status.left_top() - vec2(36.0, 0.0),
+                            status.left_bottom(),
+                        ))
+            }),
+            "loading indicator beside the request status"
+        );
+        p.tap(m.sync_ring_key_btn);
+        p.expect(&[]);
+
+        p.state.mesh.online_holders.clear();
+        p.state.mesh.ring_key_sync_busy = false;
+        p.state.mesh.running = false;
+        p.settle();
+        assert!(p.has(m.awaiting_ring_key_title) && p.has(&outdated));
+        assert!(!p.has(m.awaiting_ring_key_offline) && !p.has(m.ring_key_sync_requested));
+        p.tap(m.sync_ring_key_btn);
+        p.expect(&[]);
+        p.state.mesh.running = true;
+        p.settle();
+        p.tap(m.sync_ring_key_btn);
+        p.expect(&[Command::MeshSyncRingKey]);
     }
 
     #[test]
@@ -1759,16 +1493,40 @@ mod tests {
         let mut p = Phone::new();
         p.pending(1);
         assert!(p.has(m.qr_join_title) && p.has(m.qr_join_body));
-        assert!(p.has("Local network · 192.168.1.42") && !p.has(TICKET));
+        assert!(p.has("Local network · 192.168.1.42") && !p.has(&invite_ticket()));
         p.expect(&[]);
         p.tap(m.qr_join_confirm);
-        p.expect(&[
-            Command::MeshJoin {
-                ticket: TICKET.into(),
-            },
-            Command::ClearPendingMeshJoin { seq: 1 },
-        ]);
+        let retry = common_in(Locale::En).retry;
+        for error in [MeshPairingError::DifferentNetwork, MeshPairingError::NoLink] {
+            p.expect(&[Command::MeshJoin {
+                ticket: invite_ticket(),
+            }]);
+            assert!(p.sheet.is_open() && p.sheet.join_pairing_active);
+            p.state.mesh.pairing = MeshPairing::Working;
+            p.settle();
+            assert!(p.sheet.is_open() && p.has(m.qr_join_cancel));
+            assert!(!p.has(m.qr_join_confirm) && !p.has(retry));
+            p.expect(&[]);
+            let message = error.text_in(Locale::En);
+            p.state.mesh.pairing = MeshPairing::Failed(error);
+            p.settle();
+            assert!(p.sheet.is_open() && p.has(&message) && p.has(retry));
+            p.expect(&[]);
+            p.tap(retry);
+        }
+        p.expect(&[Command::MeshJoin {
+            ticket: invite_ticket(),
+        }]);
+        p.state.mesh.pairing = MeshPairing::Done {
+            node_id: "pc".into(),
+        };
+        p.settle();
         assert!(!p.sheet.is_open());
+        p.expect(&[
+            Command::ClearPendingMeshJoin { seq: 1 },
+            Command::MeshClearPairing,
+        ]);
+        p.state.mesh.pairing = MeshPairing::Idle;
         p.pending(2);
         p.tap(m.qr_join_cancel);
         p.expect(&[Command::ClearPendingMeshJoin { seq: 2 }]);
@@ -1789,11 +1547,14 @@ mod tests {
         assert!(p.sheet.is_open());
         p.state.mesh.running = true;
         p.settle();
+        p.expect(&[Command::MeshJoin {
+            ticket: invite_ticket(),
+        }]);
+        assert!(p.sheet.is_open());
+        p.tap(m.qr_join_cancel);
         p.expect(&[
-            Command::MeshJoin {
-                ticket: TICKET.into(),
-            },
             Command::ClearPendingMeshJoin { seq: 1 },
+            Command::MeshClearPairing,
         ]);
         assert!(!p.sheet.is_open());
 
@@ -1822,7 +1583,6 @@ mod tests {
         p.state.mesh.enabled = true;
         p.state.mesh.error = Some(MeshServiceError::Network("port busy".into()));
         p.settle();
-        let retry = common_in(Locale::En).retry;
         assert!(p.sheet.is_open() && p.has(retry) && p.has(m.qr_join_cancel));
         assert!(p.has("Could not open the network: port busy"));
         p.tap(retry);
@@ -1832,12 +1592,10 @@ mod tests {
         p.settle();
         p.expect(&[]);
         p.tap(retry);
-        p.expect(&[
-            Command::MeshJoin {
-                ticket: TICKET.into(),
-            },
-            Command::ClearPendingMeshJoin { seq: 1 },
-        ]);
+        p.expect(&[Command::MeshJoin {
+            ticket: invite_ticket(),
+        }]);
+        assert!(p.sheet.is_open());
     }
 
     #[test]
@@ -1932,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn paired_qr_requires_leave_confirmation_and_never_joins() {
+    fn paired_qr_offers_atomic_network_switch_without_discarding_pending_join() {
         let mut p = Phone::new();
         let m = mesh_in(Locale::En);
         let c = common_in(Locale::En);
@@ -1944,19 +1702,46 @@ mod tests {
         p.tap(c.close);
         p.expect(&[Command::ClearPendingMeshJoin { seq: 1 }]);
         p.pending(2);
-        // First tap opens explicit confirmation without leaving immediately.
-        p.tap(m.leave_current_network);
+        // First tap opens explicit confirmation showing atomic switch details.
+        p.tap(m.leave_and_join);
         p.expect(&[]);
-        assert!(p.sheet.is_open() && p.has(m.leave_network_title) && p.has(m.leave_network_body));
+        assert!(
+            p.sheet.is_open()
+                && p.has(m.leave_and_join)
+                && p.has(m.leave_and_join_body)
+                && p.has("Local network · 192.168.1.42")
+        );
         // Cancelling returns to the already-paired QR sheet.
         p.tap(c.cancel);
         p.expect(&[]);
         assert!(p.sheet.is_open() && p.has(m.qr_already_paired_title));
-        // Confirming leaves the network and clears the pending join.
-        p.tap(m.leave_current_network);
-        p.tap(m.leave_network_confirm);
-        p.expect(&[Command::MeshLeave, Command::ClearPendingMeshJoin { seq: 2 }]);
+        // Confirming emits MeshLeaveAndJoin WITHOUT discarding pending_mesh_join.
+        p.tap(m.leave_and_join);
+        p.tap(m.qr_join_confirm);
+        p.expect(&[Command::MeshLeaveAndJoin {
+            ticket: invite_ticket(),
+        }]);
+        assert!(p.sheet.is_open());
+        // Failure keeps the sheet open so the user can retry immediately.
+        p.state.mesh.pairing = MeshPairing::Failed(MeshPairingError::DifferentNetwork);
+        p.settle();
+        assert!(p.sheet.is_open() && p.has(m.different_network) && p.has(c.retry));
+        p.tap(c.retry);
+        p.expect(&[Command::MeshLeaveAndJoin {
+            ticket: invite_ticket(),
+        }]);
+        // Success closes the sheet and clears pending_mesh_join + pairing state.
+        p.state.mesh.pairing = MeshPairing::Done {
+            node_id: "new-ring".into(),
+        };
+        p.settle();
         assert!(!p.sheet.is_open());
+        p.expect(&[
+            Command::ClearPendingMeshJoin { seq: 2 },
+            Command::MeshClearPairing,
+        ]);
+
+        p.state.mesh.pairing = MeshPairing::Idle;
         p.pending(3);
         p.tap(m.qr_open_add_device);
         p.settle();
@@ -1965,6 +1750,147 @@ mod tests {
             Command::ClearPendingMeshJoin { seq: 3 },
             Command::MeshCreateInvite {
                 scope: MeshScope::Owner,
+            },
+        ]);
+    }
+
+    #[test]
+    fn paired_holder_with_members_offers_merge_and_switch_only() {
+        let m = mesh_in(Locale::En);
+        let mut p = Phone::new();
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.state.mesh.solo_empty = false;
+        p.state.mesh.nodes.push(MeshNodeView { version: Some("0.2.5".into()), ..Default::default() });
+        p.pending(1);
+        assert!(p.has(m.merge_networks) && p.has(m.switch_device_only) && p.has(m.merge_old_version_warning));
+        p.tap(m.merge_networks);
+        p.expect(&[Command::MeshMergeInto { ticket: invite_ticket() }]);
+
+        let mut p = Phone::new();
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.state.mesh.solo_empty = false;
+        p.state.mesh.nodes.push(MeshNodeView::default());
+        p.pending(2);
+        p.tap(m.switch_device_only);
+        p.tap(m.qr_join_confirm);
+        p.expect(&[Command::MeshLeaveAndJoin { ticket: invite_ticket() }]);
+    }
+
+    #[test]
+    fn reverse_qr_admits_device_with_scope_and_handles_guest_or_awaiting_key() {
+        let mut p = Phone::new();
+        let m = mesh_in(Locale::En);
+        let c = common_in(Locale::En);
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.pending_admit(1, Some("MacBook"));
+        assert!(p.has(&fmt_admit_device_title_in(Locale::En, "MacBook")));
+        assert!(p.has(m.admit_device_body) && !p.has(m.qr_already_paired_title));
+        p.tap(m.admit_as_owner);
+        p.expect(&[Command::MeshAdmitJoinTicket {
+            ticket: join_ticket(),
+            scope: MeshScope::Owner,
+        }]);
+        assert!(p.sheet.is_open());
+        p.state.mesh.pairing = MeshPairing::Failed(MeshPairingError::NoLink);
+        p.settle();
+        assert!(p.sheet.is_open() && p.has(m.no_link));
+        p.tap(m.admit_as_guest);
+        p.expect(&[Command::MeshAdmitJoinTicket {
+            ticket: join_ticket(),
+            scope: MeshScope::Guest,
+        }]);
+        p.state.mesh.pairing = MeshPairing::Done {
+            node_id: "mac".into(),
+        };
+        p.settle();
+        assert!(!p.sheet.is_open());
+        p.expect(&[
+            Command::ClearPendingMeshJoin { seq: 1 },
+            Command::MeshClearPairing,
+        ]);
+
+        // Guest cannot admit devices.
+        p.state.mesh.pairing = MeshPairing::Idle;
+        p.state.mesh.ring_holder = false;
+        p.state.mesh.my_scope = MeshScope::Guest;
+        p.pending_admit(2, Some("MacBook"));
+        assert!(p.has(m.guest_cannot_add) && !p.has(m.admit_as_owner));
+        p.tap(c.close);
+        p.expect(&[Command::ClearPendingMeshJoin { seq: 2 }]);
+
+        // Owner awaiting ring.key sees Request key action instead of dead-end.
+        p.state.mesh.my_scope = MeshScope::Owner;
+        p.state.mesh.awaiting_ring_key = true;
+        p.state.mesh.online_holders = vec!["Studio PC".into()];
+        p.pending_admit(3, Some("MacBook"));
+        assert!(p.has(&fmt_awaiting_ring_key_from_in(Locale::En, "Studio PC")));
+        p.tap(m.sync_ring_key_btn);
+        p.expect(&[Command::MeshSyncRingKey]);
+        p.tap(c.close);
+        p.expect(&[Command::ClearPendingMeshJoin { seq: 3 }]);
+    }
+
+    #[test]
+    fn unpaired_join_me_qr_copies_links_validates_paste_and_swaps_to_create_network() {
+        let mut p = Phone::new();
+        let m = mesh_in(Locale::En);
+        p.state.mesh.join_qr_url = Some(pair_url(&join_ticket()));
+        p.state.mesh.join_deep_link = Some(pair_deep_link(&join_ticket()));
+        p.state.mesh.join_ticket = Some(join_ticket());
+        p.open();
+        assert!(p.has(m.join_me_qr_hint));
+        p.tap(m.qr_join_copy_link);
+        assert_eq!(p.copy.take(), Some(pair_url(&join_ticket())));
+        assert!(!p.has(m.copy_offline_link) && !p.has(m.copy_ticket));
+
+        // Invalid pasted text shows inline not_a_ticket error.
+        p.tap(m.qr_join_have_invite);
+        p.step(vec![Event::Paste("not-a-valid-ticket".into())]);
+        p.settle();
+        assert!(p.has(m.not_a_ticket));
+
+        // Expanding Create new network swaps out Join-Me QR so two QRs never stack.
+        p.tap(m.qr_create_new_network);
+        p.settle();
+        assert!(!p.has(m.join_me_qr_hint));
+        p.expect(&[Command::MeshCreateInvite {
+            scope: MeshScope::Owner,
+        }]);
+    }
+
+    #[test]
+    fn paired_owner_paste_admits_join_ticket_and_switches_on_invite() {
+        let mut p = Phone::new();
+        let m = mesh_in(Locale::En);
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.open();
+        p.expect(&[Command::MeshCreateInvite {
+            scope: MeshScope::Owner,
+        }]);
+        p.invite(MeshScope::Owner);
+        p.settle();
+        p.tap(m.connect_by_code_or_link);
+        p.settle();
+        p.sheet.ticket = join_ticket();
+        p.settle();
+        p.tap(m.admit_as_owner);
+        p.expect(&[Command::MeshAdmitJoinTicket {
+            ticket: join_ticket(),
+            scope: MeshScope::Owner,
+        }]);
+
+        p.sheet.ticket = invite_ticket();
+        p.settle();
+        assert!(p.has(m.leave_and_join_body));
+        p.tap(m.leave_and_join);
+        p.expect(&[
+            Command::MeshCancelInvite,
+            Command::MeshLeaveAndJoin {
+                ticket: invite_ticket(),
             },
         ]);
     }
@@ -2007,6 +1933,7 @@ mod tests {
 
         // Guest inline leave confirmation unwinds before closing.
         p.state.mesh.ring_holder = false;
+        p.state.mesh.my_scope = MeshScope::Guest;
         p.open();
         p.tap(m.leave_network);
         assert!(p.sheet.confirm_leave);
@@ -2018,7 +1945,7 @@ mod tests {
 
         // Already-paired QR leave confirmation unwinds before dismissing join sheet.
         p.pending(1);
-        p.tap(m.leave_current_network);
+        p.tap(m.leave_and_join);
         assert!(p.sheet.join_confirm_leave);
         assert!(p.sheet.back(&p.state, &mut p.out));
         assert!(p.sheet.is_open() && !p.sheet.join_confirm_leave);
@@ -2057,5 +1984,60 @@ mod tests {
         p.settle();
         assert!(!p.sheet.is_open());
         p.expect(&[]);
+    }
+
+    #[test]
+    fn failed_invite_shows_compact_error_and_retry_without_spinner_or_copy() {
+        let mut p = Phone::new();
+        let m = mesh_in(Locale::En);
+        let retry = common_in(Locale::En).retry;
+        p.state.mesh.paired = true;
+        p.state.mesh.ring_holder = true;
+        p.open();
+        p.expect(&[Command::MeshCreateInvite {
+            scope: MeshScope::Owner,
+        }]);
+
+        // Invite creation fails (no invite returned): compact error + Retry replaces
+        // the 196 dp spinner box, scan hint, and disabled copy button.
+        p.state.mesh.pairing = MeshPairing::Failed(MeshPairingError::NoLocalAddress);
+        p.settle();
+        assert!(p.has(m.no_local_address));
+        assert_eq!(
+            p.count_text(m.no_local_address),
+            1,
+            "error banner must not be duplicated by pairing_feedback"
+        );
+        assert!(p.has(retry));
+        assert!(!p.has(m.qr_scan_hint));
+        assert!(!p.has(m.qr_join_copy_link));
+        assert!(
+            !p.shapes.iter().any(|s| matches!(
+                &s.shape,
+                Shape::Rect(r) if (r.rect.size() - vec2(196.0, 196.0)).length() < 1.0
+            )),
+            "196 dp placeholder box must not render when invite generation fails"
+        );
+
+        // Waiting past RENEW_EVERY_S does not silently spam MeshCreateInvite while failed.
+        p.time += RENEW_EVERY_S + 1.0;
+        p.step(vec![]);
+        p.expect(&[]);
+
+        // Tapping Retry clears pairing error and requests a fresh invite.
+        p.tap(retry);
+        p.expect(&[
+            Command::MeshClearPairing,
+            Command::MeshCreateInvite {
+                scope: MeshScope::Owner,
+            },
+        ]);
+
+        // Once the runtime clears the failure and provides an invite, QR & Copy link return.
+        p.state.mesh.pairing = MeshPairing::Idle;
+        p.invite(MeshScope::Owner);
+        p.settle();
+        assert!(!p.has(retry));
+        assert!(p.has(m.qr_scan_hint) && p.has(m.qr_join_copy_link));
     }
 }
